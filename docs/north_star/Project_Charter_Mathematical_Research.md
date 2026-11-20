@@ -6,7 +6,7 @@
 
 - `docs/north_star/INDEX.md` — Routes this charter through the canonical intent index.
 - `docs/systems/mathematical_research/INDEX.md` — The system docs implement this research and epistemic boundary.
-- `docs/systems/mathematical_research/Status.md`; `systems/mathematical_research/projects/riemann_hypothesis/research_state.json` — Status and tracked state record what has and has not been proved.
+- [System status](../systems/mathematical_research/Status.md) identifies the selected Mission. [BSD](../../systems/mathematical_research/projects/birch_swinnerton_dyer/research_state.json) and [RH](../../systems/mathematical_research/projects/riemann_hypothesis/research_state.json) each have a separate scientific target and release record.
 - `docs/instructions/practice/verifying_work.md` — The verification standard governs executable verification.
 - `docs/north_star/Project_Charter_Vector_Mosaic_Company.md` — Mathematical Research is an internal research system in the Vector Mosaic portfolio.
 
@@ -54,17 +54,23 @@ checkable results.
 
 ## Epistemic invariants
 
-1. The RH-facing dependency chain stops at the first false or unjustified edge.
+1. An argument for the selected conjecture stops establishing its conclusion
+   at the first false or unjustified implication.
 2. Independently correct downstream algebra may remain recorded, but only as
    conditional or supporting work.
-3. A source-side RH proof may not assume RH, a zeta-zero expansion requiring
-   RH, or an equivalent target conclusion.
-4. For the canonical xi-derived moments, proving positive semidefiniteness
-   of every finite block in either one fixed Hankel ladder suffices for RH.
-   A certified negative quadratic form on an actual block would disprove RH.
-   Finite positive tests leave the all-order question open. The
-   [single-ladder criterion](../systems/mathematical_research/Scientific_Results.md#single-ladder-criterion)
-   gives the hypotheses and proof.
+3. Track exactly where an input depends on the conjecture under study.
+   For example, an algebraic rank inferred by assuming BSD cannot independently
+   verify a predicted analytic rank. In RH research the same issue arises if
+   a source argument uses a zeta-zero expansion that already assumes RH.
+4. A project may establish a new sufficient condition or a way to disprove its
+   target. Use the hypotheses and conclusion admitted for that project. For
+   example, the RH [single-ladder criterion](../systems/mathematical_research/Scientific_Results.md#single-ladder-criterion)
+   establishes that positive semidefiniteness of every finite block in either
+   one fixed canonical Hankel ladder suffices for RH. A certified negative
+   quadratic form on an actual canonical block would disprove RH. Finitely
+   many positive tests leave the all-order question open.
+   In BSD a proof of equality for a family must justify its extension before
+   it can establish the conjecture for all rational elliptic curves.
 5. Literature citations must record exact theorem or proposition locators and
    hypotheses before they are used as proof inputs.
 6. Candidate A1 is a high-recall preservation and owner-attention boundary;

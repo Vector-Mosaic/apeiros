@@ -88,3 +88,61 @@ class BSDMissionGenesisCliTests(unittest.TestCase):
         self.assertNotEqual(code, 0, reply)
         self.assertIn("no owner genesis seed", reply["errors"][0]["message"])
         self.assertFalse(self.workspace.exists())
+
+    def test_evidence_revision_reports_missing_maintenance_scope_and_keeps_capture(self):
+        from types import SimpleNamespace
+        from research_core.mission_operation_contract import MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION
+        from test_workspace_organization_store import StoreOrganizationHarness
+
+        code, reply = self.run_genesis()
+        self.assertEqual(code, 0, reply)
+        mission = TOOL.MissionInterface.open(self.workspace, TOOL.BSD_PROJECT_ID, TOOL.BSD_MISSION_ID,
+                                              canonical_repo_root=REPO_ROOT)
+        store = mission._store
+        organization = StoreOrganizationHarness(SimpleNamespace(
+            store=store, mission_id=TOOL.BSD_MISSION_ID,
+            lease=store.reissue_writer_lease(TOOL.attest_current_principal()),
+            authority_digest=store.read_metadata()["canonical_authority_digest"],
+        ))
+        executive = organization.bootstrap()
+        worker = organization.assignment(executive, responsibility_id=TOOL.BSD_MISSION_ID + ".role1")
+        captured = mission.capture_participant_material_observation({
+            "observation_id": "worker-calculation", "material_kind": "output",
+            "content": "This test records an initial calculation and a stronger consequence.",
+        }, binding=worker)
+        def interpret(name, statement, operation):
+            request = {"schema_version": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
+                       "operation": "interpret_material", "input": {
+                           "evidence_id": "evidence:" + name,
+                           "capture_scopes": [{"captured_material_id": captured["material_id"],
+                                               "artifact_ordinal": 0, "exact_scope": "Entire calculation.",
+                                               "coverage": "complete_artifact"}],
+                           "interpretation": statement, "scope": "Fixture only.", "strength": "heuristic",
+                           "limitations": ["Further justification required."], "significance": "Direct next test.",
+                       }}
+            return mission.execute_participant_semantic_operation(request, binding=worker, operation_id=operation)
+
+        self.assertEqual(interpret("calculation", "Initial calculation.", "initial")["status"], "completed")
+        denied = interpret("calculation", "Stronger consequence.", "attempt-revision")
+        self.assertEqual(denied["error"]["code"], "mission_operation_not_allowed", denied)
+        self.assertIn("maintenance scope", denied["error"]["message"])
+        self.assertIn("new Evidence", denied["error"]["message"])
+        self.assertEqual(interpret("stronger-result", "Stronger consequence.", "new-evidence")["status"], "completed")
+        organization.apply("grant_maintenance", {
+            "grant_id": "grant-calculation", "grantee_kind": "participant", "grantee_id": worker["participant_id"],
+            "scope": {"owner_kind": "evidence", "owner_id": "calculation", "treatment_ids": None},
+            "reason": "Maintain the original calculation.",
+        }, executive)
+        self.assertEqual(interpret("calculation", "Updated calculation.", "granted-revision")["status"], "completed")
+
+    def test_offline_usage_respects_project_selector(self):
+        for project, mission in ((TOOL.BSD_PROJECT_ID, TOOL.BSD_MISSION_ID),
+                                 (TOOL.DOT6_PROJECT_ID, TOOL.DOT6_MISSION_ID)):
+            output = io.StringIO()
+            with self.subTest(project=project), redirect_stdout(output):
+                self.assertEqual(TOOL.main(["usage", "--project-id", project, "--format", "json"]), 0)
+                usage = json.loads(output.getvalue())
+                self.assertEqual(usage["model_projection_project_id"], project)
+                self.assertEqual(usage["model_projection"], deep_thaw(TOOL.project_model_operations(project_id=project)))
+                for example in usage["examples"]:
+                    self.assertIn(f"--project-id {project} --mission-id {mission}", example["cmd"])

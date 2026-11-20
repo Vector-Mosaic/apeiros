@@ -549,7 +549,7 @@ class DirectContextRevisionTests(unittest.TestCase):
 
     def test_v3_rejects_self_exposure_and_missing_selected_treatment(self) -> None:
         authority = _authority()
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "remove the self-selection"):
             _scientific_record(
                 authority,
                 treatments={"bridge": _treatment()},
@@ -863,7 +863,7 @@ class DirectContextRevisionTests(unittest.TestCase):
         store = _ContextStore(current_authority=authority)
 
         mission_ref = deep_thaw(authority.mission_root)
-        with self.assertRaisesRegex(TypeError, "direct Executive Epoch authority"):
+        with self.assertRaisesRegex(TypeError, "authenticated Mission scientific authority"):
             issue_context_revision(
                 authority=object(),  # type: ignore[arg-type]
                 context_id=CONTEXT_ID,
@@ -885,7 +885,7 @@ class DirectContextRevisionTests(unittest.TestCase):
                 restrictions=(),
                 invalidation_conditions=(),
             )
-        with self.assertRaisesRegex(TypeError, "direct Executive Epoch authority"):
+        with self.assertRaisesRegex(TypeError, "authenticated Mission scientific authority"):
             commit_context_revision(
                 store,
                 authority=object(),  # type: ignore[arg-type]

@@ -21,8 +21,9 @@ that every investigation must traverse.
 ## Discovering an organization of research, not dividing an understood job
 
 For an understood job, we already know broadly what must happen: divide the work,
-assign pieces and combine the results. That is not the Mission's starting position
-with RH. We do not know that a proposed collection of intermediate results would
+assign pieces and combine the results. When tackling an open conjecture, the
+Mission starts in a different position. We do not know that a proposed
+collection of intermediate results would
 be sufficient, achievable, compatible or even the right collection to investigate.
 
 Adaptive decomposition is the continuing discovery and revision of questions,
@@ -40,7 +41,8 @@ preserve a relevant property, or whether a weaker result would suffice. Answerin
 such a question can determine what the next useful lemma should even say. These
 are examples, not a closed classification or required assignment sequence.
 
-What is being decomposed is not always RH directly. It may be an attempted proof
+The immediate object of decomposition may differ from the conjecture itself. It
+may be an attempted proof
 route, a difficult construction, a suspected obstruction or an uncertain relation
 between bodies of work. Productive research need not wait for a complete proof
 architecture. It can discover that architecture or reveal why a different one is
@@ -48,12 +50,20 @@ needed.
 
 ### The relationships between pieces are themselves mathematical work
 
-Consider a schematic example, not an asserted RH proof route. Suppose a proposed
-argument requires **one object satisfying both properties** \(P\) and \(Q\).
+Suppose a proposed argument requires **one object satisfying both properties**
+\(P\) and \(Q\).
 One investigation constructs an object with \(P\); another constructs a different
 object with \(Q\). Both constructions may be correct while the intended route
 remains entirely open. The requirement was joint satisfaction by an appropriate
 common object, not two unrelated successes.
+
+For the BSD rank conjecture over the rationals, three independent rational
+points on a curve give an algebraic rank of at least three. A proof that its
+complex $L$-function has order of vanishing at most two at $s=1$ would make
+that same curve a counterexample. If the analytic bound is proved for a
+different curve, both results can be correct and there is no contradiction.
+An investigation combining the two results must identify the curve to which
+each bound applies. [BSD rank objective](../../../../systems/mathematical_research/projects/birch_swinnerton_dyer/README.md#mission-objective)
 
 Several different questions can follow. Can the \(P\)-construction gain \(Q\)
 without losing \(P\), or can the converse modification work? Is there a common
@@ -87,7 +97,8 @@ approach behind can be part of decomposition; adaptability is not a more favorab
 description of indefinitely repairing the incumbent approach.
 
 Nor is a smaller-looking question necessarily more tractable. A short precise
-statement can contain essentially the difficulty of RH. More statements do not
+statement can contain essentially the difficulty of the entire conjecture. More
+statements do not
 necessarily reduce that difficulty. Conversely, a broader formulation can expose
 structure that a narrow formulation conceals, and an equivalent reformulation can
 permit useful techniques without weakening the target. Manageability is not
@@ -111,10 +122,12 @@ does not settle priority. Another investigation might make the question better
 posed. These are related judgments, not scores or a requirement to predict the
 eventual solution.
 
-Relevance does not require a demonstrated chain from every proposed answer to RH.
+Relevance does not require a demonstrated chain from every proposed answer to
+the target.
 Discovering those chains is part of research. But the unrestricted possibility of
 eventual usefulness cannot justify every mathematical activity. The substantive
-question is what feature of RH, an attempted approach or accumulated mathematics
+question is what feature of the target, an attempted approach or accumulated
+mathematics
 motivates this investigation.
 
 For example, several constructions may encounter apparently related obstructions;
@@ -128,8 +141,8 @@ dependency.
 The Mission must also be able to investigate **why something matters or how it
 could be used**. Requiring a fully articulated use before that investigation would
 exclude discovery of uses. The initial reason can be less developed than the
-understanding sought. It nevertheless needs mathematical substance beyond a
-topic's proximity to RH.
+understanding sought. It nevertheless needs mathematical substance beyond
+resemblance to the subject of the conjecture.
 
 ### A result, its proposed use and a question about that use are distinct
 
@@ -148,20 +161,25 @@ consumer can expose a fundamental problem with that argument. The hoped-for
 bridge did not exist, but the question mattered.
 
 Keep separate the truth of a result, the validity of its proposed use, and the
-reason to investigate that use. A sophisticated theorem does not certify its RH
-relevance. An uncertain connection does not make investigating it irrelevant.
+reason to investigate that use. Even a sophisticated theorem needs an argument
+for its proposed use. An uncertain connection does not make investigating it
+irrelevant.
 
-### Relevance through a chosen approach is not necessity for RH
+<a id="relevance-through-a-chosen-approach-is-not-necessity-for-rh"></a>
+
+### What a chosen approach requires
 
 Much research is legitimately relevant through a selected construction,
 representation or possible argument. Conditional research cannot start from an
-assumption-free position. But "this construction requires \(P\)" is not "RH
-requires \(P\)." Even a sound relation between the construction and RH can be
-only one way forward. Its difficulty may arise from choices another approach
+assumption-free position. For instance, an RH researcher may show that one
+construction requires \(P\). Establishing that every proof of RH requires
+\(P\) would take a different argument. Its difficulty may arise from choices
+another approach
 avoids.
 
 This conditionality must survive inheritance. Otherwise a difficulty introduced
-by the Mission's earlier choices can become *the* obstacle to RH simply because
+by the Mission's earlier choices can be mistaken for an obstacle to every route
+simply because
 everyone inherits it. Work can also be relevant by questioning the current
 route's assumptions, investigating a substantially different representation, or
 examining a feature of the original problem that the route leaves unexplained.
@@ -190,11 +208,13 @@ established, what the intended use needs, and which relationship remains
 uncertain—not simply that "additional work remains." Earlier exploration may
 not yet have reached that clarity.
 
-Distance from RH is likewise not a measure of relevance. A construction may
+The number of steps between a construction and the target is likewise a poor
+measure of relevance. A construction may
 enable a representation whose obstruction reveals something consequential several
-steps later. Conversely, an exact equivalence to RH supplies a logical target
+steps later. Conversely, an exact equivalence to the conjecture supplies a
+logical target
 connection without an attack on it. Several understood relationships can be more
-informative than a direct claim that something "should imply RH." A long
+informative than a direct claim that something "should imply the conjecture." A long
 speculative chain does not become persuasive because each sentence sounds
 plausible. Established implication, conjectural transfer and analogy motivating a
 not-yet-formulated transfer retain different status. This requires truthful
@@ -210,12 +230,13 @@ two representations might expose different aspects of one object. The right
 conjecture, connection or even question may remain unclear, while something in
 the mathematics genuinely attracts attention.
 
-"This technique is powerful, RH is difficult, and perhaps applying it will
+"This technique is powerful, the problem is difficult, and perhaps applying it will
 produce a breakthrough" states a possibility. It does not yet explain why the
 technique is promising in contact with this problem. This distinction evaluates
 the current reason, not the final worth of the technique: a substantive lead need
 not succeed, and an inadequately motivated technique need not be useless. Nor
-must a substantive reason be unique to RH. Broadly useful mathematics can have a
+must a substantive reason be unique to the Mission’s conjecture. Broadly useful
+mathematics can have a
 specific, worthwhile application here.
 
 ### A cancellation lead: identifiable information loss without a promised remedy
@@ -284,7 +305,8 @@ constructions without already believing in a common cause.
 There is therefore room both to investigate a lead and to search for leads.
 These need not be separate phases; work can move between them. A search can be
 motivated by a limitation in understanding, a mismatch between representations,
-or a feature of RH left unexplained by current approaches, rather than repair of
+or a feature of the target left unexplained by current approaches, rather than
+repair of
 the incumbent route. "We are seeking a useful connection" and "we have found a
 promising connection" are different honest starting positions.
 
@@ -339,7 +361,7 @@ remain entirely correct while its strategic significance changes.
 
 Not every restriction is a disposable choice. A target requirement or applicable
 mathematical fact cannot be evaded by describing the proposal differently. The
-Mission must distinguish changing its approach to RH from changing RH or the
+Mission can change its approach while preserving the selected statement and the
 force of established mathematics.
 
 ### Replacing one job of a stronger condition may not replace all its jobs
@@ -527,7 +549,8 @@ conditions contradicts the finding unless a substantive defect or scope question
 in its proof is being examined.
 
 That decisive result still does not exclude another class, a different sufficient
-property package, a revised larger argument or every approach to RH. Its force
+property package, a revised larger argument or every approach to the conjecture.
+Its force
 must neither be diluted into an ordinary unfinished task nor expanded into the
 exhaustion of an entire mathematical direction.
 
@@ -582,7 +605,8 @@ obtain it." Retain the concern and its actual evidential force.
 ### Blocking a particular result need not block all useful work
 
 A difficulty may block one proof step, construction in a class, composition of
-results or justification of a route to RH. These are different scopes. Work on
+results or justification of a route to the target. These are different scopes.
+Work on
 the surrounding assumptions, surviving structure, another ingredient or a
 different use can still improve the research position. Demonstrating that the
 route cannot work under its assumptions may itself be valuable.
@@ -650,7 +674,8 @@ Several organizations remain possible:
   is not declaring it mathematically worthless.
 
 Connection alone does not justify joint inquiry. Everything in a research
-program can be connected at some level; combining all of RH into one assignment
+program can be connected at some level; putting the entire conjecture into one
+assignment
 would not explain how to obtain headway. The relevant issue is whether existing
 divisions obscure relationships needed to understand or resolve the question.
 Independent work can combine cleanly when its conditions and interfaces are
@@ -732,7 +757,8 @@ yet proof of a better estimate or of uniformity in the underlying quantity.
 
 Further work might establish a lower bound showing that growth is unavoidable in
 a specified class. This is stronger than locating weakness in one proof; it rules
-out a scoped possibility, not other classes or RH. Or the investigation may simply
+out that possibility within the specified class. The conclusion for other
+classes and for the conjecture remains open. Or the investigation may simply
 stop at a previously known logarithmic estimate, without clarifying the mechanism
 or whether the growth is intrinsic. In that case useful obstruction or new
 capability must not be manufactured from the occurrence of work.
@@ -786,7 +812,8 @@ role while its explanation remains unproved.
 
 Novelty to mathematics is also distinct from gain for this Mission. Recovering an
 existing theorem and establishing its previously unrecognized applicability can
-change what the Mission can do. A novel theorem need not connect usefully to RH.
+change what the Mission can do. A novel theorem can have little bearing on the
+Mission’s conjecture.
 Rereading already-understood mathematics can restore continuity rather than add
 understanding; uncovering a new use or qualification during the rereading can add
 a genuine contribution. Be clear what changed: literature, Mission resources,
@@ -969,7 +996,8 @@ history-review frequency or epoch-opening procedure from them.
 
 ## Integrated judgment and remaining boundaries
 
-Relevance can consist in developing an established RH connection, examining a
+Relevance can consist in developing an established connection to the target,
+examining a
 suspected one, or searching for possibilities through a mathematically motivated
 inquiry. The current stage of understanding governs what can honestly be said.
 A complete route, mature conjecture, known consumer, narrow question or guaranteed
@@ -984,7 +1012,8 @@ framing informs a choice but does not mechanically decide it. Stable understandi
 can be reused without repeated reconstruction.
 
 Contribution then concerns what actually leaves the Mission better able to
-understand, distinguish, construct, investigate or establish in pursuing RH.
+understand, distinguish, construct, investigate or establish in pursuing its
+objective.
 Content, warrant, research role and subsequent use remain separate. A gain can
 be partial, corrective, relational, unexpected, distributed or not yet exploited.
 Failure to obtain the requested result neither erases independent gains nor is

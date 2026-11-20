@@ -32,7 +32,7 @@ remaining alive.
 
 | Element | Meaning in the arrangement |
 |---|---|
-| Mission | The continuing undertaking to resolve RH, with governing purpose, standards, accumulated mathematical position and current commitments. |
+| Mission | The continuing undertaking to resolve the selected conjecture, with governing purpose, standards, accumulated mathematical position and current commitments. |
 | Investigation | A coherent, revisable body of mathematical inquiry within that undertaking. |
 | Responsibility | The continuing judgment and direction someone must exercise over the Mission or an investigation. |
 | Current responsible agent | The participant presently entrusted to exercise that responsibility within its scope. |
@@ -44,7 +44,7 @@ six database objects, documents or hierarchical levels. They allow the system
 and participants to distinguish what continues, who is responsible now, what
 understanding supports decisions and what work is actually in progress.
 
-The Mission remains the RH undertaking through a new Role1 context,
+The Mission retains its original mathematical target through a new Role1 context,
 reorganization of investigations or loss of justification for a favored route.
 Its position develops through actual scientific owners: qualified results,
 constructions, questions, corrections, possible relationships and strategic
@@ -61,7 +61,7 @@ proof that its significance has been understood. The relevant scientific and
 execution owners establish these different facts.
 
 The same Mission can contain competing incomplete approaches, results with
-uncertain future uses, unresolved relationships and unfinished RH-wide
+uncertain future uses, unresolved relationships and unfinished Mission-wide
 reasoning. An operational pause is a pause in that undertaking; it is not
 mathematical failure, completion or a new scientific starting point.
 
@@ -103,7 +103,7 @@ route. These relationships determine what investigating \(G\) means and what
 different outcomes permit. They do not require full transcripts or a universal
 handover form.
 
-Role1's inheritance includes unfinished RH-wide mathematics: comparisons,
+Role1's inheritance includes unfinished Mission-wide mathematics: comparisons,
 tentative bridges, competing approaches, current commitments and unresolved
 global questions. Merely receiving investigation statuses does not carry that
 responsibility. A successor may continue developing an unfinished bridge
@@ -174,7 +174,7 @@ These are alternatives requiring judgment, not a compulsory escalation sequence.
 
 **Continued execution** is warranted when the current agent remains able to
 exercise the responsibility and its continuity supports useful work. A difficult
-or lengthy period does not itself justify replacement. RH research may require
+or lengthy period does not itself justify replacement. A difficult argument may require
 substantial work on an argument, obstruction or relationships among failures
 without a recent theorem or visible plan change. Present command,
 responsiveness, role exercise and grounds for the work matter. Valuable
@@ -377,7 +377,7 @@ not justify ambiguous authority or invented understanding.
 
 Preparation recovers a live responsibility, not a frozen package. The successor
 examines exact sources, questions framing and consults relevant researchers.
-Role1 recovers the larger RH position and unfinished global reasoning;
+Role1 recovers the wider mathematical position and unfinished global reasoning;
 investigation executives recover their inquiry and consumer relationships.
 Preparation can include substantive mathematics. It can distinguish its initial
 encounter from subsequent consequential changes without rereading everything
@@ -437,7 +437,7 @@ and its reason, relevant grounds and qualifications, permissions, the actual
 authorizing holder, and the bounded execution commitment. Existing scientific
 material should be referenced where it already supplies the content. These
 meanings do not impose a long assignment form, predetermined lemma sequence
-or complete route to RH. Discovering a better question can be part of the
+or complete route to the conjecture. Discovering a better question can be part of the
 assignment. They also do not make every assignment a new launch: assigning
 additional work to an existing researcher is a different action.
 

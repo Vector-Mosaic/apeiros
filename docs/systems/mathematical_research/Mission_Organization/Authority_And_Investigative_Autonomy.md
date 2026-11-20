@@ -7,7 +7,7 @@ and investigation executives' continuing scientific responsibility under
 [Mission Organization](../Mission_Organization.md). The shared meanings in
 [Vocabulary](../Vocabulary.md), the system's proof constitution and the
 [research method](../Research_Method.md) retain their force. Role1 directs the
-overall RH undertaking within its effective authority; neither Role1 nor an
+overall scientific undertaking within its effective authority; neither Role1 nor an
 investigation executive acquires the power to establish mathematical truth by
 organizational decision.
 
@@ -28,7 +28,7 @@ the resulting decision, not the permitted scope of mathematical thinking.
 
 ## Connected scopes of responsibility
 
-Role1 is responsible for the organization and direction of the overall RH
+Role1 is responsible for the organization and direction of the overall mathematical
 effort: which sustained inquiries the Mission undertakes, how their purposes
 relate, where shared questions need attention and how consequential commitments
 should change. This is real decision responsibility, not a request that otherwise
@@ -96,7 +96,7 @@ approach whose implications remain uncertain. Role1 needs to understand why
 sustained attention is worthwhile. It need not know the investigation's
 complete development in advance.
 
-For RH, discovering how to express a difficulty can itself be major research.
+In an open problem, discovering how to express a difficulty can itself be major research.
 Role1 may establish an investigation precisely because its internal structure
 is unclear. An executive's responsibility then includes developing that
 understanding. A changed question, representation or intermediate target can
@@ -104,7 +104,7 @@ make the investigation more faithful to its purpose, even when its wording and
 methods change substantially.
 
 Fidelity concerns that actual scientific purpose, not the first wording of the
-assignment. But the broad objective of contributing to RH cannot make every
+assignment. But the broad objective of advancing the Mission cannot make every
 new direction part of the same inquiry. Work can gradually acquire a different
 purpose while retaining an old name. It may be valuable, but its present reason
 for sustained attention must be understood on its own grounds. A convenient
@@ -136,7 +136,7 @@ constructions or formulations may move among substantial questions within that
 responsibility. A more specifically situated inquiry may concern a particular
 obstruction or an ingredient for a shared argument; adopting another sustained
 purpose can then have different consequences. Broad assignments are not
-inherently superior: an assignment so broad that anything related to RH qualifies
+inherently superior: an assignment so broad that anything related to the conjecture qualifies
 ceases to explain responsibility. Narrow wording must not deny the judgment
 that its actual purpose requires. Role1 and the executive can revise the
 entrusted scope as the mathematics develops.
@@ -267,7 +267,7 @@ Delivery of information alone does not accomplish the scientific integration.
 ## Informed wider direction and truthful correction
 
 Role1 considers consequential commitments using the investigators' developed
-understanding and its own command of the RH-wide position. The existing
+understanding and its own command of the Mission-wide position. The existing
 assignment has no special scientific weight merely because it came first. A
 better opportunity may justify changing it. A valuable opportunity may also be
 left available without replacing the current commitment; that choice need not
@@ -439,7 +439,7 @@ organization.
 Investment already made does not establish that continuation remains worthwhile.
 Developed command can reveal weakening prospects or that the same expertise is
 more useful under another question. The relevant issue is its prospective
-mathematical consequence. For RH, immediate productivity, recent output and
+mathematical consequence. In mathematical research, immediate productivity, recent output and
 visible novelty are inadequate general substitutes for judgment. Difficult
 sustained inquiry can deserve substantial attention; a broad reframing can be
 more valuable than another local improvement. Role1's wider perspective and the
@@ -524,7 +524,7 @@ Direct visibility does not itself transfer an investigation. A conversation with
 a helper and a change to that helper's assignment have different consequences.
 Whichever supported action is used, the executive must not be left responsible
 for work being driven by incompatible directions whose effects nobody
-integrates. Equally, an executive's contribution to RH-wide reasoning does not
+integrates. Equally, an executive's contribution to Mission-wide reasoning does not
 acquire Role1's commitment authority simply by addressing a global question.
 
 These principles do not select the number of investigations, resource allocation,

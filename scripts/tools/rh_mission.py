@@ -33,6 +33,7 @@ from research_core.mission_bridge_worker import (  # noqa: E402
     checkpoint_progress_notifier, checkpoint_response_notifier, run_worker,
 )
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
+from research_core.scientific_target import for_project  # noqa: E402
 from research_core.mission_preparation import (  # noqa: E402
     MISSION_ID as BSD_MISSION_ID,
     PROJECT_ID as BSD_PROJECT_ID,
@@ -238,6 +239,10 @@ MISSION_SEED_RELATIVE_PATH = Path(
 BSD_MISSION_SEED_RELATIVE_PATH = Path(
     "systems/mathematical_research/contracts/bsd_autonomous_mission_seed.v1.json"
 )
+_ENROLLED_MISSIONS = {
+    (DOT6_PROJECT_ID, DOT6_MISSION_ID): MISSION_SEED_RELATIVE_PATH,
+    (BSD_PROJECT_ID, BSD_MISSION_ID): BSD_MISSION_SEED_RELATIVE_PATH,
+}
 _FULL_GIT_COMMIT = re.compile(r"^[0-9a-f]{40}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _CHECKPOINT_SOURCE_WARNING_CODES = frozenset(
@@ -514,20 +519,23 @@ _FORMAL_ATTEMPT_RUNTIME_KEYS = {
     "trusted_app_ids",
     "polling_cadence_seconds",
 }
-def _usage_contract() -> dict[str, Any]:
+def _usage_contract(project_id: str = DOT6_PROJECT_ID) -> dict[str, Any]:
+    target = for_project(project_id)
+    mission_id = next(mission for project, mission in _ENROLLED_MISSIONS if project == target.project_id)
+    selectors = f"--project-id {target.project_id} --mission-id {mission_id}"
     return {
         "schema_version": "tool_usage.v1",
         "tool_id": TOOL_ID,
         "status": "ok",
         "purpose": (
-            "Exercise the compact semantic RH Mission console through the sole "
-            "Mathematical Research application facade."
+            f"Use the Mathematical Research console for the {target.title}. "
+            "Select the scientific project for this usage display with --project-id."
         ),
         "entrypoint": ENTRYPOINT,
         "stability": "experimental",
         "lifecycle": "noncanonical_runtime",
         "safe_first_calls": [
-            {"label": "usage", "cmd": f"{ENTRYPOINT} usage --format json"},
+            {"label": "usage", "cmd": f"{ENTRYPOINT} usage --project-id {target.project_id} --format json"},
             {
                 "label": "capabilities",
                 "cmd": f"{ENTRYPOINT} capabilities --format json",
@@ -784,17 +792,15 @@ def _usage_contract() -> dict[str, Any]:
             {
                 "label": "Orient to the Mission panorama",
                 "cmd": (
-                    f"{ENTRYPOINT} orient --workspace-root C:\\path\\to\\disposable "
-                    "--project-id project.rh --mission-id mission.1 "
-                    "--request C:\\path\\orient.json --format json"
+                    f"{ENTRYPOINT} orient --workspace-root /path/to/mission-store "
+                    f"{selectors} --request /path/to/orient.json --format json"
                 ),
             },
             {
                 "label": "Preview one Strategy judgment",
                 "cmd": (
-                    f"{ENTRYPOINT} record-strategy --workspace-root C:\\path\\to\\disposable "
-                    "--project-id project.rh --mission-id mission.1 "
-                    "--request C:\\path\\strategy.json --dry-run --format json"
+                    f"{ENTRYPOINT} record-strategy --workspace-root /path/to/mission-store "
+                    f"{selectors} --request /path/to/strategy.json --dry-run --format json"
                 ),
             },
         ],
@@ -825,7 +831,8 @@ def _usage_contract() -> dict[str, Any]:
         ],
         "semantic_request_schema_version": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
         "semantic_result_schema_version": MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
-        "model_projection": deep_thaw(project_model_operations()),
+        "model_projection_project_id": target.project_id,
+        "model_projection": deep_thaw(project_model_operations(project_id=target.project_id)),
         "cli_projection": deep_thaw(project_cli_operations()),
         "host_bridge": {
             "schema_version": MISSION_HOST_BRIDGE_REQUEST_SCHEMA_VERSION,
@@ -3110,11 +3117,7 @@ def _run_owner_genesis(
     if _read_owner_release_commit() != source_commit:
         raise ValueError("owner genesis source commit differs from the installed release")
 
-    seeds = {
-        (DOT6_PROJECT_ID, DOT6_MISSION_ID): MISSION_SEED_RELATIVE_PATH,
-        (BSD_PROJECT_ID, BSD_MISSION_ID): BSD_MISSION_SEED_RELATIVE_PATH,
-    }
-    if (project_id, mission_id) not in seeds:
+    if (project_id, mission_id) not in _ENROLLED_MISSIONS:
         raise ValueError("no owner genesis seed is installed for this project and Mission")
     canonical = load_canonical_snapshot(
         REPO_ROOT, project_id=project_id, source_commit=source_commit,
@@ -3125,7 +3128,7 @@ def _run_owner_genesis(
     snapshot = canonical.value
 
     seed_raw = _read_file(
-        str(REPO_ROOT / seeds[(project_id, mission_id)]),
+        str(REPO_ROOT / _ENROLLED_MISSIONS[(project_id, mission_id)]),
         label="owner Mission seed",
     )
     try:
@@ -3561,8 +3564,8 @@ def _run_owner_content_storage_maintenance(
     root = Path(workspace_root)
     requested_root = Path(_require_exact_text(request["workspace_root"], location="request.workspace_root"))
     release = _require_exact_text(request["target_release_sha"], location="request.target_release_sha")
-    if (request["project_id"] != project_id or project_id != DOT6_PROJECT_ID
-        or request["mission_id"] != mission_id or mission_id != DOT6_MISSION_ID
+    if ((request["project_id"], request["mission_id"]) != (project_id, mission_id)
+        or (project_id, mission_id) not in _ENROLLED_MISSIONS
         or not root.is_absolute() or not requested_root.is_absolute()
         or requested_root.resolve(strict=True) != root.resolve(strict=True)
         or _FULL_GIT_COMMIT.fullmatch(release) is None or _read_owner_release_commit() != release):
@@ -3606,8 +3609,8 @@ def _run_owner_scientific_context_revision(
     root = Path(workspace_root)
     requested_root = Path(_require_exact_text(request["workspace_root"], location="request.workspace_root"))
     release = _require_exact_text(request["target_release_sha"], location="request.target_release_sha")
-    if (request["project_id"] != project_id or project_id != DOT6_PROJECT_ID
-        or request["mission_id"] != mission_id or mission_id != DOT6_MISSION_ID
+    if ((request["project_id"], request["mission_id"]) != (project_id, mission_id)
+        or (project_id, mission_id) not in _ENROLLED_MISSIONS
         or not root.is_absolute() or not requested_root.is_absolute()
         or requested_root.resolve(strict=True) != root.resolve(strict=True)
         or _FULL_GIT_COMMIT.fullmatch(release) is None or _read_owner_release_commit() != release):
@@ -5800,7 +5803,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 parent_pid=arguments.parent_pid,
             )
         if verb == "usage":
-            emit(_usage_contract())
+            emit(_usage_contract(options["project_id"] or DOT6_PROJECT_ID))
             return 0
         if verb == "capabilities":
             payload = _result(

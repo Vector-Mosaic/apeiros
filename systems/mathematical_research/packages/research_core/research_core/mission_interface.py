@@ -31,6 +31,7 @@ from .candidate_revision import (
 from .candidate_a1_triage import (
     CANDIDATE_A1_TRIAGE_ADMISSION_READY,
     CANDIDATE_A1_TRIAGE_INVALIDATED,
+    CANDIDATE_A1_TRIAGE_EVIDENCE_ID_PREFIX,
     CandidateA1ConcreteDefect,
     CandidateA1Ref,
     CandidateA1ReviewerProvenance,
@@ -41,6 +42,7 @@ from .complete_claim_admission import (
     ADMISSION_ADMITTER_ROLE,
     ADMISSION_DECISION_AUTHORIZE,
     ADMISSION_DECISION_REJECT,
+    ADMISSION_RESERVED_PREFIXES,
     ADMISSION_REVIEWER_ROLE,
     ADMISSION_REVIEW_MATERIAL_OBJECTION,
     ADMISSION_REVIEW_NO_MATERIAL_OBJECTION,
@@ -64,7 +66,10 @@ from .context_revision import (
     read_context_revision,
 )
 from .evidence_store import EvidenceCAS, EvidenceItemRevision
-from .intermediate_admission import INTERMEDIATE_PUBLICATION_SUBTYPE, claim_id_from_published_evidence, is_published_claim_id
+from .intermediate_admission import (
+    INTERMEDIATE_PUBLICATION_SUBTYPE, INTERMEDIATE_RESERVED_PREFIXES,
+    claim_id_from_published_evidence, is_published_claim_id,
+)
 from .participant_authority import ParticipantAuthority, authority_actor, authority_store_kwargs
 from .participant_interface import ParticipantMissionInterfaceMixin
 from .formal_session import discover_formal_requests, read_formal_session_revision
@@ -539,6 +544,12 @@ def _same_evidence_meaning(left: Any, right: Any) -> bool:
 
 
 def _semantic_owner_failure_code(operation: str, exc: BaseException) -> str:
+    from .mission_organization import OrganizationError
+
+    if isinstance(exc, OrganizationError) and exc.code in {
+        "mission_scientific_permission_denied", "mission_organization_permission_denied",
+    }:
+        return "mission_operation_not_allowed"
     if isinstance(exc, MissionOperationContractError):
         if exc.code == "mission_operation_result_invalid":
             return "mission_operation_unavailable"
@@ -3295,6 +3306,11 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
     def _read_mathematical_evidence(
         self, identity: str, revision: int | None = None,
     ) -> tuple[EvidenceItemRevision, str]:
+        if identity.startswith((*INTERMEDIATE_RESERVED_PREFIXES, *ADMISSION_RESERVED_PREFIXES,
+                                CANDIDATE_A1_TRIAGE_EVIDENCE_ID_PREFIX)):
+            raise ValueError(
+                "Use an adjudication record's exact handle to discuss its judgment. "
+                "For mathematical support, cite the underlying argument, interpreted evidence or admitted claim.")
         if is_published_claim_id(identity):
             claim_id = claim_id_from_published_evidence(self._mission_id, identity)
             publication = self._store.read_intermediate_publication(self._mission_id, claim_id, revision)

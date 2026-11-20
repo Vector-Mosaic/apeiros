@@ -82,7 +82,7 @@ recognition, understanding, applicability and effective use remain distinct;
 latent real resources and presently exercised capability are not identical.
 A warranted investigation may yield no gain, and a correction may reduce
 apparent completeness. The cumulative purpose creates no per-epoch gain quota
-and no guarantee that the resulting capability suffices for RH.
+and no guarantee that the resulting capability suffices for the selected conjecture.
 
 **Adaptive decomposition** is continuing discovery and revision of useful
 questions, constructions, intermediate results and relationships through which
@@ -244,13 +244,13 @@ and already-held results may collectively settle the target even though no
 single returned item says so.
 
 **Definition and scope.** Role1 considers the strongest warranted combined reach
-of available mathematics as part of its ongoing RH-wide work, including newly
+of available mathematics as part of its ongoing Mission-wide work, including newly
 understood relationships among retained results. This responsibility continues
 between handoffs. Before intentionally handing off an epoch containing
 consequential target-facing mathematical changes, the coordinating executive
 considers the strongest combined reach of those changes together with exact
 current or historical mathematics they make applicable. If that composition
-purports to prove or disprove RH, the executive records the ordinary structured
+purports to prove or disprove the selected conjecture, the executive records the ordinary structured
 Candidate and A1 immediately.
 
 **Truth and non-claim boundary.** Recognition is reasoning, not mathematical
@@ -654,7 +654,7 @@ complete purported proof Candidate cannot establish a canonical verdict,
 satisfy an obligation, activate a counterexample, authorize publication, or
 change public proof status. Survival alone changes no workflow. A Candidate
 explicitly advanced toward Admission requires independent review; a purported
-complete RH proof or disproof also receives its separately accepted
+complete proof or disproof of the selected conjecture also receives its separately accepted
 preservation-first protection. Neither condition itself promotes mathematics.
 
 Candidate A1 is the high-recall preservation and owner-attention boundary for
@@ -977,7 +977,7 @@ without creating a second proof authority.
 
 **Definition and scope.** The Mission is the continuing attempt to understand
 and resolve its theorem target within its authorized objective, proof standard,
-non-goals and execution envelope. Its selected RH organization has one Role1
+non-goals and execution envelope. Its selected organization has one Role1
 and a variable set of continuing investigations, with executives, researchers
 and helpers contributing to one shared scientific position. Unity does not
 require one favored proof architecture or one conversation. Competing
@@ -1046,7 +1046,7 @@ the Mission. Its identity may come from a question, construction, suspected
 relationship, obstruction or approach; these are possibilities, not required
 categories. Distinct responsibility is warranted by the continuing judgment
 the work needs, not by size, importance, an available agent, or a requirement
-to divide RH into a known proof tree.
+to divide the conjecture into a known proof tree.
 
 An investigation can discover that its original question should change. Its
 purpose, developed mathematics, unresolved relationships and commitments help
@@ -1076,8 +1076,8 @@ applying work, not an entity created by this definition.
 ### Role1 and Investigation Executive
 
 **Role1** is the working name for the one continuing responsibility for the
-Mission's overall mathematical strategy and organization toward RH. It sustains
-substantive RH-wide mathematical work, directs and integrates wider commitments,
+Mission’s overall mathematical strategy and organization toward its stated goal. It sustains
+substantive work on the whole conjecture, directs and integrates wider commitments,
 and maintains command of what accumulated mathematics permits and what remains
 conditional. It receives investigators' interpretations and can examine their
 underlying available work beyond their selection. It is neither a status

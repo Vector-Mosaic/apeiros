@@ -98,8 +98,7 @@ conclusion.
 Two correct ingredients may not apply to one compatible construction. A route
 may depend on a condition never proved. A failed construction may concern only
 one parameter regime. A correction may preserve most of a result while
-undermining one application. An apparent limitation may belong to the chosen
-method rather than RH or the larger question. These distinctions are part of
+undermining one application. An apparent limitation may belong to the particular method used to approach the larger question. These distinctions are part of
 the mathematics inherited.
 
 Losing them can make the new executive appear to possess a stronger position
@@ -256,7 +255,7 @@ The [opening design](../Research_Method/Executive_Opening.md) and its
 [encounter and commitment account](../Research_Method/Opening_Encounter_And_Commitment.md)
 apply here to a responsibility already in motion. Inheritance, exact sources,
 researcher expertise and wider examination can jointly develop command. The
-quantity read does not itself establish the achievement. For RH, succession
+quantity read does not itself establish the achievement. Succession
 must allow accumulated mathematics to change what later work can recognize and
 attempt, rather than preserving it only in storage while each new executive
 inherits one selected next task.
@@ -284,7 +283,7 @@ investigation may merely hope that an unfinished extension will become
 available. Existing justified use, organizational commitment and prospective
 availability must not be converted into one another during transfer.
 
-The receiver need not inherit Role1's entire RH-wide perspective. It needs
+The receiver need not inherit Role1's entire Mission-wide perspective. It needs
 enough command of relevant relationships to develop the inquiry responsibly
 and bring consequential changes to Role1. A locally accurate understanding is
 insufficient if the executive unknowingly changes a premise or commitment on

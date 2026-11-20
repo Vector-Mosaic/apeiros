@@ -737,7 +737,12 @@ def authorize_scientific_effect(state: OrganizationState, binding: Mapping[str, 
         elif value["creation"] and scope["owner_kind"] == "context" and scope["treatment_ids"] is None and facts["role"] in {"role1", "executive"} and facts["current_holder"] and not facts["preparing"]:
             continue
         elif not _maintenance_scope(state, facts, scope, grant_id):
-            _fail("mission_scientific_permission_denied", "contribution authority does not grant this maintained-account revision")
+            message = (f"Revising {scope['owner_kind']} {scope['owner_id']} requires its current "
+                       "maintenance scope. Ask the responsible executive for that scope or pass "
+                       "the correction to its maintainer.")
+            if scope["owner_kind"] == "evidence":
+                message += " A distinct finding can be preserved as new Evidence with its own identity."
+            _fail("mission_scientific_permission_denied", message)
     return facts
 
 

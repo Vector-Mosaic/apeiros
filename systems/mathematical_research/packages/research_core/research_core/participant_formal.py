@@ -210,6 +210,17 @@ def validate_formal_commit(state: Any, authority: Mapping[str, Any], command: st
         raise ValueError("formal effect changes the exact assigned target or Context")
 
 
+def _require_undecided_case_or_original_grant(decision, reviews, grant_id):
+    if decision is None:
+        return
+    if grant_id == decision.admitter.grant_id or any(grant_id == item.reviewer.grant_id for item in reviews):
+        return
+    evidence = decision.evidence
+    _fail("participant_formal_case_decided",
+          f"The frozen Case already has a {decision.disposition} Decision. "
+          f"Read evidence:{evidence.evidence_id}@{evidence.revision} for the exact judgment.")
+
+
 def _target_content(service: Any, scope: Mapping[str, Any], *, permit_triaged: bool, grant_id: str | None = None) -> Mapping[str, Any]:
     target = scope["target"]
     context = scope["context"]
@@ -234,12 +245,11 @@ def _target_content(service: Any, scope: Mapping[str, Any], *, permit_triaged: b
                 "triage": triage, "candidate": candidate}
     case_ref = AdmissionEvidenceRef(target["identity"], target["revision"], target["payload_sha256"])
     if case_ref.evidence_id.startswith(INTERMEDIATE_CASE_PREFIX):
-        case = service._store.read_intermediate_case(case_ref)
+        case, reviews, decision = service._store.read_intermediate_adjudication(case_ref)
         candidate = read_intermediate_candidate(service, case.candidate_ref)
         contributors = (*case.contributors, case.opened_by)
         prohibited = {item["native_thread_id"] for item in contributors}
         prohibited_participants = {item["participant_id"] for item in contributors if item["participant_id"] is not None}
-        reviews = service._store.read_intermediate_case_reviews(case_ref)
     else:
         case = service._store.read_complete_claim_admission_case(case_ref)
         triage, candidate = service._candidate_a1_selection_for_ref(
@@ -255,13 +265,14 @@ def _target_content(service: Any, scope: Mapping[str, Any], *, permit_triaged: b
             identity = triage.triage_record.get("subject", {}).get("reviewer", {}).get("participant_binding", {})
             if isinstance(identity.get("participant_id"), str):
                 prohibited_participants.add(identity["participant_id"])
-        reviews = service._store.read_admission_case_reviews(case_ref)
+        reviews, decision = service._store.read_complete_case_judgments(case_ref)
     if case.candidate_ref.mission_id != service._mission_id or case.project_id != service.project_id:
         _fail("participant_formal_case_mismatch", "Formal Case belongs to another Mission.")
     candidate_ref = {"candidate_id": case.candidate_ref.candidate_id, "revision": case.candidate_ref.revision,
                      "payload_sha256": case.candidate_ref.digest_sha256}
     if any(item.candidate_ref != case.candidate_ref for item in reviews):
         _fail("participant_formal_review_mismatch", "The relied Review differs from the exact Case.")
+    _require_undecided_case_or_original_grant(decision, reviews, grant_id)
     review_ref = None
     if scope["role"] == "admitter":
         if not reviews:

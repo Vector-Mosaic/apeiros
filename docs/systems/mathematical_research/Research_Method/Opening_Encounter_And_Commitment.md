@@ -15,8 +15,9 @@ owns what is inherited and how continuing research preserves it;
 mathematical situations.
 
 The purpose is a sustained effort toward a correct, independently checkable
-resolution of RH. The appropriate preparation can therefore be much deeper than
-would be useful for an ordinary agent task. Its value still depends on the
+resolution of the conjecture selected for this Mission. The appropriate
+preparation can be much deeper than would be useful for an ordinary agent
+task. Its value still depends on the
 mathematical command, recognition and judgment it supports. Neither quick
 dispatch nor complete preparation is the governing objective. A prolonged
 opening can be warranted; a shorter one can preserve the needed capabilities
@@ -219,9 +220,9 @@ Credible entry purposes need not predict the discovery. An executive may study
 what a construction can do beyond its original use, compare what related
 representations preserve or conceal, or investigate whether restrictions across
 several routes arise from the problem, a shared method or distinct local
-choices. Such questions can originate from RH as a whole rather than the
-current route. They can question the organization of the problem, develop an
-immature formulation or seek a consequential question not expressed by the task
+choices. The statement of the conjecture itself can suggest questions absent
+from the current route. They can question the organization of the problem,
+develop an immature formulation or seek a consequential question not expressed by the task
 structure. This preserves both adaptive decomposition and sustained global
 reasoning; expansion is not only a search for components of the selected
 obligation.
@@ -326,9 +327,9 @@ Positive grounds can be an available construction, suggestive relationship,
 consequential tension, understood obstruction, promising representation or
 developing idea making contact with the target. That contact may itself need
 investigation. Similar losses in several arguments can warrant asking whether
-they reflect a shared limitation without already knowing a common explanation
-or route to RH. Their resemblance must have mathematical substance beyond
-terminology. Neither a complete theory of success nor a mature proof
+they reflect a shared limitation before anyone knows a common explanation or
+how to turn it into a proof. Their resemblance must have mathematical
+substance beyond terminology. Neither a complete theory of success nor a mature proof
 architecture is necessary to pursue such work.
 
 ### Understanding the consumer can change a commitment before solving it
@@ -367,7 +368,7 @@ from which to choose, not only an execution check on an already chosen task.
 
 This does not require proving global optimality. Several investigations can be
 defensible without precise probabilities or a total ranking. The executive
-cannot enumerate all approaches to RH or foresee every use of accumulated
+cannot enumerate all approaches to the problem or foresee every use of accumulated
 mathematics. Unknown alternatives beyond present understanding remain a normal
 condition of difficult research. Ignoring a serious known alternative or
 consequential retained result because the plan already names a next step is a

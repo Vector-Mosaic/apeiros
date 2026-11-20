@@ -45,18 +45,13 @@ def review_stage_in_snapshot(store, mission_id, binding):
                 if case.candidate_ref != candidate_ref:
                     raise WorkspaceIntegrityError("Admission Case differs from its exact Candidate A1")
                 stage = "awaiting_admission_review"
-                reviews = store.read_admission_case_reviews(case_ref)
+                reviews, decision = store.read_complete_case_judgments(case_ref)
                 if reviews:
                     review = reviews[-1]
                     if review.candidate_ref != candidate_ref or review.case_ref != case_ref:
                         raise WorkspaceIntegrityError("Admission Review differs from the Candidate or Case")
                     stage = "awaiting_admission_decision"
-                    ref = _evidence_head(connection, admission_decision_evidence_id(case_ref, review.ref))
-                    if ref is not None:
-                        decision = store.read_complete_claim_admission_decision(ref)
-                        if (decision.candidate_ref != candidate_ref or decision.case_ref != case_ref or
-                                decision.review_ref != review.ref):
-                            raise WorkspaceIntegrityError("Admission Decision differs from the Candidate, Case or Review")
+                    if decision is not None:
                         stage = "awaiting_external_canonical_rebind"
     if binding.hold_lifecycle == "open":
         if (binding.triage_disposition not in (None, "admission_ready")
@@ -99,12 +94,19 @@ def _stage_assignments(store, mission_id, target, roles, prior_reviewer, organiz
             participant = holder["document"]
             if participant["assignment_id"] != row["record_id"] or participant["role"] != role:
                 raise WorkspaceIntegrityError("Formal assignment and its current holder disagree")
-            if prior_reviewer and role == "admission_reviewer" and (
-                prior_reviewer.thread_id == participant["native_thread_id"] or
-                (prior_reviewer.participant_binding and
-                 prior_reviewer.participant_binding["participant_id"] == holder_id)
-            ):
-                continue
+            if prior_reviewer and role == "admission_reviewer":
+                original = prior_reviewer.participant_binding
+                same_reviewer = (prior_reviewer.thread_id == participant["native_thread_id"]
+                                 or (original and original["participant_id"] == holder_id))
+                if same_reviewer:
+                    # The completed original Review alone is not ongoing correction work.
+                    # Role1 can explicitly renew the same holder's assignment on that Case.
+                    renewed = original and assignment["lifecycle"] == "active" and (
+                        original["assignment_id"] != row["record_id"]
+                        or original["assignment_revision"] != assigned["revision"]
+                        or original["execution_id"] != participant["execution_id"])
+                    if not renewed:
+                        continue
             launch = state.read("launch", participant["launch_id"])
             if launch["document"]["participant_id"] != holder_id:
                 raise WorkspaceIntegrityError("Formal holder and its current launch disagree")

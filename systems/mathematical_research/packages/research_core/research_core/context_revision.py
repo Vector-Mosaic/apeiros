@@ -263,7 +263,8 @@ def _validate_scientific_context_document(document: Mapping[str, Any]) -> None:
     for value in _require_mapping_sequence(document["exposed_treatments"], "exposed_treatments"):
         key = _exposure_key(value)
         if key[0] == document["context_id"]:
-            raise ValueError("root-local treatments cannot be explicitly self-selected")
+            raise ValueError("this Context already includes its local treatments; remove the self-selection "
+                             "from exposed_treatments or exposure_add and keep the local treatment")
         if key in seen:
             raise ValueError("exposed_treatments must not repeat a selection")
         seen.add(key)

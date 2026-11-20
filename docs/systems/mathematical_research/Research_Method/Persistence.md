@@ -1,12 +1,12 @@
 # Warranted persistence and repetition
 
-This chapter develops the persistence requirement of the [RH research
+This chapter develops the persistence requirement of the [research
 method](../Research_Method.md) under the system's
 [Architecture](../Architecture.md). The Mission must be capable of sustained
 engagement with difficult mathematics, including work whose significance is
 delayed and whose route is not known in advance. It must also remain responsive
 to what the work actually reveals about its grounds, possibilities and
-consequences. The importance of RH, the amount already invested, and the fact
+consequences. The importance of the selected problem, the amount already invested, and the fact
 that a target remains unresolved do not by themselves justify continuing a
 particular approach.
 
@@ -64,10 +64,10 @@ how it will succeed is not required.
 The relevant unit of judgment may be the developing investigation, rather than
 each small action considered in isolation. That does not entitle every extended
 undertaking to completion. It preserves the possibility of sustained
-development without making duration a virtue. RH's difficulty makes this
+development without making duration a virtue. The difficulty of the problem makes this
 distinction consequential: a method limited to work whose value can be
 demonstrated at short intervals would exclude important forms of research, but
-the difficulty of RH grants no investigation an indefinite claim on attention.
+each investigation still needs grounds for further attention.
 
 ### Enduring grounds remain answerable to what happens
 
@@ -294,7 +294,7 @@ that further question.
 Here the resulting investigation disproves the hoped-for uniform convergence.
 That is not success on the original target, but it is a decisive improvement
 in understanding. The example clarifies the distinction; it does not suggest
-that identifying analogous issues in RH work will be easy.
+that identifying analogous issues in frontier research will be easy.
 
 ## Claims of development need their actual content
 
@@ -590,7 +590,7 @@ Revision is not compulsory. If the undertaking remains sound and worth
 developing, changing it simply to demonstrate adaptability can destroy useful
 continuity. Continuing the same approach is not inherently more serious;
 changing it is not inherently more adaptive. What should endure is the
-commitment to worthwhile mathematical inquiry toward RH, not necessarily the
+commitment to worthwhile mathematical inquiry toward the Mission's goal, not necessarily the
 current task list or proof organization.
 
 Stopping, deferring and rejecting also differ. Work may be deferred because
@@ -721,7 +721,7 @@ sustained process accumulates usable mathematical understanding or capability.
 
 The process can make reasonable choices and fail to obtain the intended
 benefits. It can preserve extensive material without making later work stronger,
-or produce genuine mathematics whose connection to the RH research position
+or produce genuine mathematics whose connection to the selected problem
 remains weak. Those outcomes must be recognizable without retrospectively
 declaring every underlying choice irrational.
 
@@ -770,7 +770,7 @@ truth. Continuity can be responsive, and reorganization need not be progress.
 The Mission must be capable of sustaining difficult work whose usefulness may
 emerge slowly, while remaining able to recognize when further effort lacks
 adequate grounds. Claims that this research method is succeeding must rest on
-usable cumulative mathematical capability toward RH—not duration, defensible
-effort alone, organizational activity or a guaranteed achievement at each local
-boundary. Such capability is not itself a resolution of RH or a change in the
-Mission's ultimate proof-or-disproof objective.
+what later research can do because of earlier work on the problem. Duration,
+defensible effort and organizational activity alone cannot establish that gain,
+and a gain need not follow from each attempt. The Mission's ultimate objective
+remains a correct proof or disproof of its selected conjecture.

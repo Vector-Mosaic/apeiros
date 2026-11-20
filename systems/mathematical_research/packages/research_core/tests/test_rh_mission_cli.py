@@ -291,7 +291,12 @@ class RhMissionCliTests(unittest.TestCase):
                 "capabilities",
                 "owner-genesis",
                 "owner-migrate-model-policy",
+                "owner-transition-model-policy",
+                "owner-transition-scientific-purpose",
                 "owner-bind-scientific-context",
+                "owner-initialize-scientific-context",
+                "owner-revise-scientific-context",
+                "owner-maintain-owner-content-storage",
                 "owner-reauthorize-mission",
                 "owner-prepare-dot6-backup",
                 "owner-upgrade-dot6-status",
@@ -301,9 +306,16 @@ class RhMissionCliTests(unittest.TestCase):
                 "owner-create-asr0a-backup",
                 "owner-inspect-asr0a-backup",
                 "owner-finalize-asr0a-source",
+                "owner-prepare-asr0a-export",
+                "owner-accept-asr0a-receiver",
+                "owner-finalize-asr0a-export",
+                "owner-preempt-asr0a-claim",
                 "owner-prepare-store-root6-prerequisites",
+                "owner-inspect-prepared-target",
                 "owner-prepare-store-root6-transition",
                 "owner-open-store-root6-runtime",
+                "owner-prepare-stopped-schema13-transition",
+                "owner-transition-stopped-schema13",
                 "owner-recover-checkpoint-source",
                 "host-bridge",
                 "orient",
@@ -325,6 +337,17 @@ class RhMissionCliTests(unittest.TestCase):
         self.assertEqual(
             payload["host_bridge"]["actions"],
             {
+                **{
+                    action: {"owner_method": action} for action in (
+                        "prepare_recovery_source", "read_recovery_source", "reconcile_recovery_source",
+                        "issue_participant_formal_grant", "execute_participant_formal",
+                        "open_participant_admission_case", "admit_participant_runtime", "read_organization",
+                        "execute_organization_operation", "participant_orientation", "original_participant_operation",
+                        "execute_participant_semantic_operation", "execute_participant_research_read",
+                        "capture_participant_material_observation", "validate_semantic_request",
+                    )
+                },
+                "execute_participant_formal_attempt": {"owner_method": "formal_attempt_runtime"},
                 "authorize_executive_epoch": {
                     "owner_method": "authorize_executive_epoch_from_owner"
                 },

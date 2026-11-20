@@ -1,5 +1,5 @@
 import type { ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
-import { RH_PROJECT_ID, scientificProject } from './scientific-project.js'
+import { BSD_PROJECT_ID, RH_PROJECT_ID, scientificProject } from './scientific-project.js'
 import type { MissionHostConfig } from './config.js'
 import { participantRuntimeHelperAuthorityText, participantRuntimeAssignmentText } from './participant-runtime-policy.js'
 
@@ -22,13 +22,27 @@ function instructionsBeforeModelPolicy(instructions: string): string {
     ? instructions.slice(0, boundary) : instructions
 }
 
+// Native thread/resume keeps the dynamic tools from thread/start, including their
+// descriptions. The original BSD release advertised an RH-specific obligation
+// inside the read selector. Correct the existing families when they are resumed;
+// new families already see the selected project's current schema.
+function retainedReaderCorrection(request: ManagedParticipantRequest, projectId: string): string[] {
+  if (projectId !== BSD_PROJECT_ID) return []
+  const reader = request.dynamicTools?.find(tool => tool.name === 'rh_mission_research_read')
+  if (!reader || !JSON.stringify(reader.inputSchema).includes('Read canonical:obligations/obligation.stieltjes for its proof requirements')) return []
+  return [
+    'Your original reader tool still names a Stieltjes obligation under ids. That obligation belongs to another project. For the current BSD rank conjecture, use rh_mission_research_read with {"mode":"retrieve","selection":{"mode":"read","purpose":"Read the current BSD rank statement","ids":["canonical:claims/claim.BSD-RANK"]}}. Use canonical_items to find separately reviewed intermediate claims.',
+  ]
+}
+
 /** Derive native continuation instructions without changing the retained opening. */
 export function effectiveParticipantModelRequest(
   original: ManagedParticipantRequest,
   policy: ParticipantModelPolicy,
   assignmentInstructions?: string,
 ): ManagedParticipantRequest {
-  const { shortName } = scientificProject(policy.projectId ?? RH_PROJECT_ID)
+  const projectId = policy.projectId ?? RH_PROJECT_ID
+  const { shortName } = scientificProject(projectId)
   const helperReasoningEffort = policy.helperReasoningEffort ?? policy.reasoningEffort
   for (const value of [policy.expectedModelProvider, policy.expectedModel, policy.reasoningEffort, helperReasoningEffort]) {
     if (typeof value !== 'string' || value.length === 0 || value.trim() !== value) {
@@ -40,6 +54,7 @@ export function effectiveParticipantModelRequest(
     JSON.stringify({ provider: policy.expectedModelProvider, model: policy.expectedModel,
       reasoning_effort: policy.reasoningEffort, helper_reasoning_effort: helperReasoningEffort }),
     `The reasoning_effort applies to this independently hosted ${shortName} participant. The helper_reasoning_effort applies to its organic native subagents. Continuing research delegates are independently hosted participants, not organic helpers; they retain their own assignments and the participant reasoning setting.`,
+    ...retainedReaderCorrection(original, projectId),
     participantRuntimeHelperAuthorityText(original.allowInternalHelpers !== false, policy.projectId),
     ...(assignmentInstructions ? [participantRuntimeAssignmentText(assignmentInstructions, policy.projectId)] : []),
     'This current policy was checked against the current Mission revision and this Host release before runtime admission. It governs this continuation; earlier statements that the model is unchanged describe the earlier opening and do not override this current selection.',

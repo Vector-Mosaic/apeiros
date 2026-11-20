@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
+import { BSD_PROJECT_ID } from './scientific-project.js'
 import { effectiveParticipantModelRequest, type ParticipantModelPolicy } from './participant-model-policy.js'
 
 const POLICY: ParticipantModelPolicy = {
@@ -117,4 +118,18 @@ test('empty or padded policy fields cannot manufacture a current selection', () 
         /exact nonempty selections/)
     }
   }
+})
+
+test('only an earlier BSD reader receives the corrected current target handle on resume', () => {
+  const oldReader = { type: 'function' as const, name: 'rh_mission_research_read', description: 'Read scientific records.',
+    inputSchema: { items: { description: 'Read canonical:obligations/obligation.stieltjes for its proof requirements at the selected cut.' } } }
+  const old = { ...originalRequest(), dynamicTools: [oldReader] }
+  const policy = { ...POLICY, projectId: BSD_PROJECT_ID }
+  const corrected = effectiveParticipantModelRequest(old, policy)
+  assert.strictEqual(corrected.dynamicTools, old.dynamicTools)
+  assert.match(corrected.developerInstructions, /Your original reader tool still names a Stieltjes obligation/)
+  assert.match(corrected.developerInstructions, /"ids":\["canonical:claims\/claim\.BSD-RANK"\]/)
+  assert.deepEqual(effectiveParticipantModelRequest(corrected, policy), corrected)
+  assert.doesNotMatch(effectiveParticipantModelRequest(old, POLICY).developerInstructions, /Your original reader/)
+  assert.doesNotMatch(effectiveParticipantModelRequest(originalRequest(), policy).developerInstructions, /Your original reader/)
 })

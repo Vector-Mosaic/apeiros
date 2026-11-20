@@ -5,7 +5,7 @@
 This chapter develops the scientific organization selected in
 [Mission Organization](../Mission_Organization.md), within the existing
 [Architecture](../Architecture.md). It explains what remains integrated across
-the RH undertaking, why some work warrants distinct continuing investigative
+the selected mathematical undertaking, why some work warrants distinct continuing investigative
 responsibility, and how that work can change identity without losing useful
 mathematics. [Vocabulary](../Vocabulary.md) owns shared term meanings. The
 [research method](../Research_Method.md) supplies the complementary accounts of
@@ -19,14 +19,14 @@ choose staffing, model policy, resource allocation or runtime representation.
 
 ## An integrated mathematical undertaking
 
-The Mission is one continuing attempt to understand and resolve RH. Its
+The Mission is one continuing attempt to understand and resolve its selected conjecture. Its
 investigations are revisable ways of improving that attempt's mathematical
 position. The objective remains a correct, independently checkable resolution;
 a construction, representation, proof program or investigation is a way of
 pursuing it. Investment in an approach does not make that approach part of the
 objective or create an independent reason for its continuation.
 
-The selected organization places sustained RH-wide mathematical responsibility
+The selected organization places sustained Mission-wide mathematical responsibility
 with one Role1 and substantial continuing investigative responsibility with a
 variable set of investigation executives. This separation protects both the
 overall perspective and the depth from which consequential discoveries can
@@ -61,7 +61,7 @@ It includes understanding of:
   supply, conjecture or introduce through their particular methods;
 - how findings may supply ingredients, expose incompatibility, remove demands
   or create relationships that remain to be investigated;
-- why work currently warrants attention in relation to RH and the wider
+- why work currently warrants attention in relation to the target and the wider
   position, including uncertainty about its eventual contribution; and
 - how corrections, stronger results and changed relationships affect reliance
   and choices beyond the investigation that produced them.
@@ -216,7 +216,7 @@ Distinct investigation does not require logical self-sufficiency. It can have on
 important consumer, depend on another result or share substantial ground. It need
 not remain equally worthwhile if every surrounding route disappears. Studying a
 construction family for a property needed by one possible route can be valuable
-conditional work without constituting a separate route to RH. Organization does
+conditional work without constituting a separate route to the target. Organization does
 not erase dependence or upgrade conditional significance.
 
 Nor must every relationship be settled before work separates; understanding an
@@ -236,7 +236,7 @@ independent inquiry may not be the current priority. A subsidiary question may b
 more consequential than an entire separate investigation.
 
 Organizational level is not a ranking of mathematical importance, intelligence,
-difficulty, truth or proximity to RH. An available executive does not manufacture
+difficulty, truth or proximity to a proof or disproof. An available executive does not manufacture
 a scientific unit; an existing arrangement does not justify flattening one that
 deserves independent attention.
 
@@ -274,7 +274,7 @@ investigation. Discovering that a weaker estimate suffices can replace a
 subsidiary obligation without changing the larger inquiry. Freezing the initial
 formulation would prevent the mathematics from improving the question.
 
-But general relevance to RH cannot explain the identity of every descendant
+But general relevance to the conjecture cannot explain the identity of every descendant
 inquiry. That purpose belongs to the whole Mission. One investigation does not
 acquire indefinite ownership of all later possibilities merely because they
 originated in its work. The current inquiry must remain intelligible as a

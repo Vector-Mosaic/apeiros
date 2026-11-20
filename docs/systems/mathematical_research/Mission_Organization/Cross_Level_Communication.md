@@ -21,7 +21,7 @@ owns the grounds for Role1's understanding; the
 [authority account](Authority_And_Investigative_Autonomy.md) owns the relationship
 between Mission-wide decisions and investigative autonomy.
 [Sustained attention](Sustained_Attention.md) explains how deep involvement
-remains compatible with RH-wide work. This chapter applies those meanings to
+remains compatible with Mission-wide work. This chapter applies those meanings to
 communication. It specifies the selected scientific target, not a claim of
 complete current tooling, and does not silently select message schemas,
 interruption powers or new record-changing permissions.
@@ -121,7 +121,7 @@ different intermediate construction while remaining faithful to its purpose.
 These are normal uses of investigative judgment, not reasons to request new
 permission at every step.
 
-At the same time, mathematical interest or possible eventual relevance to RH
+At the same time, mathematical interest or possible eventual relevance to the target
 does not make every continuation part of every assignment. That would erase
 the distinction between an investigation's purpose and the Mission's goal.
 The question is whether the development advances or responsibly revises the

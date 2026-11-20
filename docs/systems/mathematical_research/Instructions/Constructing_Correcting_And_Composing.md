@@ -26,7 +26,16 @@ If your work purports to prove or disprove the Mission’s selected conjecture, 
 
 ## Compose by interfaces, not resemblance
 
-For example, in the RH project, for the canonical xi-derived moments, a source argument establishing every
+For the BSD rank conjecture, consider a descent that proves algebraic rank
+at most two on a family of curves. If a separate argument constructs two
+independent rational points, the algebraic rank is exactly two on the curves
+covered by both arguments. A proof of analytic rank two on the same curves
+would establish the conjecture there. Check the curve models, the precise
+subfamily and any exceptional primes before joining the arguments. The
+[BSD charter](../../../../systems/mathematical_research/projects/birch_swinnerton_dyer/README.md)
+gives the full quantifier.
+
+In the RH project, for the canonical xi-derived moments, a source argument establishing every
 finite quadratic form in one fixed Hankel ladder warrants review for its full
 RH reach. To check the shifted normalization in Conrey §11, take
 `Y(z)=xi(1/2)h(-z)`. The coefficients of `-Y'/Y` are `s_{n+1}=m_n`,

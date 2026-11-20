@@ -10,7 +10,7 @@ Role1 changes while investigations continue, and an investigation executive
 changes while Role1 and the surrounding Mission continue.
 
 The mathematical statements are schematic. They are not claims about an actual
-RH proof, prescribed research routes, a fixed number of investigations, or a
+proof of the target, prescribed research routes, a fixed number of investigations, or a
 resource allocation. They expose what the organization must preserve when a
 finding changes the position during succession. These are target requirements;
 [Status](../Status.md) and the applying execution owners distinguish current
@@ -31,7 +31,7 @@ establish their required combination. The work is organized as follows:
 
 | Participant | Continuing responsibility |
 |---|---|
-| Role1 | Examine how the route fits the wider attempt at RH, its relationship to another possible approach, and whether apparent obstacles are fundamental or particular to the construction. |
+| Role1 | Examine how the route fits the wider attempt to resolve the conjecture, its relationship to another possible approach, and whether apparent obstacles are fundamental or particular to the construction. |
 | Executive A | Develop constructions and transformations that could supply \(P\) and \(Q\) together. |
 | A's researchers and helpers | Examine preservation of \(P\) by a proposed transformation and a condition \(G\) that may be needed for its application, under their actual assigned supervision. |
 | Executive B | Develop the consumer argument while examining exactly how much of \(Q\) that argument requires. |
@@ -52,7 +52,7 @@ The successor needs to understand the common-object requirement, the unresolved
 preservation properties of the transformation, the uncertain role and difficulty
 of \(G\), and B's possibility of weakening the demanded \(Q\). It also needs
 Role1's unfinished wider question: whether this route supplies useful access
-toward RH and how it compares or combines with other possibilities.
+toward a resolution and how it compares or combines with other possibilities.
 
 This last subject is part of the responsibility being transferred. Recovering
 investigation statuses alone would leave Role1's own mathematics behind. The
@@ -175,7 +175,7 @@ every proof beneath A and B before making any judgment. The required depth
 follows the decision while retaining enough breadth to recognize what reports
 have not selected for attention.
 
-For the RH objective, the important possibility is a changed ability to attempt
+For the wider objective, the important possibility is a changed ability to attempt
 something previously inaccessible. Role1 must be able to develop that possibility,
 including uses outside the original assignment. It must also remain able to
 conclude that a sound connection does not yet justify greater commitment.
@@ -262,7 +262,7 @@ must remain unambiguous while the executives retain their autonomy. Incoming
 results must remain attributable and accessible and must reach affected
 reasoning across the transition.
 
-The successor inherits both the active organization and unfinished RH-wide
+The successor inherits both the active organization and unfinished Mission-wide
 mathematics. It develops command while the position changes, makes adequately
 grounded decisions without exhaustive reconstruction, and preserves real
 uncertainty. These scientific effects govern the hosting and transition design;
@@ -282,7 +282,7 @@ open. One researcher, with active helpers, examines \(G(x_0)\). Another develops
 the preservation argument and asks whether a weaker condition could suffice.
 B already has a valid restricted use of A's theorem and is exploring a broader
 application needing further support. Role1 considers the route within the wider
-RH attempt without declaring the broader application available or the route
+research effort without declaring the broader application available or the route
 permanently preferred.
 
 ### Recovering A's actual investigative purpose
@@ -717,7 +717,7 @@ support differ.
 
 | Question | Role1 succession | Investigation-executive succession |
 |---|---|---|
-| What changes hands? | RH-wide strategy, integration and wider commitments. | Development and leadership of a particular inquiry. |
+| What changes hands? | Mission-wide strategy, integration and wider commitments. | Development and leadership of a particular inquiry. |
 | What remains directed elsewhere? | Investigations and their subordinate work. | Role1, other investigations and warranted subsidiary work in the affected inquiry. |
 | What understanding is needed? | The larger position, relationships, commitments and unfinished global reasoning. | The inquiry's mathematics, questions, active work, external uses and wider commitments. |
 | What higher support remains? | No additional strategic apex follows from succession. | Role1 retains its wider authority and can provide bounded support. |
@@ -762,7 +762,7 @@ prevent continuation. Useful partial work, actual outcomes and remaining
 uncertainty retain their appropriate recovery. Missing replies never become
 permission to replay uncertain effects.
 
-For RH, the point is to accumulate depth and global understanding beyond any one
+Across successions, the aim is to accumulate depth and global understanding beyond any one
 context's lifetime: retain a difficult local argument, a new connection and an
 unfinished overall question while the agents developing them change. Succession
 does not freeze scientific direction or require visible reorganization. It

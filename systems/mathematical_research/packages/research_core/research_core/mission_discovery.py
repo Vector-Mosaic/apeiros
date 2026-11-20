@@ -116,29 +116,10 @@ def _external_library_request(payload: Mapping[str, Any], *, source_read: bool =
     if operation == "status":
         return result
     records = result["items"] if operation == "search" else [result]
-    checked_targets = {}
     for lead in records:
         for entry in (lead, *lead.get("work_matches", [])):
             if entry.get("source", {}).get("corpus") != "external" or "occurrences" in entry:
                 raise WorkspaceIntegrityError("shared library returned a hit outside its external selection")
-            # A bibliographic notice belongs to its external source. Its derived
-            # resolution can point anywhere in the underlying multi-Mission index.
-            for notice in entry.get("known_notices", []):
-                resolution = notice.pop("target_resolution", None)
-                if not isinstance(resolution, dict) or resolution.get("state") != "indexed":
-                    continue
-                followup = resolution.get("read", {})
-                handle = followup.get("handle")
-                if not isinstance(handle, str):
-                    continue
-                key = (handle, result["index_id"], resolution.get("observed_generation"))
-                if key not in checked_targets:
-                    target = _request({"operation": "read", "handle": handle, "index_id": key[1],
-                                       "snapshot": key[2]}, source_read=True, shared_library=True)
-                    checked_targets[key] = (target.get("source", {}).get("source_id")
-                                            if target.get("source", {}).get("corpus") == "external" else None)
-                if checked_targets[key] and checked_targets[key] == notice.get("target_source_id"):
-                    notice["target_resolution"] = resolution
     return result
 
 
@@ -225,7 +206,7 @@ def _reader_links(item: dict[str, Any], purpose: str, *, shared_library: bool = 
         metadata = item.get("source", {}).get("metadata", {})
         if item.get("source", {}).get("corpus") == "internal" and metadata.get("canonical_record"):
             item["complete_record_read"] = {**selection(item["handle"]), "representation": "original_info"}
-        elif metadata.get("owner_handle"):
+        elif item.get("source", {}).get("corpus") == "internal" and metadata.get("owner_handle"):
             item["complete_record_read"] = {"mode": "read", "purpose": purpose, "ids": [metadata["owner_handle"]]}
     for context in item.get("owner_context_reads", []):
         if isinstance(context, dict) and isinstance(context.get("handle"), str):
@@ -233,7 +214,7 @@ def _reader_links(item: dict[str, Any], purpose: str, *, shared_library: bool = 
     for basis in item.get("match_basis", []):
         if not isinstance(basis, dict):
             continue
-        for field in ("retrieved_passages", "representations"):
+        for field in ("retrieved_passages", "representations", "scored_representations"):
             for representation in basis.get(field, []):
                 if isinstance(representation, dict) and isinstance(representation.get("handle"), str):
                     representation["read"] = selection(representation["handle"])
@@ -257,11 +238,39 @@ def _trust_class(source: Mapping[str, Any]) -> str:
     return "semantic_owner_projection" if metadata.get("owner_handle") else "untrusted_source_material"
 
 
+def _authorize_notice_targets(service: Any, item: dict[str, Any], *, cut: int, cache: dict,
+                              shared_library: bool) -> None:
+    """A relation on a visible source does not itself authorize the linked source."""
+    for notice in item.get("known_notices", []):
+        resolution = notice.get("target_resolution")
+        if not isinstance(resolution, dict) or resolution.get("state") != "indexed":
+            if shared_library:
+                notice.pop("target_resolution", None)
+            continue
+        handle = resolution.get("read", {}).get("handle")
+        index_id = resolution.get("observed_index_id") or item.get("index_id") or item.get("read", {}).get("index_id")
+        snapshot = resolution.get("observed_generation")
+        if not isinstance(handle, str) or not isinstance(index_id, str) or type(snapshot) is not int:
+            notice.pop("target_resolution")
+            continue
+        key = ("notice_target", shared_library, index_id, snapshot, handle)
+        if key not in cache:
+            target = _request({"operation": "read", "handle": handle, "index_id": index_id,
+                               "snapshot": snapshot}, source_read=True, shared_library=shared_library)
+            source = target.get("source", {})
+            visible = (target.get("status") == "ok" and (not shared_library or source.get("corpus") == "external")
+                       and _source_authorized(service, source, cut, canonical_cache=cache))
+            cache[key] = source.get("source_id") if visible else None
+        if not cache[key] or cache[key] != notice.get("target_source_id"):
+            notice.pop("target_resolution")
+
+
 def _qualify_source(service: Any, item: dict[str, Any], *, cut: int, purpose: str, cache: dict,
                     shared_library: bool = False) -> None:
     """Keep exact scientific bytes distinct from the standing of that revision at the selected cut."""
     source = item["source"]
     item["trust_class"] = _trust_class(source)
+    _authorize_notice_targets(service, item, cut=cut, cache=cache, shared_library=shared_library)
     _reader_links(item, purpose, shared_library=shared_library)
     item.pop("canonical_standing", None)
     item.pop("qualified_item_read", None)

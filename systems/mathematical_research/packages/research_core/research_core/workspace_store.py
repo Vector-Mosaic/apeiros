@@ -25782,7 +25782,7 @@ def _current_dependency_transaction_changes(
 ) -> tuple[tuple[str, Mapping[str, Any], Mapping[str, Any] | None], ...]:
     """Derive only dependency entries touched by one already-validated command."""
 
-    mission_ids = {
+    continuity_mission_ids = {
         str(item.values["mission_id"])
         for item in prepared_auxiliary
         if item.table
@@ -25818,7 +25818,8 @@ def _current_dependency_transaction_changes(
                     "Strategy write differs from the sole current Mission-wide "
                     "Strategy identity"
                 )
-            mission_ids.add(mission_id)
+            # Continuity describes Epoch events and checkpoints. A Strategy edit
+            # changes neither, including on a Mission with no legacy Epoch.
 
     for write, _payload, _revision, _values, _row_digest_value in (
         planned_revision_rows
@@ -25994,7 +25995,7 @@ def _current_dependency_transaction_changes(
                 )
             )
 
-    for mission_id in sorted(mission_ids):
+    for mission_id in sorted(continuity_mission_ids):
         continuity = _mission_continuity_state_after_transaction(
             connection,
             project_id=project_id,
@@ -37423,6 +37424,32 @@ class WorkspaceStore:
                 self._verify_current_boundary(connection)
             return _admission_case_reviews_from_connection(connection, case_ref, cas=EvidenceCAS(self.paths))
 
+    def read_complete_case_judgments(
+        self, case_ref: AdmissionEvidenceRef,
+    ) -> tuple[tuple[AdmissionReviewRecord, ...], AdmissionDecisionRecord | None]:
+        """Resolve the effective Review and its immutable Decision at the same Store cut."""
+        with self._connection(read_only=True) as connection:
+            if not connection.in_transaction:
+                connection.execute("BEGIN")
+            if int(self._metadata(connection)["root_digest_version"]) == 6:
+                self._verify_current_boundary(connection)
+            cas = EvidenceCAS(self.paths)
+            reviews = _admission_case_reviews_from_connection(connection, case_ref, cas=cas)
+            if not reviews:
+                return reviews, None
+            review = reviews[-1]
+            evidence = _admission_evidence_from_connection(
+                connection, evidence_id=admission_decision_evidence_id(case_ref, review.ref),
+                subtype=ADMISSION_DECISION_EVIDENCE_SUBTYPE, cas=cas,
+            )
+            if evidence is None:
+                return reviews, None
+            decision = admission_decision_from_evidence(evidence)
+            if (decision.case_ref != case_ref or decision.review_ref != review.ref
+                    or decision.candidate_ref != review.candidate_ref):
+                raise WorkspaceIntegrityError("Admission Decision differs from its exact Case or effective Review")
+            return reviews, decision
+
     def read_complete_claim_admission_review(
         self,
         review_ref: AdmissionEvidenceRef,
@@ -38329,10 +38356,25 @@ class WorkspaceStore:
             return read_record(connection, ref, IntermediateCase, cas=cas)
 
     def read_intermediate_case_reviews(self, case_ref: AdmissionEvidenceRef):
-        from .intermediate_admission_store_read import read_case_reviews
+        from .intermediate_admission_store_read import IntermediateCase, read_case_reviews, read_record
 
         with self._intermediate_read_snapshot() as (connection, cas):
-            return read_case_reviews(connection, case_ref, cas=cas)
+            case = read_record(connection, case_ref, IntermediateCase, cas=cas)
+            return read_case_reviews(connection, case, cas=cas)
+
+    def read_intermediate_adjudication(self, case_ref: AdmissionEvidenceRef):
+        from .intermediate_admission import IntermediateCase, IntermediateDecision, intermediate_decision_id
+        from .intermediate_admission_store_read import find_record, read_case_reviews, read_record
+
+        with self._intermediate_read_snapshot() as (connection, cas):
+            case = read_record(connection, case_ref, IntermediateCase, cas=cas)
+            reviews = read_case_reviews(connection, case, cas=cas)
+            decision = find_record(connection, intermediate_decision_id(case_ref), IntermediateDecision,
+                                   mission_id=case.mission_id, cas=cas)
+            if decision is not None and (not reviews or decision.case_ref != case_ref
+                    or decision.candidate_ref != case.candidate_ref or decision.review_ref != reviews[-1].ref):
+                raise WorkspaceIntegrityError("Intermediate Decision differs from its Case or effective Review")
+            return case, reviews, decision
 
     def read_intermediate_review(self, ref: AdmissionEvidenceRef):
         from .intermediate_admission_store_read import IntermediateReview, read_record

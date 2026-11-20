@@ -409,11 +409,11 @@ _SCIENTIFIC_EXPOSURE_CONTEXT_ID = {
     **_TEXT,
     "pattern": r"^(?!context:)",
     "description": (
-        "Bare Context identity, without a context: selector prefix. For example, "
-        "use context.rh.mission-wide.6 here, not context:context.rh.mission-wide.6. "
+        "Use the bare identity of the Context selected for exposure. For a read handle "
+        "context:context.family-methods@2, this field is context.family-methods. "
         "The neighboring updates[].context_id instead requires the prefixed selector."
     ),
-    "examples": ["mission-science", "context.rh.mission-wide.6"],
+    "examples": ["mission-science", "context.family-methods"],
 }
 _SCIENTIFIC_EXPOSURE = _closed({"context_id": _SCIENTIFIC_EXPOSURE_CONTEXT_ID, "treatment_id": _TEXT})
 _SCIENTIFIC_SOURCE = _closed({
@@ -456,12 +456,14 @@ def _scientific_updates_schema(*, paired: bool = False) -> dict[str, Any]:
         "schema_version": {"const": 3}, "kind": {"const": "first_class_context"},
         "project_id": _TEXT, "mission_id": _TEXT, "context_id": _TEXT,
         **_SCIENTIFIC_METADATA, "treatments": treatments,
-        "exposed_treatments": _array(_SCIENTIFIC_EXPOSURE),
+        "exposed_treatments": {**_array(_SCIENTIFIC_EXPOSURE),
+                               "description": "Select treatments from other Contexts. The root exposes its own treatments automatically."},
     })
     patch = _closed({
         "insert": treatments, "replace": treatments,
         "remove": _array(_closed({"treatment_id": _TEXT, "reason": _TEXT})),
-        "exposure_add": _array(_SCIENTIFIC_EXPOSURE),
+        "exposure_add": {**_array(_SCIENTIFIC_EXPOSURE),
+                         "description": "Expose a treatment from another Context. To add a root-local treatment, use insert alone."},
         "exposure_remove": _array(_closed({
             **_SCIENTIFIC_EXPOSURE["properties"], "reason": _TEXT,
         })),
@@ -894,7 +896,7 @@ _ROOT_RETRIEVAL_RECORD_ID = {
     "description": _RETRIEVAL_RECORD_ID["description"] + (
         " Read canonical:claims/<id> for the effective claim at the selected cut, "
         "@0 for its release seed, or @N for a specific published revision. "
-        "Read canonical:obligations/obligation.stieltjes for its proof requirements at the selected cut."
+        "For a declared obligation, use canonical:obligations/<obligation id> to read its proof requirements."
     ),
 }
 _ROOT_PAGE_INPUT = {"page_size": _HISTORICAL_PAGE_SIZE, "cursor": _HISTORICAL_CURSOR}
@@ -1078,8 +1080,8 @@ _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
             "subject": _TEXT,
             "question": _TEXT,
             "material": _array(_REF, nonempty=True),
-            "known_omissions": _TEXTS,
-            "restricted_uses": _TEXTS,
+            "known_omissions": {**_TEXTS, "description": "What this Context has yet to cover or establish."},
+            "restricted_uses": {**_TEXTS, "description": "Which conclusions or uses its material cannot support."},
             "restrictions": _TEXTS,
             "dependencies": _array(_DEPENDENCY),
             "independence": _nullable(_INDEPENDENCE),
@@ -1240,6 +1242,8 @@ _MODEL_INPUT_EXAMPLES: Mapping[str, Sequence[Mapping[str, Any]]] = {
                 "context_id": "context:shared-research-question",
                 "subject": "A shared mathematical question for two research branches.",
                 "question": "Which exact obstruction survives the current normalization?",
+                "known_omissions": ["The effect of a second normalization remains open."],
+                "restricted_uses": ["This obstruction applies only under the tested normalization."],
                 "material": [
                     {
                         "id": "evidence:current-obstruction",
@@ -2327,13 +2331,16 @@ _OPERATIONS = (
             "Record consequential Context relevance, limits, and dependencies. One "
             "question-shaped Context may ground several workers; exploratory work "
             "needs Context only if it becomes relied on. To edit an ordinary Context, supply "
-            "its observed base_revision, subject, question and complete material. Omitted "
+            "its observed base_revision, subject, question and complete material. Record gaps in "
+            "known_omissions and limits on conclusions in restricted_uses. Omitted "
             "qualification lists, independence, dependencies and advisory scope carry forward. "
             "Supply a list to replace it, including [] to clear it. On a stale edit, reread "
             "and reconcile. Scientific mode applies named "
             "create/patch updates against exact heads; unmentioned treatments survive. "
-            "Explicit exposure_required guarantees only those post-publication root/deeper "
-            "treatments. Exact source roles, selected Context treatments and qualifications "
+            "A treatment inserted into the root is immediately visible. Use exposure_add on the "
+            "root to expose a treatment held in a different Context. Use exposure_required to "
+            "assert which root or deeper treatments must be visible after the edit. "
+            "Exact source roles, selected Context treatments and qualifications "
             "remain distinct from Strategy selection and mathematical proof."
         ),
         "noncanonical_context_state",
@@ -2352,7 +2359,9 @@ _OPERATIONS = (
         INTERPRET_MATERIAL,
         "interpret-material",
         (
-            "Create attributable Evidence by interpreting preserved material within your assignment. One "
+            "Create attributable Evidence by interpreting preserved material within your assignment. "
+            "Revising an existing Evidence identity requires its maintenance scope. A distinct "
+            "finding can use a new Evidence identity and cite the earlier material. One "
             "Evidence meaning may cite several capture scopes; unrelied captures may "
             "remain pending without an annotation. Optional scientific_continuation with "
             "an exact expected Evidence head pairs only this Evidence, its authored "

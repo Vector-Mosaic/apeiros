@@ -37,9 +37,11 @@ argument and trace the effect of corrections to the conclusions that used it.
 
 ## Finding and checking sources
 
-Use the supplied shared research reader. Its `usage` describes the available
-selections. In `discover`, search the internal corpus for `claim.BSD-RANK`
-and follow the returned read for the complete target. For papers acquired for
+Use the supplied `rh_mission_research_read` tool. For the exact BSD target, call
+`{"mode":"retrieve","selection":{"mode":"read","purpose":"Check the BSD rank statement","ids":["canonical:claims/claim.BSD-RANK@0"]}}`.
+Other selections use the same `retrieve` envelope. Use `canonical_items` for
+independently admitted intermediate claims and `discover` for related internal
+research. For papers acquired for
 BSD, select the project index and `corpora: ["external"]`. To search the wider
 mathematical literature, set `collection: "shared-library"` on `discover`. Copy
 the returned `source_read` selection or continue the same query with its cursor.

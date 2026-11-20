@@ -30,10 +30,11 @@ extensive encounter can still fail to produce useful command. A successful
 opening can discover that the inherited account itself needs revision.
 
 The relevant standard is what can support sustained research toward a correct,
-independently checkable resolution of RH. An older proof feature or failure
-boundary can become important under a formulation not yet known. This can
-justify substantial inheritance and demanding examination. RH's difficulty
-does not establish that maximal exposure, exhaustive chronology or a short
+independently checkable resolution of the Mission's conjecture. An older proof
+feature or failure boundary can become important under a formulation not yet
+known. This can justify substantial inheritance and demanding examination.
+The difficulty of the conjecture does not establish that maximal exposure,
+exhaustive chronology or a short
 summary is the right arrangement by definition. The design must explain the
 mathematical contribution and the whole-process cost of its choices.
 
@@ -45,8 +46,8 @@ scientific Context, and necessary factual continuity. These are connected
 responsibilities, not four new documents, a fixed reading sequence or a new
 initialization form.
 
-Purpose includes the RH objective, essential definitions, proof standard,
-authority and actual conditions of the work. Strategy explains what is being
+Purpose includes the selected project's objective, essential definitions,
+proof standard, authority and actual conditions of the work. Strategy explains what is being
 pursued, its causal basis, serious alternatives, uncertainty and reconsideration
 conditions. Scientific Context makes the wider mathematical position usable
 independently of that allocation of attention. Factual continuity identifies
@@ -154,8 +155,8 @@ imply
 Uniform smallness is unnecessary for this consequence. Whether the estimate
 serves the intended argument still depends on its other requirements and on
 the two bounds applying to the same family and parameter choice. This elementary
-example illustrates a relationship that titles can conceal; it is not a claim
-about the difficulty or actual solution of RH.
+example illustrates a relationship between two estimates that their titles
+alone would conceal.
 
 The complete opening cases provide further discriminating uses. In the sound
 continuation case, the inherited account makes the integral estimate, derivative
@@ -190,10 +191,10 @@ selection. A dormant construction's unusual preservation property can deserve
 more explanation than a familiar active ingredient. The scientific reason is
 what understanding that property makes recognizable, rather than the fact that
 it belongs to an important old Branch. A credible reason for exposure need not
-establish that the property will eventually contribute to RH.
+establish that the property will eventually help resolve the conjecture.
 
 Several overlapping contributions can warrant exposure. Content may prevent
-the current method's requirement from appearing to be a requirement of RH. It
+the current method's requirement from appearing necessary for every proof. It
 may explain available capability or a relationship that reaches beyond an
 original use. It may qualify apparent availability through a narrowed theorem,
 unresolved compatibility or limit on an interpretation. It may make a

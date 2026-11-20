@@ -9,12 +9,12 @@ remain in [Vocabulary](../Vocabulary.md), and actual research, review and
 admission boundaries remain with the [Research Protocol](../Operations/Research_Protocol.md)
 and their owning instructions.
 
-The Mission pursues RH through sustained work whose useful consequences can
+The Mission pursues its selected conjecture through sustained work whose
+consequences can
 change what subsequent researchers understand, distinguish, construct, test,
 combine or establish. Adaptive decomposition and sustained global reasoning are
 two complementary possibilities within that method. Neither is the whole
-method, neither is intrinsically subordinate, and neither guarantees a route to
-an RH resolution.
+method, neither is intrinsically subordinate, and neither guarantees a resolution.
 
 ## The overall problem remains mathematical work
 
@@ -67,8 +67,9 @@ impossibility; a successful instance does not validate the entire mechanism.
 
 What a particular investigation establishes and what it implies for the larger
 problem are distinct questions. The second may be global even when the first
-is tightly bounded. Attaching “for RH” to a calculation does not supply the
-missing relationship. Equally, a result is not inconsequential merely because
+is tightly bounded. For example, an RH researcher who labels a calculation
+“for RH” still needs to show how it bears on that conjecture. Equally, a result
+is not inconsequential merely because
 the calculation that establishes it is small. The distinction is mathematical
 bearing, not small calculation versus broad discussion.
 
@@ -168,9 +169,8 @@ that definition: finding the relevant relationship can itself be the work.
 
 ### Shared representations: explanation versus application
 
-The following elementary example illustrates these distinctions; it is not an
-RH proposal. For three fixed real-valued quantities depending on an object or
-parameter \(z\), suppose the intended claim is
+Consider three fixed real-valued quantities depending on an object or
+parameter \(z\). Suppose the intended claim is
 
 \[
 D(z)=A(z)C(z)-B(z)^2\geq0
@@ -230,7 +230,7 @@ without giving new access in this problem. An incomplete intuition can suggest
 fruitful inquiry before supplying an assertible proposition. A false proposal
 can be examinable without its failure necessarily yielding useful learning.
 
-Internal coherence is not an established bridge to RH. Correctness in an
+A coherent argument can still lack a bridge to the selected target. Correctness in an
 auxiliary setting is not applicability. Explaining one feature does not settle
 an independent requirement. Conversely, partial content can matter without
 addressing the whole problem. Its reach must remain partial where the argument
@@ -325,7 +325,7 @@ each claim requires; this creates no dependency ledger after every thought.
 
 ### A proposal can expose its own limits
 
-For another elementary, non-RH illustration, suppose a larger argument needs
+For another elementary illustration, suppose a larger argument needs
 
 \[
 Q_t(u,v)=u^2+2tuv+v^2
@@ -454,7 +454,7 @@ describe what has been achieved, not prerequisites suppressing exploration.
 
 ### Exposing a usable operation
 
-For a simple non-RH example, take \(x_0>0\) and
+For a simple example, take \(x_0>0\) and
 
 \[
 x_{n+1}=\frac{x_n}{1+x_n}.
@@ -483,9 +483,9 @@ problem's difficulty.
 The scope matters: \(x_0=0\) gives a constant zero solution of the original
 recurrence, but the reciprocal is unavailable. That does not invalidate the
 positive-domain transformation or make the original problem meaningless. The
-additional case needs its own treatment. This example does not suggest that RH
-has an analogous simplifying substitution; it identifies the kind of positive
-gain meant by exposing usable structure instead of rearranging notation.
+additional case needs its own treatment. The gain here comes from the new
+operation the substitution permits. An analogous gain for the Mission’s
+conjecture would need its own argument.
 
 ### Preserve what the claim requires
 
@@ -542,8 +542,9 @@ preserved, whether the bridge is plausible, or whether the formulation would
 help even if the bridge existed. The boundary is the strength of the
 conclusions transported through it, not permission to investigate it.
 
-Preserving RH does not require every intermediate question or exploratory
-setting to be equivalent to RH. A restricted construction or different
+Intermediate investigations can concern stronger or weaker claims, or study an
+analogy whose relation to the conjecture is still unclear. A restricted
+construction or different
 question may be worth investigating with its relevance still unresolved. What
 cannot change silently is the claim that its answer settles the original
 target. Preserving the target is a mathematical relationship, not merely a
@@ -601,7 +602,8 @@ formulations can coexist because one supports construction, another estimates,
 another verification or compatibility analysis. Their relationships, rather
 than a requirement for one preferred language, permit movement between them.
 
-For RH, new access can be valuable even when reasoning remains long and
+New access to a difficult conjecture can be valuable even when reasoning remains
+long and
 demanding. A clearer obstruction can matter while making a route less
 promising. Shorter proofs, faster calculations and fewer steps are not the only
 gains, but greater abstraction or a more impressive story is not itself a gain
@@ -628,7 +630,7 @@ and reduce local work to execution, even when local mathematics shows that the
 piece is wrong, requirements are inseparable, or the larger argument has
 misunderstood what a construction can supply. The reverse hierarchy—local work
 produces results while global inquiry waits to combine enough of them—is also
-too restrictive. Global inquiry can directly investigate RH, established
+too restrictive. Global inquiry can directly investigate the conjecture, established
 mathematics, a new representation or something absent from the current
 decomposition.
 
@@ -736,7 +738,8 @@ attempt may fail without needing to disguise its outcome as useful learning.
 
 ### Consequential context is mathematical, not merely motivational
 
-Guidance contributes more than “important for RH.” A bound valid at each fixed
+Useful guidance identifies where and how a result would enter the argument. A
+bound valid at each fixed
 parameter can fail a use requiring control as that parameter varies. Separate
 constructions for different conditions may not supply one common construction.
 A constant may depend on one variable but not another because of the later
@@ -821,7 +824,7 @@ the aim. Accurate reliance remains open to consequential correction.
 
 A local finding can strengthen, constrain, redirect, or complete the wider
 argument. An established ingredient with a justified application should be
-available, not perpetually provisional because RH remains unresolved. It could
+available for use while the overall conjecture remains unresolved. It could
 be the final missing step of an otherwise sound argument; no rule caps local
 consequences at modest scale. Often it settles only part: an obstacle is removed
 while compatibility remains, a construction is available while use is
@@ -884,7 +887,7 @@ change the language in which the global question is usefully asked.
 
 ### From a local operation to a global structure
 
-An elementary example—not a proposed RH route—starts with replacing two real
+An elementary example starts with replacing two real
 numbers by their common mean:
 
 \[
@@ -1175,8 +1178,8 @@ inquiry can be well motivated and yield little. A mistaken proposal can leave
 useful mathematics. A sound reformulation may offer no immediate access. A
 failed argument can reveal a consequential limitation without a new route.
 Breadth, elegance, duration and coherence do not determine these outcomes.
-Neither is every local finding presumed part of a hidden path to RH, nor must
-sufficiently many pieces or reformulations eventually compose into a solution.
+Local findings can have value even if they never become part of a complete
+argument. Collecting more pieces or reformulations cannot guarantee a solution.
 
 An established conditional relationship is a usable mathematical resource at
 its conditional scope. For example, a proof of \(H\Rightarrow T\) can identify
@@ -1225,7 +1228,8 @@ and alternatives.
 Other boundaries are not tradeoffs. Strategic value does not compensate for an
 unsupported conclusion; elegance does not fill a missing implication; usefulness
 does not enlarge a result's domain; expenditure does not establish a conjecture;
-RH's difficulty does not change a proof's or counterexample's force. Conversely,
+the difficulty of the target does not change the force of a proof or
+counterexample. Conversely,
 generalized caution must not withhold the actual reach of established
 mathematics. Flexibility belongs to developing research, not to what its claims
 are warranted to say.

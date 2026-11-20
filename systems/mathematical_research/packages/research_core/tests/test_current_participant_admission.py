@@ -39,6 +39,15 @@ class CurrentParticipantAdmissionTests(unittest.TestCase):
         self.assertEqual(case.project_id, BSD.project_id)
         self.assertEqual(decision.canonical_result_binding["target"], BSD.selector)
         self.assertEqual(decision.canonical_result_binding["result"], "proved")
+        stage = fixture.interface.read_organization({"mode": "mission_execution"})["open_a1"][0]["stage"]
+        self.assertEqual(stage, "awaiting_external_canonical_rebind")
+        with self.assertRaises(MissionInterfaceError) as error:
+            fixture.assign("admitter", name="after-final-decision")
+        self.assertEqual(error.exception.code, "participant_formal_case_decided")
+        original = fixture.interface.original_participant_operation(fixture.operation_ids["decision"],
+            binding=fixture.actors["admitter"])
+        self.assertEqual(original["state"], "effects_recorded")
+
         for record in (case, review, decision):
             self.assertIn(BSD.truth_non_inference, record.non_inferences)
             self.assertNotIn(RH.truth_non_inference, record.non_inferences)
@@ -48,6 +57,34 @@ class CurrentParticipantAdmissionTests(unittest.TestCase):
         self.assertFalse(validate_candidate_revision_v5(document).ok)
         document["complete_target_claim"]["target"] = RH.selector
         self.assertTrue(validate_candidate_revision_v5(document).ok)
+
+    def test_explicit_correction_assignment_for_the_original_reviewer_is_visible(self):
+        from research_core.scientific_target import BSD
+
+        case = current_participant_admission_case_fixture(self, commissioning_project_id=BSD.project_id)
+        reviewer, grant = case.assign("admission_reviewer")
+        objection = {"exact_objection": "The claim omits the base field.", "affected_scope": "Which elliptic curves qualify.",
+                     "materiality_basis": "Rank depends on the base field."}
+        case.interface.execute_participant_formal({"mode": "submit", "disposition": "material_objection",
+            "review_finding": "Test objection about the base field.", "objections": [objection]},
+            grant=grant, binding=reviewer, operation_id="first.review")
+        def current_assignments():
+            progress = case.interface.read_organization({"mode": "mission_execution"})
+            return progress["open_a1"][0]["assignments"]
+        self.assertEqual(current_assignments(), [])
+        h = case.harness
+        assignment_id = grant["participant_binding"]["assignment_id"]
+        scope = {"role": "admission_reviewer", "target": {"kind": "evidence", "identity": case.case_ref.evidence_id,
+                 "revision": 1, "payload_sha256": case.case_ref.payload_sha256}, "context": case.context_ref}
+        h.apply("revise_assignment", {"assignment_id": assignment_id, **h.expected("assignment", assignment_id),
+            "instructions": "Check the stated base field against the recorded objection.",
+            "reason": "The original wording explicitly mentions rational curves.", "formal_scope": scope}, h.role1)
+        [active] = current_assignments()
+        self.assertEqual((active["assignment_id"], active["participant_id"]), (assignment_id, reviewer["participant_id"]))
+        fresh = case.interface.issue_participant_formal_grant({"participant_id": reviewer["participant_id"],
+            "assignment_revision": active["assignment_revision"]}, binding=h.role1)
+        self.assertIsNotNone(fresh["review_ref"])
+        self.assertNotEqual(fresh["grant_id"], grant["grant_id"])
 
     def test_corrected_review_retains_frozen_case_objections_and_requires_separate_admitter(self):
         case = current_participant_admission_case_fixture(self)

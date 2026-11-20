@@ -11,11 +11,11 @@ work together when a fresh executive continues a sound direction, discovers a
 different investigation, or recovers a position whose inherited description
 overstates what is known.
 
-All three cases are hypothetical auxiliary estimation problems. They are not
-claims about the live Mission, retained Mission results, or proposed reductions
-of RH. An actual investigation also needs its actual relationship to the
-surrounding research program and the RH objective. A neatly posed estimation
-problem does not supply that relationship by itself.
+All three cases use hypothetical auxiliary estimation problems to illustrate
+scientific decisions. In an actual Mission, locate the specific step in the
+larger argument that would use an estimate, or explain what investigating
+that possible connection could reveal. The examples themselves establish
+no reduction of a Mission's conjecture to these estimates.
 
 The cases are not three startup procedures. The executive does not know in
 advance which description fits its inheritance; discovering the character of
@@ -71,8 +71,8 @@ A scientifically useful inheritance exposes this relationship, the new
 representation, the scoped obstruction, and the alternative. It does more
 than tell the successor to continue improving the derivative bound. It also
 places the investigation within the wider Mission: why this program is being
-pursued, what remains incomplete in its connection to RH, and what other
-consequential resources or approaches remain available. A sound account
+pursued, what remains incomplete in its connection to the Mission's target,
+and what other consequential resources or approaches remain available. A sound account
 supplies a substantial starting position; it does not make every inherited
 interpretation or proposed next step automatically correct.
 
@@ -146,7 +146,7 @@ alternative is false or permanently inferior. It does not establish a rule
 that the more developed approach always wins: a less developed reformulation
 can deserve attention for a sound mathematical reason. Nor does the fact
 that this consumer requires a uniform norm make uniform control a requirement
-of every possible approach to RH.
+of every possible approach to the conjecture.
 
 The resulting commitment can be to continue the derivative investigation,
 aimed at control that actually serves the combined condition. Its grounds
@@ -593,9 +593,9 @@ selected in advance.
 
 The route may now look less complete. The opening has exposed a gap in the
 claimed justification and clarified what survives, what is unsupported and
-what the next investigation requires. That improves the basis for sound
-research; it does not automatically make RH more tractable, turn every
-correction into a breakthrough, or ensure that this route will survive.
+what the next investigation requires. A successor can now use the surviving
+estimates with their proper scope. Whether they lead to a viable route to the
+conjecture remains open.
 
 ## What the cases establish together
 

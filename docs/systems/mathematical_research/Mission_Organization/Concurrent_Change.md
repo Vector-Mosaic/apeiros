@@ -31,7 +31,7 @@ action before continuing to rely on what it undermined or superseded. Its
 reach can be narrow or extensive. It follows the consequence, not the fact
 that something changed somewhere.
 
-RH requires both substantial independent investigation and consequential
+The Mission needs both substantial independent investigation and consequential
 integration. Constant global synchronization can fragment difficult
 mathematics; disconnected inquiries can fail to make their findings useful
 together. Storing the same records or granting everyone access does not by
@@ -606,7 +606,7 @@ Learning that an active premise is unsupported differs from learning that a
 potentially better approach exists. Both can matter substantially, but their
 consequences are not identical.
 
-For RH, consequential new access deserves attention without letting novelty
+Consequential new access deserves attention without letting novelty
 continually fragment sustained work. A change of course needs its mathematical
 relationship to current work and wider possibility, not merely a newer result.
 
@@ -632,7 +632,7 @@ state the actual consequence.
 
 Repair can reveal a new question rather than restore the previous route.
 Understanding why constants cannot be controlled uniformly may expose a
-structure worth investigating. That can contribute to RH without vindicating
+structure worth investigating. That can advance another route toward the conjecture without vindicating
 the original application. But disagreement is not useful by definition; its
 value follows what examination establishes, clarifies or makes available.
 

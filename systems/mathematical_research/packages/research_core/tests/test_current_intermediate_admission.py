@@ -141,6 +141,74 @@ class IntermediateAdmissionHarness(unittest.TestCase):
         self.assertEqual(self.h.store.read_metadata()["current_project_commit"], prior_cut)
         return original, admitter, _evidence_ref(published["record_ref"])
 
+    def check_complete_target_rechecks_its_published_premise_before_each_positive_effect(self):
+        from pathlib import Path
+        import tempfile
+        from current_participant_admission_fixture import open_complete_case
+        from research_core.canonical_admission import prepare_admitted_research_state
+        from research_core.canonical_snapshot import canonical_state_path_for_project, load_canonical_snapshot
+        from research_core.workspace_paths import attest_current_principal
+
+        claim_id = "claim.terminal-premise-fixture"
+        candidate = self.candidate("terminal-premise", "A fixed positive input has positive square.",
+                                   "The square of a positive real number is positive.")
+        self.publish("terminal-premise", candidate, claim_id=claim_id, expected_head=None,
+                     dependencies=[], change_basis="A scoped premise for two engineering cases.")
+        published = self.read_item("canonical:claims/" + claim_id)
+        source = published["publication_ref"]
+        selector = {"id": "evidence:" + source["evidence_id"], "revision": source["revision"]}
+        def reviewed_case(label):
+            case = open_complete_case(self, self.h, self.interface, self.existing.context_ref,
+                                      label=label, supporting_refs=[selector])
+            actor, grant = case.assign("admission_reviewer", name=label + "-review")
+            self.interface.execute_participant_formal({"mode": "submit", "disposition": "no_material_objection",
+                "review_finding": "Typed engineering fixture with a selected intermediate premise."},
+                grant=grant, binding=actor, operation_id=case.operation_ids["review"])
+            actor, grant = case.assign("admitter", name=label + "-admitter")
+            return case, actor, grant
+        def authorize(case, actor, grant):
+            return self.interface.execute_participant_formal({"mode": "submit", "disposition": "authorize_exact_delta",
+                "decision_basis": "The engineering case relies on its exact frozen premise."},
+                grant=grant, binding=actor, operation_id=case.operation_ids["decision"])
+
+        first = reviewed_case("terminal-with-current-premise")
+        decision_ref = _evidence_ref(authorize(*first)["record_ref"])
+        pending = reviewed_case("terminal-with-changing-premise")
+        correction = self.candidate("terminal-premise-change", "The square of one is one.", "Multiply one by itself.")
+        self.publish("terminal-premise-change", correction, claim_id=claim_id, expected_head=published["current_ref"],
+                     dependencies=[], change_basis="Restrict the premise after the terminal Case was reviewed.")
+        with self.assertRaisesRegex((MissionInterfaceError, WorkspaceStoreError), "premise|reassessment"):
+            authorize(*pending)
+        store = self.h.store
+        mission_id = self.h.mission_id
+        decision = store.read_complete_claim_admission_decision(decision_ref)
+        metadata = store.read_metadata()
+        store.prepare_inactive_participant(mission_id=mission_id, principal_attestation=attest_current_principal(),
+            expected_project_commit=metadata["current_project_commit"], expected_root_digest=metadata["current_root_digest"],
+            expected_canonical_authority_digest=metadata["canonical_authority_digest"])
+        with self.assertRaisesRegex(WorkspaceStoreError, "premise|reassessment"):
+            store.read_participant_admission(mission_id=mission_id, admission_decision_ref=decision_ref)
+        with store.direct_recovery_read_scope():
+            stopped = store.read_observation_cut()
+        predecessor = {k: stopped[k] for k in ("project_commit", "root_digest", "canonical_authority_digest")}
+        predecessor["source_root_identity"] = stopped["root_identity"]
+        state, _, _ = prepare_admitted_research_state(deep_thaw(self.h.fixture.canonical_snapshot.state), decision)
+        with tempfile.TemporaryDirectory() as target_dir:
+            path = Path(target_dir) / canonical_state_path_for_project(store.project_id)
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps(state) + "\n")
+            target = load_canonical_snapshot(Path(target_dir), project_id=store.project_id, source_commit="c" * 40)
+            self.assertTrue(target.ok, target.failure)
+            with self.assertRaisesRegex(WorkspaceStoreError, "premise|reassessment"):
+                store.rebind_admitted_result(mission_id=mission_id, admission_decision_ref=decision_ref,
+                    source_canonical_authority_digest=predecessor["canonical_authority_digest"],
+                    target_canonical_snapshot=target.value, selected_release_sha="c" * 40,
+                    predecessor_cut=predecessor)
+        self.assertIsNone(store.read_admitted_result(mission_id))
+        with store.direct_recovery_read_scope():
+            self.assertEqual(store.read_observation_cut(), stopped)
+
+
 class CurrentIntermediateAdmissionTests(IntermediateAdmissionHarness):
     def test_live_reviewed_theta_criterion_reaches_fresh_researcher_without_terminal_effect(self):
         from research_core.canonical_items import canonical_item_read
@@ -623,75 +691,86 @@ class CurrentIntermediateAdmissionTests(IntermediateAdmissionHarness):
 
 
     def test_complete_target_rechecks_its_published_premise_before_each_positive_effect(self):
-        from pathlib import Path
-        import tempfile
-        from current_participant_admission_fixture import open_complete_case
-        from research_core.canonical_admission import prepare_admitted_research_state
-        from research_core.canonical_snapshot import CANONICAL_STATE_REPO_PATH, load_canonical_snapshot
-        from research_core.workspace_paths import attest_current_principal
-
-        claim_id = "claim.terminal-premise-fixture"
-        candidate = self.candidate("terminal-premise", "A fixed positive input has positive square.",
-                                   "The square of a positive real number is positive.")
-        self.publish("terminal-premise", candidate, claim_id=claim_id, expected_head=None,
-                     dependencies=[], change_basis="A scoped premise for two engineering cases.")
-        published = self.read_item("canonical:claims/" + claim_id)
-        source = published["publication_ref"]
-        selector = {"id": "evidence:" + source["evidence_id"], "revision": source["revision"]}
-        def reviewed_case(label):
-            case = open_complete_case(self, self.h, self.interface, self.existing.context_ref,
-                                      label=label, supporting_refs=[selector])
-            actor, grant = case.assign("admission_reviewer", name=label + "-review")
-            self.interface.execute_participant_formal({"mode": "submit", "disposition": "no_material_objection",
-                "review_finding": "Typed engineering fixture with a selected intermediate premise."},
-                grant=grant, binding=actor, operation_id=case.operation_ids["review"])
-            actor, grant = case.assign("admitter", name=label + "-admitter")
-            return case, actor, grant
-        def authorize(case, actor, grant):
-            return self.interface.execute_participant_formal({"mode": "submit", "disposition": "authorize_exact_delta",
-                "decision_basis": "The engineering case relies on its exact frozen premise."},
-                grant=grant, binding=actor, operation_id=case.operation_ids["decision"])
-
-        first = reviewed_case("terminal-with-current-premise")
-        decision_ref = _evidence_ref(authorize(*first)["record_ref"])
-        pending = reviewed_case("terminal-with-changing-premise")
-        correction = self.candidate("terminal-premise-change", "The square of one is one.", "Multiply one by itself.")
-        self.publish("terminal-premise-change", correction, claim_id=claim_id, expected_head=published["current_ref"],
-                     dependencies=[], change_basis="Restrict the premise after the terminal Case was reviewed.")
-        with self.assertRaisesRegex((MissionInterfaceError, WorkspaceStoreError), "premise|reassessment"):
-            authorize(*pending)
-        store = self.h.store
-        mission_id = self.h.mission_id
-        decision = store.read_complete_claim_admission_decision(decision_ref)
-        metadata = store.read_metadata()
-        store.prepare_inactive_participant(mission_id=mission_id, principal_attestation=attest_current_principal(),
-            expected_project_commit=metadata["current_project_commit"], expected_root_digest=metadata["current_root_digest"],
-            expected_canonical_authority_digest=metadata["canonical_authority_digest"])
-        with self.assertRaisesRegex(WorkspaceStoreError, "premise|reassessment"):
-            store.read_participant_admission(mission_id=mission_id, admission_decision_ref=decision_ref)
-        with store.direct_recovery_read_scope():
-            stopped = store.read_observation_cut()
-        predecessor = {k: stopped[k] for k in ("project_commit", "root_digest", "canonical_authority_digest")}
-        predecessor["source_root_identity"] = stopped["root_identity"]
-        state, _, _ = prepare_admitted_research_state(deep_thaw(self.h.fixture.canonical_snapshot.state), decision)
-        with tempfile.TemporaryDirectory() as target_dir:
-            path = Path(target_dir) / CANONICAL_STATE_REPO_PATH
-            path.parent.mkdir(parents=True)
-            path.write_text(json.dumps(state) + "\n")
-            target = load_canonical_snapshot(Path(target_dir), source_commit="c" * 40)
-            self.assertTrue(target.ok, target.failure)
-            with self.assertRaisesRegex(WorkspaceStoreError, "premise|reassessment"):
-                store.rebind_admitted_result(mission_id=mission_id, admission_decision_ref=decision_ref,
-                    source_canonical_authority_digest=predecessor["canonical_authority_digest"],
-                    target_canonical_snapshot=target.value, selected_release_sha="c" * 40,
-                    predecessor_cut=predecessor)
-        self.assertIsNone(store.read_admitted_result(mission_id))
-        with store.direct_recovery_read_scope():
-            self.assertEqual(store.read_observation_cut(), stopped)
+        self.check_complete_target_rechecks_its_published_premise_before_each_positive_effect()
 
 
 class BSDIntermediateAdmissionTests(IntermediateAdmissionHarness):
     project = BSD
+
+    def test_objection_reconsideration_and_successor_after_rejection(self):
+        claim_id = "claim.positive-square"
+        candidate = self.candidate("all-positive", "For every real x, x² is positive.",
+                                   "A nonzero real square is positive.")
+        opened = self.interface.open_participant_admission_case({"candidate_ref": candidate, "intermediate": {
+            "claim_id": claim_id, "expected_head": None, "dependencies": [], "change_basis": "Test strict positivity."}},
+            binding=self.h.role1, operation_id="square-case")
+        case = _evidence_ref(opened["case_ref"])
+        target = {"kind": "evidence", "identity": case.evidence_id, "revision": case.revision,
+                  "payload_sha256": case.payload_sha256}
+        citation = {"kind": "candidate", "identity": candidate["id"].removeprefix("candidate:"),
+                    "revision": candidate["revision"], "payload_sha256": candidate["payload_sha256"]}
+
+        def assign(role, name):
+            return _assign_formal(self.h, self.interface, self.existing.context_ref, role, target, name=name)
+
+        reviewer, grant = assign("admission_reviewer", "square-objection")
+        objection = {"exact_objection": "The domain of x is missing.", "affected_scope": "The asserted inequality.",
+                     "materiality_basis": "Over the complex numbers, order is undefined."}
+        initial = self.interface.execute_participant_formal({"mode": "submit", "disposition": "material_objection",
+            "review_finding": "The real-domain quantifier appears absent.", "objections": [objection]},
+            grant=grant, binding=reviewer, operation_id="square-review")
+        corrected_reviewer, grant = assign("admission_reviewer", "square-correction")
+        self.assertEqual(grant["review_ref"], _evidence_ref(initial["record_ref"]).to_payload())
+        self.interface.execute_participant_formal({"mode": "submit", "disposition": "no_material_objection",
+            "review_finding": "The argument does specify the real domain.", "objection_resolutions": [{
+                "objection_index": 0, "resolution": "The first four words quantify over all real x.",
+                "cited_basis": [citation]}]}, grant=grant, binding=corrected_reviewer, operation_id="square-reconsider")
+        admitter, grant = assign("admitter", "square-admitter")
+        packet = self.interface.execute_participant_formal({"mode": "retrieve"}, grant=grant, binding=admitter)
+        self.assertEqual(len([row for row in packet["items"] if row["role"] == "independent_admission_review"]), 2)
+        pending_actor, pending_grant = assign("admitter", "square-pending-admitter")
+        rejection = self.interface.execute_participant_formal({"mode": "submit", "disposition": "reject",
+            "decision_basis": "Zero is admitted by the domain and has square zero.", "cited_basis": [citation],
+            "objections": [{"exact_objection": "Set x = 0.", "affected_scope": "Strict positivity for all real x.",
+                            "materiality_basis": "Zero is its own square and is not strictly positive."}]},
+            grant=grant, binding=admitter, operation_id="square-reject")
+        self.assertEqual(rejection["candidate_a1_effect"], "none")
+        self.assertIsNone(self.h.store.read_intermediate_publication(self.h.mission_id, claim_id))
+        decision = self.h.store.read_intermediate_decision(_evidence_ref(rejection["record_ref"]))
+        self.assertEqual(decision.disposition, "reject")
+        original_packet = self.interface.execute_participant_formal({"mode": "retrieve"}, grant=grant, binding=admitter)
+        self.assertEqual(original_packet["case_ref"], packet["case_ref"])
+        with self.assertRaises(MissionInterfaceError) as stale:
+            self.interface.execute_participant_formal({"mode": "retrieve"}, grant=pending_grant, binding=pending_actor)
+        self.assertEqual(stale.exception.code, "participant_formal_case_decided")
+        with self.assertRaises(MissionInterfaceError) as closed:
+            assign("admitter", "square-fresh-admitter")
+        self.assertEqual(closed.exception.code, "participant_formal_case_decided")
+        self.assertIn(decision.evidence_id, str(closed.exception))
+
+        judgment_handle = f"evidence:{decision.evidence_id}@1"
+        judgment = self.read_item(judgment_handle)
+        self.assertEqual(judgment["subject"]["objections"][0]["exact_objection"], "Set x = 0.")
+        invalid_basis = self.interface.execute_participant_semantic_operation({
+            "schema_version": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION, "operation": "record_candidate",
+            "input": {"candidate_id": "candidate:candidate.repair-attempt", "proposal_kind": "lemma",
+                "exact_statement": "For every nonzero real x, x² is positive.",
+                "standing": {"status": "open", "basis": "The repaired proof uses strict positivity."},
+                "supporting_refs": [{"id": rejection["record_ref"]["id"], "revision": 1}]}},
+            binding=self.author, operation_id="square-judgment-as-premise")
+        self.assertEqual(invalid_basis["error"]["code"], "mission_candidate_rejected")
+        self.assertIn("adjudication record", invalid_basis["error"]["message"])
+        successor = self.candidate("nonzero-positive", "For every nonzero real x, x² is positive.",
+            "For x positive both factors are positive; for x negative, x² = (−x)² with −x positive.",
+            genealogy=[{"relation": "repair_of", "candidate": {"id": candidate["id"], "revision": candidate["revision"]}}],
+            objections=[f"The counterexample in {judgment_handle} is excluded by the new nonzero hypothesis."])
+        self.publish("nonzero-positive", successor, claim_id=claim_id, expected_head=None, dependencies=[],
+                     change_basis="Exclude the exact counterexample in the previous Decision.")
+        self.assertEqual(self.read_item("canonical:claims/" + claim_id)["revision"], 1)
+        self.assertEqual(self.h.store.read_intermediate_decision(decision.ref), decision)
+
+    def test_complete_target_rechecks_its_published_premise_before_each_positive_effect(self):
+        self.check_complete_target_rechecks_its_published_premise_before_each_positive_effect()
 
     def test_published_lemma_correction_and_protected_rank_target(self):
         target_handle = "canonical:claims/" + BSD.claim_id

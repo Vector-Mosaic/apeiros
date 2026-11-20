@@ -4,7 +4,7 @@
 
 This chapter develops Role1's mathematical engagement within the selected
 [Mission organization](../Mission_Organization.md). Role1 sustains its own
-understanding of the RH undertaking through executives' developing
+understanding of the mathematical undertaking through executives' developing
 interpretations, direct examination of underlying recorded work, and substantive
 reasoning about what the accumulated mathematics makes possible. Executive work
 flows into Role1's Mission-wide integration, relevant sharing and adjustment;
@@ -54,7 +54,7 @@ The design supports those ways of developing understanding without imposing a
 cycle of collecting everything, reading everything, synthesizing everything and
 only then permitting research to continue. A system can deliver every report
 and expose every available record while still failing to develop useful
-RH-wide mathematical understanding. Delivery, examination and understood
+Mission-wide mathematical understanding. Delivery, examination and understood
 consequence remain separate achievements.
 
 ## Direct visibility beyond executive selection
@@ -298,7 +298,7 @@ which understanding matters.
 
 An exploratory commitment still needs grounds. A substantial commitment of the
 Mission's attention can be uncertain and ambitious, but Role1 must understand
-why the exploration is worth pursuing and what it assumes. For RH, requiring
+why the exploration is worth pursuing and what it assumes. For an open conjecture, requiring
 assurance of success before undertaking such work would exclude much of the
 research the Mission exists to attempt. Preserving uncertainty is different
 from using the word exploratory to excuse an unexamined basis.
@@ -440,7 +440,7 @@ broader framing needs revision. Uniform familiarity with every retained result,
 report-count coverage and indiscriminate transcript reading do not establish
 that capability.
 
-For RH, a useful route may depend on relationships the current organization has
+A useful route may depend on relationships the current organization has
 not yet understood. Direct access supports discovering significance as well as
 checking significance already claimed. This requirement complements the
 [selected opening](../Research_Method/Executive_Opening.md) rather than imposing
@@ -490,7 +490,7 @@ restricted estimate, a precisely understood failure or an unfinished argument
 may support a use the current strategy has not identified. Immediate use by
 the present strategy therefore cannot be the sole criterion for scientific
 retention. Mathematical substance, recoverability, explanatory value and
-plausible future use matter without requiring a known route to RH.
+plausible future use matter without requiring a known route to the selected conjecture.
 
 The preserved material must retain its actual strength. A construction, a
 proved restricted estimate and a conjectured transformation are not one

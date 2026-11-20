@@ -14,19 +14,19 @@ the rest of the Mission documentation.
 The selected target is one continuing Mission with distributed scientific
 work, explicit current responsibility and independently managed participant
 execution. [Status](Status.md#continuing-mission-organization--selected-target)
-separates that target from the current single-executive implementation and the
-decisions still needed to implement it. Present-tense design requirements here
-are not claims that the current Host, Store or agents already provide them.
+records the installed capabilities. The BSD Mission has used Role1 and separate
+investigation executives concurrently. Role1 can also pursue a line directly.
+Which arrangement serves the mathematics is a decision for the live Mission.
 
 ## Why the responsibilities are separated
 
 The objective remains a correct, novel, independently checkable resolution of
-RH. The organization exists to support a research process whose accumulated
+the selected conjecture. Each Mission binds that target in its scientific Store. The organization exists to support a research process whose accumulated
 mathematics changes what later work can understand, attempt, combine and
 establish. It is judged against that particular scientific undertaking, not
 ordinary workflow convenience, activity volume or unattended uptime.
 
-One continuing Role1 holds responsibility for RH-wide mathematical strategy
+One continuing Role1 holds responsibility for Mission-wide mathematical strategy
 and integration. Variable investigation executives sustain substantial,
 autonomous inquiries with researchers and helpers. This separation preserves
 overall mathematical attention while deep investigations proceed. Role1 is
@@ -133,7 +133,7 @@ makes timely requests encounterable at the next supported input opportunity,
 without treating presentation as understanding, scientific direction or forceful
 execution control.
 
-These capabilities preserve distributed research and RH-wide judgment together.
+These capabilities preserve distributed research and Mission-wide judgment together.
 An executive can correct local reliance while Role1 examines wider consequences;
 an overlooked restricted result can become useful through a newly recognized
 connection. Current action still uses competent authority and actual operation
@@ -192,7 +192,7 @@ Each independently hosted participant may use **one organic helper generation**:
 the participant is depth 0 and its direct assistants are depth 1. Organic
 assistants do not spawn further assistants; they ask their parent to arrange
 additional help. The parent integrates their results and retains responsibility.
-This applies equally to every role, including independently assigned RH helpers,
+This applies equally to every role, including independently assigned Mission helpers,
 whose own direct organic assistants are distinct from organizational assignments.
 It limits nesting, not helper headcount or the existing authority to establish
 continuing work. Context renewal and resumption preserve actual ancestry.
@@ -208,7 +208,7 @@ Host and keeps that branch stopped. Remaining work returns to the independent
 participant or a permitted direct helper; the offending descendant is not resumed
 or relabeled to evade the limit.
 
-Ultra and native subagents remain selected for all RH roles, including the
+Ultra and native subagents remain selected for all Mission roles, including the
 admitted-result closeout assignment. Closeout helpers may read, check, draft and
 help complete that assignment within the parent's existing permissions. The
 parent remains responsible for the integrated result; the existing orchestration
@@ -463,4 +463,4 @@ Documentation promotion does not change live role authority, create agents,
 alter scientific records or deploy a new runtime. Subsequent implementation
 must be judged against the complete connected account, with relevant source
 and behavior evidence appropriate to the actual changed properties. The
-architecture alone does not establish sound research or progress toward RH.
+architecture alone does not establish sound research or progress toward a proof or disproof of the selected conjecture.

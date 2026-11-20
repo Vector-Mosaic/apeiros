@@ -292,6 +292,11 @@ dependencies and the reason for the change. An independent reviewer and a
 separate admitter use their assigned personal grants. On authorization,
 the Store commits the Decision and exact publication together after
 checking the current predecessor and premises. A rejection changes no claim.
+While a Case awaits its Decision, an independent reviewer can answer an
+earlier material objection on the frozen argument, citing the exact sources
+for each resolution. A researcher can link a repaired Candidate to its
+predecessor with `repair_of`, identify the earlier Decision in the mathematical
+account, and seek a new Case. Its supporting sources establish the repair.
 The complete-target process below retains A1 and the inactive project writer.
 Each Mission protects its own target identity from intermediate publication.
 For the BSD project, `claim.BSD-RANK` remains the release-bound rank conjecture.
@@ -762,9 +767,12 @@ owns the coordinated replacement rationale.
 
 ## Shared mathematical-source discovery
 
-This is the accepted shared capability contract. Its local staging
-implementation does not establish availability through the selected production
-reader. The
+The installed reader's `usage` describes its available operations. Request
+`discovery_status` for the selected collection to inspect the index and its
+declared coverage. A search result identifies the snapshot and matching recipe
+actually used. BSD participants can select their project collection or the
+shared external literature through the [live reader](../../../systems/mathematical_research/projects/birch_swinnerton_dyer/Discovery.md#production-readers-and-original-papers).
+Staging has independent indexes and watermarks. The
 [Workspace design](Subsystems/research_workspace/Architecture.md#shared-mathematical-source-discovery)
 owns its purpose and relationships. Exact wire names and schemas remain with
 `mission_operation_contract.py`; additions extend the existing `retrieve` and
@@ -1461,8 +1469,14 @@ A1-triage-reviewer, Admission-reviewer, and admitter threads remain distinct.
 Each Admission actor also differs from its own active root. No equality with
 the Candidate-author root or between the two actors' roots is required. An
 Executive-Epoch transition revokes predecessor grants and pages, not immutable
-Admission Evidence. A successor obtains a fresh
-grant over the retained exact Case and, for the admitter, its exact Review.
+Admission Evidence. An undecided Case remains eligible for a successor's
+personal grant over that exact Case and, for an admitter, its exact Review.
+For managed participants, a Decision of either disposition ends new grant
+issuance on the frozen Case, for intermediate and complete claims alike.
+This includes the interval between authorization and application of a complete
+result by the inactive writer. A fresh assignment is directed to the existing
+judgment. The exact Case, Reviews, Decision and original operation receipts
+remain available through their authenticated reads and reconstruction.
 
 One exact direct-child independent review preserves reviewer identity and role
 separation, `material_objection` or `no_material_objection`, findings, concrete

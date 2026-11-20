@@ -396,7 +396,7 @@ def validate_intermediate_inputs(store, connection, source, prepared_auxiliary, 
     _authenticate_submission(connection, source, prepared_auxiliary, case=case, record=record, actor=actor, cas=cas)
     for citation in _citations(record):
         ws._require_review_cited_owner_from_connection(connection, reference=citation, mission_id=case.mission_id, cas=cas)
-    reviews = read_case_reviews(connection, case.ref, cas=cas)
+    reviews = read_case_reviews(connection, case, cas=cas)
     if reviewing:
         if not replay:
             decided = find_record(connection, intermediate_decision_id(case.ref), IntermediateDecision,

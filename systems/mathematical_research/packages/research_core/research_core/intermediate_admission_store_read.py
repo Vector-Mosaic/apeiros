@@ -117,8 +117,8 @@ def read_record(connection, ref, record_type, *, cas):
     return record
 
 
-def read_case_reviews(connection, case_ref, *, cas):
-    case = read_record(connection, case_ref, IntermediateCase, cas=cas)
+def read_case_reviews(connection, case, *, cas):
+    case_ref = case.ref
     original = find_record(connection, intermediate_review_id(case_ref), IntermediateReview, cas=cas, mission_id=case.mission_id)
     if original is None:
         return ()

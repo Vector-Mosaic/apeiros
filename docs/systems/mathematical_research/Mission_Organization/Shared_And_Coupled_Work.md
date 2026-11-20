@@ -11,7 +11,7 @@ requires sustained examination, and what Role1's central coordination must
 understand. It does not prescribe another management layer, a synchronization
 schedule or a universal dependency procedure.
 
-Distinct investigative responsibility can create depth. One cumulative RH effort
+Distinct investigative responsibility can create depth. One cumulative research effort
 also needs understanding of relationships between the developing mathematics,
 including relationships not visible when assignments began. These relationships
 can themselves contain difficult mathematics. Collecting completed reports cannot
@@ -95,8 +95,8 @@ form or unexpected consequences while A's existence question remains open.
 B may discover that weaker \(G_0\) suffices, changing A's construction problem.
 A may identify a naturally attainable property that changes B's argument. Producer
 and consumer are revisable mathematical relationships, not a one-way fixed
-specification. This reciprocal discovery is particularly important when the
-solution architecture of RH is unknown: investigating consequences can help
+specification. This reciprocal discovery is particularly important when researchers do not yet know
+how a proof or counterexample could work: investigating consequences can help
 discover useful ingredients, while constructing ingredients can reveal available
 consequences.
 
@@ -252,16 +252,16 @@ been recognized or understood.
 
 ## Role1's central coordination and distributed command
 
-Role1 sustains the RH-wide understanding of what investigations can enable, where
+Role1 sustains the Mission-wide understanding of what investigations can enable, where
 unresolved relationships matter and how findings change the overall possibilities.
 Information from investigation executives flows to Role1, which manages what
-needs to be shared and adjusted in pursuit of RH. This is the central scientific
+needs to be shared and adjusted in pursuit of the selected conjecture. This is the central scientific
 coordination responsibility of the selected architecture, not an alternative of
 uncoordinated peers.
 
 Role1 can recognize a connection neither investigation considered, question a
 common unnecessary demand or identify why a shared route has weakened. Its
-judgment considers the wider RH position, not only whether each investigation's
+judgment considers the wider mathematical position, not only whether each investigation's
 next local step seems reasonable. It remains mathematically engaged rather than
 acting as a passive collector of summaries.
 

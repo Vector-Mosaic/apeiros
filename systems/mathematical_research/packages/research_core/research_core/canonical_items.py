@@ -46,7 +46,7 @@ def seed_item(snapshot: CanonicalStateSnapshot, *, family: str, identity: str,
         document = next((row for row in snapshot.state.get("obligations", ()) if row["id"] == identity), None)
     if document is None:
         return None
-    return {
+    item = {
         **_seed_reference(identity, document, family), "handle": f"canonical:{family}/{identity}@0",
         "document": document, "predecessor": None, "decision_ref": None,
         "release_authority": snapshot.authority_vector.to_mapping(),
@@ -54,6 +54,12 @@ def seed_item(snapshot: CanonicalStateSnapshot, *, family: str, identity: str,
         # The release is an input to the Mission, not a Mission-authored commit.
         "origin_project_commit": None,
     }
+    if "source_ref" in document:
+        source = next((row for row in snapshot.state["sources"] if row["id"] == document["source_ref"]), None)
+        if source is None:
+            raise WorkspaceIntegrityError("release mathematical item refers to a missing source")
+        item["cited_source"] = source
+    return item
 
 
 def _publication_item(record: Any, origin: int) -> dict[str, Any]:

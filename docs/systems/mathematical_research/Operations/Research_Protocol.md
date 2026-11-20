@@ -4,7 +4,7 @@
 
 ## Purpose and authority
 
-This protocol governs how autonomous RH research selects work, preserves and
+This protocol governs how autonomous mathematical research selects work, preserves and
 interprets results, learns from failure, synthesizes across branches, and
 handles potential proof/disproof material.
 
@@ -14,13 +14,13 @@ owns the research constitution, [Contracts](../Contracts.md) owns the exact
 owner/operation contracts, and Workstation Control owns concrete execution
 effects.
 
-The release-owned [RH instruction entrypoint](../Instructions/AGENTS.md) and its
+The release-owned [Mission instruction entrypoint](../Instructions/AGENTS.md) and its
 role/guide routes apply the maintained framework to this scientific protocol.
 They preserve mathematical judgment and the existing owner boundaries, not
 repository engineering workflow or additional mandatory records/checks.
 
 The selected [Mission organization](../Mission_Organization.md) distributes
-these scientific responsibilities across one continuing RH-wide Role1 and
+these scientific responsibilities across one continuing Mission-wide Role1 and
 continuing investigation executives with researchers and helpers. Role1
 integrates the wider mathematical position and commitments; executives direct
 and integrate their investigations with substantial judgment. This division
@@ -50,8 +50,12 @@ qualification gates, or closeout receipts.
 
 ## Governing objective
 
-Advance the Riemann Hypothesis frontier through the highest-value
-mathematically credible work available:
+Pursue the theorem named in the authenticated Mission purpose. For the
+[BSD project](../../../../systems/mathematical_research/projects/birch_swinnerton_dyer/README.md),
+this means proving rank equality for every elliptic curve over the rationals
+or giving a rigorous counterexample. The [RH project](../Architecture.md#rh-project-profile)
+retains its own target and mathematical records. Choose work on the selected
+conjecture according to what it can establish:
 
 - identify the real current bottleneck;
 - create or recover serious opportunities;
@@ -102,7 +106,7 @@ Context, developed mandate and needed factual continuity. The supplied
 participant orientation, or `orient` when a deliberate refresh is useful,
 exposes:
 
-- the canonical RH target;
+- the selected project’s canonical target;
 - current Mission purpose and proof standard;
 - independent Mission-wide scientific Context: parent questions, surviving
   capability, scoped exclusions/non-exclusions, interfaces and qualifications;
@@ -117,13 +121,13 @@ Current responsibility and assignment bindings are distinct from the historical
 checkpoint attention in that account. A retained checkpoint is not current
 appointment authority or a claim that later work did not survive.
 
-Develop the [selected executive opening](../Research_Method/Executive_Opening.md) from that inheritance: independent command of the current mathematics, a substantive wider encounter beyond inherited selection and current uses, and a warranted consequential commitment. Follow the full [encounter and commitment account](../Research_Method/Opening_Encounter_And_Commitment.md), [inheritance arrangement](../Research_Method/Scientific_Inheritance_And_Maintenance.md), and [three constraining cases](../Research_Method/Opening_Cases.md). This is a scientific responsibility aimed at cumulative capability toward RH, not a readiness score or Host permission gate.
+Develop the [selected executive opening](../Research_Method/Executive_Opening.md) from that inheritance: independent command of the current mathematics, a substantive wider encounter beyond inherited selection and current uses, and a warranted consequential commitment. Follow the full [encounter and commitment account](../Research_Method/Opening_Encounter_And_Commitment.md), [inheritance arrangement](../Research_Method/Scientific_Inheritance_And_Maintenance.md), and [three constraining cases](../Research_Method/Opening_Cases.md). This is a scientific responsibility aimed at resolving the Mission target, not a readiness score or Host permission gate.
 
 The executive must encounter actual mathematical content that can challenge or enlarge the inherited account, including unselected, corrected, failed or not-yet-assimilated work. A known task or consumer is not a prerequisite for discovering a useful relationship or better question. Neither descriptor counts, one nominal outside read, nor an intention to broaden later substitutes for that encounter. Exact owner records and source arguments remain necessary where their qualifications determine the inference; a captured output is not already an interpreted result.
 
 Recover how the position developed where that history helps understand, challenge, combine or use it. Extensive or full reconstruction remains appropriate when warranted by the scientific job. It is not a universal prerequisite at each new epoch. This does not replace it with a latest-summary-only opening or a fixed allowance for reading. Current and historical material remain available; depth follows the actual uncertainty and possible consequence, without assuming all unread work is irrelevant or that an exhausted query proves global absence.
 
-Form and revise the research question while developing understanding, including by doing mathematics directly. Before a consequential direction or dispatch, have command adequate to the actual question, access, possible contribution, uncertainties and wider research position. Not every first calculation or owner write is that commitment. Investigation can discover an unformed question, consumer or mechanism; it need not already have a complete route to RH. An unresolved issue can be its object but cannot silently be used as an established premise. Deferral preserves what is unresolved and permits later understanding to change the work. Readiness does not require certainty, the globally best choice, a completed panorama or only small reversible probes. Continuing a sound direction is as legitimate as changing it, without ceremonial Strategy rewriting.
+Form and revise the research question while developing understanding, including by doing mathematics directly. Before a consequential direction or dispatch, have command adequate to the actual question, access, possible contribution, uncertainties and wider research position. Not every first calculation or owner write is that commitment. Investigation can discover an unformed question, consumer or mechanism; it need not already have a complete route to the target. An unresolved issue can be its object but cannot silently be used as an established premise. Deferral preserves what is unresolved and permits later understanding to change the work. Readiness does not require certainty, the globally best choice, a completed panorama or only small reversible probes. Continuing a sound direction is as legitimate as changing it, without ceremonial Strategy rewriting.
 
 The [grounding guide](../Instructions/Grounding_Discovery_And_Capabilities.md#fresh-executive-opening-and-scientific-encounter) supplies history inventory/search/read/traversal, current-owner reads and explicit older-checkpoint change queries through the shared scientific interfaces. These expose exact science and factual limits; they do not choose its significance. A local source or relationship gap remains explicit, not permission to invent content, distrust every other result or claim a partial encounter complete. No whole-history first prompt, reproof duty, unrelated log review, coverage ledger or review receipt is introduced.
 
@@ -327,9 +331,8 @@ and indispensable ground. Do not manufacture a Context per worker. Exploratory
 work needs no Context merely because it ran; if an exploratory result becomes
 consequential, record the relevant question-shaped Context before relying on it.
 
-For a bounded delegated assignment, do not merely ask a worker to “solve RH.”
-Give it a usable mathematical purpose; this is not a prohibition on Role1's
-RH-wide responsibility or an investigation's legitimate global inquiry.
+For a bounded delegated assignment, give the worker a question it can investigate.
+Role1 and investigators can also work directly on the whole conjecture when their responsibilities warrant it.
 Do not force every worker to repeat
 the same background or incumbent approach.
 
@@ -433,9 +436,11 @@ Classify Evidence at the strength actually established:
 - objection.
 
 State hypotheses, domain, normalization, dependency, and non-inferences.
-A rigorously certified finite violation of a necessary condition for RH suffices
-to disprove RH, including a negative quadratic form on an actual canonical
-Hankel block. An affirmative proof using finitely many checks requires a proof
+One rigorously certified counterexample suffices to disprove a universal claim.
+For BSD, a certified lower bound for one rank strictly greater than a certified
+upper bound for the other already establishes a mismatch on that curve. For
+RH, a certified negative quadratic form on an actual canonical Hankel block
+violates a necessary condition. An affirmative proof using finitely many checks requires a proof
 that the checks cover the claimed conclusion. Preserve the mathematical reduction,
 exact inputs and verified computational bounds or certificates for independent
 reconstruction. A finite symbolic check alone does not establish an analytic
@@ -628,7 +633,7 @@ new assumptions suffice or a different argument supplies the missing step.
 The mathematical work of establishing that consequence belongs to the
 researcher. An old citation alone cannot settle it.
 
-When an admitted theorem changes what would suffice for the theta target,
+In the RH project, when an admitted theorem changes what would suffice for the theta target,
 read `canonical:claims/claim.T-001` and
 `canonical:obligations/obligation.stieltjes`. Check the current attached
 criterion and its qualifications before opening a Case. For an amendment,
@@ -651,10 +656,9 @@ or a new native context does not erase actual authorship or exposure, confer
 Admission powers, or substitute organizational rank for a mathematical argument.
 
 State the strongest mathematical reach warranted by the exact hypotheses,
-domain, normalization, dependencies, and composition. Role1 investigates combined
-RH-reaching consequences throughout its RH-wide work, including newly understood
-relationships among retained results, and preserves consequential unfinished
-connections through context changes. Before intentionally
+domain, normalization, dependencies, and composition. Role1 checks whether
+retained results, taken together, settle the conjecture named in the current
+Mission. Preserve consequential unfinished connections through context changes. Before intentionally
 making a consequential scientific handoff involving target-facing mathematical
 changes, consider their strongest combined reach together with exact current
 or historical owner mathematics those changes make applicable. This is
@@ -662,9 +666,9 @@ ordinary executive judgment, not a mandatory review, persisted recognition
 fact, completeness assertion, or checkpoint precondition. If there was no
 consequential target-facing mathematical change, create no recognition record
 or completion ceremony. When a Candidate
-purports to prove or disprove RH, record that meaning through the current
-participant-authored Candidate's `complete_target_claim`; the Candidate and OPEN A1 are then preserved
-atomically. Do not wait for proof-material linkage, review preparation,
+purports to prove or disprove that conjecture, set the participant-authored
+Candidate's `complete_target_claim` to the current Mission's target and the
+claimed direction. Filing preserves the Candidate and opens its A1 atomically. Do not wait for proof-material linkage, review preparation,
 confidence, source readiness, formal output, or a green test before triage.
 Those facts belong to the verification that follows. Structural authority,
 atomicity, and Store integrity still apply.
@@ -717,8 +721,12 @@ and those contributors separate from independent adjudication.
 Open with the precise proposed theorem, its current review status, and a short
 account of the idea that makes the argument work. Define the objects and
 normalization before using them. State the pivotal lemma with its hypotheses.
-Show each inference from it to RH or to a counterexample. Give exact citations
-for imported results and identify what the Mission derived. Make a gap,
+Show how that lemma implies the conjecture as stated in the current Mission,
+or how the exhibited counterexample contradicts it. For the BSD rank conjecture,
+a proof must reach every elliptic curve over the rationals. For a counterexample,
+identify the curve and justify incompatible algebraic and analytic rank bounds
+for that same curve, with the complex L-function normalized at s = 1. Give
+exact citations for imported results and identify what the Mission derived. Make a gap,
 conditional step or unresolved objection visible where the reader encounters
 it. For a computational disproof, include the certificate, error bounds,
 inputs, checker and instructions for independent replay. Explain why verifying
@@ -837,7 +845,7 @@ obstruction or non-exclusion, resolved obligation, corrected scope, legal
 composition hook, causal Strategy change, or sharper discriminating bet.
 
 Continuity preservation and operational enablement may support progress but do
-not equal it. The following add no RH progress by themselves:
+not equal it. The following do not by themselves establish a mathematical advance:
 
 - receipts, hashes, attestations, release records, or exact lifecycle metadata;
 - worker, output, test, token, or elapsed-time counts;

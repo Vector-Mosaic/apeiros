@@ -11,8 +11,8 @@ retain their meanings.
 
 ## A stronger mathematical starting position
 
-The Mission pursues RH through sustained mathematical work whose useful
-consequences accumulate. Earlier work should change what later research can
+The Mission pursues its selected conjecture through sustained mathematical work
+whose useful consequences accumulate. Earlier work should change what later research can
 understand, distinguish, construct, test, combine or establish, rather than
 merely provide a record of previous activity. The intended advantage is a
 stronger mathematical starting position for later inquiry: available resources,
@@ -40,21 +40,21 @@ Adaptive decomposition and sustained global reasoning both contribute to this
 possibility. Either can produce resources, reveal uses, expose limitations or
 establish connections. They can discover or revise the relationships through
 which earlier work changes what can be attempted. Neither owns a permanent
-stage of accumulation, and no complete route to RH has to be known before such
+stage of accumulation, and no complete route to a solution has to be known before such
 work can have value.
 
 Four claims remain distinct. The accepted purpose is to build and use
-mathematical understanding and capability toward RH. The research hypothesis is
+mathematical understanding and capability toward a proof or disproof. The research hypothesis is
 that sustained work can use that accumulation to accomplish things an ordinary
 isolated attempt could not. What behavior and environment best support it is a
 design question. Where the live Mission actually achieves it is an empirical
 question. Acceptance of the purpose and hypothesis does not establish either
-implementation or effectiveness, much less guarantee an RH solution.
+implementation or effectiveness, much less guarantee a solution.
 
-The scale, difficulty and specific mathematical goal of RH govern evaluation.
+The scale, difficulty and specific mathematical goal of the selected problem govern evaluation.
 Generic expectations about lightweight agent context management cannot decide
 how much mathematical preparation or reconstruction is worthwhile. Conversely,
-RH's difficulty does not exempt repeated work from asking what it contributes.
+even a difficult problem calls for examining what repeated work contributes.
 Reliable and powerful infrastructure is a distinct enabling layer; reducing
 local waiting does not by itself establish a scientific gain, and provider
 inference or compaction latency is not a local database defect.
@@ -168,7 +168,7 @@ unresolved step can all be useful, but they support different reliance.
 
 ### Adjustable estimates: the first application is not the whole resource
 
-Consider an elementary illustration, not an RH proposal. For real \(x,y\) and
+Consider an elementary illustration of an adjustable estimate. For real \(x,y\) and
 every \(\varepsilon>0\),
 
 \[
@@ -721,9 +721,9 @@ minimum requirements as waste.
 
 The depth needs an actual research reason. It should not be selected by a
 default preference for minimal context or maximal reconstruction. The question
-is what can help sustained work on RH, not what preparation is typical for a
-lighter agent task. RH's difficulty does not make deeper study valuable in
-every instance; it also does not justify a universal economy rule that treats
+is what can help sustained work on the selected problem. Its difficulty alone
+cannot determine whether this instance warrants deeper study or a shorter
+preparation. Nor does it justify a universal economy rule that treats
 sufficient-for-use as the limit of worthwhile understanding.
 
 ## Individual command, added mathematics and improved inheritance
@@ -804,7 +804,7 @@ Correcting an invalid inference can reduce the apparent set of established
 claims while improving the accuracy and reliability of the mathematical
 position. Distinguishing different causes behind apparently similar failures
 can make remedies more discriminating. Recognizing that a restriction belongs
-to one construction can prevent its treatment as an intrinsic barrier to RH.
+to one construction can prevent its treatment as an intrinsic barrier to a solution.
 An apparent resource that encourages invalid reliance can make research less
 capable, not more.
 
@@ -843,7 +843,7 @@ become effective in later inquiry.
 Stronger claims remain separate. Useful reuse does not prove a fresh agent
 could never rediscover the result. Gaining a sound argument does not prove the
 Mission will select the best next investigation. Accumulating useful capability
-does not prove it will eventually suffice for RH. Those stronger claims need
+does not prove it will eventually settle the conjecture. Those stronger claims need
 not be established to acknowledge the gain actually demonstrated.
 
 Citations, source encounters, repeated summaries and archive size can accompany

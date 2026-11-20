@@ -18,32 +18,35 @@ owners retain their meanings.
 
 ## The scientific purpose of opening
 
-A fresh executive's opening enables it to assume informed, independent
-scientific responsibility for the continuing RH research: to make effective use
-of the Mission's accumulated mathematical position, understand the grounds and
-limits of its current direction, recognize consequential possibilities, and
-begin warranted further inquiry.
+A fresh executive assumes scientific responsibility for the problem named in
+its Mission. At succession it inherits the results, qualifications and open
+questions of that project. At a new project's first opening it can start from
+the exact objective and the available mathematical literature, work out what is
+already known, and choose an initial question. A technique from another
+project can inform that choice through a source available to this Mission.
+Examine how its hypotheses and conclusion bear on the new problem.
 
 The governing question is which opening best enables accumulated mathematics to
-support further progress toward a correct, independently checkable resolution
-of RH. The ambition includes producing a genuinely novel resolution and being
-first to achieve it. A convenient or short opening, or one resembling
+support further progress toward a correct, independently checkable proof or
+disproof of the selected conjecture. The ambition includes producing a
+genuinely novel resolution and being first to achieve it. A convenient or
+short opening, or one resembling
 conventional agent practice, has no independent claim to be the right design.
-RH's particular difficulty, structure and scale govern the judgment. Substantial
-preparation, sustained attention and deep command of earlier arguments may be
-worthwhile where they would be excessive for a simpler task.
+The particular problem's difficulty, structure and scale govern the judgment.
+Substantial preparation, sustained attention and deep command of earlier
+arguments may be worthwhile where they would be excessive for a simpler task.
 
 The analogy with ASML concerns developing enabling capabilities whose combination
 makes previously inaccessible work possible. One advance can change what can be
 attempted next; several advances may have to work together; solving the enabling
 problems can be part of accomplishing the ultimate objective. For this Mission,
 that includes mathematical capabilities and the environment through which
-researchers acquire, retain and combine them. The analogy expresses a design
-ambition, not evidence that the method will solve RH or that any particular
-preparation arrangement is necessary.
+researchers acquire, retain and combine them. The analogy describes an
+ambition. Evidence that a particular arrangement helps resolve the conjecture
+comes from what it enables researchers to do.
 
-Unusual depth remains answerable to what it enables. Invoking RH's difficulty
-does not establish that every long reconstruction contributes, any more than
+Unusual depth remains answerable to what it enables. Invoking the conjecture's
+difficulty does not establish that every long reconstruction contributes, any more than
 ordinary expectations of fast agent execution establish that it should be
 shortened. A lengthy opening can be indispensable preparation, substantive
 mathematical inquiry, avoidable repetition, or a mixture. A concise one can
@@ -76,7 +79,7 @@ accumulated mathematics changes its significance.
 
 Otherwise, succession could preserve the appearance of an organized research
 program while progressively narrowing the researchers' understanding to the
-latest selected task. For RH, a consequential development might instead be
+latest selected task. A consequential development might be
 recognizing that an inherited requirement is unnecessarily strong, that an
 abandoned construction has become useful, or that several seemingly separate
 difficulties share a cause. Those possibilities require more than the ability to
@@ -220,7 +223,7 @@ justification. Role1 may continue the current direction, use selected parts,
 substantially reframe it or begin a fresh mathematical approach. It need not
 first prove the old route wrong or guarantee that an alternative will succeed.
 Neither continuation nor departure is preferred in advance; choose on
-mathematical grounds and prospective value for resolving RH.
+mathematical grounds and prospective value for resolving the Mission's question.
 
 Preserve prior work with its actual support, qualifications and unresolved
 questions, without presuming it valuable or worthless. Make consequential
@@ -316,12 +319,16 @@ available. Investigating the relationship can succeed, fail or reveal an
 equally difficult problem. Departure from the original approach is not itself
 a gain.
 
-For RH, a difficult intermediate demand may likewise belong to an argument
-rather than to the target. Examining that possibility is important without
-pretending every obstacle disappears through reformulation. A stronger
-intermediate result can also have value beyond this consumer. Showing it
-unnecessary for one argument does not make pursuing it inherently wasteful;
-its continuing role requires its actual mathematical reason.
+For example, the BSD Mission asks for equality between the algebraic and
+analytic ranks for every rational elliptic curve. An inherited strategy might
+also seek the value of the first nonzero Taylor coefficient of the curve's
+\(L\)-function at \(s=1\). If an argument
+already determines the order of vanishing and proves that it equals the rank,
+its rank conclusion stands even if the coefficient's value remains unknown.
+If the argument relies on the coefficient formula to establish that order,
+the dependence still needs proof. An executive can make this distinction
+without closing a promising line of work on the stronger formula.
+[BSD scientific objective](../../../../systems/mathematical_research/projects/birch_swinnerton_dyer/README.md#mission-objective)
 
 ### Grounded reliance and purposeful reconstruction
 
@@ -648,8 +655,8 @@ scope than remembered, or an abandoned identity can acquire a consumer.
 Broader engagement can develop the recognition needed to formulate the
 question rather than only answer an existing one.
 
-That positive exploratory purpose matters where no complete RH roadmap tells
-the Mission which detail will unlock a later step. “Not required for the next
+Before a route to a proof is known, an executive may discover which detail
+matters only by following it. “Not required for the next
 inference” is insufficient grounds to dismiss broader study. This does not
 establish equal contribution from all passages, identical review at every
 succession or a requirement for all developmental reconstruction before action.

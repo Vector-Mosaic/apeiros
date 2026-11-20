@@ -5,9 +5,7 @@ useful access to difficult mathematics, permits exploration whose significance
 is not yet understood, responds truthfully to what it finds, and chooses what
 deserves attention from its current mathematical position. It applies the
 [cumulative research method](../Research_Method.md) alongside
-[adaptive decomposition](Adaptive_Decomposition.md). The aim is mathematical
-capability toward RH, not a steady supply of completed assignments or a growing
-account of activity.
+[adaptive decomposition](Adaptive_Decomposition.md). Progress here means gaining mathematical ability to resolve the selected question. Assignment counts alone cannot establish that gain.
 
 Relevance, consequential framing, prospective contribution, access,
 accountability and present priority are distinct but connected judgments. They
@@ -102,10 +100,10 @@ more capable underlying model.
 Availability does not establish relevance or proof strength. Faster calculation
 of an irrelevant quantity is not access to the consequential difficulty. A huge
 finite computation is not an infinite proof by scale, and a verified
-formalization does not settle a different intended statement. Conversely, a
-computational inquiry is not unworthy merely because it does not itself prove
-RH: it may discriminate between constructions, expose a defect or enable further
-mathematics. Its actual relationship to the question determines its role.
+formalization does not settle a different intended statement. A computational
+inquiry can discriminate between
+constructions, expose a defect or enable further mathematics while the overall
+conjecture remains open. Its actual relationship to the question determines its role.
 
 Tractability can change when a missing ingredient arrives, a hidden dependency
 is exposed, or a different formulation makes structure visible. A short question
@@ -122,8 +120,7 @@ accessibility. Restriction, generalization, strengthening, weakening and
 recomposition can each expose or conceal consequential structure. None has
 automatic priority.
 
-Consider a schematic example, not an RH proof proposal. Suppose the desired
-application needs control independent of \(n\) for
+For example, suppose the application needs control independent of \(n\) for
 
 \[
 F_n=\sum_{k=1}^{n}a_k.
@@ -437,7 +434,8 @@ understanding. Restricting freedom to technique choice inside an already fixed
 assignment is likewise too narrow.
 
 That freedom is not a license to give every interesting observation an
-imagined RH connection. Novelty, difficulty and thematic proximity are not
+imagined connection to the selected problem. Novelty, difficulty and thematic
+proximity are not
 sufficient reasons. Accountability concerns the relationship between what the
 investigation seeks to understand, why it is pursued, what it establishes and
 what remains unsupported. These are relationships to preserve, not mandatory
@@ -450,7 +448,8 @@ coexist with substance without making intuition self-validating.
 Suppose two arguments appear to encounter similar restrictions. Examining
 whether their failures share a mechanism can be worthwhile without promising
 that the mechanism is shared, either restriction is removable, removal completes
-either argument, or a new RH route will result. The inquiry could establish a
+either argument, or a new route to the target will result. The inquiry could
+establish a
 relation, distinguish misleading similarities, identify a limited common feature
 or fail to resolve the issue.
 
@@ -527,7 +526,8 @@ be understood at its actual state: what is known, suspected, motivating and
 unestablished. Neither fluency nor confidence settles whether a partly formed
 idea is beginning to make consequential contact with the mathematics.
 
-Intellectual freedom to question framing does not grant authority to change RH,
+Intellectual freedom to question framing does not grant authority to change the
+selected conjecture,
 correctness standards, organizational ownership, resources or operating
 constraints. Ordinary refinement within actual research scope need not become
 an external approval request. The practical distribution of freedom among
@@ -607,7 +607,8 @@ connection function as established whenever convenient.
 Genuine revision changes the consequential account: it narrows an expectation,
 corrects a dependency, identifies another question, establishes or properly
 qualifies a use, preserves a result while withdrawing an interpretation, or gives
-an actual new reason. Successively redescribing unsuccessful uniform-bound work
+an actual new reason. For example, in an RH investigation, redescribing
+unsuccessful uniform-bound work
 as "studying growth," "understanding asymptotics" and "building general RH
 insight" establishes none of those gains by wording alone. Each could describe
 good research if its substance supports it. Conversely, precise prose can be
@@ -724,7 +725,7 @@ target is open; a conditional theorem can be sound while joint realizability of
 its hypotheses is unknown. A useful pattern can remain unproved at the required
 quantifiers. Uncertainty about one relation does not downgrade every conclusion,
 and uncertainty somewhere does not insulate an approach from all adverse
-findings. RH's difficulty does not keep a conclusively refuted scoped claim
+findings. The difficulty of the overall problem does not keep a refuted scoped claim
 artificially open. A substantive defect in the proof or application can justify
 reopening; unspecified permanent doubt cannot.
 
@@ -824,8 +825,8 @@ usable; serious known alternatives must not vanish merely through familiarity.
 
 ### Deliberate comparison without false precision
 
-The Mission cannot enumerate every possible RH approach or foresee all uses of
-its existing mathematics. It can still compare serious alternatives and
+The Mission cannot enumerate every possible approach to its target or foresee
+all uses of its existing mathematics. It can still compare serious alternatives and
 relations currently understood. One inquiry may clarify a shared restriction;
 another has a newly usable construction; two apparently different proposals may
 depend on one unsupported step; another may determine whether a difficult
@@ -867,9 +868,9 @@ Plural approaches are not automatically better than focused depth. Concentration
 is not automatically better than keeping different possibilities. Difference
 does not justify a fixed mix, and similarity does not prove redundancy: another
 derivation can provide independent support, a different domain or error
-localization. Equal legitimacy does not require equal priority. The aim is not
-an aesthetically balanced portfolio but an improved mathematical position toward
-RH. No rotation, branch count, ratio or concurrency policy follows.
+localization. Equal legitimacy does not require equal priority. The Mission
+should choose its portfolio for the mathematical work it makes possible. No
+rotation, branch count, ratio or concurrency policy follows.
 
 ### Attention is not a truth verdict
 
@@ -1014,7 +1015,8 @@ premise nor the availability of conditional reasoning decides that universally.
 ## The judgments work together without becoming six gates
 
 The Mission discovers and revises a useful organization of mathematics while
-remaining answerable to RH, the force of findings and what becomes available for
+remaining answerable to its scientific objective, the force of findings and what
+becomes available for
 further research. This joins the account of [relevance, investigation and
 contribution](Adaptive_Decomposition.md) with access, exploratory accountability
 and present choice developed here.
@@ -1031,8 +1033,9 @@ instead. Connected questions, rather than six entry requirements, preserve both
 discovery and accountability.
 
 A reason to investigate, an actual finding and a justified use remain distinct
-throughout. Relevance does not guarantee useful results; a correct theorem does
-not automatically improve the RH position; usefulness does not certify an
+throughout. Relevance does not guarantee useful results; a correct theorem can
+still leave the
+Mission no closer to its goal; usefulness does not certify an
 attached interpretation. Conjectural motivation, conditional reasoning,
 established mathematics and a recognized application can concern the same
 statement without acquiring equal warrant. Conversely, no identified consumer
@@ -1058,7 +1061,8 @@ inherited tasks and change of direction are neither sufficient signs of
 progress. The research can preserve mathematics while changing its organization.
 
 Access and consequence also constrain one another. Equating access with ease
-favors comfortable work; requiring every inquiry to retain RH's full difficulty
+favors comfortable work; requiring every inquiry to retain the full difficulty
+of the target
 excludes auxiliary work that could create access. Simplification can isolate a
 mechanism without settling transfer. A stronger invariant can close a proof, and
 an unnecessarily strong sufficient condition can hide another route. The useful
@@ -1077,8 +1081,9 @@ This is not distrust of accumulated mathematics or a preference for novelty.
 Alternatives must respect applicable results and obstructions; new notation does
 not evade a limitation. Mathematics obtained within a route and that route's
 organization or interpretation are different. The former can retain value while
-the latter changes. A route-local requirement can be real without being required
-by RH. An inherited task can embody good judgment without being compulsory
+the latter changes. A route-local requirement can be real even if a different
+proof could dispense with it. An inherited task can embody good judgment without
+being compulsory
 forever. An emerging alternative can merit development before it has equal
 maturity without automatically deserving priority. Exploiting a built position
 and questioning its framing can both be adaptive. Neither implies a ritual of
@@ -1096,7 +1101,7 @@ Discovery order can vary, but the eventual justification must close; the
 One investigation may acquire value only after another changes its role. A
 failed attempt may leave a useful ingredient. These possibilities do not imply
 that every activity was useful or that enough correct pieces must eventually
-compose into RH. Immediate independent payoff for each piece would exclude
+compose into a solution. Immediate independent payoff for each piece would exclude
 delayed and relational value; faith in an eventually useful collection would
 erase the distinction between actual content, suspected combinations and
 established combinations. A mathematical piece is not defined by a worker,
@@ -1124,7 +1129,8 @@ with universal rankings, time limits, output quotas or allocation ratios.
 Other boundaries are not tradeoffs. A scoped refutation retains its force.
 Conditional support stays conditional. Separate objects do not become one common
 construction because the argument needs them to. An auxiliary result does not
-become a resolution of RH through strategic significance. Genuine uncertainty
+become a resolution of the conjecture through strategic significance. Genuine
+uncertainty
 about research choice cannot make settled mathematical implications optional.
 
 This account supports reasoned, revisable research without determining all of

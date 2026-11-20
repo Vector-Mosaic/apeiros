@@ -30,8 +30,8 @@ resolved before research continues.
 The mathematical organization is the evolving understanding of which questions
 and constructions are being investigated; what an argument actually requires;
 which ingredients are available, conditional, missing, or incompatible; how a
-result could affect another question; which requirements belong to a particular
-route rather than to RH itself; and where combinations, alternatives, or changes
+result could affect another question; which requirements arise from a particular
+route and which the target itself requires; and where combinations, alternatives, or changes
 of formulation may be possible. These are aspects of understanding the
 mathematics, not proposed database categories or a requirement for a complete
 formal graph.
@@ -61,9 +61,9 @@ route. This is different from executing predetermined pieces in order.
 
 It remains a possibility, not a guarantee. Sufficiently many correct pieces do
 not necessarily compose; not every local contribution lies on a hidden path to
-RH; and the process may fail to discover a useful decomposition. Whether the
+a solution; and the process may fail to discover a useful decomposition. Whether the
 Mission develops cumulative capability is an empirical question. Whether that
-capability suffices to resolve RH is a much stronger open question.
+capability suffices to settle the selected conjecture is a much stronger open question.
 
 ## Content, justified use, and research role
 
@@ -119,7 +119,7 @@ actual content and the connections established between them support that
 consequence under the conditions required. Individual correctness, apparent
 relevance, similarity, or strategic attractiveness does not establish it.
 
-The consequence need not be a complete RH proof. A combination may establish a
+The consequence need not be a proof of the whole conjecture. A combination may establish a
 conditional result, supply a construction, settle an intermediate question, or
 rule out a scoped possibility. The distinction is between what the combination
 actually supports and a stronger consequence that was hoped for.
@@ -319,6 +319,17 @@ implication can nevertheless be consequential. It can identify the exact
 additional control needed, show that several questions reduce to a shared
 issue, or expose a formulation to which useful techniques apply. The condition
 may become a better question than the original unclear compatibility problem.
+
+For a BSD example, suppose one argument proves algebraic rank \(r\) for
+curves in a family \(A\), and another proves analytic rank \(r\) for curves
+in a family \(B\). Together the arguments establish rank equality on
+\(A\cap B\). Each family could have positive density with empty intersection.
+When both densities use the same ambient curves and height cutoff, the two
+proportions at that cutoff give a lower bound for the overlap: their sum minus
+one. If one result instead counts twists of a fixed curve and the other counts
+all curves by height, those proportions cannot be added until a transfer
+argument puts them on a common footing. Finding a family on which both
+theorems apply can itself be substantive research.
 
 Naming \(G\) does not establish that it is easier. It may contain the original
 difficulty, be equivalent to the desired consequence without supplying new

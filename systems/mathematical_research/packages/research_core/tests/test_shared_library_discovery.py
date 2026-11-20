@@ -5,6 +5,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -96,6 +97,43 @@ class SharedLibraryReadTests(unittest.TestCase):
         with mock.patch.object(discovery, "_request", side_effect=[exact, target]):
             result, _ = self.retrieve(self.read)
         self.assertEqual(result["items"][0]["known_notices"], [{"target_source_id": "erratum"}])
+
+    def test_scored_fragment_and_notice_link_use_the_selected_collection(self):
+        paper = {"corpus": "external", "source_id": "paper", "metadata": {"owner_handle": "context:other@1"}}
+        target_handle = "rd1:" + "b" * 64 + ":erratum"
+        notice = {"target_source_id": "erratum", "target_resolution": {
+            "state": "indexed", "observed_index_id": "library", "observed_generation": 13,
+            "read": {"handle": target_handle}}}
+        hit = {"status": "ok", "source": paper, "handle": self.handle,
+               "passage": {"text": "A ranked fragment."},
+               "match_basis": [{"scored_representations": [{"handle": self.handle}]}],
+               "known_notices": [notice]}
+        page = {"status": "ok", "index_id": "library", "snapshot": 12,
+                "items": [hit], "next_offset": None}
+        erratum = {"status": "ok", "source": {"corpus": "external", "source_id": "erratum"},
+                   "handle": target_handle, "passage": {"text": "Corrected bound."}}
+        with mock.patch.object(discovery, "_request", side_effect=[page, erratum, erratum]) as reader:
+            result, _ = self.retrieve({**self.query, "matching": "combined"})
+            item = result["items"][0]
+            self.assertNotIn("complete_record_read", item)
+            self.assertEqual(item["match_basis"][0]["scored_representations"][0]["read"], item["read"])
+            target = item["known_notices"][0]["target_resolution"]["read"]
+            self.assertEqual(target["collection"], "shared-library")
+            self.assertEqual(self.retrieve(target)[0]["items"][0]["passage"]["text"], "Corrected bound.")
+        self.assertTrue(all(call.kwargs["shared_library"] for call in reader.call_args_list))
+
+    def test_project_notice_preserves_source_relation_when_target_is_in_another_mission(self):
+        case = SimpleNamespace(_mission_id="mission.bsd", project_id="project.bsd")
+        local = {"source": {"corpus": "external", "source_id": "paper"}, "handle": self.handle,
+                 "known_notices": [{"target_source_id": "target", "target_resolution": {
+                     "state": "indexed", "observed_index_id": "project-index", "observed_generation": 3,
+                     "read": {"handle": "rd1:" + "b" * 64 + ":foreign"}}}]}
+        foreign = {"status": "ok", "source": {"corpus": "internal", "source_id": "target",
+                                               "mission_id": "mission.other"}}
+        with mock.patch.object(discovery, "_request", return_value=foreign) as reader:
+            discovery._qualify_source(case, local, cut=9, purpose="Check a correction", cache={})
+        self.assertEqual(local["known_notices"], [{"target_source_id": "target"}])
+        self.assertFalse(reader.call_args.kwargs["shared_library"])
 
 
 if __name__ == "__main__":

@@ -9,14 +9,15 @@
 ## Purpose, scope, and authority horizon
 
 Mathematical Research is a persistent multi-agent system for mathematical
-research, currently focused on the Riemann Hypothesis, with custom research
+research on a selected theorem project, with custom research
 tools, shared scientific memory, continuing investigative roles, and explicit
 proof-review and admission procedures.
 
-It provides a durable environment for serious theorem research.
-It must make creative exploration possible while making it technically
-impossible for worker confidence, campaign completion, computation, polished
-prose, or repeated agreement to masquerade as proof.
+Researchers can explore freely and preserve the distinctions between a
+numerical observation, a conjecture and a proof. For a computer-assisted
+result, check the mathematical reduction and the certificate at the scope
+claimed. Confidence, agreement and a successfully completed run cannot
+establish an unproved implication.
 
 [Private operational or separate-project material omitted.]
 
@@ -25,12 +26,11 @@ coordination mechanics only. Mathematical objects, proof obligations,
 circularity rules, falsifiers, literature mappings, and discovery heuristics
 remain theorem-project or proof-program specific.
 
-The target is not an automated theorem prover and cannot guarantee a proof of
-RH. It is designed to reduce avoidable process failure: historical anchoring,
+The design aims to reduce avoidable research failures such as historical anchoring,
 premature route fixation, false refutation, proof-state leakage, correlated
 review, unbounded clerical growth, and loss of useful partial mathematics.
 
-The RH outcome remains the end and every coordination, provenance, schema,
+Resolving the selected conjecture remains the end and every coordination, provenance, schema,
 receipt, validator, recovery, or assurance mechanism remains a means. Each such
 mechanism must have a supported causal connection to mathematical knowledge, a
 needed capability or decision, or a material irreversible risk. Evidence and
@@ -41,7 +41,7 @@ qualification failure at its actual strength. This is integrated judgment under
 the repo-wide purpose-coupled-mechanisms doctrine, not a new checklist or
 artifact.
 
-The canonical RH state, Core validation, current direct Mission owners, and retained
+The selected project’s canonical state, Core validation, current direct Mission owners, and retained
 exact/numerical checks establish current implementation truth. Historical
 Campaigns, slots, receipts, and qualification artifacts remain provenance, not
 incumbent coordination. No object becomes authoritative merely because it is
@@ -105,7 +105,7 @@ change what later researchers can understand, distinguish, construct, test,
 combine or establish. Capability belongs to the researchers with usable
 accumulated mathematics, not necessarily to an intrinsically improved model.
 The possibility that this process can accomplish work unavailable to an isolated
-attempt is a research hypothesis, not a guarantee of a route to RH. Accepted
+attempt is a research hypothesis, not a guarantee of a route to a solution. Accepted
 purpose, proposed behavior, implementation and actual effectiveness remain
 distinct.
 
@@ -125,7 +125,7 @@ contribution and persistence, joint usability and correction, global reasoning,
 and faithful preservation, recognition and reliance. They supplement this
 Architecture rather than replacing the remaining Mission documentation.
 
-The standard is what RH's actual difficulty and goal need, not ordinary agent
+The standard is what the actual conjecture’s difficulty and goal require, not ordinary agent
 activity or efficiency metrics. A warranted attempt can yield no gain; useful
 mathematics can remain latent; a correction can reduce apparent completeness.
 No per-turn, worker or epoch improvement quota follows. Equally, archive growth,
@@ -298,16 +298,16 @@ incremental assumption that every current field or workflow must survive.
 ### Continuing Mission and distributed investigative responsibility
 
 One continuing **Role1** is responsible for the Mission's overall mathematical
-strategy toward RH. It directs and integrates a variable set of substantially
+strategy toward its conjecture. It directs and integrates a variable set of substantially
 autonomous investigations, each with an **investigation executive** capable of
 sustained mathematical work, developing its own questions, maintaining useful
 continuity and delegating to researchers and helpers. The separation preserves
-both sustained RH-wide attention and deep investigative work. It does not reserve
+both sustained Mission-wide attention and deep investigative work. It does not reserve
 global reasoning to Role1 or reduce executives to local execution. Either level,
 including researchers and helpers, can discover mathematics that changes the
 larger undertaking.
 
-The Mission remains one continuing attempt to resolve RH through usable
+The Mission remains one continuing attempt to resolve its conjecture through usable
 cumulative mathematics. Its investigations are revisable ways of improving that
 position, not isolated Missions or necessarily nested pieces of a known proof
 plan. An investigation can concern a question, construction, obstruction,
@@ -514,7 +514,7 @@ scope through its own owner.
 Workstation Control supplies one immutable release-owned model/runtime profile
 with separate root and organic-helper efforts, and authenticates its actual
 native runtime and complete catalog record. Each independently hosted continuing
-RH role is a root for this purpose, regardless of its organization depth. A
+Mission role is a root for this purpose, regardless of its organization depth. A
 native organic helper remains within its parent's responsibility and permissions;
 its native parentage determines the helper setting. Current selection is
 Ultra/Ultra; the possible Ultra-role/Max-helper combination remains unselected.
@@ -871,7 +871,7 @@ material conclusions, sources, objections, and limitations into the Mission
 ledger at their actual strength.
 
 Broad informed Context is the default for delegated cognition. Each worker
-receives the exact question, RH connection, definitions, hypotheses,
+receives the exact question, its connection to the Mission, definitions, hypotheses,
 normalizations, proof-strength requirement, established corrections, applicable
 counterexamples, known obstructions, circularity boundaries, and as much
 relevant route, source, and Mission material as improves its role. Temporary
@@ -899,7 +899,7 @@ are not injected into native mathematical cognition. Formal Codex Attempts and
 later Candidate or Admission roles receive only the additional instructions
 that their distinct job actually requires.
 
-The [RH instruction entrypoint](Instructions/AGENTS.md) applies the complete
+The [Mission instruction entrypoint](Instructions/AGENTS.md) applies the complete
 maintained framework to scientific work. Its common foundation remains available
 with the actual role: [executive](Instructions/executive/AGENTS.md),
 [researcher](Instructions/Researcher.md), [helper](Instructions/Helper.md), or
@@ -1076,7 +1076,7 @@ wider position actually encountered. Understanding can remain incomplete; an
 unknown may be the investigation's subject without being an established premise.
 Direct mathematics and question formation can occur throughout opening.
 Dispatch is a commitment at its own scope, not an exemption called exploration.
-No globally optimal choice, complete RH roadmap, source quota, confidence score,
+No globally optimal choice, complete proof roadmap, source quota, confidence score,
 time allowance, tiny-probe sequence or Host readiness certificate follows.
 
 The initial scientific account remains independently authored, qualified and
@@ -1359,7 +1359,7 @@ with useful independently established consequences. A warranted investigation
 may yield no gain at all. Private understanding and useful reconstruction are
 not denied merely because no new owner delta is needed, while a claimed durable
 semantic change belongs in its actual owner. Checkpoint validity, activity, output volume, uptime,
-citations, worker count, and infrastructure qualification are not RH progress.
+citations, worker count, and infrastructure qualification do not establish mathematical progress.
 There is no Progress or Evaluation entity, score, benchmark, evaluator,
 productivity ledger, reward model, or completed-evaluation receipt. Recursive
 improvement exists only when an inspectable chain from an earlier exact result
@@ -1419,8 +1419,9 @@ Certified propagation stops at the first unproved or false dependency. A
 lemma's truth is separate from its downstream usability. Every interface,
 conjunction branch, condition, and equivalence direction remains explicit.
 Many correct lemmas do not statistically accumulate into the missing theorem.
-A new proof architecture may bypass the current RH route, but it must provide
-an independently audited implication or equivalence to RH.
+A new proof route can bypass existing programs entirely. If a result is
+claimed to settle the Mission, check the exact implication to the selected
+target in the direction needed for its proof or disproof.
 
 ### Noncircularity and target strength
 
@@ -1505,7 +1506,7 @@ The Mission may publish an independently adjudicated intermediate lemma or
 correction while research continues. Select this path when a result changes
 what later arguments may rely on, including a correction to a claim in the
 release-bound state. Routine exploration can remain in Candidates and Evidence.
-A purported complete proof or disproof of RH follows the complete-target
+A purported complete proof or disproof of the Mission target follows the complete-target
 Candidate and A1 process, even when expressed through an equivalent criterion.
 
 Role1 opens a case on the exact attributed Candidate, the proposed claim, its
@@ -1527,7 +1528,7 @@ circular premise, all analytic and computational obligations closed, exact
 composition to the theorem, independent adversarial review, and no unresolved
 contradiction.
 
-Role1 carries this combined-reach reasoning throughout its RH-wide research,
+Role1 carries this combined-reach reasoning throughout its Mission-wide research,
 including when relationships among retained results become newly understood.
 Before intentionally handing off an epoch containing consequential target-
 facing mathematical changes, the executive considers the combined reach of
@@ -1542,7 +1543,7 @@ and Role1. A role without that authority reports the exact claim and available
 support to them for attributed filing.
 
 A structurally valid Candidate whose authored `complete_target_claim` purports
-to prove or disprove RH is committed together with an OPEN A1 before any
+to prove or disprove the selected conjecture is committed together with an OPEN A1 before any
 Admission or disclosure status. Proof completeness, material linkage, review
 state, confidence, and source readiness cannot block that preservation-first
 transition. Existing authority, atomicity, and Store-integrity requirements
@@ -1779,7 +1780,7 @@ Anchoring is not only document volume. The system separately controls:
 
 ### Purpose-shaped Context and derived execution views
 
-There is no universal RH packet. In the selected organization, each participant
+There is no universal research packet. In the selected organization, each participant
 needs usable grounding for its actual responsibility and access to consequential
 wider mathematics; shared science does not require cloned transcripts or an
 identical opening at every level. Role-specific inheritance and maintenance
@@ -1926,7 +1927,7 @@ permanent proof of proofs. The system first asks which parent-level knowledge,
 capability, decision, or material risk changes, preserves unrelated semantic
 value, and repairs, simplifies, replaces, or removes the mechanism according to
 the cause. An operational run can fail while useful mathematics survives, and
-a perfect procedure cannot substitute for an RH-facing knowledge delta.
+a perfect procedure need not advance the mathematics.
 
 Measurements require an owner, decision consumer, collection method,
 interpretation limit, gaming analysis, retention rule, and expiry. The system
@@ -1937,7 +1938,18 @@ formalizes, or adds model capability only for an explicit mathematical need.
 Author each irreducible judgment once and bind it downstream by digest. At any
 point the coordinator must be able to explain compactly the active programs and
 frontiers, admitted mathematics, live and dormant Branches, next actions,
-direction-changing outcomes, and why RH remains open.
+direction-changing outcomes, and the obligations that still separate the Mission from a resolution.
+
+## BSD project profile
+
+The [BSD charter](../../../systems/mathematical_research/projects/birch_swinnerton_dyer/README.md)
+selects rank equality for every elliptic curve over the rationals,
+`claim.BSD-RANK` in `project.birch_swinnerton_dyer`. A proof must cover every
+such curve. A counterexample suffices if certified information forces the
+two ranks to differ on one curve. An intermediate bound, a family of curves
+or a result about a leading coefficient has the scope its hypotheses and
+conclusion establish. The [participant guide](../../../systems/mathematical_research/projects/birch_swinnerton_dyer/AGENTS.md)
+gives the source and filing routes for this project.
 
 ## RH project profile
 

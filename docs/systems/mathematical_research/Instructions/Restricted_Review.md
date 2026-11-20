@@ -41,9 +41,15 @@ A rejection requires your own concrete fatal mathematical objection to the exact
 
 An initial A1 disposition of `invalidated` or a final Admission Decision of `reject` closes that exact revision. If the frozen proof already answers a concrete objection, retrieve the original Candidate and the exact closing Evidence. Preserve the objection, the passage or derivation that answers it, and the status of any other defects.
 
-Use `interpret_material` with `strength: "objection"`. Its `answers_closed_finding` field takes `candidate` and `finding`, each with its exact unsuffixed `id` and positive `revision`, and `answer_source_ordinals`, the zero-based indices in `capture_scopes` that contain the actual rebuttal. Include the output of any researcher or delegated helper who supplied part of the answer. Other scopes may supply quotations, definitions or background. Core checks that the selected finding closed the selected Candidate.
+If you find the error while acting under a formal review grant, send Role1 the
+exact Candidate, closing finding and source passage that answers it. Identify
+your contribution so a new review can be assigned independently. The formal
+decision stays attached to its original revision.
 
-Use `record_candidate` with a fresh Candidate ID, a `genealogy` entry with relation `successor_of` naming the original revision, and the exact rebuttal Evidence in `supporting_refs`. When the original revision is still its head, select it explicitly as `predecessor`. If its lineage has advanced, inspect the later work before filing. Retain the complete claim, argument, qualifications, original mathematical sources and structured complete-target declaration. A reader of the original can discover the linked successor.
+A researcher filing the rebuttal uses `interpret_material` with
+`strength: "objection"`. Its `answers_closed_finding` field takes `candidate` and `finding`, each with its exact unsuffixed `id` and positive `revision`, and `answer_source_ordinals`, the zero-based indices in `capture_scopes` that contain the actual rebuttal. Include the output of any researcher or delegated helper who supplied part of the answer. Other scopes may supply quotations, definitions or background. Core checks that the selected finding closed the selected Candidate.
+
+The researcher then uses `record_candidate` with a fresh Candidate ID, a `genealogy` entry with relation `successor_of` naming the original revision, and the exact rebuttal Evidence in `supporting_refs`. When the original revision is still its head, select it explicitly as `predecessor`. If its lineage has advanced, inspect the later work before filing. Retain the complete claim, argument, qualifications, original mathematical sources and structured complete-target declaration. A reader of the original can discover the linked successor.
 
 The successor opens its own A1. Choose fresh adjudicators throughout triage and Admission. Core excludes the original Candidate author and publisher, the author of the challenged verdict and the contributors identified by the rebuttal Evidence. Tell Role1 about additional contributions known to you, including help received outside the retained source records. Each adjudicator checks the whole claim and every outstanding objection. Answering one objection gives a reason for reconsideration. The new review supplies its own mathematical grounds for any advancement.
 

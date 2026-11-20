@@ -1,6 +1,7 @@
 [Private operational or separate-project material omitted.]
 
-# Cumulative mathematical research toward RH
+<a id="cumulative-mathematical-research-toward-rh"></a>
+# Cumulative mathematical research
 
 This is the detailed research-method account of the existing
 [Mathematical Research Architecture](Architecture.md), under the
@@ -12,16 +13,25 @@ owners, operating protocol, security boundaries or implementation documentation.
 [Research Protocol](Operations/Research_Protocol.md) and the
 [scientific instructions](Instructions/AGENTS.md) apply them.
 The [Mission organization](Mission_Organization.md) applies these principles to
-continuing RH-wide and investigative responsibilities, their autonomy,
+continuing Mission-wide and investigative responsibilities, their autonomy,
 communication, succession and execution. It is a connected architectural
 account, not a replacement for the mathematical method or a claim of live
 implementation.
 
 ## The central hypothesis
 
-The Mission pursues RH through sustained mathematical work whose useful
-consequences accumulate. Earlier work should change what later research can
-understand, distinguish, construct, test, combine or establish, rather than
+Each Mission pursues the problem in its own scientific objective. The
+[RH project](../../../systems/mathematical_research/projects/riemann_hypothesis/README.md)
+asks whether every nontrivial zero of the Riemann zeta function has real part
+one half. The
+[BSD project](../../../systems/mathematical_research/projects/birch_swinnerton_dyer/README.md)
+asks whether the algebraic and analytic ranks agree for every elliptic curve
+over the rationals. The research method applies to either problem. Each
+Mission's arguments, open obligations and criteria for a solution derive
+their meaning from that Mission's target and scientific records.
+
+Earlier work should change what later research can understand, distinguish,
+construct, test, combine or establish, rather than
 merely provide records of previous activity. A growing database, many outputs,
 long conversations and repeated handoffs can accompany either real accumulation
 or its absence. They do not distinguish them.
@@ -38,14 +48,14 @@ A previously inaccessible question may become manageable. A better question
 may replace it. Two older results may become usable together after a new
 relationship is established. A global reformulation may eliminate an obligation
 instead of solving it. We do not know in advance the full route by which such
-changes might lead to RH, or whether they ultimately can. The possibility of
+changes might yield a solution, or whether they ultimately can. The possibility of
 incremental work is a research hypothesis, not a guarantee that enough pieces,
 tokens or time will compose into a solution.
 
 Four questions remain distinct:
 
 - **Purpose:** build usable mathematical understanding and capability toward a
-  correct, independently checkable proof or disproof of RH.
+  correct, independently checkable proof or disproof of the selected conjecture.
 - **Research hypothesis:** sustained work can use that accumulation to achieve
   things an ordinary isolated attempt would not.
 - **Design:** what behavior and environment best support that process?
@@ -58,13 +68,11 @@ and mathematical warrant require their own grounds.
 
 ## Judge the method against this problem
 
-The relevant standard is what serious work on RH's particular difficulty,
-structure and scale needs, not what makes an ordinary lightweight agent task
-look efficient. Substantial preparation, difficult exploratory work, sustained
-attention and deep command of earlier arguments may be worthwhile even when
-they would be excessive for a simpler task. They are not justified merely by
-invoking RH's difficulty, either. We need to understand what they make possible
-or preserve and what competing demands they impose on the research.
+The relevant standard is what the particular problem requires at its actual
+scale and difficulty. Substantial preparation, difficult exploratory work,
+sustained attention and deep command of earlier arguments may be worthwhile
+even when they would be excessive for a simpler task. To judge their value,
+ask what they make possible or preserve and what competing demands they impose.
 
 Powerful, reliable infrastructure is an enabling layer. Removing tool or
 storage delays can let researchers spend more time on mathematics; it does not
@@ -95,8 +103,9 @@ the original difficulty. A useful decomposition may itself be a discovery.
 representations, shared assumptions, architectures of arguments, relationships
 among approaches and what might make a whole route possible. It is not merely
 executive planning, broad commentary, or repeatedly asking an unchanged model
-to solve an unchanged RH prompt. Its resources and understanding can change
-through prior work, and its own investigations can change which pieces matter.
+to solve the original problem from the same starting point. Prior work can
+change its mathematical resources and understanding, and its own investigations
+can change which pieces matter.
 
 Neither is subordinate to the other. They may be alternatives, proceed
 together, operate within an epoch, or persist across many epochs. Equal
@@ -119,7 +128,7 @@ between levels of inquiry.
 The question connecting this hypothesis to environment and behavior is:
 
 > What should the Mission have gained from its previous work that makes later
-> research materially better equipped than a fresh agent given the original RH
+> research materially better equipped than a fresh agent given the original
 > problem and the same tools?
 
 The answer includes mathematical resources, sharper understanding of the
@@ -174,9 +183,9 @@ new systems, workflows or independent sources of operational authority.
   preservation, recognition, recovered understanding and justified reliance,
   including what remains latent, conditional or not yet effectively used.
 
-- [Executive opening](Research_Method/Executive_Opening.md): RH-specific purpose,
-  independent judgment, the current position and its development, and the
-  rationale for the selected opening.
+- [Executive opening](Research_Method/Executive_Opening.md): the Mission's scientific
+  purpose, independent judgment, the current position and its development, and
+  the rationale for the selected opening.
 - [Opening encounter and commitment](Research_Method/Opening_Encounter_And_Commitment.md):
   recognition breadth, working command, incomplete understanding, timing,
   responsible deferral and grounded consequential commitment.
@@ -222,8 +231,9 @@ latest-summary shortcut or narrow task-only retrieval.
 
 The opening and maintenance arrangement does not itself settle wider
 orchestration. The selected [Mission organization](Mission_Organization.md) now
-defines continuing investigative responsibility, Role1's RH-wide work and the
-relationship among roles, contexts, succession and concurrent scientific work.
+defines continuing investigative responsibility, Role1's work across the whole
+problem and the relationship among roles, contexts, succession and concurrent
+scientific work.
 Its applying account selects scoped contribution and maintenance, effective
 direction and succession, assignment lifecycle, and custody and retirement
 without treating permission as mathematical warrant. Actual native enforcement

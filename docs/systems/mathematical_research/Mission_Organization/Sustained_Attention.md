@@ -1,10 +1,11 @@
 [Private operational or separate-project material omitted.]
 
-# Sustained RH-wide attention
+<a id="sustained-rh-wide-attention"></a>
+# Sustained attention to the whole Mission
 
 This chapter develops Role1's attention within the selected
 [Mission organization](../Mission_Organization.md). Role1 sustains genuine
-mathematical work on the overall attempt to resolve RH while investigation
+mathematical work on the overall attempt to resolve the selected conjecture while investigation
 executives sustain the depth of particular inquiries. Its immediate focus can
 change; its responsibility for the wider undertaking remains continuous.
 
@@ -33,7 +34,7 @@ work remain distinct.
 ## An active agenda concerning the whole undertaking
 
 Role1 has consequential mathematical questions of its own about what the
-Mission understands and what could make an RH resolution possible. These can
+Mission understands and what could make a proof or disproof possible. These can
 concern what proposed approaches actually require, whether accumulated results
 make a previously inaccessible argument possible, whether several
 investigations encounter a shared restriction, or whether an inherited
@@ -46,7 +47,7 @@ These are examples of substantive work, not a list to complete repeatedly.
 The work may produce constructions or arguments, expose a missing connection,
 show that a proposed simplification fails, or strengthen the grounds for
 continuing an existing direction. Its purpose is to develop the Mission's
-understanding of how RH might be approached.
+understanding of how the conjecture might be approached.
 
 An agenda consisting solely of questions sent upward by investigation
 executives is insufficient. Their questions matter, but they arise from the
@@ -63,12 +64,12 @@ requirement is that selective attention remains capable of changing what
 counts as relevant. If Role1 only reacts to significance that current
 investigations already identify, it may coordinate inherited framing
 accurately while contributing little ability to move beyond it. This matters
-especially for RH, where useful organization of the problem may emerge through
+especially for an open conjecture, where useful organization of the problem may emerge through
 research rather than be known in advance.
 
 ## Depth, breadth and continuity of responsibility
 
-RH-wide responsibility does not require simultaneous thought about every
+Mission-wide responsibility does not require simultaneous thought about every
 investigation. One agent cannot think deeply about all parts of the Mission at
 the same instant. Continuity of responsibility is the relevant requirement,
 not continuous mental presence in every body of work.
@@ -196,7 +197,7 @@ promising argument; it can also displace other consequential relationships,
 interpretation of findings, reconsideration of commitments and development of
 the wider agenda. Neither side reduces to a universal duration or activity
 measure. A formal proof of optimal allocation is not required before Role1
-may think. For RH, unusually demanding concentration can be warranted, as can
+may think. Unusually demanding concentration can be warranted, as can
 an organizational change that sustains the depth elsewhere while restoring
 attention to a broader possibility.
 
@@ -230,7 +231,7 @@ and execution remain separately selected.
 Delegation must change who develops the inquiry. If Role1 chooses every local
 approach, subsidiary question and consequential internal step, the executive
 is largely an intermediary. A nominal change of owner without substantive
-autonomy does little to preserve RH-wide attention. The executive needs room
+autonomy does little to preserve Mission-wide attention. The executive needs room
 to understand the inquiry, make choices and revise its developing questions
 within the entrusted purpose.
 
@@ -251,7 +252,7 @@ judgment continue to inform one another.
 ## Coordination and the capacity to do wider mathematics
 
 Understanding a report, resolving an apparent inconsistency or connecting
-inquiries can itself be substantive RH-wide work. A conversation can reveal a
+inquiries can itself be substantive Mission-wide work. A conversation can reveal a
 missing hypothesis; a helper's result can expose a route; clarifying an
 assignment can require deep understanding of what the mathematics asks. Tool
 or communication format does not separate real thought from administration.
@@ -261,7 +262,7 @@ demands. The value of each exchange does not establish that their combined
 pattern fulfills the role. Its own broader agenda cannot always wait until
 every incoming question has been answered; that point may never arrive.
 The organization must preserve a real opportunity to pursue consequential
-RH-wide questions alongside coordination. A global title added to an already
+Mission-wide questions alongside coordination. A global title added to an already
 fully occupied coordinator is insufficient.
 
 Substantive executive autonomy, useful scientific interpretation and targeted
@@ -280,7 +281,7 @@ doing its own mathematics. The distribution of responsibility, quality of local
 interpretation and decisions genuinely requiring Role1 need examination.
 Suppressing arrivals would conceal the problem; requiring Role1 to inspect
 everything would reproduce it. The arrangement must support the depth and
-changing relationships from which usable cumulative capability toward RH could
+changing relationships from which new ways to approach the conjecture could
 emerge, rather than optimize only for a quiet inbox or visible activity.
 
 ## Information arrival and deliberate examination
@@ -638,7 +639,7 @@ elsewhere. Role1's direct access and own broader inquiry provide another route
 to discovery. An absence of alerts is not evidence that the wider position
 requires no attention: an inherited requirement may be unnecessary, an
 unrecognized combination may be available, or a useful representation may
-remain outside assignments. These can be discovered through RH-wide work
+remain outside assignments. These can be discovered through Mission-wide work
 without periodic reconsideration of every retained item.
 
 ## Continuity and applying decisions
@@ -688,7 +689,7 @@ relationships to current work differ.
 
 The transformation inquiry can acquire sustained executive responsibility
 while Role1 continues examining what it supplies to the larger routes and
-returns to other RH-wide questions. This illustrates possible relationships,
+returns to other Mission-wide questions. This illustrates possible relationships,
 not a mandatory idea-to-delegation-to-synthesis sequence. An outstanding save
 or calculation retains its original outcome and authorized disposition when
 attention changes; the hosting and continuity owners govern its execution,

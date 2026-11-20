@@ -351,7 +351,7 @@ every retained item.
 
 Role1 can deliberately follow relevant changes, ask what changed since earlier
 examination, or wait for an operation or body of work to produce further recorded
-activity. It can return to RH-wide mathematics without continually retrieving
+activity. It can return to Mission-wide mathematics without continually retrieving
 identical records. Following known work does not restrict later discovery to
 what Role1 previously knew enough to follow.
 
@@ -374,7 +374,7 @@ implications.
 
 A failed argument, tentative interpretation or substantive objection can be
 worth preserving at its actual strength. Requiring a scientific verdict before
-every contribution would obstruct the uncertain work this RH Mission exists
+every contribution would obstruct the uncertain work the Mission exists
 to pursue. Permission to publish does not certify correctness, and preservation
 does not make the author's interpretation the settled Mission position for
 every use.
@@ -707,8 +707,7 @@ the new participant permission and succession arrangement is implemented.
 ## Formal roles and exact admission authority
 
 Direct contributions and ordinary account maintenance do not acquire formal
-review, Admission, canonical or public powers. A purported complete RH proof
-or disproof retains its immediate claim-preservation and independent-review
+review, Admission, canonical or public powers. A purported proof or disproof of the Mission target retains its immediate claim-preservation and independent-review
 obligations regardless of which role finds it. A helper's completion message,
 an executive's favorable assessment or Role1's confidence cannot replace the
 actual Candidate, A1 and Admission owners.

@@ -407,6 +407,8 @@ class WorkspaceOrganizationStoreTests(unittest.TestCase):
         def head():
             return deep_thaw(h.store.read_mission_strategy_head(h.mission_id))
 
+        original_epoch = h.store.read_latest_executive_epoch_events(h.mission_id)
+        self.assertTrue(original_epoch)
         context_id = "context.portfolio-comparison"
         h.save_context(role1, context_id=context_id, purpose="Distinguish the three portfolio questions.",
                        operation_id="strategy-test-context")
@@ -555,6 +557,8 @@ class WorkspaceOrganizationStoreTests(unittest.TestCase):
              "decision_consequence": "Depends on the exact earlier source."}]})
         self.assertEqual(historical_write["status"], "completed", historical_write)
         self.assertEqual(head()["payload"]["causal_inputs"][0]["source_ref"]["revision"], historical)
+        self.assertEqual(h.store.read_latest_executive_epoch_events(h.mission_id), original_epoch)
+        h.store.verify_integrity()
 
     def test_organization_targeted_usage_authenticates_original_role1_without_writing(self):
         h = organization_store_fixture(self)
