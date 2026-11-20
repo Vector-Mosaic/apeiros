@@ -304,6 +304,14 @@ function operationalNativeReadback(value: ManagedParticipantState): JsonObject {
     ...(value.internalHelpers ? { internalHelpers: value.internalHelpers.map(operationalNativeReadback) } : {}) }
 }
 
+function hasPartialActiveRead(execution: ParticipantExecutionRecord): boolean {
+  const prior = execution.lastNativeState
+  return execution.phase === 'unknown' && execution.failure === null && !execution.pendingStoppedRecovery
+    && execution.nativeThreadId !== null && execution.nativeCustodyId !== null
+    && prior?.freshness === 'partial' && prior.lifecycle === 'active' && prior.threadId === execution.nativeThreadId
+    && prior.executionId === execution.executionId && (prior.control as JsonObject | null)?.custodyId === execution.nativeCustodyId
+}
+
 const ORGANIZATION_TOOL: DynamicToolSpec = {
   type: 'function', name: 'rh_mission_organization',
   description: 'Shared Mission organization owner. Use operation=usage with input={} for the index or input={"for_operation":"assign_work"} for one operation. Read current responsibilities, assignments and actual participants; establish or revise work and transfer responsibility through exact revision-bound operations. Native parentage does not confer authority. Recover an uncertain effect with operation=original_operation,input={"operation_id":"<original operation_id>"}; this reads its exact outcome without repeating the effect. Creating an assignment requests bounded Host launch; dispatch and actual materialization are separately observable.',
@@ -797,10 +805,12 @@ export class ParticipantMissionHost {
     return text(execution.assignmentId === null ? source.document.mandate : source.document.instructions, 'current assigned purpose')
   }
 
-  private async updateExecution(id: string, update: Partial<ParticipantExecutionRecord>): Promise<void> {
+  private async updateExecution(id: string, update: Partial<ParticipantExecutionRecord>,
+    applies?: (current: ParticipantExecutionRecord) => boolean): Promise<void> {
     await this.state.update(state => {
       const existing = state.executions[id]
       if (!existing) throw new Error('Unknown execution identity')
+      if (applies && !applies(existing)) return
       state.executions[id] = { ...existing, ...update, updatedAt: new Date().toISOString() }
     })
   }
@@ -2238,18 +2248,32 @@ export class ParticipantMissionHost {
       return
     }
     if (this.directionBlocks(execution) || this.calculationRegistrationHolds.has(execution.executionId)) return
+    const recheckActive = hasPartialActiveRead(execution)
     if (!boundary) {
       if (execution.phase === 'completed') return
       await this.startExecution(execution, true)
     } else if ((execution.phase === 'suspended' || execution.phase === 'suspending') && !this.helperRetirementsPending.has(execution.executionId)) {
       await this.resumeExistingExecution(execution, boundary)
-    } else if (this.nativeChanged.delete(execution.executionId) || this.helperRetirementsPending.has(execution.executionId)) {
+    } else if (this.nativeChanged.delete(execution.executionId) || this.helperRetirementsPending.has(execution.executionId) || recheckActive) {
       const before = await boundary.readManagedParticipantState(text(execution.nativeThreadId, 'native state identity'))
+      if (recheckActive && (before.threadId !== execution.nativeThreadId || before.executionId !== execution.executionId
+          || before.control?.custodyId !== execution.nativeCustodyId)) return
       const actual = await this.settleHelperRetirement(execution, boundary, before)
       if (!actual) return
+      const activationStillCurrent = (current: ParticipantExecutionRecord) => hasPartialActiveRead(current)
+        && this.boundaries.get(current.executionId) === boundary && actual.threadId === current.nativeThreadId
+        && actual.executionId === current.executionId && actual.mode === current.request.mode
+        && actual.control?.custodyId === current.nativeCustodyId && this.disposition(current) === 'continue'
+        && !this.stopping && !this.requireControl().blocked() && !this.directionBlocks(current)
+        && !this.calculationRegistrationHolds.has(current.executionId)
+      if (recheckActive && !activationStillCurrent(this.lookupExecution(execution.executionId)!)) return
       if (await this.recordNativeCompletion(execution, actual)) return
-      if (actual.freshness === 'fresh' && nativeCompletionHasWork(actual) && execution.phase === 'completed') {
-        await this.updateExecution(execution.executionId, { phase: 'running', lastNativeState: operationalNativeReadback(actual) })
+      const confirmedActive = recheckActive && actual.freshness === 'fresh' && actual.lifecycle === 'active'
+        && actual.control?.held === false && !actual.control.unsupportedReason && actual.uncertainInputs.length === 0
+        && (actual.mode === 'goal' ? ['active', 'blocked'].includes(actual.goal?.status ?? '') : actual.activeTurnId !== null)
+      if (confirmedActive || (actual.freshness === 'fresh' && nativeCompletionHasWork(actual) && execution.phase === 'completed')) {
+        await this.updateExecution(execution.executionId, { phase: 'running', lastNativeState: operationalNativeReadback(actual) },
+          confirmedActive ? activationStillCurrent : undefined)
         await this.reportExecution(execution, 'running')
       } else if (actual.freshness === 'fresh' && execution.phase === 'completed'
           && nativeOutputCollections(execution).some(collection => !isCollectionSettled(collection))) {

@@ -1206,6 +1206,56 @@ test('investigation retirement preserves independent researcher execution and re
   } finally { controller.abort(); await running?.catch(() => undefined); await h.cleanup() }
 })
 
+test('an executive with a partial post-resume read becomes running on a fresh read of its original active custody', async () => {
+  const h = await harness()
+  const controller = new AbortController()
+  const factory = (h.host as unknown as { boundaryFactory: {
+    create(workspace: string, callbacks: ParticipantBoundaryCallbacks): ParticipantNativeExecution
+  } }).boundaryFactory
+  const create = factory.create.bind(factory)
+  let readback: 'partial' | 'held' | 'mismatched' | 'paused' | 'running' = 'partial'
+  let observed = ''
+  factory.create = (workspace, callbacks) => {
+    const native = create(workspace, callbacks)
+    return { ...native, readManagedParticipantState: async (threadId, signal) => {
+      const state = await native.readManagedParticipantState(threadId, signal)
+      if (state.executionId !== 'executive' || state.lifecycle !== 'active'
+          || !h.calls.some(call => call.execution === 'executive' && call.operation === 'activate')) return state
+      observed = readback
+      if (readback === 'partial') return { ...state, freshness: 'partial', readErrors: [
+        { source: 'thread', reason: 'active managed thread and latest turn read do not establish one current turn' },
+      ] }
+      if (readback === 'held') return { ...state, control: { ...state.control!, held: true } }
+      if (readback === 'mismatched') return { ...state, control: { ...state.control!, custodyId: 'different-session' } }
+      if (readback === 'paused') return { ...state, goal: { ...state.goal!, status: 'paused' } }
+      return state
+    } }
+  }
+  let running: Promise<unknown> | null = null
+  try {
+    await h.add('root', 'mission.role1', 'role1')
+    await h.add('executive', 'investigation-A', 'executive')
+    running = h.host.run(controller.signal)
+    await h.waitFor(() => h.host.lookupExecution('executive')?.phase === 'unknown')
+    assert.equal(h.host.lookupExecution('executive')!.lastNativeState?.freshness, 'partial')
+    const original = h.nativeRequests.filter(call => call.request.executionId === 'executive').map(call => call.operation)
+    for (const unavailable of ['held', 'mismatched', 'paused'] as const) {
+      readback = unavailable
+      await h.waitFor(() => observed === unavailable)
+      assert.equal(h.host.lookupExecution('executive')!.phase, 'unknown')
+    }
+    readback = 'running'
+    await h.waitFor(() => h.rows.get('participant:participant-executive')?.document.execution_state === 'running')
+    const settled = h.host.lookupExecution('executive')!
+    assert.equal(settled.phase, 'running')
+    assert.equal(settled.nativeThreadId, 'thread-executive')
+    assert.equal(settled.nativeCustodyId, 'custody-executive')
+    assert.equal(settled.lastNativeState?.freshness, 'fresh')
+    assert.deepEqual(h.nativeRequests.filter(call => call.request.executionId === 'executive').map(call => call.operation), original)
+    assert.equal(h.calls.filter(call => call.execution === 'executive' && call.operation === 'activate').length, 1)
+  } finally { controller.abort(); await running?.catch(() => undefined); await h.host.close(); await h.cleanup() }
+})
+
 test('a lost scientific reply retains the original operation and never repeats its effect', async () => {
   const h = await harness()
   const controller = new AbortController()
