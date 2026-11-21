@@ -603,7 +603,8 @@ export type CodexAppServerBoundaryOptions = {
   onManagedToolParkedBeforeDispatch?: (
     call: DynamicToolCall, context: GoalEpochOperationContext, event: ManagedToolParkEvent,
   ) => Promise<DynamicToolCallResult | null>
-  /** Pure owner input validation only. A rejection has no effect; state checks still run at execution. */
+  /** Validate input without executing its effect. A managed Host can retain the
+   * exact private request and refusal. State-dependent checks run in the effect lane. */
   preflightDynamicToolCall?: (
     call: DynamicToolCall,
     context: GoalEpochOperationContext,
@@ -4345,7 +4346,7 @@ export class CodexAppServerBoundary
     // no-op; it must not wait for unrelated custody merely to report its shape.
     const preflight = (async (): Promise<DynamicToolCallResult | null> => {
       try {
-        if (callerEnded()) return inactiveResult()
+        if (callerEnded()) return managed ? null : inactiveResult()
         const rejection = await this.options.preflightDynamicToolCall!(call, context)
         if (rejection === null) return null
         const checked = coerceDynamicToolResult(rejection)
@@ -4354,6 +4355,9 @@ export class CodexAppServerBoundary
         }
         return checked
       } catch (error) {
+        // The managed Host owns original outcomes and planned-park notices.
+        // Let its ordered handler reconcile anything the early check couldn't settle.
+        if (managed) return null
         // Pure validation cannot have an unknown write effect. A transport or
         // validator failure rejects this call without executing or replaying it.
         return { success: false, contentItems: [{ type: 'inputText',
@@ -4376,7 +4380,9 @@ export class CodexAppServerBoundary
     void queued.catch(fail)
     void preflight.then(async (rejection) => {
       if (rejection === null) return
-      const value = callerEnded() ? inactiveResult() : rejection
+      // A managed owner may already have saved a terminal refusal for this
+      // original. A park during that write still has that exact outcome.
+      const value = !managed && callerEnded() ? inactiveResult() : rejection
       await respond(value)
       result.resolve(value)
       completion.resolve()

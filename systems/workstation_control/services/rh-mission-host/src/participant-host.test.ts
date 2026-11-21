@@ -2048,6 +2048,85 @@ test('participant scientific usage serves exact owner guides without dispatching
   } finally { controller.abort(); await running?.catch(() => undefined); await h.cleanup() }
 })
 
+test('managed participant validates before writer admission and preserves original outcomes on replay', async t => {
+  let holdWriter = false, paused = false, waiting = false
+  let releaseWriter!: () => void
+  const heldWriter = new Promise<void>(resolve => { releaseWriter = resolve })
+  const h = await harness(async action => {
+    if (holdWriter) { waiting = true; await heldWriter }
+    return action()
+  }, undefined, () => paused)
+  t.after(async () => { releaseWriter(); await h.cleanup() })
+  await h.add('root', 'mission.role1', 'role1')
+  await h.host.initialize()
+  const execution = h.host.lookupExecution('root')!
+  type Dispatch = { callbacks(record: ParticipantExecutionRecord): ParticipantBoundaryCallbacks }
+  const callback = (h.host as unknown as Dispatch).callbacks(execution)
+  const context = { signal: new AbortController().signal, rootThreadId: 'thread-root', callerThreadId: 'thread-root',
+    parentThreadId: null, depth: 0, turnId: 'turn', status: 'root', grantId: null, assignmentId: null,
+    executionId: 'root', mode: 'goal' } as GoalEpochOperationContext
+  const call = (callId: string, operation = 'record_candidate'): DynamicToolCall => ({
+    threadId: 'thread-root', turnId: 'turn', callId, namespace: null, tool: 'rh_mission',
+    arguments: { operation, input: { candidate_id: 'bad!' } },
+  })
+  const issue = { code: 'mission_operation_request_invalid', location: '$.input.candidate_id', message: 'private submitted value' }
+  const refused = () => new MissionBridgeError('private diagnostic', 1, [issue], null, undefined, { action: 'validate_semantic_request' })
+  let validate: () => Promise<void> = async () => undefined
+  let validations = 0
+  h.bridge.validateSemanticRequest = async () => { validations++; await validate() }
+  const early = (id: string, operation?: string) => callback.preflightDynamicToolCall!(call(id, operation), context)
+  const dispatch = (id: string) => callback.onDynamicToolCall(call(id), context)
+  assert.equal(await early('ordinary', 'record_context'), null)
+  assert.equal(validations, 0)
+  assert.equal(await early('saved'), null)
+  assert.equal((await dispatch('saved')).success, true)
+  holdWriter = true
+  const held = dispatch('other-writer')
+  await h.waitFor(() => waiting)
+  validate = async () => { throw refused() }
+  let rejection: DynamicToolCallResult
+  try {
+    rejection = (await early('bad'))!
+    const result = JSON.parse(rejection.contentItems[0]!.text)
+    const id = createHash('sha256').update('root\0bad').digest('hex')
+    assert.equal(result.operation_id, id)
+    assert.equal(result.status, 'rejected')
+    assert.deepEqual(result.error, { code: 'mission_operation_request_invalid', outcome: 'not_executed' })
+    assert.doesNotMatch(rejection.contentItems[0]!.text, /private diagnostic|private submitted value/)
+    assert.equal((await early('evidence', 'interpret_material'))?.success, false)
+    const recovered = await callback.onDynamicToolCall({ ...call('read'), tool: 'rh_mission_organization',
+      arguments: { operation: 'original_operation', input: { operation_id: id } } }, context)
+    const original = JSON.parse(recovered.contentItems[0]!.text)
+    assert.deepEqual(original.original_request, { tool: 'rh_mission', arguments: call('bad').arguments })
+    assert.deepEqual(original.original_response, result)
+    assert.equal(await early('saved'), null, 'the earlier success always wins')
+    assert.equal(await early('other-writer'), null, 'prior pending intent cannot be completed by an early validator')
+    assert.equal(h.semanticCalls, 1, 'invalid calls did not enter scientific execution')
+  } finally { holdWriter = false; releaseWriter(); await held }
+  const reopened = (h.createHost() as unknown as Dispatch).callbacks(execution)
+  assert.deepEqual(await reopened.preflightDynamicToolCall!(call('bad'), context), rejection!)
+  assert.equal((await dispatch('saved')).success, true)
+  assert.equal(h.semanticCalls, 2)
+  h.loseSemanticReply()
+  const lost = await dispatch('lost')
+  assert.equal(JSON.parse(lost.contentItems[0]!.text).status, 'not_confirmed')
+  assert.equal(await early('lost'), null)
+  assert.deepEqual(await dispatch('lost'), lost)
+  assert.equal(h.semanticCalls, 3)
+  for (const uncertain of [new Error('validator offline'),
+    new MissionBridgeError('interrupted', null, [issue], 'SIGTERM', undefined, { action: 'validate_semantic_request' }),
+    new MissionBridgeError('mixed', 1, [issue, issue], null, undefined, { action: 'validate_semantic_request' }),
+    new MissionBridgeError('wrong action', 1, [issue], null, undefined, { action: 'read_organization' })]) {
+    validate = async () => { throw uncertain }
+    assert.equal(await early('uncertain'), null)
+  }
+  validate = async () => { paused = true; throw refused() }
+  assert.equal(await early('parked'), null, 'a pause while validation runs leaves the original on the ordered park path')
+  const prePauseCount = validations
+  assert.equal(await early('already-parked'), null)
+  assert.equal(validations, prePauseCount)
+})
+
 test('participant shape failures distinguish verified pre-dispatch rejection from uncertain effects', async t => {
   const h = await harness()
   t.after(() => h.cleanup())

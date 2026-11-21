@@ -51,6 +51,7 @@ export interface ParticipantBoundaryCallbacks {
   onGoalEpochDiagnostic(event: GoalEpochDiagnosticEvent): void
   onExecutionObservation(event: CodexExecutionObservation): RhObservationPosition | void
   isIndependentDynamicToolRead(call: DynamicToolCall, context: GoalEpochOperationContext): boolean
+  preflightDynamicToolCall?(call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult | null>
   onDynamicToolCall(call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult>
   onManagedToolParkedBeforeDispatch?(call: DynamicToolCall, context: GoalEpochOperationContext, event: ManagedToolParkEvent): Promise<DynamicToolCallResult | null>
   onNativeMaterialObserved(observation: GoalEpochNativeMaterialObservation, context: GoalEpochOperationContext): Promise<GoalEpochNativeMaterialCustodyOutcome | void>
@@ -187,6 +188,7 @@ function retainedAdmissionDenial(original: ParticipantOperationState): boolean {
   const tool = (original.request as JsonObject | null)?.tool
   if (tool === 'rh_mission_formal_grant' && error?.code === 'participant_formal_case_decided') return error.outcome === 'grant_not_issued'
   if (error?.outcome !== 'not_executed') return false
+  if (tool === 'rh_mission' && error.code === 'mission_operation_request_invalid') return true
   if (tool === 'rh_mission_a1_review' || tool === 'rh_mission_admission') return error.code === 'participant_runtime_formal_grant_required'
   return (tool === 'rh_mission' || tool === 'rh_mission_formal_grant')
     && (error.code === 'participant_execution_paused' || error.code === 'participant_control_admission_closed')
@@ -1142,13 +1144,14 @@ export class ParticipantMissionHost {
     return activation
   }
 
-  private callbacks({ executionId, participantId, responsibilityId, assignmentId }: ParticipantExecutionRecord): ParticipantBoundaryCallbacks {
+  private callbacks({ executionId, participantId, responsibilityId, assignmentId, role }: ParticipantExecutionRecord): ParticipantBoundaryCallbacks {
     const opportunity = { executionId, participantId, responsibilityId: assignmentId === null ? responsibilityId : null }
     return {
       onGoalEpochDiagnostic: event => { void this.diagnostic(executionId, event).catch(error => this.fail(error)) },
       onExecutionObservation: event => event.kind === 'tool' && event.source_method === 'item/tool/call'
         ? this.observer?.observe(event, executionId, true) : this.observer?.observe(event, executionId),
       isIndependentDynamicToolRead: isIndependentParticipantRead,
+      preflightDynamicToolCall: (call, context) => this.preflightSubmission(executionId, role, call, context),
       onDynamicToolCall: (call, context) => this.tool(executionId, call, context),
       onManagedToolParkedBeforeDispatch: (call, context, event) => this.parkedSubmission(executionId, call, context, event),
       onNativeMaterialObserved: (observation, context) => this.capture(executionId, observation, context),
@@ -1512,8 +1515,37 @@ export class ParticipantMissionHost {
     }) }] }
   }
 
-  private async tool(executionId: string, call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult> {
-    const execution = this.authenticated(executionId, call, context)
+  private async preflightSubmission(executionId: string, role: ParticipantRole, call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult | null> {
+    if (call.tool !== 'rh_mission' || role === 'closeout') return null
+    let request: ReturnType<typeof modelMissionCall>
+    try { request = modelMissionCall(call.arguments) } catch { return null }
+    if (request.operation !== 'record_candidate' && request.operation !== 'interpret_material') return null
+    const held = () => context.signal.aborted || this.stopping || this.closing || this.requireControl().blocked()
+    if (held()) return null
+    try {
+      await this.bridge.validateSemanticRequest({ schema_version: this.missionProjection(role).semanticRequestSchemaVersion, ...request }, context.signal)
+    } catch (error) {
+      if (held() || !(error instanceof MissionBridgeError) || error.commandDiagnostic?.action !== 'validate_semantic_request' ||
+          error.exitCode !== 1 || error.terminationSignal !== null || error.processDiagnostic.responseError !== null ||
+          error.ownerErrors.length !== 1) return null
+      const [issue] = error.ownerErrors
+      if (!issue || typeof issue !== 'object' || Array.isArray(issue)) return null
+      const { code, location } = issue as JsonObject
+      if (code !== 'mission_operation_request_invalid' || typeof location !== 'string' || !location.length) return null
+      const execution = this.authenticated(executionId, call, context)
+      if (this.directionBlocks(execution) || (context.internalHelper && execution.nativeHelpers?.[call.threadId]?.parentThreadId !== context.parentThreadId)) return null
+      // The normal tool owner retains the original author, exact input, optional A1
+      // intent and rejection. A prior success must replay through the ordered lane.
+      const refusal = { execution, error, retained: false }
+      const result = await this.tool(executionId, call, context, refusal)
+      return refusal.retained ? result : null
+    }
+    return null
+  }
+
+  private async tool(executionId: string, call: DynamicToolCall, context: GoalEpochOperationContext,
+    preflight?: { execution: ParticipantExecutionRecord; error: MissionBridgeError; retained: boolean }): Promise<DynamicToolCallResult> {
+    const execution = preflight?.execution ?? this.authenticated(executionId, call, context)
     const binding = this.binding(execution)
     const helper = context.internalHelper === true
     const recipient = helper ? { ...binding, nativeThreadId: call.threadId } : binding
@@ -1578,6 +1610,7 @@ export class ParticipantMissionHost {
           catch { this.a1Archive.issue(originalId, 'private_archive_registration_failed') }
         }
         if (original.state === 'completed') {
+          if (preflight) preflight.retained = retainedAdmissionDenial(original)
           return { success: original.success ?? true, contentItems: [{ type: 'inputText', text: JSON.stringify(await this.pages.begin(object(original.response, 'original participant response'), recipient, originalId)) }] }
         }
         if (original.state === 'pending') {
@@ -1585,6 +1618,7 @@ export class ParticipantMissionHost {
             ...originalEffectRecovery(call.tool, messageRequest, binding, originalId) }) }] }
         }
         admittedRequestDigest = original.requestDigest
+        if (preflight) throw preflight.error
       }
       if (call.tool === 'rh_mission_page' || call.tool === 'rh_mission_research_read_page') {
         // The content is already one verified page of the original result.
@@ -1715,7 +1749,8 @@ export class ParticipantMissionHost {
           decision_read: { tool: 'rh_mission_research_read', arguments: { mode: 'retrieve', selection: {
             mode: 'read', purpose: 'Read the signed Decision on this exact Case.', ids: [closedDecision] } } },
           meaning: 'Core declined this new grant because the Case already has a signed Decision. Read it for the disposition and its scope.' }
-      } else if (call.tool === 'rh_mission' && admittedRequestDigest !== null && !responseRecorded && participantShapeRejectedBeforeDispatch(error)) {
+      } else if (call.tool === 'rh_mission' && admittedRequestDigest !== null && !responseRecorded &&
+          ((preflight !== undefined && error === preflight.error) || participantShapeRejectedBeforeDispatch(error))) {
         response = { status: 'rejected', operation_id: originalId, error: { code: 'mission_operation_request_invalid', outcome: 'not_executed' },
           meaning: 'Core rejected the input before running the scientific operation. Correct the request and submit it again.' }
       } else {
@@ -1736,6 +1771,7 @@ export class ParticipantMissionHost {
         try { await this.operations.complete(originalId, binding, originalRequest, response, false); responseRecorded = true }
         catch { response.response_custody = 'unconfirmed' }
       }
+      if (preflight && error === preflight.error) preflight.retained = responseRecorded
       if (responseRecorded && response.status === 'rejected' && !ownerDispatchStarted && error instanceof ParticipantAdmissionDeniedError
           && error.plannedPauseId && (call.tool === 'rh_mission' || call.tool === 'rh_mission_formal_grant')) {
         const selection = stoppedSubmission(call, execution, this.missionProjection(execution.role).operationGuides)

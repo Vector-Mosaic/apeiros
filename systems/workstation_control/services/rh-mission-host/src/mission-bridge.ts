@@ -63,7 +63,7 @@ export type OwnerFailureDiagnosticObserver = (diagnostic: OwnerFailureDiagnostic
 
 const PARTICIPANT_COMMANDS = new Set([
   'admit_participant_runtime', 'read_organization', 'execute_organization_operation',
-  'participant_orientation', 'original_participant_operation', 'execute_participant_semantic_operation',
+  'participant_orientation', 'original_participant_operation', 'execute_participant_semantic_operation', 'validate_semantic_request',
   'execute_participant_research_read', 'capture_participant_material_observation',
   'issue_participant_formal_grant', 'execute_participant_formal', 'open_participant_admission_case',
   'execute_participant_formal_attempt', 'host_snapshot', 'reconstruct',
