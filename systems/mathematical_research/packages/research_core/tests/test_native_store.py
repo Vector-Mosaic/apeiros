@@ -379,12 +379,32 @@ class NativeStoreColdOpenTests(unittest.TestCase):
         source_root = root / "verified-export"
         source_root.mkdir()
         source_database = source_root / "workspace.sqlite3"
-        report = fixture.store.export_verified_backup(source_database)
+        archived = getattr(fixture, "archived_index_source", None)
+        if archived is None:
+            report = fixture.store.export_verified_backup(source_database)
+            exported = asdict(report)
+            exported["target"] = str(report.target)
+            envelope = store_module.canonical_payload({"schema": "native-store-test-verified-export.v1", "export": exported})
+            source = dict(database_sha256=report.backup_sha256, project_id=report.project_id,
+                project_commit=report.project_commit, root_digest=report.root_digest,
+                transition_head_digest=report.transition_head_digest,
+                canonical_authority_digest=report.canonical_authority_digest, captured_at=report.created_at)
+        else:
+            import hashlib
+            raw, digest = archived
+            if hashlib.sha256(raw).hexdigest() != digest:
+                raise ValueError("retained native test source differs from its approved bytes")
+            source_database.write_bytes(raw)
+            with closing(sqlite3.connect(source_database.as_uri() + "?mode=ro&immutable=1", uri=True)) as original:
+                original.row_factory = sqlite3.Row
+                metadata = original.execute("SELECT * FROM workspace_metadata WHERE singleton=1").fetchone()
+            source = dict(database_sha256=digest, project_id=metadata["project_id"],
+                project_commit=metadata["current_project_commit"], root_digest=metadata["current_root_digest"],
+                transition_head_digest=metadata["transition_head_digest"],
+                canonical_authority_digest=metadata["canonical_authority_digest"], captured_at=metadata["updated_at"])
+            envelope = store_module.canonical_payload({"schema": "native-store-test-archived-input.v1", "source": source})
         recovery._make_owner_read_only(source_database)
         recovery._apply_windows_write_deny(source_database, deny_delete=False)
-        exported = asdict(report)
-        exported["target"] = str(report.target)
-        envelope = store_module.canonical_payload({"schema": "native-store-test-verified-export.v1", "export": exported})
         filesystem_fixture = store_module.canonical_payload({
             "schema": "native-store-test-no-filesystem-qualification.v1",
             "scope": "export-only-profile-fixture",
@@ -403,11 +423,7 @@ class NativeStoreColdOpenTests(unittest.TestCase):
             # Explicit fixture input from the admitted installed built-v1 product;
             # this is not Git discovery or a fabricated worker-bundle identity.
         request = dict(schema=REQUEST_SCHEMA, job_id=uuid.uuid4().hex,
-            source=dict(backup_root=str(source_root), manifest_sha256=envelope.sha256,
-                database_sha256=report.backup_sha256, project_id=report.project_id,
-                project_commit=report.project_commit, root_digest=report.root_digest,
-                transition_head_digest=report.transition_head_digest,
-                canonical_authority_digest=report.canonical_authority_digest, captured_at=report.created_at),
+            source=dict(backup_root=str(source_root), manifest_sha256=envelope.sha256, **source),
             software=dict(release_sha=release, native_sha256=bridge.library_sha256,
                 format_id=bridge.format_id, projection_digest=projection_profile_digest(),
                 filesystem_capability_sha256=filesystem_fixture.sha256,

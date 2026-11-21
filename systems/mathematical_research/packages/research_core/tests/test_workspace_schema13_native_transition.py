@@ -1,10 +1,10 @@
 """Stopped additive native Store transition; execute on RH staging only.
 
-The existing cold-open fixture supplies real scientific rows, source extraction,
-native import and authenticated native publication. This file exercises the
+The fixed historical fixture supplies the scientific rows for source extraction,
+native introduction and authenticated native publication. This file exercises the
 actual offline schema executor, private registered execution and public stopped
 Store owner; it does not claim qualification of Host containment or activation.
-No existing retained database is read, copied, modified or rebuilt.
+Each case runs against its own temporary fixture Store.
 """
 from __future__ import annotations
 
@@ -29,68 +29,7 @@ from research_core import native_store_profile as profile
 from research_core import owner_content_access as content
 from research_core import workspace_schema as schema
 from research_core import workspace_store as store
-from research_core.owner_content_index import OwnerContentIndex
-from research_core.owner_content_projection import PROFILE_SHA256
 from research_core.research_model import deep_thaw
-from research_core.workspace_paths import WorkspacePaths
-
-
-def _initialize_schema12_fixture(paths, *, project_id, canonical_snapshot, actor, **_kwargs):
-    """Create only an empty retained schema12 root for offline fixture inspection.
-
-    The production constructor now creates schema13. An older source must have
-    its real registered12 root and physical schema, not a13 DB relabelled12.
-    Authoring its ordinary-index history requires a predecessor producer.
-    """
-    # MissionInterface creates its empty root before calling the Store
-    # constructor; direct Store fixtures leave creation to this helper.
-    if paths.root.exists() or paths.root.is_symlink():
-        if paths.root.is_symlink() or not paths.root.is_dir() or any(paths.root.iterdir()):
-            raise AssertionError("schema12 fixture requires a new or precreated empty real root")
-    else:
-        paths.root.mkdir(parents=True)
-    paths = WorkspacePaths.from_root(paths.root)
-    for directory in (paths.cas_sha256, paths.staging, paths.backups, paths.recovery):
-        directory.mkdir(parents=True, exist_ok=True)
-    authority = store.canonical_payload(store._verified_live_canonical_authority(canonical_snapshot, project_id=project_id))
-    now = "2026-10-29T00:00:00Z"
-    with closing(schema._connect_workspace(paths.database)) as connection:
-        connection.execute("PRAGMA foreign_keys=OFF")
-        for migration in schema.load_migrations():
-            if migration.version > 12:
-                break
-            for statement in schema._iter_statements(migration.sql):
-                connection.execute(statement)
-            connection.execute("INSERT INTO schema_migration VALUES(?,?,?,?)",
-                (migration.version, migration.name, migration.digest_sha256, now))
-        connection.execute("PRAGMA user_version=12")
-        connection.execute("PRAGMA foreign_keys=ON")
-        connection.execute("BEGIN IMMEDIATE")
-        descriptor = OwnerContentIndex(connection, PROFILE_SHA256,
-            integrity_error=store.WorkspaceIntegrityError,
-            compressed_storage=schema.owner_content_compressed_storage(schema.APPLICATION_VERSION),
-            current_root_storage=schema.owner_content_current_root_storage(schema.APPLICATION_VERSION)).bootstrap(())
-        if descriptor != store._empty_owner_content_descriptor():
-            raise AssertionError("schema12 fixture has another empty owner-content contract")
-        root = store._root6_commitment(project_id=project_id,
-            schema_contract=schema.registered_schema_contract(12), project_commit_no=0,
-            canonical_authority_digest=authority.sha256, predecessor_project_commit_no=None,
-            predecessor_root_digest=None, predecessor_transition_head_digest=None,
-            transition_head_digest=None)
-        connection.execute(
-            "INSERT INTO workspace_metadata(singleton,project_id,application_version,schema_version,"
-            "root_identity,lifecycle,canonical_authority_json,canonical_authority_digest,current_writer_epoch,"
-            "current_project_commit,current_root_digest,transition_head_digest,created_at,updated_at,"
-            "operating_mode,root_digest_version) VALUES(1,?,?,12,?,'offline',?,?,NULL,0,?,NULL,?,?,'mission_runtime',6)",
-            (project_id, schema.APPLICATION_VERSION, paths.root_identity, authority.text,
-             authority.sha256, root, now, now))
-        store._initialize_current_dependency_projection(connection, project_id=project_id, current_project_commit=0)
-        connection.execute("INSERT INTO project_commit(commit_no,project_id,root_digest,canonical_authority_digest,"
-            "transition_head_digest,command_id,created_by,created_at) VALUES(0,?,?,?,NULL,NULL,?,?)",
-            (project_id, root, authority.sha256, actor, now))
-        connection.execute("COMMIT")
-        schema.verify_schema(connection, schema_version=12)
-    return store.WorkspaceStore.open(paths, expected_project_id=project_id)
 
 
 class _InjectedMigrationInterruption(RuntimeError):
