@@ -2426,7 +2426,9 @@ _OPERATIONS = (
         "interpret-material",
         (
             "Create attributable Evidence by interpreting preserved material within your assignment. "
-            "Revising an existing Evidence identity requires its maintenance scope. A distinct "
+            "Revising an existing Evidence identity requires its maintenance scope. Role1 or a holder "
+            "of that scope can use rh_mission_organization grant_maintenance. A native helper can ask "
+            "its parent to arrange the grant for the parent's participant or pass the revision to the maintainer. A distinct "
             "finding can use a new Evidence identity and cite the earlier material. One "
             "Evidence meaning may cite several capture scopes; unrelied captures may "
             "remain pending without an annotation. Optional scientific_continuation with "

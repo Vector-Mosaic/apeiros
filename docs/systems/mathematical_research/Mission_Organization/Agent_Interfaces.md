@@ -446,6 +446,12 @@ without A's agreement, preserving the original history and attribution of the
 correction. The result must not make A appear to have authored or endorsed B's
 interpretation.
 
+For an existing Evidence record, Role1 or an authorized holder can use
+`rh_mission_organization`'s `grant_maintenance` operation with the record's
+bare ID, `owner_kind="evidence"` and `treatment_ids=null`. A native helper
+shares its parent's enrolled participant binding and can ask the parent to
+arrange that grant or to send the proposed change to the maintainer.
+
 Record identity follows the mathematical subject and relationship, not an
 author's identity. Another proof of the same conclusion may deserve separately
 addressable Evidence; a correction to the scope of the interpreted result may

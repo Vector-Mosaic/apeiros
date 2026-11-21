@@ -244,12 +244,16 @@ class BSDMissionGenesisCliTests(unittest.TestCase):
         self.assertEqual(interpret("calculation", "Initial calculation.", "initial")["status"], "completed")
         denied = interpret("calculation", "Stronger consequence.", "attempt-revision")
         self.assertEqual(denied["error"]["code"], "mission_operation_not_allowed", denied)
-        self.assertIn("maintenance scope", denied["error"]["message"])
-        self.assertIn("new Evidence", denied["error"]["message"])
+        message = denied["error"]["message"]
+        self.assertIn("grant_maintenance", message)
+        self.assertIn("new Evidence", message)
+        self.assertIn("native helper", message)
+        scope, _ = json.JSONDecoder().raw_decode(message.partition("grant_maintenance with scope ")[2])
+        self.assertEqual(scope, {"owner_kind": "evidence", "owner_id": "calculation", "treatment_ids": None})
         self.assertEqual(interpret("stronger-result", "Stronger consequence.", "new-evidence")["status"], "completed")
         organization.apply("grant_maintenance", {
             "grant_id": "grant-calculation", "grantee_kind": "participant", "grantee_id": worker["participant_id"],
-            "scope": {"owner_kind": "evidence", "owner_id": "calculation", "treatment_ids": None},
+            "scope": scope,
             "reason": "Maintain the original calculation.",
         }, executive)
         self.assertEqual(interpret("calculation", "Updated calculation.", "granted-revision")["status"], "completed")

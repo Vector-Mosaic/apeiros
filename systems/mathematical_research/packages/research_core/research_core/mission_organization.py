@@ -737,16 +737,23 @@ def authorize_scientific_effect(state: OrganizationState, binding: Mapping[str, 
         elif value["creation"] and scope["owner_kind"] == "context" and scope["treatment_ids"] is None and facts["role"] in {"role1", "executive"} and facts["current_holder"] and not facts["preparing"]:
             continue
         elif not _maintenance_scope(state, facts, scope, grant_id):
-            message = (f"Revising {scope['owner_kind']} {scope['owner_id']} requires its current "
-                       "maintenance scope. Ask the responsible executive for that scope or pass "
-                       "the correction to its maintainer.")
+            message = f"Revising {scope['owner_kind']} {scope['owner_id']} requires its current maintenance scope."
             if scope["owner_kind"] == "evidence":
-                message += " A distinct finding can be preserved as new Evidence with its own identity."
+                message += (
+                    " A native helper can send the proposed revision and its sources to its parent. "
+                    "The maintainer can revise the Evidence. A distinct finding can be preserved as new Evidence "
+                    "with its own identity and a reference to the earlier result."
+                )
             elif scope["owner_kind"] == "candidate":
                 message += (
                     " Give your parent the exact Candidate revision, qualification and any Evidence reference, "
-                    "or send them to the maintainer via rh_mission_message. Role1 or an authorized holder "
-                    "can use rh_mission_organization operation grant_maintenance with scope "
+                    "or send them to the maintainer via rh_mission_message."
+                )
+            else:
+                message += " Ask the responsible executive for that scope or pass the correction to its maintainer."
+            if scope["owner_kind"] in {"evidence", "candidate"}:
+                message += (
+                    " Role1 or an authorized holder can use rh_mission_organization operation grant_maintenance with scope "
                     + canonical_json_bytes(scope).decode("utf-8")
                     + ". Use organization usage for_operation=grant_maintenance for the grantee and other inputs."
                 )
@@ -1085,10 +1092,17 @@ def organization_usage(*, participant: bool, for_operation: str | None = None) -
         guide["candidate_scope_example"] = {
             "owner_kind": "candidate", "owner_id": "squarefree-product-cases", "treatment_ids": None,
         }
+        guide["evidence_scope_example"] = {
+            "owner_kind": "evidence", "owner_id": "local-rank-calculation", "treatment_ids": None,
+        }
         guide["candidate_guidance"] = (
             "Use the Candidate's bare identity as owner_id. Select the actual participant, assignment or "
             "responsibility in grantee_kind and grantee_id. Role1 can issue this grant. Other issuers "
             "must already hold the scope. An organic native helper can ask its parent to arrange the grant."
+        )
+        guide["evidence_guidance"] = (
+            "Use the Evidence's bare identity as owner_id. An organic native helper shares its parent's "
+            "participant binding. The parent can arrange a grant to that participant for the exact Evidence."
         )
     return guide
 
