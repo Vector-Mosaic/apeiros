@@ -20,9 +20,8 @@ from rust_store_temporal_source import (
     PRESENT, SQLITE_MAX_INTEGER, TemporalSourceHistory, _export, _key, audit_temporal_history,
     audit_native_temporal_source_relation,
 )
-from rust_store_profile import ExperimentalStoreProfile
 from test_owner_content_rust_engine_prototype import _source, _capture
-import test_workspace_store_successor_writes as writer_fixture
+from rust_store_profile import retained_epoch_writer
 
 
 def _journal(cut, *, advances=(), retired=()):
@@ -168,9 +167,7 @@ class TemporalSourceHistoryTests(unittest.TestCase):
 
 class TemporalStoreIntegrationTests(unittest.TestCase):
     def test_real_store_history_has_complete_source_audit(self):
-        fixture = writer_fixture.SuccessorWorkspaceWriterTests(methodName="runTest")
-        self.addCleanup(fixture.doCleanups)
-        fixture.setUp()
+        fixture = retained_epoch_writer(self)
         first = fixture._commit_context(context_id="context.temporal-source",
             payload={"purpose": "first qualified argument"}, command_id="temporal.first",
             expected_revision=None, expected_digest=None)
@@ -179,41 +176,37 @@ class TemporalStoreIntegrationTests(unittest.TestCase):
             payload={"purpose": "second qualified argument"}, command_id="temporal.second",
             expected_revision=first_source["revision"], expected_digest=first_source["payload_digest"])
         second_source = fixture.store.read_context_revision("context.temporal-source")
-        profile = ExperimentalStoreProfile(fixture.store.paths.database)
-        with profile:
-            profile.introduce(fixture.store, lease=fixture.lease, command_id="temporal.introduction",
-                created_at="2026-10-04T00:00:00+00:00")
-            third = fixture._commit_context(context_id="context.temporal-source",
-                payload={"purpose": "third qualified argument"}, command_id="temporal.third",
-                expected_revision=second_source["revision"], expected_digest=second_source["payload_digest"])
-            # A retained stream failure proves the old-cut path is genuinely
-            # temporal, not incumbent filtering concealed by plausible answers.
-            from rust_index_engine_adapter import RustOwnerContentIndex
-            original_postings = RustOwnerContentIndex.postings
-            original_search = RustOwnerContentIndex.search_field
-            def postings(index, directory, **kwargs):
-                if directory[3] == "retained_history":
-                    raise AssertionError("temporal candidates scanned retained history")
-                return original_postings(index, directory, **kwargs)
-            def search(index, **kwargs):
-                if kwargs["directory_prefix"][3] == "retained_history":
-                    raise AssertionError("temporal candidates searched retained history")
-                return original_search(index, **kwargs)
-            with patch.object(RustOwnerContentIndex, "postings", postings), patch.object(RustOwnerContentIndex, "search_field", search):
-                for cut, phrase, revision in ((first.project_commit, "first", 1),
-                        (second.project_commit, "second", 2), (third.project_commit, "third", 3)):
-                    for variant in ("root", "delegated"):
-                        with fixture.store.direct_recovery_read_scope():
-                            page = fixture.store.read_owner_content_search_page(mission_id=fixture.mission_id,
-                                projection_variant=variant, kinds=("context",), fields=("content",),
-                                query=phrase + " qualified argument", source_project_commit=cut,
-                                revision_scope="current_at_cut")
-                        self.assertEqual([item["reference"]["revision"] for item in page["items"]], [revision])
-            audit = audit_native_temporal_source_relation(fixture.store, profile,
-                scratch_file=Path(fixture.temporary.name) / "temporal-audit.sqlite")
-            self.assertTrue(audit["complete_source_timeline_checked"])
-            self.assertEqual(audit["store_cut"], third.project_commit)
-            self.assertGreater(audit["logical_intervals"], 0)
+        third = fixture._commit_context(context_id="context.temporal-source",
+            payload={"purpose": "third qualified argument"}, command_id="temporal.third",
+            expected_revision=second_source["revision"], expected_digest=second_source["payload_digest"])
+        # A retained stream failure proves the old-cut path is genuinely
+        # temporal, not incumbent filtering concealed by plausible answers.
+        from research_core.native_store import NativeIndex
+        original_postings = NativeIndex.postings
+        original_search = NativeIndex.search_field
+        def postings(index, directory, **kwargs):
+            if directory[3] == "retained_history":
+                raise AssertionError("temporal candidates scanned retained history")
+            return original_postings(index, directory, **kwargs)
+        def search(index, **kwargs):
+            if kwargs["directory_prefix"][3] == "retained_history":
+                raise AssertionError("temporal candidates searched retained history")
+            return original_search(index, **kwargs)
+        with patch.object(NativeIndex, "postings", postings), patch.object(NativeIndex, "search_field", search):
+            for cut, phrase, revision in ((first.project_commit, "first", 1),
+                    (second.project_commit, "second", 2), (third.project_commit, "third", 3)):
+                for variant in ("root", "delegated"):
+                    with fixture.store.direct_recovery_read_scope():
+                        page = fixture.store.read_owner_content_search_page(mission_id=fixture.mission_id,
+                            projection_variant=variant, kinds=("context",), fields=("content",),
+                            query=phrase + " qualified argument", source_project_commit=cut,
+                            revision_scope="current_at_cut")
+                    self.assertEqual([item["reference"]["revision"] for item in page["items"]], [revision])
+        audit = audit_native_temporal_source_relation(fixture.store,
+            scratch_file=Path(fixture.temporary.name) / "temporal-audit.sqlite")
+        self.assertTrue(audit["complete_source_timeline_checked"])
+        self.assertEqual(audit["store_cut"], third.project_commit)
+        self.assertGreater(audit["logical_intervals"], 0)
 
 
 if __name__ == "__main__":

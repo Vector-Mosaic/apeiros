@@ -66,11 +66,11 @@ FAILURE_CLASSES = {"AssertionError": 1, "ValueError": 2, "TypeError": 3,
     "AttributeError": 13, "NameError": 14}
 FAILURE_OWNERS = {name: ordinal for ordinal, name in enumerate((
     "full_store_adapter.py", "mission_interface.py", "workspace_store.py", "workspace_schema.py",
-    "owner_content_access.py", "owner_content_capture.py", "rust_store_profile.py",
-    "rust_index_engine_adapter.py", "context_revision.py", "mission_evidence.py",
+    "owner_content_access.py", "owner_content_capture.py", "native_store_profile.py",
+    "native_store.py", "context_revision.py", "mission_evidence.py",
     "owner_content_index.py", "owner_content_pages.py", "owner_content_storage.py",
     "rust_source_relation_audit.py", "rust_store_temporal_source.py",
-    "full_corpus_store_fixture.py", "test_full_corpus_native_store.py"), 1)}
+    "full_corpus_store_fixture.py", "test_full_store_adapter.py"), 1)}
 
 
 def _failure_detail(error, phase):
@@ -131,9 +131,8 @@ class CommandBinding:
 class MissionStoreAdapter:
     """One actual bound MissionInterface, with no alternate mutation implementation.
 
-    Enter any ExperimentalStoreProfile outside this adapter and keep it active
-    through shutdown. The same adapter works with an ordinary Store. Reads use
-    separate ordinary Store connections; no saved label is a completion proof.
+    Reads use separate Store connections. The caller can capture numeric
+    diagnostics from the native writer that executed each request.
     """
 
     def __init__(self, interface, *, executive_epoch_id, root_thread_id,
@@ -555,20 +554,21 @@ class SixSaveOracle:
 def storage_accounting(store):
     """Explicitly classify storage; physical free space is not live payload.
 
-    Legacy pages remain genuinely required by this experimental historical
-    reader, not yet removable control debris. No native accumulation forecast
-    follows from one disposable introduction or from database file size.
+    A retained Store may include legacy pages alongside the native index.
+    Fresh native genesis has no historical pages to account for.
     """
     with store.direct_recovery_read_scope(), store.snapshot_connection() as connection:
         names = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        legacy = int(connection.execute("SELECT COALESCE(SUM(length(node_digest)+length(node_kind)+length(node_json)),0) FROM owner_content_index_node").fetchone()[0])
+        legacy = (int(connection.execute("SELECT COALESCE(SUM(length(node_digest)+length(node_kind)+length(node_json)),0) FROM owner_content_index_node").fetchone()[0])
+                  if "owner_content_index_node" in names else 0)
         native_pages = native_blobs = native_refs = native_meta = witness = 0
         if "rhx_index_pages" in names:
             native_pages = int(connection.execute("SELECT COALESCE(SUM(length(body)),0) FROM rhx_index_pages").fetchone()[0])
             native_blobs = int(connection.execute("SELECT COALESCE(SUM(length(digest)+length(body)),0) FROM rhx_index_blobs").fetchone()[0])
             native_refs = int(connection.execute("SELECT COALESCE(SUM(length(digest)+length(CAST(refs AS TEXT))),0) FROM rhx_index_blob_refs").fetchone()[0])
             native_meta = int(connection.execute("SELECT COALESCE(SUM(length(manifest)),0) FROM rhx_index_meta").fetchone()[0])
-            witness = int(connection.execute("SELECT COALESCE(SUM(length(witness_json)+length(witness_sha256)),0) FROM rhx_store_profile").fetchone()[0])
+            if "rhx_store_profile" in names:
+                witness = int(connection.execute("SELECT COALESCE(SUM(length(witness_json)+length(witness_sha256)),0) FROM rhx_store_profile").fetchone()[0])
         page_bytes = int(connection.execute("PRAGMA page_size").fetchone()[0])
         free = int(connection.execute("PRAGMA freelist_count").fetchone()[0]) * page_bytes
     database = Path(store.paths.database)

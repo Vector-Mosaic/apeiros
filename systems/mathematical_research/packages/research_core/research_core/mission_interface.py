@@ -200,7 +200,6 @@ _Clock = Callable[[], datetime]
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _ACTOR = "coordinating-codex"
-_OWNER_BOOTSTRAP_ACTOR = "rh-mission-owner-genesis"
 _REPO_ROOT = Path(__file__).resolve().parents[5]
 
 _RECOVERY_OWNER_SUMMARY_FIELDS = {
@@ -917,9 +916,8 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
         project_id = _require_text(project_id, "project_id")
         mission_id = _require_text(mission_id, "mission_id")
         owner_command_id = _require_text(owner_command_id, "owner_command_id")
-        from .mission_preparation import PROJECT_ID as bsd_project_id
-        bsd = project_id == bsd_project_id
-        if (canonical_snapshot.state["project"]["id"] == bsd_project_id) != bsd:
+        target = for_project(project_id)
+        if canonical_snapshot.state["project"]["id"] != target.project_id:
             raise MissionInterfaceError("mission_interface_project_mismatch",
                 "The canonical target and the selected Mission belong to different projects.")
         try:
@@ -940,10 +938,12 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
         )
         attestation = attest_current_principal()
         owner_binding = stable_principal_owner_binding(attestation)
-        bootstrap_actor = "bsd-mission-owner-genesis" if bsd else _OWNER_BOOTSTRAP_ACTOR
-        subject = "bsd" if bsd else "rh"
+        subject = target.short_name.lower()
+        bootstrap_actor = f"{subject}-mission-owner-genesis"
         creation_basis = f"owner-authorized-{subject}-mission-genesis:{owner_command_id}"
 
+        from .native_store import admitted_library
+        admitted_library()
         paths = WorkspacePaths.from_root(workspace_root)
         if any((parent / "workspace.sqlite3").exists() for parent in paths.root.parents):
             raise MissionInterfaceError("mission_interface_workspace_collision",
@@ -961,12 +961,13 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
                     "Owner Mission workspace root collided during genesis.",
                 ) from exc
             paths = WorkspacePaths.from_root(paths.root)
-            store = WorkspaceStore.initialize_direct_mission_workspace(
-                paths,
-                project_id=project_id,
-                canonical_snapshot=canonical_snapshot,
-                actor=bootstrap_actor,
-            )
+            try:
+                store = WorkspaceStore.initialize_direct_mission_workspace(
+                    paths, project_id=project_id, canonical_snapshot=canonical_snapshot,
+                    actor=bootstrap_actor, owner_command_id=owner_command_id)
+            except BaseException:
+                WorkspaceStore._remove_empty_unpublished_genesis_root(paths)
+                raise
             metadata = store.read_metadata()
             lease = store.claim_writer(
                 owner=owner_binding,
@@ -989,6 +990,8 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
                 )
             paths.revalidate_physical(require_root=True, require_database=True)
             store = WorkspaceStore.open(paths, expected_project_id=project_id)
+            from .native_store_readiness import read_native_index_readiness
+            read_native_index_readiness(store)
             with store.snapshot_connection() as connection:
                 writer = connection.execute(
                     "SELECT m.current_project_commit, m.current_writer_epoch, "
@@ -1017,12 +1020,30 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
                 and int(writer["current_project_commit"]) == 0
                 and replay is None
             )
-            if not exact_writer or not (exact_replay or resumable_fresh_command):
+            genesis_unclaimed = False
+            if resumable_fresh_command and writer["current_writer_epoch"] is None:
+                from .native_store_genesis import read_origin
+                with store.snapshot_connection() as connection:
+                    origin = read_origin(connection)
+                    genesis_unclaimed = (origin is not None and origin["owner_command_id"] == owner_command_id
+                        and origin["actor"] == bootstrap_actor and origin["owner_principal"] == owner_binding
+                        and not connection.execute("SELECT 1 FROM writer_epoch LIMIT 1").fetchone())
+            if not genesis_unclaimed and (not exact_writer or not (exact_replay or resumable_fresh_command)):
                 raise MissionInterfaceError(
                     "mission_interface_workspace_collision",
                     "Existing Mission root is not the exact interrupted owner genesis.",
                 )
-            lease = store.reissue_writer_lease(attestation)
+            if genesis_unclaimed:
+                metadata = store.read_metadata()
+                from .workspace_store import _verified_live_canonical_authority, canonical_payload
+                expected_authority = canonical_payload(_verified_live_canonical_authority(canonical_snapshot, project_id=project_id))
+                if expected_authority.sha256 != metadata["canonical_authority_digest"]:
+                    raise MissionInterfaceError("mission_interface_workspace_collision", "Unclaimed genesis belongs to another canonical source.")
+                lease = store.claim_writer(owner=owner_binding, creation_basis=creation_basis,
+                    expected_project_commit=0, expected_root_digest=metadata["current_root_digest"],
+                    expected_canonical_authority_digest=metadata["canonical_authority_digest"])
+            else:
+                lease = store.reissue_writer_lease(attestation)
 
         store.initialize_direct_mission_genesis(
             validated_seed,

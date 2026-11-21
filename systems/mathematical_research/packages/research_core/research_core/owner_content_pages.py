@@ -24,7 +24,6 @@ from . import owner_content_index as index_module
 from .json_support import canonical_json_bytes, json_compatible
 from .observability import report_preparation_progress
 from .operation_timing import operation_timing_stage
-from .owner_content_current_worker import close_current_tree, prepare_current_tree, take_current_tree
 from .owner_content_storage import (
     decode_page_bytes, encode_page_bytes, frame_page_lifetime, page_reference_count,
 )
@@ -168,22 +167,14 @@ class PageObjectStore:
             raise self.integrity_error("owner content pages: lifetime reference is absent")
         return row
 
-    def _set_references(self, digest, previous, count):
-        try:
-            framed = frame_page_lifetime(previous, count)
-        except (TypeError, ValueError) as exc:
-            raise self.integrity_error("owner content pages: invalid lifetime count") from exc
-        if self.connection.execute(self._update_sql, (framed, digest, previous)).rowcount != 1:
-            raise self.integrity_error("owner content pages: lifetime preimage changed")
-
 
 
 class PageTree:
     """Authenticated COW pages shared by occurrence and ordinary descriptors.
 
     The caller owns schema, transaction, profile and source authorization.
-    Bootstrap spills whole-history ordering; individual sources/maps/vectors
-    and explicit deltas can still materialize. Cache charges are uncompressed
+    Bootstrap spills whole-history ordering; individual sources, maps and vectors
+    can still materialize. Cache charges are uncompressed
     canonical plus expanded views, not a bound on transient Python RSS.
     """
 
@@ -195,8 +186,7 @@ class PageTree:
                              - len(b"[]") - 1)
     _LEAF_ROW_MEMBER_BYTES = sum(len(name) + 3 for name in ("key", "value"))
     _BRANCH_ROW_MEMBER_BYTES = sum(len(name) + 3 for name in _CHILD_FIELDS)
-    _VALIDATION_FLAG_BYTES = len(canonical_json_bytes({"basic": False, "children": False, "native_json": False,
-                                                     "newly_persisted": False}))
+    _VALIDATION_FLAG_BYTES = len(canonical_json_bytes({"basic": False, "children": False, "native_json": False}))
 
     def __init__(self, packed, *, page_bytes=4096, compact_page_keys=True,
                  cache_items_limit=128, cache_bytes_limit=2 * 1024 * 1024):
@@ -296,7 +286,7 @@ class PageTree:
             # entries. Charge validation/provenance flags at their largest encoded
             # size; this is bounded encoded accounting, not a Python RSS claim.
             record = SimpleNamespace(body=body, basic=False, children=False, native_json=native_json,
-                newly_persisted=False, logical_body=None,
+                logical_body=None,
                 cache_size=size + self._VALIDATION_FLAG_BYTES)
             self._remember(key, record, record.cache_size)
         return record
@@ -314,12 +304,7 @@ class PageTree:
             body, raw, references = self._pending[digest]
             for reference in references:
                 visit(reference)
-            inserted = self.packed._persist(digest, body["kind"], raw)
-            resident = self._cache.get(("object", digest, body["kind"]))
-            if inserted and resident is not None:
-                # Only final-reachable new objects require zero-to-one edge
-                # activation. Merely warming an unchanged sibling does not.
-                resident[0].newly_persisted = True
+            self.packed._persist(digest, body["kind"], raw)
 
         visit(root["digest"])
         return root
@@ -355,85 +340,6 @@ class PageTree:
 
     def _cold_inline_membership_leaf(self, record):
         return False
-
-    def prepare_lifetime_reuse(self):
-        """Keep only byte-bound edge facts already resident in this operation.
-
-        Do not validate every generated page or unchanged warmed sibling.
-        Only newly persisted final-reachable pages whose normal use earned
-        basic codec/shape validation qualify, under the same accounted LRU
-        budget. Pending bodies and mutable decoded views do not survive this
-        handoff to the Store's late root finalization.
-        """
-        if not self.packed.current_root_storage:
-            return
-        for key in tuple(self._cache):
-            if key[0] != "object":
-                continue
-            record = self._cached(key)
-            if record is None or not record.basic or not record.newly_persisted:
-                continue
-            _, digest, kind = key
-            raw = (_native_json_bytes if record.native_json else canonical_json_bytes)(record.body)
-            if hashlib.sha256(raw).hexdigest() != digest:
-                raise self.integrity_error("owner content pages: lifetime reuse body changed")
-            # Preserve the existing value/overflow and shape checks, not the
-            # unvalidated reference tuple supplied to _write by a constructor.
-            references = self._object_references(digest, kind)
-            previous = self._cache.pop(key, None)
-            if previous is not None:
-                self._cache_bytes -= previous[1]
-            self._remember(("lifetime", digest, kind), (raw, references),
-                           len(raw) + len(canonical_json_bytes(references)))
-        for key in tuple(self._cache):
-            if key[0] != "lifetime":
-                self._cache_bytes -= self._cache.pop(key)[1]
-        self._pending.clear()
-
-    def _lifetime_references(self, digest, kind, stored):
-        fact = self._cached(("lifetime", digest, kind))
-        if fact is None:
-            return self._object_references(digest, kind)
-        raw, references = fact
-        # Counts are mutable and were read just now. Reuse only the immutable
-        # payload, after checking actual persisted bytes including the codec.
-        if self.packed._stored_bytes(stored) != raw:
-            raise self.integrity_error("owner content pages: lifetime reuse persisted bytes changed")
-        return references
-
-    def replace_live_root(self, old_root, new_root):
-        """Change the sole serving root in the caller's SQLite transaction.
-
-        Activate new edges before releasing old edges. Only transitions through
-        zero visit descendants, so unchanged shared subtrees are not traversed.
-        Rollback restores pages, counts and both root/journal updates together.
-        """
-        if not self.packed.current_root_storage:
-            return
-        if not self.packed.connection.in_transaction:
-            raise self.integrity_error("owner content lifetime requires the writer transaction")
-        if old_root is not None and old_root["digest"] == new_root["digest"]:
-            return
-        with self.operation():
-            for initial, change in ((new_root["digest"], 1),
-                                    (None if old_root is None else old_root["digest"], -1)):
-                pending = [] if initial is None else [initial]
-                while pending:
-                    digest = pending.pop()
-                    kind, stored = self.packed._lifetime_row(digest)
-                    count = page_reference_count(stored)
-                    if count is None or (change < 0 and count == 0):
-                        raise self.integrity_error("owner content pages: invalid live reference preimage")
-                    if change > 0:
-                        self.packed._set_references(digest, stored, count + 1)
-                        if count == 0:
-                            pending.extend(self._lifetime_references(digest, kind, stored))
-                    elif count == 1:
-                        pending.extend(self._lifetime_references(digest, kind, stored))
-                        if self.packed.connection.execute(self.packed._delete_sql, (digest,)).rowcount != 1:
-                            raise self.integrity_error("owner content pages: retired object disappeared")
-                    else:
-                        self.packed._set_references(digest, stored, count - 1)
 
     def initialize_live_root(self, root):
         """One stopped conversion: mark current reachability, frame and sweep.
@@ -1042,53 +948,6 @@ class PageTree:
                     return found
         return None
 
-    def _rebalance(self, scope, pages):
-        result = []
-        for page in pages:
-            result.append(page)
-            while len(result) > 1 and min(result[-2]["used_bytes"], result[-1]["used_bytes"]) < self.page_bytes // 3:
-                page, other = result[-2:]
-                if page["kind"] != other["kind"] or page["height"] != other["height"]:
-                    raise self.integrity_error("owner content pages: sibling levels differ")
-                field = "entries" if page["kind"] == "range-cell" else "children"
-                repaired = self._pack(scope, page["kind"], self._node(page, scope)[field] + self._node(other, scope)[field])
-                result[-2:] = repaired
-                if len(repaired) > 1:
-                    break  # An indivisible routing entry may limit occupancy.
-        return result
-
-    def _mutate_leaf_entries(self, entries, changes):
-        # One mutation/preimage owner for ordinary and embedded leaves.
-        values = {tuple(item["key"]): item["value"] for item in entries}
-        for key, change in changes.items():
-            previous = None if key not in values else self._decode(values[key])
-            if callable(change):
-                replacement = change(previous)
-            else:
-                expected, replacement = change
-                if not _same_json(previous, expected):
-                    raise self.integrity_error("owner content pages: replacement preimage differs")
-            if replacement is None:
-                values.pop(key, None)
-            else:
-                values[key] = self._encode(replacement)
-        return [{"key": list(key), "value": value} for key, value in sorted(values.items())]
-
-    def _update(self, root, scope, changes):
-        if not changes:
-            return [root]
-        body = self._node(root, scope)
-        if root["kind"] == "range-cell":
-            items = self._mutate_leaf_entries(body["entries"], changes)
-            return [root] if items == body["entries"] else self._pack(scope, "range-cell", items)
-        children = body["children"]
-        fences = [tuple(child["first"]) for child in children]
-        batches = [{} for _child in children]
-        for key, change in changes.items():
-            batches[max(0, bisect_right(fences, key) - 1)][key] = change
-        pages = [page for child, batch in zip(children, batches) for page in self._update(child, scope, batch)]
-        return self._pack(scope, "range-branch", self._rebalance(scope, pages))
-
     def _position_payload(self, positions):
         exact = {"positions": positions}
         raw = canonical_json_bytes(exact)
@@ -1235,34 +1094,6 @@ class PageTree:
                 index_module._validate_directory_key(directory)
                 for key, value in self._posting_items(subtree, directory):
                     yield directory, self._posting(directory, key, value)
-
-    def replace_source(self, root, removals, additions):
-        with self._operation():
-            changes = {}
-            for removing, entries in ((True, removals), (False, additions)):
-                for directory, posting in entries:
-                    index_module._validate_directory_key(directory)
-                    value = posting.to_mapping()
-                    index_module._validate_posting_value(posting.key, value, directory)
-                    group = changes.setdefault(directory, {})
-                    if removing:
-                        if posting.key in group:
-                            raise self.integrity_error("owner content pages: duplicate removal")
-                        group[posting.key] = (self._factor(value), None)
-                    else:
-                        before, pending = group.get(posting.key, (None, None))
-                        if pending is not None:
-                            raise self.integrity_error("owner content pages: duplicate addition")
-                        group[posting.key] = (before, self._factor(value))
-
-            def replace_directory(previous, directory, delta):
-                before = previous if previous is not None else self._tree(directory, [])
-                after = self._finish(directory, self._update(before, directory, delta))
-                return after if after["count"] else None
-
-            batch = {directory: (lambda previous, d=directory, delta=delta: replace_directory(previous, d, delta))
-                     for directory, delta in changes.items()}
-            return self._commit(self._finish((), self._update(root, (), batch)))
 
 
 
@@ -1463,8 +1294,7 @@ class OccurrenceIndex(PageTree):
         return super()._value_references(scope, key, value)
 
     def _commit(self, root):
-        # The unchanged nonlexical writer runs nested in this operation. Its
-        # pages join the final root's reachability; no separate publication.
+        # Nested bulk construction contributes pages to the enclosing root.
         return root if self._depth > 1 else super()._commit(root)
 
     def _roots(self, root):
@@ -1492,30 +1322,6 @@ class OccurrenceIndex(PageTree):
             source["metadata"] = {name: item for name, item in source["metadata"].items()
                                   if name != "capture_descriptor"}
         return source
-
-    def _source_groups(self, collections):
-        from research_core.owner_content_access import SourceProjection, source_descriptor_entries
-
-        groups, ordinary, seen = {}, [], set()
-        for selected, sources in collections:
-            for source in sources:
-                if not isinstance(source, SourceProjection):
-                    raise self.integrity_error("owner content pages: update requires source projections")
-                # Presence is derived once per SOURCE, never once per variant.
-                for directory, posting in source_descriptor_entries(source, selected):
-                    key = (directory, posting.key)
-                    if key in seen:
-                        raise self.integrity_error("owner content pages: duplicate source membership")
-                    seen.add(key)
-                    ordinary.append((directory, posting))
-                    if directory[0] != "owner_inventory":
-                        continue
-                    identity = self._owner(directory, posting.key) + (posting.key[2],)
-                    value = posting.to_mapping()
-                    groups[(identity, selected)] = SimpleNamespace(
-                        inventory=posting, source=self._source_value(value, inventory=True),
-                        fields={name: text.casefold() for name, text in source.fields[directory[4]].items()})
-        return groups, ordinary
 
     def _binding(self, value, identity, *, authenticate=True):
         if (len(identity) != 6 or any(not isinstance(part, str) or not part for part in identity[:-1])
@@ -1623,99 +1429,6 @@ class OccurrenceIndex(PageTree):
                 or canonical_json_bytes(binding["lengths"]) != canonical_json_bytes(expected_lengths)):
             raise self.integrity_error(f"owner content pages: {reason} field coverage differs")
         return lexical_count
-
-    def _join_current_tree(self, job, root, scope, changes):
-        # A read-only worker cannot see this writer's private changes. Its
-        # proposal is usable only against the exact live read set.
-        with operation_timing_stage("index_current_worker_join"):
-            proposal = take_current_tree(job, root, scope, changes, self)
-            if proposal is not None:
-                successor, proofs, retained, read_count = proposal
-                if self._matches_current_reads(proofs):
-                    incoming = self._reachable_current_pages(successor, proofs, retained)
-                    if incoming is not None:
-                        with operation_timing_stage("index_current_worker_accepted"):
-                            self._pending.update(incoming)
-                            self.packed.node_reads += read_count
-                            return successor
-
-        # Private changes can also invalidate decoded views warmed earlier
-        # in this operation. Preserve this writer's unpublished constructions.
-        self._cache.clear()
-        self._cache_bytes = 0
-        with operation_timing_stage("index_current_worker_fallback"):
-            return self._edit(root, scope, changes)
-
-    def _matches_current_reads(self, proofs):
-        for digest, (kind, fingerprint) in proofs.items():
-            if digest in self._pending:
-                return False
-            row = self.packed.connection.execute(self.packed._select_sql, (digest,)).fetchone()
-            if (row is None or row[0] != kind or type(row[1]) is not bytes
-                    or hashlib.sha256(row[1]).digest() != fingerprint):
-                return False
-        return True
-
-    def _reachable_current_pages(self, successor, proofs, retained):
-        # The transport already checked the bytes of every generated page.
-        # Check distinct future edges before admitting any pages into the
-        # writer's existing commit/retirement graph.
-        outside = {successor["digest"]}
-        incoming = {}
-        for digest, (raw, references) in retained.items():
-            previous = self._pending.get(digest)
-            if previous is None:
-                incoming[digest] = (json.loads(raw), raw, references)
-            elif previous[1] != raw:
-                raise self.integrity_error("owner content pages: staged object collision")
-            outside.update(references)
-        outside.difference_update(retained)
-        outside.difference_update(proofs)
-        for digest in outside:
-            if (digest not in self._pending and self.packed.connection.execute(
-                    self.packed._select_sql, (digest,)).fetchone() is None):
-                return None
-        return incoming
-
-    def _edit(self, root, scope, changes):
-        return self._finish(scope, self._update(root, scope, changes)) if changes else root
-
-    def _replace_event_targets(self, root, targets):
-        """Compare every actual event preimage and edit its resident leaf.
-
-        Unchanged and negative targets retain the same authenticated lookup;
-        only the separate second traversal of changed paths is avoided.
-        """
-        if not targets:
-            return root
-        scope = self._scope("events")
-        pages = self._update_event_targets(root, scope, targets)
-        return root if pages == [root] else self._finish(scope, pages)
-
-    def _update_event_targets(self, root, scope, targets):
-        if not targets:
-            return [root]
-        if root.get("kind") == "range-cell":
-            # Keep the existing actual-value/absence reader and expected-old
-            # mutation checks. Timing covers reads only, never packing below.
-            with operation_timing_stage("index_event_preimages"):
-                preimages = self._get_many(root, scope, targets)
-            changes = {key: (preimages[key], after) for key, after in targets.items()
-                       if preimages[key] != after}
-            return self._update(root, scope, changes)
-        with operation_timing_stage("index_event_preimages"):
-            body = self._node(root, scope)
-        children = body["children"]
-        fences = [tuple(child["first"]) for child in children]
-        batches = [{} for _child in children]
-        for key, after in targets.items():
-            batches[max(0, bisect_right(fences, key) - 1)][key] = after
-        pages = [page for child, batch in zip(children, batches)
-                 for page in self._update_event_targets(child, scope, batch)]
-        # An unchanged routed negative must not trigger branch packing or
-        # rebalance. Changed paths use exactly the ordinary edit algorithm.
-        return ([root] if pages == children else
-                self._pack(scope, "range-branch", self._rebalance(scope, pages)))
 
     def build(self, inventory):
         """Bootstrap directly from caller-qualified source projections.
@@ -1918,231 +1631,6 @@ class OccurrenceIndex(PageTree):
             found = self._seek(roots["occurrences"], self._scope("occurrences"), found[0],
                                reverse=reverse, strict=True)
         return None
-
-    def replace_source(self, root, delta):
-        from research_core.owner_content_access import OwnerContentDelta
-
-        if not isinstance(delta, OwnerContentDelta):
-            raise self.integrity_error("owner content pages: update requires OwnerContentDelta")
-        if delta.pending_capture_projection:
-            raise self.integrity_error("owner content pages: update has pending Capture projection")
-        removed, removals = self._source_groups((("current_at_cut", delta.removed_current),
-                                                ("retained_history", delta.removed_retained)))
-        added, additions = self._source_groups((("retained_history", delta.added_retained),
-                                               ("current_at_cut", delta.added_current)))
-        with self._operation():
-            roots = self._roots(root)
-            changes, affected = {}, {}
-            for identity, selected in removed.keys() | added.keys():
-                affected.setdefault(identity, {})[selected] = added.get((identity, selected))
-            old_bindings, targets = {}, {}
-            replayed_sources, replayed_current_owners = set(), set()
-            for identity, replacement in sorted(affected.items()):
-                old = self._get(roots["occurrences"], self._scope("occurrences"), identity)
-                old_bindings[identity] = old
-                prepared = None if old is None else self._prepared_occurrence(identity, old)
-                checked_fields = None
-
-                def assert_group(group, selected, reason):
-                    nonlocal checked_fields
-                    flag = "current" if selected == "current_at_cut" else "retained"
-                    if prepared is None or not old[flag]:
-                        raise self.integrity_error(f"owner content pages: {reason} is absent")
-                    _directory, inventory = self._inventory_at(roots, prepared, selected)
-                    if inventory._canonical_bytes() != group.inventory._canonical_bytes():
-                        raise self.integrity_error(f"owner content pages: {reason} qualifications differ")
-                    # Same exact map/source may serve both selections. Each
-                    # inventory is still authenticated, including Capture's
-                    # full descriptor; only equal source-field work is reused.
-                    if checked_fields is None or checked_fields != group.fields:
-                        self._assert_source_fields(prepared, group.fields, selected, reason=reason)
-                        checked_fields = group.fields
-
-                flags = {}
-                for selected, flag in (("current_at_cut", "current"), ("retained_history", "retained")):
-                    key = identity, selected
-                    if key in removed:
-                        assert_group(removed[key], selected, "occurrence removal preimage")
-                    elif key in added and old is not None and old[flag]:
-                        assert_group(added[key], selected, "occurrence addition collision")
-                        replayed_sources.add(key)
-                        if selected == "current_at_cut":
-                            replayed_current_owners.add(identity[:2] + identity[3:5])
-                    flags[flag] = (replacement[selected] is not None if selected in replacement
-                                   else bool(old is not None and old[flag]))
-                incoming = [group for selected, group in replacement.items() if group is not None]
-                chosen = incoming[0] if incoming else None
-                if chosen is not None:
-                    if any(group.fields != chosen.fields or group.inventory._canonical_bytes() != chosen.inventory._canonical_bytes()
-                           for group in incoming[1:]):
-                        raise self.integrity_error("owner content pages: current/retained occurrence qualifications differ")
-                    for selected, flag in (("current_at_cut", "current"), ("retained_history", "retained")):
-                        if selected not in replacement and flags[flag]:
-                            assert_group(chosen, selected, "current/retained occurrence qualifications")
-                else:
-                    for selected, flag in (("current_at_cut", "current"), ("retained_history", "retained")):
-                        if flags[flag]:
-                            self._inventory_at(roots, prepared, selected)
-                targets[identity] = chosen, flags
-                del prepared, checked_fields
-            # The source owner above admits an equal existing addition as a
-            # replay. Preserve the ordinary writer's strict insertion rule by
-            # omitting only individually authenticated, equal memberships.
-            # Capture selectors and field-presence rows need their own exact
-            # checks; inventory equality alone does not stand in for them.
-            # New source/scope additions never need these replay lookups.
-            removed_memberships = {(directory, posting.key) for directory, posting in removals}
-            ordinary_additions = []
-            for directory, posting in additions:
-                if directory[0] == "current_field_presence":
-                    replayed = directory[1:3] + posting.key in replayed_current_owners
-                else:
-                    replayed = (self._owner(directory, posting.key) + (posting.key[2],),
-                                directory[3]) in replayed_sources
-                if replayed and (directory, posting.key) not in removed_memberships:
-                    previous = super().posting(roots["ordinary"], directory, posting.key)
-                    if previous is not None and previous._canonical_bytes() == posting._canonical_bytes():
-                        continue
-                ordinary_additions.append((directory, posting))
-            # Every supplied preimage and surviving scope agreement is checked
-            # before staging replacement bindings. No lexical Posting roundtrip
-            # or retained-history scan stands between source and its field map.
-            new_bindings, current_revisions_by_owner = {}, {}
-            for identity, (chosen, flags) in sorted(targets.items()):
-                old = old_bindings[identity]
-                if not any(flags.values()):
-                    new = None
-                elif chosen is None:
-                    new = {**old, **flags}
-                else:
-                    source_digest = self._factor({**chosen.source, "positions": [], "field_length": None})["source"]
-                    facts, lengths = {}, {}
-                    owner = identity[:-1]
-                    previous = self._map_values(old, owner)
-                    # Reuse an adjacent actual occurrence's owner-local map for
-                    # a new revision. No revision-number arithmetic or free map.
-                    anchor = old
-                    if anchor is None:
-                        neighbor = self._seek(roots["occurrences"], self._scope("occurrences"), identity,
-                                              reverse=True, strict=True)
-                        if neighbor is None or neighbor[0][:-1] != owner:
-                            neighbor = self._seek(roots["occurrences"], self._scope("occurrences"), identity)
-                        if neighbor is not None and neighbor[0][:-1] == owner:
-                            anchor = neighbor[1]
-                            self._binding(anchor, neighbor[0])
-                            previous = self._map_values(anchor, owner)
-                    for field, length, grams in index_module._field_gram_positions(chosen.fields):
-                        if grams:
-                            lengths[field] = length
-                        for gram, absolute in grams.items():
-                            directory = ("lexical", owner[0], owner[1],
-                                "current_at_cut" if flags["current"] else "retained_history", owner[2], owner[3], field, gram)
-                            index_module._validate_directory_key(directory)
-                            facts[(field, gram)] = self._occurrence_position_payload(absolute,
-                                previous=previous.get((field, gram)), directory=directory,
-                                previous_field_length=None if anchor is None else anchor["lengths"].get(field))
-                        absolute = None
-                        del grams
-                    map_root = self._tree(self._map_scope(owner), []) if anchor is None else anchor["map"]
-                    delta = {key: (previous.get(key), facts.get(key)) for key in previous.keys() | facts.keys()
-                             if previous.get(key) != facts.get(key)}
-                    map_root = self._edit(map_root, self._map_scope(owner), delta)
-                    new = {"source": source_digest, "map": map_root, "lengths": lengths, **flags}
-                    del facts, previous
-                new_bindings[identity] = new
-                if new is not None and new["current"]:
-                    current_revisions_by_owner.setdefault(identity[:-1], []).append(identity[-1])
-                if old != new:
-                    changes[identity] = (old, new)
-            updated = dict(roots)
-            updated["occurrences"] = self._edit(roots["occurrences"], self._scope("occurrences"), changes)
-            head_changes, current_changes = {}, {}
-            for owner in sorted({identity[:-1] for identity in affected}):
-                old_head = self._get(roots["heads"], self._scope("heads"), owner)
-                revision = None if old_head is None else old_head["revision"]
-                if owner + (revision,) in new_bindings:
-                    new = new_bindings[owner + (revision,)]
-                    if new is None or not new["current"]:
-                        revision = None
-                # Keep the sorted occurrence order and conflict checks, but
-                # inspect only this owner's candidates, not the whole batch.
-                for candidate_revision in current_revisions_by_owner.get(owner, ()):
-                    if revision is not None and revision != candidate_revision:
-                        raise self.integrity_error("owner content pages: owner has multiple current heads")
-                    revision = candidate_revision
-                head = None if revision is None else {"revision": revision}
-                if head != old_head:
-                    head_changes[owner] = (old_head, head)
-                old_value = None if old_head is None else self._get(
-                    roots["occurrences"], self._scope("occurrences"), owner + (old_head["revision"],))
-                new_value = None if head is None else self._get(
-                    updated["occurrences"], self._scope("occurrences"), owner + (revision,))
-                old_facts, new_facts = self._map_values(old_value, owner), self._map_values(new_value, owner)
-                for field, gram in old_facts.keys() ^ new_facts.keys():
-                    inverse = owner[:4] + (field, gram, owner[4])
-                    current_changes[inverse] = ({"present": True} if (field, gram) in old_facts else None,
-                                                {"present": True} if (field, gram) in new_facts else None)
-            updated["heads"] = self._edit(roots["heads"], self._scope("heads"), head_changes)
-            current_root, current_scope = roots["current"], self._scope("current")
-            job = prepare_current_tree(self, current_root, current_scope, current_changes)
-            if job is None:
-                updated["current"] = self._edit(current_root, current_scope, current_changes)
-            try:
-                updated["events"] = self._edit_retained_events(roots, updated, affected, old_bindings, new_bindings)
-            except Exception:
-                # The original writer checked current membership before events.
-                # Preserve that error precedence if both projections reject.
-                if job is not None:
-                    self._join_current_tree(job, current_root, current_scope, current_changes)
-                raise
-            else:
-                if job is not None:
-                    updated["current"] = self._join_current_tree(job, current_root, current_scope, current_changes)
-            finally:
-                close_current_tree(job)
-            updated["ordinary"] = super().replace_source(roots["ordinary"], removals, ordinary_additions)
-            delta = {(name,): (roots[name], updated[name]) for name in self._NAMES if roots[name] != updated[name]}
-            result = self._edit(root, self._ROOT, delta)
-            # Seal the combined graph, including an explicit caller's nested
-            # update. The ordinary writer's intermediate commit stays deferred.
-            with operation_timing_stage("index_page_persist"):
-                return super()._commit(result)
-
-    def _edit_retained_events(self, roots, updated, affected, old_bindings, new_bindings):
-        # Only affected occurrence boundaries and their immediate retained
-        # successors can change a canonical presence event. Metadata and
-        # position-only differences do not themselves create new events.
-        targets = {}
-        for identity in affected:
-            old, new = old_bindings[identity], new_bindings[identity]
-            old_facts = self._map_values(old, identity[:-1]) if old is not None and old["retained"] else {}
-            new_facts = self._map_values(new, identity[:-1]) if new is not None and new["retained"] else {}
-            if old_facts.keys() == new_facts.keys() and bool(old and old["retained"]) == bool(new and new["retained"]):
-                continue
-            targets.setdefault(identity, set()).update(old_facts.keys() | new_facts.keys())
-            successor = self._retained_neighbor(updated, identity, strict=True)
-            if successor is not None:
-                targets.setdefault(successor[0], set()).update(old_facts.keys() | new_facts.keys())
-        event_targets = {}
-        for identity, hints in sorted(targets.items()):
-            previous = self._retained_neighbor(updated, identity, reverse=True, strict=True)
-            old_previous = self._retained_neighbor(roots, identity, reverse=True, strict=True)
-            current = self._get(updated["occurrences"], self._scope("occurrences"), identity)
-            previous_facts = self._map_values(None if previous is None else previous[1], identity[:-1])
-            old_previous_facts = self._map_values(None if old_previous is None else old_previous[1], identity[:-1])
-            current_facts = self._map_values(current, identity[:-1]) if current is not None and current["retained"] else {}
-            # An insertion can move an ABSENCE transition earlier: a gram
-            # in the old predecessor but neither the inserted occurrence
-            # nor its successor leaves a now-redundant false successor
-            # event. Include old boundary support, not only new presence.
-            # Retain every exact preimage/absence, but collect the keys
-            # before traversing their shared authenticated paths.
-            for field, gram in sorted(hints | old_previous_facts.keys() | previous_facts.keys() | current_facts.keys()):
-                key = identity[:4] + (field, gram, identity[4], identity[5])
-                present = (field, gram) in current_facts
-                event_targets[key] = ({"present": present} if current is not None and current["retained"]
-                                      and present != ((field, gram) in previous_facts) else None)
-        return self._replace_event_targets(roots["events"], event_targets)
 
     def _event(self, value):
         if not isinstance(value, dict) or set(value) != {"present"} or type(value["present"]) is not bool:

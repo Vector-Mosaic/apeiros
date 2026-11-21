@@ -25,7 +25,6 @@ for candidate in (PACKAGE_ROOT, TEST_ROOT):
 from research_core import workspace_schema as schema
 from research_core import workspace_store as store
 from research_core.context_revision import issue_context_revision, read_context_revision, _context_store_dependency_heads
-from research_core.mission_executive import prepare_direct_executive_epoch_failed_before_checkpoint_event
 from research_core.mission_interface import MissionInterface
 from research_core.mission_operation_contract import MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION, project_model_usage
 from research_core.mission_evidence import read_raw_capture, read_raw_capture_artifact
@@ -170,20 +169,8 @@ def organization_store_fixture(testcase, *, maintenance_scopes=(), quiesced=Fals
     def cleanup_migration():
         testcase.assertTrue(migration.doCleanups(), "native migration fixture cleanup failed")
     testcase.addCleanup(cleanup_migration)
-    def close_legacy_context(fixture):
-        chain = fixture.store.read_executive_epoch_events(
-            executive_epoch_id=fixture.executive_epoch_id, mission_id=fixture.mission_id)
-        event = prepare_direct_executive_epoch_failed_before_checkpoint_event(
-            executive_epoch_id=fixture.executive_epoch_id, mission_id=fixture.mission_id,
-            reconciliation={"stage": "goal_runtime",
-                            "failure_reason": "The historical fixture context ended without a checkpoint."})
-        fixture.store.fail_executive_epoch_before_checkpoint(
-            mission_id=fixture.mission_id, executive_epoch_id=fixture.executive_epoch_id,
-            event=event, expected_event_ordinal=int(chain[-1]["event_ordinal"]),
-            expected_event_digest=str(chain[-1]["event_digest"]), lease=fixture.lease,
-            command_id="organization-fixture.close-original-epoch", actor="organization-test-host",
-            expected_canonical_authority_digest=fixture.authority_digest)
-    _helper, fixture, _introduction = migration._fixture(before_quiesce=close_legacy_context,
+    _helper, fixture, _introduction = migration._fixture(
+        close_epoch=("organization-fixture.close-original-epoch", "organization-test-host"),
         commissioning_parent=commissioning_parent,
         commissioning_source_commit=commissioning_source_commit,
         commissioning_project_id=commissioning_project_id)

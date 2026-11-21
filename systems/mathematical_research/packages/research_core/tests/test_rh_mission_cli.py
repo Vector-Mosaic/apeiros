@@ -3540,8 +3540,13 @@ class RhMissionCliTests(unittest.TestCase):
             payload = json.loads(stream.getvalue())
             self.assertEqual(exit_code, 0, payload)
             self.assertEqual(payload["data"]["status"], "initialized")
+            native_index = payload["data"]["native_index"]
+            self.assertEqual((native_index["project_id"], native_index["witness_version"],
+                              native_index["current_project_commit"]),
+                             ("project.riemann_hypothesis", 4, 1))
+            self.assertEqual(native_index["format_id"], "rhx-temporal-frontcoded-v3")
             self.assertEqual(
-                payload["data"],
+                {key: value for key, value in payload["data"].items() if key != "native_index"},
                 {
                     "status": "initialized",
                     "project_id": "project.riemann_hypothesis",

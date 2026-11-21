@@ -18,10 +18,11 @@ from pathlib import Path
 import sqlite3
 import time
 
+from research_core.native_store import bridge_for
 from research_core.owner_content_access import iter_authenticated_sources, source_descriptor_entries
 from research_core.json_support import canonical_json_bytes, loads_strict_json_bytes
 from research_core.research_model import deep_thaw
-from rust_store_profile import authenticated_source_scope
+from rust_store_profile import authenticated_source_scope, graph_audit_snapshot
 
 
 ROLES = ("current", "events", "heads", "occurrences", "ordinary")
@@ -174,7 +175,7 @@ def _verify_field(db, call, digest, text):
     return True
 
 
-def audit_native_source_relation(store, profile, *, scratch_file: Path, progress=None):
+def audit_native_source_relation(store, *, scratch_file: Path, progress=None):
     """Full currently committed relation; old-cut temporal semantics are separate.
 
     The caller supplies a new file under its disposable scratch and owns cleanup.
@@ -186,7 +187,7 @@ def audit_native_source_relation(store, profile, *, scratch_file: Path, progress
         raise ValueError("audit requires a new explicit owned scratch file")
     started = time.perf_counter()
     with (closing(sqlite3.connect(scratch_file)) as expected,
-          store.direct_recovery_read_scope(), store.snapshot_connection() as connection):
+          graph_audit_snapshot(store) as connection):
         expected.execute("CREATE TABLE sources(key BLOB PRIMARY KEY,key_json BLOB NOT NULL,body BLOB NOT NULL,current INTEGER NOT NULL,retained INTEGER NOT NULL) WITHOUT ROWID")
         expected.execute("CREATE TABLE expected(role TEXT NOT NULL,key BLOB NOT NULL,value BLOB NOT NULL,PRIMARY KEY(role,key)) WITHOUT ROWID")
         expected.execute("CREATE TABLE verified_fields(digest TEXT PRIMARY KEY,folded_text BLOB NOT NULL) WITHOUT ROWID")
@@ -195,9 +196,9 @@ def audit_native_source_relation(store, profile, *, scratch_file: Path, progress
         with authenticated_source_scope(connection, project_id=store.project_id):
             source_counts = _expected_relation(connection, expected, project_id=store.project_id, cut=cut, progress=progress)
         binding = store_module_binding(connection, store.project_id, cut)
-        bridge = profile.bridge(connection)
+        bridge = bridge_for(connection)
         def call(request):
-            return bridge._call("rhx_read", binding, request)
+            return bridge.call("rhx_read", binding, request)
         graph = call({"op": "audit_structure"})
         if (graph.get("contract") != "rhx.audit.v1" or graph.get("complete_graph") is not True
                 or graph.get("source_relation_checked") is not False):

@@ -23,9 +23,7 @@ from research_core.owner_content_projection import (  # noqa: E402
     DELEGATED_FAMILY_KINDS, PROFILE_DIGEST, PROJECTION_FIELDS, ROOT_KINDS,
 )
 from research_core.workspace_store import WorkspaceIntegrityError  # noqa: E402
-from research_core.workspace_schema import (  # noqa: E402
-    APPLICATION_VERSION, LEGACY_MISSION_RUNTIME_APPLICATION_VERSION,
-)
+from research_core.workspace_schema import LEGACY_MISSION_RUNTIME_APPLICATION_VERSION  # noqa: E402
 
 
 PROJECT = "project.rh"
@@ -41,6 +39,9 @@ class OwnerContentAccessTests(unittest.TestCase):
     """
 
     def setUp(self):
+        self._new_projection_store()
+
+    def _new_projection_store(self):
         self.connection = sqlite3.connect(":memory:")
         self.addCleanup(self.connection.close)
         self.connection.execute(
@@ -86,31 +87,10 @@ class OwnerContentAccessTests(unittest.TestCase):
             self.connection.rollback()
             raise
 
-    def _delta(self, descriptor, delta):
-        self.connection.execute("BEGIN")
-        try:
-            updated = access.apply_owner_content_delta(
-                self.connection, descriptor=descriptor, delta=delta,
-            )
-            self.connection.commit()
-            return updated
-        except BaseException:
-            self.connection.rollback()
-            raise
-
-    def _retain_current_index(self, descriptor):
-        self.connection.execute("BEGIN")
-        try:
-            result = access._index(self.connection, descriptor).initialize_current_root_storage()
-            self.connection.execute(
-                "UPDATE workspace_metadata SET application_version=? WHERE singleton=1",
-                (APPLICATION_VERSION,),
-            )
-            self.connection.commit()
-            return result
-        except BaseException:
-            self.connection.rollback()
-            raise
+    def _next_snapshot(self, retained, current, *, cut):
+        # Give the reader only the selected root and its complete source projection.
+        self._new_projection_store()
+        return self._bootstrap(retained, current, cut=cut)
 
     def _query(self, descriptor, sources=(), *, calls=None, **options):
         sources = tuple(sources)
@@ -650,7 +630,7 @@ class OwnerContentAccessTests(unittest.TestCase):
         self.assertEqual(item["projection_commit"], 7)
         self.assertEqual(item["origin_project_commit"], 7)
 
-    def test_current_delta_preserves_history_and_fixed_cut_pages_after_pruning(self):
+    def test_later_serving_roots_preserve_history_and_fixed_cut_pagination(self):
         old = replace(self._source(origin=2), selected_at_commit=2)
         sibling = replace(self._source("evidence.second", origin=3), selected_at_commit=3)
         first_descriptor = self._bootstrap((old, sibling), cut=3)
@@ -661,11 +641,7 @@ class OwnerContentAccessTests(unittest.TestCase):
         self.assertTrue(first_page["has_more"])
 
         new = replace(self._source(revision=2, origin=4, content="corrected lemma"), selected_at_commit=4)
-        descriptor = self._delta(first_descriptor, access.OwnerContentDelta(
-            removed_current=(old,), added_retained=(new,), added_current=(new,),
-        ))
-        reclaimed = self._retain_current_index(descriptor)
-        self.assertGreater(reclaimed["deleted_nodes"], 0)
+        descriptor = self._next_snapshot((old, new, sibling), (new, sibling), cut=4)
         self.assertIsNone(self.connection.execute(
             "SELECT 1 FROM owner_content_index_node WHERE node_digest=?",
             (first_descriptor["root"]["digest"],),
@@ -697,12 +673,11 @@ class OwnerContentAccessTests(unittest.TestCase):
             retained_sources=(old, sibling, new), current_sources=(new, sibling),
         )
 
-        # Later writes automatically reclaim obsolete physical pages. Neither
-        # the old query continuation nor historical content needs those pages.
+        # The next serving database has never contained the earlier physical roots.
         latest = replace(self._source(revision=3, origin=6, content="different result"), selected_at_commit=6)
-        latest_descriptor = self._delta(descriptor, access.OwnerContentDelta(
-            removed_current=(new,), added_retained=(latest,), added_current=(latest,),
-        ))
+        latest_descriptor = self._next_snapshot(
+            (old, new, latest, sibling), (latest, sibling), cut=6,
+        )
         self.assertIsNone(self.connection.execute(
             "SELECT 1 FROM owner_content_index_node WHERE node_digest=?",
             (descriptor["root"]["digest"],),
@@ -724,22 +699,19 @@ class OwnerContentAccessTests(unittest.TestCase):
         self.assertEqual([item["reference"] for item in continued["items"]], [sibling.reference])
         self.assertFalse(continued["has_more"])
 
-    def test_capture_delta_replaces_only_root_occurrence_not_custody_or_delegated_membership(self):
+    def test_capture_reads_distinguish_root_occurrence_from_custody_and_delegated_membership(self):
         capture, pending = self._capture()
         sources = access.capture_source_projections(
             project_id=PROJECT, capture=capture, origin_commit=2,
             root_descriptor=pending, projection_commit=3,
         )
-        delegated, old, artifact = sources
-        descriptor = self._bootstrap(sources)
+        delegated, _, artifact = sources
         _, covered = self._capture(pending=False)
         new = access.capture_source_projections(
             project_id=PROJECT, capture=capture, origin_commit=2,
             root_descriptor=covered, projection_commit=5,
         )[1]
-        changed = self._delta(descriptor, access.OwnerContentDelta(
-            removed_current=(old,), added_retained=(new,), added_current=(new,),
-        ))
+        changed = self._bootstrap((*sources, new), (delegated, new, artifact), cut=5)
         self.assertEqual(self._query(changed, (*sources, new), kinds=("capture",), query="current_pending")["items"], [])
         current = self._query(changed, (*sources, new), kinds=("capture",), query="fully_covered")
         self.assertEqual(current["items"][0]["projection_commit"], 5)
@@ -759,7 +731,7 @@ class OwnerContentAccessTests(unittest.TestCase):
             current_sources=(delegated, new, artifact),
         )
 
-    def test_historical_capture_selects_old_projection_after_pruning_even_without_successor_match(self):
+    def test_historical_capture_selects_old_projection_without_an_old_root_or_successor_match(self):
         capture, pending = self._capture()
         delegated, old, artifact = access.capture_source_projections(
             project_id=PROJECT, capture=capture, origin_commit=2,
@@ -772,10 +744,7 @@ class OwnerContentAccessTests(unittest.TestCase):
         )[1]
         sources = (delegated, old, artifact, new)
         old_descriptor = self._bootstrap((delegated, old, artifact), cut=2)
-        descriptor = self._delta(old_descriptor, access.OwnerContentDelta(
-            removed_current=(old,), added_retained=(new,), added_current=(new,),
-        ))
-        self.assertGreater(self._retain_current_index(descriptor)["deleted_nodes"], 0)
+        descriptor = self._next_snapshot(sources, (delegated, new, artifact), cut=5)
         self.assertIsNone(self.connection.execute(
             "SELECT 1 FROM owner_content_index_node WHERE node_digest=?",
             (old_descriptor["root"]["digest"],),
@@ -858,8 +827,12 @@ class OwnerContentAccessTests(unittest.TestCase):
             added_retained=(evidence,), added_current=(evidence,),
             pending_capture_projection=True,
         )
-        with self.assertRaisesRegex(WorkspaceIntegrityError, "not completed its root Capture projection"):
-            self._delta(descriptor, pending_delta)
+        self.connection.execute("BEGIN")
+        try:
+            with self.assertRaisesRegex(WorkspaceIntegrityError, "not completed its root Capture projection"):
+                access.apply_owner_content_delta(self.connection, descriptor=descriptor, delta=pending_delta)
+        finally:
+            self.connection.rollback()
         _, covered = self._capture(pending=False)
         new = access.capture_source_projections(
             project_id=PROJECT, capture=capture, origin_commit=2,
@@ -871,20 +844,11 @@ class OwnerContentAccessTests(unittest.TestCase):
         self.assertEqual(finalized.removed_current, (old,))
         self.assertEqual(finalized.added_retained, (evidence, new))
         self.assertEqual(finalized.added_current, (evidence, new))
-        changed = self._delta(descriptor, finalized)
-        access.verify_owner_content_relation(
-            self.connection, descriptor=changed, retained_sources=(*sources, evidence, new),
-            current_sources=(delegated, artifact, evidence, new),
-        )
         explicitly_empty = access.with_capture_projection_changes(pending_delta, ())
         self.assertFalse(explicitly_empty.pending_capture_projection)
         self.assertEqual(explicitly_empty.added_retained, (evidence,))
         self.assertEqual(explicitly_empty.added_current, (evidence,))
-        unchanged_capture = self._delta(descriptor, explicitly_empty)
-        access.verify_owner_content_relation(
-            self.connection, descriptor=unchanged_capture,
-            retained_sources=(*sources, evidence), current_sources=(*sources, evidence),
-        )
+        self.assertEqual(explicitly_empty.removed_current, ())
 
     def test_lexical_field_union_pages_unique_exact_refs_after_positional_filter(self):
         sources = (
@@ -1079,10 +1043,9 @@ class OwnerContentAccessTests(unittest.TestCase):
         self.assertEqual([item["reference"] for item in first_page["items"]], [first_branch.reference])
         advanced = replace(self._source("branch.b", kind="branch", revision=2, origin=8), selected_at_commit=8)
         retired = replace(first_branch, retired_at_commit=9)
-        later = self._delta(initial, access.OwnerContentDelta(
-            removed_current=(first_branch, second_branch), removed_retained=(first_branch,),
-            added_retained=(retired, advanced), added_current=(advanced,),
-        ))
+        later = self._next_snapshot(
+            (*sources, retired, second_branch, advanced), (*sources, advanced), cut=9,
+        )
         with patch.object(access, "read_authenticated_source", side_effect=AssertionError("inventory body load")):
             continued = self._query(later, kinds=("branch",), fields=(), query="",
                 source_project_commit=5, page_size=2, after=first_page["next_after"],
@@ -1132,6 +1095,14 @@ class OwnerContentAccessTests(unittest.TestCase):
             self._query(descriptor, (old, new), historical_current=True)
 
     def test_evidence_creation_selection_and_retirement_have_distinct_historical_cuts(self):
+        def changes(descriptor, baseline, cut, **options):
+            return access.indexed_changes_page(
+                self.connection, project_id=PROJECT, mission_id=MISSION,
+                descriptor=descriptor, baseline_project_commit=baseline,
+                source_project_commit=cut, kinds=options.pop("kinds", ("evidence",)),
+                relations=options.pop("relations", ("new", "advanced", "retired")), **options,
+            )
+
         old = replace(self._source(origin=2), selected_at_commit=2)
         unselected = self._source(revision=2, origin=5, content="corrected lemma")
         created_descriptor = self._bootstrap((old, unselected), current=(old,), cut=5)
@@ -1146,12 +1117,10 @@ class OwnerContentAccessTests(unittest.TestCase):
         self.assertFalse(is_current(created_descriptor, unselected, 4))
         self.assertFalse(is_current(created_descriptor, unselected, 5))
         self.assertIsNone(unselected.selected_at_commit)
+        self.assertEqual(changes(created_descriptor, 2, 5)["items"], [])
 
         selected = replace(unselected, selected_at_commit=6)
-        selected_descriptor = self._delta(created_descriptor, access.OwnerContentDelta(
-            removed_current=(old,), removed_retained=(unselected,),
-            added_retained=(selected,), added_current=(selected,),
-        ))
+        selected_descriptor = self._next_snapshot((old, selected), (selected,), cut=6)
         self.assertEqual(selected.reference, unselected.reference)
         self.assertEqual(selected.origin_commit, 5)
         self.assertEqual(selected.document, unselected.document)
@@ -1162,19 +1131,13 @@ class OwnerContentAccessTests(unittest.TestCase):
                 self.assertFalse(is_current(selected_descriptor, selected, cut))
         self.assertFalse(is_current(selected_descriptor, old, 6))
         self.assertTrue(is_current(selected_descriptor, selected, 6))
-        # The old sealed descriptor still carries the unselected metadata.
-        self.assertTrue(is_current(created_descriptor, old, 5))
-        self.assertFalse(is_current(created_descriptor, unselected, 5))
+        self.assertEqual(changes(selected_descriptor, 2, 5)["items"], [])
 
         retired = replace(selected, retired_at_commit=8)
-        retired_descriptor = self._delta(selected_descriptor, access.OwnerContentDelta(
-            removed_current=(selected,), removed_retained=(selected,),
-            added_retained=(retired,),
-        ))
+        retired_descriptor = self._next_snapshot((old, retired), (), cut=8)
         self.assertTrue(is_current(retired_descriptor, retired, 7))
         self.assertFalse(is_current(retired_descriptor, retired, 8))
         self.assertFalse(is_current(retired_descriptor, old, 8))
-        self.assertTrue(is_current(selected_descriptor, selected, 7))
         self.assertEqual(retired.reference, selected.reference)
 
         for cut, expected in ((5, [old.reference]), (6, [selected.reference]),
@@ -1194,14 +1157,6 @@ class OwnerContentAccessTests(unittest.TestCase):
             retained_sources=(old, retired), current_sources=(),
         )
 
-        def changes(descriptor, baseline, cut, **options):
-            return access.indexed_changes_page(
-                self.connection, project_id=PROJECT, mission_id=MISSION,
-                descriptor=descriptor, baseline_project_commit=baseline,
-                source_project_commit=cut, kinds=options.pop("kinds", ("evidence",)),
-                relations=options.pop("relations", ("new", "advanced", "retired")), **options,
-            )
-
         # Creation at five is not head selection at six. Retired identity
         # descriptors still report all interval events, even with neither head.
         expected = {"kind": "evidence", "id": "evidence:evidence.first"}
@@ -1216,12 +1171,8 @@ class OwnerContentAccessTests(unittest.TestCase):
                     {**expected, "before_handle": before, "current_handle": current,
                      "changes": events},
                 ])
-        for descriptor, baseline, cut in (
-            (created_descriptor, 2, 5), (selected_descriptor, 2, 5),
-            (retired_descriptor, 2, 5), (retired_descriptor, 6, 7),
-            (retired_descriptor, 8, 9), (retired_descriptor, 8, 8),
-        ):
-            self.assertEqual(changes(descriptor, baseline, cut)["items"], [])
+        for baseline, cut in ((2, 5), (6, 7), (8, 9), (8, 8)):
+            self.assertEqual(changes(retired_descriptor, baseline, cut)["items"], [])
 
         capture = self._source("capture.delta", kind="capture", revision=0, origin=4,
                                variants=("delegated",))
@@ -1231,10 +1182,10 @@ class OwnerContentAccessTests(unittest.TestCase):
                               selected_at_commit=7)
         unchanged = tuple(replace(self._source(f"branch.unchanged.{number}", kind="branch", origin=2),
                                   selected_at_commit=2) for number in range(5))
-        expanded = self._delta(retired_descriptor, access.OwnerContentDelta(
-            added_retained=(capture, annotation, annotation2, *unchanged),
-            added_current=(capture, annotation2, *unchanged),
-        ))
+        expanded = self._next_snapshot(
+            (old, retired, capture, annotation, annotation2, *unchanged),
+            (capture, annotation2, *unchanged), cut=8,
+        )
         after = None
         collected = []
         pages = 0
@@ -1263,19 +1214,21 @@ class OwnerContentAccessTests(unittest.TestCase):
         self.assertEqual(changes(expanded, 2, 7, kinds=("capture-annotation",))["items"][0]["changes"],
                          ["new", "advanced"])
 
-    def test_retained_selection_metadata_replacement_requires_exact_preimage(self):
-        old = replace(self._source(origin=2), selected_at_commit=2)
-        unselected = self._source(revision=2, origin=5)
-        descriptor = self._bootstrap((old, unselected), current=(old,), cut=5)
-        selected = replace(unselected, selected_at_commit=6)
-        with self.assertRaisesRegex(WorkspaceIntegrityError, "occurrence addition collision qualifications differ"):
-            self._delta(descriptor, access.OwnerContentDelta(added_retained=(selected,)))
-        with self.assertRaisesRegex(WorkspaceIntegrityError, "occurrence removal preimage qualifications differ"):
-            self._delta(descriptor, access.OwnerContentDelta(removed_retained=(selected,)))
-        access.verify_owner_content_relation(
-            self.connection, descriptor=descriptor,
-            retained_sources=(old, unselected), current_sources=(old,),
-        )
+    def test_retained_python_descriptor_can_be_read_but_cannot_select_a_mission_writer(self):
+        source = self._source()
+        descriptor = self._bootstrap((source,))
+        legacy_index = access._index(self.connection, descriptor)
+        self.assertEqual(legacy_index.descriptor, descriptor)
+        self.assertFalse(hasattr(legacy_index, "apply_delta"))
+        self.assertFalse(hasattr(legacy_index, "retire_previous_root"))
+        self.connection.execute("BEGIN")
+        try:
+            for supplied, error in ((None, "requires a native"), (legacy_index, "update view differs")):
+                with self.subTest(index=supplied is not None), self.assertRaisesRegex(WorkspaceIntegrityError, error):
+                    access.apply_owner_content_delta(self.connection, descriptor=descriptor,
+                        delta=access.OwnerContentDelta(), index=supplied)
+        finally:
+            self.connection.rollback()
 
     def test_mutation_requires_writer_transaction_and_bootstrap_rejects_wrong_cut(self):
         source = self._source()
@@ -1312,8 +1265,7 @@ class OwnerContentAccessTests(unittest.TestCase):
     def test_bootstrap_uses_bulk_owner_and_audit_rederives_exact_membership(self):
         first = self._source(revision=2, origin=2, content="Straße qualified lemma")
         second = self._source(revision=10, origin=10, content="changed qualification")
-        with patch.object(OwnerContentIndex, "apply_delta", side_effect=AssertionError("incremental bootstrap")):
-            descriptor = self._bootstrap((second, first, first), current=(second,), cut=10)
+        descriptor = self._bootstrap((second, first, first), current=(second,), cut=10)
         access.verify_owner_content_relation(
             self.connection, descriptor=descriptor,
             retained_sources=iter((first, second, first)), current_sources=iter((second,)),

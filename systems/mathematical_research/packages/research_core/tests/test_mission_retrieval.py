@@ -443,14 +443,12 @@ class SelectedSearchProjectionHandoffTests(unittest.TestCase):
 class RootRetrievalTests(unittest.TestCase):
     setUpClass = classmethod(fixtures.DirectMissionInterfaceTests.setUpClass.__func__)
 
-    def setUp(self):
-        from test_workspace_schema13_native_transition import _initialize_schema12_fixture
-        # These retained Epoch/Capture/checkpoint cases use genuine schema12
-        # authority. Schema13 participant reads have separate current coverage;
-        # this fixture must not revive legacy Epoch writes on the new schema.
-        with mock.patch.object(store_module.WorkspaceStore, "initialize_direct_mission_workspace",
-                               side_effect=_initialize_schema12_fixture):
-            fixtures.DirectMissionInterfaceTests.setUp(self)
+    setUp = fixtures.DirectMissionInterfaceTests.setUp
+
+    def initialize_test_mission(self, root, **kwargs):
+        from historical_schema12_fixture import retained_mission_interface
+        return retained_mission_interface(self, root, project_id=kwargs["project_id"],
+            mission_id=kwargs["mission_id"], canonical_root=kwargs["canonical_snapshot"].repo_root)
 
     _request = staticmethod(fixtures.DirectMissionInterfaceTests._request)
     _authorize = fixtures.DirectMissionInterfaceTests._authorize

@@ -162,6 +162,29 @@ separate from existing native build and derivative-Capture evidence; see
 Packaging, selection, readiness/start and production observation remain distinct
 from this contract and its source implementation.
 
+### Native index for scientific Mission writes
+
+Every new Mission, in every environment and for every scientific subject, starts
+from an authenticated native index. The selected subject supplies the canonical
+authority, opening scientific material and Mission seed. The shared Store
+constructor and writer own physical index selection. To claim or take over a
+Mission writer, Core authenticates the current Store cut and its persisted
+native index profile and checks that the selected runtime can write that
+profile. Each new scientific commit checks the same binding, including an
+admitted-result rebind with an empty content delta. A stable principal may
+still recover a past receipt or release an existing lease to quiesce a
+predecessor Store for its explicit transition. A started Host, a matching
+scientific schema number, or a retained writer lease alone cannot select a
+different physical format.
+
+[Private operational or separate-project material omitted.]
+
+The pre-native page reader and fixed historical schemas serve authenticated
+history, reconstruction and offline conversion. Core has removed the
+incremental Python writer and its page worker. Production continues under its
+original selected software during native construction. Select the native-only
+release together with its verified physical adoption.
+
 ### Explicit compact ordinary-page profile
 
 `rhx-temporal-frontcoded-v3` introduces authenticated `RHXMAP03` ordinary
@@ -1661,38 +1684,15 @@ qualification choices under the performance-first engineering rule.
 
 #### Index commitment and cost
 
-The [RH performance-first engineering rule](../../Architecture.md#research-production-infrastructure-performance-first-engineering)
-governs whole-path Store, index and lifetime design. The incumbent is a control,
-not the idealized target by definition; preserve the required guarantees while
-deliberately evaluating coherent implementation and representation alternatives.
+[Private operational or separate-project material omitted.]
 
-Physical search/storage design is evaluated by total construction, storage,
-maintenance, query and audit work at the actual retained-history scale, not
-only by the speed of the current builder. Reconsider representation where
-character-position postings across projections and individually authenticated
-nodes amplify work; changing implementation language alone does not remove
-that amplification. The conservation boundary is the complete authorized
-discovery contract above, exact historical retrieval, source verification and
-recognition-critical qualifications, not the incumbent programming language or
-physical layout. The [compact-index decision](../../../../adr/20260917_rh_compact_owner_content_index.md)
-selects the compact representation integrated into the existing SQLite Store.
-No Rust port or replacement database is currently selected for production; this
-is selection truth, not a prohibition on qualified alternative designs or a
-requirement to exhaust incremental changes first. Current preparation, cost and
-deployment evidence lives in [Status](../../Status.md) and [Testing](../../Testing.md).
-It serves the existing cumulative-research outcome. The cross-owner
-preparation and
-capability-preservation boundary is in
-[RH development and release promotion](../../../workstation_control/Architecture.md#rh-development-verification-and-release-promotion).
-
-The selected schema12/root6 design uses one private content-addressed table
+The pre-native schema12/root6 design uses one private content-addressed table
 under the existing Store, with authenticated copy-on-write multiway pages,
 byte-bounded payloads, maximal whole tuple-component prefixes and leaf/branch
 suffix arrays. Factored immutable sources, occurrence and field maps, current
 membership and retained presence events avoid repeating complete qualified
 source/position facts in every lexical entry. Authenticated overflow and
-position-vector objects preserve large values. Production-owned modules supply
-the one ordinary engine; runtime does not import test implementations. Lexical
+position-vector objects preserve large values. The retained reader authenticates the original schema and these physical records. Lexical
 directory
 keys bind project, Mission, revision scope, projection variant, source family,
 declared field and casefolded character gram. Gram lengths one/two preserve
@@ -1729,50 +1729,13 @@ materializing and sorting the whole result set.
 `retained_history` keeps every eligible revision. `current_at_cut` replaces or
 removes memberships on head advancement/retirement in the same authoritative
 transaction; current queries do not traverse all matching retired revisions.
-Typed owner and Evidence auxiliary writes derive affected projection changes
-under the sole writer. Unrelated commits reuse the prior root. In v3 the writer
-activates a changed graph before releasing the old active root, reclaiming its
-now-unreachable objects within the same transaction. Physical incoming-reference
-counts preserve objects still shared with the new graph; rollback restores
-both logical state and page lifetime accounting. This avoids a whole-graph
-scan on every write. One explicit stopped initial prune initializes that
-accounting and removes accumulated obsolete objects; final `VACUUM` can return
-the freed pages to disk. This is not a rebuild of source projections or a
-deletion of research history. Construction correctness additionally requires
-independent relation-to-source rederivation
-in existing complete audit; hashes alone cannot establish missing-source
-coverage. No asynchronous service, lazy per-query build or all-owner fallback
-is added.
-Within one ordinary index update, retained-presence event preimages are read
-as one exact-key batch through the same authenticated page reader. Shared path
-prefixes are traversed once; each requested present or absent value still binds
-to its supplied root, scope and child summaries. The writer applies the same
-before/after delta and retains unchanged physical page identities. Branch routing
-constructs its child-fence list once per batch, not once per changed key. This
-introduces neither persistent trust nor an additional index or storage format.
-The Store keeps that operation's bounded index instance through late lifetime
-finalization in the same writer transaction. Only already-resident, validated
-views of newly persisted reachable pages are eligible for an immutable
-canonical-byte/outgoing-edge handoff;
-the existing shape, value and overflow checks still apply. Pending construction
-bodies do not survive the handoff. Lifetime processing still reads each current
-reference-count preimage and verifies the stored payload against the retained
-bytes before reusing edges, including duplicate edges. Cold or evicted entries
-use the normal authenticated reader. The same LRU item/encoded-byte limits apply,
-and transaction exit clears the retained state on success or failure. This does
-not move old-root retirement before successor validation or change rollback,
-canonical bytes, page layout or the historical discovery contract.
-Current lexical membership and retained presence events depend on the same
-source changes and occupy separate trees. A file-backed current-root writer
-can calculate the current tree on a second CPU while it computes the events
-tree. The worker opens the same Store read-only and returns proposed immutable
-pages together with the physical rows it read. The writer checks the request,
-file identity, returned page digests, outgoing references and every read row
-against its current transaction. A changed row, incomplete result or
-unavailable worker sends the calculation through the existing writer. Its
-unpublished pages remain available during that retry. The writer alone applies
-the combined root and lifetime updates. Each scientific transaction retains
-its own historical cut, including consecutive Captures in one filing.
+A pre-native Store with application-v3 lifetime frames can have an immutable
+journal descriptor for an older cut whose physical pages were already reclaimed.
+The reader derives that cut from the retained history in its authenticated
+serving root. The older stopped initial-prune operation authenticates reachability
+before reclaiming unused pages. Its complete audit rederives the index relation
+from scientific sources, including source coverage.
+
 The shared canonical JSON normalizer returns exact builtin scalar leaves
 directly, avoiding repeated domain-container checks during page packing. It
 continues normalizing every container descendant and mapping key; scalar-derived

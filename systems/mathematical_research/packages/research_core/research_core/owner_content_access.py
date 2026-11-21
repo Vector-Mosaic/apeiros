@@ -234,9 +234,13 @@ def apply_owner_content_delta(
         _integrity("owner-content maintenance has no authenticated prior descriptor")
     if delta.pending_capture_projection:
         _integrity("owner-content transaction has not completed its root Capture projection")
+    from .native_store import NativeIndex
     if index is None:
-        index = _index(connection, descriptor)
-    elif (index.connection is not connection or index.profile_digest != descriptor["projection_profile_digest"]
+        from .native_store_readiness import require_writable_native_descriptor
+        from .native_store_profile import index as native_index
+        require_writable_native_descriptor(connection, descriptor)
+        index = native_index(connection, descriptor)
+    if (type(index) is not NativeIndex or index.connection is not connection or index.profile_digest != descriptor["projection_profile_digest"]
           or index.descriptor != descriptor):
         _integrity("owner-content update view differs from the exact transaction and descriptor")
     return index.apply_delta(delta, update_lifetime=update_lifetime)

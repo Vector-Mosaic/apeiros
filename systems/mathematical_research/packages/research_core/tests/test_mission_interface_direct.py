@@ -219,7 +219,8 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         workspace_root = Path(self.temporary.name) / "mission"
         self.genesis_seed = _direct_genesis_fixture()
-        self.interface = MissionInterface.initialize_from_owner(
+        initialize = getattr(self, "initialize_test_mission", MissionInterface.initialize_from_owner)
+        self.interface = initialize(
             workspace_root,
             project_id="project.rh",
             mission_id="mission.1",
@@ -1928,22 +1929,13 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         )
 
     def _initialize_retained_epoch_admission(
-        self, root: Path, *, project_id: str, owner_command_id: str
+        self, root: Path, *, project_id: str
     ) -> MissionInterface:
-        from test_workspace_schema13_native_transition import _initialize_schema12_fixture
+        from historical_schema12_fixture import retained_mission_interface
 
-        # Epoch authorization belongs to the retained Store. Use its registered
-        # genesis, then exercise the real authority, Admission and replay paths.
-        with mock.patch.object(
-            WorkspaceStore, "initialize_direct_mission_workspace",
-            side_effect=_initialize_schema12_fixture,
-        ):
-            return MissionInterface.initialize_from_owner(
-                root, project_id=project_id, mission_id="mission.1",
-                canonical_snapshot=self.canonical,
-                genesis_seed=_direct_genesis_fixture(project_id=project_id),
-                owner_command_id=owner_command_id,
-            )
+        return retained_mission_interface(
+            self, root, project_id=project_id, mission_id="mission.1", canonical_root=self.canonical.repo_root,
+        )
 
     def test_admission_decisions_survive_successor_epoch_roots(self) -> None:
         for split_decision_epoch in (False, True):
@@ -1960,7 +1952,6 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                     self.interface = self._initialize_retained_epoch_admission(
                         Path(self.temporary.name) / f"admission-{suffix}",
                         project_id="project.rh",
-                        owner_command_id=f"admission.{suffix}.bootstrap",
                     )
                     self.store = self.interface._store
                     self.cas = EvidenceCAS(self.store.paths)
@@ -2389,7 +2380,6 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         self.interface = self._initialize_retained_epoch_admission(
             Path(self.temporary.name) / "admission-mission",
             project_id=project_id,
-            owner_command_id="direct-mission-interface.admission-bootstrap",
         )
         self.store = self.interface._store
         self.cas = EvidenceCAS(self.store.paths)

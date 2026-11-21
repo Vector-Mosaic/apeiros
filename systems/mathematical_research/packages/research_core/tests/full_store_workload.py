@@ -233,6 +233,9 @@ class SixSaveWorkload:
                 "known_omissions": ["No provider and no research conclusion."],
                 "restricted_uses": ["Disposable fixture only."],
                 "restrictions": ["Preserve source corpus unchanged."], "dependencies": []}}
+            if case == "context_revision":
+                # This operation depends on the successful creation of this exact owner.
+                payload["value"]["base_revision"] = 1
         elif case.endswith("_capture"):
             kind = "assignment" if case == "assignment_capture" else "output"
             text = (("Source scope and qualifications remain exact. A conditional statement is not an established theorem. "

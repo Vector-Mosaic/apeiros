@@ -19736,6 +19736,12 @@ def _validated_commit_envelope(
     return validated
 
 
+def _fresh_native_genesis_digest(connection: sqlite3.Connection, *, schema_contract=None) -> str | None:
+    from .native_store_genesis import read_origin
+    origin = read_origin(connection, schema_contract=schema_contract)
+    return canonical_payload(origin).sha256 if origin is not None else None
+
+
 def _empty_owner_content_descriptor() -> Mapping[str, Any]:
     from .owner_content_index import empty_descriptor
     from .owner_content_projection import PROFILE_SHA256
@@ -19809,6 +19815,22 @@ def _root6_schema_contract_at_cut(
     }
 
 
+def _mission_write_index_descriptor(connection, metadata):
+    """Select only the authenticated current native format for a new Mission effect."""
+    from .native_store_readiness import require_writable_native_descriptor
+
+    if int(metadata["schema_version"]) not in {12, 13}:
+        raise OwnerContentIndexUnavailableError(
+            "this retained Mission generation requires explicit native Store adoption before research can resume"
+        )
+    descriptor = _owner_content_binding_at_cut(
+        connection, project_id=metadata["project_id"],
+        source_project_commit=metadata["current_project_commit"],
+    )["owner_content_index"]
+    require_writable_native_descriptor(connection, descriptor)
+    return descriptor
+
+
 def _owner_content_binding_at_cut(
     connection: sqlite3.Connection,
     *,
@@ -19865,6 +19887,7 @@ def _root6_transition_bindings_at_cut(
     schema_contract: Mapping[str, Any] | None = None,
     _allow_sealed_delete: bool = False,
     _profile_anchor_schema: SchemaContractVerification | None = None,
+    _authenticate_python13_genesis: bool = False,
 ) -> _Root6TransitionBindings:
     """Authenticate one fixed-size root6 transition and projection bindings.
 
@@ -19896,6 +19919,8 @@ def _root6_transition_bindings_at_cut(
         }
     ):
         raise WorkspaceIntegrityError("native profile anchor lacks its exact physical schema")
+    if _authenticate_python13_genesis and _profile_anchor_schema is None:
+        raise WorkspaceIntegrityError("original schema13 genesis requires its explicit cut anchor")
     if schema_contract is None:
         active_schema = _active_audit_verified_schema(
             connection,
@@ -19964,10 +19989,13 @@ def _root6_transition_bindings_at_cut(
             raise WorkspaceIntegrityError(
                 "Capture coverage genesis is not command-free"
             )
+        from .native_store_genesis import read_origin
+        native_origin = read_origin(connection, schema_contract=schema_contract)
         expected_root = _root6_commitment(
             project_id=project_id,
             schema_contract=schema_contract,
             project_commit_no=0,
+            native_genesis_digest=canonical_payload(native_origin).sha256 if native_origin is not None else None,
             canonical_authority_digest=str(commit["canonical_authority_digest"]),
             predecessor_project_commit_no=None,
             predecessor_root_digest=None,
@@ -19989,6 +20017,7 @@ def _root6_transition_bindings_at_cut(
                 0,
             ),
             owner_content_index=(
+                native_origin["initial_index_descriptor"] if native_origin is not None else
                 _empty_owner_content_descriptor() if schema_contract["schema_version"] in {12, 13} else None
             ),
         )
@@ -20098,6 +20127,7 @@ def _root6_transition_bindings_at_cut(
             connection,
             metadata,
             schema=verified_schema,
+            _authenticate_python13_genesis=_authenticate_python13_genesis,
         )
         == "native_root6_indexed"
     )
@@ -20267,6 +20297,7 @@ def _root6_commitment(
     predecessor_root_digest: str | None,
     predecessor_transition_head_digest: str | None,
     transition_head_digest: str | None,
+    native_genesis_digest: str | None = None,
 ) -> str:
     """Commit one transition and fixed metadata, without an inventory of history."""
 
@@ -20282,6 +20313,10 @@ def _root6_commitment(
         "predecessor_transition_head_digest": predecessor_transition_head_digest,
         "transition_head_digest": transition_head_digest,
     }
+    if native_genesis_digest is not None:
+        if project_commit_no != 0:
+            raise WorkspaceIntegrityError("native genesis witness binds only project commit zero")
+        body["native_genesis_witness_sha256"] = native_genesis_digest
     return _digest(b"mathematical_research.workspace_root.v6\x00" + canonical_json_bytes(body))
 
 
@@ -20348,6 +20383,7 @@ def _workspace_root_digest_for_connection(
             predecessor_root_digest=None if previous is None else str(previous["root_digest"]),
             predecessor_transition_head_digest=None if previous is None else previous["transition_head_digest"],
             transition_head_digest=None if current is None else current["transition_head_digest"],
+            native_genesis_digest=_fresh_native_genesis_digest(connection) if commit_no == 0 else None,
         )
     heads: dict[tuple[IdentityKind, str], tuple[int, str]] = {}
     for kind, (_revision_table, head_table) in _REVISION_TABLES.items():
@@ -29349,6 +29385,7 @@ def _root_retrieval_route_from_connection(
     metadata: sqlite3.Row,
     *,
     schema: SchemaContractVerification | SchemaVerification | None = None,
+    _authenticate_python13_genesis: bool = False,
 ) -> str:
     """Classify the exact Store authority route used by ordinary root retrieval."""
 
@@ -29414,15 +29451,24 @@ def _root_retrieval_route_from_connection(
                 genesis = connection.execute(
                     "SELECT * FROM project_commit WHERE commit_no = 0"
                 ).fetchone()
+                if _authenticate_python13_genesis:
+                    # The native introduction itself is being proved. Its
+                    # Python source genesis has an independently registered
+                    # contract, so do not recursively ask the same witness.
+                    from .workspace_schema import registered_schema_contract
+                    genesis_contract = registered_schema_contract(13)
+                else:
+                    genesis_contract = _root6_schema_contract_at_cut(
+                        connection, project_commit_no=0, physical_schema=schema,
+                    )
                 if genesis is None or (
                     str(genesis["project_id"]) != str(metadata["project_id"])
                     or str(genesis["root_digest"])
                     != _root6_commitment(
                         project_id=str(metadata["project_id"]),
-                        schema_contract=_root6_schema_contract_at_cut(
-                            connection, project_commit_no=0, physical_schema=schema,
-                        ),
+                        schema_contract=genesis_contract,
                         project_commit_no=0,
+                        native_genesis_digest=_fresh_native_genesis_digest(connection, schema_contract=genesis_contract),
                         canonical_authority_digest=str(
                             genesis["canonical_authority_digest"]
                         ),
@@ -30050,6 +30096,7 @@ class WorkspaceStore:
         root_digest_version: int,
         revalidate_authority: Callable[[], None] | None = None,
         preparation_database: Path | None = None,
+        owner_command_id: str | None = None,
     ) -> "WorkspaceStore":
         """Private common genesis core for one validated offline workspace."""
 
@@ -30059,6 +30106,7 @@ class WorkspaceStore:
             ("mission_runtime", 6),
         }:
             raise ValueError("unsupported private workspace operating-mode binding")
+        native_genesis = operating_mode == "mission_runtime"
         authority = canonical_payload(canonical_authority)
         if canonical_authority.get("schema_version") == PREPARATION_SCHEMA:
             if (
@@ -30068,8 +30116,10 @@ class WorkspaceStore:
             ):
                 raise WorkspaceIntegrityError("pending Mission requires its validated inactive preparation")
             validate_pending_mission(canonical_authority)
-        elif preparation_database is not None:
-            raise WorkspaceIntegrityError("private preparation image requires a pending Mission")
+        elif preparation_database is not None and not native_genesis:
+            raise WorkspaceIntegrityError("private preparation image requires an authorized genesis")
+        if native_genesis and (preparation_database is None or revalidate_authority is None):
+            raise WorkspaceIntegrityError("fresh native index requires verified direct Mission genesis")
         if project_id == BSD_PROJECT_ID and canonical_authority.get("canonical_state_path") != BSD_STATE_PATH:
             raise WorkspaceIntegrityError("BSD Store cannot use another project's canonical source")
         if (project_id == BSD_PROJECT_ID and operating_mode == "inactive_foundation"
@@ -30110,31 +30160,34 @@ class WorkspaceStore:
         connection = _connect_workspace(database)
         try:
             _apply_migrations(connection, applied_at=now, capability=capability)
+            if native_genesis:
+                from .native_store import attach
+                attach(connection)
             connection.execute("BEGIN IMMEDIATE")
             try:
                 if revalidate_authority is not None:
                     revalidate_authority()
                     authority = canonical_payload(canonical_authority)
-                if root_digest_version == 6:
-                    from .owner_content_index import OwnerContentIndex
-                    from .owner_content_projection import PROFILE_SHA256
+                if native_genesis:
+                    from .native_store_genesis import initialize
+                    from .native_store_profile import declared_physical_contract
 
-                    empty_index = OwnerContentIndex(
-                        connection, PROFILE_SHA256,
-                        integrity_error=WorkspaceIntegrityError,
-                        compressed_storage=owner_content_compressed_storage(APPLICATION_VERSION),
-                        current_root_storage=owner_content_current_root_storage(APPLICATION_VERSION),
-                    ).bootstrap(())
-                    if empty_index != _empty_owner_content_descriptor():
-                        raise WorkspaceIntegrityError(
-                            "genesis owner-content graph differs from its empty descriptor"
-                        )
-                root_digest = store._head_root_digest(
-                    connection,
-                    canonical_authority_digest=authority.sha256,
-                    root_digest_version=root_digest_version,
-                    operating_mode=operating_mode,
-                )
+                    witness_digest = initialize(
+                        connection, project_id=project_id, canonical_authority_digest=authority.sha256,
+                        owner_command_id=owner_command_id, actor=actor, created_at=now,
+                    )
+                    root_digest = _root6_commitment(
+                        project_id=project_id, schema_contract=declared_physical_contract(SCHEMA_VERSION),
+                        project_commit_no=0, canonical_authority_digest=authority.sha256,
+                        predecessor_project_commit_no=None, predecessor_root_digest=None,
+                        predecessor_transition_head_digest=None, transition_head_digest=None,
+                        native_genesis_digest=witness_digest,
+                    )
+                else:
+                    root_digest = store._head_root_digest(
+                        connection, canonical_authority_digest=authority.sha256,
+                        root_digest_version=root_digest_version, operating_mode=operating_mode,
+                    )
                 connection.execute(
                     "INSERT INTO workspace_metadata("
                     "singleton, project_id, application_version, schema_version, root_identity, "
@@ -30208,12 +30261,13 @@ class WorkspaceStore:
         *,
         project_id: str,
         canonical_snapshot: CanonicalStateSnapshot,
+        owner_command_id: str | None = None,
         actor: str,
         clock: Callable[[], str] = _utc_now,
         observer: WorkspaceObserver = NOOP_WORKSPACE_OBSERVER,
         observation_environment: ObservationEnvironment = ObservationEnvironment.LOCAL,
     ) -> "WorkspaceStore":
-        """Initialize the schema-10/root-6 direct Mission workspace."""
+        """Initialize an independent current-format Mission at project commit zero."""
 
         canonical_authority = _verified_live_canonical_authority(canonical_snapshot, project_id=project_id)
 
@@ -30227,18 +30281,52 @@ class WorkspaceStore:
                     "direct Mission canonical authority changed during genesis"
                 )
 
-        return cls._initialize_offline_store(
-            paths,
-            project_id=project_id,
-            canonical_authority=canonical_authority,
-            actor=actor,
-            clock=clock,
-            observer=observer,
-            observation_environment=observation_environment,
-            operating_mode="mission_runtime",
-            root_digest_version=6,
-            revalidate_authority=revalidate_authority,
-        )
+        from tempfile import TemporaryDirectory
+        from .native_store import admitted_library
+
+        # Bare Store commissioning and owner entry share the same required
+        # engine selection. Verify it before taking ownership of a new path.
+        admitted_library()
+        paths.revalidate_physical()
+        created_root = not paths.root.exists()
+        if created_root:
+            paths.root.mkdir(parents=True, exist_ok=False)
+            paths = WorkspacePaths.from_root(paths.root)
+        try:
+            paths.revalidate_physical(require_root=True)
+            paths.staging.mkdir(exist_ok=True)
+            with TemporaryDirectory(prefix="native-genesis-", dir=paths.staging) as scratch:
+                return cls._initialize_offline_store(
+                    paths,
+                    project_id=project_id,
+                    canonical_authority=canonical_authority,
+                    actor=actor,
+                    clock=clock,
+                    observer=observer,
+                    observation_environment=observation_environment,
+                    operating_mode="mission_runtime",
+                    root_digest_version=6,
+                    owner_command_id=owner_command_id,
+                    preparation_database=Path(scratch) / "workspace.sqlite3",
+                    revalidate_authority=revalidate_authority,
+                )
+        except BaseException:
+            if created_root:
+                cls._remove_empty_unpublished_genesis_root(paths)
+            raise
+
+    @staticmethod
+    def _remove_empty_unpublished_genesis_root(paths: WorkspacePaths) -> None:
+        # Only callers that created this root can call this cleanup. No
+        # database, scientific rows or competing writer's files are removed.
+        if paths.database.exists():
+            return
+        for directory in (paths.staging, paths.cas_sha256, paths.cas_sha256.parent,
+                          paths.backups, paths.recovery, paths.root):
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
 
 
     @staticmethod
@@ -30412,6 +30500,7 @@ class WorkspaceStore:
                 predecessor_root_digest=None if previous is None else str(previous["root_digest"]),
                 predecessor_transition_head_digest=None if previous is None else previous["transition_head_digest"],
                 transition_head_digest=commit["transition_head_digest"],
+                native_genesis_digest=_fresh_native_genesis_digest(connection) if commit_no == 0 else None,
             )
             if expected_root != str(metadata["current_root_digest"]):
                 raise WorkspaceIntegrityError("current root6 commitment mismatch")
@@ -33772,6 +33861,8 @@ class WorkspaceStore:
             )
         metadata = self._metadata(connection)
         self._verify_current_generation_if_required(connection, metadata)
+        if metadata["operating_mode"] == "mission_runtime":
+            _mission_write_index_descriptor(connection, metadata)
         if metadata["operating_mode"] == "inactive_foundation":
             raw_authority = str(metadata["canonical_authority_json"])
             foundation = loads_strict_json_object(raw_authority)
@@ -37757,6 +37848,7 @@ class WorkspaceStore:
                         raise WorkspaceIntegrityError(
                             "admitted-result rebind requires a supported direct Mission store"
                         )
+                    previous_descriptor = _mission_write_index_descriptor(connection, metadata)
                     if (
                         metadata["current_writer_epoch"] is not None
                         or str(metadata["lifecycle"]) != "quiesced"
@@ -38114,21 +38206,13 @@ class WorkspaceStore:
                         (commit_no, self.project_id, "0" * 64, target_authority_payload.sha256,
                          "0" * 64, command_id, _ADMITTED_RESULT_REBIND_ACTOR, now),
                     )
-                    owner_content_index = None
-                    previous_descriptor = None
-                    if int(metadata["schema_version"]) in {12, 13}:
-                        previous_descriptor = dict(_owner_content_binding_at_cut(
-                            connection, project_id=self.project_id,
-                            source_project_commit=current_commit)["owner_content_index"])
-                        descriptor = previous_descriptor
-                        from .native_store import is_native_descriptor
-                        if is_native_descriptor(previous_descriptor):
-                            from .owner_content_access import _index, apply_owner_content_delta, OwnerContentDelta
-                            owner_content_index = _index(connection, previous_descriptor)
-                            owner_content_scope.enter_context(owner_content_index.operation())
-                            descriptor = apply_owner_content_delta(connection, descriptor=previous_descriptor,
-                                delta=OwnerContentDelta(), update_lifetime=False, index=owner_content_index)
-                        transition_body["owner_content_index"] = dict(descriptor)
+                    from .native_store_profile import index as native_index
+                    from .owner_content_access import OwnerContentDelta, apply_owner_content_delta
+                    owner_content_index = native_index(connection, previous_descriptor)
+                    owner_content_scope.enter_context(owner_content_index.operation())
+                    descriptor = apply_owner_content_delta(connection, descriptor=previous_descriptor,
+                        delta=OwnerContentDelta(), update_lifetime=False, index=owner_content_index)
+                    transition_body["owner_content_index"] = dict(descriptor)
                     transition_digest = _digest(
                         canonical_json_bytes(transition_body)
                     )
@@ -41452,6 +41536,7 @@ class WorkspaceStore:
                     raise WorkspaceIntegrityError(
                         "successor storage commands require a supported direct Mission store"
                     )
+                owner_content_descriptor = _mission_write_index_descriptor(connection, metadata)
                 raw_capture_authority = (
                     successor_source.command_kind == "commit_raw_capture"
                     and expected_canonical_authority_digest
@@ -41833,7 +41918,6 @@ class WorkspaceStore:
                     == "native_root6_indexed"
                 )
                 owner_content_delta = None
-                owner_content_descriptor = None
                 if int(metadata["schema_version"]) in {12, 13}:
                     from .owner_content_access import prepare_owner_content_delta
 
@@ -41841,10 +41925,6 @@ class WorkspaceStore:
                         raise OwnerContentIndexUnavailableError(
                             "schema12 writes require explicit stopped current-root storage maintenance"
                         )
-                    owner_content_descriptor = _owner_content_binding_at_cut(
-                        connection, project_id=self.project_id,
-                        source_project_commit=current_commit,
-                    )["owner_content_index"]
                     with operation_timing_stage("index_prepare"):
                         owner_content_delta = prepare_owner_content_delta(
                             connection, project_id=self.project_id, project_commit=commit_no,
@@ -42138,7 +42218,8 @@ class WorkspaceStore:
                         coverage_commitment.entry_count
                     )
                 if int(metadata["schema_version"]) in {12, 13}:
-                    from .owner_content_access import _index, apply_owner_content_delta, with_capture_projection_changes
+                    from .native_store_profile import index as native_index
+                    from .owner_content_access import apply_owner_content_delta, with_capture_projection_changes
                     from .owner_content_capture import capture_projection_changes
 
                     if owner_content_descriptor is None or owner_content_delta is None:
@@ -42155,7 +42236,7 @@ class WorkspaceStore:
                             ),
                         )
                     previous_owner_content_descriptor = owner_content_descriptor
-                    owner_content_index = _index(connection, owner_content_descriptor)
+                    owner_content_index = native_index(connection, owner_content_descriptor)
                     owner_content_scope.enter_context(owner_content_index.operation())
                     owner_content_descriptor = apply_owner_content_delta(
                         connection, descriptor=owner_content_descriptor, delta=owner_content_delta,
@@ -48595,6 +48676,7 @@ class WorkspaceStore:
                             predecessor_root_digest=None if predecessor_commit is None else str(predecessor_commit["root_digest"]),
                             predecessor_transition_head_digest=None if predecessor_commit is None else predecessor_commit["transition_head_digest"],
                             transition_head_digest=historical_commit["transition_head_digest"],
+                            native_genesis_digest=_fresh_native_genesis_digest(connection) if expected_no == 0 else None,
                         )
                         if historical_root != str(historical_commit["root_digest"]):
                             raise WorkspaceIntegrityError("historical root6 commitment mismatch")

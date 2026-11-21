@@ -3147,6 +3147,8 @@ def _run_owner_genesis(
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError(f"owner direct Mission seed is invalid: {exc}") from exc
 
+    from research_core.native_store_readiness import read_native_index_readiness
+
     owner_command_id = f"owner-genesis:{source_commit}:{mission_id}"
     interface = MissionInterface.initialize_from_owner(
         selected_root,
@@ -3162,6 +3164,7 @@ def _run_owner_genesis(
         "mission_id": mission_id,
         "workspace_root": str(interface.workspace_root),
         "source_commit": source_commit,
+        "native_index": read_native_index_readiness(interface._store),
     }
 
 

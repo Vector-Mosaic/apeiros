@@ -3,6 +3,7 @@ from __future__ import annotations
 import sqlite3
 import json
 import sys
+import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -21,24 +22,27 @@ from research_core.workspace_store import (  # noqa: E402
     _REVISION_DIGEST_COLUMNS, _row_digest,
 )
 from research_core.evidence_store import EvidenceCAS, EvidenceStoreError  # noqa: E402
-import test_workspace_store_successor_writes as successor_fixtures  # noqa: E402
 import test_candidate_a1_triage_store as candidate_fixtures  # noqa: E402
 import test_workspace_store_root6_asymptotics as asymptotic_fixtures  # noqa: E402
 import research_core.workspace_store as store_module  # noqa: E402
-from test_workspace_schema13_native_transition import _initialize_schema12_fixture  # noqa: E402
+from historical_schema12_fixture import retained_transition_source  # noqa: E402
 
 
 class WorkspaceStoreLocalTrustTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.fixture = successor_fixtures.SuccessorWorkspaceWriterTests(methodName="runTest")
-        self.addCleanup(self.fixture.doCleanups)
-        # These historical Epoch/Capture tests retain their actual schema12
-        # authority. Current schema13 participants are exercised separately by
-        # the migrated organization Store cases, never by reviving Epoch writes.
-        with patch.object(WorkspaceStore, "initialize_direct_mission_workspace",
-                          side_effect=_initialize_schema12_fixture):
-            self.fixture.setUp()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        _, self.fixture, _ = retained_transition_source(
+            self, Path(directory.name), project=None, canonical_commit=None, close_epoch=None,
+        )
         self.store = self.fixture.store
+        metadata = self.store.read_metadata()
+        self.fixture.lease = self.store.claim_writer(
+            owner="successor-writer-test", creation_basis="test historical scientific row integrity",
+            expected_project_commit=metadata["current_project_commit"],
+            expected_root_digest=metadata["current_root_digest"],
+            expected_canonical_authority_digest=self.fixture.authority_digest,
+        )
 
     def _tamper(self, sql: str, parameters: tuple[object, ...] = ()) -> None:
         with sqlite3.connect(self.store.paths.database) as connection:

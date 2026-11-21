@@ -303,13 +303,13 @@ def _capture_candidates(connection, journal, prepared, add_capture, authenticate
                     after = terminal["project_commit_no"]
 
 
-def _derive_inner(connection, *, project_id, cut, limits, cache=None, progress=None):
+def _derive_inner(connection, *, project_id, cut, limits, schema_version, cache=None, progress=None):
     _require(_immutable_source(connection), "source is not an immutable read-only workspace snapshot")
     _require(type(cut) is int and cut > 0, "cut must be a positive integer")
     metadata = connection.execute("SELECT project_id,current_project_commit,schema_version,root_digest_version "
                                   "FROM workspace_metadata WHERE singleton=1").fetchone()
     _require(metadata is not None and metadata["project_id"] == project_id
-        and (metadata["schema_version"], metadata["root_digest_version"]) == (12, 6)
+        and (metadata["schema_version"], metadata["root_digest_version"]) == (schema_version, 6)
         and cut <= metadata["current_project_commit"], "source endpoint/profile differs")
     budget, seen_rows = _Budget(limits, progress), set()
     _require(cache is None or isinstance(cache, SourceCache) and cache.source is connection,
@@ -636,7 +636,7 @@ def _derive_inner(connection, *, project_id, cut, limits, cache=None, progress=N
     return summary, delta
 
 
-def _derive(connection, **arguments):
+def _derive(connection, *, schema_version=12, **arguments):
     # Reuse the Store's existing exact-envelope cache only within this bounded
     # immutable cut derivation. Capture custody/coverage helpers frequently
     # refer to the same original or terminal envelope; no history scan/cache is
@@ -664,13 +664,13 @@ def _derive(connection, **arguments):
             owns_snapshot = True
         verified = None if cache is None else cache.schema
         if verified is None:
-            verified = store.verify_schema_contract(connection, schema_version=12, allow_sealed_delete=True)
+            verified = store.verify_schema_contract(connection, schema_version=schema_version, allow_sealed_delete=True)
             if cache is not None:
                 cache.schema = verified
         schema_token = store._ACTIVE_SEALED_READ_SCHEMA.set((connection, project_id, verified))
         token = store._ACTIVE_COMMIT_ENVELOPE_CACHE.set((connection, {}))
         try:
-            return _derive_inner(connection, progress=progress, **arguments)
+            return _derive_inner(connection, schema_version=schema_version, progress=progress, **arguments)
         finally:
             store._ACTIVE_COMMIT_ENVELOPE_CACHE.reset(token)
             store._ACTIVE_SEALED_READ_SCHEMA.reset(schema_token)
@@ -695,6 +695,14 @@ def prepare_cut(source, *, project_id, cut, limits, cache=None, progress=None):
     """
     return _derive(source, project_id=project_id, cut=cut, limits=limits,
                    cache=cache, progress=progress)
+
+
+def prepare_schema13_cut(source, *, project_id, cut, limits, cache=None, progress=None):
+    """Derive one original direct schema-13 transition for an enrolled native shadow."""
+    from . import native_store_profile
+    _require(not native_store_profile.has_profile(source), "schema13 catch-up requires the original Python serving graph")
+    return _derive(source, schema_version=13, project_id=project_id, cut=cut,
+                   limits=limits, cache=cache, progress=progress)
 
 
 def inspect_cut(source, *, project_id, cut, limits, cache=None, progress=None):

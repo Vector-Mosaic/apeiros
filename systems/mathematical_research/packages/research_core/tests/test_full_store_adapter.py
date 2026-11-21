@@ -5,7 +5,7 @@ coverage is checked independently; these guards do not establish a speedup.
 """
 from __future__ import annotations
 
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -30,17 +30,18 @@ from full_store_workload import (CASES, COMMITTED, UNKNOWN, Operation, ReadReque
     SixSaveWorkload, drive_saves, synthetic_schedule)
 from full_store_adapter import MissionStoreAdapter, SixSaveOracle, storage_accounting
 import full_store_adapter as adapter_module
-from rust_store_profile import ExperimentalStoreProfile
-from rust_index_engine_adapter import RustIndexConnection
+from research_core.native_store import NativeConnection, capture_native_work
 from rust_source_relation_audit import audit_native_source_relation
 from rust_store_temporal_source import audit_native_temporal_source_relation
 import rust_source_relation_audit as audit_module
 import test_scientific_publication as scientific_fixture
+import test_mission_retrieval as retrieval_fixture
 
 
 class FullStoreAdapterTests(unittest.TestCase):
     def _fixture(self):
         fixture = scientific_fixture.ScientificPublicationTests(methodName="runTest")
+        fixture.initialize_test_mission = retrieval_fixture.RootRetrievalTests.initialize_test_mission.__get__(fixture)
         fixture.setUpClass()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
@@ -52,35 +53,26 @@ class FullStoreAdapterTests(unittest.TestCase):
             canonical_json_bytes(scientific.record.document))
         return fixture, seed, scientific
 
-    def _six(self, native):
+    def test_native_six_complete_saves_and_source_relation(self):
         fixture, seed, scientific = self._fixture()
         workload = SixSaveWorkload(seed, "six-save", datetime.now(timezone.utc).isoformat())
         oracle = SixSaveOracle(fixture.interface, epoch=fixture.epoch,
             root_thread_id=fixture.goal_thread_id, seed=seed, scientific=scientific)
         with ExitStack() as stack:
-            profile = None
-            if native:
-                profile = stack.enter_context(ExperimentalStoreProfile(fixture.store.paths.database))
-                profile.introduce(fixture.store, lease=fixture.interface._writer_lease(),
-                    command_id="six-save.introduction", created_at=workload.base_time)
-                conversion_audit = audit_native_source_relation(fixture.store, profile,
-                    scratch_file=Path(fixture.temporary.name) / "conversion-audit.sqlite")
-                self.assertTrue(conversion_audit["source_relation_checked"])
-                conversion_history = audit_native_temporal_source_relation(fixture.store, profile,
-                    scratch_file=Path(fixture.temporary.name) / "conversion-history.sqlite")
-                self.assertTrue(conversion_history["complete_source_timeline_checked"])
             start = fixture.store.read_metadata()["current_project_commit"]
             before_storage = storage_accounting(fixture.store)
             completed_measurements = {}
             adapter = stack.enter_context(MissionStoreAdapter(fixture.interface,
                 executive_epoch_id=fixture.epoch, root_thread_id=fixture.goal_thread_id,
-                native_work_scope=profile.capture_work if profile else None,
+                native_work_scope=capture_native_work,
                 measurement_observer=lambda case, value: completed_measurements.update({case: value})))
             schedule = synthetic_schedule((workload,), cycle_seconds=0, case_offsets=(0,) * len(CASES))
             native_snapshots = {}
-            original_stats = RustIndexConnection.stats
-            def observe_stats(bridge):
-                value = original_stats(bridge)
+            original_call = NativeConnection.call
+            def observe_stats(bridge, name, *arguments):
+                value = original_call(bridge, name, *arguments)
+                if name != "rhx_stats" or getattr(bridge, "_work_observer", None) is None:
+                    return value
                 active = adapter_module._active.get()
                 self.assertIsNotNone(active)
                 identity = active[1]
@@ -88,7 +80,7 @@ class FullStoreAdapterTests(unittest.TestCase):
                 self.assertFalse(bridge.connection.in_transaction)
                 native_snapshots[identity] = json.loads(json.dumps(value))
                 return value
-            with patch.object(RustIndexConnection, "stats", observe_stats) if native else nullcontext():
+            with patch.object(NativeConnection, "call", observe_stats):
                 report = drive_saves(adapter, schedule, observation_seconds=300)
             adapter.raise_recorded_failure()
             self.assertFalse(report["pending_requests"] or report["not_submitted"] or report["unknown_outcomes"],
@@ -107,17 +99,14 @@ class FullStoreAdapterTests(unittest.TestCase):
                 self.assertEqual(timing["owner_stage_timings"]["transaction"]["failed_calls"], 0)
                 self.assertEqual(timing["owner_acknowledged"], 1)
                 work = timing["native_writer_work"]
-                if native:
-                    self.assertEqual({key: work[key] for key in (
-                        "apply_calls", "successful_finalizations", "stats_snapshots",
-                        "observation_errors", "staged", "connection_in_transaction")}, {
-                        "apply_calls": 1, "successful_finalizations": 1, "stats_snapshots": 1,
-                        "observation_errors": 0, "staged": 0, "connection_in_transaction": 0})
-                    self.assertEqual(work["counters"], native_snapshots[item.operation.operation_id]["counters"])
-                    self.assertGreater(work["counters"]["page_bytes_staged"], 0)
-                else:
-                    self.assertEqual(work, {})
-            self.assertEqual(len(native_snapshots), 6 if native else 0)
+                self.assertEqual({key: work[key] for key in (
+                    "apply_calls", "successful_finalizations", "stats_snapshots",
+                    "observation_errors", "staged", "connection_in_transaction")}, {
+                    "apply_calls": 1, "successful_finalizations": 1, "stats_snapshots": 1,
+                    "observation_errors": 0, "staged": 0, "connection_in_transaction": 0})
+                self.assertEqual(work["counters"], native_snapshots[item.operation.operation_id]["counters"])
+                self.assertGreater(work["counters"]["page_bytes_staged"], 0)
+            self.assertEqual(len(native_snapshots), 6)
             self.assertEqual(fixture.store.read_metadata()["current_project_commit"], start + 6)
             compound = known["evidence_context"]
             with patch.object(fixture.interface, "_direct_epoch_authority",
@@ -163,55 +152,48 @@ class FullStoreAdapterTests(unittest.TestCase):
                 {"kind": "context", "identity": "six-save.context", "revision": 2,
                  "payload_sha256": hashlib.sha256(
                      canonical_json_bytes(expected["context_revision"]["document"])).hexdigest()})
-            if native:
-                with patch.object(audit_module, "_read_blob", wraps=audit_module._read_blob) as reads:
-                    final_audit = audit_native_source_relation(fixture.store, profile,
-                        scratch_file=Path(fixture.temporary.name) / "final-audit.sqlite")
-                self.assertTrue(final_audit["complete_graph"] and final_audit["source_relation_checked"])
-                final_history = audit_native_temporal_source_relation(fixture.store, profile,
-                    scratch_file=Path(fixture.temporary.name) / "final-history.sqlite")
-                self.assertTrue(final_history["complete_source_timeline_checked"])
-                self.assertGreater(final_audit["reused_field_proofs"], 0)
-                with sqlite3.connect(Path(fixture.temporary.name) / "final-audit.sqlite") as spool:
-                    verified = {row[0] for row in spool.execute("SELECT digest FROM verified_fields")}
-                    self.assertEqual(len(verified), final_audit["distinct_field_blocks_verified"])
-                    field_reads = [call.args[1] for call in reads.call_args_list if call.args[1] in verified]
-                    self.assertEqual(len(field_reads), len(verified))
-                    self.assertEqual(set(field_reads), verified)
-                    # A native digest previously proved for one occurrence must
-                    # not excuse different independently authenticated content.
-                    first = next(iter(verified))
-                    different = bytes(spool.execute("SELECT folded_text FROM verified_fields WHERE digest=?",
-                        (first,)).fetchone()[0]).decode("utf-8") + "\u0000"
-                    with self.assertRaisesRegex(AssertionError, "this authenticated source occurrence"):
-                        audit_module._verify_field(spool, None, first, different)
-                for text in ("", "a", "aa", "aaaa", "Stra\u00dfe\U0001f680\u0301"):
-                    positions = audit_module._grams(text)
-                    self.assertEqual(audit_module._presence_grams(text),
-                        set(positions["short_grams"]) | set(positions["positions"]))
-                original_call = RustIndexConnection._call
-                def omit_one(bridge, name, *args):
-                    value = original_call(bridge, name, *args)
-                    if (name == "rhx_read" and args[-1].get("op") == "audit_rows"
-                            and args[-1].get("role") == "current" and args[-1].get("after") is None):
-                        value["items"] = value["items"][1:]
-                    return value
-                # A structurally successful native report does not excuse an
-                # incomplete exported semantic relation. No source is mutated.
-                with patch.object(RustIndexConnection, "_call", omit_one):
-                    with self.assertRaisesRegex(AssertionError, "extra or missing"):
-                        audit_native_source_relation(fixture.store, profile,
-                            scratch_file=Path(fixture.temporary.name) / "omitted-role-audit.sqlite")
-                after_storage = storage_accounting(fixture.store)
-                self.assertEqual(after_storage["legacy_index_payload_bytes_still_required"],
-                                 before_storage["legacy_index_payload_bytes_still_required"])
-                self.assertGreater(after_storage["native_live_page_payload_bytes"], 0)
-
-    def test_serial_six_complete_saves_and_semantic_oracle(self):
-        self._six(False)
-
-    def test_native_six_complete_saves_and_source_relation(self):
-        self._six(True)
+            with patch.object(audit_module, "_read_blob", wraps=audit_module._read_blob) as reads:
+                final_audit = audit_native_source_relation(fixture.store,
+                    scratch_file=Path(fixture.temporary.name) / "final-audit.sqlite")
+            self.assertTrue(final_audit["complete_graph"] and final_audit["source_relation_checked"])
+            final_history = audit_native_temporal_source_relation(fixture.store,
+                scratch_file=Path(fixture.temporary.name) / "final-history.sqlite")
+            self.assertTrue(final_history["complete_source_timeline_checked"])
+            self.assertGreater(final_audit["reused_field_proofs"], 0)
+            with sqlite3.connect(Path(fixture.temporary.name) / "final-audit.sqlite") as spool:
+                verified = {row[0] for row in spool.execute("SELECT digest FROM verified_fields")}
+                self.assertEqual(len(verified), final_audit["distinct_field_blocks_verified"])
+                field_reads = [call.args[1] for call in reads.call_args_list if call.args[1] in verified]
+                self.assertEqual(len(field_reads), len(verified))
+                self.assertEqual(set(field_reads), verified)
+                # A native digest previously proved for one occurrence must
+                # not excuse different independently authenticated content.
+                first = next(iter(verified))
+                different = bytes(spool.execute("SELECT folded_text FROM verified_fields WHERE digest=?",
+                    (first,)).fetchone()[0]).decode("utf-8") + "\u0000"
+                with self.assertRaisesRegex(AssertionError, "this authenticated source occurrence"):
+                    audit_module._verify_field(spool, None, first, different)
+            for text in ("", "a", "aa", "aaaa", "Stra\u00dfe\U0001f680\u0301"):
+                positions = audit_module._grams(text)
+                self.assertEqual(audit_module._presence_grams(text),
+                    set(positions["short_grams"]) | set(positions["positions"]))
+            original_call = NativeConnection.call
+            def omit_one(bridge, name, *args):
+                value = original_call(bridge, name, *args)
+                if (name == "rhx_read" and args[-1].get("op") == "audit_rows"
+                        and args[-1].get("role") == "current" and args[-1].get("after") is None):
+                    value["items"] = value["items"][1:]
+                return value
+            # A structurally successful native report does not excuse an
+            # incomplete exported semantic relation. No source is mutated.
+            with patch.object(NativeConnection, "call", omit_one):
+                with self.assertRaisesRegex(AssertionError, "extra or missing"):
+                    audit_native_source_relation(fixture.store,
+                        scratch_file=Path(fixture.temporary.name) / "omitted-role-audit.sqlite")
+            after_storage = storage_accounting(fixture.store)
+            self.assertEqual(after_storage["legacy_index_payload_bytes_still_required"],
+                             before_storage["legacy_index_payload_bytes_still_required"])
+            self.assertGreater(after_storage["native_live_page_payload_bytes"], 0)
 
     def test_unknown_acknowledgment_reconciles_exact_command_and_reads_independently(self):
         fixture, seed, scientific = self._fixture()

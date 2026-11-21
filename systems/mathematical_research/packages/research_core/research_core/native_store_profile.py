@@ -435,6 +435,12 @@ def _verify_witness(connection):
     row = rows[0]
     value = loads_strict_json_object(row["witness_json"])
     payload = store.canonical_payload(value)
+    if type(value.get("contract_version")) is int and value["contract_version"] == 3:
+        from .native_schema13_introduction import verify_witness
+        return verify_witness(connection, value, row, payload, bridge)
+    if type(value.get("contract_version")) is int and value["contract_version"] == 4:
+        from .native_store_genesis import verify_witness
+        return verify_witness(connection, value, row, payload, bridge)
     if type(value.get("contract_version")) is int and value["contract_version"] == 2:
         return _migrated_witness(connection, value, row, payload, bridge)
     if (set(value) != _WITNESS_FIELDS or payload.text != row["witness_json"]
@@ -658,6 +664,10 @@ def _schema13_transition(connection, physical):
 
 def _verify_introduction_schema_lineage(connection, introduction, physical):
     original = introduction["target_schema_contract"]
+    if introduction["contract_version"] in (3, 4):
+        if physical.schema_version != 13 or original != contract_value(physical):
+            _fail("schema13 native origin differs from its registered physical contract")
+        return
     if physical.schema_version == 12:
         if contract_value(physical) != original:
             _fail("current physical schema differs from the introduction")
@@ -690,7 +700,7 @@ def _schema_from_introduction(connection, project_commit_no, physical_schema, va
         return replace(physical_schema, schema_version=original["schema_version"],
                        migration_digest=original["migration_set_digest"],
                        schema_object_digest=original["schema_object_digest"])
-    if physical_schema.schema_version == 13:
+    if physical_schema.schema_version == 13 and value["contract_version"] in (1, 2):
         transition = _schema13_transition(connection, physical_schema)
         if project_commit_no <= transition["source_project_commit"]:
             original = transition["source_schema_contract"]
@@ -868,13 +878,18 @@ def _authenticated_adoption(connection):
     metadata = connection.execute("SELECT * FROM workspace_metadata WHERE singleton=1").fetchone()
     if metadata is None or metadata["project_id"] != introduction["project_id"]:
         _fail("compact-page profile lacks its current Store lineage")
-    current, _journal, _tail, descriptor = _authenticated_native_cut(connection,
-        project_id=introduction["project_id"], cut=metadata["current_project_commit"],
-        _adoption_read=checked)
-    if any(current[key] != metadata[other] for key, other in (
-            ("root_digest", "current_root_digest"), ("transition_head_digest", "transition_head_digest"),
-            ("canonical_authority_digest", "canonical_authority_digest"))):
-        _fail("compact-page profile current root differs from Store metadata")
+    if introduction["contract_version"] == 4 and metadata["current_project_commit"] == 0:
+        # The genesis verifier authenticates the original metadata/root and
+        # native descriptor together. There is no journal transaction at zero.
+        descriptor = introduction["initial_index_descriptor"]
+    else:
+        current, _journal, _tail, descriptor = _authenticated_native_cut(connection,
+            project_id=introduction["project_id"], cut=metadata["current_project_commit"],
+            _adoption_read=checked)
+        if any(current[key] != metadata[other] for key, other in (
+                ("root_digest", "current_root_digest"), ("transition_head_digest", "transition_head_digest"),
+                ("canonical_authority_digest", "canonical_authority_digest"))):
+            _fail("compact-page profile current root differs from Store metadata")
     bridge.admitted_profile_digest(descriptor)
     value = bridge.call("rhx_read", descriptor, {"op": "profile_adoption"})
     if value is None:

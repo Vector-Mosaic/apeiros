@@ -758,9 +758,8 @@ class RustIndexEnginePrototypeTests(unittest.TestCase):
         self._audit_contract_and_corruption()
         self._immutable_blob_count_separation()
 
-    def test_incumbent_long_scope_parity_reopen_and_held_cuts(self):
-        """A concrete old-supported scope, not a claim of infinite key sizes."""
-        from research_core.owner_content_index import OwnerContentIndex
+    def test_long_scope_reopen_and_held_cuts(self):
+        """Long project keys survive native import, reopen, paging and held-cut queries."""
 
         project = "p" * 2100
         def source(identity, revision, body, origin):
@@ -775,15 +774,6 @@ class RustIndexEnginePrototypeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="rhx-long-scope-") as directory:
             path = Path(directory) / "native.sqlite3"
             connection, bridge = self._connection(path)
-            baseline = sqlite3.connect(":memory:", isolation_level=None)
-            self.addCleanup(baseline.close)
-            baseline.execute("CREATE TABLE owner_content_index_node (node_digest TEXT PRIMARY KEY, node_kind TEXT, node_json TEXT)")
-            reference = OwnerContentIndex(baseline, bridge.profile_digest, integrity_error=ValueError)
-            baseline.execute("BEGIN IMMEDIATE")
-            reference.bootstrap([("retained_history", s) for s in retained]
-                + [("current_at_cut", s) for s in current])
-            baseline.execute("COMMIT")
-
             connection.execute("BEGIN IMMEDIATE")
             bridge.begin_import(temporal={"project_id": project, "source_cut": 2, "target_cut": 3})
             for item in retained:
@@ -799,8 +789,14 @@ class RustIndexEnginePrototypeTests(unittest.TestCase):
             connection.close()
             connection, bridge = self._connection(path)
             index = bridge.index(descriptor)
+            expected_postings = sorted(
+                (posting for item in current
+                 for directory_key, posting in source_descriptor_entries(item, "current_at_cut")
+                 if directory_key == inventory),
+                key=lambda posting: posting.key,
+            )
             self.assertEqual([p.to_mapping() for p in index.postings(inventory)],
-                [p.to_mapping() for p in reference.postings(inventory)])
+                [p.to_mapping() for p in expected_postings])
             for cut, expected in ((0, [old, *peers]), (2, current), (3, current)):
                 keys = sorted((s.kind, s.identity, s.revision) for s in expected)
                 self.assertEqual([p.key for p in index.inventory_at_cut(inventory, cut)], keys)
@@ -809,7 +805,7 @@ class RustIndexEnginePrototypeTests(unittest.TestCase):
             # Default CPython strict JSON accepts these 4,097-digit query-only
             # bounds; the former 4,096-digit native guard rejected them.
             huge = int("9" * 4097)
-            expected = sorted(p.key for p in reference.postings(inventory))
+            expected = [p.key for p in expected_postings]
             for revision in (-huge, huge):
                 bound = ("context", "owner-00", revision)
                 self.assertEqual([p.key for p in index.postings(inventory, after=bound)],

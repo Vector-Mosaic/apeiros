@@ -378,21 +378,22 @@ def audit_temporal_history(history, index):
     return {**counts, "logical_intervals": logical, "complete_source_timeline_checked": True}
 
 
-def audit_native_temporal_source_relation(store, profile, *, scratch_file: Path, progress=None):
+def audit_native_temporal_source_relation(store, *, scratch_file: Path, progress=None):
     """Standalone full-history audit; current-source/field audit remains separate."""
-    from rust_store_profile import authenticated_source_scope
+    from research_core.native_store_profile import index as native_index
+    from rust_store_profile import authenticated_source_scope, graph_audit_snapshot
     from rust_source_relation_audit import store_module_binding
     scratch_file = Path(scratch_file)
     if not scratch_file.is_absolute() or scratch_file.exists() or not scratch_file.parent.is_dir():
         raise ValueError("temporal audit requires a new explicit owned scratch file")
     started = time.perf_counter()
     with (closing(sqlite3.connect(scratch_file)) as db,
-          store.direct_recovery_read_scope(), store.snapshot_connection() as connection):
+          graph_audit_snapshot(store) as connection):
         cut = connection.execute("SELECT current_project_commit FROM workspace_metadata WHERE singleton=1").fetchone()[0]
         history = TemporalSourceHistory(db, project_id=store.project_id, cut=cut)
         with authenticated_source_scope(connection, project_id=store.project_id):
             count = collect_temporal_history(connection, history, progress=progress)
-        index = profile.bridge(connection).index(store_module_binding(connection, store.project_id, cut))
+        index = native_index(connection, store_module_binding(connection, store.project_id, cut))
         graph = index.audit_structure()
         if (graph.get("contract") != "rhx.audit.v1" or graph.get("complete_graph") is not True
                 or graph.get("source_relation_checked") is not False):

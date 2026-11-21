@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import sqlite3
 from contextlib import redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -86,6 +88,119 @@ class BSDMissionGenesisCliTests(unittest.TestCase):
         boot = owner.execute_organization_operation(operation, host_action=True)
         self.assertEqual(boot["result"]["responsibility_id"], TOOL.BSD_MISSION_ID + ".role1")
         self.assertEqual(boot["result"]["execution_state"], "not_started")
+
+    def test_missing_native_library_leaves_no_store_for_all_enrolled_missions(self):
+        from research_core.canonical_snapshot import load_canonical_snapshot
+        from research_core.workspace_paths import WorkspacePaths
+        from research_core.workspace_store import WorkspaceStore
+
+        missing = self.directory / "missing-index-library.so"
+        with patch.dict(os.environ, {"RH_NATIVE_INDEX_LIBRARY": str(missing), "RH_NATIVE_INDEX_SHA256": "0" * 64}):
+            for project_id, mission_id in TOOL._ENROLLED_MISSIONS:
+                with self.subTest(project_id=project_id):
+                    self.workspace = self.directory / mission_id
+                    code, reply = self.run_genesis(project=project_id, mission=mission_id)
+                    self.assertNotEqual(code, 0, reply)
+                    self.assertFalse(self.workspace.exists())
+                    snapshot = load_canonical_snapshot(REPO_ROOT, project_id=project_id, source_commit=self.release)
+                    self.assertTrue(snapshot.ok, snapshot.failure)
+                    with self.assertRaises((ValueError, OSError)):
+                        WorkspaceStore.initialize_direct_mission_workspace(WorkspacePaths.from_root(self.workspace),
+                            project_id=project_id, canonical_snapshot=snapshot.value, actor="staging")
+                    self.assertFalse(self.workspace.exists())
+
+    def test_direct_genesis_on_absent_directory_uses_native_cut_zero(self):
+        from research_core.canonical_snapshot import load_canonical_snapshot
+        from research_core.native_store_readiness import read_native_index_readiness
+        from research_core.workspace_paths import WorkspacePaths
+        from research_core.workspace_store import WorkspaceStore
+
+        snapshot = load_canonical_snapshot(REPO_ROOT, project_id=TOOL.BSD_PROJECT_ID, source_commit=self.release)
+        store = WorkspaceStore.initialize_direct_mission_workspace(WorkspacePaths.from_root(self.workspace),
+            project_id=TOOL.BSD_PROJECT_ID, canonical_snapshot=snapshot.value, actor="staging")
+        ready = read_native_index_readiness(store)
+        self.assertEqual((ready["witness_version"], ready["current_project_commit"], ready["descriptor"]["generation"]),
+                         (4, 0, 1))
+        code, denied = self.run_genesis()
+        self.assertNotEqual(code, 0)
+        self.assertIn("exact interrupted owner genesis", denied["errors"][0]["message"])
+
+    def test_native_genesis_recovery_and_mismatched_owner(self):
+        from research_core import mission_interface
+        from research_core.workspace_store import WorkspaceIntegrityError, WorkspaceStore
+
+        with patch.object(WorkspaceStore, "claim_writer", side_effect=WorkspaceIntegrityError("interrupted before custody")):
+            code, failed = self.run_genesis()
+        self.assertNotEqual(code, 0)
+        self.assertIn("interrupted before custody", failed["errors"][0]["message"])
+        with patch.object(mission_interface, "stable_principal_owner_binding", return_value="another-principal"):
+            code, failed = self.run_genesis()
+        self.assertNotEqual(code, 0)
+        self.assertIn("exact interrupted owner genesis", failed["errors"][0]["message"])
+        code, receipt = self.run_genesis()
+        self.assertEqual(code, 0, receipt)
+        readiness = receipt["data"]["native_index"]
+        self.assertEqual((readiness["witness_version"], readiness["current_project_commit"]), (4, 1))
+        self.assertEqual(self.run_genesis(), (0, receipt))
+
+    def test_native_genesis_failure_leaves_no_published_store(self):
+        from research_core import native_store_genesis
+        from research_core.workspace_store import WorkspaceIntegrityError
+
+        with patch.object(native_store_genesis, "initialize", side_effect=WorkspaceIntegrityError("unsupported native constructor")):
+            code, failed = self.run_genesis()
+        self.assertNotEqual(code, 0)
+        self.assertIn("unsupported native constructor", failed["errors"][0]["message"])
+        self.assertFalse(self.workspace.exists())
+        code, receipt = self.run_genesis()
+        self.assertEqual(code, 0, receipt)
+
+    def test_rehashed_genesis_witness_does_not_change_original_authority(self):
+        from research_core.workspace_store import canonical_payload
+        code, receipt = self.run_genesis()
+        self.assertEqual(code, 0, receipt)
+        with sqlite3.connect(self.workspace / "workspace.sqlite3") as connection:
+            value = json.loads(connection.execute("SELECT witness_json FROM rhx_store_profile").fetchone()[0])
+            value["owner_command_id"] = "another-command"
+            rewritten = canonical_payload(value)
+            connection.execute("UPDATE rhx_store_profile SET witness_json=?,witness_sha256=?",
+                               (rewritten.text, rewritten.sha256))
+        code, failed = self.run_genesis()
+        self.assertNotEqual(code, 0)
+        self.assertIn("original scientific root", failed["errors"][0]["message"])
+
+    def test_fresh_native_scientific_saves_and_pinned_search(self):
+        from research_core.native_store_readiness import read_native_index_readiness
+        from research_core.operation_timing import capture_operation_timing
+
+        mission, organization = self.open_organization()
+        actor = organization.bootstrap()
+        store = mission._store
+        cuts = []
+        names = ("algebraic", "analytic")
+        for name in names:
+            with capture_operation_timing() as timings:
+                result = mission.execute_participant_semantic_operation({
+                    "schema_version": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION, "operation": "record_candidate",
+                    "input": {"candidate_id": "candidate:" + name, "proposal_kind": "lemma",
+                              "exact_statement": "A freshstore fixture for the " + name + " rank.",
+                              "standing": {"status": "open", "basis": "Staging calculation."}},
+                }, binding=actor, operation_id="save-" + name)
+            self.assertEqual(result["status"], "completed", result)
+            for stage in ("native_apply", "native_finalize"):
+                self.assertGreater(timings.snapshot()[stage]["calls"], 0)
+                self.assertEqual(timings.snapshot()[stage]["failed_calls"], 0)
+            cuts.append(store.read_metadata()["current_project_commit"])
+        reopened = TOOL.MissionInterface.open(self.workspace, TOOL.BSD_PROJECT_ID, TOOL.BSD_MISSION_ID,
+                                             canonical_repo_root=REPO_ROOT)._store
+        self.assertEqual(read_native_index_readiness(reopened)["witness_version"], 4)
+        with reopened.direct_recovery_read_scope():
+            for cut in (0, 1, *cuts):
+                page = reopened.read_owner_content_search_page(
+                    mission_id=TOOL.BSD_MISSION_ID, projection_variant="root", kinds=("candidate",),
+                    fields=("content",), query="freshstore", source_project_commit=cut, revision_scope="current_at_cut")
+                self.assertEqual(sorted(item["reference"]["identity"] for item in page["items"]),
+                                 [name for saved_at, name in zip(cuts, names) if saved_at <= cut])
 
     def test_cross_project_mission_selector_fails_before_creating_workspace(self):
         code, reply = self.run_genesis(project=TOOL.DOT6_PROJECT_ID)

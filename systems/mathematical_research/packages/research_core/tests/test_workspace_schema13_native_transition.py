@@ -13,8 +13,8 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
-import sqlite3
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -31,18 +31,16 @@ from research_core import workspace_schema as schema
 from research_core import workspace_store as store
 from research_core.owner_content_index import OwnerContentIndex
 from research_core.owner_content_projection import PROFILE_SHA256
-from research_core.mission_executive import prepare_direct_executive_epoch_failed_before_checkpoint_event
 from research_core.research_model import deep_thaw
 from research_core.workspace_paths import WorkspacePaths
-from test_native_store import NativeStoreColdOpenTests
 
 
 def _initialize_schema12_fixture(paths, *, project_id, canonical_snapshot, actor, **_kwargs):
-    """Frozen schema12 genesis, followed by the unchanged real Store writers.
+    """Create only an empty retained schema12 root for offline fixture inspection.
 
     The production constructor now creates schema13. An older source must have
     its real registered12 root and physical schema, not a13 DB relabelled12.
-    This follows the existing schema10 migration fixture's construction seam.
+    Authoring its ordinary-index history requires a predecessor producer.
     """
     # MissionInterface creates its empty root before calling the Store
     # constructor; direct Store fixtures leave creation to this helper.
@@ -103,48 +101,18 @@ class _InjectedMigrationInterruption(RuntimeError):
                      and os.environ.get("RH_NATIVE_INDEX_SHA256"),
                      "requires the Linux staging-admitted native library")
 class Schema13NativeTransitionTests(unittest.TestCase):
-    @staticmethod
-    def _close_legacy_context(fixture):
-        chain = fixture.store.read_executive_epoch_events(
-            executive_epoch_id=fixture.executive_epoch_id, mission_id=fixture.mission_id)
-        event = prepare_direct_executive_epoch_failed_before_checkpoint_event(
-            executive_epoch_id=fixture.executive_epoch_id, mission_id=fixture.mission_id,
-            reconciliation={"stage": "goal_runtime",
-                "failure_reason": "The historical fixture context ended without a checkpoint."})
-        fixture.store.fail_executive_epoch_before_checkpoint(
-            mission_id=fixture.mission_id, executive_epoch_id=fixture.executive_epoch_id,
-            event=event, expected_event_ordinal=int(chain[-1]["event_ordinal"]),
-            expected_event_digest=str(chain[-1]["event_digest"]), lease=fixture.lease,
-            command_id="schema13-fixture.close-original-epoch", actor="schema13-test-host",
-            expected_canonical_authority_digest=fixture.authority_digest)
-
-    def _fixture(self, *, before_quiesce=None, commissioning_parent=None,
+    def _fixture(self, *, close_epoch=None, commissioning_parent=None,
                  commissioning_source_commit=None, commissioning_project_id=None):
-        helper = NativeStoreColdOpenTests(methodName="runTest")
-        self.addCleanup(helper.doCleanups)
-        with patch.object(store.WorkspaceStore, "initialize_direct_mission_workspace",
-                          side_effect=_initialize_schema12_fixture):
-            fixture = helper.fixture(commissioning_parent=commissioning_parent,
-                commissioning_source_commit=commissioning_source_commit,
-                commissioning_project_id=commissioning_project_id)
-        fixture._commit_context(context_id="context.schema13.preserved",
-            payload={"purpose": "Strasse retained mathematical context"},
-            command_id="schema13.context.first", expected_revision=None, expected_digest=None)
-        if before_quiesce is not None:
-            before_quiesce(fixture)
-        helper.quiesce(fixture)
-        # The existing native fixture asks for the then-current schema without
-        # an explicit version. Supply its actual12 version; execute the genuine
-        # verifier, preserving all physical, root and history validation.
-        verify = schema.verify_schema_contract
-        def historical_contract(connection, **kwargs):
-            kwargs.setdefault("schema_version", 12)
-            return verify(connection, **kwargs)
-        with patch.object(schema, "verify_schema_contract", side_effect=historical_contract):
-            introduction = helper.introduce(fixture)
-        fixture.store = store.WorkspaceStore.open(fixture.store.paths)
-        self.assertEqual(fixture.store.read_metadata()["schema_version"], 12)
-        return helper, fixture, introduction
+        from historical_schema12_fixture import retained_transition_source
+
+        if commissioning_parent is None:
+            directory = tempfile.TemporaryDirectory()
+            self.addCleanup(directory.cleanup)
+            commissioning_parent = Path(directory.name)
+        return retained_transition_source(
+            self, Path(commissioning_parent), project=commissioning_project_id,
+            canonical_commit=commissioning_source_commit, close_epoch=close_epoch,
+        )
 
     @staticmethod
     def _scientific_rows(connection):
@@ -295,7 +263,7 @@ class Schema13NativeTransitionTests(unittest.TestCase):
         self.assertEqual(dict(fixture.store.read_metadata()), before)
 
     def test_stopped_public_owner_preserves_original_without_backup_authority(self):
-        helper, fixture, introduction = self._fixture(before_quiesce=self._close_legacy_context)
+        helper, fixture, introduction = self._fixture(close_epoch=("schema13-fixture.close-original-epoch", "schema13-test-host"))
         owner = fixture.store
         request = owner.prepare_stopped_schema13_transition(mission_id=fixture.mission_id,
             operation_id="stopped.public", attempt_id="stopped.public-attempt")
@@ -343,7 +311,7 @@ class Schema13NativeTransitionTests(unittest.TestCase):
         self.assertEqual(dict(reopened.read_metadata()), metadata)
 
     def test_stopped_public_owner_recovers_precommit_and_postcommit_interruption(self):
-        _helper, fixture, _introduction = self._fixture(before_quiesce=self._close_legacy_context)
+        _helper, fixture, _introduction = self._fixture(close_epoch=("schema13-fixture.close-original-epoch", "schema13-test-host"))
         owner = fixture.store
         request = owner.prepare_stopped_schema13_transition(mission_id=fixture.mission_id,
             operation_id="stopped.interrupted", attempt_id="stopped.interrupted-attempt")
