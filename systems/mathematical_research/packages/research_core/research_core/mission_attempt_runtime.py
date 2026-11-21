@@ -53,7 +53,7 @@ from research_attempt_adapter import (
 
 from .candidate_revision import read_candidate_revision
 from .context_revision import PersistedContextRevision, read_context_revision
-from .evidence_store import EvidenceCAS, EvidenceStoreError
+from .evidence_store import EvidenceCAS, EvidenceStoreError, cas_relative_path
 from .formal_session import (
     FormalRequestSelection,
     PersistedFormalSessionRevision,
@@ -664,18 +664,18 @@ def _stage_formal_context_package(
             raise WorkspaceIntegrityError(
                 "formal Context Capture artifact ordinals are not exact"
             )
-        source = cas.path_for_digest(descriptor.blob_sha256)
-        try:
-            byte_length = source.stat().st_size
-            cas.verify_exact_file_source(
-                source,
-                expected_sha256=descriptor.blob_sha256,
-                expected_length=byte_length,
-            )
-        except (EvidenceStoreError, OSError) as exc:
+        binding = store.read_raw_capture_artifact_binding(
+            cas=cas, mission_id=authority.mission_id, capture_id=capture_id,
+            artifact_ordinal=artifact_ordinal,
+        )
+        if binding["blob_sha256"] != descriptor.blob_sha256:
             raise WorkspaceIntegrityError(
-                "formal Context Capture bytes are unavailable or changed"
-            ) from exc
+                "formal Context Capture artifact differs from its committed Blob"
+            )
+        # The Store authorizes ordinary use and supplies the committed length.
+        # Preserve the lexical CAS path so the Attempt adapter can reject links
+        # and rehash both the source and its private staged copy before dispatch.
+        source = cas.root / cas_relative_path(descriptor.blob_sha256)
         source_key = (os.path.normcase(str(source)), descriptor.blob_sha256)
         if source_key in seen_blob_paths:
             return
@@ -687,7 +687,7 @@ def _stage_formal_context_package(
             logical_name=logical_name,
             source_path=str(source),
             sha256=descriptor.blob_sha256,
-            byte_length=byte_length,
+            byte_length=binding["byte_length"],
             media_type="application/octet-stream",
             encoding=None,
         )

@@ -143,11 +143,15 @@ class DiscoveryContractTests(unittest.TestCase):
         service = mock.Mock(project_id="p", _mission_id="m")
         service._store.read_observation_cut.return_value = {"root_identity": "root.test"}
         selection = {"mode": "source_read", "purpose": "Check exact original", "handle": "rd1:" + "a" * 64 + ":p1"}
-        with mock.patch.object(discovery, "_request", return_value={"status": "unavailable", "reason": "source_unavailable"}):
-            result, cursor = discovery.retrieve(service, selection, cut=2, position=None)
-        self.assertEqual(result["state"], "unavailable")
-        self.assertEqual(result["items"], [])
-        self.assertIsNone(cursor)
+        for reply in ({"status": "unavailable", "reason": "source_not_found"},
+                      {"status": "unavailable", "reason": "source_unavailable"},
+                      {"status": "ok", "source": {"corpus": "internal", "mission_id": "other"}}):
+            with self.subTest(reply=reply), mock.patch.object(discovery, "_request", return_value=reply):
+                result, cursor = discovery.retrieve(service, selection, cut=2, position=None)
+                self.assertEqual(result["state"], "unavailable")
+                self.assertEqual(result["coverage"], {"reason": "source_not_available_to_this_reader"})
+                self.assertEqual(result["items"], [])
+                self.assertIsNone(cursor)
         response = {"status": "ok", "index_id": "index.test", "snapshot": 4,
                     "source": {"corpus": "external", "original": {"sha256": "ab" * 32}},
                     "passage": {"text": "selected body"}, "passages": [{"text": "neighbor"}]}

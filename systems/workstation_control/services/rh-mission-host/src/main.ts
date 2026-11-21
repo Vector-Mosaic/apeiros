@@ -432,7 +432,7 @@ export async function probeMissionSandbox(config: StartupConfig): Promise<void> 
     'sandbox', '--', '/usr/bin/true',
   ], {
     cwd: config.repoRoot,
-    env: { PATH: '/usr/bin:/bin', CODEX_HOME: config.codexHome, HOME: '/example/research-state/rh-mission/home' },
+    env: { PATH: '/usr/bin:/bin', CODEX_HOME: config.codexHome, HOME: os.homedir() },
     stdio: 'inherit',
   })
   let interrupted: NodeJS.Signals | null = null

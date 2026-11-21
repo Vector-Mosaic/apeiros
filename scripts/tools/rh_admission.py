@@ -798,6 +798,14 @@ def _read_participant_authorization(payload, *, decision_ref, project_id, missio
         raise AdmissionToolError("admission_readback_invalid", "current participant Admission lacks its exact inactive owner boundary")
     _require_identity(payload["deployment_id"], "deployment_id")
     _require_identity(payload["host_id"], "host_id")
+    from systems.workstation_control.ops.rh_deployment import bindings
+    deployment = bindings(REPO_ROOT).get(payload["deployment_id"])
+    # Earlier standard-unit receipts predate systemd Id readback. A separately
+    # named Host requires positive identification of its own loaded unit.
+    if (not deployment or payload["host_id"] != deployment["host_id"]
+            or (("Id" in systemd or "service_unit" in deployment)
+                and systemd.get("Id") != deployment.get("service_unit", "vector-mosaic-rh-mission.service"))):
+        raise AdmissionToolError("admission_readback_invalid", "inactive readback belongs to a different Host or service")
     _require_digest(payload["quiescence_sha256"], "quiescence_sha256")
     _require_commit(payload["source_release_sha"], "source_release_sha")
     _participant_cut(cut["cut"])
@@ -812,7 +820,7 @@ def _prepare_inactive(arguments: argparse.Namespace, repo_root: Path, *, dry_run
     project_id = _require_project(arguments.project_id)
     mission_id = _require_identity(arguments.mission_id, "mission_id")
     with inactive_participant_boundary(repo_root, deployment_id=arguments.deployment_id,
-            mission_id=mission_id) as boundary:
+            mission_id=mission_id, project_id=project_id) as boundary:
         store = _open_store(boundary["proof"]["binding"]["workspace_root"], project_id)
         metadata = store.read_metadata()
         result = store.prepare_inactive_participant(mission_id=mission_id,
@@ -830,7 +838,7 @@ def _read_inactive(arguments: argparse.Namespace, repo_root: Path) -> Mapping[st
     mission_id = _require_identity(arguments.mission_id, "mission_id")
     reference = _decision_ref(arguments.admission_decision_id, arguments.admission_decision_digest)
     with inactive_participant_boundary(repo_root, deployment_id=arguments.deployment_id,
-            mission_id=mission_id) as boundary:
+            mission_id=mission_id, project_id=project_id) as boundary:
         store = _open_store(boundary["proof"]["binding"]["workspace_root"], project_id)
         cut = store.read_participant_admission(mission_id=mission_id, admission_decision_ref=reference)
         return {**boundary["assert_held"](), "participant_admission": json_compatible(cut)}
@@ -1097,7 +1105,7 @@ def _rebind_canonical_result(
     if request["schema_version"] == PARTICIPANT_REBIND_REQUEST_SCHEMA:
         from systems.workstation_control.ops.rh_admission_boundary import inactive_participant_boundary
         with inactive_participant_boundary(repo_root, deployment_id=request["deployment_id"],
-                mission_id=mission_id, source_release_sha=request["source_release_sha"]) as boundary:
+                mission_id=mission_id, project_id=project_id, source_release_sha=request["source_release_sha"]) as boundary:
             if boundary["proof"]["binding"]["workspace_root"] != arguments.workspace_root:
                 raise AdmissionToolError("invalid_invocation", "request Workspace differs from the installed Mission binding")
             result = apply(boundary["source_root"])

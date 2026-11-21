@@ -940,6 +940,11 @@ It does not expand referenced proof files or publications. A canonical record
 that the selected authenticated canonical reader can no longer supply is
 unavailable; an old derived copy cannot substitute for that authority.
 
+A direct `source_read` on either collection returns the same empty unavailable
+result for an unknown handle and a handle outside the caller's authorized
+scientific scope. Once Core has authorized a source, the reader can identify
+a missing page or unavailable representation of that source.
+
 Hits show concise identified correction, withdrawal and newer-version notices
 with exact follow-up. Preserve the notice's own source and scope: a new version
 is not itself a correction, a correction is not automatic invalidation of
@@ -1149,6 +1154,8 @@ retain the Candidate and OPEN A1. Proof completeness, Evidence linkage, review
 state, confidence, and source readiness are not Candidate/A1 prerequisites.
 Existing structural validation, applicable participant or retained Executive
 Epoch authority, atomicity and Store integrity remain mandatory.
+
+[Private operational or separate-project material omitted.]
 
 Candidate identity follows the mathematics rather than its serialization
 version, so one stable Candidate can advance through supported revisions. A later

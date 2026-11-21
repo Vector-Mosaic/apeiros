@@ -518,10 +518,10 @@ def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
         request = {"operation": "read", "handle": selection["handle"],
                    "before": selection.get("before", 0), "after": selection.get("after", 0)}
         observed = request_reader(request, source_read=True)
-        if observed.get("status") == "unavailable":
-            result.update(state="unavailable", coverage={"reason": observed["reason"]})
-            return result, None
-        if not _source_authorized(service, observed["source"], cut, canonical_cache=canonical_cache):
+        # Before Core has authorized a source, the result cannot disclose
+        # whether that handle exists in another Mission or physical Store.
+        if (observed.get("status") == "unavailable"
+            or not _source_authorized(service, observed["source"], cut, canonical_cache=canonical_cache)):
             result.update(state="unavailable", coverage={"reason": "source_not_available_to_this_reader"})
             return result, None
         result.update(state="present", snapshot=observed.get("snapshot"),

@@ -28,6 +28,7 @@ from research_attempt_adapter import (  # noqa: E402
     AttemptJournal,
     AttemptState,
     CodexReleaseModelBinding,
+    ContractError,
     ExecutionFence,
     FakeAttemptProvider,
     FakeProviderBackend,
@@ -598,7 +599,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
 
     def test_versioned_participant_formal_policy_requires_exact_host_binding(self):
         facts = self._versioned_runtime()
-        mission = deep_thaw(runtime.successor_mission_contract())
+        mission = {"project_id": self.authority.project_id, **deep_thaw(runtime.successor_mission_contract())}
         mission["execution_policy"].update(schema_version=2, model=facts.model_binding.model)
         digest = _digest(mission)
         mission_ref = {"kind": "mission", "identity": MISSION_ID, "revision": 2, "payload_sha256": digest}
@@ -647,7 +648,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
 
     def test_explicit_helper_policy_is_selected_from_mission_and_bound_into_new_intent(self):
         facts = self._versioned_runtime(helper_reasoning_effort="max")
-        mission = deep_thaw(runtime.successor_mission_contract())
+        mission = {"project_id": self.authority.project_id, **deep_thaw(runtime.successor_mission_contract())}
         mission["execution_policy"].update(schema_version=3, model=facts.model_binding.model,
                                           helper_reasoning_effort="max")
         digest = _digest(mission)
@@ -998,7 +999,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
         facts = self._controller_runtime()
         for model in ("gpt-5.6-sol", "gpt-6-astra"):
             with self.subTest(model=model):
-                mission = deep_thaw(runtime.successor_mission_contract())
+                mission = {"project_id": self.authority.project_id, **deep_thaw(runtime.successor_mission_contract())}
                 mission["execution_policy"]["model"] = model
                 digest = _digest(mission)
                 authority = _authority(digest)
@@ -1537,9 +1538,11 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
 
         capture_bytes = b"exact-source:" + (b"x" * (5 * 1024 * 1024))
         capture_digest = _digest(capture_bytes)
-        cas_blob = self.root / "context-cas" / capture_digest
-        cas_blob.parent.mkdir()
-        cas_blob.write_bytes(capture_bytes)
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        cas = EvidenceCAS(WorkspacePaths.from_root(workspace))
+        cas.ingest_bytes(capture_bytes, original_name="capture.bin")
+        cas_blob = cas.path_for_digest(capture_digest)
 
         class CaptureSource:
             capture_id = "raw.context.capture.1"
@@ -1571,25 +1574,6 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
             interpreted_inputs=(),
         )
 
-        class ContextCAS:
-            @staticmethod
-            def path_for_digest(digest: str) -> Path:
-                self.assertEqual(digest, capture_digest)
-                return cas_blob
-
-            @staticmethod
-            def verify_exact_file_source(
-                source: Path,
-                *,
-                expected_sha256: str,
-                expected_length: int,
-            ) -> Path:
-                self.assertEqual(Path(source), cas_blob)
-                self.assertEqual(expected_sha256, capture_digest)
-                self.assertEqual(expected_length, len(capture_bytes))
-                self.assertEqual(sha256_file(source), capture_digest)
-                return source
-
         package_root = self.root / "context-package"
         with (
             patch.object(
@@ -1598,16 +1582,20 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
                 return_value=(evidence_document, evidence_meaning),
             ),
             patch.object(runtime, "read_raw_capture", return_value=capture),
+            patch.object(self.store, "read_raw_capture_artifact_binding", create=True,
+                         return_value={"blob_sha256": capture_digest, "byte_length": len(capture_bytes)}) as binding,
         ):
             attachments = runtime._stage_formal_context_package(
                 self.store,
-                cas=ContextCAS(),  # type: ignore[arg-type]
+                cas=cas,
                 authority=self.authority,
                 selection=selection,
                 context=context,
                 session=session,
                 package_root=package_root,
             )
+        binding.assert_called_once_with(cas=cas, mission_id=MISSION_ID,
+                                       capture_id=CaptureSource.capture_id, artifact_ordinal=0)
 
         names = [item.logical_name for item in attachments]
         self.assertEqual(names, sorted(names))
@@ -1624,7 +1612,15 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
         binary = next(item for item in attachments if item.logical_name == binary_name)
         self.assertEqual(Path(binary.source_path), cas_blob)
         self.assertEqual(binary.byte_length, len(capture_bytes))
-        self.assertEqual(Path(binary.source_path).read_bytes(), capture_bytes)
+        copied = self.adapter.input_stage_store_root / "captured-input.bin"
+        self.adapter._copy_verified_input(binary, copied)
+        self.assertEqual(copied.read_bytes(), capture_bytes)
+        cas_blob.chmod(0o600)
+        with cas_blob.open("r+b") as stream:
+            stream.write(b"!")
+        with self.assertRaises(ContractError) as corrupt:
+            self.adapter._copy_verified_input(binary, copied.with_suffix(".changed"))
+        self.assertEqual(corrupt.exception.code, "file_digest_mismatch")
         context_attachment = next(
             item
             for item in attachments
