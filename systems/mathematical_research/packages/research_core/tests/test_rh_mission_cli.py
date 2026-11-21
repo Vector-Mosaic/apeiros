@@ -5087,7 +5087,27 @@ class RhMissionCliTests(unittest.TestCase):
                 request_path.write_text(json.dumps(_bridge_request("validate_semantic_request", {"request": invalid})), encoding="utf-8")
                 with self.assertRaises(TOOL.MissionOperationContractError) as rejected:
                     TOOL._run_host_bridge(arguments, options)
-                self.assertIn("must be supplied together", str(rejected.exception))
+                self.assertEqual(rejected.exception.code, "mission_operation_request_invalid")
+                self.assertIn("scientific_continuation and expected_head together", str(rejected.exception))
+                source = TOOL.deep_thaw(project_model_usage(for_operation="interpret_material"))["examples"][1]["call"]["input"]
+                source["capture_scopes"][0]["adopted_root_material"].update({
+                    "channel": "native_output",
+                    "native_lineage": {"parent_thread_id": "parent", "child_thread_id": "child", "material_kind": "output"},
+                })
+                legacy = _request("interpret_material", source)
+                request_path.write_text(json.dumps(_bridge_request("validate_semantic_request", {"request": legacy})), encoding="utf-8")
+                self.assertEqual(TOOL._run_host_bridge(arguments, options), {"valid": True})
+                for action, payload in (
+                    ("validate_semantic_request", {"request": legacy, "participant": True}),
+                    ("execute_participant_semantic_operation", {"request": legacy, "binding": {
+                        "participant_id": "p", "execution_id": "e", "native_thread_id": "t"}}),
+                ):
+                    with self.subTest(action=action):
+                        request_path.write_text(json.dumps(_bridge_request(action, payload)), encoding="utf-8")
+                        with self.assertRaises(TOOL.MissionOperationContractError) as invalid_shape:
+                            TOOL._run_host_bridge(arguments, options)
+                        self.assertEqual(invalid_shape.exception.location, "$.input.capture_scopes[0].adopted_root_material.native_lineage")
+                        self.assertIn("captured_material_id", invalid_shape.exception.message)
                 opened.assert_not_called()
 
     def test_host_bridge_stage_timings_are_private_and_leave_semantic_data_unchanged(self) -> None:

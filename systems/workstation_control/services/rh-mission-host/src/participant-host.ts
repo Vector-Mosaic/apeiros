@@ -349,13 +349,47 @@ const PAGE_TOOL: DynamicToolSpec = {
   inputSchema: { type: 'object', properties: { handle: { type: 'string' }, offset: { type: 'integer', minimum: 0 } }, required: ['handle', 'offset'], additionalProperties: false },
 }
 
+type GuideField = { properties?: Record<string, GuideField>; oneOf?: GuideField[]; items?: GuideField; description?: string }
+
+function projectParticipantEvidenceGuide(guide: JsonObject): void {
+  const input = guide.input_schema as GuideField
+  for (const variant of input?.oneOf ?? []) {
+    const scopes = variant.properties?.capture_scopes
+    for (const scope of scopes?.items?.oneOf ?? []) {
+      const adopted = scope.properties?.adopted_root_material
+      if (!adopted?.properties) continue
+      delete adopted.properties.native_lineage
+      adopted.description = 'For your own derivation or a calculation you personally observed, give the exact text and its actual channel. The Host records who submitted it.'
+      guide.source_selection = {
+        authored_or_observed_material: adopted.description,
+        returned_helper_output: {
+          tool: 'rh_mission_research_read', arguments: { mode: 'retrieve', selection: {
+            mode: 'search', query: '<exact helper thread ID>', kinds: ['capture'], purpose: 'Find the returned helper output used in this Evidence.',
+          } },
+          next: 'A thread can return several outputs. Use the same tool with selection mode=read, a purpose and a returned artifact handle in ids. Check the text and cite the matching Capture id as captured_material_id and its artifact ordinal as artifact_ordinal.',
+        },
+      }
+      if (Array.isArray(guide.examples)) guide.examples.push({
+        label: 'Preserve an exact calculation you observed in your shell',
+        call: { operation: 'interpret_material', input: {
+          evidence_id: 'evidence:determinant-example', capture_scopes: [{
+            adopted_root_material: { channel: 'shell', content: 'det([[1, 2], [2, 4]]) = 0' },
+            exact_scope: 'The displayed matrix and its determinant.', coverage: 'complete_artifact',
+          }], interpretation: 'The two rows are dependent.', scope: 'This integer matrix.',
+          strength: 'exact_finite_identity', limitations: ['The other matrices in the family remain unchecked.'],
+          significance: 'A strict positive determinant bound needs a narrower hypothesis.',
+        } },
+      })
+    }
+  }
+}
+
 function participantMissionProjection(source: MissionHostConfig['missionModelProjection']): MissionHostConfig['missionModelProjection'] {
-  // Preserve the generated scientific catalog. Only the legacy terminal Epoch
-  // checkpoint is excluded by the participant dispatcher itself; role-specific
-  // authority remains with the current Core owner at each operation.
+  // Adapt the executive catalog to the managed participant's actual writing authority.
   const projection = structuredClone(source)
   const { checkpoint: _checkpoint, ...operationGuides } = projection.operationGuides
   projection.operationGuides = operationGuides
+  if (operationGuides.interpret_material) projectParticipantEvidenceGuide(operationGuides.interpret_material)
   projection.usageIndex.operations = (projection.usageIndex.operations as JsonObject[]).filter(item => item.operation !== 'checkpoint')
   projection.usageIndex.semantic_operation_count = Object.keys(operationGuides).length
   const operation = object(object(projection.inputSchema.properties, 'Mission tool properties').operation, 'Mission operation schema')
@@ -1538,7 +1572,7 @@ export class ParticipantMissionHost {
     const held = () => context.signal.aborted || this.stopping || this.closing || this.requireControl().blocked()
     if (held()) return null
     try {
-      await this.bridge.validateSemanticRequest({ schema_version: this.missionProjection(role).semanticRequestSchemaVersion, ...request }, context.signal)
+      await this.bridge.validateSemanticRequest({ schema_version: this.missionProjection(role).semanticRequestSchemaVersion, ...request }, context.signal, true)
     } catch (error) {
       if (held() || !(error instanceof MissionBridgeError) || error.commandDiagnostic?.action !== 'validate_semantic_request' ||
           error.exitCode !== 1 || error.terminationSignal !== null || error.processDiagnostic.responseError !== null ||

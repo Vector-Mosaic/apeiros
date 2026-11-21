@@ -91,7 +91,7 @@ export class MissionExecutionObserver {
         } catch { /* telemetry cannot reject a native call */ }
         // Admission happens per source item; journal work follows committed cuts
         // and health transitions instead of logging every intermediate queue size.
-        const line = JSON.stringify([health.state, health.committed_sequence, health.error_code, health.dropped_observations])
+        const line = JSON.stringify([health.state, health.committed_sequence, health.error_code])
         if (line === this.lastHealth) return
         this.lastHealth = line
         this.logger.info('rh_mission.observation_health', { mission_id: config.missionId, ...health })

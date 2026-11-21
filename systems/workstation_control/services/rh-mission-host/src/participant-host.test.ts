@@ -2132,6 +2132,17 @@ test('participant scientific usage serves exact owner guides without dispatching
   const controller = new AbortController()
   let running: Promise<unknown> | null = null
   try {
+    const packageRoot = fileURLToPath(new URL('../../../../../systems/mathematical_research/packages/research_core/', import.meta.url))
+    const emitted = spawnSync('python3', ['-B', '-c', [
+      'import json',
+      'from research_core.mission_operation_contract import project_model_operations',
+      'from research_core.research_model import deep_thaw',
+      "guide = project_model_operations(('interpret_material',), project_id='project.birch_swinnerton_dyer')['usage']['operation_guides']['interpret_material']",
+      'print(json.dumps(deep_thaw(guide)))',
+    ].join('\n')], { cwd: packageRoot, encoding: 'utf8' })
+    assert.equal(emitted.status, 0, emitted.stderr)
+    const sourceGuide = JSON.parse(emitted.stdout)
+    Object.assign(h.config.missionModelProjection.operationGuides.interpret_material!, sourceGuide)
     await h.add('root', 'mission.role1', 'role1')
     running = h.host.run(controller.signal)
     await h.waitFor(() => h.host.lookupExecution('root')?.phase === 'running')
@@ -2157,11 +2168,45 @@ test('participant scientific usage serves exact owner guides without dispatching
     const indexBody = JSON.parse(index.contentItems[0]!.text)
     assert.deepEqual(indexBody, { ...projection.usageIndex, semantic_operation_count: 3,
       operations: (projection.usageIndex.operations as JsonObject[]).filter(item => item.operation !== 'checkpoint') })
-    for (const operation of ['retrieve', 'record_context', 'interpret_material']) {
+    for (const operation of ['retrieve', 'record_context']) {
       const guide = await call({ for_operation: operation })
       assert.equal(guide.success, true)
       assert.deepEqual(JSON.parse(guide.contentItems[0]!.text), projection.operationGuides[operation])
     }
+    const evidenceGuide = await call({ for_operation: 'interpret_material' })
+    assert.equal(evidenceGuide.success, true)
+    const evidence = JSON.parse(evidenceGuide.contentItems[0]!.text)
+    const scopes = evidence.input_schema.oneOf[0].properties.capture_scopes.items.oneOf
+    assert.deepEqual(scopes[0], sourceGuide.input_schema.oneOf[0].properties.capture_scopes.items.oneOf[0])
+    assert.deepEqual(Object.keys(scopes[1].properties.adopted_root_material.properties).sort(), ['channel', 'content'])
+    assert.equal(scopes[1].properties.adopted_root_material.additionalProperties, false)
+    assert.match(JSON.stringify(sourceGuide.input_schema), /"native_lineage"/)
+    assert.doesNotMatch(JSON.stringify(evidence.input_schema), /"native_lineage"/)
+    const selection = evidence.source_selection.returned_helper_output
+    assert.equal(selection.tool, 'rh_mission_research_read')
+    assert.deepEqual(selection.arguments, { mode: 'retrieve', selection: { mode: 'search',
+      query: '<exact helper thread ID>', kinds: ['capture'], purpose: 'Find the returned helper output used in this Evidence.' } })
+    assert.match(selection.next, /artifact ordinal/)
+    assert.deepEqual(evidence.examples.at(-1).call.input.capture_scopes[0].adopted_root_material,
+      { channel: 'shell', content: 'det([[1, 2], [2, 4]]) = 0' })
+    const attempted = structuredClone(evidence.examples.at(-1).call)
+    attempted.input.capture_scopes[0].adopted_root_material.native_lineage = {
+      material_kind: 'output', parent_thread_id: 'parent', child_thread_id: 'child',
+    }
+    h.bridge.validateSemanticRequest = async (_request, _signal, participant) => {
+      assert.equal(participant, true)
+      throw new MissionBridgeError('private diagnostic', 1, [{ code: 'mission_operation_request_invalid',
+        location: '$.input.capture_scopes[0].adopted_root_material.native_lineage', message: 'private text' }], null,
+        undefined, { action: 'validate_semantic_request' })
+    }
+    const rejected = await callback.preflightDynamicToolCall!({ threadId: 'thread-root', turnId: 'turn',
+      callId: 'synthetic-lineage', tool: 'rh_mission', namespace: null, arguments: attempted }, context)
+    assert.equal(rejected?.success, false)
+    const refusal = JSON.parse(rejected!.contentItems[0]!.text)
+    assert.equal(refusal.error.outcome, 'not_executed')
+    assert.deepEqual(refusal.correction.allowed_fields, ['channel', 'content'])
+    assert.deepEqual(refusal.correction.source_selection, evidence.source_selection)
+    assert.doesNotMatch(rejected!.contentItems[0]!.text, /private diagnostic|private text/)
     for (const input of [{ for_operation: 'unknown' }, { for_operation: '__proto__' }, { for_operation: 'toString' },
       { for_operation: 1 }, { for_operation: 'retrieve', extra: true }, { extra: true }]) {
       const invalid = await call(input)
@@ -2213,7 +2258,12 @@ test('managed participant validates before writer admission and preserves origin
   const refused = () => new MissionBridgeError('private diagnostic', 1, [issue], null, undefined, { action: 'validate_semantic_request' })
   let validate: () => Promise<void> = async () => undefined
   let validations = 0
-  h.bridge.validateSemanticRequest = async () => { validations++; await validate() }
+  h.bridge.validateSemanticRequest = async (_request, signal, participant) => {
+    assert.equal(participant, true)
+    assert.equal(signal, context.signal)
+    validations++
+    await validate()
+  }
   const early = (id: string, operation?: string) => callback.preflightDynamicToolCall!(call(id, operation), context)
   const dispatch = (id: string) => callback.onDynamicToolCall(call(id), context)
   assert.equal(await early('ordinary', 'record_context'), null)

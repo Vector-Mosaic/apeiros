@@ -3966,14 +3966,28 @@ def validate_semantic_request(
     value: Mapping[str, Any],
     *,
     allowed_operations: Iterable[str] | None = None,
+    participant: bool = False,
 ) -> Mapping[str, Any]:
-    """Validate one root-console request, including retained-history selections."""
+    """Validate a scientific request at its actual participant or executive boundary."""
 
-    return _validate_semantic_request(
+    parsed = _validate_semantic_request(
         value,
         allowed_operations=allowed_operations,
         historical_read=False,
     )
+    if participant and parsed["operation"] == INTERPRET_MATERIAL:
+        for index, scope in enumerate(parsed["input"].get("capture_scopes", ())):
+            adopted = scope.get("adopted_root_material")
+            if adopted is not None and "native_lineage" in adopted:
+                raise MissionOperationContractError(
+                    "mission_operation_request_invalid",
+                    f"$.input.capture_scopes[{index}].adopted_root_material.native_lineage",
+                    "To cite a returned helper result, find its output Capture by child thread, "
+                    "read the matching artifact and supply captured_material_id and artifact_ordinal. "
+                    "For your own derivation or observed calculation, supply its exact text and "
+                    "actual channel in adopted_root_material; the Host records authorship.",
+                )
+    return parsed
 
 
 

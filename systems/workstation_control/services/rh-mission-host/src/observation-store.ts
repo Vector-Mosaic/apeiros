@@ -18,7 +18,7 @@ export const RH_OBSERVATION_STORE_DEFAULTS = Object.freeze({
   pageBytes: 512 * 1024,
   segmentBytes: 1024 * 1024,
   flushMilliseconds: 250,
-  queueBytes: 32 * 1024 * 1024,
+  queueBytes: 128 * 1024 * 1024,
   retainedBytes: 1024 * 1024 * 1024,
   retentionMilliseconds: 7 * 24 * 60 * 60 * 1000,
   diskReserveBytes: 1024 * 1024 * 1024,

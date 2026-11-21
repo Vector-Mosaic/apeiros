@@ -157,12 +157,16 @@ test('Python bridge preflights through the pure owner route and keeps diagnostic
   let diagnostic: unknown = timings
   let ownerFailed = false
   const timingRequests: boolean[] = []
+  const preflightPayloads: unknown[] = []
   const bridge = new PythonMissionBridge(fixture.config, async (_executable, args) => {
     const input = JSON.parse(fs.readFileSync(args[args.indexOf('--request') + 1]!, 'utf8'))
     actions.push(input.action)
+    if (input.action === 'validate_semantic_request') preflightPayloads.push(input.payload)
     assert.deepEqual(Object.keys(input).sort(), ['action', 'binding',
+      ...(input.action === 'validate_semantic_request' ? ['include_owner_failure_diagnostic'] : []),
       ...(Object.hasOwn(input, 'include_owner_stage_timings') ? ['include_owner_stage_timings'] : []),
       'payload', 'schema_version'])
+    if (input.action === 'validate_semantic_request') assert.equal(input.include_owner_failure_diagnostic, true)
     if (Object.hasOwn(input, 'include_owner_stage_timings')) assert.equal(input.include_owner_stage_timings, true)
     timingRequests.push(input.include_owner_stage_timings === true)
     assert.equal(Object.hasOwn(input.payload, 'include_owner_stage_timings'), false)
@@ -173,11 +177,14 @@ test('Python bridge preflights through the pure owner route and keeps diagnostic
     return { exitCode: ownerFailed ? 1 : 0, terminationSignal: null, stdout: '', stderr: '', stderrTruncated: false }
   })
   try {
-    await bridge.validateSemanticRequest({ operation: 'record_context', input: {} })
+    const request = { operation: 'record_context', input: {} }
+    await bridge.validateSemanticRequest(request)
+    await bridge.validateSemanticRequest(request, undefined, true)
+    assert.deepEqual(preflightPayloads, [{ request }, { request, participant: true }])
     const observed: unknown[] = []
     const binding = { rootThreadId: 'root', executiveEpochId: 'epoch' }
     assert.deepEqual(await bridge.executeSemanticOperation({}, binding), scientific)
-    assert.deepEqual(timingRequests, [false, false])
+    assert.deepEqual(timingRequests, [false, false, false])
     assert.deepEqual(await bridge.executeSemanticOperation({}, binding, undefined, undefined, undefined,
       (value) => { observed.push(value) }), scientific)
     assert.equal(timingRequests.at(-1), true)

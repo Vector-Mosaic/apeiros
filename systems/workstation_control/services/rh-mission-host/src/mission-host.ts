@@ -1764,7 +1764,11 @@ export function participantRequestCorrection(
   if (!isRecord(issue)) return null
   const correction: JsonObject = { usage_call: { tool: 'rh_mission', arguments: { operation: 'usage', input: { for_operation: operation } } } }
   if (typeof issue.location !== 'string' || !/^\$\.input(?:\.[a-z][a-z0-9_]*|\[(?:0|[1-9][0-9]{0,9})\])*$/.test(issue.location)) return correction
-  return projectedFieldCorrection(correction, issue.location, '$.input', request.input, projection.operationGuides[operation]!.input_schema)
+  const guide = projection.operationGuides[operation]!
+  if (operation === 'interpret_material' && /^\$\.input\.capture_scopes\[\d+\]\.adopted_root_material\.native_lineage$/.test(issue.location)) {
+    correction.source_selection = guide.source_selection
+  }
+  return projectedFieldCorrection(correction, issue.location, '$.input', request.input, guide.input_schema)
 }
 
 export function participantResearchReadCorrection(

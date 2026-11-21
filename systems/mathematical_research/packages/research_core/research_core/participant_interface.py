@@ -451,7 +451,7 @@ class ParticipantMissionInterfaceMixin:
             )
 
         try:
-            validate_semantic_request(request)
+            validate_semantic_request(request, participant=True)
         except MissionOperationContractError:
             return execute()
         if request["operation"] in {"orient", "retrieve"}:

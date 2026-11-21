@@ -472,7 +472,7 @@ export interface MissionOwnerBridge {
   authorizeExecutiveEpoch(expectedCut: MissionAuthorizationCut, signal?: AbortSignal): Promise<JsonObject>
   validateSuspendedEpochCut(input: SuspendedEpochCutInput, signal?: AbortSignal): Promise<JsonObject>
   bindExecutiveEpoch(input: BindExecutiveEpochInput, signal?: AbortSignal): Promise<JsonObject>
-  validateSemanticRequest(request: unknown, signal?: AbortSignal): Promise<void>
+  validateSemanticRequest(request: unknown, signal?: AbortSignal, participant?: true): Promise<void>
   executeSemanticOperation(
     request: unknown,
     binding: SemanticOperationBinding,
@@ -2302,8 +2302,8 @@ export class PythonMissionBridge implements ParticipantMissionOwnerBridge {
     }, signal)
   }
 
-  async validateSemanticRequest(request: unknown, signal?: AbortSignal): Promise<void> {
-    const result = await this.invoke('validate_semantic_request', { request }, signal)
+  async validateSemanticRequest(request: unknown, signal?: AbortSignal, participant?: true): Promise<void> {
+    const result = await this.invoke('validate_semantic_request', participant ? { request, participant } : { request }, signal)
     if (Object.keys(result).length !== 1 || result.valid !== true) {
       throw new Error('Mission input validation returned an invalid result')
     }

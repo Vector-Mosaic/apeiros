@@ -5102,7 +5102,7 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
         """Execute one canonical executive judgment with mechanics owner-derived."""
 
         try:
-            parsed = deep_thaw(validate_semantic_request(request))
+            parsed = deep_thaw(validate_semantic_request(request, participant=_participant_authority is not None))
         except MissionOperationContractError as exc:
             operation = request.get("operation") if isinstance(request, Mapping) else None
             if operation not in project_operation_capabilities()["operations"]:

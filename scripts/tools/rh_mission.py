@@ -349,6 +349,7 @@ _HOST_BRIDGE_ACTIONS: Mapping[str, Mapping[str, Any]] = {
     "validate_semantic_request": {
         "owner_method": "validate_semantic_request",
         "payload_keys": {"request"},
+        "optional_payload_keys": {"participant"},
     },
     "authorize_executive_epoch": {
         "owner_method": "authorize_executive_epoch_from_owner",
@@ -4668,7 +4669,7 @@ def _validate_participant_bridge_payload(
         if "operation_id" in payload:
             _require_host_text(payload["operation_id"], location="payload.operation_id")
         try:
-            validated_request = validate_semantic_request(payload["request"])
+            validated_request = validate_semantic_request(payload["request"], participant=True)
         except MissionOperationContractError as exc:
             if exc.code != "mission_operation_request_invalid":
                 raise
@@ -4819,7 +4820,10 @@ def _parse_host_bridge_request(
             location="payload.reconciliation.failure_reason",
         )
     elif action == "validate_semantic_request":
-        payload["request"] = deep_thaw(validate_semantic_request(payload["request"]))
+        participant = payload.get("participant", False)
+        if type(participant) is not bool:
+            raise MissionInterfaceError("mission_host_bridge_request_invalid", "payload.participant must be boolean.")
+        payload["request"] = deep_thaw(validate_semantic_request(payload["request"], participant=participant))
     elif action == "execute_semantic_operation":
         causal = _validate_host_binding(
             payload["binding"], action=action

@@ -258,6 +258,56 @@ class ResearchReadTests(CurrentParticipantReadFixture, unittest.TestCase):
                           if item["capture_id"] == capture_id)
         self.assertEqual(descriptor["native_lineage"], lineage)
 
+    def test_participant_files_exact_helper_capture_or_own_observation_as_evidence(self):
+        from research_core.mission_evidence import read_evidence_meaning
+
+        researcher = self._assignment("assignment.read.cite-helper")
+        child = "native.helper.finite-identity"
+        lineage = {"root_thread_id": researcher["native_thread_id"],
+                   "parent_thread_id": researcher["native_thread_id"], "child_thread_id": child}
+        reports = ("For n=3 the first three odd numbers sum to 9.",
+                   "For n=4, 1+3+5+7=16.")
+        for ordinal, report in enumerate(reports):
+            self.interface.capture_participant_material_observation({
+                "observation_id": f"finite-identity.{ordinal}", "material_kind": "output",
+                "content": report, "native_lineage": lineage,
+            }, binding=researcher)
+        matches = self._read("search", binding=researcher, query=child, kinds=["capture"])
+        candidates = matches["result"]["items"]
+        self.assertEqual(len(candidates), 2)
+        for candidate in candidates:
+            artifact = candidate["artifacts"][0]
+            page = self._read("read", binding=researcher, ids=[artifact["handle"]])
+            text = json.loads(page["result"]["items"][0]["readable_content"])["content"]
+            if text == reports[1]:
+                reference = {"captured_material_id": candidate["id"], "artifact_ordinal": artifact["ordinal"]}
+                break
+        else:
+            self.fail("Neither Capture contains the exact returned helper result")
+        scope = {"exact_scope": "The complete n=4 calculation.", "coverage": "complete_artifact"}
+        own_source = {"adopted_root_material": {"channel": "shell", "content": "sum([1,3,5,7]) = 16"}, **scope}
+        evidence = {"evidence_id": "evidence:finite-odd-sum", "interpretation": reports[1],
+                    "scope": "n=4", "strength": "exact_finite_identity",
+                    "limitations": ["Only this finite example was checked."], "significance": "Supplies a test case."}
+        authored_lineage = {**own_source, "adopted_root_material": {
+            "channel": "organic_helper_output", "content": reports[1],
+            "native_lineage": {"parent_thread_id": lineage["parent_thread_id"], "child_thread_id": child, "material_kind": "output"},
+        }}
+        before = self.store.read_metadata()["current_project_commit"]
+        refused = self._execute("interpret_material", {**evidence, "capture_scopes": [own_source, authored_lineage]}, binding=researcher)
+        self.assertEqual(refused["error"]["location"], "$.input.capture_scopes[1].adopted_root_material.native_lineage")
+        self.assertEqual(self.store.read_metadata()["current_project_commit"], before)
+        written = self._execute("interpret_material", {**evidence, "capture_scopes": [{**scope, **reference}, own_source]}, binding=researcher)
+        self.assertEqual(written["status"], "completed", written)
+        saved = read_evidence_meaning(self.store, evidence_id="finite-odd-sum", revision=1)
+        helper_source, adopted = saved.sources
+        self.assertEqual("capture:" + helper_source.capture_id, reference["captured_material_id"])
+        self.assertEqual(helper_source.artifact_ordinal, reference["artifact_ordinal"])
+        self.assertEqual(self.store.read_raw_capture(helper_source.capture_id)["record"]["provenance"]["native_lineage"], lineage)
+        own_provenance = self.store.read_raw_capture(adopted.capture_id)["record"]["provenance"]
+        self.assertEqual(own_provenance["declared_channel"], "shell")
+        self.assertNotIn("native_lineage", own_provenance)
+
     def test_new_queries_advance_but_search_continuation_keeps_original_cut(self):
         sibling = self._assignment("assignment.read.sibling")
         self._candidate("read-a")
