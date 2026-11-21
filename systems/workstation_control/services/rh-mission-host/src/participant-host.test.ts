@@ -583,6 +583,58 @@ test('formal submission before its personal grant is recoverable; a lost reply a
   assert.equal(committed.length, 1)
 })
 
+test('Role1 receives the signed Decision for a redundant grant while interrupted grant issuance stays uncertain', async t => {
+  const h = await harness()
+  let runtime: Awaited<ReturnType<typeof createParticipantRuntime>> | undefined
+  t.after(async () => { try { await runtime?.close() } finally { await h.cleanup() } })
+  await h.add('root', 'mission.role1', 'role1')
+  const handle = 'evidence:evidence:intermediate-admission-decision:' + 'a'.repeat(64) + '@1'
+  const issue = { code: 'participant_formal_case_decided', decision_handle: handle, message: 'private diagnostic' }
+  const command = { action: 'issue_participant_formal_grant' }
+  let failure = new MissionBridgeError('private message', 1, [issue], null, undefined, command)
+  let attempts = 0
+  h.bridge.issueParticipantFormalGrant = async () => { attempts++; throw failure }
+  const config = { ...h.config, pythonPath: 'python3', codexHome: h.directory, missionWorkspaceRoot: h.directory, releaseSha: 'a'.repeat(40) }
+  runtime = await createParticipantRuntime(config, h.bridge, { create: () => { throw new Error('No native launch needed') } })
+  const context = { signal: new AbortController().signal, rootThreadId: 'thread-root', callerThreadId: 'thread-root',
+    parentThreadId: null, depth: 0, turnId: 'turn', status: 'active', grantId: null, assignmentId: null,
+    executionId: 'root', mode: 'goal' } as GoalEpochOperationContext
+  const owner = runtime.host as unknown as { tool(id: string, call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult> }
+  const args = { participant_id: 'participant-admitter', assignment_revision: 1 }
+  const call = async (callId: string, tool = 'rh_mission_formal_grant', input: JsonObject = args) => {
+    const result = await owner.tool('root', { callId, tool, threadId: 'thread-root', turnId: 'turn', namespace: null, arguments: input }, context)
+    return { success: result.success, body: JSON.parse(result.contentItems[0]!.text) }
+  }
+  const refused = await call('closed')
+  assert.equal(refused.success, false)
+  assert.equal(refused.body.status, 'rejected')
+  assert.deepEqual(refused.body.error, { code: 'participant_formal_case_decided', outcome: 'grant_not_issued' })
+  assert.deepEqual(refused.body.decision_read, { tool: 'rh_mission_research_read', arguments: {
+    mode: 'retrieve', selection: { mode: 'read', purpose: 'Read the signed Decision on this exact Case.', ids: [handle] } } })
+  assert.doesNotMatch(JSON.stringify(refused), /private/)
+  const original = await call('read-original', 'rh_mission_organization', { operation: 'original_operation',
+    input: { operation_id: refused.body.operation_id } })
+  assert.deepEqual(original.body.original_response, refused.body)
+  assert.deepEqual(original.body.original_request, { tool: 'rh_mission_formal_grant', arguments: args })
+  assert.deepEqual(await call('closed'), refused)
+  assert.equal(attempts, 1)
+  for (const [name, error] of [
+    ['interrupted', new MissionBridgeError('private', 1, [issue], 'SIGTERM', undefined, command)],
+    ['other-action', new MissionBridgeError('private', 1, [issue], null, undefined, { action: 'execute_participant_formal' })],
+    ['missing-reply', new MissionBridgeError('private', 1, [], null, undefined, command)],
+    ['mixed', new MissionBridgeError('private', 1, [issue, { code: 'another_issue' }], null, undefined, command)],
+    ['malformed-handle', new MissionBridgeError('private', 1, [{ ...issue, decision_handle: 'private path' }], null, undefined, command)],
+  ] as const) {
+    failure = error
+    const uncertain = await call(name)
+    assert.equal(uncertain.body.status, 'not_confirmed', name)
+    assert.equal(uncertain.body.error.outcome, 'unresolved', name)
+    assert.equal(uncertain.body.owner_read.arguments.input.operation_id, uncertain.body.operation_id, name)
+    assert.equal(uncertain.body.decision_read, undefined, name)
+    assert.doesNotMatch(JSON.stringify(uncertain), /private/)
+  }
+})
+
 test('organic helper contributions use current parent authority and retain the actual native actor', async () => {
   const h = await harness()
   try {

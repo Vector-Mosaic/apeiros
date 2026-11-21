@@ -736,6 +736,8 @@ resolve its own grant with `rh_mission_formal_grant` using its participant ID
 and current assignment revision. For a rejected submission, the original
 operation read returns its exact contents. After receiving the grant, the
 participant checks the current Case or A1 and decides whether to submit anew.
+If Role1 or the assignee requests a new grant after the Case has a signed
+Decision, the Host returns Core's refusal and a direct read of that Decision.
 If the reply was lost after dispatch, recover the original operation before
 considering another submission.
 

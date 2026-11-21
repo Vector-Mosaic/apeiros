@@ -18,7 +18,7 @@ import type { MissionHostConfig } from './config.js'
 import type { MissionExecutionObserver } from './execution-observer.js'
 import type { JsonObject, ParticipantBinding, ParticipantMissionOwnerBridge } from './mission-bridge.js'
 import { MissionBridgeError } from './mission-bridge.js'
-import { missionLaunchContract, modelMissionCall, modelMissionUsage, participantRequestCorrection, participantResearchReadCorrection, participantShapeRejectedBeforeDispatch, requireMissionHostSnapshot } from './mission-host.js'
+import { missionLaunchContract, modelMissionCall, modelMissionUsage, participantClosedGrantDecision, participantRequestCorrection, participantResearchReadCorrection, participantShapeRejectedBeforeDispatch, requireMissionHostSnapshot } from './mission-host.js'
 import { openingMissionHandle, planOpeningDelivery } from './opening-delivery.js'
 import { participantMessageId, type ParticipantCommunications, type ParticipantInputOpportunity } from './participant-communications.js'
 import { ParticipantAdmissionDeniedError } from './participant-control.js'
@@ -181,8 +181,10 @@ export function originalOperationRead(originalId: string): JsonObject {
 
 function retainedAdmissionDenial(original: ParticipantOperationState): boolean {
   const error = original.response?.error as JsonObject | undefined
-  if (original.success !== false || original.response?.status !== 'rejected' || error?.outcome !== 'not_executed') return false
+  if (original.success !== false || original.response?.status !== 'rejected') return false
   const tool = (original.request as JsonObject | null)?.tool
+  if (tool === 'rh_mission_formal_grant' && error?.code === 'participant_formal_case_decided') return error.outcome === 'grant_not_issued'
+  if (error?.outcome !== 'not_executed') return false
   if (tool === 'rh_mission_a1_review' || tool === 'rh_mission_admission') return error.code === 'participant_runtime_formal_grant_required'
   return (tool === 'rh_mission' || tool === 'rh_mission_formal_grant')
     && (error.code === 'participant_execution_paused' || error.code === 'participant_control_admission_closed')
@@ -1618,6 +1620,8 @@ export class ParticipantMissionHost {
       return { success, contentItems: [{ type: 'inputText', text: JSON.stringify(await this.pages.begin(delivery.metadata, recipient, originalId)) }, ...delivery.images] }
     } catch (error) {
       let response: JsonObject
+      const closedDecision = call.tool === 'rh_mission_formal_grant' && admittedRequestDigest !== null && ownerDispatchStarted && !responseRecorded
+        ? participantClosedGrantDecision(error) : null
       if (readOnly) {
         response = { status: 'read_failed', operation_id: originalId, error: wireError(error),
           meaning: 'This read returned no usable result. Its operation_id identifies this call; it is not a mutating operation receipt. Use the tool usage contract to correct an invalid request; unresolved owner failures require diagnosis.' }
@@ -1633,6 +1637,11 @@ export class ParticipantMissionHost {
           meaning: call.tool === 'rh_mission_formal_grant'
             ? 'The Host closed admission before requesting this formal grant. Read the original request with owner_read. Check the current assignment and personal grant after resume.'
             : 'The Host closed admission before dispatching this write. Read the original submission with owner_read. Once research resumes, submit it as a new call if it still applies.' }
+      } else if (closedDecision !== null) {
+        response = { status: 'rejected', operation_id: originalId, error: { code: 'participant_formal_case_decided', outcome: 'grant_not_issued' },
+          decision_read: { tool: 'rh_mission_research_read', arguments: { mode: 'retrieve', selection: {
+            mode: 'read', purpose: 'Read the signed Decision on this exact Case.', ids: [closedDecision] } } },
+          meaning: 'Core declined this new grant because the Case already has a signed Decision. Read it for the disposition and its scope.' }
       } else if (call.tool === 'rh_mission' && admittedRequestDigest !== null && !responseRecorded && participantShapeRejectedBeforeDispatch(error)) {
         response = { status: 'rejected', operation_id: originalId, error: { code: 'mission_operation_request_invalid', outcome: 'not_executed' },
           meaning: 'Core rejected the input before running the scientific operation. Correct the request and submit it again.' }

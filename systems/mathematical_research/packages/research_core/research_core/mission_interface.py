@@ -699,6 +699,16 @@ class MissionInterfaceUnavailable(MissionInterfaceError):
     """The requested path is unavailable in the current noncanonical owner."""
 
 
+class FormalCaseDecided(MissionInterfaceError):
+    """An exact Decision closes this Case to the requested formal authority."""
+
+    def __init__(self, decision_handle: str, disposition: str) -> None:
+        super().__init__("participant_formal_case_decided",
+                         f"The frozen Case already has a Decision ({disposition}). "
+                         f"Read {decision_handle} for the exact judgment.")
+        self.decision_handle = decision_handle
+
+
 class CheckpointCommittedSourceHandoffError(RuntimeError):
     """Operational failure after one exact checkpoint already committed."""
 

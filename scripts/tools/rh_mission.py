@@ -90,6 +90,7 @@ from research_core.mission_operation_contract import (  # noqa: E402
 )
 from research_core.mission_interface import (  # noqa: E402
     CheckpointCommittedSourceHandoffError,
+    FormalCaseDecided,
     MissionInterface,
     MissionInterfaceError,
 )
@@ -5967,6 +5968,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "message": str(exc),
                     "location": getattr(exc, "location", None),
                     **({"dispatch_state": "not_started"} if isinstance(exc, _UndispatchedParticipantRequest) else {}),
+                    **({"decision_handle": exc.decision_handle} if isinstance(exc, FormalCaseDecided) else {}),
                     "missing_owner_primitives": list(
                         getattr(exc, "missing_owner_primitives", ())
                     ),

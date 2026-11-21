@@ -215,10 +215,9 @@ def _require_undecided_case_or_original_grant(decision, reviews, grant_id):
         return
     if grant_id == decision.admitter.grant_id or any(grant_id == item.reviewer.grant_id for item in reviews):
         return
+    from .mission_interface import FormalCaseDecided
     evidence = decision.evidence
-    _fail("participant_formal_case_decided",
-          f"The frozen Case already has a {decision.disposition} Decision. "
-          f"Read evidence:{evidence.evidence_id}@{evidence.revision} for the exact judgment.")
+    raise FormalCaseDecided(f"evidence:{evidence.evidence_id}@{evidence.revision}", decision.disposition)
 
 
 def _target_content(service: Any, scope: Mapping[str, Any], *, permit_triaged: bool, grant_id: str | None = None) -> Mapping[str, Any]:
