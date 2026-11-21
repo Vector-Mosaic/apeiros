@@ -172,6 +172,31 @@ export interface CalculationRecord {
 const RECORD_LIMIT = 1024 * 1024
 const RECEIPT_LIMIT = 64 * 1024
 const SCHEMA = 'workstation_control.rh_calculation_custody.v1' as const
+const CALCULATION_READ_FIELDS = ['action', 'execution_id', 'calculation_id'] as const
+
+export class CalculationReadFieldError extends Error {
+  constructor(readonly field: 'execution_id' | 'calculation_id') {
+    super(`Supply ${field} as a nonempty string. Use list with the registration's execution_id to find its plan.calculationId.`)
+  }
+  get code(): string { return `participant_calculation_${this.field}_required` }
+  correction(executionId: string): JsonObject {
+    return { message: this.message, required: CALCULATION_READ_FIELDS,
+      list_call: { tool: 'rh_mission_calculation', arguments: { action: 'list', execution_id: executionId } } }
+  }
+}
+
+/** A registered-calculation lookup uses both identifiers before any owner lookup. */
+export function calculationReadFieldError(input: unknown): CalculationReadFieldError | null {
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) return null
+  const request = input as JsonObject
+  if (request.action !== 'read') return null
+  for (const field of ['execution_id', 'calculation_id'] as const) {
+    const value = request[field]
+    if (typeof value !== 'string' || !value.trim() || value.includes('\0')) return new CalculationReadFieldError(field)
+  }
+  return null
+}
+
 function object(value: unknown): JsonObject {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('calculation_object_required')
   return value as JsonObject
@@ -1333,7 +1358,7 @@ export function participantCalculationCustodyUsage(): JsonObject {
       metadata: 'The inline program receives RH_CALCULATION_STATE JSON with calculationId, runToken, sourceIdentity, parameters, inputs, progress, stateReceiptPath, resumeFrom and resumeMaterials (both null for fresh work). Source bytes, including whitespace, are preserved exactly.',
       scope: 'Exact inline bytes and invocation metadata are bound. Transitive mutable dependencies and semantic safety are not certified. Other calculation owners require their actual supported bindings.',
     },
-    read: { required: ['action', 'execution_id', 'calculation_id'] },
+    read: { required: CALCULATION_READ_FIELDS, meaning: 'Read a registered calculation using its owning execution_id and plan.calculationId. Use list with that execution_id to discover its registrations.' },
     list: { required: ['action', 'execution_id'], optional: ['native_thread_id', 'process_id', 'custody_id'],
       meaning: 'Without a member selector, list registrations. With native_thread_id, list active commands for that member of the execution. process_id narrows the selection and custody_id checks the expected Session.' },
     continuation: { required: ['action', 'execution_id', 'calculation_id'], meaning: 'Returns actual saved or completed material, never executes resume instructions.' },

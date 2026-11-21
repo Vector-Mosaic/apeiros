@@ -22,6 +22,7 @@ import { missionLaunchContract, modelMissionCall, modelMissionUsage, participant
 import { openingMissionHandle, planOpeningDelivery } from './opening-delivery.js'
 import { ParticipantSendRequestError, participantMessageId, type ParticipantCommunications, type ParticipantInputOpportunity } from './participant-communications.js'
 import { ParticipantAdmissionDeniedError } from './participant-control.js'
+import { CalculationReadFieldError, calculationReadFieldError } from './participant-calculations.js'
 import { ParticipantA1Archive, a1ArchiveIntent, type A1ArchiveInputs, type A1ScientificSource } from './participant-a1-archive.js'
 import { role1ProofNotices, type Role1ProofNotice } from './participant-proof-attention.js'
 import { ParticipantInstructionBindingError, effectiveParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
@@ -1565,12 +1566,16 @@ export class ParticipantMissionHost {
   }
 
   private async preflightSubmission(executionId: string, role: ParticipantRole, call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult | null> {
-    if (call.tool !== 'rh_mission' || role === 'closeout') return null
+    if (role === 'closeout' || (call.tool !== 'rh_mission' && call.tool !== 'rh_mission_calculation')) return null
+    const held = () => context.signal.aborted || this.stopping || this.closing || this.requireControl().blocked()
+    if (held()) return null
+    if (call.tool === 'rh_mission_calculation') {
+      const issue = calculationReadFieldError(call.arguments)
+      return issue ? this.retainPreflightRefusal(executionId, call, context, issue) : null
+    }
     let request: ReturnType<typeof modelMissionCall>
     try { request = modelMissionCall(call.arguments) } catch { return null }
     if (request.operation !== 'record_candidate' && request.operation !== 'interpret_material') return null
-    const held = () => context.signal.aborted || this.stopping || this.closing || this.requireControl().blocked()
-    if (held()) return null
     try {
       await this.bridge.validateSemanticRequest({ schema_version: this.missionProjection(role).semanticRequestSchemaVersion, ...request }, context.signal, true)
     } catch (error) {
@@ -1581,19 +1586,24 @@ export class ParticipantMissionHost {
       if (!issue || typeof issue !== 'object' || Array.isArray(issue)) return null
       const { code, location } = issue as JsonObject
       if (code !== 'mission_operation_request_invalid' || typeof location !== 'string' || !location.length) return null
-      const execution = this.authenticated(executionId, call, context)
-      if (this.directionBlocks(execution) || (context.internalHelper && execution.nativeHelpers?.[call.threadId]?.parentThreadId !== context.parentThreadId)) return null
-      // The normal tool owner retains the original author, exact input, optional A1
-      // intent and rejection. A prior success must replay through the ordered lane.
-      const refusal = { execution, error, retained: false }
-      const result = await this.tool(executionId, call, context, refusal)
-      return refusal.retained ? result : null
+      return this.retainPreflightRefusal(executionId, call, context, error)
     }
     return null
   }
 
+  private async retainPreflightRefusal(executionId: string, call: DynamicToolCall, context: GoalEpochOperationContext,
+    error: MissionBridgeError | CalculationReadFieldError): Promise<DynamicToolCallResult | null> {
+    const execution = this.authenticated(executionId, call, context)
+    if (this.directionBlocks(execution) || (context.internalHelper && execution.nativeHelpers?.[call.threadId]?.parentThreadId !== context.parentThreadId)) return null
+    // Normal tool custody retains the exact caller, request and rejection.
+    // Pending and successful originals must still resolve on the ordered lane.
+    const refusal = { execution, error, retained: false }
+    const result = await this.tool(executionId, call, context, refusal)
+    return refusal.retained ? result : null
+  }
+
   private async tool(executionId: string, call: DynamicToolCall, context: GoalEpochOperationContext,
-    preflight?: { execution: ParticipantExecutionRecord; error: MissionBridgeError; retained: boolean }): Promise<DynamicToolCallResult> {
+    preflight?: { execution: ParticipantExecutionRecord; error: MissionBridgeError | CalculationReadFieldError; retained: boolean }): Promise<DynamicToolCallResult> {
     const execution = preflight?.execution ?? this.authenticated(executionId, call, context)
     const binding = this.binding(execution)
     const helper = context.internalHelper === true
@@ -1659,7 +1669,9 @@ export class ParticipantMissionHost {
           catch { this.a1Archive.issue(originalId, 'private_archive_registration_failed') }
         }
         if (original.state === 'completed') {
-          if (preflight) preflight.retained = retainedAdmissionDenial(original)
+          if (preflight) preflight.retained = preflight.error instanceof CalculationReadFieldError
+            ? original.success === false && original.response?.status === 'read_failed' && (original.response.error as JsonObject | undefined)?.code === preflight.error.code
+            : retainedAdmissionDenial(original)
           return { success: original.success ?? true, contentItems: [{ type: 'inputText', text: JSON.stringify(await this.pages.begin(object(original.response, 'original participant response'), recipient, originalId)) }] }
         }
         if (original.state === 'pending') {
@@ -1681,6 +1693,8 @@ export class ParticipantMissionHost {
       } else if (call.tool === 'rh_mission_message') {
         output = await this.requireTools().communicate(messageRequest, binding)
       } else if (call.tool === 'rh_mission_calculation') {
+        const invalidRead = calculationReadFieldError(argumentsObject)
+        if (invalidRead) throw invalidRead
         const action = object(call.arguments, 'calculation request').action
         const dispatch = () => this.requireTools().calculation(call.arguments, recipient, originalId)
         this.activeToolCalls.set(originalId, { executionId, nativeThreadId: call.threadId, turnId: text(call.turnId, 'native registration turn'), callId: call.callId })
@@ -1788,7 +1802,10 @@ export class ParticipantMissionHost {
           owner_read: originalOperationRead(originalId),
           meaning: 'The Host rejected this call before authorizing or saving its message. Correct the fields and submit the intended message with its original caller-selected operation_id.' }
       } else if (calculationInspection && admittedRequestDigest !== null && !calculationReadReturned) {
-        response = { status: 'read_failed', operation_id: originalId, error: wireError(error),
+        response = { status: 'read_failed', operation_id: originalId,
+          ...(error instanceof CalculationReadFieldError
+            ? { error: { code: error.code, field: error.field }, correction: error.correction(executionId) }
+            : { error: wireError(error) }),
           owner_read: originalOperationRead(originalId),
           meaning: 'This calculation inspection returned no usable result. Its original receipt identifies this read. A fresh call requests a new observation; any earlier action being inspected keeps its own outcome.' }
       } else if ((call.tool === 'rh_mission' || call.tool === 'rh_mission_formal_grant')

@@ -4424,3 +4424,90 @@ test('installed BSD release delivers a fresh Role1 and its independent research 
     }
   }
 })
+
+test('a helper gets the missing calculation execution selector while a scientific writer is busy', async t => {
+  const h = await harness()
+  let runtime: Awaited<ReturnType<typeof createParticipantRuntime>> | undefined
+  t.after(async () => { try { await runtime?.close() } finally { await h.cleanup() } })
+  await h.add('root', 'mission.role1', 'role1')
+  await h.add('other', 'independent-investigation', 'executive')
+  const principal = { participantId: 'participant-root', executionId: 'root', nativeThreadId: 'thread-root' }
+  const helper = 'thread-helper'
+  await h.store.update(state => { state.executions.root!.nativeCustodyId = 'custody-root' })
+  await h.store.reconcileNativeHelpers({ executionId: 'root', rootNativeThreadId: principal.nativeThreadId,
+    rootCustodyId: 'custody-root', members: [{ threadId: helper, parentThreadId: principal.nativeThreadId, custodyId: 'helper-custody' }] })
+  const called: string[] = []
+  const read = h.bridge.readOrganization.bind(h.bridge)
+  h.bridge.readOrganization = async (request, ...args) => {
+    if (request.mode !== 'authorize_execution_control') return read(request, ...args)
+    called.push(String(request.id))
+    assert.deepEqual(args[0], principal)
+    assert.equal(request.action, 'poll')
+    if (request.id !== principal.participantId) throw new Error('unavailable to this principal')
+    return { mission_id: 'mission', authorization: { target_participant_id: principal.participantId,
+      target_execution_id: principal.executionId, target_native_thread_id: principal.nativeThreadId, action: request.action } }
+  }
+  const config = { ...h.config, pythonPath: 'python3', codexHome: h.directory, missionWorkspaceRoot: h.directory, releaseSha: 'a'.repeat(40) }
+  runtime = await createParticipantRuntime(config, h.bridge, { create: () => { throw new Error('No model launch expected') } })
+  const host = runtime.host as unknown as { callbacks(execution: ParticipantExecutionRecord): ParticipantBoundaryCallbacks; toolOwners: ParticipantToolOwners }
+  const callbacks = host.callbacks(runtime.host.lookupExecution('root')!)
+  const ownerRead = host.toolOwners.calculation.bind(host.toolOwners)
+  let calculationCalls = 0
+  host.toolOwners.calculation = (...args) => { calculationCalls++; return ownerRead(...args) }
+  const root = { signal: new AbortController().signal, rootThreadId: 'thread-root', callerThreadId: 'thread-root',
+    parentThreadId: null, depth: 0, turnId: 'turn', status: 'root', grantId: null, assignmentId: null, executionId: 'root', mode: 'goal' } as const satisfies GoalEpochOperationContext
+  const context = { ...root, callerThreadId: helper, parentThreadId: root.rootThreadId, depth: 1, status: 'active', internalHelper: true, turnId: 'helper-turn' } as const satisfies GoalEpochOperationContext
+  const lookup = (id: string, args: JsonObject): DynamicToolCall => ({ threadId: helper, turnId: context.turnId, callId: id,
+    tool: 'rh_mission_calculation', namespace: null, arguments: args })
+  const requests = ['kks-operator-saved-resume-20261121', 'kks-449-qualified-stop'].map(id =>
+    lookup('read-' + id, { action: 'read', calculation_id: id }))
+  const operations = new ParticipantOperationCustody(path.join(h.directory, 'participant-operations'),
+    new ParticipantResultCustody(path.join(h.directory, 'participant-results')))
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  let busy = false
+  const submit = h.bridge.executeParticipantSemanticOperation.bind(h.bridge)
+  h.bridge.executeParticipantSemanticOperation = async (...args) => { busy = true; await gate; return submit(...args) }
+  const write = callbacks.onDynamicToolCall({ threadId: root.rootThreadId, turnId: root.turnId, callId: 'busy-writer',
+    namespace: null, tool: 'rh_mission', arguments: { operation: 'record_context', input: { summary: 'Held fixture note' } } }, root)
+  try {
+    await h.waitFor(() => busy)
+    for (const request of requests) {
+      let returned = false
+      const reply = callbacks.preflightDynamicToolCall!(request, context)
+      void reply.then(() => { returned = true }, () => { returned = true })
+      await h.waitFor(() => returned)
+      const rejected = await reply
+      assert.equal(rejected?.success, false)
+      const body = JSON.parse(rejected!.contentItems[0]!.text)
+      const operationId = createHash('sha256').update([principal.executionId, helper, request.callId].join('\0')).digest('hex')
+      assert.equal(body.operation_id, operationId)
+      assert.equal(body.status, 'read_failed')
+      assert.deepEqual(body.error, { code: 'participant_calculation_execution_id_required', field: 'execution_id' })
+      assert.deepEqual(body.correction.required, ['action', 'execution_id', 'calculation_id'])
+      assert.deepEqual(body.correction.list_call, { tool: 'rh_mission_calculation', arguments: { action: 'list', execution_id: 'root' } })
+      const original = await operations.read(operationId, principal)
+      assert.equal(original.success, false)
+      assert.deepEqual(original.request, { tool: request.tool, arguments: request.arguments, native_actor: {
+        root_thread_id: root.rootThreadId, parent_thread_id: root.rootThreadId, thread_id: helper, turn_id: context.turnId, call_id: request.callId } })
+      assert.deepEqual(original.response, body)
+      assert.deepEqual(await callbacks.onDynamicToolCall(request, context), rejected)
+    }
+    assert.equal(calculationCalls, 0)
+    assert.deepEqual(called, [])
+    assert.equal(h.semanticCalls, 0)
+  } finally { release(); await write }
+  assert.equal(h.semanticCalls, 1)
+  const scoped = lookup('with-execution', { action: 'read', execution_id: 'root', calculation_id: 'kks-449-qualified-stop' })
+  assert.equal(await callbacks.preflightDynamicToolCall!(scoped, context), null)
+  const readBack = await callbacks.onDynamicToolCall(scoped, context)
+  assert.equal(readBack.success, true)
+  assert.equal(JSON.parse(readBack.contentItems[0]!.text).calculation, null)
+  const foreign = lookup('other-execution', { action: 'read', execution_id: 'other', calculation_id: 'kks-449-qualified-stop' })
+  assert.equal(await callbacks.preflightDynamicToolCall!(foreign, context), null)
+  const denied = await callbacks.onDynamicToolCall(foreign, context)
+  assert.equal(denied.success, false)
+  assert.equal(JSON.parse(denied.contentItems[0]!.text).status, 'read_failed')
+  assert.deepEqual(called, ['participant-root', 'participant-other'])
+  assert.equal(calculationCalls, 2)
+})
