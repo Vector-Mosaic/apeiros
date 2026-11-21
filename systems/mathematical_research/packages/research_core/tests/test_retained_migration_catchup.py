@@ -43,25 +43,10 @@ class RetainedMigrationCatchupTests(_SeedFixture):
         paths = self._prepared()
         serial_root = self.case_root / "serial" / "research-staging" / "workspaces" / self.fixture.mission_id
         serial_root.parent.mkdir(parents=True)
-        self.prepare(arm="serial", target_root=serial_root, state_root=self.case_root / "serial-state")
-        serial = store_module.WorkspaceStore.open(WorkspacePaths.from_root(serial_root))
+        from retained_recovery_fixture import open_recovery_source
+
+        serial = open_recovery_source(serial_root, "tail")
         self.catchup_source_store = serial
-        metadata = serial.read_metadata()
-        lease = serial.claim_writer(owner="catchup-source", creation_basis="genuine finite serial source tail",
-            expected_project_commit=metadata["current_project_commit"], expected_root_digest=metadata["current_root_digest"],
-            expected_canonical_authority_digest=metadata["canonical_authority_digest"])
-        for number in range(2):
-            prior = serial.read_context_revision(self.context_id)
-            serial.commit_context_revision(executive_epoch_id=self.fixture.epoch_id,
-                context_id=self.context_id,
-                payload={"mission_id": self.fixture.mission_id, "purpose": "catchup replacement " + str(number)},
-                expected_head_revision=prior["revision"], expected_head_payload_digest=prior["payload_digest"],
-                lease=lease, command_id="catchup.source." + str(number), actor="catchup-source",
-                expected_canonical_authority_digest=metadata["canonical_authority_digest"])
-        metadata = serial.read_metadata()
-        serial.release_writer(lease, expected_project_commit=metadata["current_project_commit"],
-            expected_root_digest=metadata["current_root_digest"],
-            expected_canonical_authority_digest=metadata["canonical_authority_digest"])
         backup = recovery.create_bound_backup(store=serial, cas=EvidenceCAS(serial.paths),
             backup_id="catchup-source", authority_repo_root=REPO_ROOT,
             closure_id=self.fixture.closure.closure_id)

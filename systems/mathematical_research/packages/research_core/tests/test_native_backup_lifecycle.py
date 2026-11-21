@@ -36,17 +36,6 @@ from test_retained_migration_publication import RetainedMigrationPublicationTest
 class NativeBackupLifecycleTests(_Fixture):
     """Select these lifecycle methods explicitly, not inherited fixture tests."""
 
-    @classmethod
-    def setUpClass(cls):
-        from test_workspace_schema13_native_transition import _initialize_schema12_fixture
-
-        # This retained build/catch-up starts at its actual schema12 contract.
-        # Current construction creates schema13, where legacy Epoch writes are
-        # correctly rejected. The current-generation case migrates explicitly.
-        with patch.object(store_module.WorkspaceStore, "initialize_direct_mission_workspace",
-                          side_effect=_initialize_schema12_fixture):
-            super().setUpClass()
-
     @contextmanager
     def _same_producer_runtime(self):
         environment = dict(os.environ)

@@ -32,8 +32,7 @@ class StoppedPortableBackupTransferTests(unittest.TestCase):
     def setUp(self):
         from research_core import release_native_runtime as runtime
         from test_native_store import NativeStoreColdOpenTests
-        from test_workspace_recovery import WorkspaceRecoveryTests
-        from test_workspace_schema13_native_transition import _initialize_schema12_fixture
+        from retained_recovery_fixture import recovery_source_fixture
 
         # The staging harness supplies an actual sealed installed native product.
         # Its existing runtime owner authenticates the descriptor/library and
@@ -43,11 +42,8 @@ class StoppedPortableBackupTransferTests(unittest.TestCase):
         self.native_release_root = library.parent.parent
         self.assertEqual(library, self.native_release_root / runtime.LIBRARY_NAME)
         self.enterContext(runtime.release_native_environment(self.native_release_root))
-        self.fixture = WorkspaceRecoveryTests("runTest")
+        self.fixture = recovery_source_fixture()
         self.addCleanup(self.fixture.doCleanups)
-        with patch.object(store_module.WorkspaceStore, "initialize_direct_mission_workspace",
-                          side_effect=_initialize_schema12_fixture):
-            self.fixture.setUp()
         self.case_root = self.fixture.root
         helper = NativeStoreColdOpenTests("runTest")
         self.addCleanup(helper.doCleanups)

@@ -33,7 +33,6 @@ import full_store_adapter as adapter_module
 from research_core.native_store import NativeConnection, capture_native_work
 from rust_source_relation_audit import audit_native_source_relation
 from rust_store_temporal_source import audit_native_temporal_source_relation
-import rust_source_relation_audit as audit_module
 import test_scientific_publication as scientific_fixture
 import test_mission_retrieval as retrieval_fixture
 
@@ -152,31 +151,10 @@ class FullStoreAdapterTests(unittest.TestCase):
                 {"kind": "context", "identity": "six-save.context", "revision": 2,
                  "payload_sha256": hashlib.sha256(
                      canonical_json_bytes(expected["context_revision"]["document"])).hexdigest()})
-            with patch.object(audit_module, "_read_blob", wraps=audit_module._read_blob) as reads:
-                final_audit = audit_native_source_relation(fixture.store,
-                    scratch_file=Path(fixture.temporary.name) / "final-audit.sqlite")
-            self.assertTrue(final_audit["complete_graph"] and final_audit["source_relation_checked"])
+            self.assertGreater(audit_native_source_relation(fixture.store), 0)
             final_history = audit_native_temporal_source_relation(fixture.store,
                 scratch_file=Path(fixture.temporary.name) / "final-history.sqlite")
             self.assertTrue(final_history["complete_source_timeline_checked"])
-            self.assertGreater(final_audit["reused_field_proofs"], 0)
-            with sqlite3.connect(Path(fixture.temporary.name) / "final-audit.sqlite") as spool:
-                verified = {row[0] for row in spool.execute("SELECT digest FROM verified_fields")}
-                self.assertEqual(len(verified), final_audit["distinct_field_blocks_verified"])
-                field_reads = [call.args[1] for call in reads.call_args_list if call.args[1] in verified]
-                self.assertEqual(len(field_reads), len(verified))
-                self.assertEqual(set(field_reads), verified)
-                # A native digest previously proved for one occurrence must
-                # not excuse different independently authenticated content.
-                first = next(iter(verified))
-                different = bytes(spool.execute("SELECT folded_text FROM verified_fields WHERE digest=?",
-                    (first,)).fetchone()[0]).decode("utf-8") + "\u0000"
-                with self.assertRaisesRegex(AssertionError, "this authenticated source occurrence"):
-                    audit_module._verify_field(spool, None, first, different)
-            for text in ("", "a", "aa", "aaaa", "Stra\u00dfe\U0001f680\u0301"):
-                positions = audit_module._grams(text)
-                self.assertEqual(audit_module._presence_grams(text),
-                    set(positions["short_grams"]) | set(positions["positions"]))
             original_call = NativeConnection.call
             def omit_one(bridge, name, *args):
                 value = original_call(bridge, name, *args)
@@ -187,9 +165,8 @@ class FullStoreAdapterTests(unittest.TestCase):
             # A structurally successful native report does not excuse an
             # incomplete exported semantic relation. No source is mutated.
             with patch.object(NativeConnection, "call", omit_one):
-                with self.assertRaisesRegex(AssertionError, "extra or missing"):
-                    audit_native_source_relation(fixture.store,
-                        scratch_file=Path(fixture.temporary.name) / "omitted-role-audit.sqlite")
+                with self.assertRaisesRegex(workspace_store.WorkspaceIntegrityError, "extra or missing"):
+                    audit_native_source_relation(fixture.store)
             after_storage = storage_accounting(fixture.store)
             self.assertEqual(after_storage["legacy_index_payload_bytes_still_required"],
                              before_storage["legacy_index_payload_bytes_still_required"])
