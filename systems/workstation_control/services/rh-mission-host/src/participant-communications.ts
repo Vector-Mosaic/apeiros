@@ -99,6 +99,31 @@ function target(value: unknown): ParticipantTarget {
   return { kind: v.kind, id: text(v.id) }
 }
 
+/** A send-shape refusal can be issued only before authorizing or saving this attempt. */
+export class ParticipantSendRequestError extends Error {}
+
+function sendRequest(request: Record<string, unknown>) {
+  const allowed = ['operation', 'operation_id', 'target', 'body', 'attention', 'requested_attention', 'references']
+  if (Object.keys(request).some(key => !allowed.includes(key))) {
+    throw new ParticipantSendRequestError('Use operation, operation_id, target and body. The optional fields are attention (also accepted as requested_attention) and references.')
+  }
+  let destination: ParticipantTarget
+  try { destination = target(request.target) }
+  catch { throw new ParticipantSendRequestError('Set target to an object with kind participant or responsibility and its exact nonempty id.') }
+  let operationId: string, body: string
+  try { operationId = text(request.operation_id) }
+  catch { throw new ParticipantSendRequestError('Supply a nonempty caller-selected operation_id for this message.') }
+  try { body = text(request.body) }
+  catch { throw new ParticipantSendRequestError('Supply the message body as nonempty text.') }
+  const attention = request.attention ?? request.requested_attention ?? 'normal'
+  if (request.attention != null && request.requested_attention != null && request.attention !== request.requested_attention) {
+    throw new ParticipantSendRequestError('Use one attention value. When both attention and requested_attention are supplied, they must agree.')
+  }
+  if (attention !== 'normal' && attention !== 'next_input') throw new ParticipantSendRequestError('Set attention to normal or next_input.')
+  if (request.references !== undefined && !Array.isArray(request.references)) throw new ParticipantSendRequestError('Supply references as a JSON array, or omit it.')
+  return { operationId, destination, body, attention, references: request.references as unknown[] | undefined } as const
+}
+
 /** Private Host custody, not a second scientific or responsibility registry. */
 export class ParticipantRecordDirectory<T> {
   constructor(readonly directory: string, private readonly prefix: string) {
@@ -321,9 +346,11 @@ export function participantCommunicationUsage(): Record<string, unknown> {
     target: { kind: ['participant', 'responsibility'], id: 'Exact retained owner identifier; responsibility resolves its current holder.' },
     selector: 'Use operation for every request. The Host also accepts mode with the same operation names.',
     operations: {
-      send: { required: ['operation', 'operation_id', 'target', 'body'], optional: ['attention', 'references'],
+      send: { required: ['operation', 'operation_id', 'target', 'body'], optional: ['attention', 'requested_attention', 'references'],
         fields: { operation_id: 'Caller-selected original operation identifier; exact replay is safe, changed content conflicts.',
-          body: 'Nonempty expressive text.', attention: { values: ['normal', 'next_input'], default: 'normal' }, references: 'Optional JSON array of source references.' },
+          body: 'Nonempty expressive text.', attention: { values: ['normal', 'next_input'], default: 'normal' },
+          requested_attention: 'The attention field from a delivered message can be reused under this name. If both names are present, give them the same value.',
+          references: 'Optional JSON array of source references.' },
         example: { operation: 'send', operation_id: 'correction-message-1', target: { kind: 'responsibility', id: '<responsibility-id>' },
           body: 'The argument remains conditional on the stated uniformity premise.', attention: 'next_input' } },
       read: { required: ['operation', 'message_id'], optional: [], example: { operation: 'read', message_id: '<returned-message-id>' } },
@@ -446,15 +473,11 @@ export class ParticipantCommunications {
     const request = record(input)
     const operation = text(request.operation)
     if (operation === 'send') {
-      exactKeys(request, ['operation', 'operation_id', 'target', 'body', 'attention', 'references'], ['operation', 'operation_id', 'target', 'body'])
-      const destination = target(request.target)
-      const attention = request.attention ?? 'normal'
-      if (!['normal', 'next_input'].includes(String(attention)) || (request.references !== undefined && !Array.isArray(request.references))) throw new Error('participant_request_invalid')
+      const { operationId, destination, body, attention, references } = sendRequest(request)
       return this.serial(async () => {
         await this.owners.authorize(caller, destination, 'communicate')
-        const operationId = text(request.operation_id)
         const id = participantMessageId(caller, operationId)
-        const immutable = { author: caller, target: destination, body: text(request.body), attention: attention as 'normal' | 'next_input', references: request.references as unknown[] ?? [] }
+        const immutable = { author: caller, target: destination, body, attention, references: references ?? [] }
         const existing = await this.records.load(id)
         if (existing) {
           assertMessage(existing, id)

@@ -1469,6 +1469,14 @@ Case, Review and Decision are durable across changes of responsible agent.
 The participant path binds formal actors through their exact current assignments
 and actual executions, with independent role/target checks; it does not invent
 direct-child ancestry or transfer personal formal authority to a successor.
+Role1 and the assigned participant can both request a personal grant. The Host
+retains the first grant for that execution, including when their requests
+overlap. A later request for the same open assignment can return that original
+grant after unrelated scientific commits. Core rechecks the requester, current
+assignment, sources, independence and case status, and reconstructs the entire
+grant at its original cut before confirming a receipt from an earlier cut.
+The reviewer uses the retained grant for submission. An unresolved owner
+response remains unresolved, and the closed-case issuance rule still applies.
 The following Epoch/direct-child grant and alias rules describe the retained
 root route. The reviewer
 and admitter may act in different epochs under different roots. Each actor is

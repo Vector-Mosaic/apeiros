@@ -305,7 +305,8 @@ def _check_independence(service: Any, authority: Any, content: Mapping[str, Any]
         _fail("participant_formal_role_conflict", "An author's execution renewal does not create an independent reviewer.")
 
 
-def issue_participant_formal_grant(service: Any, request: Mapping[str, Any], *, binding: Mapping[str, Any]) -> Mapping[str, Any]:
+def issue_participant_formal_grant(service: Any, request: Mapping[str, Any], *, binding: Mapping[str, Any],
+                                  retained_grant: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
     """Resolve a Role1-issued exact assignment into one personal execution grant."""
     parsed = _closed(request, {"participant_id", "assignment_revision"}, "formal grant request")
     _text(parsed["participant_id"], "formal participant")
@@ -327,11 +328,21 @@ def issue_participant_formal_grant(service: Any, request: Mapping[str, Any], *, 
         project_commit_cut = int(service._store.read_metadata()["current_project_commit"])
     content = _target_content(service, scope, permit_triaged=False)
     _check_independence(service, authority, content)
-    return build_personal_grant(project_id=service.project_id, mission_id=service._mission_id,
+    if retained_grant is not None:
+        origin_cut = retained_grant.get("project_commit_cut") if isinstance(retained_grant, Mapping) else None
+        if type(origin_cut) is not int or not 0 <= origin_cut <= project_commit_cut:
+            _fail("participant_formal_grant_invalid", "The retained grant project cut is invalid.")
+        # The Host supplies the original personal grant from its private execution custody.
+        # Resolve today's eligibility above, then compare the complete contract at its original cut.
+        project_commit_cut = origin_cut
+    grant = build_personal_grant(project_id=service.project_id, mission_id=service._mission_id,
         role=authority.role, participant_binding=_formal_identity(authority, assignment),
         assignment=assignment, context=scope["context"], candidate_ref=content["candidate_ref"],
         case_ref=content["case_ref"], review_ref=content["review_ref"],
         source_closure=content["source_closure"], project_commit_cut=project_commit_cut)
+    if retained_grant is not None and canonical_json_bytes(grant) != canonical_json_bytes(retained_grant):
+        _fail("participant_formal_grant_invalid", "The retained grant differs from the exact authorized grant.")
+    return grant
 
 
 def build_personal_grant(*, project_id: str, mission_id: str, role: str,

@@ -475,11 +475,13 @@ test('formal participant bridge carries the exact grant separately from the auth
   const attempt = { selected_bet_sha256: 'b'.repeat(64), correction_basis: null }
   try {
     await bridge.issueParticipantFormalGrant(request, PARTICIPANT)
+    await bridge.issueParticipantFormalGrant(request, PARTICIPANT, undefined, grant)
     await bridge.executeParticipantFormal(request, grant, PARTICIPANT, undefined, 'formal.original')
     await bridge.openParticipantAdmissionCase(open, PARTICIPANT, undefined, 'admission.original')
     await bridge.executeParticipantFormalAttempt(attempt, PARTICIPANT, undefined, 'formal-attempt.original')
     assert.deepEqual(calls.map((call) => ({ action: call.action, payload: call.payload })), [
       { action: 'issue_participant_formal_grant', payload: { request, binding: WIRE_PARTICIPANT } },
+      { action: 'issue_participant_formal_grant', payload: { request, binding: WIRE_PARTICIPANT, retained_grant: grant } },
       { action: 'execute_participant_formal', payload: { request, grant, binding: WIRE_PARTICIPANT, operation_id: 'formal.original' } },
       { action: 'open_participant_admission_case', payload: { request: open, binding: WIRE_PARTICIPANT, operation_id: 'admission.original' } },
       { action: 'execute_participant_formal_attempt', payload: {
@@ -504,7 +506,7 @@ test('formal participant bridge carries the exact grant separately from the auth
       assert.throws(() => bridge.openParticipantAdmissionCase(request, PARTICIPANT, undefined, operationId), /exact nonempty string/)
       assert.throws(() => bridge.executeParticipantFormalAttempt(attempt, PARTICIPANT, undefined, operationId), /exact nonempty string/)
     }
-    assert.equal(calls.length, 4, 'invalid operation identities must not reach the owner process')
+    assert.equal(calls.length, 5, 'invalid operation identities must not reach the owner process')
     for (const call of calls) {
       assert.equal(Object.hasOwn(call.payload as JsonObject, 'executive_epoch_id'), false)
       assert.equal(Object.hasOwn(call.payload as JsonObject, 'host_action'), false)

@@ -20,7 +20,7 @@ import type { JsonObject, ParticipantBinding, ParticipantMissionOwnerBridge } fr
 import { MissionBridgeError } from './mission-bridge.js'
 import { missionLaunchContract, modelMissionCall, modelMissionUsage, participantClosedGrantDecision, participantRequestCorrection, participantResearchReadCorrection, participantShapeRejectedBeforeDispatch, requireMissionHostSnapshot } from './mission-host.js'
 import { openingMissionHandle, planOpeningDelivery } from './opening-delivery.js'
-import { participantMessageId, type ParticipantCommunications, type ParticipantInputOpportunity } from './participant-communications.js'
+import { ParticipantSendRequestError, participantMessageId, type ParticipantCommunications, type ParticipantInputOpportunity } from './participant-communications.js'
 import { ParticipantAdmissionDeniedError } from './participant-control.js'
 import { ParticipantA1Archive, a1ArchiveIntent, type A1ArchiveInputs, type A1ScientificSource } from './participant-a1-archive.js'
 import { role1ProofNotices, type Role1ProofNotice } from './participant-proof-attention.js'
@@ -189,6 +189,7 @@ function retainedAdmissionDenial(original: ParticipantOperationState): boolean {
   if (tool === 'rh_mission_formal_grant' && error?.code === 'participant_formal_case_decided') return error.outcome === 'grant_not_issued'
   if (error?.outcome !== 'not_executed') return false
   if (tool === 'rh_mission' && error.code === 'mission_operation_request_invalid') return true
+  if (tool === 'rh_mission_message' && error.code === 'participant_message_send_invalid') return true
   if (tool === 'rh_mission_a1_review' || tool === 'rh_mission_admission') return error.code === 'participant_runtime_formal_grant_required'
   return (tool === 'rh_mission' || tool === 'rh_mission_formal_grant')
     && (error.code === 'participant_execution_paused' || error.code === 'participant_control_admission_closed')
@@ -683,11 +684,25 @@ export class ParticipantMissionHost {
       && !this.directionBlocks(execution) && ['continue', 'prepare'].includes(this.disposition(execution))
   }
 
-  async retainFormalGrant(executionId: string, grant: JsonObject): Promise<void> {
-    const execution = this.lookupExecution(executionId)
-    if (!execution) throw new Error('Formal grant has no actual execution custody')
-    if (execution.formalGrant !== null && JSON.stringify(execution.formalGrant) !== JSON.stringify(grant)) throw new Error('Cannot replace an issued personal formal grant')
-    await this.updateExecution(executionId, { formalGrant: grant })
+  async retainFirstFormalGrant(grant: JsonObject): Promise<JsonObject> {
+    const target = object(grant.participant_binding, 'formal grant target')
+    const executionId = text(target.execution_id, 'formal grant execution')
+    const bound = (execution?: ParticipantExecutionRecord | null) => {
+      if (!execution || execution.participantId !== target.participant_id || execution.nativeThreadId !== target.native_thread_id) {
+        throw new Error('participant_runtime_formal_binding_not_retained')
+      }
+      return execution
+    }
+    const retained = bound(this.lookupExecution(executionId)).formalGrant
+    if (retained !== null) return retained
+    return this.state.update(state => {
+      const execution = bound(state.executions[executionId])
+      if (execution.formalGrant === null) {
+        state.executions[executionId] = { ...execution, formalGrant: grant, updatedAt: new Date().toISOString() }
+        return grant
+      }
+      return execution.formalGrant
+    })
   }
 
   async freshOrganization(request: Parameters<ParticipantMissionOwnerBridge['readOrganization']>[0], binding?: ParticipantBinding): Promise<JsonObject> {
@@ -1732,6 +1747,12 @@ export class ParticipantMissionHost {
       if (readOnly) {
         response = { status: 'read_failed', operation_id: originalId, error: wireError(error),
           meaning: 'This read returned no usable result. Its operation_id identifies this call; it is not a mutating operation receipt. Use the tool usage contract to correct an invalid request; unresolved owner failures require diagnosis.' }
+      } else if (call.tool === 'rh_mission_message' && messageRequest.operation === 'send' && admittedRequestDigest !== null
+          && !responseRecorded && error instanceof ParticipantSendRequestError) {
+        response = { status: 'rejected', operation_id: originalId, error: { code: 'participant_message_send_invalid', outcome: 'not_executed' },
+          correction: { message: error.message, usage_call: { tool: 'rh_mission_message', arguments: { operation: 'usage' } } },
+          owner_read: originalOperationRead(originalId),
+          meaning: 'The Host rejected this call before authorizing or saving its message. Correct the fields and submit the intended message with its original caller-selected operation_id.' }
       } else if (calculationInspection && admittedRequestDigest !== null && !calculationReadReturned) {
         response = { status: 'read_failed', operation_id: originalId, error: wireError(error),
           owner_read: originalOperationRead(originalId),
@@ -1791,9 +1812,9 @@ export class ParticipantMissionHost {
     }
   }
 
-  private async reconcileHelperCustody(executionId: string, observed?: ManagedParticipantState): Promise<void> {
+  async reconcileHelperCustody(executionId: string, observed?: ManagedParticipantState): Promise<void> {
     const execution = this.lookupExecution(executionId)
-    const boundary = this.boundaries.get(executionId)
+    const boundary = this.boundaryForExecution(executionId)
     if (!execution?.nativeThreadId || !execution.nativeCustodyId || !boundary) throw new Error('Native helper family has no retained parent custody')
     const actual = observed ?? await boundary.readManagedParticipantState(execution.nativeThreadId)
     if (actual.control?.helpersCoverage === undefined) return // Historical roots make no new family-completeness claim.

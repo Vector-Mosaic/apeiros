@@ -293,6 +293,7 @@ _HOST_BRIDGE_ACTIONS: Mapping[str, Mapping[str, Any]] = {
     "issue_participant_formal_grant": {
         "owner_method": "issue_participant_formal_grant",
         "payload_keys": {"request", "binding"},
+        "optional_payload_keys": {"retained_grant"},
     },
     "execute_participant_formal": {
         "owner_method": "execute_participant_formal",
@@ -4694,6 +4695,8 @@ def _validate_participant_bridge_payload(
             raise MissionInterfaceError("mission_host_bridge_request_invalid", "Participant formal request must be an object.")
         if action == "execute_participant_formal" and not isinstance(payload["grant"], Mapping):
             raise MissionInterfaceError("mission_host_bridge_request_invalid", "Participant formal grant must be an object.")
+        if "retained_grant" in payload and not isinstance(payload["retained_grant"], Mapping):
+            raise MissionInterfaceError("mission_host_bridge_request_invalid", "Retained formal grant must be an object.")
     if "participant_query_context" in payload:
         query = payload["participant_query_context"]
         if (not isinstance(query, Mapping) or set(query) != {"cursor_mac_key"}
@@ -5217,7 +5220,8 @@ def _dispatch_host_bridge_attempt(
     elif action == "original_participant_operation":
         result = method(attempt_payload["operation_id"], binding=binding)
     elif action == "issue_participant_formal_grant":
-        result = method(attempt_payload["request"], binding=binding)
+        result = method(attempt_payload["request"], binding=binding,
+                        **({"retained_grant": attempt_payload["retained_grant"]} if "retained_grant" in attempt_payload else {}))
     elif action == "open_participant_admission_case":
         result = method(attempt_payload["request"], binding=binding,
                         **({"operation_id": attempt_payload["operation_id"]} if "operation_id" in attempt_payload else {}))

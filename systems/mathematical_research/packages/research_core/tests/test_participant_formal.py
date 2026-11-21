@@ -371,6 +371,36 @@ class ParticipantFormalGrantTests(unittest.TestCase):
         result.update(grant_id=digest, grant_digest_sha256=digest)
         return result
 
+    def test_private_retained_grant_rejects_changed_content_and_origin(self):
+        original = self.issue()
+        request = {"participant_id": self.service.identity["participant_id"],
+                   "assignment_revision": self.service.assignment["revision"]}
+        self.service._store.commit += 1
+        def resolve(retained):
+            return issue_participant_formal_grant(self.service, request, binding=self.service.issuer,
+                                                 retained_grant=retained)
+        self.assertEqual(resolve(original), original)
+        self.assertNotEqual(self.issue()["grant_digest_sha256"], original["grant_digest_sha256"])
+        for field, changed in (
+            ("project_id", "project.other"), ("mission_id", "mission.other"), ("role", "admitter"),
+            ("assignment_digest", "9" * 64), ("assignment", "Different instructions."),
+            ("participant_binding", {**original["participant_binding"], "execution_id": "execution.other"}),
+            ("candidate_ref", {**original["candidate_ref"], "revision": True}),
+            ("source_closure", [{"id": "evidence:other"}]), ("allowed_modes", ["retrieve"]),
+            ("project_commit_cut", True), ("project_commit_cut", -1),
+            ("project_commit_cut", self.service._store.commit + 1),
+        ):
+            with self.subTest(field=field, changed=changed), self.assertRaises(MissionInterfaceError) as forged:
+                resolve(self.redigest({**original, field: changed}))
+            self.assertEqual(forged.exception.code, "participant_formal_grant_invalid")
+        for field, changed in (("grant_id", "0" * 64), ("grant_digest_sha256", "0" * 64),
+                               ("project_commit_cut", self.service._store.commit)):
+            with self.subTest(field=field), self.assertRaises(MissionInterfaceError) as tampered:
+                resolve({**original, field: changed})
+            self.assertEqual(tampered.exception.code, "participant_formal_grant_invalid")
+        with self.assertRaisesRegex(ValueError, "closed shape"):
+            issue_participant_formal_grant(self.service, {**request, "retained_grant": original}, binding=self.service.issuer)
+
     def test_grant_survives_another_executives_succession_without_reissuing_assignment(self):
         grant = self.issue()
         original_authority = self.validate(grant)[1]

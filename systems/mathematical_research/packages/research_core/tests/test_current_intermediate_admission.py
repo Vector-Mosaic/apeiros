@@ -730,6 +730,14 @@ class BSDIntermediateAdmissionTests(IntermediateAdmissionHarness):
         packet = self.interface.execute_participant_formal({"mode": "retrieve"}, grant=grant, binding=admitter)
         self.assertEqual(len([row for row in packet["items"] if row["role"] == "independent_admission_review"]), 2)
         pending_actor, pending_grant = assign("admitter", "square-pending-admitter")
+        request = {"participant_id": admitter["participant_id"],
+                   "assignment_revision": grant["participant_binding"]["assignment_revision"]}
+        current_cut = self.h.store.read_metadata()["current_project_commit"]
+        self.assertGreater(current_cut, grant["project_commit_cut"])
+        for issuer in (admitter, self.h.role1):
+            self.assertEqual(self.interface.issue_participant_formal_grant(request, binding=issuer,
+                retained_grant=grant), grant)
+        self.assertEqual(self.h.store.read_metadata()["current_project_commit"], current_cut)
         rejection = self.interface.execute_participant_formal({"mode": "submit", "disposition": "reject",
             "decision_basis": "Zero is admitted by the domain and has square zero.", "cited_basis": [citation],
             "objections": [{"exact_objection": "Set x = 0.", "affected_scope": "Strict positivity for all real x.",
@@ -748,6 +756,9 @@ class BSDIntermediateAdmissionTests(IntermediateAdmissionHarness):
             assign("admitter", "square-fresh-admitter")
         self.assertEqual(closed.exception.code, "participant_formal_case_decided")
         self.assertIn(decision.evidence_id, str(closed.exception))
+        with self.assertRaises(MissionInterfaceError) as retained_after_decision:
+            self.interface.issue_participant_formal_grant(request, binding=self.h.role1, retained_grant=grant)
+        self.assertEqual(retained_after_decision.exception.code, "participant_formal_case_decided")
 
         judgment_handle = f"evidence:{decision.evidence_id}@1"
         judgment = self.read_item(judgment_handle)

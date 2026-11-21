@@ -434,7 +434,7 @@ export interface ParticipantMissionOwnerBridge extends MissionOwnerBridge {
   reconcileRecoverySource(request: RecoverySourceRequest, signal?: AbortSignal): Promise<JsonObject>
   prepareRecoverySource(request: RecoverySourceRequest, signal?: AbortSignal, observer?: RecoverySourceObserver,
     timingObserver?: OwnerOperationTimingObserver, failureObserver?: OwnerFailureDiagnosticObserver): Promise<JsonObject>
-  issueParticipantFormalGrant(request: unknown, binding: ParticipantBinding, signal?: AbortSignal): Promise<JsonObject>
+  issueParticipantFormalGrant(request: unknown, binding: ParticipantBinding, signal?: AbortSignal, retainedGrant?: JsonObject): Promise<JsonObject>
   executeParticipantFormal(request: unknown, grant: JsonObject, binding: ParticipantBinding, signal?: AbortSignal, operationId?: string): Promise<JsonObject>
   openParticipantAdmissionCase(request: unknown, binding: ParticipantBinding, signal?: AbortSignal, operationId?: string): Promise<JsonObject>
   executeParticipantFormalAttempt(request: FormalAttemptRequest, binding: ParticipantBinding, signal?: AbortSignal, operationId?: string): Promise<JsonObject>
@@ -2100,8 +2100,9 @@ export class PythonMissionBridge implements ParticipantMissionOwnerBridge {
     return result
   }
 
-  issueParticipantFormalGrant(request: unknown, binding: ParticipantBinding, signal?: AbortSignal): Promise<JsonObject> {
-    return this.invoke('issue_participant_formal_grant', { request, binding: participantWireBinding(binding) }, signal)
+  issueParticipantFormalGrant(request: unknown, binding: ParticipantBinding, signal?: AbortSignal, retainedGrant?: JsonObject): Promise<JsonObject> {
+    return this.invoke('issue_participant_formal_grant', { request, binding: participantWireBinding(binding),
+      ...(retainedGrant === undefined ? {} : { retained_grant: retainedGrant }) }, signal)
   }
 
   executeParticipantFormal(request: unknown, grant: JsonObject, binding: ParticipantBinding, signal?: AbortSignal, operationId?: string): Promise<JsonObject> {

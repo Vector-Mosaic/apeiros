@@ -414,6 +414,101 @@ test('participant research and root retrieve deliver attributed page images outs
   } finally { await h.cleanup() }
 })
 
+test('selected native command discovery checks permission and current member custody before exposing exact controls', async t => {
+  const h = await harness()
+  let runtime: Awaited<ReturnType<typeof createParticipantRuntime>> | undefined
+  t.after(async () => { try { await runtime?.close() } finally { await h.cleanup() } })
+  await h.add('owner', 'investigation', 'researcher', 'assignment.owner')
+  await h.add('leader', 'mission.role1', 'role1')
+  await h.add('outside', 'other', 'researcher', 'assignment.outside')
+  const helper = 'thread-helper', custody = 'helper-custody'
+  await h.store.update(state => { state.executions.owner!.nativeCustodyId = 'custody-owner' })
+  const family = { executionId: 'owner', rootNativeThreadId: 'thread-owner', rootCustodyId: 'custody-owner' }
+  await h.store.reconcileNativeHelpers({ ...family, members: [{ threadId: helper, parentThreadId: 'thread-owner', custodyId: 'old-custody' }] })
+  await h.store.recordClosedNativeHelpers({ ...family, closed: [{ executionId: 'owner', nativeThreadId: helper,
+    custodyId: 'old-custody', closedAt: new Date().toISOString(), finalCommandSequence: 1,
+    commands: [{ turnId: 'old-turn', itemId: 'old-item', processId: '8888', exitCode: 0, status: 'completed', descendantStatus: 'settled' }] }] })
+  const root = h.live.get('owner')!
+  const command = { itemId: 'original-item', turnId: 'launch-turn', processId: '28874', status: 'inProgress', exitCode: null,
+    descendantStatus: 'unestablished' as const, privateOutput: 'secret output' }
+  let state: ManagedParticipantState = { ...root, threadId: helper, internalHelperParentThreadId: 'thread-owner',
+    control: { ...root.control!, custodyId: custody }, commands: [command,
+      { ...command, itemId: 'completed', processId: '41', status: 'completed', exitCode: 0 }] }
+  let ownerReads = 0, familyReads = 0
+  const readOrganization = h.bridge.readOrganization.bind(h.bridge)
+  h.bridge.readOrganization = async (request, caller, signal) => {
+    if (request.mode !== 'authorize_execution_control') return readOrganization(request, caller, signal)
+    assert.equal(request.id, 'participant-owner')
+    assert.ok(['poll', 'interrupt'].includes(String(request.action)))
+    if (!caller || !['participant-owner', 'participant-leader'].includes(caller.participantId)) throw new Error('outside authority')
+    return { mission_id: 'mission', authorization: { target_participant_id: 'participant-owner', target_execution_id: 'owner',
+      target_native_thread_id: 'thread-owner', action: request.action } }
+  }
+  const config = { ...h.config, pythonPath: 'python3', codexHome: h.directory, missionWorkspaceRoot: h.directory, releaseSha: 'a'.repeat(40) }
+  runtime = await createParticipantRuntime(config, h.bridge, { create: () => { throw new Error('No native launch needed') } })
+  const boundary = { readManagedParticipantState: async (thread: string) => {
+    ownerReads++
+    if (thread === 'thread-owner') {
+      familyReads++
+      return { ...root, internalHelpers: [state], control: { ...root.control!, helpersCoverage: 'current_family_incarnation',
+        helperMembers: [{ threadId: helper, parentThreadId: thread, custodyId: custody }] } }
+    }
+    assert.equal(thread, helper)
+    return state
+  } } as ParticipantNativeExecution
+  runtime.host.boundaryForExecution = id => id === 'owner' ? boundary : null
+  const host = runtime.host as unknown as { tool(id: string, call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult> }
+  let serial = 0
+  async function list(id: string, input: JsonObject) {
+    const thread = id === 'owner' ? helper : 'thread-' + id
+    const context = { signal: new AbortController().signal, rootThreadId: 'thread-' + id, callerThreadId: thread, turnId: 'turn',
+      parentThreadId: id === 'owner' ? 'thread-owner' : null, depth: id === 'owner' ? 1 : 0, internalHelper: id === 'owner',
+      status: 'active', executionId: id, grantId: null, assignmentId: null, mode: 'goal' } as GoalEpochOperationContext
+    const result = await host.tool(id, { callId: 'lookup-' + serial++, tool: 'rh_mission_calculation', threadId: thread,
+      turnId: 'turn', namespace: null, arguments: { action: 'list', execution_id: 'owner', ...input } }, context)
+    return { success: result.success, body: JSON.parse(result.contentItems[0]!.text) }
+  }
+  assert.deepEqual((await list('owner', {})).body.calculations, [])
+  const selector = { native_thread_id: helper }
+  const denied = await list('outside', selector)
+  assert.equal(denied.success, false)
+  assert.equal(denied.body.commands, undefined)
+  assert.equal(ownerReads, 0)
+  const ids = { execution_id: 'owner', native_thread_id: helper, item_id: command.itemId, process_id: '28874', custody_id: custody }
+  assert.equal(runtime.host.lookupExecution('owner')!.nativeHelpers![helper]!.nativeCustodyId, 'old-custody')
+  for (const id of ['owner', 'leader']) {
+    const result = await list(id, selector)
+    assert.equal(result.body.status, 'available')
+    const control = id === 'owner' ? { owner_tty_interrupt: { tool: 'write_stdin', arguments: { session_id: 28874, chars: '\u0003' } } }
+      : { interrupt: { tool: 'rh_mission_calculation', arguments: { action: 'interrupt', ...ids } } }
+    assert.deepEqual(result.body.commands, [{ ...ids, turn_id: command.turnId, ...control }])
+    assert.doesNotMatch(JSON.stringify(result), /secret output|completed/)
+  }
+  assert.equal(familyReads, 1)
+  assert.equal(runtime.host.lookupExecution('owner')!.nativeHelpers![helper]!.nativeCustodyId, custody)
+  const selfControl = await list('owner', { ...ids, action: 'interrupt' })
+  assert.equal(selfControl.body.reason, 'same_family_command_control_requires_independent_caller')
+  assert.equal(selfControl.body.error.outcome, 'not_executed')
+  state = { ...state, control: { ...state.control!, held: false } }
+  const activeTarget = await list('leader', { ...ids, action: 'interrupt' })
+  assert.equal(activeTarget.body.reason, 'target_command_family_requires_held_settled_admission')
+  assert.equal(activeTarget.body.error.outcome, 'not_executed')
+  assert.deepEqual((await list('owner', { ...selector, process_id: '41' })).body.commands, [])
+  const previousReads = ownerReads
+  const old = await list('owner', { ...selector, custody_id: 'old-custody' })
+  assert.equal(old.body.status, 'unavailable')
+  assert.equal(old.body.commands, undefined)
+  assert.equal(ownerReads, previousReads)
+  state = { ...state, commandCoverage: 'closed_custody', commands: [...state.commands, { ...command, turnId: 'old-turn', itemId: 'old-item', processId: '8888' }] }
+  assert.deepEqual((await list('owner', selector)).body.commands.map((row: JsonObject) => row.item_id), [command.itemId])
+  state = { ...state, control: { ...state.control!, custodyId: 'replacement-custody' } }
+  assert.equal((await list('owner', selector)).body.status, 'unavailable')
+  state = { ...state, control: { ...state.control!, custodyId: custody }, commandCoverage: 'recovered_partial' }
+  assert.equal((await list('owner', selector)).body.status, 'unavailable')
+  state = { ...state, commandCoverage: 'connection_lifetime', internalHelperClosed: true, lifecycle: 'retired' }
+  assert.equal((await list('owner', selector)).body.status, 'unavailable')
+})
+
 test('calculation output listing corrects a thread selector and keeps root and helper snapshots available as evidence', async t => {
   const h = await harness()
   let runtime: Awaited<ReturnType<typeof createParticipantRuntime>> | undefined
@@ -514,6 +609,51 @@ test('calculation output listing corrects a thread selector and keeps root and h
   assert.equal(uncertain.body.status, 'not_confirmed')
   assert.deepEqual(await invoke('collect-once', collect), uncertain)
   assert.equal(collections, 1)
+})
+
+test('concurrent formal issuers preserve one personal grant and revalidate the retained receipt with Core', async t => {
+  const h = await harness()
+  let runtime: Awaited<ReturnType<typeof createParticipantRuntime>> | undefined
+  t.after(async () => { try { await runtime?.close() } finally { await h.cleanup() } })
+  await h.add('root', 'mission.role1', 'role1')
+  await h.add('review', 'mission.role1', 'admission_reviewer', 'review-case')
+  const reviewer = { participantId: 'participant-review', executionId: 'review', nativeThreadId: 'thread-review' }
+  const role1 = { participantId: 'participant-root', executionId: 'root', nativeThreadId: 'thread-root' }
+  const request = { participant_id: reviewer.participantId, assignment_revision: 1 }
+  const target = { participant_id: reviewer.participantId, execution_id: reviewer.executionId, native_thread_id: reviewer.nativeThreadId }
+  let fresh = 0, confirmations = 0, failConfirmation = false
+  let releaseFirst!: () => void
+  const bothIssued = new Promise<void>(resolve => { releaseFirst = resolve })
+  h.bridge.issueParticipantFormalGrant = async (fields, caller, _signal, retained) => {
+    assert.deepEqual(fields, request)
+    assert.ok(caller.participantId === reviewer.participantId || caller.participantId === role1.participantId)
+    if (retained !== undefined) {
+      confirmations++
+      if (failConfirmation) throw new Error('unconfirmed private owner response')
+      return retained
+    }
+    const cut = 1087 + ++fresh
+    if (fresh === 1) await bothIssued
+    if (fresh === 2) releaseFirst()
+    return { participant_binding: target, project_commit_cut: cut, grant_id: 'origin-' + cut }
+  }
+  const config = { ...h.config, pythonPath: 'python3', codexHome: h.directory, missionWorkspaceRoot: h.directory, releaseSha: 'a'.repeat(40) }
+  runtime = await createParticipantRuntime(config, h.bridge, { create: () => { throw new Error('No native launch needed') } })
+  const { toolOwners } = runtime.host as unknown as { toolOwners: ParticipantToolOwners }
+  const resolve = (caller: typeof reviewer, op: string) =>
+    toolOwners.formal('rh_mission_formal_grant', request, caller, new AbortController().signal, op)
+  const [self, parent] = await Promise.all([resolve(reviewer, 'self'), resolve(role1, 'parent')])
+  const retained = runtime.host.lookupExecution(reviewer.executionId)!.formalGrant
+  assert.deepEqual(self, retained)
+  assert.deepEqual(parent, retained)
+  assert.equal(fresh, 2)
+  assert.equal(confirmations, 1)
+  assert.deepEqual(await resolve(reviewer, 'self-again'), retained)
+  assert.equal(confirmations, 2)
+  failConfirmation = true
+  await assert.rejects(resolve(role1, 'later-parent'), /unconfirmed private owner response/)
+  assert.deepEqual(runtime.host.lookupExecution(reviewer.executionId)!.formalGrant, retained)
+  assert.equal(runtime.host.lookupExecution(role1.executionId)!.formalGrant, null)
 })
 
 test('formal submission before its personal grant is recoverable; a lost reply after dispatch stays uncertain', async t => {
@@ -2210,8 +2350,9 @@ test('participant shape failures distinguish verified pre-dispatch rejection fro
 
 test('message selectors deliver one real correspondence and classify mode reads without mutating receipts', async t => {
   const h = await harness()
+  let authorizations = 0
   const owner = new ParticipantCommunications(path.join(h.directory, 'test-communications'), {
-    authorize: async () => undefined, resolve: async () => null,
+    authorize: async () => { authorizations++ }, resolve: async () => null,
     present: async () => { throw new Error('No present recipient') },
     reconcile: async () => { throw new Error('No pending delivery') },
   })
@@ -2237,25 +2378,40 @@ test('message selectors deliver one real correspondence and classify mode reads 
       tool: 'rh_mission_message', namespace: null, arguments: args }, context)
     return JSON.parse(result.contentItems[0]!.text)
   }
-  const message = { operation_id: 'original-note', target: { kind: 'participant', id: 'researcher' }, body: 'The bound is uniform.' }
-  const first = await call('send-with-mode', { mode: 'send', ...message })
+  const message = { operation_id: 'original-note', target: { kind: 'responsibility', id: 'mission.role1' }, body: 'The bound is uniform.', references: [] }
+  const malformed = { operation: 'send', ...message, attention: 'next_input', requested_attention: 'normal' }
+  const rejected = await call('conflicting-attention', malformed)
+  assert.deepEqual(rejected.error, { code: 'participant_message_send_invalid', outcome: 'not_executed' })
+  assert.match(rejected.correction.message, /must agree/)
+  assert.equal(authorizations, 0)
+  const original = await callback.onDynamicToolCall({ threadId: 'thread-root', turnId: 'turn', callId: 'read-original-refusal',
+    namespace: null, ...rejected.owner_read }, context)
+  const stored = JSON.parse(original.contentItems[0]!.text)
+  assert.deepEqual(stored.original_response, rejected)
+  assert.deepEqual(stored.original_request.arguments, malformed)
+  // The delivered attention spelling and normal send spelling represent the same immutable message.
+  const first = await call('send-with-operation', { operation: 'send', ...message, requested_attention: 'normal' })
   assert.equal(first.replay, false)
-  const replay = await call('send-with-operation', { operation: 'send', ...message })
+  assert.equal(first.communication.attention, 'normal')
+  const replay = await call('send-with-mode', { mode: 'send', ...message, attention: 'normal' })
   assert.equal(replay.replay, true)
   assert.equal(first.communication.message_id, replay.communication.message_id)
+  const equal = await call('same-attention-two-keys', { operation: 'send', ...message, attention: 'normal', requested_attention: 'normal' })
+  assert.equal(equal.communication.message_id, first.communication.message_id)
+  assert.equal(equal.replay, true)
   for (const operation of ['usage', 'read', 'list']) {
     const failed = await call('mode-' + operation, { mode: operation })
     assert.equal(failed.status, 'read_failed')
     assert.equal(failed.owner_read, undefined)
   }
   const lost = { ...message, operation_id: 'lost-notice' }
-  const uncertain = await call('lost-owner-reply', { mode: 'send', ...lost })
+  const uncertain = await call('lost-owner-reply', { mode: 'send', ...lost, requested_attention: 'normal' })
   assert.equal(uncertain.status, 'not_confirmed')
   assert.equal(uncertain.owner_read.tool, 'rh_mission_message')
   const recovered = await call('read-actual-correspondence', uncertain.owner_read.arguments)
   assert.equal(recovered.communication.operation_id, lost.operation_id)
   assert.equal(recovered.communication.body, lost.body)
-  const recoveredReplay = await call('exact-replay', { operation: 'send', ...lost })
+  const recoveredReplay = await call('exact-replay', { operation: 'send', ...lost, attention: 'normal' })
   assert.equal(recoveredReplay.replay, true)
   assert.equal(recoveredReplay.communication.message_id, recovered.communication.message_id)
   const calls = ownerCalls

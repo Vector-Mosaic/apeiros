@@ -58,9 +58,10 @@ class ParticipantMissionInterfaceMixin:
             "expected": None if mandate == ROLE1_MISSION_MANDATE else {
                 "expected_revision": current["revision"], "expected_payload_digest": current["payload_digest"]}}}
 
-    def issue_participant_formal_grant(self, request: Mapping[str, Any], *, binding: Mapping[str, Any]) -> Mapping[str, Any]:
+    def issue_participant_formal_grant(self, request: Mapping[str, Any], *, binding: Mapping[str, Any],
+                                      retained_grant: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
         from .participant_formal import issue_participant_formal_grant
-        return issue_participant_formal_grant(self, request, binding=binding)
+        return issue_participant_formal_grant(self, request, binding=binding, retained_grant=retained_grant)
 
     def execute_participant_formal(self, request: Mapping[str, Any], *, grant: Mapping[str, Any],
                                    binding: Mapping[str, Any], operation_id: str | None = None) -> Mapping[str, Any]:

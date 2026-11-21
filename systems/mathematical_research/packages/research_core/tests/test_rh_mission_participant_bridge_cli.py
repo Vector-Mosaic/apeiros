@@ -485,6 +485,23 @@ class ParticipantBridgeCliTests(unittest.TestCase):
         read.assert_called_once_with(original_request["operation_id"], binding=successor)
         self.assertEqual(execute.call_count, 1)
 
+    def test_retained_formal_grant_is_private_outer_bridge_context(self):
+        action = "issue_participant_formal_grant"
+        request = {"participant_id": "participant.reviewer", "assignment_revision": 3}
+        retained = {"grant_digest_sha256": "a" * 64, "project_commit_cut": 23}
+        payload = {"request": request, "binding": PARTICIPANT, "retained_grant": retained}
+        _, parsed = _parse(action, payload)
+        self.assertEqual(parsed, payload)
+        owner = Mock(return_value=retained)
+        with patch.object(TOOL.MissionInterface, "open", return_value=SimpleNamespace(**{action: owner})):
+            self.assertEqual(_dispatch(action, parsed), retained)
+        owner.assert_called_once_with(request, binding=PARTICIPANT, retained_grant=retained)
+        for invalid in (None, 0, [], "grant.other"):
+            with self.subTest(invalid=invalid), self.assertRaises(TOOL.MissionInterfaceError):
+                _parse(action, {**payload, "retained_grant": invalid})
+        with self.assertRaises(TOOL.MissionInterfaceError):
+            _parse("open_participant_admission_case", payload)
+
     def test_formal_route_preserves_exact_grant_and_authenticated_actor_without_inventing_formal_power(self):
         request = {"case_id": "case.exact", "target_revision": 2}
         grant = {"grant_id": "grant.exact", "case_id": "case.exact", "participant_id": PARTICIPANT["participant_id"]}

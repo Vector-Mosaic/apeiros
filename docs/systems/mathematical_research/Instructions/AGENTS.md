@@ -194,6 +194,24 @@ demonstrations with a reasoned compatibility judgment; a fresh invocation token
 does not by itself require a new demonstration. A declared signal or a saved-file
 name does not establish that interruption preserves the computation.
 
+For an interruption trial, find the original command with `rh_mission_calculation`
+using `action: "list"`, `execution_id`, and the launching member's
+`native_thread_id`. To select one process, pass its native session ID as a
+string in `process_id`. If you launched it with `tty:true`, you can send
+Ctrl-C to that session with `write_stdin`. Give an intentionally waiting
+trial a way to finish if its controller disappears.
+
+When the trial must qualify a substantial calculation for automatic stopping,
+arrange for a researcher in a separate assignment to launch it. Its director
+temporarily suspends that assignment with `set_work_state`, selects the
+launcher's exact command, and uses the returned managed interrupt with the
+original `source_command`. The director polls with that source until the
+saved receipt, exit and settled descendants agree, then resumes the assignment.
+Run the program again from the exact saved basis under a new token and keep
+the completed, source-matched poll. Registration checks both runs and the
+managed control receipt. A raw TTY interrupt can finish a trial but does
+not supply that receipt.
+
 Use the actual supported source and execution bindings. An immutable inline
 program can establish which bytes were invoked without establishing the safety
 of its algorithm or the identity of transitive mutable dependencies. Ordinary
