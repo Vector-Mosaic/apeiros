@@ -1006,6 +1006,78 @@ class OwnerContentIndexTests(unittest.TestCase):
         self._production_page_owner_guards()
         self._physical_storage_codec_guards()
 
+    def test_membership_page_packing_matches_general_codec(self):
+        engine = self._view()._engine
+        keys = [["前", 'quote"\\line\n'], ["前", 'quote"\\line\n', 2], ["前", 'quote"\\line\n', 2 ** 65]]
+        rows = [{"key": key, "value": {"inline": {"present": n != 1}}} for n, key in enumerate(keys)]
+
+        def packed(scope, items, budget, *, general):
+            with engine.operation(), mock.patch.object(engine, "page_bytes", budget), mock.patch.object(
+                    engine, "_page_groups", wraps=engine._page_groups) as groups:
+                roots = (pages_module.PageTree._pack(engine, scope, "range-cell", items)
+                         if general else engine._pack(scope, "range-cell", items))
+                objects = {digest: (raw, edges) for digest, (_body, raw, edges) in engine._pending.items()}
+                return (roots, objects), groups.called
+
+        for name in ("current", "events"):
+            scope = engine._scope(name)
+            (full, _objects), _ = packed(scope, rows, 4096, general=True)
+            exact = full[0]["used_bytes"]
+            legacy_scalar = [{"key": keys[0], "value": {"inline": {"present": 1}}}]
+            for items, budget, fallback in ((rows, exact, False), (rows, exact - 1, True),
+                                            (legacy_scalar, 4096, True)):
+                with self.subTest(scope=name, budget=budget, fallback=fallback):
+                    expected, _ = packed(scope, items, budget, general=True)
+                    actual, grouped = packed(scope, items, budget, general=False)
+                    self.assertEqual(actual, expected)
+                    self.assertEqual(grouped, fallback)
+                    self.assertEqual(len(actual[0]) > 1, budget == exact - 1)
+
+    def test_cold_membership_lifetime_preserves_edges_and_rejects_corruption(self):
+        engine = self._view()._engine
+        rows = [{"key": ["π", n], "value": {"inline": {"present": n == 1}}} for n in (1, 2)]
+        for name in ("current", "events"):
+            scope = engine._scope(name)
+            # Pages written by the historical general packer must satisfy the new reader.
+            with engine.operation():
+                root, = pages_module.PageTree._pack(engine, scope, "range-cell", rows)
+                engine._commit(root)
+            with engine.operation(), mock.patch.object(engine, "_node", wraps=engine._node) as node:
+                self.assertEqual(engine._object_references(root["digest"], "range-cell"), ())
+                node.assert_not_called()
+
+        for field, invalid, error in (("first", ["π", True], "invalid components"),
+                                      ("used_bytes", root["used_bytes"] - 1, "page bytes differ"),
+                                      ("count", 3, "order/count differs")):
+            with self.subTest(corrupt=field), engine.operation():
+                body = self._body(root["digest"])
+                body[field] = invalid
+                corrupted = self._seal_fixture_node(body)
+                with self.assertRaisesRegex(IndexIntegrityError, error):
+                    engine._object_references(corrupted, "range-cell")
+
+        with engine.operation():
+            overflow = engine._encode({"note": "large historical membership " * 120})
+            overflow_digest = overflow["overflow"]["digest"]
+            repeated = [{"key": row["key"], "value": overflow} for row in rows]
+            historical, = pages_module.PageTree._pack(engine, scope, "range-cell", repeated)
+            engine._commit(historical)
+        with engine.operation():
+            self.assertEqual(engine._object_references(historical["digest"], "range-cell"),
+                             (overflow_digest, overflow_digest))
+
+        class MembershipWithLinks(pages_module.OccurrenceIndex):
+            def _value_references(self, scope, key, value):
+                return (overflow_digest,)
+
+        linked = MembershipWithLinks(engine.packed)
+        with linked.operation():
+            generated, = linked._pack(scope, "range-cell", rows)
+            self.assertEqual(linked._pending[generated["digest"]][2], (overflow_digest, overflow_digest))
+        with linked.operation():
+            self.assertEqual(linked._object_references(root["digest"], "range-cell"),
+                             (overflow_digest, overflow_digest))
+
     def _physical_storage_codec_guards(self):
         from research_core.owner_content_storage import decode_page_bytes, encode_page_bytes
 

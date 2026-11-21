@@ -326,7 +326,11 @@ class PageTree:
     @operation_timing_stage("index_lifetime_edges")
     def _object_references(self, digest, kind):
         """Actual codec edges, including shared sources/maps and overflow trees."""
-        body = self._load(digest, kind)
+        record = self._object(digest, kind)
+        body = record.body
+        if (kind == "range-cell" and record.native_json and record.logical_body is None
+                and self._cold_inline_membership_leaf(record)):
+            return ()
         if kind in {"range-source", "range-position-vector"}:
             if set(body) != {"domain", "profile", "kind", "value"}:
                 raise self.integrity_error("owner content pages: invalid lifetime object")
@@ -347,6 +351,9 @@ class PageTree:
                 references.append(encoded["overflow"]["digest"])
             references.extend(self._value_references(scope, tuple(item["key"]), self._decode(encoded)))
         return tuple(references)
+
+    def _cold_inline_membership_leaf(self, record):
+        return False
 
     def prepare_lifetime_reuse(self):
         """Keep only byte-bound edge facts already resident in this operation.
@@ -1293,6 +1300,117 @@ class OccurrenceIndex(PageTree):
 
     def _scope(self, name):
         return () if name == "ordinary" else self._ROOT + (name,)
+
+    _MEMBERSHIP_LEAF_FIELDS = frozenset((
+        "kind", "domain", "profile", "scope", "count", "height", "used_bytes", "first",
+        "last", "entries", "key_prefix", "page_codec",
+    ))
+
+    def _cold_inline_membership_leaf(self, record):
+        """Prove absence of outgoing edges for one cold, authenticated compact leaf.
+
+        Only persisted builtin JSON trees are eligible. Unexpected shapes go
+        through the general validator and preserve its diagnostics and edges.
+        Compare suffixes directly, since every key has the same typed prefix.
+        """
+        body = record.body
+        scope = body.get("scope")
+        if (scope not in (["occurrence-experiment", "current"], ["occurrence-experiment", "events"])
+                or type(self)._value_references is not OccurrenceIndex._value_references
+                or not self.compact_page_keys or body.get("page_codec") != self._COMPACT_CODEC
+                or body.keys() != self._MEMBERSHIP_LEAF_FIELDS
+                or type(body["entries"]) is not list or not body["entries"]
+                or type(body["count"]) is not int or body["count"] != len(body["entries"])
+                or type(body["height"]) is not int or body["height"] != 0
+                or not index_module._integer(body["used_bytes"]) or body["used_bytes"] > self.page_bytes
+                or type(body["key_prefix"]) is not list):
+            return False
+
+        # Canonical JSON for two disjoint nonempty objects combines their
+        # lengths minus one, including braces and the comma between fields.
+        # _object just authenticated the full canonical bytes. Its charge
+        # has no logical body yet, so the physical byte count is still exact.
+        envelope = {key: value for key, value in body.items() if key not in ("entries", "key_prefix")}
+        physical_bytes = record.cache_size - self._VALIDATION_FLAG_BYTES
+        if physical_bytes - len(_native_json_bytes(envelope)) + 1 != body["used_bytes"]:
+            return False
+        prefix = self._page_key(body["key_prefix"])
+        first_key, last_key = body["first"], body["last"]
+        if type(first_key) is not list or type(last_key) is not list:
+            return False
+        first_key = self._page_key(first_key)
+        last_key = self._page_key(last_key)
+        previous = None
+        first_suffix = None
+        for row in body["entries"]:
+            if type(row) is not list or len(row) != 2 or type(row[0]) is not list:
+                return False
+            suffix, encoded = row
+            if type(encoded) is not dict or len(encoded) != 1:
+                return False
+            inline = encoded.get("inline")
+            if type(inline) is not dict or len(inline) != 1 or type(inline.get("present")) is not bool:
+                return False
+            suffix = self._page_key(suffix)
+            if previous is None:
+                first_suffix = suffix
+            elif previous >= suffix:
+                return False
+            previous = suffix
+        if first_suffix and previous and first_suffix[0] == previous[0]:
+            return False
+        return prefix + first_suffix == first_key and prefix + previous == last_key
+
+    def _pack(self, scope, kind, items):
+        if (kind == "range-cell" and self.compact_page_keys and self._bootstrap_scratch is None
+                and scope in (("occurrence-experiment", "current"), ("occurrence-experiment", "events"))
+                and type(items) is list and items
+                and len(items) * len(b'[[],{"inline":{"present":true}}]') <= self.page_bytes
+                and type(self)._value_references is OccurrenceIndex._value_references):
+            with operation_timing_stage("index_page_pack"):
+                page = self._single_membership_page(scope, items)
+            if page is not None:
+                return [page]
+        return super()._pack(scope, kind, items)
+
+    def _single_membership_page(self, scope, items):
+        # A sorted set of comparable keys has the same longest common prefix
+        # as its endpoints. min/max also preserve the ordinary packer's prefix
+        # for out-of-order rows. Closed builtin membership values have no edges.
+        keys = []
+        for item in items:
+            if type(item) is not dict or len(item) != 2 or "key" not in item or "value" not in item:
+                return None
+            key, value = item["key"], item["value"]
+            if (type(key) is not list or type(value) is not dict or len(value) != 1
+                    or type(next(iter(value))) is not str
+                    or any(type(part) is not str and not (type(part) is int and part >= 0)
+                           for part in key)):
+                return None
+            inline = value.get("inline")
+            if (type(inline) is not dict or len(inline) != 1 or type(next(iter(inline))) is not str
+                    or type(inline.get("present")) is not bool):
+                return None
+            keys.append(key)
+        try:
+            prefix = self._common_key_prefix(min(keys), max(keys))
+        except TypeError:
+            return None
+        width = len(prefix)
+        payload = {
+            "key_prefix": list(prefix),
+            "entries": [[key[width:], item["value"]] for key, item in zip(keys, items)],
+        }
+        try:
+            actual = len(_native_json_bytes(payload))
+        except UnicodeEncodeError:
+            return None  # The general codec identifies the offending scalar.
+        if actual > self.page_bytes:
+            return None
+        fields = {"count": len(items), "first": keys[0], "last": keys[-1], "height": 0, "used_bytes": actual}
+        digest = self._write("range-cell", (), _normalized_page=payload, scope=list(scope),
+                             page_codec=self._COMPACT_CODEC, **fields, **payload)
+        return {"digest": digest, "kind": "range-cell", **fields}
 
     def _occurrence_position_payload(self, positions, *, previous=None,
                                      directory=None, previous_field_length=None):
