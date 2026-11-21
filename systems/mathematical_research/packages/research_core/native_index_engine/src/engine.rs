@@ -312,6 +312,7 @@ impl State {
                 if result.is_err() { if let Some(stage) = self.stage.as_mut() { stage.poisoned = true; } }
                 result
             },
+            Some("initialize_empty_project") => self.initialize_empty_project(db, request),
             Some("temporal_events") => self.import_temporal_events(db,request),
             Some("temporal_finish") => self.finish_temporal_import(db),
             _ => Err("unknown closed import action".into()),

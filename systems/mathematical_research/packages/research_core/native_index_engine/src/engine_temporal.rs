@@ -79,6 +79,49 @@ impl TemporalState {
         Ok(())
     }
 }
+/// Create the actual cut-zero root and its empty authenticated dictionaries.
+fn create_empty_temporal<'a>(
+    db: Db, next_page: &'a mut u64, metrics: &'a mut BTreeMap<String, u64>, project_id: &str,
+) -> Result<(View<'a>, TemporalState)> {
+    let mut view = View {
+        db,
+        overlay: true,
+        page_format: pages::PageFormat::CompactV3,
+        next_page,
+        metrics,
+        work: None,
+        pages: page_cache::Cache::default(),
+        page_sql: page_sql::Pool::new(db, true),
+        read_pages: None,
+        read_content: None,
+        write_pages: None,
+        temporal_scratch: scratch::Pool::default(),
+    };
+    let mut keys = None;
+    let mut compact = CompactState::default();
+    let tree = temporal::create(
+        &mut KeyView {
+            view: &mut view,
+            keys: &mut keys,
+            compact: &mut compact,
+            cache: ReadCache::default(),
+            terms: None,
+            targets: None,
+        },
+        temporal::Config::default(),
+    )?;
+    let state = TemporalState {
+        project_id: project_id.to_owned(),
+        tree,
+        terms: None,
+        owner_keys: keys,
+        targets: None,
+        next_term: 1,
+        compact,
+    };
+    Ok((view, state))
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TemporalImport {
@@ -517,6 +560,36 @@ impl State {
         }
         result
     }
+    /// A fresh Store starts at cut zero. The retained-import path separately
+    /// records its successor introduction after replaying the original history.
+    pub(super) fn initialize_empty_project(&mut self, db: Db, request: &Value) -> Result<Value> {
+        let project_id = request.get("project_id").and_then(Value::as_str)
+            .filter(|id| !id.is_empty() && id.trim() == *id)
+            .ok_or("native genesis requires an exact project identity")?;
+        if request.as_object().map(|fields| fields.len()) != Some(2) {
+            return Err("native genesis accepts only action and project_id".into());
+        }
+        if !db.in_transaction() || self.stage.is_some() || self.bulk_driver.is_some() || self.bulk_assembly.is_some() {
+            return Err("native genesis requires a fresh explicit Store transaction".into());
+        }
+        // These unconditional CREATEs reject a previously initialized database.
+        Self::configure_schema(db)?;
+        self.begin_stage(db, None)?;
+        let result = (|| {
+            let stage = self.stage.as_mut().ok_or("native genesis stage absent")?;
+            let (view, state) = create_empty_temporal(db, &mut stage.next_page, &mut self.metrics, project_id)?;
+            drop(view);
+            stage.manifest.next_page = stage.next_page;
+            stage.manifest.temporal = Some(state);
+            serde_json::to_value(stage.manifest.descriptor()?).map_err(|e| e.to_string())
+        })();
+        if result.is_err() {
+            if let Some(stage) = self.stage.as_mut() {
+                stage.poisoned = true;
+            }
+        }
+        result
+    }
     pub(super) fn finish_temporal_import(&mut self, db: Db) -> Result<Value> {
         let result = (|| {
             let stage = self.stage.as_mut().ok_or("no temporal import stage")?;
@@ -525,42 +598,9 @@ impl State {
                 .temporal_import
                 .clone()
                 .ok_or("temporal import is not pending")?;
-            let mut view = View {
-                db,
-                overlay: true,
-                page_format: pages::PageFormat::CompactV3,
-                next_page: &mut stage.next_page,
-                metrics: &mut self.metrics,
-                work: None,
-                pages: page_cache::Cache::default(),
-                page_sql: page_sql::Pool::new(db, true),
-                read_pages: None,
-                read_content: None,
-                write_pages: None,
-                temporal_scratch: scratch::Pool::default(),
-            };
-            let mut keys = None;
-            let mut compact = CompactState::default();
-            let tree = temporal::create(
-                &mut KeyView {
-                    view: &mut view,
-                    keys: &mut keys,
-                    compact: &mut compact,
-                    cache: ReadCache::default(),
-                    terms: None,
-                    targets: None,
-                },
-                temporal::Config::default(),
+            let (mut view, mut state) = create_empty_temporal(
+                db, &mut stage.next_page, &mut self.metrics, &spec.project_id,
             )?;
-            let mut state = TemporalState {
-                project_id: spec.project_id.clone(),
-                tree,
-                terms: None,
-                owner_keys: keys,
-                targets: None,
-                next_term: 1,
-                compact,
-            };
             let mut events = db.prepare(
                 "SELECT cut,owner,revision FROM temp.rhx_temporal_events ORDER BY cut,owner",
                 &[],
