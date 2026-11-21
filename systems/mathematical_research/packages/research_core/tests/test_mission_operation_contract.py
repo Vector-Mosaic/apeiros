@@ -1253,6 +1253,13 @@ class MissionOperationContractTests(unittest.TestCase):
         )
         usage = model["usage"]
         self.assertEqual(usage["index"], deep_thaw(project_model_usage()))
+        evidence_purpose = next(
+            item["purpose"] for item in usage["index"]["operations"]
+            if item["operation"] == INTERPRET_MATERIAL
+        )
+        evidence_schema = usage["operation_guides"][INTERPRET_MATERIAL]["input_schema"]
+        for label in evidence_schema["oneOf"][0]["properties"]["strength"]["enum"]:
+            self.assertIn(label, evidence_purpose)
         self.assertEqual(
             list(usage["operation_guides"]), list(MISSION_OPERATION_ORDER)
         )

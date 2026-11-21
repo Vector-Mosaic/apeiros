@@ -273,6 +273,18 @@ _EVIDENCE_RECORD_ID = _prefixed_record_id(
     ),
     examples=("evidence:captured-worker-result",),
 )
+_DIRECT_EVIDENCE_STRENGTHS = (
+    "heuristic",
+    "numerical_diagnostic",
+    "exact_finite_identity",
+    "rigorous_bounded_result",
+    "conditional_theorem",
+    "general_theorem",
+    "formal_certificate",
+    "exact_counterexample",
+    "source",
+    "objection",
+)
 _CAPTURE_RECORD_ID = {
     "type": "string",
     "pattern": r"^capture:raw-capture:[0-9a-f]{48}(?![\s\S])",
@@ -1154,18 +1166,7 @@ _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
                     "capture_scopes": _array(_CAPTURE_SCOPE, nonempty=True),
                     "interpretation": _TEXT,
                     "scope": _TEXT,
-                    "strength": _enum(
-                        "heuristic",
-                        "numerical_diagnostic",
-                        "exact_finite_identity",
-                        "rigorous_bounded_result",
-                        "conditional_theorem",
-                        "general_theorem",
-                        "formal_certificate",
-                        "exact_counterexample",
-                        "source",
-                        "objection",
-                    ),
+                    "strength": _enum(*_DIRECT_EVIDENCE_STRENGTHS),
                     "limitations": _TEXTS,
                     "significance": _TEXT,
                     "answers_closed_finding": _closed({
@@ -2426,6 +2427,8 @@ _OPERATIONS = (
         "interpret-material",
         (
             "Create attributable Evidence by interpreting preserved material within your assignment. "
+            f"For strength, choose one of {', '.join(_DIRECT_EVIDENCE_STRENGTHS)}. "
+            "State the precise mathematical conclusion in interpretation and its hypotheses and range in scope. "
             "Revising an existing Evidence identity requires its maintenance scope. Role1 or a holder "
             "of that scope can use rh_mission_organization grant_maintenance. A native helper can ask "
             "its parent to arrange the grant for the parent's participant or pass the revision to the maintainer. A distinct "
