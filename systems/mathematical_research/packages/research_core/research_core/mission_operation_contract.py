@@ -245,11 +245,11 @@ _CONTEXT_RECORD_ID = _prefixed_record_id(
 )
 _CANDIDATE_RECORD_ID = _prefixed_record_id(
     "candidate",
-    identity_pattern=r"[A-Za-z][A-Za-z0-9._:-]{2,159}",
+    identity_pattern=r"[A-Za-z0-9][A-Za-z0-9._:-]{2,159}",
     description=(
-        "Use candidate:<identity>. Start the identity with an ASCII letter and use 3–160 characters "
-        "from A–Z, a–z, 0–9, period, underscore, colon and hyphen. For a new numerical label, use "
-        "a name such as candidate:curve-389. For a same-ID revision the defining fields must match the current "
+        "Use candidate:<identity>, for example candidate:389-genus-traces. Start the identity with an ASCII "
+        "letter or digit and use 3–160 characters from A–Z, a–z, 0–9, period, underscore, colon and hyphen. "
+        "For a same-ID revision the defining fields must match the current "
         f"head. These fields are {', '.join(CANDIDATE_IDENTITY_FIELDS)}. Core compares text exactly. "
         "Even an editorial rewording changes that comparison. Hypotheses and normalization are unordered "
         "lists of distinct exact strings. To add support, copy the defining fields from the current "

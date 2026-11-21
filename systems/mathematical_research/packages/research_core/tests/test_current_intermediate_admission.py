@@ -51,8 +51,9 @@ class IntermediateAdmissionHarness(unittest.TestCase):
         self.assertEqual(len(items), 1, response)
         return json.loads(items[0]["readable_content"])
 
-    def candidate(self, label, statement, derivation, *, supporting_refs=(), **qualifications):
-        identity = "candidate.intermediate-" + label
+    def candidate(self, label, statement, derivation, *, identity=None, supporting_refs=(), **qualifications):
+        if identity is None:
+            identity = "candidate.intermediate-" + label
         request = {
             "schema_version": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
             "operation": "record_candidate",
@@ -779,7 +780,15 @@ class BSDIntermediateAdmissionTests(IntermediateAdmissionHarness):
         claim_id = "claim.square-identity"
         handle = "canonical:claims/" + claim_id
         first = self.candidate("square-one", "For an integer r, (r+1)²−r² = 2r+1.",
-                               "Expand the square and subtract r².")
+                               "Expand the square and subtract r².", identity="2-square-difference")
+        wrong_digest = {**first, "payload_sha256": "f" * 64}
+        self.assertNotEqual(wrong_digest["payload_sha256"], first["payload_sha256"])
+        with self.assertRaises(MissionInterfaceError) as mismatch:
+            self.interface.open_participant_admission_case({"candidate_ref": wrong_digest, "intermediate": {
+                "claim_id": claim_id, "expected_head": None, "dependencies": [],
+                "change_basis": "Test the frozen argument's exact digest."}}, binding=self.h.role1,
+                operation_id="square-one.wrong-digest")
+        self.assertEqual(mismatch.exception.code, "admission_candidate_invalid")
         self.publish("square-one", first, claim_id=claim_id, expected_head=None, dependencies=[],
                      change_basis="Record the identity for integer inputs.")
         old = self.read_item(handle)
@@ -807,6 +816,7 @@ class BSDIntermediateAdmissionTests(IntermediateAdmissionHarness):
         # BSD release when its admitter checks the cited mathematical premise.
         premise = latest["publication_ref"]
         complete = open_complete_case(self, self.h, self.interface, self.existing.context_ref, label="bsd-using-lemma",
+            promote_ordinary_id="389-rank-comparison",
             supporting_refs=[{"id": "evidence:" + premise["evidence_id"], "revision": premise["revision"]}])
         reviewer, grant = complete.assign("admission_reviewer", name="bsd-using-lemma-review")
         self.interface.execute_participant_formal({"mode": "submit", "disposition": "no_material_objection",
@@ -817,6 +827,9 @@ class BSDIntermediateAdmissionTests(IntermediateAdmissionHarness):
             "decision_basis": "The exact fixture source still matches the reviewed revision."}, grant=grant,
             binding=admitter, operation_id=complete.operation_ids["decision"])
         self.assertEqual(decision["canonical_result_binding"]["target"], BSD.selector)
+        frozen = self.h.store.read_complete_claim_admission_decision(_evidence_ref(decision["record_ref"]))
+        self.assertEqual(frozen.candidate_ref, complete.candidate_ref)
+        self.assertEqual((frozen.candidate_ref.candidate_id, frozen.candidate_ref.revision), ("389-rank-comparison", 2))
         self.assertIsNone(self.h.store.read_admitted_result(self.h.mission_id))
 
 

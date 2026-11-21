@@ -135,7 +135,12 @@
       "required": ["mission_id", "candidate_id", "revision", "digest_sha256"],
       "properties": {
         "mission_id": { "$ref": "#/$defs/stableId" },
-        "candidate_id": { "$ref": "#/$defs/stableId" },
+        "candidate_id": {
+          "oneOf": [
+            { "$ref": "#/$defs/stableId" },
+            { "type": "string", "pattern": "^[0-9][A-Za-z0-9._:-]{2,159}(?![\\s\\S])" }
+          ]
+        },
         "revision": { "type": "integer", "minimum": 1 },
         "digest_sha256": { "$ref": "#/$defs/sha256" }
       }

@@ -137,12 +137,13 @@ def current_participant_admission_case_fixture(testcase, *, commissioning_parent
     return open_complete_case(testcase, h, interface, context_ref, label="participant-admission-fixture", disposition=disposition)
 
 
-def open_complete_case(testcase, h, interface, context_ref, *, label, supporting_refs=(), disposition="proof"):
+def open_complete_case(testcase, h, interface, context_ref, *, label, supporting_refs=(), disposition="proof",
+                       promote_ordinary_id=None):
     target = for_project(h.store.project_id)
     canonical_digest = str(h.store.read_metadata()["canonical_authority_digest"])
     operations = {name: label + "." + name
         for name in ("context", "candidate", "triage", "case", "review", "decision")}
-    candidate_id = "candidate." + label
+    candidate_id = promote_ordinary_id if promote_ordinary_id is not None else "candidate." + label
     candidate_input = {
         "candidate_id": "candidate:" + candidate_id, "proposal_kind": "proof_architecture",
         "exact_statement": (target.statement if disposition == "proof" else f"There is a counterexample to the statement: {target.statement}"),
@@ -156,6 +157,22 @@ def open_complete_case(testcase, h, interface, context_ref, *, label, supporting
         candidate_input["supporting_refs"] = list(supporting_refs)
     candidate_request = {"schema_version": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
                          "operation": "record_candidate", "input": candidate_input}
+    if promote_ordinary_id is not None:
+        ordinary_input = dict(candidate_input)
+        del ordinary_input["complete_target_claim"]
+        ordinary = interface.execute_participant_semantic_operation({**candidate_request, "input": ordinary_input},
+            binding=h.role1, operation_id=operations["candidate"] + ".ordinary")
+        testcase.assertEqual(ordinary["status"], "completed", ordinary)
+        prior = h.store.read_candidate_revision(mission_id=h.mission_id, candidate_id=candidate_id)
+        testcase.assertEqual(prior["revision"], 1)
+        testcase.assertNotIn("complete_target_claim", prior["payload"])
+        h.apply("grant_maintenance", {
+            "grant_id": label + ".maintenance", "grantee_kind": "participant",
+            "grantee_id": h.role1["participant_id"],
+            "scope": {"owner_kind": "candidate", "owner_id": candidate_id, "treatment_ids": None},
+            "reason": "Revise this exact fixture Candidate after checking its claimed reach.",
+        }, h.role1)
+        candidate_input["predecessor"] = {"id": candidate_input["candidate_id"], "revision": prior["revision"]}
     candidate_outcome = interface.execute_participant_semantic_operation(candidate_request,
         binding=h.role1, operation_id=operations["candidate"])
     testcase.assertEqual(candidate_outcome["status"], "completed", candidate_outcome)

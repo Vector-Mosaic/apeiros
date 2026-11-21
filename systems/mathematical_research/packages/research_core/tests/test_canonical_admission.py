@@ -42,10 +42,11 @@ def _sha256(raw: bytes) -> str:
 
 
 class CanonicalAdmissionTests(unittest.TestCase):
-    def decision(self, candidate_disposition: str = "proof", disposition: str = ADMISSION_DECISION_AUTHORIZE, *, project=RH):
+    def decision(self, candidate_disposition: str = "proof", disposition: str = ADMISSION_DECISION_AUTHORIZE, *,
+                 project=RH, candidate_id=None):
         candidate = CandidateA1Ref(
             mission_id=f"mission.{project.selector}.autonomous.test",
-            candidate_id=f"candidate.{project.selector}.{candidate_disposition}.test",
+            candidate_id=candidate_id if candidate_id is not None else f"candidate.{project.selector}.{candidate_disposition}.test",
             revision=3,
             digest_sha256="a" * 64,
         )
@@ -124,12 +125,12 @@ class CanonicalAdmissionTests(unittest.TestCase):
     def test_decision_alone_changes_only_project_terminal_truth(self) -> None:
         state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
         original = copy.deepcopy(state)
-        prepared, result, replayed = prepare_admitted_research_state(
-            state, self.decision("proof")
-        )
+        decision = self.decision("proof", candidate_id="2-hankel-ladders")
+        prepared, result, replayed = prepare_admitted_research_state(state, decision)
         self.assertFalse(replayed)
         self.assertEqual(prepared["project"]["proof_status"], "proved")
         self.assertEqual(prepared["project"]["admitted_result"], result)
+        self.assertEqual(result["candidate_ref"], decision.candidate_ref.to_payload())
         self.assertNotIn("active_target", prepared["project"])
         self.assertEqual(
             {key: value for key, value in prepared.items() if key != "project"},
@@ -165,7 +166,7 @@ class CanonicalAdmissionTests(unittest.TestCase):
                     git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                         "commit", "--quiet", "-m", message)
                     return git("rev-parse", "HEAD")
-                decision = self.decision(claim, project=BSD)
+                decision = self.decision(claim, project=BSD, candidate_id="389-rank-comparison")
                 args = dict(source_commit=commit("Open projects"), decision=decision,
                             expected_prestate_sha256=_sha256(bsd_bytes))
                 preview = preview_admitted_result(root, **args)
@@ -177,6 +178,7 @@ class CanonicalAdmissionTests(unittest.TestCase):
                 self.assertEqual(state["target"], json.loads(bsd_bytes)["target"])
                 self.assertEqual(state["project"]["proof_status"], result)
                 self.assertEqual(state["project"]["admitted_result"]["target"], BSD.selector)
+                self.assertEqual(state["project"]["admitted_result"]["candidate_ref"], decision.candidate_ref.to_payload())
                 validate_bsd_research_state(state)
                 git("add", BSD_STATE_PATH)
                 written = commit("Synthetic admitted result")

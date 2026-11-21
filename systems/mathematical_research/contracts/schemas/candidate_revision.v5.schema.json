@@ -28,7 +28,7 @@
       "$ref": "#/$defs/sha256"
     },
     "candidate_id": {
-      "$ref": "#/$defs/stableId"
+      "$ref": "#/$defs/candidateId"
     },
     "mission_id": {
       "$ref": "#/$defs/stableId"
@@ -139,6 +139,10 @@
       "type": "string",
       "pattern": "^[A-Za-z][A-Za-z0-9._:-]{2,159}$"
     },
+    "candidateId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{2,159}(?![\\s\\S])"
+    },
     "nonemptyString": {
       "type": "string",
       "minLength": 1
@@ -212,8 +216,14 @@
             },
             {
               "properties": {
-                "kind": {"enum": ["branch", "candidate"]},
+                "kind": {"const": "branch"},
                 "id": {"$ref": "#/$defs/stableId"}
+              }
+            },
+            {
+              "properties": {
+                "kind": {"const": "candidate"},
+                "id": {"$ref": "#/$defs/candidateId"}
               }
             }
           ]
@@ -336,7 +346,7 @@
       ],
       "properties": {
         "candidate_id": {
-          "$ref": "#/$defs/stableId"
+          "$ref": "#/$defs/candidateId"
         },
         "revision": {
           "type": "integer",

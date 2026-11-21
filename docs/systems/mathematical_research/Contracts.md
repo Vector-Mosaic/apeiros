@@ -1153,8 +1153,12 @@ references. New participant-authored revisions use v5 for actual participant
 provenance, while the retained Epoch writer uses v4. A v5 Candidate can cite a
 digit-initial Evidence identity returned by the Evidence writer. The citation
 binds the same owner, revision and digest as any other Evidence citation. The
-Candidate's own identity starts with a letter. Earlier revisions keep their
-exact schema bytes, digest and mathematical meaning. The optional
+current v4 and v5 writers accept Candidate identities starting with an ASCII
+letter or digit. For example, `candidate:389-genus-traces` can be filed,
+cited, revised and reviewed under that exact identity. The suffix has 3–160
+characters and can also contain periods, underscores, colons and hyphens
+after its first character. Earlier revisions keep
+their exact schema bytes, digest and mathematical meaning. The optional
 `complete_target_claim` records the author's assertion that the exact
 Candidate proves or disproves the conjecture named by the selected Mission
 objective. The assertion carries no truth or Admission authority. Presence

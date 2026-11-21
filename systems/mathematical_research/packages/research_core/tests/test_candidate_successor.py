@@ -236,6 +236,26 @@ def _historical_candidate_v2(
 
 
 class CandidateSuccessorContractTests(unittest.TestCase):
+    def test_retained_epoch_candidate_preserves_its_version_and_historical_grammar(self):
+        support = {"kind": "candidate", "id": "389-primitive-traces",
+                   "revision": 1, "digest_sha256": "a" * 64}
+        candidate = _base_candidate(_authority(), candidate_id="389-trace-bound", supporting_refs=[support])
+        document = deep_thaw(candidate.document)
+        self.assertEqual(document["schema_version"], 4)
+        self.assertTrue(validate_candidate_revision_v4(document).ok)
+        for owner_kind in ("branch", "evidence"):
+            with self.subTest(kind=owner_kind):
+                changed = deep_thaw(candidate.document)
+                changed["supporting_refs"][0]["kind"] = owner_kind
+                self.assertFalse(validate_candidate_revision_v4(changed).ok)
+
+        document["contract_schema_sha256"] = "9dd71a036efb00ebe7919d79943364304af67fed773be69f7cdba941dbb90309"
+        self.assertFalse(validate_candidate_revision_v4(document).ok)
+        document["candidate_id"] = "curve-389-trace-bound"
+        self.assertFalse(validate_candidate_revision_v4(document).ok)
+        document["supporting_refs"][0]["id"] = "curve-389-primitive-traces"
+        self.assertTrue(validate_candidate_revision_v4(document).ok)
+
     def test_legacy_rh_schema_digest_still_validates_only_its_original_target(self):
         original = _base_candidate(_authority(), complete_target_claim={
             "target": "riemann_hypothesis", "disposition": "proof"})

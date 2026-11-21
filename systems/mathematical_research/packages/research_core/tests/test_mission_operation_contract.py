@@ -711,25 +711,25 @@ class MissionOperationContractTests(unittest.TestCase):
         guide = deep_thaw(project_model_usage(for_operation=RECORD_CANDIDATE))
         public_id = guide["input_schema"]["properties"]["candidate_id"]
         proposal = {
-            "candidate_id": "candidate:curve-389-anticyclotomic-anomalous-prime-two-reduced-sha-directions",
+            "candidate_id": "candidate:389-anticyclotomic-anomalous-prime-two-reduced-sha-directions",
             "proposal_kind": "lemma",
             "exact_statement": "A conditional fixture statement.",
             "standing": {"status": "open", "basis": "Independent check pending."},
             "supporting_refs": [{"id": "evidence:389-imprimitive-genus-traces-direct-cm-integrals", "revision": 1}],
         }
-        for identity in ("389-anticyclotomic-anomalous-prime-two-reduced-sha-directions", "ab", "a" * 161):
+        for identity in ("ab", "38", "0" * 161, "-389", "３89", "389/curve", "389@1", "389\n"):
             request = _request(RECORD_CANDIDATE, {**proposal, "candidate_id": "candidate:" + identity})
             with self.subTest(identity=identity):
                 with self.assertRaises(MissionOperationContractError) as failure:
                     validate_semantic_request(request)
                 self.assertEqual(failure.exception.location, "$.input.candidate_id")
                 self.assertEqual(failure.exception.code, "mission_operation_request_invalid")
-        for identity in (proposal["candidate_id"], "candidate:a.0", "candidate:" + "a" * 160):
+        for identity in (proposal["candidate_id"], "candidate:389", "candidate:a.0", "candidate:" + "0" * 160):
             request = _request(RECORD_CANDIDATE, {**proposal, "candidate_id": identity})
             self.assertEqual(deep_thaw(validate_semantic_request(request)), request)
-        self.assertIn("ASCII letter", public_id["description"])
+        self.assertIn("ASCII letter or digit", public_id["description"])
         self.assertIn("3–160", public_id["description"])
-        self.assertIn("candidate:curve-389", public_id["description"])
+        self.assertIn("candidate:389-genus-traces", public_id["description"])
 
     def test_candidate_source_qualification_excludes_graph_and_proof_attention_alias(self) -> None:
         ordinary = {"exact_statement": "Fixture statement", "complete_target_claim": {"disposition": "proof"}}

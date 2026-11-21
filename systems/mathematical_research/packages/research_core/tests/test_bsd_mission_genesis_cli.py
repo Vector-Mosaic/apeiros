@@ -293,7 +293,9 @@ class BSDMissionGenesisCliTests(unittest.TestCase):
 
     def test_candidate_cites_exact_digit_initial_evidence_and_reads_archived_v5(self):
         mission, organization = self.open_organization()
-        actor = organization.bootstrap()
+        actor = organization.bootstrap(scopes=[
+            {"owner_kind": "candidate", "owner_id": "389-trace-comparison", "treatment_ids": None},
+        ])
 
         def publish(operation, fields, identity):
             request = {"schema_version": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
@@ -338,19 +340,19 @@ class BSDMissionGenesisCliTests(unittest.TestCase):
             refs.append({"id": "evidence:" + identity, "revision": 1})
             expected[identity] = exact["payload_digest"]
 
-        filed = publish("record_candidate", candidate("trace-comparison", refs), "cite-traces")
+        filed = publish("record_candidate", candidate("389-trace-comparison", refs), "cite-traces")
         self.assertEqual(filed["status"], "completed", filed)
-        record = read("trace-comparison").record
+        record = read("389-trace-comparison").record
         self.assertNotEqual(record.document["contract_schema_sha256"], previous_schema)
         self.assertEqual({(r["kind"], r["id"], r["revision"], r["digest_sha256"])
                           for r in record.document["supporting_refs"]},
                          {("evidence", identity, 1, digest) for identity, digest in expected.items()})
         research = mission.execute_participant_research_read({
             "mode": "retrieve", "selection": {"mode": "read", "purpose": "Inspect the two cited revisions.",
-                                              "ids": ["candidate:trace-comparison@1", "candidate:historical-traces@1"]},
+                                              "ids": ["candidate:389-trace-comparison@1", "candidate:historical-traces@1"]},
         }, binding=actor, participant_query_context={"cursor_mac_key": "35" * 32})
         items = {item["id"]: item for item in research["result"]["items"]}
-        current_read = items["candidate:trace-comparison@1"]
+        current_read = items["candidate:389-trace-comparison@1"]
         old_read = items["candidate:historical-traces@1"]
         self.assertEqual((current_read["status"], old_read["status"]), ("readable", "readable"))
         for identity in identities:
@@ -359,6 +361,32 @@ class BSDMissionGenesisCliTests(unittest.TestCase):
                          historical.record.document["exact_statement"])
         self.assertEqual(read("historical-traces").payload_digest, historical.payload_digest)
         self.assertEqual(read("historical-traces").record.document, historical.record.document)
+
+        # Freeze and re-read an ordinary Candidate filed by the last letter-initial v5 writer.
+        archived_digest = "ebe102f1fdeb6ad8c9eb0300e6e385efddc1ef719892228a975b1d1a1e95391d"
+        with patch("research_core.candidate_revision.candidate_schema_digest_v5", return_value=archived_digest):
+            prior = publish("record_candidate", candidate("earlier-conductor-comparison", refs), "file-earlier")
+        self.assertEqual(prior["status"], "completed", prior)
+        preserved = read("earlier-conductor-comparison")
+        self.assertEqual(preserved.record.document["contract_schema_sha256"], archived_digest)
+        invalid_archive = deep_thaw(preserved.record.document)
+        invalid_archive["candidate_id"] = "389-trace-comparison"
+        self.assertFalse(validate_candidate_revision_v5(invalid_archive).ok)
+
+        predecessor = {"id": "candidate:389-trace-comparison", "revision": 1}
+        revised = publish("record_candidate", {**candidate("389-trace-comparison", refs),
+                          "predecessor": predecessor,
+                          "limitations": ["The comparison is specific to conductor 389."]}, "revise-comparison")
+        self.assertEqual(revised["status"], "completed", revised)
+        head = {**predecessor, "revision": 2}
+        linked = publish("record_candidate", {**candidate("389-trace-successor", [head]),
+                         "predecessor": head, "genealogy": [{"relation": "derived_from", "candidate": head}]},
+                         "link-comparison")
+        self.assertEqual(linked["status"], "completed", linked)
+        successor = read("389-trace-successor").record.document
+        self.assertEqual(successor["supporting_refs"][0]["id"], "389-trace-comparison")
+        self.assertEqual(successor["genealogy"][0]["candidate_ref"]["candidate_id"], "389-trace-comparison")
+        self.assertEqual(read("earlier-conductor-comparison").payload_digest, preserved.payload_digest)
 
         for label, ref in (("missing", {"id": "evidence:389-absent", "revision": 1}),
                            ("wrong-revision", {"id": refs[0]["id"], "revision": 2})):
@@ -373,7 +401,11 @@ class BSDMissionGenesisCliTests(unittest.TestCase):
         forged = publish("record_candidate", candidate("bad-digest", [wrong_digest]), "substitute-digest")
         self.assertEqual(forged["status"], "rejected", forged)
         self.assertIn("digest_sha256", forged["error"]["message"])
-        for kind in ("context", "branch", "candidate"):
+        wrong_owner = publish("record_candidate", candidate("wrong-trace-owner", [{
+            "id": "candidate:" + identities[0], "revision": 1,
+        }]), "wrong-owner-kind")
+        self.assertEqual(wrong_owner["status"], "rejected", wrong_owner)
+        for kind in ("context", "branch"):
             with self.subTest(kind=kind):
                 invalid = deep_thaw(record.document)
                 invalid["supporting_refs"][0]["kind"] = kind
