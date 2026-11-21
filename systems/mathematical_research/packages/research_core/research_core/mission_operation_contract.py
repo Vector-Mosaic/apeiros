@@ -150,7 +150,7 @@ def _closed(
 
 
 def _enum(*values: str) -> dict[str, Any]:
-    return {"type": "string", "enum": list(values)}
+    return {"type": "string", "enum": list(dict.fromkeys(values))}
 
 
 def _nullable(schema: Mapping[str, Any]) -> dict[str, Any]:

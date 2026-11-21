@@ -1940,6 +1940,10 @@ point the coordinator must be able to explain compactly the active programs and
 frontiers, admitted mathematics, live and dormant Branches, next actions,
 direction-changing outcomes, and the obligations that still separate the Mission from a resolution.
 
+[Private operational or separate-project material omitted.]
+
+[Private operational or separate-project material omitted.]
+
 ## BSD project profile
 
 The [BSD charter](../../../systems/mathematical_research/projects/birch_swinnerton_dyer/README.md)

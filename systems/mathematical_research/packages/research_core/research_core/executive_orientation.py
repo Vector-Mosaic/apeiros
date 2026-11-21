@@ -34,7 +34,7 @@ from .mission_frontier import (
 from .json_support import canonical_json_bytes
 from .mission_operation_contract import PUBLICATION_QUALIFICATION_FIELDS, ROOT_RETRIEVE_MODES
 from .research_model import deep_thaw
-from .scientific_target import BSD, RH, for_project
+from .scientific_target import RH, for_project
 from .workspace_schema import IdentityKind, TypedWorkspaceId
 from .workspace_store import (
     StaleCommandError,
@@ -1375,9 +1375,9 @@ def executive_orientation_in_snapshot(service: Any) -> dict[str, Any]:
         continuity["checkpoint_attention"]["retrieve_call"] = None
     recommended = []
     if not closeout:
-        if target == BSD:
+        if target != RH:
             recommended.append(_call(
-                "read", "Read the rank conjecture, its quantified scope, proof and counterexample criteria, and source.",
+                "read", f"Read the {target.title} target, its exact scope, proof criteria and source.",
                 ids=[f"canonical:claims/{target.claim_id}"],
             ))
         # The release seed and the live scientific revisions are distinct

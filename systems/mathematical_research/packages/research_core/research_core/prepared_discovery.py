@@ -32,7 +32,7 @@ class PreparedDiscoveryReader:
         if (metadata["operating_mode"] != "inactive_foundation" or metadata["lifecycle"] != "offline"
             or metadata["current_project_commit"] != 0 or metadata["current_writer_epoch"] is not None
             or authority["project_id"] != self.project_id or authority["mission_id"] != self._mission_id
-            or _binding(self._canonical_root, authority["source_commit"]) != authority):
+            or _binding(self._canonical_root, authority["source_commit"], self.project_id) != authority):
             raise WorkspaceIntegrityError("prepared Discovery differs from its enrolled scientific source or Store")
         # Recheck the bytes actually parsed, including replacement after the
         # project's Git/source/schema validation.

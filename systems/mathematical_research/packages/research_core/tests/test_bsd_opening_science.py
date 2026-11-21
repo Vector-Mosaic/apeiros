@@ -71,7 +71,7 @@ class BSDOpeningScienceTests(unittest.TestCase):
         self.initialize()
         self.assertIsNotNone(owner._store.read_metadata()["current_writer_epoch"])
 
-    def test_stopped_bsd_context_revision_and_storage_maintenance(self):
+    def test_stopped_bsd_context_revision_and_legacy_storage_maintenance_refusal(self):
         tool = genesis.TOOL
         self.assertEqual(self.run_genesis()[0], 0)
         self.initialize()
@@ -101,8 +101,13 @@ class BSDOpeningScienceTests(unittest.TestCase):
                        "expected_project_commit": cut["project_commit"], "expected_root_digest": cut["current_root_digest"],
                        "compact": False}
         self.assertEqual(invoke("owner-maintain-owner-content-storage", maintenance, project=RH.project_id)[0], 2)
-        code, maintained = invoke("owner-maintain-owner-content-storage", maintenance)
-        self.assertEqual(code, 0, maintained)
+        code, refused = invoke("owner-maintain-owner-content-storage", maintenance)
+        self.assertEqual(code, 1, refused)
+        self.assertEqual(refused["errors"][0]["code"], "owner_content_storage_maintenance_failed")
+        report = refused["data"]
+        self.assertEqual((report["phase"], report["committed_batches"], report["converted_rows"]),
+                         ("admission", 0, 0))
+        self.assertEqual(store.read_metadata()["current_root_digest"], cut["current_root_digest"])
         self.assertEqual(store.read_metadata()["current_project_commit"], cut["project_commit"])
         treatment_id = "higher-rank-opening"
         treatment = deep_thaw(context.payload["treatments"][treatment_id])

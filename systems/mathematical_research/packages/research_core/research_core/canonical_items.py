@@ -10,7 +10,7 @@ from typing import Any
 from .executive_orientation import canonical_snapshot_in_snapshot
 from .json_support import canonical_json_bytes
 from .research_model import CanonicalStateSnapshot
-from .scientific_target import BSD
+from .project_preparation import CHARTER_PATHS
 from .workspace_store import WorkspaceIntegrityError
 
 
@@ -21,7 +21,7 @@ _REF_FIELDS = ("family", "identity", "revision", "payload_sha256")
 
 def seed_claim_index(snapshot: CanonicalStateSnapshot) -> dict[str, Mapping[str, Any]]:
     """The validated release already enforces unique mathematical identities."""
-    if snapshot.state.get("project", {}).get("id") == BSD.project_id:
+    if snapshot.state.get("project", {}).get("id") in CHARTER_PATHS:
         target = snapshot.state["target"]
         return {target["id"]: target}
     return {claim["id"]: claim for claim in snapshot.state["claims"]}

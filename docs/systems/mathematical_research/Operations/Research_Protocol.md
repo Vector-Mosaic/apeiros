@@ -50,12 +50,7 @@ qualification gates, or closeout receipts.
 
 ## Governing objective
 
-Pursue the theorem named in the authenticated Mission purpose. For the
-[BSD project](../../../../systems/mathematical_research/projects/birch_swinnerton_dyer/README.md),
-this means proving rank equality for every elliptic curve over the rationals
-or giving a rigorous counterexample. The [RH project](../Architecture.md#rh-project-profile)
-retains its own target and mathematical records. Choose work on the selected
-conjecture according to what it can establish:
+[Private operational or separate-project material omitted.]
 
 - identify the real current bottleneck;
 - create or recover serious opportunities;

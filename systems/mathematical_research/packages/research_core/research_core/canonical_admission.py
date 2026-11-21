@@ -26,8 +26,8 @@ from .complete_claim_admission import (
     AdmissionDecisionRecord,
 )
 from .json_support import loads_strict_json_bytes
-from .project_preparation import validate_bsd_research_state
-from .scientific_target import BSD, for_selector
+from .project_preparation import validate_project_research_state
+from .scientific_target import RH, ScientificTarget, for_selector
 from .research_model import deep_thaw
 from .validator import validate_state
 
@@ -190,14 +190,14 @@ def admitted_result_from_decision(
     }
 
 
-def _valid_state(state: Mapping[str, object]) -> bool:
-    if state["project"]["id"] == BSD.project_id:
-        try:
-            validate_bsd_research_state(state)
-        except ValueError:
-            return False
-        return True
-    return validate_state(state).ok
+def _valid_state(state: Mapping[str, object], target: ScientificTarget) -> bool:
+    if target == RH:
+        return validate_state(state).ok
+    try:
+        validate_project_research_state(state, target)
+    except ValueError:
+        return False
+    return True
 
 
 def prepare_admitted_research_state(
@@ -213,7 +213,8 @@ def prepare_admitted_research_state(
     prepared = deep_thaw(state)
     project = prepared.get("project")
     admitted_result = admitted_result_from_decision(decision)
-    if not isinstance(project, dict) or project.get("id") != for_selector(admitted_result["target"]).project_id:
+    target = for_selector(admitted_result["target"])
+    if not isinstance(project, dict) or project.get("id") != target.project_id:
         raise CanonicalAdmissionError(
             "canonical_prestate_invalid",
             "canonical Research State differs from the admitted Decision target",
@@ -225,14 +226,14 @@ def prepare_admitted_research_state(
             and project.get("proof_status") == admitted_result["disposition"]
             and "active_target" not in project
         ):
-            if _valid_state(prepared):
+            if _valid_state(prepared, target):
                 return prepared, admitted_result, True
         raise CanonicalAdmissionError(
             "canonical_result_conflict",
             "canonical Research State already carries another terminal disposition",
         )
     if project.get("proof_status") != "incomplete" or not isinstance(project.get("active_target"), str) or (
-        project["id"] == BSD.project_id and project["active_target"] != BSD.claim_id
+        target != RH and project["active_target"] != target.claim_id
     ):
         raise CanonicalAdmissionError(
             "canonical_prestate_invalid",
@@ -241,7 +242,7 @@ def prepare_admitted_research_state(
     project["proof_status"] = admitted_result["disposition"]
     project["admitted_result"] = admitted_result
     del project["active_target"]
-    if not _valid_state(prepared):
+    if not _valid_state(prepared, target):
         raise CanonicalAdmissionError(
             "canonical_poststate_invalid",
             "the exact admitted-result delta does not validate as Research State",

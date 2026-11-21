@@ -209,6 +209,11 @@ def current_participant_admission_fixture(testcase, *, commissioning_parent=None
     case = current_participant_admission_case_fixture(testcase, commissioning_parent=commissioning_parent,
         commissioning_source_commit=commissioning_source_commit, commissioning_project_id=commissioning_project_id,
         disposition=disposition)
+    return finish_complete_case(testcase, case)
+
+
+def finish_complete_case(testcase, case):
+    """Apply the scripted independent-role review and exact decision to this fixture's case."""
     interface, operations, submissions = case.interface, case.operation_ids, case.submissions
     actor, grant = case.assign("admission_reviewer")
     submissions["review"] = {"mode": "submit", "disposition": "no_material_objection",

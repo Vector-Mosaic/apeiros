@@ -22,8 +22,8 @@ from .research_model import (
     deep_thaw,
 )
 from .validator import Finding, ValidationResult, validate_state
-from .project_preparation import BSD_STATE_PATH
-from .scientific_target import BSD, RH, for_project
+from .project_preparation import CHARTER_PATHS, validate_project_research_state
+from .scientific_target import RH, for_project
 
 
 CANONICAL_STATE_REPO_PATH = (
@@ -33,7 +33,8 @@ _FULL_GIT_SHA = re.compile(r"[0-9a-f]{40}")
 
 
 def canonical_state_path_for_project(project_id: str) -> str:
-    return {RH: CANONICAL_STATE_REPO_PATH, BSD: BSD_STATE_PATH}[for_project(project_id)]
+    target = for_project(project_id)
+    return CANONICAL_STATE_REPO_PATH if target == RH else CHARTER_PATHS[target.project_id]
 
 
 def _sha256(raw: bytes) -> str:
@@ -97,10 +98,10 @@ def _parse_validate_state(
                 "top-level state must be an object",
             ),
         )
-    if canonical_path == BSD_STATE_PATH:
-        from .canonical_admission import validate_bsd_research_state
+    charter_project = next((project for project, path in CHARTER_PATHS.items() if path == canonical_path), None)
+    if charter_project is not None:
         try:
-            validate_bsd_research_state(value)
+            validate_project_research_state(value, for_project(charter_project))
         except ValueError as exc:
             return None, None, _failure("canonical_state_invalid", location, str(exc))
         validation = ValidationResult((), {"targets": 1, "sources": len(value["sources"])})

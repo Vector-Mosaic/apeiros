@@ -108,8 +108,8 @@ from .mission_owner import (
     direct_mission_reauthorization_successor,
     successor_mission_contract,
 )
-from .mission_preparation import PREPARATION_SCHEMA, PROJECT_ID as BSD_PROJECT_ID, validate_pending_mission
-from .project_preparation import BSD_STATE_PATH
+from .mission_preparation import PREPARATION_SCHEMA, validate_pending_mission
+from .project_preparation import CHARTER_PATHS
 from .workspace_paths import (
     PrincipalAttestation,
     WorkspacePaths,
@@ -831,7 +831,7 @@ def _validated_current_canonical_authority_json(
         or authority.get("binding_version") != 2
         or authority.get("source_class") != "live_canonical"
         or authority.get("canonical_state_path") != (
-            BSD_STATE_PATH if expected_project_id == BSD_PROJECT_ID else CANONICAL_STATE_REPO_PATH
+            CHARTER_PATHS.get(expected_project_id, CANONICAL_STATE_REPO_PATH)
         )
         or not isinstance(authority.get("canonical_state_sha256"), str)
         or re.fullmatch(r"[0-9a-f]{64}", authority["canonical_state_sha256"])
@@ -1245,9 +1245,9 @@ def _validated_direct_mission_genesis_seed(
         raise ValueError("direct Mission genesis Mission has the wrong closed shape")
     if mission.get("scientific_context_id") is not None:
         raise ValueError("direct Mission genesis scientific Context must be unbound")
-    if project_id == BSD_PROJECT_ID:
+    if project_id in CHARTER_PATHS:
         if not isinstance(mission.get("execution_policy"), Mapping) or mission["execution_policy"].get("schema_version") != 3:
-            raise ValueError("new BSD genesis requires an explicit model, root and helper effort")
+            raise ValueError("new project genesis requires an explicit model, root and helper effort")
     elif isinstance(mission.get("execution_policy"), Mapping) and "schema_version" in mission["execution_policy"]:
         raise ValueError("direct Mission genesis retains its unversioned model selection; v2 requires an explicit stopped transition")
     contract = successor_mission_contract(
@@ -30120,11 +30120,11 @@ class WorkspaceStore:
             raise WorkspaceIntegrityError("private preparation image requires an authorized genesis")
         if native_genesis and (preparation_database is None or revalidate_authority is None):
             raise WorkspaceIntegrityError("fresh native index requires verified direct Mission genesis")
-        if project_id == BSD_PROJECT_ID and canonical_authority.get("canonical_state_path") != BSD_STATE_PATH:
-            raise WorkspaceIntegrityError("BSD Store cannot use another project's canonical source")
-        if (project_id == BSD_PROJECT_ID and operating_mode == "inactive_foundation"
+        if project_id in CHARTER_PATHS and canonical_authority.get("canonical_state_path") != CHARTER_PATHS[project_id]:
+            raise WorkspaceIntegrityError("scientific Store cannot use another project's canonical source")
+        if (project_id in CHARTER_PATHS and operating_mode == "inactive_foundation"
                 and canonical_authority.get("schema_version") != PREPARATION_SCHEMA):
-            raise WorkspaceIntegrityError("a BSD inactive foundation requires its pending Mission binding")
+            raise WorkspaceIntegrityError("an inactive scientific foundation requires its pending Mission binding")
         paths.revalidate_physical()
         if paths.database.exists():
             raise WorkspaceAlreadyInitializedError(
@@ -38029,9 +38029,9 @@ class WorkspaceStore:
                             "selected release does not contain the exact admitted result"
                         )
 
-                    if self.project_id == BSD_PROJECT_ID:
+                    if self.project_id in CHARTER_PATHS:
                         # The authenticated release supplies the whole source charter.
-                        # Reject a target that also changes the rank question or its sources.
+                        # Reject a target that also changes the question or its sources.
                         from .canonical_admission import prepare_admitted_research_state
                         from .canonical_snapshot import load_canonical_snapshot
 
@@ -38041,10 +38041,10 @@ class WorkspaceStore:
                         )
                         if (not baseline.ok or baseline.value is None
                                 or baseline.value.raw_sha256 != source_authority["canonical_state_sha256"]):
-                            raise StaleCommandError("the bound BSD source charter is missing or differs")
+                            raise StaleCommandError("the bound project source charter is missing or differs")
                         expected_state, _, _ = prepare_admitted_research_state(baseline.value.state, decision)
                         if deep_thaw(target_canonical_snapshot.state) != expected_state:
-                            raise StaleCommandError("selected release changes the BSD charter beyond the admitted result")
+                            raise StaleCommandError("selected release changes the charter beyond the admitted result")
 
                     predecessor = ({"predecessor_cut": deep_thaw(participant_cut)}
                         if participant_cut is not None else {"predecessor_checkpoint_ref": {
@@ -47700,7 +47700,7 @@ class WorkspaceStore:
                     try:
                         validate_pending_mission(foundation_authority)
                     except (TypeError, ValueError) as exc:
-                        raise WorkspaceIntegrityError("invalid pending BSD Mission binding") from exc
+                        raise WorkspaceIntegrityError("invalid pending Mission binding") from exc
                     if (
                         canonical_payload(foundation_authority).text != authority_json
                         or self.project_id != foundation_authority["project_id"]
@@ -47712,7 +47712,7 @@ class WorkspaceStore:
                         or metadata["transition_head_digest"] is not None
                         or connection.execute("SELECT 1 FROM writer_epoch LIMIT 1").fetchone()
                     ):
-                        raise WorkspaceIntegrityError("pending BSD Mission must be an unused offline foundation")
+                        raise WorkspaceIntegrityError("pending Mission must be an unused offline foundation")
                 elif historical_schema6 or historical_schema7 or historical_schema8:
                     loads_strict_json_object(authority_json)
                 else:

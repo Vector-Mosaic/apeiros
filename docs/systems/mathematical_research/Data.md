@@ -4,13 +4,7 @@
 
 ## Navigation
 
-- [Contracts](Contracts.md) defines the meaning of every current data owner.
-- [Architecture](Architecture.md) defines authority and preservation policy.
-- [Research Workspace Architecture](Subsystems/research_workspace/Architecture.md)
-  defines the physical noncanonical Store and Evidence CAS.
-- `research_state.json` is the tracked canonical RH instance.
-- `workspace_schema.py` and `migrations/**` own the current SQLite shape and its
-  upgrade history.
+[Private operational or separate-project material omitted.]
 
 ## Data classes
 

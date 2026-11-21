@@ -1,5 +1,5 @@
 import { projectScientificInstructions } from './participant-instructions.js'
-import { BSD_PROJECT_ID, RH_PROJECT_ID, scientificProject } from './scientific-project.js'
+import { RH_PROJECT_ID, scientificProject } from './scientific-project.js'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -3698,7 +3698,7 @@ export function constructMissionGoalRequest(
     }
   }
   const roleRoot = path.join(config.repoRoot, 'systems', 'workstation_control', 'services', 'rh-mission-host', 'dist', 'agent-roles',
-    ...(config.projectId === BSD_PROJECT_ID ? ['birch_swinnerton_dyer'] : []))
+    config.projectId === RH_PROJECT_ID ? '' : scientificProject(config.projectId).completeTarget)
   const nativeAgentRoles = [
     { name: 'rh_researcher', description: `${shortName} branch researcher with shared scientific read/search access by default.`, configFile: path.join(roleRoot, 'rh_researcher.toml') },
     { name: 'rh_helper', description: `${shortName} leaf helper with shared scientific read/search access and an exact parent assignment; no descendants.`, configFile: path.join(roleRoot, 'rh_helper.toml') },
