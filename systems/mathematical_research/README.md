@@ -7,6 +7,8 @@ project](projects/birch_swinnerton_dyer/README.md) has its own target, Store
 and participant instructions. The [installed Host](../../docs/systems/workstation_control/Operations/remote-host_RH_Mission_Host.md#change-the-scientific-project-on-the-installed-host)
 can select either commissioned Mission. Each retains its own research history.
 
+[Private operational or separate-project material omitted.]
+
 Canonical documentation starts at:
 
 - `docs/systems/mathematical_research/INDEX.md`
