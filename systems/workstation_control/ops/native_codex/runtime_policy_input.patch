@@ -22,10 +22,10 @@ index 13f7dbe72bb96d4e6ac405b22f89a91ffa3d0727..0bcc371bd56532720ba122a049361966
      if !can_accept_direct_input(
 diff --git a/codex-rs/core/src/managed_input.rs b/codex-rs/core/src/managed_input.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..8bd6382e19a812c9718761e01e48e91c9ebd080e
+index 0000000000000000000000000000000000000000..200b382f9c3460376e5145f28bae2549108e41ef
 --- /dev/null
 +++ b/codex-rs/core/src/managed_input.rs
-@@ -0,0 +1,521 @@
+@@ -0,0 +1,736 @@
 +//! Attributed owner input recorded at an original canonical-history boundary.
 +//!
 +//! The Host retains the prepared locator before dispatching append. Reconciliation never
@@ -57,8 +57,10 @@ index 0000000000000000000000000000000000000000..8bd6382e19a812c9718761e01e48e91c
 +use tokio::sync::oneshot;
 +
 +use crate::session::session::Session;
++use crate::session::turn_context::TurnContext;
++use crate::state::TaskKind;
 +
-+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
++#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 +#[serde(rename_all = "snake_case")]
 +enum InputKind {
 +    RuntimePolicy,
@@ -80,10 +82,12 @@ index 0000000000000000000000000000000000000000..8bd6382e19a812c9718761e01e48e91c
 +    }
 +}
 +
-+#[derive(Clone, Deserialize, Serialize)]
++#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 +#[serde(rename_all = "camelCase", deny_unknown_fields)]
 +struct InputLocator {
 +    version: u8,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    expected_turn_id: Option<String>,
 +    #[serde(default, skip_serializing_if = "Option::is_none")]
 +    input_kind: Option<InputKind>,
 +    thread_id: String,
@@ -117,6 +121,185 @@ index 0000000000000000000000000000000000000000..8bd6382e19a812c9718761e01e48e91c
 +    Unknown(String),
 +}
 +
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct AuthorNoticeText {
++    kind: String,
++    body: String,
++    original_read: AuthorNoticeRead,
++}
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct AuthorNoticeRead {
++    tool: String,
++    #[serde(rename = "arguments")]
++    _arguments: serde_json::Map<String, Value>,
++}
++
++fn validate_author_notice(text: &str) -> Result<(), String> {
++    let value = serde_json::from_str::<AuthorNoticeText>(text)
++        .map_err(|_| "active helper input requires a stopped scientific call notice".to_string())?;
++    if value.kind != "stopped_scientific_call" || value.body.trim().is_empty() || value.original_read.tool.trim().is_empty() {
++        return Err("active helper input requires a stopped scientific call notice".to_string());
++    }
++    // The authenticated Host selects the allowable read and its actual operands.
++    Ok(())
++}
++
++/// A preparation is recoverable from its original Host locator. This turn-local
++/// ledger never starts a turn and never outlives its owning turn's authority.
++/// All transitions, rollouts scans and application share managed_input_serial.
++#[derive(Default)]
++struct ActiveAuthorNotices(std::sync::Mutex<Vec<AuthorNotice>>);
++
++#[derive(Clone)]
++struct AuthorNotice {
++    locator: InputLocator,
++    text: String,
++    state: NoticeState,
++}
++
++#[derive(Clone, Copy, Eq, PartialEq)]
++enum NoticeState { Prepared, Queued, Applied }
++
++impl ActiveAuthorNotices {
++    fn get(&self, delivery: &str) -> Option<AuthorNotice> {
++        self.0.lock().expect("author notices poisoned").iter()
++            .find(|notice| notice.locator.delivery_id == delivery).cloned()
++    }
++
++    fn insert(&self, notice: AuthorNotice) {
++        self.0.lock().expect("author notices poisoned").push(notice);
++    }
++
++    fn set(&self, locator: &InputLocator, state: NoticeState) {
++        let mut notices = self.0.lock().expect("author notices poisoned");
++        let notice = notices.iter_mut().find(|n| n.locator == *locator)
++            .expect("original author notice preparation");
++        notice.state = state;
++    }
++
++    fn pending(&self) -> Vec<AuthorNotice> {
++        self.0.lock().expect("author notices poisoned").iter()
++            .filter(|n| n.state == NoticeState::Queued).cloned().collect()
++    }
++}
++
++const HELPER_TURN_UNAVAILABLE: &str = "managed author notice requires its active unheld regular helper turn";
++
++impl Session {
++    async fn author_turn(&self, expected: &str) -> Option<Arc<TurnContext>> {
++        let active = self.active_turn.lock().await;
++        let task = active.as_ref().filter(|turn| turn.finishing.is_none())?.task.as_ref()?;
++        (task.kind == TaskKind::Regular && task.turn_context.sub_id == expected
++            && !task.cancellation_token.is_cancelled()).then(|| Arc::clone(&task.turn_context))
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    pub(crate) async fn active_managed_input(self: &Arc<Self>, execution: &str, custody: &str, delivery: &str,
++        turn: &str, action: &str, text: &str, value: Option<Value>, cursor: Option<Value>, limit: usize)
++        -> Result<Value, String> {
++        validate_nonempty(delivery, "deliveryId")?;
++        validate_author_notice(text)?;
++        validate_nonempty(turn, "expectedTurnId")?;
++        if !matches!(action, "prepare" | "append" | "read" | "reconcile") || limit == 0
++            || (action == "prepare") != value.is_none() || (action == "prepare" || action == "append") && cursor.is_some() {
++            return Err("invalid active author notice operands".to_string());
++        }
++        let serial = Arc::clone(&self.managed_input_serial).lock_owned().await;
++        let locator = value.map(|v| self.validate_managed_input_locator(execution, custody, delivery, v, text, None, Some(turn))).transpose()?;
++        let original_custody = locator.as_ref().map(|loc| loc.custody_id.clone());
++        let original = original_custody.as_deref().unwrap_or(custody);
++        let (held, original_closed) = self.managed_participant.author_notice_custody(execution, custody, original)?;
++        let current = self.author_turn(turn).await;
++        if action == "prepare" {
++            let current = current.filter(|_| !held).ok_or_else(|| HELPER_TURN_UNAVAILABLE.to_string())?;
++            let notices = current.extension_data.get_or_init(ActiveAuthorNotices::default);
++            if let Some(notice) = notices.get(delivery) {
++                if notice.text != text { return Err("active author notice changed its original text".to_string()); }
++                return Ok(json!({ "state": "prepared", "locator": notice.locator }));
++            }
++            let response = self.prepare_managed_locator(execution, custody, delivery, text, None, Some(turn)).await?;
++            let locator = serde_json::from_value(response["locator"].clone()).map_err(|err| err.to_string())?;
++            notices.insert(AuthorNotice { locator, text: text.to_owned(), state: NoticeState::Prepared });
++            return Ok(response);
++        }
++        let locator = locator.expect("validated original author notice locator");
++        let notices = current.as_ref().and_then(|ctx| ctx.extension_data.get::<ActiveAuthorNotices>());
++        let retained = notices.as_ref().and_then(|list| list.get(delivery));
++        if let Some(notice) = &retained
++            && (notice.locator != locator || notice.text != text) {
++            return Err("active author notice conflicts with its original preparation".to_string());
++        }
++        if action == "append" && custody == original && !held
++            && retained.as_ref().is_some_and(|notice| notice.state == NoticeState::Prepared) {
++            notices.as_ref().expect("retained original turn").set(&locator, NoticeState::Queued);
++            return Ok(queued_notice_response(&locator));
++        }
++        let pending = retained.as_ref().is_some_and(|notice| notice.state == NoticeState::Queued);
++        if pending && action == "reconcile" && custody == original && held
++            && let Ok(owner) = self.managed_participant.admit_input_owner(execution) {
++            // A standing family hold may outlast the current sampling request.
++            // Finish only the exact already-queued original; this creates no turn.
++            let session = Arc::clone(self);
++            let text = text.to_owned();
++            let notices = notices.expect("queued original turn");
++            return tokio::spawn(async move {
++                let (_owner, _serial) = (owner, serial);
++                let result = session.append_managed_input_inner(&locator, &text).await?;
++                if result["contextApplied"] == true { notices.set(&locator, NoticeState::Applied); }
++                Ok(result)
++            }).await.map_err(|err| format!("original author notice write requires reconciliation: {err}"))?;
++        }
++        let scan = self.managed_input_scan(&locator, text, cursor, limit).await?;
++        if pending && matches!(&scan, InputScan::Absent) { return Ok(queued_notice_response(&locator)); }
++        let applied = if let InputScan::Found { envelope, .. } = &scan {
++            Some(self.managed_input_is_in_model(envelope).await?)
++        } else { None };
++        // With the serial lock held, an expired regular turn can never consume
++        // its pending entry again. A different Session needs independent proof
++        // of the original physical closure to make an absence definitive.
++        let absent = matches!(scan, InputScan::Absent) && (original_closed || (original == custody && current.is_none()));
++        let mut result = scan_response(&locator, scan);
++        result["originalAppendAbsent"] = json!(absent);
++        result["contextApplied"] = json!(applied);
++        Ok(result)
++    }
++
++    pub(crate) async fn apply_active_author_notices(self: &Arc<Self>, turn: &Arc<TurnContext>) {
++        let Some(notices) = turn.extension_data.get::<ActiveAuthorNotices>() else { return };
++        if notices.pending().is_empty() { return; }
++        // Keep any admitted canonical write alive if the caller is interrupted
++        // after submission. A reconciling reader waits for the same serializer.
++        let session = Arc::clone(self);
++        let turn = Arc::clone(turn);
++        let submitted = tokio::spawn(async move {
++            let _serial = session.managed_input_serial.lock().await;
++            let Some(current) = session.author_turn(&turn.sub_id).await else { return };
++            if !Arc::ptr_eq(&current.extension_data, &turn.extension_data) { return; }
++            for notice in notices.pending() {
++                let loc = &notice.locator;
++                if !matches!(session.managed_participant.author_notice_custody(&loc.execution_id, &loc.custody_id, &loc.custody_id), Ok((false, _))) {
++                    continue;
++                }
++                if let Ok(result) = session.append_managed_input_inner(loc, &notice.text).await
++                    && result["contextApplied"] == true {
++                    notices.set(loc, NoticeState::Applied);
++                }
++            }
++        });
++        let _ = submitted.await;
++    }
++}
++
++fn queued_notice_response(locator: &InputLocator) -> Value {
++    let mut result = scan_response(locator, InputScan::Absent);
++    result["state"] = json!("queued");
++    result["originalAppendAbsent"] = json!(false);
++    result
++}
++
 +impl Session {
 +    pub(crate) async fn prepare_managed_input(
 +        self: &Arc<Self>,
@@ -132,6 +315,11 @@ index 0000000000000000000000000000000000000000..8bd6382e19a812c9718761e01e48e91c
 +        self.validate_managed_input_custody(execution_id, custody_id)?;
 +        let _owner = self.managed_participant.admit_input_owner(execution_id)?;
 +        let _serial = self.managed_input_serial.lock().await;
++        self.prepare_managed_locator(execution_id, custody_id, delivery_id, text, input_kind, None).await
++    }
++
++    async fn prepare_managed_locator(&self, execution_id: &str, custody_id: &str, delivery_id: &str,
++        text: &str, input_kind: Option<InputKind>, turn_id: Option<&str>) -> Result<Value, String> {
 +        let (path, position) = self.managed_input_source().await?;
 +        let native_item_id = if input_kind == Some(InputKind::RuntimePolicy) {
 +            uuid::Uuid::new_v4().to_string()
@@ -143,6 +331,7 @@ index 0000000000000000000000000000000000000000..8bd6382e19a812c9718761e01e48e91c
 +        };
 +        let locator = InputLocator {
 +            version: 1,
++            expected_turn_id: turn_id.map(str::to_owned),
 +            input_kind,
 +            thread_id: self.thread_id.to_string(),
 +            execution_id: execution_id.to_string(),
@@ -170,7 +359,7 @@ index 0000000000000000000000000000000000000000..8bd6382e19a812c9718761e01e48e91c
 +        input_kind: Option<&str>,
 +    ) -> Result<Value, String> {
 +        let locator = self.validate_managed_input_locator(
-+            execution_id, custody_id, delivery_id, locator, text, input_kind,
++            execution_id, custody_id, delivery_id, locator, text, input_kind, None,
 +        )?;
 +        if locator.custody_id != custody_id {
 +            return Err("input append requires its original native custody".to_string());
@@ -207,40 +396,40 @@ index 0000000000000000000000000000000000000000..8bd6382e19a812c9718761e01e48e91c
 +            return Err("input read limit must be positive".to_string());
 +        }
 +        let locator = self.validate_managed_input_locator(
-+            execution_id, custody_id, delivery_id, locator, text, input_kind,
++            execution_id, custody_id, delivery_id, locator, text, input_kind, None,
 +        )?;
 +        let _owner = if reconcile {
 +            Some(self.managed_participant.admit_input_owner(execution_id)?)
 +        } else { None };
 +        let _serial = self.managed_input_serial.lock().await;
++        let scan = self.managed_input_scan(&locator, text, cursor, limit).await?;
++        let context_applied = if let InputScan::Found { envelope, .. } = &scan {
++            if reconcile { self.record_managed_input_for_model(envelope).await?; }
++            Some(self.managed_input_is_in_model(envelope).await?)
++        } else { None };
++        let original_append_absent = matches!(&scan, InputScan::Absent) && locator.custody_id == custody_id;
++        let mut response = scan_response(&locator, scan);
++        response["originalAppendAbsent"] = json!(original_append_absent);
++        response["contextApplied"] = json!(context_applied);
++        Ok(response)
++    }
++
++    async fn managed_input_scan(&self, locator: &InputLocator, text: &str, cursor: Option<Value>, limit: usize)
++        -> Result<InputScan, String> {
 +        let (path, end) = self.managed_input_source().await?;
-+        validate_source(&locator, &path, &end)?;
++        validate_source(locator, &path, &end)?;
 +        let mut cursor = match cursor {
 +            Some(value) => serde_json::from_value::<InputCursor>(value)
 +                .map_err(|err| format!("invalid managed input cursor: {err}"))?,
-+            None => initial_cursor(&locator, &end)?,
++            None => initial_cursor(locator, &end)?,
 +        };
-+        validate_cursor(&locator, &cursor, &end)?;
++        validate_cursor(locator, &cursor, &end)?;
 +        // Another exact append can finish between paginated reads. Continue from
 +        // the already examined boundary, but absence must reach the current
 +        // canonical endpoint observed under this same append-serialization lock.
 +        cursor.end_byte_offset = end.byte_offset;
 +        cursor.end_ordinal = paginated_ordinal(&end)?;
-+        let scan = scan_input_page(&path, &locator, text, cursor, limit).await?;
-+        let context_applied = if let InputScan::Found { envelope, .. } = &scan {
-+            if reconcile {
-+                self.record_managed_input_for_model(envelope).await?;
-+            }
-+            Some(self.managed_input_is_in_model(envelope).await?)
-+        } else {
-+            None
-+        };
-+        let original_append_absent = matches!(&scan, InputScan::Absent)
-+            && locator.custody_id == custody_id;
-+        let mut response = scan_response(&locator, scan);
-+        response["originalAppendAbsent"] = json!(original_append_absent);
-+        response["contextApplied"] = json!(context_applied);
-+        Ok(response)
++        scan_input_page(&path, locator, text, cursor, limit).await
 +    }
 +
 +    fn validate_managed_input_custody(
@@ -261,6 +450,7 @@ index 0000000000000000000000000000000000000000..8bd6382e19a812c9718761e01e48e91c
 +        value: Value,
 +        text: &str,
 +        input_kind: Option<&str>,
++        expected_turn_id: Option<&str>,
 +    ) -> Result<InputLocator, String> {
 +        let input_kind = parse_input_kind(input_kind)?;
 +        self.validate_managed_input_custody(execution_id, custody_id)?;
@@ -269,6 +459,7 @@ index 0000000000000000000000000000000000000000..8bd6382e19a812c9718761e01e48e91c
 +        let locator: InputLocator = serde_json::from_value(value)
 +            .map_err(|err| format!("invalid managed input locator: {err}"))?;
 +        if locator.version != 1
++            || locator.expected_turn_id.as_deref() != expected_turn_id
 +            || locator.input_kind != input_kind
 +            || locator.thread_id != self.thread_id.to_string()
 +            || locator.execution_id != execution_id
@@ -372,6 +563,7 @@ index 0000000000000000000000000000000000000000..8bd6382e19a812c9718761e01e48e91c
 +                    custody_id: locator.custody_id.clone(),
 +                    delivery_id: locator.delivery_id.clone(),
 +                    native_item_id: locator.native_item_id.clone(),
++                    expected_turn_id: locator.expected_turn_id.clone(),
 +                    input_kind: locator.input_kind.map(|kind| kind.as_str().to_string()),
 +                }),
 +                ..Default::default()
@@ -500,6 +692,7 @@ index 0000000000000000000000000000000000000000..8bd6382e19a812c9718761e01e48e91c
 +                && binding.custody_id == locator.custody_id
 +                && binding.delivery_id == locator.delivery_id
 +                && binding.native_item_id == locator.native_item_id
++                && binding.expected_turn_id == locator.expected_turn_id
 +                && binding.input_kind.as_deref() == locator.input_kind.map(InputKind::as_str);
 +            let exact_text = matches!(&envelope.item, ResponseItem::Message { id: Some(id), role, content, .. }
 +                if id == &ResponseItemId::with_suffix("msg", &locator.native_item_id)
@@ -546,6 +739,28 @@ index 0000000000000000000000000000000000000000..8bd6382e19a812c9718761e01e48e91c
 +        }
 +    }
 +    response
++}
++
++
++#[cfg(test)]
++mod active_notice_tests {
++    use super::*;
++
++    #[test]
++    fn active_author_message_requires_a_plain_stopped_call_and_read_object() {
++        let notice = json!({"kind":"stopped_scientific_call","body":"Review the saved calculation.",
++            "original_read":{"tool":"rh_mission_page","arguments":{"handle":"fixture","offset":0}}});
++        assert!(validate_author_notice(&notice.to_string()).is_ok());
++        for value in [
++            json!("ordinary input"), json!({"kind":"runtime_policy","body":"text","original_read":notice["original_read"]}),
++            json!({"kind":"stopped_scientific_call","body":" ","original_read":notice["original_read"]}),
++            json!({"kind":"stopped_scientific_call","body":"text","original_read":{"tool":"","arguments":{}}}),
++            json!({"kind":"stopped_scientific_call","body":"text","original_read":{"tool":"read","arguments":[]}}),
++            json!({"kind":"stopped_scientific_call","body":"text","original_read":notice["original_read"],"role":"developer"}),
++        ] {
++            assert!(validate_author_notice(&value.to_string()).is_err());
++        }
++    }
 +}
 diff --git a/codex-rs/core/src/session/inject.rs b/codex-rs/core/src/session/inject.rs
 index 0d2fed11db745623319b9bf5edc0faab3170ce6c..4ee57f657e9f6836780d8fb6639afcac7746454d 100644
@@ -650,10 +865,10 @@ index 0d2fed11db745623319b9bf5edc0faab3170ce6c..4ee57f657e9f6836780d8fb6639afcac
          &self,
          mut envelope: ResponseItemEnvelope,
 diff --git a/codex-rs/history/src/lib.rs b/codex-rs/history/src/lib.rs
-index 28ad371cde7737e9b5a924d4b2da4dfdde9e10e9..d5520ed2062789b12fa90b1a0a855d1831b4b730 100644
+index 28ad371cde7737e9b5a924d4b2da4dfdde9e10e9..614238a10b3b31010aba8a626b5b47529b6912e2 100644
 --- a/codex-rs/history/src/lib.rs
 +++ b/codex-rs/history/src/lib.rs
-@@ -158,6 +158,21 @@ pub struct CodexHarnessMetadata {
+@@ -158,6 +158,23 @@
      /// Sender context captured by the host when this task message was accepted.
      #[serde(default, skip_serializing_if = "Option::is_none")]
      pub sender_user_messages: Option<Box<SenderUserMessages>>,
@@ -670,6 +885,8 @@ index 28ad371cde7737e9b5a924d4b2da4dfdde9e10e9..d5520ed2062789b12fa90b1a0a855d18
 +    pub custody_id: String,
 +    pub delivery_id: String,
 +    pub native_item_id: String,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub expected_turn_id: Option<String>,
 +    #[serde(default, skip_serializing_if = "Option::is_none")]
 +    pub input_kind: Option<String>,
  }
@@ -911,3 +1128,103 @@ index ac0089b1661d70506c8393d0728e81df924dd073..dfea05b219a0137aea00d0be2117a0b8
      /// Flushes pending items and closes the live thread writer.
      /// Stores with opt-in disposable preparations may discard an unactivated preparation.
      fn shutdown_thread(&self, thread_id: ThreadId) -> ThreadStoreFuture<'_, ()>;
+diff --git a/codex-rs/core/src/managed_participant.rs b/codex-rs/core/src/managed_participant.rs
+index 1e83425523686e1b7e0989738b87b4ad41e7c6ad..bfe8d120803ee67b8bd91c41f5b982d6cc4a91b5 100644
+--- a/codex-rs/core/src/managed_participant.rs
++++ b/codex-rs/core/src/managed_participant.rs
+@@ -735,6 +735,21 @@
+             return Err("original native helper Session custody is closed or retiring".to_string());
+         }
+         Ok(())
++    }
++
++    /// Observe the original helper's current native custody without changing family admission.
++    /// A recorded physical closure, even after a reopen, fences all writers of that incarnation.
++    pub(crate) fn author_notice_custody(&self, execution_id: &str, custody_id: &str, original: &str) -> Result<(bool, bool), String> {
++        let family = self.inner.state.lock().expect("managed participant lock poisoned");
++        self.ensure_member_live(&family)?;
++        let member = family.member(&self.thread_id, self.incarnation);
++        if member.parent_thread_id.is_none() || member.state.execution_id.as_deref() != Some(execution_id)
++            || member.state.custody_id.as_deref() != Some(custody_id) {
++            return Err("managed author notice requires its original helper execution".to_string());
++        }
++        let original_closed = family.helper_retirements.values().any(|receipt| receipt.closed
++            && receipt.thread_id == self.thread_id && receipt.custody_id == original);
++        Ok((member.state.held, original_closed))
+     }
+ 
+     pub fn native_thread_id(&self) -> &str {
+@@ -1587,6 +1602,10 @@
+             .member("leaf".to_string(), Some("child".to_string()))
+             .unwrap();
+         let child_custody = child.control("execution", "read").unwrap().custody_id;
++        assert!(root.author_notice_custody("execution", &child_custody, &child_custody).is_err());
++        assert!(child.author_notice_custody("other-execution", &child_custody, &child_custody).is_err());
++        assert!(child.author_notice_custody("execution", "wrong-live-custody", &child_custody).is_err());
++        assert_eq!(child.author_notice_custody("execution", &child_custody, &child_custody), Ok((true, false)));
+         let leaf_custody = leaf.control("execution", "read").unwrap().custody_id;
+         let generation = root.control("execution", "read").unwrap().helper_generation;
+         assert!(
+diff --git a/codex-rs/core/src/codex_thread.rs b/codex-rs/core/src/codex_thread.rs
+index 8505ab91c01ec8dbde00e2091823f2fa84c9e621..d7c73341344289157b16737a5f58d264b5d3e29f 100644
+--- a/codex-rs/core/src/codex_thread.rs
++++ b/codex-rs/core/src/codex_thread.rs
+@@ -876,8 +876,15 @@
+     pub async fn managed_participant_input(
+         &self, execution_id: &str, custody_id: &str, delivery_id: &str,
+         action: &str, text: &str, input_kind: Option<&str>, locator: Option<serde_json::Value>,
+-        cursor: Option<serde_json::Value>, limit: Option<usize>,
++        cursor: Option<serde_json::Value>, limit: Option<usize>, expected_turn_id: Option<&str>,
+     ) -> Result<serde_json::Value, String> {
++        if let Some(turn_id) = expected_turn_id {
++            if input_kind.is_some() {
++                return Err("active helper author notices require user-level input".to_string());
++            }
++            return self.session.active_managed_input(execution_id, custody_id, delivery_id, turn_id,
++                action, text, locator, cursor, limit.unwrap_or(64)).await;
++        }
+         match action {
+             "prepare" if locator.is_none() && cursor.is_none() => {
+                 self.session.prepare_managed_input(execution_id, custody_id, delivery_id, text, input_kind).await
+diff --git a/codex-rs/core/src/session/turn.rs b/codex-rs/core/src/session/turn.rs
+index be2b9ed9f793ab38c24e2f43139c5789953665a7..f78ff48648942b8c8ed982b153fedfbcb4abb725 100644
+--- a/codex-rs/core/src/session/turn.rs
++++ b/codex-rs/core/src/session/turn.rs
+@@ -1939,6 +1939,9 @@
+                     CodexErr::Fatal(reason)
+                 }
+             })?;
++        // Input to an already-running helper belongs to this sampling boundary.
++        // Previous inference and compaction are finished; the new prompt is still unbuilt.
++        sess.apply_active_author_notices(&turn_context).await;
+         let history = sess.clone_history().await;
+         let input_item_count = history.raw_items().len();
+         let sampling_step_context = Arc::new(StepContext {
+diff --git a/codex-rs/app-server/src/request_processors/thread_processor.rs b/codex-rs/app-server/src/request_processors/thread_processor.rs
+index d01062a781b0143de3750475518d40a8a59ff774..90554cdb3150d0362447e0d3f4d87df828adff47 100644
+--- a/codex-rs/app-server/src/request_processors/thread_processor.rs
++++ b/codex-rs/app-server/src/request_processors/thread_processor.rs
+@@ -943,7 +943,7 @@
+         let value = thread.managed_participant_input(
+             &params.execution_id, &params.custody_id, &params.delivery_id,
+             &params.action, &params.text, params.input_kind.as_ref().map(|kind| kind.as_str()),
+-            params.locator, params.cursor, params.limit,
++            params.locator, params.cursor, params.limit, params.expected_turn_id.as_deref(),
+         ).await.map_err(invalid_request)?;
+         let response: ThreadManagedInputResponse = serde_json::from_value(value)
+             .map_err(|err| internal_error(format!("managed input response: {err}")))?;
+diff --git a/codex-rs/app-server-protocol/src/protocol/v2/thread.rs b/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
+index 2e6adcbc9ef67f715c6cf9b314355b6284874a18..9a6a20c73c2983d556ae4ad903a25cd826ce01e1 100644
+--- a/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
++++ b/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
+@@ -1398,6 +1398,10 @@
+ #[ts(export_to = "v2/")]
+ pub struct ThreadManagedInputParams {
+     pub thread_id: String,
++    /// Queue this user notice for a currently running managed helper's exact regular turn.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    #[ts(optional = nullable)]
++    pub expected_turn_id: Option<String>,
+     pub execution_id: String,
+     pub custody_id: String,
+     pub delivery_id: String,

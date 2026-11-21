@@ -5,7 +5,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { ParticipantCommunications, type ParticipantCaller, type ParticipantCommunicationOwners,
+import { ParticipantCommunications, type ParticipantActiveHelperTurn, type ParticipantCaller, type ParticipantCommunicationOwners,
   type ParticipantCommunication, type ParticipantDeliveryTarget, type ParticipantInputOutcome,
   participantCommunicationUsage, participantDigest, participantEffectiveInputOutcome } from './participant-communications.js'
 import type { ParticipantRecoveryReference } from './participant-state.js'
@@ -23,7 +23,7 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
   let current: ParticipantDeliveryTarget = { participantId: 'role1-before', executionId: 'before-execution', nativeThreadId: 'before-thread', acceptsInput: true }
   let outcome: ParticipantInputOutcome = { state: 'accepted', nativeTurnId: 'turn' }
   let reconciliation: ParticipantInputOutcome = { state: 'uncertain', reason: 'original_input_unavailable' }
-  const calls: Array<{ recipient: ParticipantDeliveryTarget; deliveryId: string; text: string; requireHeld?: true }> = []
+  const calls: Array<{ recipient: ParticipantDeliveryTarget; deliveryId: string; text: string; requireHeld?: true; activeHelperTurn?: ParticipantActiveHelperTurn }> = []
   let denied = false
   let reconciles = 0
   const owners: ParticipantCommunicationOwners = {
@@ -105,6 +105,117 @@ test('an exact held author reconciles its original uncertain append without star
   for (let i = 0; i < 3; i++) await restarted.deliverStoppedScientificCalls(recipient)
   assert.deepEqual(locators, [{ exact: 'native-locator' }, { exact: 'native-locator' }])
   assert.equal(presentations, 1)
+})
+
+test('reopened helper canonical opportunity selects only that author and keeps the original notice identity', async t => {
+  const f = await fixture(t)
+  const helper = { participantId: 'researcher', executionId: 'research-exec', nativeThreadId: 'original-helper' }
+  const turn = { turnId: 'working-helper-turn', custodyId: 'reopened-helper-custody' }
+  const add = (id: string) => f.instance.queueStoppedScientificCall({ recipient: helper, operationId: id, body: 'Review the original submission.',
+    references: [{ tool: 'rh_mission_organization', arguments: { operation: 'original_operation', input: { operation_id: id } } }] })
+  await add('first-submission')
+  await add('second-submission')
+  f.setOutcome({ state: 'unavailable', reason: 'helper_already_closed' })
+  await f.instance.deliverStoppedScientificCalls(helper)
+  const held = f.calls.slice()
+  assert.equal(held.length, 2)
+  assert.ok(held.every(attempt => attempt.requireHeld && attempt.activeHelperTurn === undefined))
+  const resumed = new ParticipantCommunications(f.directory, f.owners)
+  assert.equal(await resumed.hasPendingStoppedScientificCalls(helper), true)
+  for (const actor of [{ ...helper, nativeThreadId: 'root' }, { ...helper, nativeThreadId: 'other-helper' }, { ...helper, executionId: 'successor' }]) {
+    assert.equal(await resumed.hasPendingStoppedScientificCalls(actor), false)
+    await resumed.deliverStoppedScientificCalls(actor, turn)
+  }
+  assert.equal(f.calls.length, 2)
+  f.setOutcome({ state: 'accepted' })
+  await resumed.deliverStoppedScientificCalls(helper, turn)
+  const active = f.calls.slice(held.length)
+  assert.deepEqual(active.map(c => c.deliveryId).sort(), held.map(c => c.deliveryId).sort())
+  for (const attempt of active) {
+    assert.equal(attempt.requireHeld, undefined)
+    assert.deepEqual(attempt.activeHelperTurn, turn)
+    assert.equal(attempt.text, held.find(old => old.deliveryId === attempt.deliveryId)!.text)
+    assert.deepEqual(attempt.recipient, { ...helper, acceptsInput: true })
+  }
+  const again = new ParticipantCommunications(f.directory, f.owners)
+  assert.equal(await again.hasPendingStoppedScientificCalls(helper), false)
+  await again.deliverStoppedScientificCalls(helper, turn)
+  assert.equal(f.calls.length, 4)
+})
+
+test('an unresolved helper queue reconciles the original turn and custody across a later reopen', async t => {
+  const f = await fixture(t)
+  const helper = { participantId: 'p', executionId: 'execution', nativeThreadId: 'helper' }
+  const first = { turnId: 'first', custodyId: 'c1' }
+  const later = { turnId: 'later', custodyId: 'c2' }
+  const locator = { custodyId: first.custodyId, expectedTurnId: first.turnId }
+  let submissions = 0
+  let confirmations = 0
+  const owners: ParticipantCommunicationOwners = { ...f.owners,
+    present: async (recipient, input, retainPrepared) => {
+      assert.equal(recipient.nativeThreadId, helper.nativeThreadId)
+      assert.deepEqual(input.activeHelperTurn, first)
+      await retainPrepared(locator)
+      submissions++
+      return { state: 'uncertain', reason: 'native_queue_has_not_confirmed_context_application' }
+    },
+    reconcile: async (recipient, _id, prepared, original) => {
+      assert.equal(recipient.nativeThreadId, helper.nativeThreadId)
+      assert.deepEqual(original, first)
+      assert.deepEqual(prepared?.locator, locator)
+      confirmations++
+      return { state: confirmations === 1 ? 'uncertain' : 'accepted' }
+    } }
+  await f.instance.queueStoppedScientificCall({ recipient: helper, operationId: 'reopen-test', body: 'Review original submission.',
+    references: [{ tool: 'rh_mission_page', arguments: { handle: 'private-author-handle', offset: 0 } }] })
+  const owner = new ParticipantCommunications(f.directory, owners)
+  await owner.deliverStoppedScientificCalls(helper, first)
+  const restored = new ParticipantCommunications(f.directory, owners)
+  await restored.reconcileExecutionDeliveries('different-execution')
+  assert.equal(confirmations, 0)
+  await restored.reconcileExecutionDeliveries(helper.executionId)
+  assert.equal(await restored.hasPendingStoppedScientificCalls(helper), true)
+  await restored.deliverStoppedScientificCalls(helper, later)
+  assert.equal(await restored.hasPendingStoppedScientificCalls(helper), false)
+  assert.equal(submissions, 1)
+  assert.equal(confirmations, 2)
+})
+
+test('parking reconciles only the original active-helper attempt and leaves an expired notice pending for actual resume', async t => {
+  const f = await fixture(t)
+  const author = { participantId: 'p', executionId: 'exec', nativeThreadId: 'helper' }
+  const original = { turnId: 'earlier', custodyId: 'original-custody' }
+  const attempted: string[] = []
+  let reconciles = 0
+  const owners: ParticipantCommunicationOwners = { ...f.owners,
+    present: async (recipient, input) => {
+      assert.equal(recipient.nativeThreadId, author.nativeThreadId)
+      attempted.push(input.deliveryId)
+      return { state: input.activeHelperTurn ? 'uncertain' : 'accepted' }
+    },
+    reconcile: async (recipient, id, prepared, opportunity) => {
+      assert.equal(id, attempted[0])
+      assert.equal(recipient.nativeThreadId, author.nativeThreadId)
+      assert.equal(prepared, undefined)
+      assert.deepEqual(opportunity, original)
+      reconciles++
+      return { state: 'unavailable', reason: 'confirmed_expired_before_application' }
+    } }
+  const owner = new ParticipantCommunications(f.directory, owners)
+  await owner.queueStoppedScientificCall({ recipient: author, operationId: 'expired', body: 'Check the original.',
+    references: [{ tool: 'rh_mission_page', arguments: { handle: 'author-only', offset: 0 } }] })
+  await owner.reconcileExecutionDeliveries(author.executionId)
+  assert.equal(reconciles, 0)
+  await owner.deliverStoppedScientificCalls(author, original)
+  const restored = new ParticipantCommunications(f.directory, owners)
+  await restored.reconcileExecutionDeliveries(author.executionId)
+  await restored.reconcileExecutionDeliveries(author.executionId)
+  assert.equal(reconciles, 1)
+  assert.equal(attempted.length, 1)
+  assert.equal(await restored.hasPendingStoppedScientificCalls(author), true)
+  await restored.deliverStoppedScientificCalls(author)
+  assert.deepEqual(attempted, [attempted[0], attempted[0]])
+  assert.equal(await restored.hasPendingStoppedScientificCalls(author), false)
 })
 
 test('A1 attention follows live exact stages through native unavailability, restart and Role1 succession', async t => {

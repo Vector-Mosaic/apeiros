@@ -12,6 +12,8 @@ export interface ParticipantCaller {
   nativeThreadId: string
 }
 
+export type ParticipantActiveHelperTurn = Readonly<{ turnId: string; custodyId: string }>
+
 export type ParticipantTarget = { kind: 'participant' | 'responsibility'; id: string }
 /** Only a responsibility holder's execution can receive responsibility-addressed input.
  * An assignment still receives its own participant-addressed correspondence. */
@@ -51,11 +53,12 @@ export interface ParticipantCommunicationOwners {
   authorize(caller: ParticipantCaller, target: ParticipantTarget, effect: 'communicate' | 'inspect' | 'attention'): Promise<void>
   /** Resolves continuing responsibility afresh; exact participants are never aliased to successors. */
   resolve(target: ParticipantTarget): Promise<ParticipantDeliveryTarget | null>
-  present(target: ParticipantDeliveryTarget, input: { deliveryId: string; text: string; requireHeld?: true },
+  present(target: ParticipantDeliveryTarget, input: { deliveryId: string; text: string; requireHeld?: true; activeHelperTurn?: ParticipantActiveHelperTurn },
     retainPrepared: (locator: Record<string, unknown>) => Promise<void>): Promise<ParticipantInputOutcome>
   /** Original evidence establishes accepted input or a known pre-admission rejection.
    * Missing evidence stays uncertain and never permits replay. */
-  reconcile(target: ParticipantDeliveryTarget, deliveryId: string, prepared?: ParticipantPreparedInput): Promise<ParticipantInputOutcome>
+  reconcile(target: ParticipantDeliveryTarget, deliveryId: string, prepared?: ParticipantPreparedInput,
+    originalActiveHelperTurn?: ParticipantActiveHelperTurn): Promise<ParticipantInputOutcome>
 }
 
 export function participantCanonical(value: unknown): string {
@@ -204,6 +207,8 @@ export interface ParticipantCommunication {
     /** Preserve the actual rendering even if later attention notes change. */
     presentation?: string
     native_prepared?: Record<string, unknown>
+    /** The exact organic helper opportunity under which the original input was submitted. */
+    active_helper_turn?: ParticipantActiveHelperTurn
     outcome: ParticipantInputOutcome
     /** Original outcome remains intact; only a validated negative PREPARE resolves this attempt. */
     reconciliation?: ParticipantPreparationReconciliation
@@ -234,6 +239,10 @@ function assertMessage(value: ParticipantCommunication, id: string): void {
     }
   }
   for (const delivery of value.deliveries) {
+    if (delivery.active_helper_turn !== undefined) {
+      if (!value.held_author) throw new Error('participant_communication_active_helper_attempt_invalid')
+      exactHelperTurn(delivery.active_helper_turn)
+    }
     if (delivery.native_prepared !== undefined && (typeof delivery.presentation !== 'string'
       || delivery.native_prepared === null || typeof delivery.native_prepared !== 'object' || Array.isArray(delivery.native_prepared))) {
       throw new Error('participant_communication_prepared_input_invalid')
@@ -262,6 +271,16 @@ function exactRecipient(value: ParticipantCaller): ParticipantCaller {
   const keys = ['participantId', 'executionId', 'nativeThreadId']
   exactKeys(caller, keys, keys)
   return { participantId: text(caller.participantId), executionId: text(caller.executionId), nativeThreadId: text(caller.nativeThreadId) }
+}
+
+function exactHelperTurn(value: ParticipantActiveHelperTurn): ParticipantActiveHelperTurn {
+  const turn = record(value)
+  exactKeys(turn, ['turnId', 'custodyId'], ['turnId', 'custodyId'])
+  return { turnId: text(turn.turnId), custodyId: text(turn.custodyId) }
+}
+
+function stoppedAuthorKey(author: ParticipantCaller): string {
+  return `held-author:${participantDigest(author)}`
 }
 
 function assertStoppedCallReference(references: unknown[]): void {
@@ -327,6 +346,8 @@ class CommunicationIndex {
   private readonly groups = new Map<string, Map<string, number>>()
   private nextOrder = 0
 
+  has(key: string): boolean { return this.groups.has(key) }
+
   update(key: string, id: string, include: boolean): void {
     let entries = this.groups.get(key)
     if (include) {
@@ -380,9 +401,13 @@ export class ParticipantCommunications {
     const carry = handling?.carry_forward !== false && (handling?.carry_forward === true || message.attention === 'next_input')
     const latest = message.deliveries.at(-1)
     if (message.held_author) {
-      // Only this author's held before-release hook may reconcile or present it.
-      this.pendingByTarget.update(`held-author:${participantDigest(message.held_author)}`, message.message_id,
+      // Ordinary organizational mail opportunities never present a stopped call.
+      this.pendingByTarget.update(stoppedAuthorKey(message.held_author), message.message_id,
         !latest || participantEffectiveInputOutcome(latest).state !== 'accepted')
+      // The original active queue must also be checked during park, before
+      // closing its native custody. This index never schedules a presentation.
+      this.uncertainByExecution.update(message.held_author.executionId, message.message_id,
+        latest?.active_helper_turn !== undefined && participantEffectiveInputOutcome(latest).state === 'uncertain')
       return
     }
     const uncertain = new Set(message.deliveries.filter(delivery => participantEffectiveInputOutcome(delivery).state === 'uncertain')
@@ -501,12 +526,19 @@ export class ParticipantCommunications {
       body: input.body, references: structuredClone(input.references) }, 'normal')
   }
 
-  /** The Host supplies the exact current member while its family is held for actual release. */
-  async deliverStoppedScientificCalls(recipient: ParticipantCaller): Promise<void> {
+  /** Presence only. No native input or message-body read is needed on a warm index. */
+  async hasPendingStoppedScientificCalls(recipient: ParticipantCaller): Promise<boolean> {
+    const key = stoppedAuthorKey(exactRecipient(recipient))
+    return this.serial(async () => this.pendingByTarget.has(key))
+  }
+
+  /** The Host supplies a held member or the original helper's organically active turn. */
+  async deliverStoppedScientificCalls(recipient: ParticipantCaller, activeHelperTurn?: ParticipantActiveHelperTurn): Promise<void> {
     const author = exactRecipient(recipient)
+    const opportunity = { author, activeHelperTurn: activeHelperTurn === undefined ? undefined : exactHelperTurn(activeHelperTurn) }
     await this.serial(async () => {
-      for (const id of this.pendingByTarget.ids(`held-author:${participantDigest(author)}`)) {
-        await this.deliver(await this.load(id), undefined, author)
+      for (const id of this.pendingByTarget.ids(stoppedAuthorKey(author))) {
+        await this.deliver(await this.load(id), undefined, opportunity)
       }
     })
   }
@@ -597,12 +629,13 @@ export class ParticipantCommunications {
     return message
   }
 
-  private async deliver(message: ParticipantCommunication, opportunityExecutionId?: string, heldAuthor?: ParticipantCaller): Promise<void> {
+  private async deliver(message: ParticipantCommunication, opportunityExecutionId?: string,
+    authorOpportunity?: { author: ParticipantCaller; activeHelperTurn?: ParticipantActiveHelperTurn }): Promise<void> {
     if (!this.proofMessageCurrent(message)) return
-    if (!isDeepStrictEqual(message.held_author, heldAuthor)) return
-    const recipient = heldAuthor ? { ...heldAuthor, acceptsInput: true } : await this.owners.resolve(message.target)
+    if (!isDeepStrictEqual(message.held_author, authorOpportunity?.author)) return
+    const recipient = authorOpportunity ? { ...authorOpportunity.author, acceptsInput: true } : await this.owners.resolve(message.target)
     if (opportunityExecutionId !== undefined && recipient?.executionId !== opportunityExecutionId) return
-    if (!heldAuthor && message.attention_notes.at(-1)?.carry_forward === false) return
+    if (!authorOpportunity && message.attention_notes.at(-1)?.carry_forward === false) return
     const prior = recipient ? message.deliveries.filter((item) => item.target.executionId === recipient.executionId).at(-1) : undefined
     if (prior && participantEffectiveInputOutcome(prior).state === 'accepted') {
       if (message.awaiting_current_recipient) { delete message.awaiting_current_recipient; await this.save(message) }
@@ -627,29 +660,32 @@ export class ParticipantCommunications {
     if (prior && participantEffectiveInputOutcome(prior).state === 'uncertain') {
       if (opportunityExecutionId !== undefined) return
       const outcome = await this.owners.reconcile(prior.target, prior.delivery_id,
-        prior.native_prepared === undefined ? undefined : { text: prior.presentation!, locator: prior.native_prepared })
+        prior.native_prepared === undefined ? undefined : { text: prior.presentation!, locator: prior.native_prepared }, prior.active_helper_turn)
       // Persist a known rejection before any future presentation. An author
-      // might have just this one held resume opportunity. Missing evidence
+      // might have just this one delivery opportunity. Missing evidence
       // never establishes non-submission.
       if (outcome.state !== 'uncertain') {
         prior.outcome = outcome
         if (outcome.state === 'accepted') delete message.awaiting_current_recipient
         await this.save(message)
       }
-      if (!heldAuthor || outcome.state !== 'unavailable') return
+      if (!authorOpportunity || outcome.state !== 'unavailable') return
     }
     const deliveryId = participantDigest({ message_id: message.message_id, execution_id: recipient.executionId })
-    const presentation = JSON.stringify(heldAuthor ? { kind: 'stopped_scientific_call', body: message.body,
+    const presentation = JSON.stringify(authorOpportunity ? { kind: 'stopped_scientific_call', body: message.body,
       original_read: message.references[0] } : { kind: 'participant_communication', message_id: message.message_id,
       author: message.author, target: message.target, body: message.body, references: message.references,
       requested_attention: message.attention, prior_attention: message.attention_notes,
       meaning: 'Attributed communication, not mathematical certification or a change of governing assignment.' })
     const attempt: ParticipantCommunication['deliveries'][number] = { delivery_id: deliveryId, target: recipient, attempted_at: this.now(), presentation,
+      ...(authorOpportunity?.activeHelperTurn ? { active_helper_turn: authorOpportunity.activeHelperTurn } : {}),
       outcome: { state: 'uncertain' as const, reason: 'presentation_outcome_not_yet_reconciled' } as ParticipantInputOutcome }
     // Intent is durable before the native mutation. A crash after submission must not duplicate input.
     message.deliveries.push(attempt)
     await this.save(message)
-    try { attempt.outcome = await this.owners.present(recipient, { deliveryId, text: presentation, ...(heldAuthor ? { requireHeld: true as const } : {}) }, async locator => {
+    const admission = authorOpportunity?.activeHelperTurn ? { activeHelperTurn: authorOpportunity.activeHelperTurn }
+      : authorOpportunity ? { requireHeld: true as const } : {}
+    try { attempt.outcome = await this.owners.present(recipient, { deliveryId, text: presentation, ...admission }, async locator => {
       record(locator)
       if (attempt.native_prepared !== undefined && participantCanonical(attempt.native_prepared) !== participantCanonical(locator)) {
         throw new Error('participant_communication_prepared_input_changed')
@@ -675,8 +711,9 @@ export class ParticipantCommunications {
       let changed = false
       for (const attempt of message.deliveries) {
         if (attempt.target.executionId !== executionId || participantEffectiveInputOutcome(attempt).state !== 'uncertain') continue
+        if (message.held_author && (!attempt.active_helper_turn || attempt !== message.deliveries.at(-1))) continue
         const result = await this.owners.reconcile(attempt.target, attempt.delivery_id,
-          attempt.native_prepared === undefined ? undefined : { text: attempt.presentation!, locator: attempt.native_prepared })
+          attempt.native_prepared === undefined ? undefined : { text: attempt.presentation!, locator: attempt.native_prepared }, attempt.active_helper_turn)
         if (result.state !== 'uncertain') { attempt.outcome = result; changed = true }
       }
       if (changed) await this.save(message)

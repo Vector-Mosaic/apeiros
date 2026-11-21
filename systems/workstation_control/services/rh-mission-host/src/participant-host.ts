@@ -9,7 +9,7 @@ import type {
   CodexExecutionObservation, DynamicToolCall, DynamicToolCallResult, DynamicToolSpec,
   GoalEpochDiagnosticEvent, GoalEpochMaterializedIdentity, GoalEpochNativeMaterialObservation,
   GoalEpochNativeMaterialCustodyOutcome, GoalEpochOperationContext, GoalEpochStopContext, ManagedToolParkEvent,
-  ManagedParticipantRequest, ManagedParticipantState, ManagedParticipantIdentity, ManagedParticipantMaterializedIdentity, ManagedParticipantActivationContent, CodexManagedParticipantBoundary,
+  ManagedHelperTurn, ManagedParticipantRequest, ManagedParticipantState, ManagedParticipantIdentity, ManagedParticipantMaterializedIdentity, ManagedParticipantActivationContent, CodexManagedParticipantBoundary,
 } from '../../../packages/codex-thread-core/dist/index.js'
 import type { RhObservationPosition } from '../../../packages/codex-remote-core/dist/rh-observation.js'
 import { scrubObservationValue } from '../../../packages/codex-remote-core/dist/observation-content.js'
@@ -59,6 +59,7 @@ export interface ParticipantBoundaryCallbacks {
   onManagedParticipantIdentityMaterialized(identity: ManagedParticipantMaterializedIdentity): Promise<ManagedParticipantActivationContent | void>
   onManagedParticipantBeforeRelease(identity: ManagedParticipantIdentity & { custodyId: string }): Promise<void>
   onParticipantInputOpportunity(identity: ManagedParticipantIdentity): void
+  onManagedHelperInputOpportunity?(opportunity: ManagedHelperTurn): void
 }
 
 export interface ParticipantBoundaryFactory {
@@ -83,6 +84,7 @@ export interface ParticipantToolOwners {
   communicate(request: unknown, caller: ParticipantBinding): Promise<JsonObject>
   inputOpportunity(opportunity: ParticipantInputOpportunity): Promise<void>
   queueStoppedScientificCall: ParticipantCommunications['queueStoppedScientificCall']
+  hasPendingStoppedScientificCalls: ParticipantCommunications['hasPendingStoppedScientificCalls']
   deliverStoppedScientificCalls: ParticipantCommunications['deliverStoppedScientificCalls']
   reconcileInput(executionId: string): Promise<void>
   responsibilityChanged(responsibilityId: string): Promise<void>
@@ -452,6 +454,7 @@ export class ParticipantMissionHost {
     boundaryClosed: boolean; originalCustodyParked: boolean;
   }>()
   private readonly nativeChanged = new Set<string>()
+  private readonly checkingHelperNotices = new Set<string>()
   /** Pending retirement survives an ordinary poll without a native notification.
    * Only an admission hold introduced here may be released here. */
   private readonly helperRetirementsPending = new Map<string, 'owned' | 'preexisting'>()
@@ -496,7 +499,8 @@ export class ParticipantMissionHost {
       turnStatus: actor => archiveHistory().turnStatus(actor),
     })
     this.nativeOutputs = new ParticipantNativeOutputCustody(this.state, this.operations, id => this.boundaries.get(id))
-    this.helperRetirement = new ParticipantHelperRetirement(this.state, this.operations, this.nativeOutputs, id => this.boundaries.get(id))
+    this.helperRetirement = new ParticipantHelperRetirement(this.state, this.operations, this.nativeOutputs,
+      id => this.boundaries.get(id), family => this.deliverHeldHelperNotices(family))
     this.directions = new ParticipantDirectionCustody(path.join(config.runtimeDir, 'participant-directions'), config.missionId)
   }
 
@@ -1153,6 +1157,73 @@ export class ParticipantMissionHost {
       onManagedParticipantIdentityMaterialized: identity => this.materialized(executionId, identity),
       onManagedParticipantBeforeRelease: identity => this.deliverCurrentRuntimePolicy(executionId, identity),
       onParticipantInputOpportunity: () => { this.nativeChanged.add(executionId); void this.toolOwners?.inputOpportunity(opportunity).catch(error => this.fail(error)); this.wake() },
+      onManagedHelperInputOpportunity: event => { if (event.executionId === executionId) this.helperInputOpportunity(event, participantId) },
+    }
+  }
+
+  private helperNoticeAllowed(execution: ParticipantExecutionRecord): boolean {
+    return !this.stopping && !this.closing && !this.requireControl().blocked()
+      && !this.directionBlocks(execution) && !this.calculationRegistrationHolds.has(execution.executionId)
+      && this.disposition(execution) === 'continue'
+  }
+
+  activeHelperNoticeAllowed(author: ParticipantBinding, custodyId: string): boolean {
+    const execution = this.lookupExecution(author.executionId)
+    if (!execution || execution.participantId !== author.participantId) return false
+    const helper = execution.nativeHelpers?.[author.nativeThreadId]
+    return helper?.nativeCustodyId === custodyId && !helper.closedNativeCustodies[custodyId] && this.helperNoticeAllowed(execution)
+  }
+
+  /** A helper may open a new Session on the same native thread after its parent resumed.
+   * The authentic turn event, or a subsequent actual tool call on it, is the opportunity. */
+  private helperInputOpportunity(event: ManagedHelperTurn, participantId: string): void {
+    const key = JSON.stringify([event.executionId, event.threadId, event.turnId])
+    if (this.checkingHelperNotices.has(key)) return
+    this.checkingHelperNotices.add(key)
+    void this.deliverActiveHelperNotices(event, participantId).catch(() => this.unconfirmedHelperNotice(event.executionId, event.threadId))
+      .finally(() => this.checkingHelperNotices.delete(key))
+  }
+
+  private unconfirmedHelperNotice(executionId: string, nativeThreadId: string): void {
+    createLogger('rh_mission_host').error('rh_mission.stopped_submission_delivery_unconfirmed', {
+      mission_id: this.config.missionId, execution_id: executionId, native_thread_id: nativeThreadId,
+    })
+  }
+
+  private async deliverActiveHelperNotices(event: ManagedHelperTurn, participantId: string): Promise<void> {
+    const author = { participantId, executionId: event.executionId, nativeThreadId: event.threadId }
+    // The ordinary research hot path terminates at the communication owner's index.
+    if (!await this.requireTools().hasPendingStoppedScientificCalls(author)) return
+    const execution = this.lookupExecution(event.executionId), boundary = this.boundaries.get(event.executionId)
+    if (!execution || execution.participantId !== participantId || !boundary || !execution.nativeCustodyId
+        || execution.nativeThreadId !== event.rootThreadId || event.threadId === event.rootThreadId || !this.helperNoticeAllowed(execution)) return
+    const family = await boundary.readManagedParticipantState(event.rootThreadId)
+    if (family.freshness !== 'fresh' || family.executionId !== event.executionId || family.threadId !== event.rootThreadId
+        || family.control?.custodyId !== execution.nativeCustodyId || family.control.held
+        || family.control.helpersCoverage !== 'current_family_incarnation') return
+    const helper = family.internalHelpers?.find(item => item.threadId === event.threadId)
+    if (!helper || helper.internalHelperClosed || helper.internalHelperParentThreadId !== event.parentThreadId
+        || helper.activeTurnId !== event.turnId || helper.freshness !== 'fresh' || !helper.control || helper.control.held) return
+    await this.reconcileHelperCustody(event.executionId, family)
+    const current = this.lookupExecution(event.executionId)
+    if (!current || this.boundaries.get(event.executionId) !== boundary || current.nativeCustodyId !== family.control.custodyId
+        || !this.activeHelperNoticeAllowed(author, helper.control.custodyId)) return
+    await this.requireTools().deliverStoppedScientificCalls(author, { turnId: event.turnId, custodyId: helper.control.custodyId })
+  }
+
+  /** Retirement already holds and drains this family. Include surviving in-progress siblings
+   * at this existing safe input boundary, before the owner closes its finished members. */
+  private async deliverHeldHelperNotices(family: ManagedParticipantState): Promise<void> {
+    const execution = this.lookupExecution(family.executionId)
+    if (!execution || execution.nativeThreadId !== family.threadId || execution.nativeCustodyId !== family.control?.custodyId
+        || !this.helperNoticeAllowed(execution)) return
+    for (const helper of family.internalHelpers ?? []) {
+      if (helper.internalHelperClosed || helper.lifecycle === 'retired' || helper.freshness !== 'fresh' || !helper.control?.held
+          || execution.nativeHelpers?.[helper.threadId]?.nativeCustodyId !== helper.control.custodyId) continue
+      const author = { ...this.binding(execution), nativeThreadId: helper.threadId }
+      try {
+        if (await this.requireTools().hasPendingStoppedScientificCalls(author)) await this.requireTools().deliverStoppedScientificCalls(author)
+      } catch { this.unconfirmedHelperNotice(execution.executionId, helper.threadId) }
     }
   }
 
@@ -1461,6 +1532,8 @@ export class ParticipantMissionHost {
       if (!execution.nativeHelpers?.[call.threadId]) await this.reconcileHelperCustody(executionId)
       const member = this.lookupExecution(executionId)?.nativeHelpers?.[call.threadId]
       if (!member || member.parentThreadId !== context.parentThreadId) throw new Error('Native helper has no retained exact parent custody')
+      this.helperInputOpportunity({ executionId, rootThreadId: context.rootThreadId, parentThreadId: member.parentThreadId,
+        threadId: call.threadId, turnId: call.turnId }, execution.participantId)
     }
     // Some retained native tool descriptions introduce the operation selector as 'mode'.
     // Resolve it once, for both effect classification and the communication owner.

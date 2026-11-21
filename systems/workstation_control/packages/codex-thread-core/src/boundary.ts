@@ -34,6 +34,7 @@ import {
   type ManagedParticipantHelperRetirementRead,
   type ManagedParticipantHelperRetirementRequest,
   type ManagedParticipantInput,
+  type ManagedHelperTurn,
   type ManagedParticipantInputLocator,
   type ManagedParticipantInputOptions,
   type ManagedParticipantPreparedInput,
@@ -622,6 +623,7 @@ export type CodexAppServerBoundaryOptions = {
   onManagedParticipantBeforeRelease?: (identity: ManagedParticipantIdentity & { custodyId: string }) => Promise<void>
   /** An opportunity, not an assertion that queued input has been read. */
   onParticipantInputOpportunity?: (identity: ManagedParticipantIdentity) => void | Promise<void>
+  onManagedHelperInputOpportunity?: (opportunity: ManagedHelperTurn) => void
   onGoalEpochDiagnostic?: (event: GoalEpochDiagnosticEvent) => void
   /** Observer admission is synchronous and best effort; it never owns research effects. */
   onExecutionObservation?: (event: CodexExecutionObservation) => RhObservationPosition | void
@@ -3905,6 +3907,7 @@ export class CodexAppServerBoundary
         }
         binding.descendant.activeTurnId = turnId
         binding.descendant.status = 'active'
+        this.notifyManagedHelperInputOpportunity(binding, turnId)
       } else {
         binding.runtime.activeTurnId = turnId
         if (!binding.runtime.stopping && (!binding.runtime.managed ||
@@ -4008,6 +4011,8 @@ export class CodexAppServerBoundary
       if (binding.runtime.managed && !binding.descendant) {
         this.observeManagedCommand(binding.runtime.managed, message?.params?.turnId, item)
         if (method === 'item/completed' && item?.type === 'contextCompaction') this.notifyManagedInputOpportunity(binding.runtime)
+      } else if (method === 'item/completed' && item?.type === 'contextCompaction' && typeof message.params?.turnId === 'string') {
+        this.notifyManagedHelperInputOpportunity(binding, message.params.turnId)
       }
       if (method === 'item/completed' && item?.type === 'agentMessage' &&
           item.phase === 'final_answer' && typeof item.text === 'string' && item.text.length > 0 &&
@@ -4938,6 +4943,15 @@ export class CodexAppServerBoundary
     })
   }
 
+  private notifyManagedHelperInputOpportunity(binding: ThreadBinding, turnId: string): void {
+    const child = binding.descendant, parent = binding.runtime.managed
+    if (!binding.runtime.stopping && parent?.lifecycle === 'active' && child?.activeTurnId === turnId
+        && child.status === 'active' && this.nativeHelperPolicy === RH_NATIVE_HELPER_POLICY) {
+      this.options.onManagedHelperInputOpportunity?.({ executionId: parent.identity.executionId, rootThreadId: binding.rootThreadId,
+        threadId: child.threadId, parentThreadId: child.parentThreadId, turnId })
+    }
+  }
+
   private notifyManagedInputOpportunity(runtime: GoalRuntime): void {
     if (!runtime.managed || runtime.managed.lifecycle !== 'active') return
     const identity = { ...runtime.managed.identity }
@@ -5743,11 +5757,14 @@ export class CodexAppServerBoundary
     }
   }
 
-  private managedInputLocator(managed: ManagedParticipantRecord, deliveryId: string, value: unknown, inputKind?: 'runtime_policy'): ManagedParticipantInputLocator {
+  private managedInputLocator(managed: ManagedParticipantRecord, deliveryId: string, value: unknown, inputKind?: 'runtime_policy',
+    expectedTurnId?: string): ManagedParticipantInputLocator {
     const locator = value as ManagedParticipantInputLocator
-    const keys = ['byteOffset', 'custodyId', 'deliveryId', 'executionId', 'nativeItemId', 'nextOrdinal', 'sourceName', 'threadId', 'version', ...(inputKind ? ['inputKind'] : [])]
+    const keys = ['byteOffset', 'custodyId', 'deliveryId', 'executionId', 'nativeItemId', 'nextOrdinal', 'sourceName', 'threadId', 'version',
+      ...(inputKind ? ['inputKind'] : []), ...(expectedTurnId ? ['expectedTurnId'] : [])]
     if (!locator || Object.keys(locator).sort().join(',') !== keys.sort().join(',') || locator.inputKind !== inputKind ||
-        locator.version !== 1 || locator.threadId !== managed.identity.threadId || locator.executionId !== managed.identity.executionId ||
+        locator.expectedTurnId !== expectedTurnId || (expectedTurnId !== undefined && (!managed.internalHelperParentThreadId || inputKind !== undefined))
+        || locator.version !== 1 || locator.threadId !== managed.identity.threadId || locator.executionId !== managed.identity.executionId ||
         locator.deliveryId !== deliveryId || typeof locator.custodyId !== 'string' || !locator.custodyId ||
         typeof locator.nativeItemId !== 'string' || !locator.nativeItemId || typeof locator.sourceName !== 'string' || !locator.sourceName ||
         locator.sourceName.includes('/') || locator.sourceName.includes('\\') ||
@@ -5767,13 +5784,14 @@ export class CodexAppServerBoundary
     const output = extractResult(await this.request('thread/managed/input', {
       threadId: managed.identity.threadId, executionId: managed.identity.executionId, custodyId: managed.custodyId,
       deliveryId: input.deliveryId, text: input.text, locator, action,
+      ...(locator.expectedTurnId ? { expectedTurnId: locator.expectedTurnId } : {}),
       ...(input.inputKind ? { inputKind: input.inputKind } : {}),
       ...(action === 'reconcile' ? { limit: 64, ...(cursor ? { cursor: JSON.parse(cursor) } : {}) } : {}),
     }, undefined, 'managed canonical owner input'))
     if (!output || output.threadId !== locator.threadId || output.executionId !== locator.executionId ||
         output.custodyId !== locator.custodyId || output.deliveryId !== locator.deliveryId || output.nativeItemId !== locator.nativeItemId ||
         output.inputKind !== input.inputKind || output.clientId !== locator.deliveryId || output.turnId !== null || output.source !== 'canonical_history' ||
-        !['accepted', 'absent', 'more', 'unknown'].includes(output.state)) throw new Error('managed canonical input returned a different original identity')
+        !(output.state === 'queued' && locator.expectedTurnId || ['accepted', 'absent', 'more', 'unknown'].includes(output.state))) throw new Error('managed canonical input returned a different original identity')
     let result = unknown(typeof output.reason === 'string' ? output.reason : 'original canonical input is not established')
     let nextCursor: string | null = null
     if (output.state === 'accepted') {
@@ -5787,7 +5805,10 @@ export class CodexAppServerBoundary
     } else if (output.state === 'more') {
       if (!output.cursor || typeof output.cursor !== 'object' || Array.isArray(output.cursor)) throw new Error('managed input continuation is missing')
       nextCursor = JSON.stringify(output.cursor)
-    } else if (action === 'reconcile' && output.state === 'absent' && output.originalAppendAbsent === true &&
+    } else if (locator.expectedTurnId && output.state === 'absent' && output.originalAppendAbsent === true) {
+      result = { state: 'unavailable', deliveryId: input.deliveryId, nativeTurnId: null, nativeInputId: null,
+        reason: 'the original helper turn did not incorporate this notice' }
+    } else if (!locator.expectedTurnId && action === 'reconcile' && output.state === 'absent' && output.originalAppendAbsent === true &&
         locator.custodyId === managed.custodyId) {
       // Native has serialized every admitted original append and examined the
       // current canonical suffix. Complete this SAME prepared operation only;
@@ -5803,6 +5824,11 @@ export class CodexAppServerBoundary
     requireNonEmpty(input.deliveryId, 'deliveryId')
     requireNonEmpty(input.text, 'text')
     if (input.inputKind !== undefined && input.inputKind !== 'runtime_policy') throw new Error('unknown managed input kind')
+    const active = options.activeHelperTurn
+    if (active && (!managed.internalHelperParentThreadId || input.inputKind !== undefined || options.requireHeld
+        || options.prepared || !options.onPrepared || !active.turnId || !active.custodyId)) {
+      throw new Error('active helper notices require the original child turn and its canonical receipt owner')
+    }
     const execute = async (): Promise<ManagedParticipantInputResult> => {
       const retained = managed.inputs.get(input.deliveryId)
       if (retained) {
@@ -5814,17 +5840,21 @@ export class CodexAppServerBoundary
         state: 'unavailable', deliveryId: input.deliveryId, nativeTurnId: null, nativeInputId: null,
         reason: 'managed execution is not accepting new input',
       }
-      const runtime = this.findBinding(threadId)?.runtime
+      const binding = this.findBinding(threadId)
+      const runtime = binding?.runtime
       if (!runtime || runtime.stopping || ['retired', 'retiring'].includes(managed.lifecycle)) return result
       const control = await this.nativeManagedControl(managed, 'read')
+      if (active && (control.held || managed.internalHelperClosed || managed.custodyId !== active.custodyId
+          || control.custodyId !== active.custodyId || binding?.descendant?.parentThreadId !== managed.internalHelperParentThreadId
+          || binding?.descendant?.status !== 'active' || binding.descendant.activeTurnId !== active.turnId)) return result
       if (options.requireHeld && !control.held) return { ...result, reason: 'owner input requires held canonical admission' }
-      if (managed.internalHelperParentThreadId && !control.held) return { ...result,
+      if (managed.internalHelperParentThreadId && !control.held && !active) return { ...result,
         reason: 'internal helper owner input requires held canonical admission' }
       if (input.inputKind === 'runtime_policy' && !control.held) return { ...result, reason: 'runtime policy requires held canonical input admission' }
-      if (control.held || options.prepared) {
+      if (control.held || options.prepared || active) {
         // Held owner input is durable history, never a temporary admission release
         // or a fresh cognitive turn. Its original locator belongs to Host custody.
-        if (!control.held || (!options.prepared && !options.onPrepared)) return { ...result,
+        if ((!control.held && !active) || (!options.prepared && !options.onPrepared)) return { ...result,
           reason: 'held input needs its durable original locator owner' }
         let locator: ManagedParticipantInputLocator
         if (options.prepared) locator = this.managedInputLocator(managed, input.deliveryId, options.prepared, input.inputKind)
@@ -5837,21 +5867,23 @@ export class CodexAppServerBoundary
             response = await this.request('thread/managed/input', {
               threadId, executionId: managed.identity.executionId, custodyId: control.custodyId,
               deliveryId: input.deliveryId, text: input.text, action: 'prepare',
+              ...(active ? { expectedTurnId: active.turnId } : {}),
               ...(input.inputKind ? { inputKind: input.inputKind } : {}),
             }, undefined, 'prepare managed canonical owner input')
           } catch (error) {
             // This pinned refusal precedes locator creation and any append.
             // The same error during APPEND is not this non-submission evidence.
+            const refusal = active ? 'managed author notice requires its active unheld regular helper turn'
+              : 'managed input requires held, settled tool and inference admission'
             if (!(error instanceof JsonRpcResponseError) || error.jsonRpcMethod !== 'thread/managed/input'
-                || error.jsonRpcCode !== -32600
-                || error.message !== 'managed input requires held, settled tool and inference admission') throw error
+                || error.jsonRpcCode !== -32600 || error.message !== refusal) throw error
             const unavailable = { ...result, reason: 'native managed input preparation was not submitted' }
             managed.inputs.set(input.deliveryId, { text: input.text, ...(input.inputKind ? { inputKind: input.inputKind } : {}), result: unavailable, preparationNotSubmitted: true })
             return unavailable
           }
           const prepared = extractResult(response)
           if (prepared?.state !== 'prepared' || prepared.inputKind !== input.inputKind) throw new Error('native input preparation did not return an original locator')
-          locator = this.managedInputLocator(managed, input.deliveryId, prepared.locator, input.inputKind)
+          locator = this.managedInputLocator(managed, input.deliveryId, prepared.locator, input.inputKind, active?.turnId)
           if (locator.custodyId !== control.custodyId) throw new Error('native input prepared a different Session custody')
           await options.onPrepared!(locator)
         }
@@ -5909,7 +5941,7 @@ export class CodexAppServerBoundary
       if (prepared.inputKind !== undefined && prepared.inputKind !== 'runtime_policy') throw new Error('unknown prepared input kind')
       if (retained && retained.inputKind !== prepared.inputKind) throw new Error('managed input changed its retained original kind')
       if (retained?.text != null && retained.text !== prepared.text) throw new Error('managed input changed its retained original text')
-      const locator = this.managedInputLocator(managed, deliveryId, prepared.locator, prepared.inputKind)
+      const locator = this.managedInputLocator(managed, deliveryId, prepared.locator, prepared.inputKind, prepared.locator.expectedTurnId)
       return this.serializeManagedControl(managed, async () => {
         if (managed.inputs.get(deliveryId)?.preparationNotSubmitted) {
           // A supplied original locator can reconcile/apply an input. The old

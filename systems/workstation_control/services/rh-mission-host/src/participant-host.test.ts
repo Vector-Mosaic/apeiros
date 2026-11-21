@@ -249,6 +249,7 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
     const stopCalculations = calculationStop?.(host, directory)
     host.installOwners({ a1ArchiveHistory, inspect: async () => ({}), communicate, formal, formalTools: () => [], proofAttention: async () => undefined,
       queueStoppedScientificCall: async notice => { stoppedNotices.push(notice) },
+      hasPendingStoppedScientificCalls: async () => false,
       deliverStoppedScientificCalls: async author => { heldAuthors.push(author) },
       inputOpportunity: async () => undefined, reconcileInput: async executionId => { calls.push({ operation: 'reconcile-input', execution: executionId }) }, responsibilityChanged, organizationChanged: async () => [...directionDeliveries.values()], calculation: async () => ({}),
       stopCalculations: async (executionId, pauseId, closedCustodyId) => {
@@ -1681,6 +1682,57 @@ test('a queued scientific submission at planned park gives only its original aut
   await h.host.pause('operator_stop', 'separate-disposition')
   await h.host.pause('usage_limited', 'account-restriction')
   assert.deepEqual(nativePauseIds, ['operator-maintenance', undefined, undefined])
+})
+
+test('an organically reopened helper receives its private notice on its current turn and fresh custody', async t => {
+  let paused = false
+  const h = await harness(undefined, undefined, () => paused)
+  t.after(h.cleanup)
+  await h.add('root', 'mission.role1', 'role1')
+  await h.host.initialize()
+  const owner = h.host as unknown as {
+    startExecution(execution: ParticipantExecutionRecord, recovery: boolean, inert: boolean): Promise<void>
+    deliverActiveHelperNotices(event: { executionId: string; rootThreadId: string; parentThreadId: string; threadId: string; turnId: string }, participantId: string): Promise<void>
+    toolOwners: ParticipantToolOwners
+  }
+  await owner.startExecution(h.store.snapshot().executions.root!, true, true)
+  const root = h.live.get('root')!, parent = root.threadId, helper = 'thread-helper', old = 'old-helper-session'
+  const author = { executionId: 'root', participantId: 'participant-root', nativeThreadId: helper }
+  const event = { executionId: 'root', rootThreadId: parent, parentThreadId: parent, threadId: helper, turnId: 'new-helper-turn' }
+  const custody = { executionId: 'root', rootNativeThreadId: parent, rootCustodyId: root.control!.custodyId }
+  await h.store.reconcileNativeHelpers({ ...custody, members: [{ threadId: helper, parentThreadId: parent, custodyId: old }] })
+  await h.store.recordClosedNativeHelpers({ ...custody, closed: [{ executionId: 'root', nativeThreadId: helper,
+    custodyId: old, closedAt: new Date().toISOString(), finalCommandSequence: 0, commands: [] }] })
+  let pending = true
+  const attempts: unknown[] = []
+  owner.toolOwners.hasPendingStoppedScientificCalls = async target => pending && target.nativeThreadId === helper
+  owner.toolOwners.deliverStoppedScientificCalls = async (target, active) => { attempts.push([target, active]); pending = false }
+  const census = (custodyId: string, closed: boolean): void => {
+    const member = { threadId: helper, parentThreadId: parent, custodyId, closed }
+    const child = { ...root, threadId: helper, mode: 'turn' as const, goal: null, internalHelperClosed: closed,
+      internalHelperParentThreadId: parent, activeTurnId: closed ? null : event.turnId,
+      control: { ...root.control!, held: false, custodyId } }
+    h.live.set('root', { ...root, control: { ...root.control!, held: false, helpersCoverage: 'current_family_incarnation',
+      helperGeneration: closed ? 1 : 2, helperMembers: [member] }, internalHelpers: [child] })
+  }
+  census(old, true)
+  await owner.deliverActiveHelperNotices(event, author.participantId)
+  assert.deepEqual(attempts, [])
+  census('new-helper-session', false)
+  for (const wrong of [{ threadId: parent }, { parentThreadId: 'different-parent' }, { threadId: 'sibling' }, { turnId: 'expired-turn' }]) {
+    await owner.deliverActiveHelperNotices({ ...event, ...wrong }, author.participantId)
+  }
+  paused = true
+  await owner.deliverActiveHelperNotices(event, author.participantId)
+  assert.deepEqual(attempts, [])
+  paused = false
+  const priorActions = h.calls.length
+  h.callbacks.get('root')!.onManagedHelperInputOpportunity!(event)
+  await h.waitFor(() => attempts.length > 0)
+  await owner.deliverActiveHelperNotices(event, author.participantId)
+  assert.deepEqual(attempts, [[author, { custodyId: 'new-helper-session', turnId: event.turnId }]])
+  assert.ok(h.store.snapshot().executions.root!.nativeHelpers![helper]!.closedNativeCustodies[old])
+  assert.deepEqual(h.calls.slice(priorActions), [], 'a notice cannot start, stop, hold or release research')
 })
 
 test('a surviving internal helper gets its own Host gate refusal and exact original read', async t => {

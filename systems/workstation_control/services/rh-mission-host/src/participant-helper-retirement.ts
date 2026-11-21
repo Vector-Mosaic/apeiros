@@ -45,6 +45,7 @@ export class ParticipantHelperRetirement {
     private readonly operations: ParticipantOperationCustody,
     private readonly output: ParticipantNativeOutputCustody,
     private readonly boundary: (executionId: string) => ParticipantNativeExecution | undefined,
+    private readonly beforeHelperRetirement?: (family: ManagedParticipantState) => Promise<void>,
   ) {}
 
   reconcile(executionId: string): Promise<JsonObject> {
@@ -201,13 +202,18 @@ export class ParticipantHelperRetirement {
       pending.push({ reason: 'native_helper_retirement_material_or_owner_pending' }); return result()
     }
     if (actual.freshness !== 'fresh' || !actual.control?.held || actual.control.familyAdmittedTools !== 0 || actual.control.familyActiveInference !== 0
-        || actual.control.familyActiveOwnerOperations !== 0) {
+        || actual.control.familyActiveOwnerOperations !== 0 || actual.threadId !== execution.nativeThreadId || actual.executionId !== executionId
+        || actual.control.custodyId !== execution.nativeCustodyId || actual.control.helpersCoverage !== 'current_family_incarnation'
+        || !actual.control.helperMembers || !actual.internalHelpers) {
       pending.push({ reason: 'native_helper_retirement_family_not_drained' }); return result()
     }
+    // A held sibling can still have a turn waiting for inference. Its owner can
+    // append original input here before any retirement closes a helper Session.
+    await this.beforeHelperRetirement?.(actual)
     execution = this.execution(executionId)
-    const finalMembers = actual.control.helperMembers ?? []
+    const finalMembers = actual.control.helperMembers
     const retiredMembers = new Set(finalMembers.filter(member => member.closed).map(member => member.threadId))
-    const helpers = [...(actual.internalHelpers ?? [])].sort((left, right) =>
+    const helpers = [...actual.internalHelpers].sort((left, right) =>
       ancestors(right.threadId, finalMembers).length - ancestors(left.threadId, finalMembers).length)
     for (const helperState of helpers) {
       if (helperState.internalHelperClosed || !this.settled(helperState)) continue

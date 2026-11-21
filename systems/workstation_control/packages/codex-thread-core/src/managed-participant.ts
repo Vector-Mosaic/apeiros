@@ -2,6 +2,13 @@ import type { BoundedGoalEpochRequest, GoalEpochState, GoalEpochStopResult, Thre
 
 /** Native roots are execution containers; the Host/Core owns their scientific roles. */
 export type ManagedParticipantMode = 'goal' | 'turn'
+export type ManagedHelperTurn = Readonly<{
+  rootThreadId: string
+  executionId: string
+  threadId: string
+  parentThreadId: string
+  turnId: string
+}>
 export type ManagedParticipantInput = Readonly<{
   deliveryId: string
   text: string
@@ -19,6 +26,7 @@ export type ManagedParticipantInputLocator = Readonly<{
   sourceName: string
   byteOffset: number
   nextOrdinal: number
+  expectedTurnId?: string
   inputKind?: 'runtime_policy'
 }>
 export type ManagedParticipantPreparedInput = Readonly<{
@@ -30,6 +38,8 @@ export type ManagedParticipantInputOptions = Readonly<{
   prepared?: ManagedParticipantInputLocator
   /** Use only the held canonical history path for this delivery, including on a root thread. */
   requireHeld?: true
+  /** The helper's parent has already opened this turn under the named native custody. */
+  activeHelperTurn?: Readonly<{ turnId: string; custodyId: string }>
   /** Must return only after the actual delivery owner durably retains this locator. */
   onPrepared?: (locator: ManagedParticipantInputLocator) => Promise<void>
 }>

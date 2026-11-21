@@ -622,6 +622,7 @@ export async function runMissionHostProcess(
           onManagedParticipantIdentityMaterialized: callbacks.onManagedParticipantIdentityMaterialized,
           onManagedParticipantBeforeRelease: callbacks.onManagedParticipantBeforeRelease,
           onParticipantInputOpportunity: callbacks.onParticipantInputOpportunity,
+          onManagedHelperInputOpportunity: callbacks.onManagedHelperInputOpportunity,
         })
       },
     }
