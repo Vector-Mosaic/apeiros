@@ -24,6 +24,7 @@ from . import owner_content_index as index_module
 from .json_support import canonical_json_bytes, json_compatible
 from .observability import report_preparation_progress
 from .operation_timing import operation_timing_stage
+from .owner_content_current_worker import close_current_tree, prepare_current_tree, take_current_tree
 from .owner_content_storage import (
     decode_page_bytes, encode_page_bytes, frame_page_lifetime, page_reference_count,
 )
@@ -1623,6 +1624,59 @@ class OccurrenceIndex(PageTree):
             raise self.integrity_error(f"owner content pages: {reason} field coverage differs")
         return lexical_count
 
+    def _join_current_tree(self, job, root, scope, changes):
+        # A read-only worker cannot see this writer's private changes. Its
+        # proposal is usable only against the exact live read set.
+        with operation_timing_stage("index_current_worker_join"):
+            proposal = take_current_tree(job, root, scope, changes, self)
+            if proposal is not None:
+                successor, proofs, retained, read_count = proposal
+                if self._matches_current_reads(proofs):
+                    incoming = self._reachable_current_pages(successor, proofs, retained)
+                    if incoming is not None:
+                        with operation_timing_stage("index_current_worker_accepted"):
+                            self._pending.update(incoming)
+                            self.packed.node_reads += read_count
+                            return successor
+
+        # Private changes can also invalidate decoded views warmed earlier
+        # in this operation. Preserve this writer's unpublished constructions.
+        self._cache.clear()
+        self._cache_bytes = 0
+        with operation_timing_stage("index_current_worker_fallback"):
+            return self._edit(root, scope, changes)
+
+    def _matches_current_reads(self, proofs):
+        for digest, (kind, fingerprint) in proofs.items():
+            if digest in self._pending:
+                return False
+            row = self.packed.connection.execute(self.packed._select_sql, (digest,)).fetchone()
+            if (row is None or row[0] != kind or type(row[1]) is not bytes
+                    or hashlib.sha256(row[1]).digest() != fingerprint):
+                return False
+        return True
+
+    def _reachable_current_pages(self, successor, proofs, retained):
+        # The transport already checked the bytes of every generated page.
+        # Check distinct future edges before admitting any pages into the
+        # writer's existing commit/retirement graph.
+        outside = {successor["digest"]}
+        incoming = {}
+        for digest, (raw, references) in retained.items():
+            previous = self._pending.get(digest)
+            if previous is None:
+                incoming[digest] = (json.loads(raw), raw, references)
+            elif previous[1] != raw:
+                raise self.integrity_error("owner content pages: staged object collision")
+            outside.update(references)
+        outside.difference_update(retained)
+        outside.difference_update(proofs)
+        for digest in outside:
+            if (digest not in self._pending and self.packed.connection.execute(
+                    self.packed._select_sql, (digest,)).fetchone() is None):
+                return None
+        return incoming
+
     def _edit(self, root, scope, changes):
         return self._finish(scope, self._update(root, scope, changes)) if changes else root
 
@@ -2029,41 +2083,23 @@ class OccurrenceIndex(PageTree):
                     current_changes[inverse] = ({"present": True} if (field, gram) in old_facts else None,
                                                 {"present": True} if (field, gram) in new_facts else None)
             updated["heads"] = self._edit(roots["heads"], self._scope("heads"), head_changes)
-            updated["current"] = self._edit(roots["current"], self._scope("current"), current_changes)
-            # Only affected occurrence boundaries and their immediate retained
-            # successors can change a canonical presence event. Metadata and
-            # position-only differences do not themselves create new events.
-            targets = {}
-            for identity in affected:
-                old, new = old_bindings[identity], new_bindings[identity]
-                old_facts = self._map_values(old, identity[:-1]) if old is not None and old["retained"] else {}
-                new_facts = self._map_values(new, identity[:-1]) if new is not None and new["retained"] else {}
-                if old_facts.keys() == new_facts.keys() and bool(old and old["retained"]) == bool(new and new["retained"]):
-                    continue
-                targets.setdefault(identity, set()).update(old_facts.keys() | new_facts.keys())
-                successor = self._retained_neighbor(updated, identity, strict=True)
-                if successor is not None:
-                    targets.setdefault(successor[0], set()).update(old_facts.keys() | new_facts.keys())
-            event_targets = {}
-            for identity, hints in sorted(targets.items()):
-                previous = self._retained_neighbor(updated, identity, reverse=True, strict=True)
-                old_previous = self._retained_neighbor(roots, identity, reverse=True, strict=True)
-                current = self._get(updated["occurrences"], self._scope("occurrences"), identity)
-                previous_facts = self._map_values(None if previous is None else previous[1], identity[:-1])
-                old_previous_facts = self._map_values(None if old_previous is None else old_previous[1], identity[:-1])
-                current_facts = self._map_values(current, identity[:-1]) if current is not None and current["retained"] else {}
-                # An insertion can move an ABSENCE transition earlier: a gram
-                # in the old predecessor but neither the inserted occurrence
-                # nor its successor leaves a now-redundant false successor
-                # event. Include old boundary support, not only new presence.
-                # Retain every exact preimage/absence, but collect the keys
-                # before traversing their shared authenticated paths.
-                for field, gram in sorted(hints | old_previous_facts.keys() | previous_facts.keys() | current_facts.keys()):
-                    key = identity[:4] + (field, gram, identity[4], identity[5])
-                    present = (field, gram) in current_facts
-                    event_targets[key] = ({"present": present} if current is not None and current["retained"]
-                                          and present != ((field, gram) in previous_facts) else None)
-            updated["events"] = self._replace_event_targets(roots["events"], event_targets)
+            current_root, current_scope = roots["current"], self._scope("current")
+            job = prepare_current_tree(self, current_root, current_scope, current_changes)
+            if job is None:
+                updated["current"] = self._edit(current_root, current_scope, current_changes)
+            try:
+                updated["events"] = self._edit_retained_events(roots, updated, affected, old_bindings, new_bindings)
+            except Exception:
+                # The original writer checked current membership before events.
+                # Preserve that error precedence if both projections reject.
+                if job is not None:
+                    self._join_current_tree(job, current_root, current_scope, current_changes)
+                raise
+            else:
+                if job is not None:
+                    updated["current"] = self._join_current_tree(job, current_root, current_scope, current_changes)
+            finally:
+                close_current_tree(job)
             updated["ordinary"] = super().replace_source(roots["ordinary"], removals, ordinary_additions)
             delta = {(name,): (roots[name], updated[name]) for name in self._NAMES if roots[name] != updated[name]}
             result = self._edit(root, self._ROOT, delta)
@@ -2071,6 +2107,42 @@ class OccurrenceIndex(PageTree):
             # update. The ordinary writer's intermediate commit stays deferred.
             with operation_timing_stage("index_page_persist"):
                 return super()._commit(result)
+
+    def _edit_retained_events(self, roots, updated, affected, old_bindings, new_bindings):
+        # Only affected occurrence boundaries and their immediate retained
+        # successors can change a canonical presence event. Metadata and
+        # position-only differences do not themselves create new events.
+        targets = {}
+        for identity in affected:
+            old, new = old_bindings[identity], new_bindings[identity]
+            old_facts = self._map_values(old, identity[:-1]) if old is not None and old["retained"] else {}
+            new_facts = self._map_values(new, identity[:-1]) if new is not None and new["retained"] else {}
+            if old_facts.keys() == new_facts.keys() and bool(old and old["retained"]) == bool(new and new["retained"]):
+                continue
+            targets.setdefault(identity, set()).update(old_facts.keys() | new_facts.keys())
+            successor = self._retained_neighbor(updated, identity, strict=True)
+            if successor is not None:
+                targets.setdefault(successor[0], set()).update(old_facts.keys() | new_facts.keys())
+        event_targets = {}
+        for identity, hints in sorted(targets.items()):
+            previous = self._retained_neighbor(updated, identity, reverse=True, strict=True)
+            old_previous = self._retained_neighbor(roots, identity, reverse=True, strict=True)
+            current = self._get(updated["occurrences"], self._scope("occurrences"), identity)
+            previous_facts = self._map_values(None if previous is None else previous[1], identity[:-1])
+            old_previous_facts = self._map_values(None if old_previous is None else old_previous[1], identity[:-1])
+            current_facts = self._map_values(current, identity[:-1]) if current is not None and current["retained"] else {}
+            # An insertion can move an ABSENCE transition earlier: a gram
+            # in the old predecessor but neither the inserted occurrence
+            # nor its successor leaves a now-redundant false successor
+            # event. Include old boundary support, not only new presence.
+            # Retain every exact preimage/absence, but collect the keys
+            # before traversing their shared authenticated paths.
+            for field, gram in sorted(hints | old_previous_facts.keys() | previous_facts.keys() | current_facts.keys()):
+                key = identity[:4] + (field, gram, identity[4], identity[5])
+                present = (field, gram) in current_facts
+                event_targets[key] = ({"present": present} if current is not None and current["retained"]
+                                      and present != ((field, gram) in previous_facts) else None)
+        return self._replace_event_targets(roots["events"], event_targets)
 
     def _event(self, value):
         if not isinstance(value, dict) or set(value) != {"present"} or type(value["present"]) is not bool:

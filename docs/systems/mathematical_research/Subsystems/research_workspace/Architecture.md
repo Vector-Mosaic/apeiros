@@ -1762,6 +1762,17 @@ use the normal authenticated reader. The same LRU item/encoded-byte limits apply
 and transaction exit clears the retained state on success or failure. This does
 not move old-root retirement before successor validation or change rollback,
 canonical bytes, page layout or the historical discovery contract.
+Current lexical membership and retained presence events depend on the same
+source changes and occupy separate trees. A file-backed current-root writer
+can calculate the current tree on a second CPU while it computes the events
+tree. The worker opens the same Store read-only and returns proposed immutable
+pages together with the physical rows it read. The writer checks the request,
+file identity, returned page digests, outgoing references and every read row
+against its current transaction. A changed row, incomplete result or
+unavailable worker sends the calculation through the existing writer. Its
+unpublished pages remain available during that retry. The writer alone applies
+the combined root and lifetime updates. Each scientific transaction retains
+its own historical cut, including consecutive Captures in one filing.
 The shared canonical JSON normalizer returns exact builtin scalar leaves
 directly, avoiding repeated domain-container checks during page packing. It
 continues normalizing every container descendant and mapping key; scalar-derived
