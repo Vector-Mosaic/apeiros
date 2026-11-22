@@ -2931,7 +2931,12 @@ def participant_admission_case_request_schema() -> Mapping[str, Any]:
     })
     return deep_freeze(_closed({
         **admission_case_request_schema()["properties"],
-        "intermediate": intermediate,
+        "intermediate": {**intermediate, "description": (
+            "Open intermediate review of the frozen Candidate's exact lemma or mathematical_statement. "
+            "If a construction, mechanism or proof_architecture yields a distinct proposition worth reviewing, "
+            "file the proposition under a new linked Candidate ID and select its exact revision here. "
+            "Complete claims about the Mission target require their admission-ready A1."
+        )},
     }, required=["candidate_ref"]))
 
 

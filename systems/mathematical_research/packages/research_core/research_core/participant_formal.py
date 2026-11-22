@@ -26,7 +26,7 @@ from .complete_claim_admission import (
     prepare_admission_review, prepare_admission_decision,
 )
 from .intermediate_admission import (
-    INTERMEDIATE_CASE_PREFIX, ClaimRevisionRef, IntermediateCase, IntermediateDecision,
+    INTERMEDIATE_CASE_PREFIX, ClaimRevisionRef, IneligibleIntermediateClaimKind, IntermediateCase, IntermediateDecision,
     IntermediateReview, PublishedClaim, candidate_claim,
 )
 from .context_revision import read_context_revision
@@ -557,7 +557,11 @@ def _open_intermediate_case(service: Any, proposal: Mapping[str, Any], ref: Cand
     from .proof_criteria import THETA_CRITERION_ID, THETA_CRITERION_SUBJECTS
 
     candidate = read_intermediate_candidate(service, ref)
-    claim = candidate_claim(candidate["document"])
+    try:
+        claim = candidate_claim(candidate["document"])
+    except IneligibleIntermediateClaimKind as exc:
+        from .mission_interface import IntermediateCaseCandidateKindIneligible
+        raise IntermediateCaseCandidateKindIneligible(exc.kind) from exc
     authors = service._store.read_candidate_author_identity(ref)
     case = IntermediateCase(project_id=service.project_id, candidate_ref=ref, opened_by=authority.binding,
         baseline_authority_digest=authority.canonical_authority_digest, claim_id=proposal["claim_id"],

@@ -708,6 +708,15 @@ class FormalCaseDecided(MissionInterfaceError):
         self.decision_handle = decision_handle
 
 
+class IntermediateCaseCandidateKindIneligible(MissionInterfaceError):
+    """Role1's authenticated Candidate was rejected before attempting a Case write."""
+
+    def __init__(self, kind: str) -> None:
+        super().__init__("intermediate_admission_candidate_kind_ineligible",
+                         "Intermediate Admission requires a lemma or mathematical statement.")
+        self.candidate_kind = kind
+
+
 class CheckpointCommittedSourceHandoffError(RuntimeError):
     """Operational failure after one exact checkpoint already committed."""
 

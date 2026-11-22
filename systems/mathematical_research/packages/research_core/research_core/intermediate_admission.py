@@ -42,6 +42,15 @@ INTERMEDIATE_RESERVED_PREFIXES = (INTERMEDIATE_CASE_PREFIX, INTERMEDIATE_REVIEW_
                                   INTERMEDIATE_DECISION_PREFIX)
 INTERMEDIATE_RESERVED_SUBTYPES = frozenset({INTERMEDIATE_CASE_SUBTYPE, INTERMEDIATE_REVIEW_SUBTYPE,
                                            INTERMEDIATE_DECISION_SUBTYPE, INTERMEDIATE_PUBLICATION_SUBTYPE})
+INTERMEDIATE_CLAIM_KINDS = ("lemma", "mathematical_statement")
+
+
+class IneligibleIntermediateClaimKind(ValueError):
+    """A recognized Candidate kind whose record cannot serve as the frozen claim."""
+
+    def __init__(self, kind: str) -> None:
+        super().__init__("intermediate Admission requires a lemma or mathematical statement")
+        self.kind = kind
 
 
 def _digest(value: Any) -> str:
@@ -137,7 +146,10 @@ _CLAIM_FIELDS = frozenset({
 def _qualified_claim(value: Mapping[str, Any]) -> Mapping[str, Any]:
     if not isinstance(value, Mapping) or set(value) - _CLAIM_FIELDS:
         raise ValueError("unrecognized intermediate claim field")
-    if value.get("proposal_kind") not in {"lemma", "mathematical_statement"}:
+    kind = value.get("proposal_kind")
+    if kind not in INTERMEDIATE_CLAIM_KINDS:
+        if kind in ("construction", "mechanism", "proof_architecture"):
+            raise IneligibleIntermediateClaimKind(kind)
         raise ValueError("intermediate Admission requires a lemma or mathematical statement")
     _text(value.get("exact_statement"), "exact_statement")
     return deep_freeze(deep_thaw(value))

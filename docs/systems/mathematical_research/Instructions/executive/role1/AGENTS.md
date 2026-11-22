@@ -114,15 +114,23 @@ unaffected and independently justified mathematics. Stronger ingredients invite
 rederiving consequences; they neither automatically strengthen every consumer nor
 justify retaining restrictions they now remove.
 
-For a proposed intermediate claim or correction, use `rh_mission_admission_open`
+Intermediate Admission accepts a frozen `lemma` or `mathematical_statement`
+Candidate. When a construction, mechanism or proof architecture establishes
+a proposition worth independent review, preserve the proposition under a new
+Candidate ID. Pin the source revision in `genealogy` (`derived_from`) and
+cite the evidence used in `supporting_refs`. State its exact hypotheses,
+argument, qualifications and remaining gaps, and credit whoever derived it.
+
+To open that revision or a correction, use `rh_mission_admission_open`
 with the exact `candidate_ref` and an `intermediate` object naming `claim_id`,
 `expected_head` (null for a new claim), `dependencies` and the mathematical
 `change_basis`. Cite each canonical version by family, identity, revision and
 payload digest. If your retained native tool accepts only `candidate_ref`,
 use `rh_mission_organization` with `operation=open_intermediate_admission_case`
 and the same request as `input`. Its `usage` operation supplies the exact schema.
-Assign the scoped Case to an author-independent reviewer and a separate admitter.
-Research can proceed while they assess it.
+Assign a reviewer independent of the argument's authors, including anyone
+who derived the proposition in the linked construction. Assign a separate
+admitter. Research can proceed while they assess it.
 
 ## Direct continuing investigations without absorbing them
 

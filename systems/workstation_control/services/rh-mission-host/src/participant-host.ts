@@ -18,7 +18,7 @@ import type { MissionHostConfig } from './config.js'
 import type { MissionExecutionObserver } from './execution-observer.js'
 import type { JsonObject, ParticipantBinding, ParticipantMissionOwnerBridge } from './mission-bridge.js'
 import { MissionBridgeError } from './mission-bridge.js'
-import { missionLaunchContract, modelMissionCall, modelMissionUsage, participantClosedGrantDecision, participantRequestCorrection, participantResearchReadCorrection, participantShapeRejectedBeforeDispatch, requireMissionHostSnapshot } from './mission-host.js'
+import { intermediateCaseKindRefusal, missionLaunchContract, modelMissionCall, modelMissionUsage, participantClosedGrantDecision, participantRequestCorrection, participantResearchReadCorrection, participantShapeRejectedBeforeDispatch, requireMissionHostSnapshot } from './mission-host.js'
 import { openingMissionHandle, planOpeningDelivery } from './opening-delivery.js'
 import { ParticipantSendRequestError, participantMessageId, type ParticipantCommunications, type ParticipantInputOpportunity } from './participant-communications.js'
 import { ParticipantAdmissionDeniedError } from './participant-control.js'
@@ -186,7 +186,12 @@ export function originalOperationRead(originalId: string): JsonObject {
 function retainedAdmissionDenial(original: ParticipantOperationState): boolean {
   const error = original.response?.error as JsonObject | undefined
   if (original.success !== false || original.response?.status !== 'rejected') return false
-  const tool = (original.request as JsonObject | null)?.tool
+  const request = original.request as JsonObject | null
+  const tool = request?.tool
+  if (error?.code === 'intermediate_admission_candidate_kind_ineligible' && error.outcome === 'case_not_opened') {
+    return tool === 'rh_mission_admission_open' || (tool === 'rh_mission_organization'
+      && (request?.arguments as JsonObject | null)?.operation === 'open_intermediate_admission_case')
+  }
   if (tool === 'rh_mission_formal_grant' && error?.code === 'participant_formal_case_decided') return error.outcome === 'grant_not_issued'
   if (error?.outcome !== 'not_executed') return false
   if (tool === 'rh_mission' && error.code === 'mission_operation_request_invalid') return true
@@ -582,7 +587,7 @@ export class ParticipantMissionHost {
     if (needsIntermediateOpener) {
       const guide = { tool: 'rh_mission_organization', operation: 'open_intermediate_admission_case',
         input_schema: { ...this.config.participantAdmissionCaseInputSchema, required: ['candidate_ref', 'intermediate'] },
-        meaning: 'Open an intermediate Case through the formal Admission owner using the exact Candidate, predecessor, dependencies and reason.' }
+        meaning: 'Open intermediate review of an exact lemma or mathematical_statement Candidate with its predecessor claim, dependencies and reason. If a construction yields a proposition worth reviewing, first preserve it as a linked Candidate with its proof, scope, sources and qualifications.' }
       if (opener) return guide
       guides.intermediate_admission_case = guide
     }
@@ -1794,7 +1799,10 @@ export class ParticipantMissionHost {
           output = await this.bridge.readOrganization({ ...input, mode: operation }, binding, context.signal)
         } else if (operation === 'open_intermediate_admission_case') {
           output = needsIntermediateOpener && input.intermediate != null
-            ? await this.requireControl().admit(() => this.requireTools().formal('rh_mission_admission_open', input, binding, context.signal, originalId))
+            ? await this.requireControl().admit(() => {
+              ownerDispatchStarted = true
+              return this.requireTools().formal('rh_mission_admission_open', input, binding, context.signal, originalId)
+            })
             : { status: 'error', error: { code: 'mission_operation_not_allowed',
               message: 'This operation requires an intermediate proposal from Role1 with the retained Candidate-only opener. Use the formal tool delivered to your role.' } }
         } else if (operation === 'original_operation') {
@@ -1867,6 +1875,11 @@ export class ParticipantMissionHost {
       let response: JsonObject
       const closedDecision = call.tool === 'rh_mission_formal_grant' && admittedRequestDigest !== null && ownerDispatchStarted && !responseRecorded
         ? participantClosedGrantDecision(error) : null
+      const intermediateRequest = call.tool === 'rh_mission_admission_open' ? argumentsObject
+        : call.tool === 'rh_mission_organization' && argumentsObject.operation === 'open_intermediate_admission_case'
+          ? argumentsObject.input as JsonObject | null : null
+      const kindRefusal = intermediateRequest?.intermediate != null && admittedRequestDigest !== null && ownerDispatchStarted && !responseRecorded
+        ? intermediateCaseKindRefusal(error) : null
       if (readOnly) {
         response = { status: 'read_failed', operation_id: originalId, error: wireError(error),
           meaning: 'This read returned no usable result. Its operation_id identifies this call; it is not a mutating operation receipt. Use the tool usage contract to correct an invalid request; unresolved owner failures require diagnosis.' }
@@ -1891,6 +1904,11 @@ export class ParticipantMissionHost {
           meaning: call.tool === 'rh_mission_formal_grant'
             ? 'The Host closed admission before requesting this formal grant. Read the original request with owner_read. Check the current assignment and personal grant after resume.'
             : 'The Host closed admission before dispatching this write. Read the original submission with owner_read. Once research resumes, submit it as a new call if it still applies.' }
+      } else if (kindRefusal !== null) {
+        response = { status: 'rejected', operation_id: originalId, error: kindRefusal,
+          owner_read: originalOperationRead(originalId),
+          meaning: 'This request did not open a Case. Intermediate Admission accepts an exact lemma or mathematical_statement Candidate. If the source establishes a proposition worth reviewing, file that proposition under a new linked Candidate ID. Preserve the exact statement, argument, scope, qualifications, attributed sources and dependencies, then open the new revision.',
+          correction: { usage_call: { tool: 'rh_mission', arguments: { operation: 'usage', input: { for_operation: 'record_candidate' } } } } }
       } else if (closedDecision !== null) {
         response = { status: 'rejected', operation_id: originalId, error: { code: 'participant_formal_case_decided', outcome: 'grant_not_issued' },
           decision_read: { tool: 'rh_mission_research_read', arguments: { mode: 'retrieve', selection: {

@@ -698,6 +698,65 @@ class CurrentIntermediateAdmissionTests(IntermediateAdmissionHarness):
 class BSDIntermediateAdmissionTests(IntermediateAdmissionHarness):
     project = BSD
 
+    def test_intermediate_case_reports_ineligible_kind_before_writing_and_accepts_linked_statement(self):
+        from tempfile import TemporaryDirectory
+        from test_rh_mission_participant_bridge_cli import TOOL
+
+        construction = self.candidate("diagonal", "Map each integer x to the pair (x,x).",
+            "Use x in both coordinates.", proposal_kind="construction")
+        proposal = {"claim_id": "claim.diagonal-equality", "expected_head": None, "dependencies": [],
+                    "change_basis": "Compare the two coordinates for every input."}
+        cut = self.h.store.read_metadata()["current_project_commit"]
+        with TemporaryDirectory() as directory:
+            def request_open(candidate_ref, operation_id):
+                request_path = Path(directory) / (operation_id + ".request.json")
+                response_path = Path(directory) / (operation_id + ".response.json")
+                request_path.write_text(json.dumps({
+                    "schema_version": TOOL.MISSION_HOST_BRIDGE_REQUEST_SCHEMA_VERSION,
+                    "action": "open_participant_admission_case",
+                    "binding": {"project_id": BSD.project_id, "mission_id": self.h.mission_id},
+                    "payload": {"binding": deep_thaw(self.h.role1), "operation_id": operation_id,
+                                "request": {"candidate_ref": candidate_ref, "intermediate": proposal}},
+                }), encoding="utf-8")
+                return_code = TOOL.main(["host-bridge", "--workspace-root", str(self.h.store.paths.root),
+                    "--project-id", BSD.project_id, "--mission-id", self.h.mission_id,
+                    "--request", str(request_path), "--response", str(response_path), "--format", "json"])
+                return return_code, json.loads(response_path.read_text(encoding="utf-8"))
+
+            for attempt in ("diagonal.first", "diagonal.retry"):
+                code, result = request_open(construction, attempt)
+                self.assertEqual(code, 1, result["errors"])
+                error, = result["errors"]
+                self.assertEqual(error["code"], "intermediate_admission_candidate_kind_ineligible", error)
+                self.assertEqual(error["outcome"], "case_not_opened")
+                self.assertEqual(error["candidate_kind"], "construction")
+                self.assertEqual(error["eligible_candidate_kinds"], ["lemma", "mathematical_statement"])
+                self.assertEqual(self.h.store.read_metadata()["current_project_commit"], cut)
+            code, mismatch = request_open({**construction, "payload_sha256": "0" * 64}, "diagonal.wrong-digest")
+            self.assertEqual(code, 1)
+            error, = mismatch["errors"]
+            self.assertEqual(error["code"], "admission_candidate_invalid", error)
+            self.assertNotIn("candidate_kind", error)
+            self.assertNotIn("outcome", error)
+            self.assertEqual(self.h.store.read_metadata()["current_project_commit"], cut)
+
+            source = {"id": construction["id"], "revision": construction["revision"]}
+            qualifier = "Only pairs in the image of the selected map are covered."
+            statement = self.candidate("diagonal-equality", "The two coordinates of every image agree.",
+                "Both coordinates are the input integer x.", proposal_kind="mathematical_statement",
+                supporting_refs=[source], genealogy=[{"relation": "derived_from", "candidate": source}],
+                limitations=[qualifier])
+            code, response = request_open(statement, "diagonal.statement")
+            self.assertEqual(code, 0, response["errors"])
+            opened = response["data"]
+        case = self.h.store.read_intermediate_case(_evidence_ref(opened["case_ref"]))
+        self.assertEqual(opened["status"], "opened")
+        self.assertEqual(opened["mathematical_effect"], "none")
+        self.assertEqual(case.candidate_ref.digest_sha256, statement["payload_sha256"])
+        self.assertEqual(case.claim["proposal_kind"], "mathematical_statement")
+        self.assertIn(qualifier, case.claim["limitations"])
+        self.assertIn(construction["payload_sha256"], [row.payload_sha256 for row in case.source_closure])
+
     def test_objection_reconsideration_and_successor_after_rejection(self):
         claim_id = "claim.positive-square"
         candidate = self.candidate("all-positive", "For every real x, x² is positive.",

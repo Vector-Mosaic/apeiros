@@ -1751,6 +1751,20 @@ export function participantClosedGrantDecision(error: unknown): string | null {
     && handle.trim() === handle ? handle : null
 }
 
+export function intermediateCaseKindRefusal(error: unknown): JsonObject | null {
+  if (!(error instanceof MissionBridgeError) || error.exitCode !== 1 || error.terminationSignal !== null
+      || error.processDiagnostic.responseError !== null || error.commandDiagnostic?.action !== 'open_participant_admission_case'
+      || error.ownerErrors.length !== 1) return null
+  const [issue] = error.ownerErrors
+  if (!isRecord(issue) || issue.code !== 'intermediate_admission_candidate_kind_ineligible'
+      || issue.outcome !== 'case_not_opened' || typeof issue.candidate_kind !== 'string'
+      || !['construction', 'mechanism', 'proof_architecture'].includes(issue.candidate_kind)
+      || !Array.isArray(issue.eligible_candidate_kinds) || issue.eligible_candidate_kinds.length !== 2
+      || !issue.eligible_candidate_kinds.includes('lemma') || !issue.eligible_candidate_kinds.includes('mathematical_statement')) return null
+  return { code: issue.code, outcome: issue.outcome, candidate_kind: issue.candidate_kind,
+    eligible_candidate_kinds: issue.eligible_candidate_kinds }
+}
+
 /** Only the installed participant guide supplies field names and constraints.
  * An owner error's message, arbitrary object keys and process diagnostics can
  * contain private material. None of them are needed to correct a request. */
