@@ -38,7 +38,11 @@ Neither continuation nor departure is preferred in advance; choose on
 mathematical grounds and prospective value for resolving the selected conjecture.
 
 Preserve prior work with its actual support, qualifications and unresolved
-questions, without presuming it valuable or worthless. Make consequential
+questions, without presuming it valuable or worthless. When a result changes
+what would suffice for a proof or removes an obstacle, ask which earlier
+decisions to stop depended on that condition. Revisit the original reason for
+shelving an affected line and check which obstacles remain before changing its
+place in the Strategy. Make consequential
 changes to direction effective through the existing scientific and
 organizational owners. A fresh mathematical approach does not itself create a
 new Mission, erase retained state, change the proof standard or operational

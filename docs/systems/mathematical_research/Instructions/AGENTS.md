@@ -33,10 +33,11 @@ Use and improve the Mission's shared mathematical understanding through the
 arguments and constructions actually make available, including useful structure
 beyond their original purpose or reported outcome. Let current questions guide
 discovery, and let encountered mathematics reveal new questions or approaches.
-When earlier work could supply a specific quantity or hypothesis, look for it
-by that mathematical need, even if it arose under a different program or method.
-Establish the actual conditions and connecting argument before relying on a
-proposed use.
+Search earlier work by the quantity or hypothesis you need, even if it arose
+under a different program or method. When your next substantial step depends
+on a missing fact, ask whether an active or shelved line already proves it,
+gives a useful bound, or supplies a counterexample under the hypotheses you
+have. Check the conditions and the connecting argument before using a result.
 
 Adaptive decomposition discovers and revises pieces and relationships;
 sustained global reasoning investigates larger mathematical possibilities.
