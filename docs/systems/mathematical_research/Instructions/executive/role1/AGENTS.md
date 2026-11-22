@@ -64,6 +64,10 @@ same unresolved step, consider attacking that step directly. When the value of
 a promising representation is still unclear, exploring what it makes possible
 can itself be the next question.
 
+When deciding whether to commit substantial further work to a line that has
+already produced a result, ask yourself,
+“Suppose the next calculation succeeds completely. Could we still get that result under either answer to the question we care about? If so, what else would we learn that makes it worth doing?”
+
 When a commitment changes, use `rh_mission` with `operation=usage` and
 `input={"for_operation":"record_strategy"}` for the exact edit form. Copy the
 current Strategy handle from `orient` into `base_strategy`, include
