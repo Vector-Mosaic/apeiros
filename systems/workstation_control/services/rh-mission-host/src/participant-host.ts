@@ -337,7 +337,8 @@ function hasPartialActiveRead(execution: ParticipantExecutionRecord): boolean {
   return execution.phase === 'unknown' && execution.failure === null && !execution.pendingStoppedRecovery
     && execution.nativeThreadId !== null && execution.nativeCustodyId !== null
     && prior?.freshness === 'partial' && prior.lifecycle === 'active' && prior.threadId === execution.nativeThreadId
-    && prior.executionId === execution.executionId && (prior.control as JsonObject | null)?.custodyId === execution.nativeCustodyId
+    && prior.executionId === execution.executionId && ((prior.control as JsonObject | null)?.custodyId === execution.nativeCustodyId
+      || (prior.mode === 'turn' && prior.control === null && prior.releasedTurnCustodyId === execution.nativeCustodyId))
 }
 
 const ORGANIZATION_TOOL: DynamicToolSpec = {
@@ -1374,6 +1375,7 @@ export class ParticipantMissionHost {
     this.helperRetirementsPending.delete(execution.executionId)
     this.modelPolicyRebindings.delete(execution.executionId)
     let boundaryStarted = false
+    let resumedExisting = false
     let preparationStage = 'request_binding'
     try {
       if (recovery) {
@@ -1411,6 +1413,7 @@ export class ParticipantMissionHost {
           const ready = this.lookupExecution(execution.executionId)!
           preparationStage = 'resume_native_participant'
           await boundary.resumeManagedParticipant(text(ready.nativeThreadId, 'recovered native identity'), this.nativeRequest(ready))
+          resumedExisting = true
         } else {
           if (inert) {
             await boundary.stop()
@@ -1433,6 +1436,10 @@ export class ParticipantMissionHost {
       const actual = await boundary.readManagedParticipantState(text(current.nativeThreadId, 'started execution'))
       if (await this.recordNativeCompletion(current, actual)) return
       if (actual.freshness !== 'fresh') {
+        if (current.request.mode === 'turn' && actual.lifecycle === 'active') {
+          await this.recordTurnActivation(current, boundary, actual, resumedExisting)
+          return
+        }
         await this.updateExecution(execution.executionId, { phase: 'unknown', lastNativeState: operationalNativeReadback(actual) })
         return
       }
@@ -1440,7 +1447,11 @@ export class ParticipantMissionHost {
         await this.parkExecution(current, boundary, 'operator_stop', await this.executionStopIdentity(current))
         return
       }
-      if (current.request.mode === 'goal' && actual.goal?.status !== 'active' && actual.goal?.status !== 'blocked') {
+      if (current.request.mode === 'turn') {
+        await this.recordTurnActivation(current, boundary, actual, resumedExisting)
+        return
+      }
+      if (actual.goal?.status !== 'active' && actual.goal?.status !== 'blocked') {
         await this.updateExecution(execution.executionId, { phase: 'unknown', lastNativeState: operationalNativeReadback(actual),
           failure: { reason: 'native_goal_not_active_after_materialization', actual_goal_status: actual.goal?.status ?? null } })
         return
@@ -1510,7 +1521,8 @@ export class ParticipantMissionHost {
       await boundary.resumeManagedParticipant(text(execution.nativeThreadId, 'resume identity'), this.nativeRequest(execution))
       const actual = await boundary.readManagedParticipantState(execution.nativeThreadId!)
       if (await this.recordNativeCompletion(execution, actual)) return
-      if (actual.freshness === 'fresh' && actual.lifecycle === 'active' && (actual.mode === 'turn' || ['active', 'blocked'].includes(actual.goal?.status ?? ''))) {
+      if (actual.mode === 'turn') return this.recordTurnActivation(execution, boundary, actual, true)
+      if (actual.freshness === 'fresh' && actual.lifecycle === 'active' && ['active', 'blocked'].includes(actual.goal?.status ?? '')) {
         await this.updateExecution(execution.executionId, { phase: 'running', lastNativeState: operationalNativeReadback(actual) })
         await this.reportExecution(execution, 'running')
       } else await this.updateExecution(execution.executionId, { phase: 'unknown', lastNativeState: operationalNativeReadback(actual) })
@@ -1518,6 +1530,68 @@ export class ParticipantMissionHost {
     this.starts.set(execution.executionId, resuming)
     void resuming.finally(() => { if (this.starts.get(execution.executionId) === resuming) this.starts.delete(execution.executionId) }).catch(() => undefined)
     return resuming
+  }
+
+  /** Releasing a parked Session preserves a surviving turn. An interrupted
+   * bounded turn has no native scheduler to start its successor. */
+  private async recordTurnActivation(execution: ParticipantExecutionRecord, boundary: ParticipantNativeExecution,
+    actual: ManagedParticipantState, resumed: boolean): Promise<void> {
+    const binding = this.binding(execution)
+    const custodyId = execution.nativeCustodyId
+    const current = () => this.lookupExecution(execution.executionId)!
+    const eligible = () => {
+      const now = current()
+      return this.boundaries.get(now.executionId) === boundary && now.nativeThreadId === binding.nativeThreadId
+        && now.nativeCustodyId === custodyId && !this.stopping && !this.closing && !this.requireControl().blocked()
+        && !this.directionBlocks(now) && !this.calculationRegistrationHolds.has(now.executionId)
+        && this.disposition(now) === 'continue'
+    }
+    const previous = actual.latestTurn
+    if (resumed && custodyId && actual.mode === 'turn' && actual.threadId === binding.nativeThreadId
+        && actual.executionId === binding.executionId && actual.freshness === 'fresh' && actual.lifecycle === 'active'
+        && actual.control?.custodyId === custodyId && !actual.control.held && !actual.control.unsupportedReason && !actual.uncertainInputs.length
+        && actual.activeTurnId === null && previous?.status === 'interrupted' && eligible()) {
+      const id = operationId(execution.executionId, 'continue_interrupted_turn:' + previous.id)
+      const request = { kind: 'continue_interrupted_turn', interrupted_turn_id: previous.id, assignment_id: execution.assignmentId }
+      let pending = false
+      let outcome = await boundary.presentParticipantInput(binding.nativeThreadId, { deliveryId: id,
+        text: 'Your previous turn was interrupted. Continue the unfinished work of your current assignment from this thread. Check the original outcome of any pending submission. If the work is already complete, report its existing result and finish.' }, {
+        afterInterruptedTurn: { turnId: previous.id, custodyId, admit: async () => {
+          if (!eligible()) return false
+          try {
+            const admission = await this.requireControl().admit(() => eligible() ? this.operations.begin(id, binding, request) : Promise.resolve(null))
+            pending = admission?.state === 'pending'
+            return admission?.state === 'new'
+          } catch (error) {
+            if (error instanceof ParticipantAdmissionDeniedError) return false
+            throw error
+          }
+        } },
+      })
+      if (pending || outcome.state === 'uncertain') {
+        let cursor: string | null = null
+        do {
+          const page = await boundary.reconcileParticipantInput(binding.nativeThreadId, id, cursor)
+          outcome = page.result
+          cursor = page.nextCursor
+        } while (cursor && outcome.state !== 'accepted')
+      }
+      if (outcome.state === 'accepted' && outcome.nativeTurnId && outcome.nativeTurnId !== previous.id) {
+        await this.operations.complete(id, binding, request, { continued_turn_id: outcome.nativeTurnId })
+      }
+      actual = await boundary.readManagedParticipantState(binding.nativeThreadId)
+      if (await this.recordNativeCompletion(current(), actual)) return
+    }
+    if (!eligible()) return
+    const running = actual.freshness === 'fresh' && actual.lifecycle === 'active' && actual.control?.held === false
+      && actual.threadId === binding.nativeThreadId && actual.executionId === binding.executionId && actual.control.custodyId === custodyId
+      && actual.activeTurnId !== null
+    const readback = operationalNativeReadback(actual)
+    if (actual.freshness === 'partial' && actual.control === null) readback.releasedTurnCustodyId = custodyId
+    await this.updateExecution(execution.executionId, { phase: running ? 'running' : 'unknown',
+      lastNativeState: readback, failure: running || actual.freshness !== 'fresh' ? null
+        : { reason: 'native_turn_not_active_after_release' } })
+    if (running) await this.reportExecution(current(), 'running')
   }
 
   private authenticated(executionId: string, call: DynamicToolCall, context: GoalEpochOperationContext): ParticipantExecutionRecord {
@@ -2600,6 +2674,11 @@ export class ParticipantMissionHost {
         && !this.calculationRegistrationHolds.has(current.executionId)
       if (recheckActive && !activationStillCurrent(this.lookupExecution(execution.executionId)!)) return
       if (await this.recordNativeCompletion(execution, actual)) return
+      if (actual.mode === 'turn' && (recheckActive || (execution.phase === 'unknown'
+          && execution.failure?.reason === 'native_turn_not_active_after_release'))) {
+        await this.recordTurnActivation(execution, boundary, actual, true)
+        return
+      }
       const confirmedActive = recheckActive && actual.freshness === 'fresh' && actual.lifecycle === 'active'
         && actual.control?.held === false && !actual.control.unsupportedReason && actual.uncertainInputs.length === 0
         && (actual.mode === 'goal' ? ['active', 'blocked'].includes(actual.goal?.status ?? '') : actual.activeTurnId !== null)

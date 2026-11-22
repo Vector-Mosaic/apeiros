@@ -5831,6 +5831,10 @@ export class CodexAppServerBoundary
     requireNonEmpty(input.text, 'text')
     if (input.inputKind !== undefined && input.inputKind !== 'runtime_policy') throw new Error('unknown managed input kind')
     const active = options.activeHelperTurn
+    const after = options.afterInterruptedTurn
+    if (after && (managed.identity.mode !== 'turn' || managed.internalHelperParentThreadId || active
+        || options.requireHeld || options.prepared || options.onPrepared || input.inputKind
+        || !after.turnId || !after.custodyId)) throw new Error('interrupted turn continuation requires its original bounded root')
     if (active && (!managed.internalHelperParentThreadId || input.inputKind !== undefined || options.requireHeld
         || options.prepared || !options.onPrepared || !active.turnId || !active.custodyId)) {
       throw new Error('active helper notices require the original child turn and its canonical receipt owner')
@@ -5850,6 +5854,15 @@ export class CodexAppServerBoundary
       const runtime = binding?.runtime
       if (!runtime || runtime.stopping || ['retired', 'retiring'].includes(managed.lifecycle)) return result
       const control = await this.nativeManagedControl(managed, 'read')
+      if (after) {
+        // All root input and hold/release requests use this same queue. Never
+        // steer an intervening turn or append a continuation to held history.
+        if (runtime.activeTurnId !== null || managed.lifecycle !== 'active' || control.held || control.unsupportedReason
+            || control.custodyId !== after.custodyId) return result
+        const page = extractResult(await this.request('thread/turns/list', { threadId, limit: 1, sortDirection: 'desc' }))
+        const latest = page?.data?.[0]
+        if (latest?.id !== after.turnId || latest.status !== 'interrupted') return result
+      }
       if (active && (control.held || managed.internalHelperClosed || managed.custodyId !== active.custodyId
           || control.custodyId !== active.custodyId || binding?.descendant?.parentThreadId !== managed.internalHelperParentThreadId
           || binding?.descendant?.status !== 'active' || binding.descendant.activeTurnId !== active.turnId)) return result
@@ -5906,6 +5919,7 @@ export class CodexAppServerBoundary
       const method = turnId ? 'turn/steer' : 'turn/start'
       // Capability rejection is known before dispatch, not uncertain delivery.
       this.assertInferenceAllowed(method, {})
+      if (after && (method !== 'turn/start' || !await after.admit())) return result
       // Identity is recorded before dispatch. clientUserMessageId is a correlation
       // identity, not a native deduplication guarantee.
       const pending = { ...result, state: 'uncertain' as const, reason: 'native input acknowledgement pending' }

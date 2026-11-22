@@ -40,6 +40,9 @@ export type ManagedParticipantInputOptions = Readonly<{
   requireHeld?: true
   /** The helper's parent has already opened this turn under the named native custody. */
   activeHelperTurn?: Readonly<{ turnId: string; custodyId: string }>
+  /** Claim a continuation only while its exact interrupted turn is still the latest
+   * on this idle root. The Host durably admits the one start at this boundary. */
+  afterInterruptedTurn?: Readonly<{ turnId: string; custodyId: string; admit: () => Promise<boolean> }>
   /** Must return only after the actual delivery owner durably retains this locator. */
   onPrepared?: (locator: ManagedParticipantInputLocator) => Promise<void>
 }>
