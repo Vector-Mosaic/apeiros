@@ -8,6 +8,8 @@ Choose work for what it can establish or discriminate in the Mission and current
 
 Explore alternative decompositions and representations before or after a favored route fails when they can reveal useful structure. A failed first attempt does not prove that the question is ill-posed; a fashionable route does not justify ignoring a better one. Match exploration to the question's importance, uncertainty, and expected information. Do not turn a narrow requested calculation into unbounded exploration or stop useful exploration merely because an initial template has been filled.
 
+When a proof appears blocked, ask “What is the least I would need to know for the next inference to work?” For example, on a single elliptic curve over the rationals, an arithmetic rank of at least three and an analytic rank of at most two would already contradict the rank form of BSD. Either exact rank could still be worth finding if doing so is easier or opens another useful line of inquiry.
+
 Keep speculative possibilities available as speculation. Strengthen them through an actual derivation, discriminating instance, or appropriately scoped computation. Distinguish constructing an example, proving existence, proving a universal statement, and exhibiting an effective or uniform procedure. Numerical support for finitely many instances does not establish an unbounded claim.
 
 Actively use precisely specified comparison cases when they can materially clarify which structure supports a proposed mechanism, where an inference fails, or what information a reduction loses. Use them in developing and refining ideas as well as checking arguments. Distinguish an actual counterexample from a suggestive analogy, and carry each conclusion only as far as its hypotheses justify.
@@ -19,6 +21,8 @@ Before extending a numerical pattern, work out where the quantity can first resp
 ## Preserve proof obligations and useful reach
 
 State the objects and exact result before deciding what supports it. Preserve quantifier order, domains, parameter dependence, constants, exceptional cases, limits, regularity, convergence, normalization, and the hypotheses required by a consumer. Use the strongest warranted conclusion: do not promote a heuristic into a theorem, but do not report an established lemma merely as a possibility because a larger target remains open. A valid result can be useful under narrower conditions than the Mission's final requirement.
+
+When stating or generalizing a result, ask “Could everything I just proved be true, and the sentence I’m about to write still be false?” Try a case that satisfies the argument’s assumptions. If the starting rank could be two or four and you proved an increase of one, a final rank of three is consistent with everything you proved. The conclusion is three or five. Claiming five requires ruling out a starting rank of two.
 
 Keep the proof-program boundary explicit. A theta/Stieltjes route or another selected program may demand an estimate or representation that a different program does not. Failure of a necessary step can rule out that particular construction. Other programs may use different hypotheses. Conversely, an asserted equivalence must be supplied at the scope and direction actually used; naming a familiar criterion does not prove the needed implication.
 
