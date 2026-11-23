@@ -1740,6 +1740,79 @@ test('an executive with a partial post-resume read becomes running on a fresh re
   } finally { controller.abort(); await running?.catch(() => undefined); await h.host.close(); await h.cleanup() }
 })
 
+test('a transferred bounded successor reports only its existing active native turn on ordinary scheduling', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  const ids = ['active', 'preparing', 'finished', 'interrupted', 'held', 'partial', 'wrong-thread', 'wrong-execution', 'wrong-custody']
+  for (const id of ids) {
+    await h.add(id, 'mission.role1', 'admitter', 'case-' + id)
+    Object.assign(h.rows.get('participant:participant-' + id)!.document, { status: 'preparing', execution_state: 'not_started' })
+    h.rows.get('assignment:case-' + id)!.document.current_holder_participant_id = 'predecessor-' + id
+    await h.store.update(state => {
+      const execution = state.executions[id]!
+      execution.request = { ...execution.request, mode: 'turn', initialInput: { deliveryId: 'initial-' + id, text: 'Decide this exact case.' } }
+    })
+    h.live.set(id, { ...h.live.get(id)!, mode: 'turn', goal: null, activeTurnId: 'original-turn', latestTurn: { id: 'original-turn', status: 'inProgress' } })
+  }
+  const owner = h.host as unknown as {
+    boundaryFactory: { create(workspace: string, callback: ParticipantBoundaryCallbacks): ParticipantNativeExecution }
+    startExecution(execution: ParticipantExecutionRecord, recovery: boolean): Promise<void>
+    work: Map<string, Promise<void>>
+  }
+  const create = owner.boundaryFactory.create.bind(owner.boundaryFactory)
+  owner.boundaryFactory.create = (workspace, callback) => {
+    const native = create(workspace, callback)
+    native.presentParticipantInput = async () => assert.fail('ownership transfer submitted an additional native input')
+    return native
+  }
+  await h.host.initialize()
+  for (const execution of h.host.executions()) {
+    await owner.startExecution(execution, true)
+    assert.equal(h.host.lookupExecution(execution.executionId)!.phase, 'materialized')
+  }
+  assert.equal(h.calls.some(call => call.operation === 'report_execution'), false)
+  const requests = [...h.nativeRequests]
+  const nativeChanges = h.calls.length
+  const original = new Map(h.live)
+  for (const id of ids.filter(id => id !== 'preparing')) {
+    const participant = h.rows.get('participant:participant-' + id)!, assignment = h.rows.get('assignment:case-' + id)!
+    h.rows.set('participant:participant-' + id, { ...participant, revision: 2, document: { ...participant.document, status: 'active' } })
+    h.rows.set('assignment:case-' + id, { ...assignment, revision: 2, document: { ...assignment.document, current_holder_participant_id: 'participant-' + id } })
+    const state = original.get(id)!
+    if (id === 'finished' || id === 'interrupted') h.live.set(id, { ...state, activeTurnId: null, latestTurn: { id: 'original-turn', status: id === 'finished' ? 'completed' : 'interrupted' } })
+    if (id === 'held') h.live.set(id, { ...state, control: { ...state.control!, held: true } })
+    if (id === 'partial') h.live.set(id, { ...state, freshness: 'partial', readErrors: [{ source: 'thread', reason: 'incomplete' }] })
+    if (id === 'wrong-thread') h.live.set(id, { ...state, threadId: 'another-thread' })
+    if (id === 'wrong-execution') h.live.set(id, { ...state, executionId: 'another-execution' })
+    if (id === 'wrong-custody') h.live.set(id, { ...state, control: { ...state.control!, custodyId: 'another-session' } })
+  }
+  await h.host.freshOrganization({ mode: 'list' })
+  const read = h.bridge.readOrganization.bind(h.bridge)
+  const reports: Array<{ id: string; state: unknown }> = []
+  const execute = h.bridge.executeOrganizationOperation.bind(h.bridge)
+  h.bridge.executeOrganizationOperation = async (request, ...rest) => {
+    if (request.operation === 'report_execution') reports.push({ id: String(request.input.execution_id), state: request.input.execution_state })
+    return execute(request, ...rest)
+  }
+  let polls = 0
+  h.bridge.readOrganization = async (...args) => {
+    const response = await read(...args)
+    if (args[0].mode !== 'mission_execution') return response
+    await Promise.all([...owner.work.values()])
+    if (++polls < 3) return response
+    assert.deepEqual(reports.filter(report => report.state === 'running'), [{ id: 'active', state: 'running' }])
+    for (const id of ids) assert.equal(h.host.lookupExecution(id)!.phase === 'running', id === 'active', id)
+    assert.deepEqual(h.nativeRequests, requests)
+    assert.equal(h.calls.slice(nativeChanges).some(call => ['activate', 'release-native'].includes(call.operation)), false)
+    // Return the real binding after the injected partial and mismatched reads
+    // so orderly service shutdown can park the actual family.
+    for (const id of ['partial', 'wrong-thread', 'wrong-execution', 'wrong-custody']) h.live.set(id, original.get(id)!)
+    return { ...response, effective: false }
+  }
+  assert.equal((await h.host.run()).status, 'mission_stopped')
+  await h.host.close()
+})
+
 test('a scientific write drains across a pause and a later refusal preserves the exact unexecuted request', async t => {
   let control!: ParticipantControl
   let admissionOpen = true

@@ -2684,31 +2684,39 @@ export class ParticipantMissionHost {
     }
     if (this.directionBlocks(execution) || this.calculationRegistrationHolds.has(execution.executionId)) return
     const recheckActive = hasPartialActiveRead(execution)
+    // A bounded successor can take its first turn during preparation. Once it
+    // becomes the holder, the existing turn need not emit another start event.
+    const recheckMaterializedTurn = execution.phase === 'materialized' && execution.request.mode === 'turn'
+      && disposition === 'continue' && !this.starts.has(execution.executionId)
+    const checkActivation = recheckActive || recheckMaterializedTurn
     if (!boundary) {
       if (execution.phase === 'completed') return
       await this.startExecution(execution, true)
     } else if ((execution.phase === 'suspended' || execution.phase === 'suspending') && !this.helperRetirementsPending.has(execution.executionId)) {
       await this.resumeExistingExecution(execution, boundary)
-    } else if (this.nativeChanged.delete(execution.executionId) || this.helperRetirementsPending.has(execution.executionId) || recheckActive) {
+    } else if (this.nativeChanged.has(execution.executionId) || this.helperRetirementsPending.has(execution.executionId) || checkActivation) {
+      const nativeChanged = this.nativeChanged.delete(execution.executionId)
       const before = await boundary.readManagedParticipantState(text(execution.nativeThreadId, 'native state identity'))
-      if (recheckActive && (before.threadId !== execution.nativeThreadId || before.executionId !== execution.executionId
+      if (checkActivation && (before.threadId !== execution.nativeThreadId || before.executionId !== execution.executionId
           || before.control?.custodyId !== execution.nativeCustodyId)) return
-      const actual = await this.settleHelperRetirement(execution, boundary, before)
+      const transferReadOnly = recheckMaterializedTurn && !nativeChanged && !this.helperRetirementsPending.has(execution.executionId)
+      const actual = transferReadOnly ? before : await this.settleHelperRetirement(execution, boundary, before)
       if (!actual) return
-      const activationStillCurrent = (current: ParticipantExecutionRecord) => hasPartialActiveRead(current)
+      const activationStillCurrent = (current: ParticipantExecutionRecord) =>
+        (hasPartialActiveRead(current) || (recheckMaterializedTurn && current.phase === 'materialized'))
         && this.boundaries.get(current.executionId) === boundary && actual.threadId === current.nativeThreadId
         && actual.executionId === current.executionId && actual.mode === current.request.mode
         && actual.control?.custodyId === current.nativeCustodyId && this.disposition(current) === 'continue'
         && !this.stopping && !this.requireControl().blocked() && !this.directionBlocks(current)
         && !this.calculationRegistrationHolds.has(current.executionId)
-      if (recheckActive && !activationStillCurrent(this.lookupExecution(execution.executionId)!)) return
+      if (checkActivation && !activationStillCurrent(this.lookupExecution(execution.executionId)!)) return
       if (await this.recordNativeCompletion(execution, actual)) return
       if (actual.mode === 'turn' && (recheckActive || (execution.phase === 'unknown'
           && execution.failure?.reason === 'native_turn_not_active_after_release'))) {
         await this.recordTurnActivation(execution, boundary, actual, true)
         return
       }
-      const confirmedActive = recheckActive && actual.freshness === 'fresh' && actual.lifecycle === 'active'
+      const confirmedActive = checkActivation && actual.freshness === 'fresh' && actual.lifecycle === 'active'
         && actual.control?.held === false && !actual.control.unsupportedReason && actual.uncertainInputs.length === 0
         && (actual.mode === 'goal' ? ['active', 'blocked'].includes(actual.goal?.status ?? '') : actual.activeTurnId !== null)
       if (confirmedActive || (actual.freshness === 'fresh' && nativeCompletionHasWork(actual) && execution.phase === 'completed')) {
