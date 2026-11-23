@@ -32,6 +32,7 @@ from .intermediate_admission import (
 from .context_revision import read_context_revision
 from .json_support import canonical_json_bytes
 from .mission_operation_contract import (
+    INTERMEDIATE_DECISION_GUIDANCE, INTERMEDIATE_REVIEW_GUIDANCE,
     validate_participant_admission_case_request, validate_admission_review_request,
     validate_admission_decision_request, validate_candidate_a1_review_request,
 )
@@ -444,7 +445,9 @@ def execute_participant_formal(service: Any, request: Mapping[str, Any], *, gran
                             "purpose": "Independently examine the exact assigned claim. A correction reviewer receives the prior material-objection Review and may report no remaining objection only with an individually source-backed resolution of each indexed objection on the unchanged case. Shared scientific sources remain available.",
                             **({"terminal_reconstruction": TERMINAL_RECONSTRUCTION_GUIDANCE}
                                if role != "candidate_a1_reviewer" and not intermediate else {}),
-                            **({"submission_effect": "An author-disjoint approve Decision after a separate favorable review atomically publishes only this intermediate claim revision. The complete-target process owns the terminal verdict."} if intermediate else {}),
+                            **({"submission_fields": INTERMEDIATE_REVIEW_GUIDANCE if role == "admission_reviewer" else INTERMEDIATE_DECISION_GUIDANCE,
+                                "submission_effect": "An author-disjoint approve Decision after a separate favorable review atomically publishes only this intermediate claim revision. The complete-target process owns the terminal verdict."}
+                               if intermediate else {}),
                             "target": deep_thaw(grant["candidate_ref"] if role == "candidate_a1_reviewer" else grant["case_ref"]),
                             "canonical_effect": "none", "public_effect": "none"})
     if parsed["mode"] == "retrieve":
@@ -501,7 +504,8 @@ def _submit_admission(service: Any, parsed: Mapping[str, Any], grant: Mapping[st
     intermediate = case_ref.evidence_id.startswith(INTERMEDIATE_CASE_PREFIX)
     if intermediate:
         if "reconstruction" in parsed or "verified_reconstruction" in parsed:
-            _fail("admission_reconstruction_invalid", "Only complete-target Admission takes a terminal reconstruction.")
+            _fail("intermediate_admission_terminal_field",
+                  INTERMEDIATE_REVIEW_GUIDANCE if reviewing else INTERMEDIATE_DECISION_GUIDANCE)
         case = service._store.read_intermediate_case(case_ref)
         baseline = _intermediate_baseline(service)
     else:

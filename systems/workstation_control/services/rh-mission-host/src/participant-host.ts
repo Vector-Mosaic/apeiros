@@ -195,6 +195,7 @@ function retainedAdmissionDenial(original: ParticipantOperationState): boolean {
   if (tool === 'rh_mission_formal_grant' && (error?.code === 'participant_formal_case_decided'
     || error?.code === 'participant_formal_grant_launch_pending')) return error.outcome === 'grant_not_issued'
   if (error?.outcome !== 'not_executed') return false
+  if (tool === 'rh_mission_admission' && error.code === 'intermediate_admission_terminal_field') return true
   if (tool === 'rh_mission' && error.code === 'mission_operation_request_invalid') return true
   if (tool === 'rh_mission_message' && error.code === 'participant_message_send_invalid') return true
   if (tool === 'rh_mission_a1_review' || tool === 'rh_mission_admission') return error.code === 'participant_runtime_formal_grant_required'
@@ -238,6 +239,20 @@ function missionExecutionReadBusy(error: unknown): boolean {
     command.owner_failure_diagnostic !== undefined && error.ownerErrors.length === 1 &&
     owner !== null && typeof owner === 'object' && !Array.isArray(owner) &&
     (owner as JsonObject).code === 'mission_operation_unavailable'
+}
+
+function intermediateSubmissionCorrection(error: unknown, request: JsonObject): string | null {
+  if (!(error instanceof MissionBridgeError) || error.exitCode !== 1 || error.terminationSignal !== null ||
+      error.processDiagnostic.responseError !== null || error.commandDiagnostic?.action !== 'execute_participant_formal' ||
+      error.ownerErrors.length !== 1 || request.mode !== 'submit') return null
+  const [issue] = error.ownerErrors
+  if (issue === null || typeof issue !== 'object' || Array.isArray(issue) ||
+      (issue as JsonObject).code !== 'intermediate_admission_terminal_field') return null
+  if ('reconstruction' in request)
+    return 'Core declined this intermediate Review before recording it. Move the mathematical derivation into review_finding, keep its sources in cited_basis, omit reconstruction, and submit the corrected Review.'
+  if ('verified_reconstruction' in request)
+    return 'Core declined this intermediate Decision before recording it. Explain the decisive inference in decision_basis, omit verified_reconstruction, and submit the corrected Decision.'
+  return null
 }
 
 function nativeOutputCollections(execution: ParticipantExecutionRecord) {
@@ -1882,6 +1897,8 @@ export class ParticipantMissionHost {
           ? argumentsObject.input as JsonObject | null : null
       const kindRefusal = intermediateRequest?.intermediate != null && admittedRequestDigest !== null && ownerDispatchStarted && !responseRecorded
         ? intermediateCaseKindRefusal(error) : null
+      const submissionCorrection = call.tool === 'rh_mission_admission' && admittedRequestDigest !== null && ownerDispatchStarted && !responseRecorded
+        ? intermediateSubmissionCorrection(error, argumentsObject) : null
       if (readOnly) {
         response = { status: 'read_failed', operation_id: originalId, error: wireError(error),
           meaning: 'This read returned no usable result. Its operation_id identifies this call; it is not a mutating operation receipt. Use the tool usage contract to correct an invalid request; unresolved owner failures require diagnosis.' }
@@ -1906,6 +1923,9 @@ export class ParticipantMissionHost {
           meaning: call.tool === 'rh_mission_formal_grant'
             ? 'The Host closed admission before requesting this formal grant. Read the original request with owner_read. Check the current assignment and personal grant after resume.'
             : 'The Host closed admission before dispatching this write. Read the original submission with owner_read. Once research resumes, submit it as a new call if it still applies.' }
+      } else if (submissionCorrection !== null) {
+        response = { status: 'rejected', operation_id: originalId, error: { code: 'intermediate_admission_terminal_field', outcome: 'not_executed' },
+          owner_read: originalOperationRead(originalId), meaning: submissionCorrection }
       } else if (kindRefusal !== null) {
         response = { status: 'rejected', operation_id: originalId, error: kindRefusal,
           owner_read: originalOperationRead(originalId),

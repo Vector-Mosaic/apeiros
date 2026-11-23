@@ -3023,6 +3023,16 @@ def _admission_material_objection_schema() -> Mapping[str, Any]:
     )
 
 
+INTERMEDIATE_REVIEW_GUIDANCE = (
+    "For an intermediate claim, put your mathematical derivation in review_finding and its sources in cited_basis. "
+    "Reserve the reconstruction field for a favorable complete-target Review."
+)
+INTERMEDIATE_DECISION_GUIDANCE = (
+    "For an intermediate claim, explain the decisive inference in decision_basis. "
+    "Reserve verified_reconstruction for a complete-target authorization."
+)
+
+
 def admission_review_request_schema() -> Mapping[str, Any]:
     return deep_freeze(
         {
@@ -3040,10 +3050,10 @@ def admission_review_request_schema() -> Mapping[str, Any]:
                     {
                         "mode": {"const": "submit"},
                         "disposition": _enum(*ADMISSION_REVIEW_DISPOSITIONS),
-                        "review_finding": _TEXT,
+                        "review_finding": {**_TEXT, "description": INTERMEDIATE_REVIEW_GUIDANCE},
                         "reconstruction": _closed({
                             "hypotheses": {**_TEXT, "description": "State the assumptions and domains actually checked."},
-                            "derivation": {**_TEXT, "description": "For a favorable complete-target Review, give your independent decisive inference. Use cited_basis for exact supporting sources."},
+                            "derivation": {**_TEXT, "description": "For a favorable complete-target Review only. Give your independent decisive inference and cite exact sources in cited_basis."},
                             "conclusion": {**_TEXT, "description": "State the result your derivation establishes, including its scope."},
                         }),
                         "objections": _array(_admission_material_objection_schema()),
@@ -3093,7 +3103,7 @@ def admission_decision_request_schema() -> Mapping[str, Any]:
                     {
                         "mode": {"const": "submit"},
                         "disposition": {"const": "authorize_exact_delta"},
-                        "decision_basis": _TEXT,
+                        "decision_basis": {**_TEXT, "description": INTERMEDIATE_DECISION_GUIDANCE},
                         "verified_reconstruction": {**_LOWER_SHA256, "description": "For a complete-target authorization, copy the exact independent Review's payload_sha256 from retrieval. Explain in decision_basis how its reconstruction establishes the frozen claim."},
                         "limitations": _TEXTS,
                         "non_inferences": _TEXTS,

@@ -815,6 +815,51 @@ test('formal submission before its personal grant is recoverable; a lost reply a
   assert.equal(committed.length, 1)
 })
 
+test('intermediate Admission returns the field correction while uncertain formal submissions remain unresolved', async t => {
+  for (const role of ['admission_reviewer', 'admitter'] as const) await t.test(role, async t => {
+    const h = await harness()
+    await h.add('worker', 'mission.role1', role, 'local-lemma')
+    const issue = { code: 'intermediate_admission_terminal_field' }
+    const command = { action: 'execute_participant_formal' }
+    let failure = new MissionBridgeError('private diagnostic', 1, [issue], null, undefined, command)
+    let attempts = 0
+    const host = h.createHost(undefined, async () => { attempts++; throw failure })
+    t.after(async () => { try { await host.close() } finally { await h.cleanup() } })
+    const owner = host as unknown as { tool(id: string, call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult> }
+    const context = { signal: new AbortController().signal, rootThreadId: 'thread-worker', callerThreadId: 'thread-worker',
+      parentThreadId: null, depth: 0, turnId: 'turn', status: 'active', grantId: null, assignmentId: 'local-lemma',
+      executionId: 'worker', mode: 'turn' } as GoalEpochOperationContext
+    const args: JsonObject = role === 'admission_reviewer'
+      ? { mode: 'submit', disposition: 'no_material_objection', review_finding: 'Checked the sum.',
+        reconstruction: { hypotheses: 'a = 1', derivation: 'a + 1 = 2', conclusion: 'The sum is two.' } }
+      : { mode: 'submit', disposition: 'authorize_exact_delta', decision_basis: 'Checked the sum.', verified_reconstruction: 'a'.repeat(64) }
+    const call = async (callId: string, tool = 'rh_mission_admission', input = args) => {
+      const result = await owner.tool('worker', { threadId: 'thread-worker', turnId: 'turn', callId, tool, namespace: null, arguments: input }, context)
+      return { success: result.success, body: JSON.parse(result.contentItems[0]!.text) }
+    }
+    const denied = await call('submit')
+    assert.equal(denied.success, false)
+    assert.equal(denied.body.status, 'rejected')
+    assert.deepEqual(denied.body.error, { ...issue, outcome: 'not_executed' })
+    assert.match(denied.body.meaning, role === 'admission_reviewer' ? /review_finding/ : /decision_basis/)
+    const read = await call('read', denied.body.owner_read.tool, denied.body.owner_read.arguments)
+    assert.deepEqual(read.body.original_response, denied.body)
+    assert.deepEqual(read.body.original_request, { tool: 'rh_mission_admission', arguments: args })
+    assert.deepEqual(await call('submit'), denied)
+    assert.equal(attempts, 1)
+    for (const [id, error] of [
+      ['interrupted', new MissionBridgeError('private diagnostic', 1, [issue], 'SIGTERM', undefined, command)],
+      ['different-case-error', new MissionBridgeError('private diagnostic', 1, [{ code: 'admission_reconstruction_invalid' }], null, undefined, command)],
+    ] as const) {
+      failure = error
+      const uncertain = await call(id)
+      assert.equal(uncertain.body.status, 'not_confirmed')
+      assert.equal(uncertain.body.error.outcome, 'unresolved')
+      assert.doesNotMatch(JSON.stringify(uncertain), /private diagnostic/)
+    }
+  })
+})
+
 test('Role1 receives exact launch-pending and signed Decision grant refusals while interrupted issuance stays uncertain', async t => {
   const h = await harness()
   let runtime: Awaited<ReturnType<typeof createParticipantRuntime>> | undefined

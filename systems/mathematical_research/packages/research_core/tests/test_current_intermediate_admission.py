@@ -864,10 +864,15 @@ class BSDIntermediateAdmissionTests(IntermediateAdmissionHarness):
             return _assign_formal(self.h, self.interface, self.existing.context_ref, role, target, name=name)
 
         reviewer, grant = assign("admission_reviewer", "square-objection")
-        with self.assertRaisesRegex(MissionInterfaceError, "reconstruction|complete.target|terminal"):
+        usage = self.interface.execute_participant_formal({"mode": "usage"}, grant=grant, binding=reviewer)
+        self.assertIn("review_finding", usage["submission_fields"])
+        self.assertNotIn("terminal_reconstruction", usage)
+        with self.assertRaises(MissionInterfaceError) as refused:
             self.interface.execute_participant_formal({"mode": "submit", "disposition": "no_material_objection",
                 "review_finding": "Intermediate-only case.", "reconstruction": FINITE_SUM_RECONSTRUCTION},
                 grant=grant, binding=reviewer, operation_id="square-terminal-review-field")
+        self.assertEqual(refused.exception.code, "intermediate_admission_terminal_field")
+        self.assertFalse(self.h.store.read_intermediate_adjudication(case)[1])
         objection = {"exact_objection": "The domain of x is missing.", "affected_scope": "The asserted inequality.",
                      "materiality_basis": "Over the complex numbers, order is undefined."}
         initial = self.interface.execute_participant_formal({"mode": "submit", "disposition": "material_objection",
@@ -880,10 +885,15 @@ class BSDIntermediateAdmissionTests(IntermediateAdmissionHarness):
                 "objection_index": 0, "resolution": "The first four words quantify over all real x.",
                 "cited_basis": [citation]}]}, grant=grant, binding=corrected_reviewer, operation_id="square-reconsider")
         admitter, grant = assign("admitter", "square-admitter")
-        with self.assertRaisesRegex(MissionInterfaceError, "reconstruction|complete.target|terminal"):
+        usage = self.interface.execute_participant_formal({"mode": "usage"}, grant=grant, binding=admitter)
+        self.assertIn("decision_basis", usage["submission_fields"])
+        self.assertNotIn("terminal_reconstruction", usage)
+        with self.assertRaises(MissionInterfaceError) as refused:
             self.interface.execute_participant_formal({"mode": "submit", "disposition": "authorize_exact_delta",
                 "decision_basis": "Intermediate-only case.", "verified_reconstruction": grant["review_ref"]["payload_sha256"]},
                 grant=grant, binding=admitter, operation_id="square-terminal-decision-field")
+        self.assertEqual(refused.exception.code, "intermediate_admission_terminal_field")
+        self.assertIsNone(self.h.store.read_intermediate_adjudication(case)[2])
         packet = self.interface.execute_participant_formal({"mode": "retrieve"}, grant=grant, binding=admitter)
         self.assertEqual(len([row for row in packet["items"] if row["role"] == "independent_admission_review"]), 2)
         pending_actor, pending_grant = assign("admitter", "square-pending-admitter")

@@ -20,6 +20,9 @@ An invalidating disposition requires a concrete mathematical defect with the rel
 
 ## Admission reviewer
 
+For an intermediate claim, put the mathematical derivation in `review_finding`
+and identify its sources in `cited_basis`.
+
 For a complete-target Case, include your `reconstruction` whenever you submit
 `no_material_objection`, including when you correct an earlier Review.
 
@@ -36,6 +39,9 @@ Review the exact frozen Case. For a complete target claim, verify the exact stat
 A specific source-backed challenge may show that a preserved objection to the frozen Case was mistaken. Use a fresh reviewer grant bound to that original Review. Retrieve its exact objections and their order. Check the unchanged proof and each objection independently. A corrected `no_material_objection` submission requires an `objection_resolutions` entry for every zero-based objection index, the mathematical reason it fails and the exact sources establishing that reason. If any material objection remains, preserve it. A new premise, repaired argument or changed statement belongs to a new Candidate revision. A preference for another opinion gives no mathematical basis for correction.
 
 ## Admission admitter
+
+For an intermediate claim, give the mathematical grounds for your Decision in
+`decision_basis`. The `verified_reconstruction` field belongs to complete-target authorization.
 
 Act only after the case's required review has been persisted and through the separate admitter grant. `authorize_exact_delta` requires the exact applicable `no_material_objection` Review and is limited to the frozen delta. For an intermediate Case, authorization asks the Store to publish that exact claim revision during research. Check the returned effect before relying on it. A changed predecessor or dependency calls for fresh assessment. For a complete-target Case, the separate inactive canonical writer and later closeout retain their own authorities.
 
