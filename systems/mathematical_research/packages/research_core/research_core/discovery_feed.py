@@ -305,31 +305,26 @@ def _ack(sink: Callable[[dict[str, Any]], Mapping[str, Any]], request: dict[str,
     return response
 
 
-def advance_feed(service: Any, *, state_path: Path, sink: Callable[[dict[str, Any]], Mapping[str, Any]],
-                 page_size: int = 64, prepare_original: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
-                 stop_requested: Callable[[], bool] = lambda: False,
-                 upgrade_recipe_from: str | None = None, expected_index_id: str | None = None) -> dict[str, Any]:
-    """Commit one resumable indexing page, never one scientific transaction.
+def _read_once(_phase: str, read: Callable[..., Any], *args: Any) -> Any:
+    """Standalone readers perform each source acquisition once."""
+    return read(*args)
 
-    Stop between calls on SIGTERM/SIGINT. A failed/stopped call replays at most
-    this page; the engine acknowledges idempotent source/current operations.
-    The caller owns process signals, source runtime binding and complete-run
-    progress logs. This function makes no query-time indexing side effect.
-    """
-    state_path = Path(state_path)
-    if not state_path.is_absolute() or state_path.is_symlink() or type(page_size) is not int or not 1 <= page_size <= 1000:
-        raise ValueError("feed requires an exact private absolute state path and page size 1..1000")
-    from .prepared_discovery import PreparedDiscoveryReader
-    prepared = isinstance(service, PreparedDiscoveryReader)
-    with _state_lock(state_path):
-        state = json.loads(state_path.read_text()) if state_path.exists() else None
-        index_id = _ack(sink, {"operation": "status"}).get("index_id")
-        if not isinstance(index_id, str) or not index_id:
-            raise RuntimeError("discovery sink did not identify its index incarnation")
-        if expected_index_id is not None and index_id != expected_index_id:
-            raise ValueError("discovery sink differs from the operator's selected index")
+
+def _read_page_plan(service: Any, checkpoint: dict | None, index_id: str, page_size: int, prepared: bool,
+                    upgrade_recipe_from: str | None, source_read: Callable[..., Any]) -> tuple:
+    """Plan one page under the caller's cursor lock. This scope has no sink or cursor writer."""
+    pinned = None
+
+    def plan():
+        nonlocal pinned
+        # Recreate local state from the same locked checkpoint on each attempt.
+        state = checkpoint.copy() if checkpoint is not None else None
         with service._store.direct_recovery_read_scope():
-            observed = _scope(service, service._store.read_observation_cut())
+            if pinned is None:
+                pinned = _scope(service, service._store.read_observation_cut())
+            elif _scope(service, service._store.read_observation_cut(cut_project_commit=pinned["project_commit"])) != pinned:
+                raise WorkspaceIntegrityError("feed source binding changed during page retry")
+            observed = pinned
             identity = {key: observed[key] for key in ("project_id", "mission_id", "root_identity")}
             if upgrade_recipe_from not in (None, LEGACY_RECIPE, PREVIOUS_RECIPE):
                 raise ValueError("unsupported discovery feed recipe transition")
@@ -366,8 +361,7 @@ def advance_feed(service: Any, *, state_path: Path, sink: Callable[[dict[str, An
                 if verified != completed:
                     raise WorkspaceIntegrityError("feed completed source cut changed")
                 if completed["project_commit"] == observed["project_commit"]:
-                    return {"state": "current", "complete": True, "source_binding": completed,
-                            "sources_processed": state["sources_processed"], "pages_committed": state["pages_committed"]}
+                    return state, None
                 state["run"] = {"binding": observed, "phase": "delta", "after": completed["project_commit"]}
             run = state["run"]
             if prepared and run["phase"] != "canonical":
@@ -480,6 +474,44 @@ def advance_feed(service: Any, *, state_path: Path, sink: Callable[[dict[str, An
                             if owner is not None:
                                 membership.append({"operation": "set_source_current", "source_id": source_identity(observed, handle),
                                                    "project_commit": entry["project_commit"], "current": current})
+        return state, (sources, membership, next_run, canonical_complete)
+
+    return source_read("page_plan", plan)
+
+
+def advance_feed(service: Any, *, state_path: Path, sink: Callable[[dict[str, Any]], Mapping[str, Any]],
+                 page_size: int = 64, prepare_original: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+                 stop_requested: Callable[[], bool] = lambda: False,
+                 upgrade_recipe_from: str | None = None, expected_index_id: str | None = None,
+                 source_read: Callable[..., Any] = _read_once) -> dict[str, Any]:
+    """Commit one resumable indexing page, never one scientific transaction.
+
+    Stop between calls on SIGTERM/SIGINT. A failed/stopped call replays at most
+    this page; the engine acknowledges idempotent source/current operations.
+    The caller owns process signals, source runtime binding and complete-run
+    progress logs. This function makes no query-time indexing side effect.
+    """
+    state_path = Path(state_path)
+    if not state_path.is_absolute() or state_path.is_symlink() or type(page_size) is not int or not 1 <= page_size <= 1000:
+        raise ValueError("feed requires an exact private absolute state path and page size 1..1000")
+    from .prepared_discovery import PreparedDiscoveryReader
+    prepared = isinstance(service, PreparedDiscoveryReader)
+    with _state_lock(state_path):
+        checkpoint = json.loads(state_path.read_text()) if state_path.exists() else None
+        index_id = _ack(sink, {"operation": "status"}).get("index_id")
+        if not isinstance(index_id, str) or not index_id:
+            raise RuntimeError("discovery sink did not identify its index incarnation")
+        if expected_index_id is not None and index_id != expected_index_id:
+            raise ValueError("discovery sink differs from the operator's selected index")
+        state, planned = _read_page_plan(service, checkpoint, index_id, page_size, prepared,
+                                         upgrade_recipe_from, source_read)
+        if planned is None:
+            return {"state": "current", "complete": True, "source_binding": state["completed_binding"],
+                    "sources_processed": state["sources_processed"], "pages_committed": state["pages_committed"]}
+        sources, membership, next_run, canonical_complete = planned
+        run = state["run"]
+        cut = run["binding"]["project_commit"]
+        identity = state["identity"]
         # Persist the selected source cut before the first effect, including
         # first-page lost replies. Later source changes cannot redefine a retry.
         _save(state_path, state)
@@ -515,7 +547,7 @@ def advance_feed(service: Any, *, state_path: Path, sink: Callable[[dict[str, An
                 "pages_committed": state["pages_committed"], "next": next_run}
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, source_read: Callable[..., Any] = _read_once) -> int:
     """Explicit admin feed; never launched by a search or Mission write."""
     import argparse
     from .release_native_runtime import release_native_environment
@@ -562,10 +594,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.source_mode == "prepared_read" and args.upgrade_recipe_from is not None:
         parser.error("a fresh prepared Mission has no earlier extraction recipe")
     with release_native_environment(REPO_ROOT):
-        return _run(args)
+        return _run(args, source_read=source_read)
 
 
-def _run(args: Any) -> int:
+def _run(args: Any, *, source_read: Callable[..., Any] = _read_once) -> int:
     """Keep installed compatibility bound for every source read in this run."""
     import signal
     import socket
@@ -589,7 +621,7 @@ def _run(args: Any) -> int:
         service = MissionInterface.open_sealed_read_only(args.workspace_root, args.project_id, args.mission_id,
                                                         canonical_repo_root=args.canonical_root)
     else:
-        service = MissionInterface.open(args.workspace_root, args.project_id, args.mission_id)
+        service = source_read("feed_open", MissionInterface.open, args.workspace_root, args.project_id, args.mission_id)
     log_fd = os.open(args.progress_log, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(log_fd, "a", encoding="utf-8") as log, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         connection.connect(str(args.admin_socket))
@@ -630,7 +662,7 @@ def _run(args: Any) -> int:
                     result = advance_feed(service, state_path=args.state, sink=sink, page_size=args.page_size,
                                           prepare_original=prepare, stop_requested=lambda: stopped,
                                           upgrade_recipe_from=args.upgrade_recipe_from,
-                                          expected_index_id=args.expected_index_id)
+                                          expected_index_id=args.expected_index_id, source_read=source_read)
                     pages += 1
                     report(result)
                     if result["complete"]:

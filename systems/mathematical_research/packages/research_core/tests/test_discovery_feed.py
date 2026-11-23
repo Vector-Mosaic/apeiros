@@ -2,8 +2,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import sqlite3
+import subprocess
 import sys
+import tempfile
 import unittest
+from contextlib import contextmanager
+from functools import partial
+from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from unittest import mock
 
@@ -22,6 +29,22 @@ from research_core.mission_operation_contract import RECORD_BRANCH
 from research_core.research_model import deep_thaw
 from research_core import workspace_store as store_module
 import test_mission_retrieval as retrieval_fixtures
+
+
+def _upkeep_retry(database):
+    path = Path(os.environ.get("RH_DISCOVERY_UPKEEP_ADAPTER",
+        PACKAGE.parents[1] / "services/research-discovery/deploy/upkeep/source.py"))
+    spec = spec_from_file_location("discovery_test_upkeep_source", path)
+    adapter = module_from_spec(spec)
+    spec.loader.exec_module(adapter)
+    return partial(adapter.read_with_retry, database)
+
+
+def _sqlite_busy():
+    exc = sqlite3.OperationalError("database is locked")
+    exc.sqlite_errorcode = sqlite3.SQLITE_BUSY
+    exc.sqlite_errorname = "SQLITE_BUSY"
+    return exc
 
 
 def assert_published_discovery(test, service, *, claim_id, seed_ref, published):
@@ -535,6 +558,208 @@ class InternalFeedTests(unittest.TestCase):
                     advance_feed(self.interface, state_path=self._state(), sink=sink, upgrade_recipe_from=recipe)
                 self.assertEqual(before, self._state().read_bytes())
                 self.assertEqual([r["operation"] for r in sink.requests[count:]], ["status"])
+
+
+@unittest.skipUnless(os.environ.get("RH_NATIVE_INDEX_LIBRARY") and os.environ.get("RH_NATIVE_INDEX_SHA256"),
+                     "requires the staging native Store")
+class ProtectedBSDFeedTests(unittest.TestCase):
+    def test_first_delta_plan_keeps_its_authenticated_head_when_writer_advances_before_retry(self):
+        from research_core.mission_interface import MissionInterface
+        from research_core.scientific_target import BSD
+        from test_workspace_organization_store import organization_store_fixture
+
+        h = organization_store_fixture(self, commissioning_project_id=BSD.project_id)
+        service = MissionInterface.open(h.store.paths.root, BSD.project_id, h.mission_id)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        state_path = Path(temp.name) / "state.json"
+        sink = AcknowledgedIndex()
+        for _ in range(100):
+            page = advance_feed(service, state_path=state_path, sink=sink)
+            if page["complete"]:
+                break
+        self.assertTrue(page["complete"])
+        baseline = page["source_binding"]["project_commit"]
+        def save(label):
+            h.save_context(h.role1, context_id="context.discovery-" + label, purpose="Retain " + label,
+                           operation_id="discovery.delta." + label)
+        save("first")
+        target = h.store.read_metadata()["current_project_commit"]
+        scans = []
+        real_scan = service._store.read_discovery_change_page
+        policy = _upkeep_retry(h.store.paths.database)
+
+        def scan(**selection):
+            scans.append((selection["after_project_commit"], selection["cut_project_commit"]))
+            if len(scans) == 1:
+                raise _sqlite_busy()
+            return real_scan(**selection)
+
+        def read(phase, plan):
+            def attempt():
+                if scans:
+                    save("later")
+                return plan()
+            return policy(phase, attempt)
+
+        with mock.patch.object(service._store, "read_discovery_change_page", side_effect=scan):
+            page = advance_feed(service, state_path=state_path, sink=sink, source_read=read)
+        self.assertEqual(scans, [(baseline, target), (baseline, target)])
+        self.assertEqual(page["source_binding"]["project_commit"], target)
+        self.assertGreater(h.store.read_metadata()["current_project_commit"], target)
+
+    @unittest.skipUnless(os.environ.get("RH_DISCOVERY_ENGINE_BINARY"), "requires the staged Discovery executable")
+    def test_recovery_keeps_delta_cursor_committed_text_and_vector(self):
+        from research_core.mission_interface import MissionInterface
+        from research_core.scientific_target import BSD
+        from test_workspace_organization_store import organization_store_fixture
+
+        if (os.geteuid() != 0 or os.readlink("/proc/self/ns/mnt") == os.readlink("/proc/1/ns/mnt")):
+            self.skipTest("run in a private staging mount namespace to protect only this fixture")
+        h = organization_store_fixture(self, commissioning_project_id=BSD.project_id)
+        root = h.store.paths.root
+        temp = tempfile.TemporaryDirectory(prefix="bsd-discovery-plan-")
+        self.addCleanup(temp.cleanup)
+        work = Path(temp.name)
+        index = work / "index.sqlite"
+        state_path = work / "state.json"
+        def save(label):
+            h.save_context(h.role1, context_id="context.discovery-" + label,
+                purpose="Isolate the mathematical contribution called bsdmarker" + label + ".",
+                operation_id="discovery.delta." + label)
+            return h.store.read_metadata()["current_project_commit"]
+
+        @contextmanager
+        def protected():
+            subprocess.run(["mount", "--bind", root, root], check=True)
+            try:
+                subprocess.run(["mount", "-o", "remount,bind,ro", root], check=True)
+                self.assertTrue(os.statvfs(root).f_flag & os.ST_RDONLY)
+                yield MissionInterface.open(root, BSD.project_id, h.mission_id)
+            finally:
+                subprocess.run(["umount", root], check=True)
+
+        def start_engine(*flags):
+            engine = subprocess.Popen([os.environ["RH_DISCOVERY_ENGINE_BINARY"], "serve", "--database", index, *flags],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            def stop_engine():
+                engine.stdin.close()
+                try:
+                    self.assertEqual(engine.wait(timeout=10), 0)
+                finally:
+                    if engine.poll() is None:
+                        engine.kill()
+                        engine.wait()
+                    engine.stdout.close()
+            self.addCleanup(stop_engine)
+            def request(value):
+                engine.stdin.write(json.dumps(value) + "\n")
+                engine.stdin.flush()
+                response = json.loads(engine.stdout.readline())
+                self.assertEqual(response.get("status"), "ok", response)
+                return response
+            return request
+
+        sink = start_engine("--writable")
+        sink({"operation": "status"})
+        query = start_engine()
+        policy = _upkeep_retry(h.store.paths.database)
+        def page(service, *, size=1, send=sink):
+            return advance_feed(service, state_path=state_path, sink=send, page_size=size, source_read=policy)
+
+        def finish(service, **kwargs):
+            for _ in range(100):
+                result = page(service, **kwargs)
+                if result["complete"]:
+                    return result["source_binding"]
+            self.fail("the bounded BSD fixture did not finish")
+
+        def search(binding, marker):
+            return query({"operation": "search", "corpora": ["internal"], "matching": "literal", "query": marker,
+                "project_id": BSD.project_id, "mission_id": h.mission_id, "root_identity": binding["root_identity"],
+                "project_commit_cut": binding["project_commit"]})["items"]
+
+        # Keep a genuine SQLite reader, as on the scientific host, so read-only
+        # mounts can share the existing WAL coordination files with the writer.
+        source_db = sqlite3.connect(h.store.paths.database.as_uri() + "?mode=ro", uri=True)
+        self.addCleanup(source_db.close)
+        source_db.execute("SELECT count(*) FROM sqlite_schema").fetchone()
+        save("original")
+        with protected() as reader:
+            baseline = finish(reader, size=64)
+            self.assertTrue(search(baseline, "bsdmarkeroriginal"))
+        db = sqlite3.connect(index.as_uri() + "?mode=ro", uri=True)
+        self.addCleanup(db.close)
+        passage = db.execute("SELECT record_id,passage_id,text,text_sha256 FROM passages "
+                             "WHERE text LIKE '%bsdmarkeroriginal%' ORDER BY id LIMIT 1").fetchone()
+        self.assertIsNotNone(passage)
+        recipe = "fixture-preservation"
+        sink({"operation": "put_embeddings", "recipe_id": recipe, "dimensions": 2,
+              "items": [{"text_sha256": passage[3], "vector": [1.0, 0.0]}]})
+        def vector():
+            return db.execute("SELECT dimensions,generation,signature,vector FROM vectors WHERE recipe_id=? AND text_sha256=?",
+                              (recipe, passage[3])).fetchone()
+        original_vector = vector()
+        self.assertIsNotNone(original_vector)
+
+        first_cut = save("first")
+        target = save("second")
+        with protected() as reader:
+            self.assertFalse(page(reader)["complete"])
+            checkpoint = json.loads(state_path.read_text())
+            self.assertEqual(checkpoint["run"]["after"], first_cut)
+            self.assertEqual(checkpoint["run"]["binding"]["project_commit"], target)
+        later = save("later")
+        with protected() as reader:
+            real_scan = reader._store.read_discovery_change_page
+            scans, operations = [], []
+            def scan(**selection):
+                scans.append((selection["after_project_commit"], selection["cut_project_commit"]))
+                if len(scans) == 1:
+                    raise _sqlite_busy()
+                return real_scan(**selection)
+            def counted(request):
+                operations.append(request["operation"])
+                return sink(request)
+            with mock.patch.object(reader._store, "read_discovery_change_page", side_effect=scan):
+                page(reader, send=counted)
+            self.assertEqual(scans, [(first_cut, target), (first_cut, target)])
+            self.assertEqual(operations.count("ingest_source"), 1)
+            finished = finish(reader)
+            self.assertEqual(finished["project_commit"], target)
+            self.assertTrue(search(finished, "bsdmarkerfirst"))
+            self.assertTrue(search(finished, "bsdmarkersecond"))
+            self.assertFalse(search(finished, "bsdmarkerlater"))
+            attempted = []
+            def drop_reply(request):
+                response = sink(request)
+                if request["operation"] == "ingest_source":
+                    attempted.append(request["source"]["source_id"])
+                    raise _sqlite_busy()
+                return response
+            with self.assertRaises(sqlite3.OperationalError):
+                page(reader, send=drop_reply)
+            self.assertEqual(len(attempted), 1)
+            checkpoint = json.loads(state_path.read_text())
+            self.assertEqual(checkpoint["completed_binding"], finished)
+            self.assertEqual(checkpoint["run"]["after"], target)
+            restored = finish(reader)
+            self.assertEqual(restored["project_commit"], later)
+            self.assertTrue(search(restored, "bsdmarkerlater"))
+            self.assertTrue(search(restored, "bsdmarkeroriginal"))
+            self.assertEqual(vector(), original_vector)
+            self.assertEqual(db.execute("SELECT record_id,passage_id,text,text_sha256 FROM passages "
+                "WHERE record_id=? AND passage_id=?", passage[:2]).fetchone(), passage)
+
+            cursor = json.loads(state_path.read_text())
+            cursor["completed_binding"]["root_digest"] = "0" * 64
+            state_path.write_text(json.dumps(cursor))
+            with mock.patch.object(reader._store, "read_observation_cut", wraps=reader._store.read_observation_cut) as heads:
+                with self.assertRaisesRegex(WorkspaceIntegrityError, "source cut changed"):
+                    page(reader)
+                self.assertEqual(heads.call_count, 2)
+            self.assertEqual(json.loads(state_path.read_text()), cursor)
+            self.assertEqual(vector(), original_vector)
 
 
 if __name__ == "__main__":
