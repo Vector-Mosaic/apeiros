@@ -122,10 +122,14 @@ def _current_assignment_in_snapshot(service: Any, binding: Mapping[str, Any]) ->
     if authority.assignment_id is None or authority.role not in FORMAL_ROLES:
         _fail("participant_formal_permission_denied", "The participant has no formal assignment.")
     assignment = service._organization_state().read("assignment", authority.assignment_id)
+    return authority, assignment, _formal_assignment_scope(assignment, authority.role)
+
+
+def _formal_assignment_scope(assignment: Mapping[str, Any], role: str) -> Mapping[str, Any]:
     scope = validate_formal_scope(assignment["document"].get("formal_scope"))
-    if scope["role"] != authority.role:
+    if scope["role"] != role:
         _fail("participant_formal_permission_denied", "The formal role differs from its current assignment.")
-    return authority, assignment, scope
+    return scope
 
 
 def _formal_identity(authority: Any, assignment: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -296,18 +300,20 @@ def _target_content(service: Any, scope: Mapping[str, Any], *, permit_triaged: b
             "case": case, "candidate": candidate}
 
 
-def _check_independence(service: Any, authority: Any, content: Mapping[str, Any]) -> None:
-    if authority.native_thread_id in content["prohibited_threads"] or authority.participant_id in content.get("prohibited_participants", ()):
+def _check_independence(participant_id: str, native_thread_id: str | None, content: Mapping[str, Any]) -> None:
+    if native_thread_id in content["prohibited_threads"] or participant_id in content.get("prohibited_participants", ()):
         _fail("participant_formal_role_conflict", "The actual actor has a conflicting author or reviewer identity.")
     candidate = content.get("candidate", {}).get("document", {})
     provenance = candidate.get("provenance", {})
-    if provenance.get("kind") == "mission_participant" and provenance.get("participant_id") == authority.participant_id:
+    if provenance.get("kind") == "mission_participant" and provenance.get("participant_id") == participant_id:
         _fail("participant_formal_role_conflict", "An author's execution renewal does not create an independent reviewer.")
 
 
 def issue_participant_formal_grant(service: Any, request: Mapping[str, Any], *, binding: Mapping[str, Any],
                                   retained_grant: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
     """Resolve a Role1-issued exact assignment into one personal execution grant."""
+    from .mission_organization import pending_formal_assignment
+
     parsed = _closed(request, {"participant_id", "assignment_revision"}, "formal grant request")
     _text(parsed["participant_id"], "formal participant")
     _revision(parsed["assignment_revision"])
@@ -318,16 +324,25 @@ def issue_participant_formal_grant(service: Any, request: Mapping[str, Any], *, 
             _fail("participant_formal_permission_denied", "Formal grant issuance needs current effective authority.")
         if issuer.role != "role1" and issuer.participant_id != parsed["participant_id"]:
             _fail("participant_formal_permission_denied", "Only Role1 or the exact assigned participant may resolve its formal grant.")
-        participant = service._organization_state().read("participant", parsed["participant_id"])["document"]
+        state = service._organization_state()
+        participant = state.read("participant", parsed["participant_id"])["document"]
         target_binding = {"participant_id": parsed["participant_id"], "execution_id": participant["execution_id"], "native_thread_id": participant["native_thread_id"]}
-        authority, assignment, scope = _current_assignment_in_snapshot(service, target_binding)
+        pending = pending_formal_assignment(state, participant) if issuer.role == "role1" and retained_grant is None else None
+        if pending is None:
+            authority, assignment, scope = _current_assignment_in_snapshot(service, target_binding)
+        else:
+            assignment = pending
+            scope = _formal_assignment_scope(assignment, participant["role"])
         if assignment["revision"] != parsed["assignment_revision"]:
             _fail("participant_formal_assignment_stale", "The formal assignment has changed.")
         # This is the control/assignment snapshot cut; exact scientific owners
         # below may read their sources in later scopes.
         project_commit_cut = int(service._store.read_metadata()["current_project_commit"])
     content = _target_content(service, scope, permit_triaged=False)
-    _check_independence(service, authority, content)
+    _check_independence(participant["record_id"], participant["native_thread_id"], content)
+    if pending is not None:
+        from .mission_interface import FormalGrantLaunchPending
+        raise FormalGrantLaunchPending()
     if retained_grant is not None:
         origin_cut = retained_grant.get("project_commit_cut") if isinstance(retained_grant, Mapping) else None
         if type(origin_cut) is not int or not 0 <= origin_cut <= project_commit_cut:
@@ -382,7 +397,7 @@ def validate_grant(service: Any, grant: Mapping[str, Any], *, binding: Mapping[s
     if type(cut) is not int or cut < 0 or cut > int(service._store.read_metadata()["current_project_commit"]):
         _fail("participant_formal_grant_invalid", "The grant project cut is invalid.")
     content = _target_content(service, scope, permit_triaged=True, grant_id=grant["grant_id"])
-    _check_independence(service, authority, content)
+    _check_independence(authority.participant_id, authority.native_thread_id, content)
     for key in ("candidate_ref", "case_ref", "review_ref", "source_closure"):
         if deep_thaw(grant[key]) != deep_thaw(content[key]):
             _fail("participant_formal_grant_invalid", f"The grant {key} differs from its exact assigned source.")

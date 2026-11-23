@@ -18,7 +18,7 @@ import type { MissionHostConfig } from './config.js'
 import type { MissionExecutionObserver } from './execution-observer.js'
 import type { JsonObject, ParticipantBinding, ParticipantMissionOwnerBridge } from './mission-bridge.js'
 import { MissionBridgeError } from './mission-bridge.js'
-import { intermediateCaseKindRefusal, missionLaunchContract, modelMissionCall, modelMissionUsage, participantClosedGrantDecision, participantRequestCorrection, participantResearchReadCorrection, participantShapeRejectedBeforeDispatch, requireMissionHostSnapshot } from './mission-host.js'
+import { intermediateCaseKindRefusal, missionLaunchContract, modelMissionCall, modelMissionUsage, participantFormalGrantRefusal, participantRequestCorrection, participantResearchReadCorrection, participantShapeRejectedBeforeDispatch, requireMissionHostSnapshot } from './mission-host.js'
 import { openingMissionHandle, planOpeningDelivery } from './opening-delivery.js'
 import { ParticipantSendRequestError, participantMessageId, type ParticipantCommunications, type ParticipantInputOpportunity } from './participant-communications.js'
 import { ParticipantAdmissionDeniedError } from './participant-control.js'
@@ -192,7 +192,8 @@ function retainedAdmissionDenial(original: ParticipantOperationState): boolean {
     return tool === 'rh_mission_admission_open' || (tool === 'rh_mission_organization'
       && (request?.arguments as JsonObject | null)?.operation === 'open_intermediate_admission_case')
   }
-  if (tool === 'rh_mission_formal_grant' && error?.code === 'participant_formal_case_decided') return error.outcome === 'grant_not_issued'
+  if (tool === 'rh_mission_formal_grant' && (error?.code === 'participant_formal_case_decided'
+    || error?.code === 'participant_formal_grant_launch_pending')) return error.outcome === 'grant_not_issued'
   if (error?.outcome !== 'not_executed') return false
   if (tool === 'rh_mission' && error.code === 'mission_operation_request_invalid') return true
   if (tool === 'rh_mission_message' && error.code === 'participant_message_send_invalid') return true
@@ -1873,8 +1874,8 @@ export class ParticipantMissionHost {
       return { success, contentItems: [{ type: 'inputText', text: JSON.stringify(await this.pages.begin(delivery.metadata, recipient, originalId)) }, ...delivery.images] }
     } catch (error) {
       let response: JsonObject
-      const closedDecision = call.tool === 'rh_mission_formal_grant' && admittedRequestDigest !== null && ownerDispatchStarted && !responseRecorded
-        ? participantClosedGrantDecision(error) : null
+      const grantRefusal = call.tool === 'rh_mission_formal_grant' && admittedRequestDigest !== null && ownerDispatchStarted && !responseRecorded
+        ? participantFormalGrantRefusal(error) : null
       const intermediateRequest = call.tool === 'rh_mission_admission_open' ? argumentsObject
         : call.tool === 'rh_mission_organization' && argumentsObject.operation === 'open_intermediate_admission_case'
           ? argumentsObject.input as JsonObject | null : null
@@ -1909,10 +1910,14 @@ export class ParticipantMissionHost {
           owner_read: originalOperationRead(originalId),
           meaning: 'This request did not open a Case. Intermediate Admission accepts an exact lemma or mathematical_statement Candidate. If the source establishes a proposition worth reviewing, file that proposition under a new linked Candidate ID. Preserve the exact statement, argument, scope, qualifications, attributed sources and dependencies, then open the new revision.',
           correction: { usage_call: { tool: 'rh_mission', arguments: { operation: 'usage', input: { for_operation: 'record_candidate' } } } } }
-      } else if (closedDecision !== null) {
-        response = { status: 'rejected', operation_id: originalId, error: { code: 'participant_formal_case_decided', outcome: 'grant_not_issued' },
+      } else if (grantRefusal?.code === 'participant_formal_grant_launch_pending' && execution.role === 'role1'
+          && typeof argumentsObject.participant_id === 'string' && argumentsObject.participant_id !== binding.participantId) {
+        response = { status: 'rejected', operation_id: originalId, error: { code: grantRefusal.code, outcome: 'grant_not_issued' },
+          meaning: 'When Core checked this assignment, the formal worker was awaiting its native launch. The worker can resolve its own personal grant at startup. Role1 can continue researching without retrying or recovering this call.' }
+      } else if (grantRefusal?.code === 'participant_formal_case_decided') {
+        response = { status: 'rejected', operation_id: originalId, error: { code: grantRefusal.code, outcome: 'grant_not_issued' },
           decision_read: { tool: 'rh_mission_research_read', arguments: { mode: 'retrieve', selection: {
-            mode: 'read', purpose: 'Read the signed Decision on this exact Case.', ids: [closedDecision] } } },
+            mode: 'read', purpose: 'Read the signed Decision on this exact Case.', ids: [grantRefusal.decisionHandle] } } },
           meaning: 'Core declined this new grant because the Case already has a signed Decision. Read it for the disposition and its scope.' }
       } else if (call.tool === 'rh_mission' && admittedRequestDigest !== null && !responseRecorded &&
           ((preflight !== undefined && error === preflight.error) || participantShapeRejectedBeforeDispatch(error))) {

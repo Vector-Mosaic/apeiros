@@ -1740,15 +1740,18 @@ export function participantShapeRejectedBeforeDispatch(error: unknown): boolean 
   return isRecord(issue) && issue.code === 'mission_operation_request_invalid' && issue.dispatch_state === 'not_started'
 }
 
-export function participantClosedGrantDecision(error: unknown): string | null {
+export function participantFormalGrantRefusal(error: unknown):
+  { code: 'participant_formal_grant_launch_pending' } | { code: 'participant_formal_case_decided'; decisionHandle: string } | null {
   if (!(error instanceof MissionBridgeError) || error.exitCode !== 1 || error.terminationSignal !== null ||
       error.processDiagnostic.responseError !== null || error.commandDiagnostic?.action !== 'issue_participant_formal_grant' ||
       error.ownerErrors.length !== 1) return null
   const [issue] = error.ownerErrors
-  if (!isRecord(issue) || issue.code !== 'participant_formal_case_decided' || typeof issue.decision_handle !== 'string') return null
+  if (!isRecord(issue)) return null
+  if (issue.code === 'participant_formal_grant_launch_pending' && issue.outcome === 'grant_not_issued') return { code: issue.code }
+  if (issue.code !== 'participant_formal_case_decided' || typeof issue.decision_handle !== 'string') return null
   const handle = issue.decision_handle
   return /^evidence:evidence:(?:intermediate|complete-claim)-admission-decision:[a-f0-9]{64}@[1-9][0-9]{0,15}$/.test(handle)
-    && handle.trim() === handle ? handle : null
+    && handle.trim() === handle ? { code: issue.code, decisionHandle: handle } : null
 }
 
 export function intermediateCaseKindRefusal(error: unknown): JsonObject | null {

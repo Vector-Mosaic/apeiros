@@ -708,6 +708,14 @@ class FormalCaseDecided(MissionInterfaceError):
         self.decision_handle = decision_handle
 
 
+class FormalGrantLaunchPending(MissionInterfaceError):
+    """The exact formal worker has an outstanding launch and no native binding yet."""
+
+    def __init__(self) -> None:
+        super().__init__("participant_formal_grant_launch_pending",
+                         "The assigned formal worker had no native execution or thread binding when selected.")
+
+
 class IntermediateCaseCandidateKindIneligible(MissionInterfaceError):
     """Role1's authenticated Candidate was rejected before attempting a Case write."""
 

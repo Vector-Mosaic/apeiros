@@ -130,7 +130,8 @@ use `rh_mission_organization` with `operation=open_intermediate_admission_case`
 and the same request as `input`. Its `usage` operation supplies the exact schema.
 Assign a reviewer independent of the argument's authors, including anyone
 who derived the proposition in the linked construction. Assign a separate
-admitter. Research can proceed while they assess it.
+admitter. Each formal worker can resolve its own personal grant after launch.
+You can continue research as soon as the assignment is made.
 
 ## Direct continuing investigations without absorbing them
 

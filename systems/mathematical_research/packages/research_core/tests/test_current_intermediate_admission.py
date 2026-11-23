@@ -698,9 +698,24 @@ class CurrentIntermediateAdmissionTests(IntermediateAdmissionHarness):
 class BSDIntermediateAdmissionTests(IntermediateAdmissionHarness):
     project = BSD
 
+    def bridge_request(self, directory, label, action, payload):
+        from test_rh_mission_participant_bridge_cli import TOOL
+
+        request_path = Path(directory) / (label + ".request.json")
+        response_path = Path(directory) / (label + ".response.json")
+        request_path.write_text(json.dumps({
+            "schema_version": TOOL.MISSION_HOST_BRIDGE_REQUEST_SCHEMA_VERSION,
+            "action": action,
+            "binding": {"project_id": BSD.project_id, "mission_id": self.h.mission_id},
+            "payload": deep_thaw(payload),
+        }), encoding="utf-8")
+        return_code = TOOL.main(["host-bridge", "--workspace-root", str(self.h.store.paths.root),
+            "--project-id", BSD.project_id, "--mission-id", self.h.mission_id,
+            "--request", str(request_path), "--response", str(response_path), "--format", "json"])
+        return return_code, json.loads(response_path.read_text(encoding="utf-8"))
+
     def test_intermediate_case_reports_ineligible_kind_before_writing_and_accepts_linked_statement(self):
         from tempfile import TemporaryDirectory
-        from test_rh_mission_participant_bridge_cli import TOOL
 
         construction = self.candidate("diagonal", "Map each integer x to the pair (x,x).",
             "Use x in both coordinates.", proposal_kind="construction")
@@ -709,19 +724,9 @@ class BSDIntermediateAdmissionTests(IntermediateAdmissionHarness):
         cut = self.h.store.read_metadata()["current_project_commit"]
         with TemporaryDirectory() as directory:
             def request_open(candidate_ref, operation_id):
-                request_path = Path(directory) / (operation_id + ".request.json")
-                response_path = Path(directory) / (operation_id + ".response.json")
-                request_path.write_text(json.dumps({
-                    "schema_version": TOOL.MISSION_HOST_BRIDGE_REQUEST_SCHEMA_VERSION,
-                    "action": "open_participant_admission_case",
-                    "binding": {"project_id": BSD.project_id, "mission_id": self.h.mission_id},
-                    "payload": {"binding": deep_thaw(self.h.role1), "operation_id": operation_id,
-                                "request": {"candidate_ref": candidate_ref, "intermediate": proposal}},
-                }), encoding="utf-8")
-                return_code = TOOL.main(["host-bridge", "--workspace-root", str(self.h.store.paths.root),
-                    "--project-id", BSD.project_id, "--mission-id", self.h.mission_id,
-                    "--request", str(request_path), "--response", str(response_path), "--format", "json"])
-                return return_code, json.loads(response_path.read_text(encoding="utf-8"))
+                return self.bridge_request(directory, operation_id, "open_participant_admission_case", {
+                    "binding": self.h.role1, "operation_id": operation_id,
+                    "request": {"candidate_ref": candidate_ref, "intermediate": proposal}})
 
             for attempt in ("diagonal.first", "diagonal.retry"):
                 code, result = request_open(construction, attempt)
@@ -756,6 +761,88 @@ class BSDIntermediateAdmissionTests(IntermediateAdmissionHarness):
         self.assertEqual(case.claim["proposal_kind"], "mathematical_statement")
         self.assertIn(qualifier, case.claim["limitations"])
         self.assertIn(construction["payload_sha256"], [row.payload_sha256 for row in case.source_closure])
+
+    def test_grant_distinguishes_pending_launch_from_ineligible_assignment_and_bound_worker(self):
+        from tempfile import TemporaryDirectory
+
+        ref = self.existing.case_ref
+        target = {"kind": "evidence", "identity": ref.evidence_id,
+                  "revision": ref.revision, "payload_sha256": ref.payload_sha256}
+        def reserve(name, role, target_ref=target):
+            return self.h.assignment(self.h.role1, responsibility_id="investigation.admission-fixture",
+                identity="assignment." + name, role=role, materialize=False,
+                formal_scope={"role": role, "target": target_ref, "context": self.existing.context_ref})
+
+        worker = reserve("pending.reviewer", "admission_reviewer")
+        with TemporaryDirectory() as directory:
+            def resolve(label, selected, issuer=None, revision=1, **options):
+                return self.bridge_request(directory, label, "issue_participant_formal_grant", {
+                    "request": {"participant_id": selected["participant_id"], "assignment_revision": revision},
+                    "binding": issuer or self.h.role1, **options})
+
+            def assert_pending(label, selected):
+                cut = self.h.store.read_metadata()["current_project_commit"]
+                code, response = resolve(label, selected)
+                self.assertEqual(code, 1, response["errors"])
+                error, = response["errors"]
+                self.assertEqual(error["code"], "participant_formal_grant_launch_pending", error)
+                self.assertEqual(error["outcome"], "grant_not_issued")
+                self.assertNotIn("grant_id", response["data"])
+                self.assertEqual(self.h.store.read_metadata()["current_project_commit"], cut)
+
+            assert_pending("authorized", worker)
+            for label, options, expected in (
+                ("stale", {"revision": 2}, "participant_formal_assignment_stale"),
+                ("unrelated", {"issuer": self.reader}, "participant_formal_permission_denied"),
+                ("retained", {"retained_grant": {}}, None),
+            ):
+                code, response = resolve(label, worker, **options)
+                self.assertNotEqual(code, 0)
+                error, = response["errors"]
+                self.assertNotIn("outcome", error)
+                if expected:
+                    self.assertEqual(error["code"], expected)
+
+            missing_review = reserve("pending.admitter", "admitter")
+            code, response = resolve("missing-review", missing_review)
+            self.assertEqual(code, 1)
+            self.assertEqual(response["errors"][0]["code"], "participant_formal_review_missing")
+            bogus_target = reserve("pending.wrong-case", "admission_reviewer", {**target, "payload_sha256": "0" * 64})
+            code, response = resolve("wrong-case", bogus_target)
+            self.assertNotEqual(code, 0)
+            self.assertNotIn("outcome", response["errors"][0])
+            withdrawn = reserve("pending.withdrawn", "admission_reviewer")
+            self.h.change_state(self.h.role1, "assignment", withdrawn["assignment_id"], "withdrawn")
+            code, response = resolve("withdrawn", withdrawn, revision=2)
+            self.assertNotEqual(code, 0)
+            self.assertNotIn("outcome", response["errors"][0])
+
+            launch_id = worker["launch_id"]
+            self.h.apply("authorize_dispatch", {"launch_id": launch_id, "dispatch_id": "dispatch.review",
+                         **self.h.expected("launch", launch_id)}, host=True)
+            assert_pending("dispatched", worker)
+            bound = self.h.apply("bind_materialization", {"launch_id": launch_id, "dispatch_id": "dispatch.review",
+                "execution_id": "execution.pending-review", "native_thread_id": "thread.pending-review"}, host=True)
+            binding = {key: bound[key] for key in ("participant_id", "execution_id", "native_thread_id")}
+            self.h.apply("report_execution", {**binding, "execution_state": "running"}, host=True)
+            code, response = resolve("personal-grant", worker, issuer=binding)
+            self.assertEqual(code, 0, response["errors"])
+            grant = response["data"]
+            self.assertEqual(grant["participant_binding"], {**binding, "responsibility_id": "investigation.admission-fixture",
+                "assignment_id": worker["assignment_id"], "assignment_revision": 1})
+            self.assertEqual(grant["case_ref"], ref.to_payload())
+            self.assertEqual(resolve("retained-personal-grant", worker, issuer=binding, retained_grant=grant)[1]["data"], grant)
+
+            review = self.interface.execute_participant_formal({"mode": "submit", "disposition": "no_material_objection",
+                "review_finding": "The fixed engineering submission has no unresolved objection in this exercise."},
+                grant=grant, binding=binding, operation_id="pending.qualified-review")
+            assert_pending("admitter-with-review", missing_review)
+            admitter = self.h.materialize(missing_review["launch_id"])
+            code, response = resolve("admitter-personal-grant", missing_review, issuer=admitter)
+            self.assertEqual(code, 0, response["errors"])
+            self.assertEqual(response["data"]["role"], "admitter")
+            self.assertEqual(response["data"]["participant_binding"]["native_thread_id"], admitter["native_thread_id"])
+            self.assertEqual(response["data"]["review_ref"], _evidence_ref(review["record_ref"]).to_payload())
 
     def test_objection_reconsideration_and_successor_after_rejection(self):
         claim_id = "claim.positive-square"
@@ -815,6 +902,13 @@ class BSDIntermediateAdmissionTests(IntermediateAdmissionHarness):
             assign("admitter", "square-fresh-admitter")
         self.assertEqual(closed.exception.code, "participant_formal_case_decided")
         self.assertIn(decision.evidence_id, str(closed.exception))
+        waiting = self.h.assignment(self.h.role1, responsibility_id="investigation.admission-fixture",
+            identity="assignment.square-decided-before-launch", role="admitter", materialize=False,
+            formal_scope={"role": "admitter", "target": target, "context": self.existing.context_ref})
+        with self.assertRaises(MissionInterfaceError) as closed_before_launch:
+            self.interface.issue_participant_formal_grant({"participant_id": waiting["participant_id"],
+                "assignment_revision": 1}, binding=self.h.role1)
+        self.assertEqual(closed_before_launch.exception.code, "participant_formal_case_decided")
         with self.assertRaises(MissionInterfaceError) as retained_after_decision:
             self.interface.issue_participant_formal_grant(request, binding=self.h.role1, retained_grant=grant)
         self.assertEqual(retained_after_decision.exception.code, "participant_formal_case_decided")

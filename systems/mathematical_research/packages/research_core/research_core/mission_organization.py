@@ -364,6 +364,28 @@ def _disposition(state: OrganizationState, kind: str, identity: str) -> str:
     return "continue"
 
 
+def pending_formal_assignment(state: OrganizationState, participant: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Identify an appointed formal worker still awaiting its original native binding."""
+    if (participant["role"] not in _FORMAL_ROLES or participant["status"] != "pending"
+            or participant["execution_state"] != "not_started"
+            or participant["execution_id"] is not None or participant["native_thread_id"] is not None):
+        return None
+    assignment = state.read("assignment", participant["assignment_id"])
+    target = assignment["document"]
+    if (target["current_holder_participant_id"] != participant["record_id"] or target["role"] != participant["role"]
+            or target["responsibility_id"] != participant["responsibility_id"]
+            or _disposition(state, "assignment", target["record_id"]) != "continue"):
+        return None
+    launch = state.read("launch", participant["launch_id"])["document"]
+    if (launch["purpose"] != "initial" or launch["target_kind"] != "assignment"
+            or launch["target_id"] != target["record_id"] or launch["participant_id"] != participant["record_id"]
+            or launch["state"] not in {"authorized", "dispatched"} or launch["failure"] is not None
+            or launch["execution_id"] is not None or launch["native_thread_id"] is not None
+            or (launch["state"] == "dispatched" and launch["dispatch_target_revision"] != assignment["revision"])):
+        return None
+    return assignment
+
+
 def authorize_participant_custody(state: OrganizationState, binding: Mapping[str, Any]) -> Mapping[str, Any]:
     """Resolve retained native authorship, including a retired creator.
 
