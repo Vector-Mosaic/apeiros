@@ -1195,8 +1195,9 @@ export class ParticipantMissionHost {
     await this.pages.registerOpening(refreshed.openingPortions, { participantId: execution.participantId, executionId, nativeThreadId: threadId }, operationId(executionId, 'opening'))
     if (!this.inertRecoveries.has(executionId) && !('activation' in identity && identity.activation === 'recover')
         && (disposition === 'stop' || disposition === 'suspend' || this.control?.blocked() || this.stopping)) {
-      // Throwing here prevents first model activation. Physical creation is
-      // already bound and remains recoverable; this is not noncreation.
+      // A newly bound native root has no rollout until its genuine opening is
+      // flushed. Complete that held write so the same thread survives shutdown.
+      if ('activation' in identity && identity.activation === 'initial') return { ...activation, deferInitialActivation: true }
       throw new Error('Participant materialized under a later execution restriction')
     }
     return activation
@@ -2324,7 +2325,12 @@ export class ParticipantMissionHost {
       // admission boundary. Drained actual work permits physical closure; this
       // does not assert that the turn finished or discard its retained history.
       const prior = new Set(Object.values(execution.closedNativeCustodies).flatMap(custody => custody.commands.map(command => JSON.stringify([command.turnId, command.itemId]))))
+      if (actual.unsubmittedInitialTurnSha256 && (actual.mode !== 'turn' || actual.latestTurn !== null || actual.activeTurnId !== null ||
+          control.commandSequence !== 0 || control.blockedTools !== 0 || control.waitingInference !== 0 || actual.commands.length || helpers.length)) {
+        throw new Error('Never-submitted turn conflicts with native close state')
+      }
       retained = { basis: { custodyId: control.custodyId, executionId, nativeThreadId: execution.nativeThreadId, finalCommandSequence: control.commandSequence,
+        ...(actual.unsubmittedInitialTurnSha256 ? { unsubmittedInitialTurnSha256: actual.unsubmittedInitialTurnSha256 } : {}),
         commands: actual.commands.filter(command => !prior.has(JSON.stringify([command.turnId, command.itemId]))).map(command => structuredClone(command)) },
         helpers: helpers.filter(helper => !this.lookupExecution(executionId)!.nativeHelpers?.[helper.threadId]?.closedNativeCustodies[helper.control!.custodyId])
           .map(helper => {
@@ -2844,6 +2850,14 @@ export class ParticipantMissionHost {
           }
         }
         for (const execution of this.executions()) {
+          if (execution.phase === 'failed' && execution.unstartedTurnFailure) {
+            // The stopped owner closed this custody before its first turn. Only
+            // the ordinary Host can report that fact to Core after restart.
+            if (this.row('participant', execution.participantId).document.execution_state !== 'failed') {
+              this.queue(`execution:${execution.executionId}`, () => this.reportExecution(execution, 'failed'))
+            }
+            continue
+          }
           if (!['retired', 'failed'].includes(execution.phase)
               && (this.closeoutAssignmentId === null || execution.assignmentId === this.closeoutAssignmentId)) this.queue(`execution:${execution.executionId}`, () => this.reconcileExecution(execution, parkedThisPass))
         }

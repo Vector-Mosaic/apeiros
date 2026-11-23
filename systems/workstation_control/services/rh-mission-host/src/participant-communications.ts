@@ -792,7 +792,12 @@ export class ParticipantCommunications {
    * needed to disambiguate a native request. The runtime lease excludes concurrent writers. */
   async readStoppedExecutionPreparations(executionId: string): Promise<Array<{ messageId: string; deliveryId: string;
     attemptIndex: number; attempt: ParticipantCommunication['deliveries'][number] }>> {
-    text(executionId)
+    return this.readStoppedPreparationsFor(new Set([text(executionId)]))
+  }
+
+  /** Inspect independently held families in one pass over the shared delivery records. */
+  async readStoppedPreparationsFor(executionIds: ReadonlySet<string>): Promise<Array<{ messageId: string; deliveryId: string;
+    attemptIndex: number; attempt: ParticipantCommunication['deliveries'][number] }>> {
     const attempts: Array<{ messageId: string; deliveryId: string; attemptIndex: number;
       attempt: ParticipantCommunication['deliveries'][number] }> = []
     for (const messageId of await this.records.idsExisting()) {
@@ -800,7 +805,7 @@ export class ParticipantCommunications {
       if (!message) throw new Error('participant_communication_changed_during_stopped_read')
       assertMessage(message, messageId)
       for (const [attemptIndex, attempt] of message.deliveries.entries()) {
-        if (attempt.target.executionId === executionId) attempts.push({ messageId, deliveryId: attempt.delivery_id,
+        if (executionIds.has(attempt.target.executionId)) attempts.push({ messageId, deliveryId: attempt.delivery_id,
           attemptIndex, attempt: structuredClone(attempt) })
       }
     }

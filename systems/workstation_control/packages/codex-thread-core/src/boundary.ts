@@ -749,6 +749,7 @@ type ManagedParticipantRecord = {
   policyDigest: string
   custodyId: string | null
   initialBindingPending: boolean
+  unsubmittedInitialTurnSha256?: string
   helperRecoveryPending: boolean
   identity: ManagedParticipantIdentity
   objective: string
@@ -4790,12 +4791,7 @@ export class CodexAppServerBoundary
       if (!activate) return true
       runtime.acceptingTools = true
       if (input.mode === 'goal') await this.activateManagedParticipant(runtime, refreshed, current === null)
-      else {
-        await this.beforeManagedParticipantRelease(managed)
-        await this.serializeManagedControl(managed, async () => {
-        if (managed.lifecycle === 'active') await this.nativeManagedControl(managed, 'release')
-        })
-      }
+      else await this.releaseResumedManagedTurn(runtime, refreshed)
       throwIfCancelled(signal, 'retained managed activation reconciliation')
     } catch (error) { return this.retainFailedManagedActivation(runtime, error) }
     // The original native turn and command manager were never replaced. New
@@ -4821,6 +4817,10 @@ export class CodexAppServerBoundary
     return { ...found, executionId: request.executionId, mode: request.mode }
   }
 
+  private initialTurnDigest(input: ManagedParticipantInput): string {
+    return createHash('sha256').update(JSON.stringify([input.deliveryId, input.text])).digest('hex')
+  }
+
   private async activateManagedTurn(runtime: GoalRuntime, input: ManagedParticipantInput): Promise<void> {
     const record = runtime.managed!
     if (record.inputs.has(input.deliveryId)) throw new Error('initial managed input already has a retained outcome; reconcile rather than replay')
@@ -4829,6 +4829,7 @@ export class CodexAppServerBoundary
       state: 'uncertain', deliveryId: input.deliveryId, nativeTurnId: null, nativeInputId: null,
       reason: 'native turn/start acknowledgement pending',
     }
+    delete record.unsubmittedInitialTurnSha256
     record.inputs.set(input.deliveryId, { text: input.text, result: pending })
     const reply = extractThreadResult(await this.request('turn/start', {
       threadId: runtime.threadId, clientUserMessageId: input.deliveryId,
@@ -4896,6 +4897,11 @@ export class CodexAppServerBoundary
       runtime.managed!.initialBindingPending = false
     }
     if (!content) return original
+    if (content.deferInitialActivation) {
+      if (activation !== 'initial') throw new Error('Only a new participant can defer its first activation')
+      runtime.managed!.lifecycle = 'parking'
+      runtime.managed!.signalInactive()
+    }
     const objective = content.objective ?? request.objective
     requireNonEmpty(objective, 'managed activation objective')
     if (activation !== 'initial' && objective !== request.objective) {
@@ -4928,6 +4934,29 @@ export class CodexAppServerBoundary
     if (managed.lifecycle !== 'active') return
     if (!managed.custodyId) throw new Error('Managed policy delivery has no exact native custody')
     await this.options.onManagedParticipantBeforeRelease?.({ ...managed.identity, custodyId: managed.custodyId })
+  }
+
+  private async releaseResumedManagedTurn(runtime: GoalRuntime, request: ManagedParticipantRequest): Promise<void> {
+    const managed = runtime.managed!
+    await this.beforeManagedParticipantRelease(managed)
+    await this.serializeManagedControl(managed, async () => {
+      if (managed.lifecycle !== 'active') return
+      const original = managed.unsubmittedInitialTurnSha256
+      if (original) {
+        const held = await this.readManagedParticipantState(runtime.threadId)
+        if (original !== this.initialTurnDigest(request.initialInput!) || this.managedExecutionRemains(held) ||
+            held.goal !== null || runtime.activeTurnId !== null || held.activeTurnId !== null || held.latestTurn !== null ||
+            held.commands.length || held.internalHelpers?.length || held.control?.commandSequence !== 0 ||
+            held.control.blockedTools !== 0 || held.control.waitingInference !== 0 || held.control.unsupportedReason ||
+            managed.inputs.has(request.initialInput!.deliveryId)) {
+          throw new Error('Original unsubmitted assignment differs from the held native turn history')
+        }
+        if (managed.lifecycle !== 'active') return
+      }
+      await this.nativeManagedControl(managed, 'release')
+      if (original) await this.activateManagedTurn(runtime, request.initialInput!)
+      runtime.acceptingTools = true
+    })
   }
 
   private async activateManagedParticipant(runtime: GoalRuntime, request: ManagedParticipantRequest, newGoal: boolean): Promise<boolean> {
@@ -5002,6 +5031,8 @@ export class CodexAppServerBoundary
         !proofs.some(proof => proof.custodyId === priorCustodyId && proof.finalCommandSequence !== null))) {
       throw new Error('complete historical custody requires the immediately preceding closed Session and its actual final cut')
     }
+    const previous = proofs.find(proof => proof.custodyId === priorCustodyId)
+    const restoreInitial = previous !== undefined && !managed.acknowledgedClosedCustodies?.has(previous.custodyId)
     const additions = new Map<string, { custodyId: string; command: ManagedParticipantCommand }>()
     for (const proof of proofs) {
       if (proof.executionId !== managed.identity.executionId || proof.nativeThreadId !== threadId ||
@@ -5009,6 +5040,10 @@ export class CodexAppServerBoundary
           typeof proof.closedAt !== 'string' || !Number.isFinite(Date.parse(proof.closedAt)) || !Array.isArray(proof.commands) ||
           !(proof.finalCommandSequence === null || (Number.isSafeInteger(proof.finalCommandSequence) && proof.finalCommandSequence >= 0))) {
         throw new Error('closed command custody has an invalid original execution or Session binding')
+      }
+      if (proof.unsubmittedInitialTurnSha256 !== undefined && (managed.identity.mode !== 'turn' || managed.internalHelperParentThreadId ||
+          !/^[a-f0-9]{64}$/.test(proof.unsubmittedInitialTurnSha256) || proof.finalCommandSequence !== 0 || proof.commands.length !== 0)) {
+        throw new Error('Invalid closed custody for a never-submitted initial turn')
       }
       for (const command of proof.commands) {
         if (!command || typeof command.itemId !== 'string' || !command.itemId || typeof command.turnId !== 'string' || !command.turnId ||
@@ -5045,6 +5080,7 @@ export class CodexAppServerBoundary
       managed.closedCommands.set(id, value)
       managed.commands.set(id, value.command)
     }
+    if (restoreInitial && previous.unsubmittedInitialTurnSha256) managed.unsubmittedInitialTurnSha256 = previous.unsubmittedInitialTurnSha256
     if (priorCustodyId != null) managed.commandCoverage = 'closed_custody'
   }
 
@@ -5756,6 +5792,7 @@ export class CodexAppServerBoundary
     }
     return {
       ...state, ...managed.identity,
+      ...(managed.unsubmittedInitialTurnSha256 ? { unsubmittedInitialTurnSha256: managed.unsubmittedInitialTurnSha256 } : {}),
       ...(managed.internalHelperParentThreadId ? { internalHelperParentThreadId: managed.internalHelperParentThreadId } : {}),
       ...(internalHelpers ? { internalHelpers } : {}),
       freshness: readErrors.length === 0 ? 'fresh' : successes === 0 ? 'cached' : 'partial',
@@ -6236,6 +6273,9 @@ export class CodexAppServerBoundary
       // thread/goal/set is also a mutation. Drain its exact reply before acting on
       // cancellation so a late activation cannot race after local containment.
       if (managed) {
+        // The native opening is now durable. Keep positive evidence only until
+        // this exact assignment's first turn/start is attempted.
+        if (managed.mode === 'turn') runtime.managed!.unsubmittedInitialTurnSha256 = this.initialTurnDigest(managed.initialInput!)
         if (!await this.activateManagedParticipant(runtime, managed, true)) return { threadId }
       } else {
       const goalResponse = await this.request('thread/goal/set', {
@@ -6513,13 +6553,7 @@ export class CodexAppServerBoundary
       // assignment. The Host reconciles its actual last turn and, when warranted,
       // submits a separately identified continuation through presentParticipantInput.
       if (managed?.mode === 'turn') {
-        await this.beforeManagedParticipantRelease(runtime.managed!)
-        await this.serializeManagedControl(runtime.managed!, async () => {
-          if (runtime.managed!.lifecycle === 'active') {
-            await this.nativeManagedControl(runtime.managed!, 'release')
-            runtime.acceptingTools = true
-          }
-        })
+        await this.releaseResumedManagedTurn(runtime, managed)
         throwIfCancelled(signal, 'resumed managed turn release reconciliation')
         return { threadId }
       }

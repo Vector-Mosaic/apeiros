@@ -176,6 +176,14 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
       bound.add(id)
       const identity = { threadId: `thread-${id}`, executionId: id, mode: request.mode }
       const activation = await callback.onManagedParticipantIdentityMaterialized({ ...identity, custodyId: `custody-${id}`, workspaceRoot: request.environments![0]!.cwd, activation: 'initial', objective: request.objective })
+      if (activation?.deferInitialActivation) {
+        const current = live.get(id)!
+        const input = activation.initialInput ?? request.initialInput
+        live.set(id, { ...current, goal: null, lifecycle: 'parking', control: { ...current.control!, held: true },
+          ...(input ? { unsubmittedInitialTurnSha256: createHash('sha256').update(JSON.stringify([input.deliveryId, input.text])).digest('hex') } : {}) })
+        calls.push({ operation: 'defer-first-activation', execution: id })
+        return identity
+      }
       if (activation && activation.objective !== undefined) {
         const current = live.get(id)!
         live.set(id, { ...current, goal: { ...current.goal!, objective: activation.objective } })
@@ -3156,6 +3164,43 @@ const executionPollUnavailable = [{ code: 'mission_operation_unavailable', messa
 const executionPollCommand = { action: 'read_organization', mode: 'mission_execution',
   owner_failure_diagnostic: { stage: 'owner_open', sqlite_errorcode: 5, sqlite_errorname: 'SQLITE_BUSY' } } as const
 
+test('ordinary scheduling reports a closed unstarted turn once without reopening its native thread or changing its assignment', async t => {
+  const h = await harness(async () => { throw new Error('research admission is held') }, async settle => settle(), () => true)
+  t.after(() => h.cleanup())
+  const id = 'interrupted-admitter', assignment = 'admit-existing-case', custodyId = 'original-custody'
+  await h.add(id, 'mission.role1', 'admitter', assignment)
+  await h.add('other-failure', 'mission.role1', 'researcher', 'other-assignment')
+  const participant = h.rows.get(`participant:participant-${id}`)!
+  participant.document.execution_state = 'suspended'
+  await h.store.update(state => {
+    const execution = state.executions[id]!
+    execution.request = { ...execution.request, mode: 'turn', initialInput: { deliveryId: 'initial-admission', text: 'Evaluate this existing case.' } }
+    execution.nativeCustodyId = custodyId
+    execution.phase = 'suspending'
+    state.executions['other-failure']!.phase = 'failed'
+  })
+  await h.host.initialize()
+  // Exercise the scheduler from the stopped owner's published state. The
+  // stopped-owner tests exercise validation of the original evidence on restart.
+  const recovery = { operationId: 'stopped-original', requestDigest: 'a'.repeat(64), evidence: {
+    handle: 'original-evidence', operationId: 'stopped-original:evidence', payloadSha256: 'b'.repeat(64), totalBytes: 100 } }
+  await h.store.reconcileStoppedNativeCustody({ executionId: id, nativeThreadId: `thread-${id}`, custodyId, recovery, unstartedTurn: true,
+    closed: { executionId: id, nativeThreadId: `thread-${id}`, custodyId, closedAt: '2026-11-23T14:00:00Z', finalCommandSequence: 0, commands: [] } })
+  const read = h.bridge.readOrganization.bind(h.bridge)
+  let polls = 0
+  h.bridge.readOrganization = async (...args) => {
+    const value = await read(...args)
+    if (args[0].mode === 'mission_execution' && ++polls === 4) return { ...value, effective: false }
+    return value
+  }
+  assert.equal((await h.host.run()).status, 'mission_stopped')
+  await h.host.close()
+  assert.deepEqual(h.calls.filter(call => call.operation === 'report_execution'), [{ operation: 'report_execution', execution: id }])
+  assert.equal(h.rows.get(`participant:participant-${id}`)!.document.execution_state, 'failed')
+  assert.equal(h.rows.get(`assignment:${assignment}`)!.document.current_holder_participant_id, `participant-${id}`)
+  assert.deepEqual(h.nativeRequests, [])
+})
+
 test('ordinary Mission scheduling recovers committed A1 progression with no finder or reviewer follow-up call', async t => {
   const h = await harness()
   t.after(() => h.cleanup())
@@ -4001,6 +4046,47 @@ test('an incomplete stopping pass revisits the native family once on the next pa
     assert.equal(retained.phase, 'suspended')
     assert.equal(retained.closedNativeCustodies[retained.nativeCustodyId!]!.nativeThreadId, retained.nativeThreadId)
   }
+})
+
+test('stop during initial bounded binding defers the first turn and persists the exact unsubmitted assignment at close', async t => {
+  let stopped = false
+  const h = await harness(async callback => callback(), async callback => callback(), () => stopped)
+  t.after(() => h.cleanup())
+  const id = 'admitter'
+  const initialInput = { deliveryId: 'initial-' + id, text: 'Check the inference in this assigned review.' }
+  await h.add(id, 'mission.role1', 'admission_reviewer', 'assignment-admitter')
+  await h.store.update(state => {
+    const execution = state.executions[id]!
+    execution.phase = 'dispatch_authorized'
+    execution.nativeThreadId = null
+    execution.request = { ...execution.request, mode: 'turn', initialInput }
+  })
+  await h.host.initialize()
+  const apply = h.bridge.executeOrganizationOperation.bind(h.bridge)
+  h.bridge.executeOrganizationOperation = async (...args) => {
+    const result = await apply(...args)
+    if (args[0].operation === 'bind_materialization') stopped = true
+    return result
+  }
+  const owner = h.host as unknown as { startExecution(record: ParticipantExecutionRecord, recovery: boolean): Promise<void> }
+  await owner.startExecution(h.host.lookupExecution(id)!, false)
+  assert.equal(stopped, true)
+  assert.equal(h.calls.filter(item => item.operation === 'defer-first-activation' && item.execution === id).length, 1)
+  assert.equal(h.calls.some(item => item.operation === 'activate'), false)
+  assert.equal((await h.host.pause('operator_stop', 'pause-during-first-binding')).status, 'stopped')
+  await h.host.close()
+
+  const reopened = new ParticipantStateStore(path.join(h.directory, 'participants.json'), 'mission')
+  await reopened.load()
+  const execution = reopened.snapshot().executions[id]!
+  const closed = execution.closedNativeCustodies[`custody-${id}`]!
+  assert.equal(execution.phase, 'suspended')
+  assert.equal(execution.nativeThreadId, `thread-${id}`)
+  assert.equal(closed.nativeThreadId, execution.nativeThreadId)
+  assert.equal(closed.finalCommandSequence, 0)
+  assert.deepEqual(closed.commands, [])
+  assert.equal(closed.unsubmittedInitialTurnSha256, createHash('sha256')
+    .update(JSON.stringify([initialInput.deliveryId, initialInput.text])).digest('hex'))
 })
 
 test('pause parks a bound activation before awaiting its suppressed first turn', async () => {

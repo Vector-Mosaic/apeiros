@@ -850,3 +850,139 @@ test('uncommitted held native rebind preserves original custody', rootLane, asyn
     original_pause: { ...request.original_pause, revision: remaining.state.revision, state_sha256: remaining.stateSha256 },
     evidence: { ...request.evidence, status: await seal(evidenceDir, 'without-predecessor.json', changedStatus) } }), /predecessor_hold_missing/)
 })
+
+test('stopped native thread before first turn preserves assignment and closes only its empty execution', rootLane, async t => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'bsd-stopped-before-first-turn-'))
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true }))
+  const runtime = path.join(root, 'runtime'), evidenceDir = path.join(root, 'proof')
+  await Promise.all([runtime, evidenceDir].map(dir => fs.promises.mkdir(dir, { mode: 0o700 })))
+  const mission = 'mission.example.bsd.fixture1', workspace = path.join(root, 'scientific-store')
+  const bound = { mission_id: mission, release_sha: release, workspace_root: workspace }
+  const forbidden = async (): Promise<never> => { throw new Error('stopped evidence cannot start or resume work') }
+  const control = new ParticipantControl({ directory: path.join(runtime, 'participant-control'), binding: bound,
+    accountBinding: 'fixture', owners: { stop: async () => ({ state: 'pending', result: { participant_quiescence: null } }),
+      prepareResume: forbidden, prepareRecoverySource: forbidden, reconcileOperation: forbidden, readCapacity: forbidden, readAllowance: forbidden } })
+  t.after(() => control.close())
+  await control.execute({ operation: 'pause', operation_id: pauseId, binding: bound, input: { reason: 'operator', detail: 'Preserve the active scientific assignment.' } })
+  const pause = await readStoppedParticipantControl(path.join(runtime, 'participant-control'), bound, pauseId)
+  const worker = execution(root, inputId, inputThread, randomUUID())
+  worker.role = 'admitter'; worker.responsibilityId = mission + '.role1'
+  worker.request = { ...worker.request, mode: 'turn' }
+  worker.formalGrant = { role: 'admitter', assignment_id: worker.assignmentId }
+  worker.failure = { site: 'start_native_participant', execution_id: inputId, phase: 'suspending', outcome: 'unresolved', error_class: 'Error' }
+  worker.nativeHelpers = {}
+  const startAt = new Date(Date.now() - 2000).toISOString(), observedAt = new Date().toISOString()
+  worker.createdAt = new Date(Date.now() - 3000).toISOString(); worker.updatedAt = observedAt
+  const missing = `thread ${inputThread} is not materialized yet; thread/turns/list is unavailable before first user message`
+  const native = { executionId: inputId, threadId: inputThread, mode: 'turn', lifecycle: 'parking', freshness: 'partial', observedAt,
+    commandCoverage: 'connection_lifetime', goalStatus: null, latestTurn: null, activeTurnId: null, threadStatus: { type: 'idle' },
+    readErrors: [{ source: 'thread', reason: missing }], pendingOwnerOperations: 0, uncertainInputs: [], commands: [], internalHelpers: [],
+    control: { executionId: inputId, custodyId: worker.nativeCustodyId, held: true, helperMembers: [], helperGeneration: 1,
+      helpersCoverage: 'current_family_incarnation', commandSequence: 0, activeInference: 0, waitingInference: 0, blockedTools: 0,
+      activeOwnerOperations: 0, familyAdmittedTools: 0, familyActiveInference: 0, familyWaitingInference: 0, familyActiveOwnerOperations: 0,
+      admittedTools: 0, admittedToolCalls: [], unresolvedCodeModeExecutions: [] } }
+  worker.lastNativeState = { pause_operation_id: pauseId, state: 'retained_execution', participant: native,
+    nativeOutputs: { status: 'pending', execution_id: inputId, receipts: [], pending: [{ reason: 'native_execution_read_not_current' }] },
+    calculations: { status: 'pending', calculations: [], unregistered_pending_commands: [], unresolved_native_helpers: [],
+      command_coverage: 'connection_lifetime', observed_at: observedAt } }
+  const closedPeer = execution(root, outputId, outputThread, randomUUID()); closedPeer.phase = 'completed'
+  closedPeer.closedNativeCustodies[closedPeer.nativeCustodyId!] = { custodyId: closedPeer.nativeCustodyId!, executionId: outputId,
+    nativeThreadId: outputThread, commands: [], finalCommandSequence: 0, closedAt: startAt }
+  const store = new ParticipantStateStore(path.join(runtime, 'participants.json'), mission)
+  await store.load(); await store.update(state => { state.executions = { [inputId]: worker, [outputId]: closedPeer } })
+  await fs.promises.mkdir(path.join(runtime, 'participant-communications'), { mode: 0o700 })
+  const original = await store.readStoppedRecoveryState()
+  const rows = [worker, closedPeer].map(value => ({ ...value, requestBindingMetadata: participantRequestBindingMetadata(value.request) }))
+  const status = { result: { binding: bound, state: pause.state, host: { participants: { restriction_active: true, stopping: true,
+    unresolved_material_custody: [], pending_direction_operations: [], executions: rows } } } }
+  await fs.promises.mkdir(worker.workspaceRoot, { recursive: true, mode: 0o700 })
+  // Inspect a real host/child pair while the child owns its workspace and has no rollout open.
+  const host = spawn(process.execPath, ['-e', `
+    const {spawn} = require('node:child_process');
+    const worker = spawn(process.execPath, ['-e', "process.stdout.write('ready'); process.stdin.resume()"],
+      {cwd: process.argv[1], stdio: ['pipe', 'pipe', 'inherit']});
+    worker.stdout.once('data', () => process.stdout.write(String(worker.pid) + '\\n'));
+    process.stdin.resume(); process.stdin.once('end', () => worker.stdin.end());
+    worker.once('exit', code => process.exit(code));
+  `, worker.workspaceRoot], { stdio: ['pipe', 'pipe', 'pipe'] })
+  const exit = once(host, 'exit'); t.after(async () => { host.stdin.end(); await exit })
+  const [line] = await once(host.stdout, 'data'); const nativePid = Number.parseInt(String(line), 10)
+  const inventory = async (pid: number) => {
+    const stat = await fs.promises.readFile(`/proc/${pid}/stat`, 'utf8')
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/)
+    const directory = `/proc/${pid}/fd`; const names = await fs.promises.readdir(directory)
+    const descriptors = await Promise.all(names.map(fd => fs.promises.readlink(`${directory}/${fd}`)))
+    assert.equal(descriptors.some(name => /\/rollout-.*\.jsonl$/.test(name)), false)
+    return { pid, ppid: Number(fields[1]), start_ticks: Number(fields[19]), canonical_fds: [] }
+  }
+  const hostProcess = await inventory(host.pid!), nativeProcess = { ...await inventory(nativePid),
+    workspace_root: await fs.promises.readlink(`/proc/${nativePid}/cwd`) }
+  assert.equal(nativeProcess.ppid, host.pid); assert.equal(nativeProcess.workspace_root, worker.workspaceRoot)
+  const unit = { ActiveState: 'deactivating', MainPID: String(host.pid), InvocationID: randomUUID().replaceAll('-', ''),
+    ControlGroup: '/system.slice/bsd-stopped-first-turn-' + randomUUID() + '.service' }
+  const before = { unit, observed_at: new Date().toISOString(), processes: [hostProcess, nativeProcess] }
+  host.stdin.end(); assert.deepEqual(await exit, [0, null])
+  const after = { unit: { ...unit, ActiveState: 'inactive', MainPID: '0' }, observed_at: new Date().toISOString(), processes: [] }
+  const event = (sequence: number, source_method: string, phase: string, thread: string | null, details: JsonObject,
+    caused: number | null = null, rpc: string | null = null): JsonObject => ({ sequence, source_method, phase, incarnation, received_at: startAt,
+    identity: { mission_id: mission, epoch_id: inputId, thread_id: thread, root_thread_id: thread, parent_thread_id: null,
+      turn_id: null, item_id: null, operation_id: rpc }, details, caused_by: caused === null ? null : { sequence: caused, incarnation } })
+  // As in the retained original, the successful thread/start RPC has no thread in its identity.
+  // Native ownership and thread/started carry that binding before the first turn is attempted.
+  const observations = { source_binding: release, coverage: { scope: 'complete_execution_lifetime', execution_id: inputId,
+    native_thread_id: inputThread, incarnation, through_sequence: 12 }, observations: [
+    event(1, 'core/boundary/lifecycle', 'processed', null, { stage: 'native_startup' }),
+    event(2, 'thread/start', 'received', null, { stage: 'request_dispatch' }, null, 'req-3'),
+    event(3, 'thread/start', 'processed', null, { stage: 'request_response' }, 2, 'req-3'),
+    event(4, 'core/worker/ownership', 'processed', inputThread, { action: 'registered', child_thread_id: inputThread,
+      sender_thread_id: null, depth: 0, status: 'pending' }),
+    event(5, 'thread/started', 'received', inputThread, { stage: 'native_receipt' }),
+    event(6, 'thread/started', 'processed', inputThread, { stage: 'native_processing' }, 5),
+    event(7, 'thread/turns/list', 'received', inputThread, { stage: 'request_dispatch' }, null, 'req-4'),
+    event(8, 'thread/turns/list', 'rejected', inputThread, { actual: -32600 }, 7, 'req-4'),
+  ] }
+  const request: StoppedParticipantRecoveryRequest = { schema_version: 'workstation_control.rh_stopped_participant_recovery_request.v1',
+    mission_id: mission, release_sha: release, workspace_root: workspace, runtime_dir: runtime, operation_id: 'unstarted-' + randomUUID(),
+    anchor_execution_id: inputId, participant_index_sha256: original.participantIndexSha256,
+    original_pause: { operation_id: pauseId, revision: pause.state.revision, state_sha256: pause.stateSha256, operation_sha256: pause.operationSha256 },
+    evidence: { status: await seal(evidenceDir, 'status.json', status), processes_before: await seal(evidenceDir, 'before.json', before),
+      processes_after: await seal(evidenceDir, 'after.json', after), observations: await seal(evidenceDir, 'observations.json', observations) },
+    unstarted_turn: { execution_id: inputId, native_pid: nativePid, start_request_sequence: 2, start_response_sequence: 3 },
+    input_reconciliations: [], collection_reconciliations: [] }
+  assert.equal((await inspectStoppedParticipantRecovery(request)).status, 'ready')
+  for (const method of ['turn/start', 'item/agentMessage/delta', 'thread/managed/input']) {
+    const changed = { ...observations, observations: [...observations.observations,
+      event(10, method, 'received', inputThread, { stage: 'request_dispatch' }, null, 'req-5')] }
+    await assert.rejects(inspectStoppedParticipantRecovery({ ...request, evidence: { ...request.evidence,
+      observations: await seal(evidenceDir, 'extra-' + hash(method) + '.json', changed) } }))
+  }
+  const negative = structuredClone(observations)
+  negative.observations[2]!.phase = 'rejected'; negative.observations[2]!.details = { actual: -32600 }
+  await assert.rejects(inspectStoppedParticipantRecovery({ ...request, evidence: { ...request.evidence,
+    observations: await seal(evidenceDir, 'start-rejected.json', negative) } }))
+  const partial = { ...observations, coverage: { ...observations.coverage, scope: 'recent_events' } }
+  await assert.rejects(inspectStoppedParticipantRecovery({ ...request, evidence: { ...request.evidence,
+    observations: await seal(evidenceDir, 'partial-lifetime.json', partial) } }))
+  const busy = structuredClone(status)
+  const busyNative = asObject(busy.result.host.participants.executions[0]!.lastNativeState!.participant)
+  asObject(busyNative.control).activeInference = 1
+  await assert.rejects(inspectStoppedParticipantRecovery({ ...request, evidence: { ...request.evidence,
+    status: await seal(evidenceDir, 'inference-in-progress.json', busy) } }))
+  const wrongProcess = { ...before, processes: [hostProcess, { ...nativeProcess, workspace_root: closedPeer.workspaceRoot }] }
+  await assert.rejects(inspectStoppedParticipantRecovery({ ...request, evidence: { ...request.evidence,
+    processes_before: await seal(evidenceDir, 'other-workspace.json', wrongProcess) } }))
+  assert.deepEqual(await store.readStoppedRecoveryState(), original)
+  const applied = await applyStoppedParticipantRecovery(request)
+  assert.equal(applied.status, 'completed'); assert.equal(applied.participant_quiescence, null)
+  const state = (await store.readStoppedRecoveryState()).state
+  assert.deepEqual(state.executions[outputId], original.state.executions[outputId])
+  const changed = state.executions[inputId]!, previous = original.state.executions[inputId]!
+  assert.equal(changed.phase, 'failed'); assert.ok(changed.unstartedTurnFailure)
+  assert.deepEqual(changed.unstartedTurnFailure, changed.closedNativeCustodyRecovery?.[changed.nativeCustodyId!]?.recovery)
+  for (const key of ['request', 'formalGrant', 'assignmentId', 'nativeThreadId', 'nativeCustodyId', 'participantId', 'dispatchId', 'originalOperationId'] as const) {
+    assert.deepEqual(changed[key], previous[key], key)
+  }
+  assert.deepEqual(await readStoppedParticipantRecovery(request), applied)
+  assert.deepEqual(await applyStoppedParticipantRecovery(request), applied)
+  assert.deepEqual(await readStoppedParticipantControl(path.join(runtime, 'participant-control'), bound, pauseId), pause)
+})

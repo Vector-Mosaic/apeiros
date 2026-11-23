@@ -49,6 +49,7 @@ export interface ParticipantCodeModeCollection {
 
 /** Actual commands retained when the Host closes their original native session. */
 export interface ParticipantClosedNativeCustody {
+  unsubmittedInitialTurnSha256?: string
   custodyId: string
   executionId: string
   nativeThreadId: string
@@ -86,6 +87,8 @@ export interface ParticipantExecutionRecord {
   nativeHelpers?: Record<string, ParticipantNativeHelperCustody>
   /** External containment provenance; ordinary Host-close originals have no such entry. */
   closedNativeCustodyRecovery?: Record<string, ParticipantClosedCustodyRecovery>
+  /** The bound native Session closed before receiving its first scientific turn. */
+  unstartedTurnFailure?: ParticipantRecoveryReference
   /** Cross-owner recovery admission fences native startup until its exact operation is reconciled. */
   pendingStoppedRecovery?: ParticipantRecoveryReference
   launchId: string
@@ -338,6 +341,7 @@ const closedNativeCommandFields = ['itemId', 'turnId', 'processId', 'status', 'e
 
 function sameClosedNativeCustody(left: ParticipantClosedNativeCustody, right: ParticipantClosedNativeCustody): boolean {
   return left.custodyId === right.custodyId && left.executionId === right.executionId && left.nativeThreadId === right.nativeThreadId
+    && left.unsubmittedInitialTurnSha256 === right.unsubmittedInitialTurnSha256
     && left.closedAt === right.closedAt && left.finalCommandSequence === right.finalCommandSequence && left.commands.length === right.commands.length
     && left.commands.every((command, index) => closedNativeCommandFields.every(field => command[field] === right.commands[index]![field]))
 }
@@ -347,12 +351,17 @@ function validateClosedNativeCustodies(value: unknown, executionId: string, nati
   const originalCommands = new Map<string, ManagedParticipantCommand>()
   const fields = ['custodyId', 'executionId', 'nativeThreadId', 'closedAt', 'finalCommandSequence', 'commands']
   for (const [key, closed] of Object.entries(value)) {
-    if (!record(closed) || Object.keys(closed).length !== fields.length || fields.some(field => !Object.hasOwn(closed, field))) {
+    if (!record(closed) || fields.some(field => !Object.hasOwn(closed, field)) ||
+        Object.keys(closed).some(field => !fields.includes(field) && field !== 'unsubmittedInitialTurnSha256')) {
       throw new Error('Invalid closed native custody record')
     }
     for (const field of ['custodyId', 'executionId', 'nativeThreadId', 'closedAt']) required(closed[field], `closed native custody ${field}`)
     if (key !== closed.custodyId || closed.executionId !== executionId || closed.nativeThreadId !== nativeThreadId || !Array.isArray(closed.commands)) {
       throw new Error('Invalid closed native custody binding')
+    }
+    if (Object.hasOwn(closed, 'unsubmittedInitialTurnSha256') && (typeof closed.unsubmittedInitialTurnSha256 !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(closed.unsubmittedInitialTurnSha256) || closed.finalCommandSequence !== 0 || closed.commands.length !== 0)) {
+      throw new Error('Invalid never-submitted initial turn in closed custody')
     }
     if (closed.finalCommandSequence !== null && (!Number.isSafeInteger(closed.finalCommandSequence) || (closed.finalCommandSequence as number) < 0)) {
       throw new Error('Invalid closed native custody command sequence')
@@ -430,6 +439,16 @@ function validateState(value: unknown, missionId: string): asserts value is Part
     // facts; it does not infer closure from a phase, thread ID or current session.
     validateClosedNativeCustodies(execution.closedNativeCustodies, id, execution.nativeThreadId)
     validateNativeHelpers(execution.nativeHelpers, id, execution.nativeThreadId, execution.nativeCustodyId)
+    if (execution.unstartedTurnFailure !== undefined) {
+      validateParticipantRecoveryReference(execution.unstartedTurnFailure)
+      const closures = execution.closedNativeCustodyRecovery
+      const current = record(closures) && typeof execution.nativeCustodyId === 'string'
+        ? closures[execution.nativeCustodyId] : null
+      if (execution.phase !== 'failed' || !execution.assignmentId || !record(current)
+          || !isDeepStrictEqual(execution.unstartedTurnFailure, current.recovery)) {
+        throw new Error('Unstarted turn failure has no matching closed original native custody')
+      }
+    }
     if (execution.closedNativeCustodyRecovery !== undefined) {
       if (!record(execution.closedNativeCustodyRecovery)) throw new Error('Invalid closed native custody recovery')
       for (const [custodyId, provenance] of Object.entries(execution.closedNativeCustodyRecovery)) {
@@ -636,6 +655,10 @@ export class ParticipantStateStore {
       }
       for (const id of Object.keys(this.state.executions)) {
         if (!Object.hasOwn(candidate.executions, id)) throw new Error('Participant state cannot discard retained execution custody')
+        if (this.state.executions[id]!.unstartedTurnFailure !== undefined
+            && !isDeepStrictEqual(this.state.executions[id]!.unstartedTurnFailure, candidate.executions[id]!.unstartedTurnFailure)) {
+          throw new Error('Participant state cannot discard or replace an unstarted turn failure')
+        }
         for (const [custodyId, closed] of Object.entries(this.state.executions[id]!.closedNativeCustodies)) {
           const retained = candidate.executions[id]!.closedNativeCustodies[custodyId]
           if (!Object.hasOwn(candidate.executions[id]!.closedNativeCustodies, custodyId) || !retained || !sameClosedNativeCustody(closed, retained)) {
@@ -819,16 +842,25 @@ export class ParticipantStateStore {
 
   /** Records external closure separately from a successful ordinary boundary.stop. */
   async reconcileStoppedNativeCustody(input: { executionId: string; nativeThreadId: string; custodyId: string;
-    closed: ParticipantClosedNativeCustody; recovery: ParticipantRecoveryReference }): Promise<void> {
+    closed: ParticipantClosedNativeCustody; recovery: ParticipantRecoveryReference; unstartedTurn?: boolean;
+    helperClosures?: ParticipantClosedNativeCustody[] }): Promise<void> {
     input = structuredClone(input)
     const closed = structuredClone(input.closed)
     const provenance: ParticipantClosedCustodyRecovery = { kind: 'external_containment_reconciled', recovery: structuredClone(input.recovery) }
     validateParticipantRecoveryReference(provenance.recovery)
     validateClosedNativeCustodies({ [input.custodyId]: closed }, input.executionId, input.nativeThreadId)
+    const helpers = input.helperClosures ?? []
+    if (new Set(helpers.map(helper => helper.nativeThreadId)).size !== helpers.length ||
+        helpers.some(helper => helper.closedAt !== closed.closedAt || helper.nativeThreadId === input.nativeThreadId)) {
+      throw new Error('Stopped native family has conflicting closure originals')
+    }
+    for (const helper of helpers) validateClosedNativeCustodies({ [helper.custodyId]: helper }, input.executionId, helper.nativeThreadId)
     await this.drain()
     const current = this.snapshot().executions[input.executionId]
     if (current?.nativeThreadId === input.nativeThreadId && current.nativeCustodyId === input.custodyId
         && isDeepStrictEqual(current.closedNativeCustodies[input.custodyId], closed)
+        && helpers.every(helper => isDeepStrictEqual(current.nativeHelpers?.[helper.nativeThreadId]?.closedNativeCustodies[helper.custodyId], helper))
+        && (!input.unstartedTurn || isDeepStrictEqual(current.unstartedTurnFailure, input.recovery))
         && isDeepStrictEqual(current.closedNativeCustodyRecovery?.[input.custodyId], provenance)) return
     await this.update(state => {
       const execution = state.executions[input.executionId]
@@ -836,7 +868,29 @@ export class ParticipantStateStore {
           || execution.closedNativeCustodies[input.custodyId] !== undefined
           || execution.closedNativeCustodyRecovery?.[input.custodyId] !== undefined) throw new Error('Cold native custody original changed')
       execution.closedNativeCustodies = { ...execution.closedNativeCustodies, [input.custodyId]: closed }
+      if (input.helperClosures) {
+        const byThread = new Map(helpers.map(helper => [helper.nativeThreadId, helper]))
+        for (const member of Object.values(execution.nativeHelpers ?? {})) {
+          const original = byThread.get(member.nativeThreadId)
+          if (Object.values(member.nativeCodeModeCollections).some(head => !isCollectionSettled(head)) ||
+              (original ? member.nativeCustodyId !== original.custodyId || member.closedNativeCustodies[original.custodyId] !== undefined
+                : !member.closedNativeCustodies[member.nativeCustodyId])) throw new Error('Stopped native helper custody changed')
+          if (original) {
+            member.closedNativeCustodies = { ...member.closedNativeCustodies, [original.custodyId]: original }
+            byThread.delete(member.nativeThreadId)
+          }
+        }
+        if (byThread.size) throw new Error('Stopped native helper has no current original')
+      }
       execution.closedNativeCustodyRecovery = { ...execution.closedNativeCustodyRecovery, [input.custodyId]: provenance }
+      if (input.unstartedTurn) {
+        if (execution.phase !== 'suspending' || execution.role === 'role1' || execution.request.mode !== 'turn'
+            || !execution.assignmentId || closed.finalCommandSequence !== 0 || closed.commands.length !== 0) {
+          throw new Error('Unstarted turn failure differs from its bound scientific assignment')
+        }
+        execution.unstartedTurnFailure = provenance.recovery
+        execution.phase = 'failed'
+      }
       execution.updatedAt = new Date().toISOString()
     })
   }

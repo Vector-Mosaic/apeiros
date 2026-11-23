@@ -61,6 +61,8 @@ export type ManagedParticipantIdentity = Readonly<{
 }>
 /** Scientific launch content may be refreshed after the Host binds the exact root. */
 export type ManagedParticipantActivationContent = Readonly<{
+  /** Finish writing the original opening while held and defer the first activation. */
+  deferInitialActivation?: true
   objective?: string
   initialContextText?: string | null
   initialInput?: ManagedParticipantInput
@@ -137,6 +139,8 @@ export type ManagedParticipantCommandPage = Readonly<{
 }>
 /** Trusted Host custody published only after its actual successful native stop. */
 export type ManagedParticipantClosedCustody = Readonly<{
+  /** Original prepared turn which this Session closed before submitting to native. */
+  unsubmittedInitialTurnSha256?: string
   custodyId: string
   executionId: string
   nativeThreadId: string
@@ -271,6 +275,7 @@ export type ManagedParticipantCommandOutcome = Readonly<{
   }> | null
 }>
 export type ManagedParticipantState = GoalEpochState & ManagedParticipantIdentity & Readonly<{
+  unsubmittedInitialTurnSha256?: string
   /** Custody members of this execution, not independent scientific participants. */
   internalHelpers?: readonly ManagedParticipantState[]
   internalHelperParentThreadId?: string
