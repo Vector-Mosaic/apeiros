@@ -25,8 +25,9 @@ from research_core.mission_operation_contract import MISSION_SEMANTIC_REQUEST_SC
 from research_core.participant_authority import authority_actor
 from research_core.participant_operations import participant_operation_scope
 from research_core.research_model import deep_thaw
-from research_core.scientific_target import for_project
+from research_core.scientific_target import BSD, for_project
 from research_core.workspace_schema import IdentityKind, TypedWorkspaceId
+from test_complete_claim_admission import BSD_DISPROOF_RECONSTRUCTION, FINITE_SUM_RECONSTRUCTION
 from test_workspace_organization_store import organization_store_fixture
 
 
@@ -153,6 +154,10 @@ def open_complete_case(testcase, h, interface, context_ref, *, label, supporting
         "standing": {"status": "open", "basis": "Synthetic input; no real mathematical review has occurred."},
         "non_inferences": ["No mathematical conclusion or public/canonical authority follows from this fixture."],
     }
+    if target == BSD and disposition == "disproof":
+        candidate_input["exact_statement"] = BSD_DISPROOF_RECONSTRUCTION["conclusion"]
+        candidate_input["mechanism"] = " ".join((BSD_DISPROOF_RECONSTRUCTION["hypotheses"],
+                                                BSD_DISPROOF_RECONSTRUCTION["derivation"]))
     if supporting_refs:
         candidate_input["supporting_refs"] = list(supporting_refs)
     candidate_request = {"schema_version": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
@@ -216,8 +221,11 @@ def finish_complete_case(testcase, case):
     """Apply the scripted independent-role review and exact decision to this fixture's case."""
     interface, operations, submissions = case.interface, case.operation_ids, case.submissions
     actor, grant = case.assign("admission_reviewer")
+    frozen = case.store.read_complete_claim_admission_case(case.case_ref)
+    bsd_disproof = frozen.project_id == BSD.project_id and frozen.candidate_disposition == "disproof"
     submissions["review"] = {"mode": "submit", "disposition": "no_material_objection",
         "review_finding": "Fixed synthetic review input over the exact Case; actual reviewer cognition is not exercised.",
+        "reconstruction": BSD_DISPROOF_RECONSTRUCTION if bsd_disproof else FINITE_SUM_RECONSTRUCTION,
         "limitations": ["Engineering fixture only; canonical mutation remains separate."],
         "non_inferences": ["No real independent mathematical review is claimed."]}
     review = interface.execute_participant_formal(submissions["review"], grant=grant,
@@ -226,7 +234,11 @@ def finish_complete_case(testcase, case):
 
     actor, grant = case.assign("admitter")
     submissions["decision"] = {"mode": "submit", "disposition": "authorize_exact_delta",
-        "decision_basis": "Fixed synthetic decision input bound to the actual persisted Case and Review.",
+        "verified_reconstruction": review_ref.payload_sha256,
+        "decision_basis": ("The claimed disproof requires existence only: adding the equalities predicted for the two "
+                           "rational curves contradicts their supplied unequal totals."
+                           if bsd_disproof else "Pairing the two orders covers every summand and includes the empty case.")
+                          + " This exercises the bound terminal decision on synthetic inputs only.",
         "limitations": ["The canonical writer is not invoked by this fixture."],
         "non_inferences": ["No mathematical proof, production authorization or publication follows."]}
     decision = interface.execute_participant_formal(submissions["decision"], grant=grant,

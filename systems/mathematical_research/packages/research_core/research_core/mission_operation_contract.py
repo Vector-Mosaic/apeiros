@@ -1611,11 +1611,11 @@ _EVIDENCE_QUALIFICATION_SUBJECTS = {
     )}, required=()),
     "complete_claim_admission_review": _closed({field: {} for field in (
         "candidate_ref", "case_ref", "disposition", "review_finding",
-        "objections", "cited_basis", "prior_review_ref", "objection_resolutions",
+        "objections", "cited_basis", "prior_review_ref", "objection_resolutions", "reconstruction",
     )}, required=()),
     "complete_claim_admission_decision": _closed({field: {} for field in (
         "candidate_ref", "case_ref", "review_ref", "disposition",
-        "decision_basis", "objections", "cited_basis",
+        "decision_basis", "objections", "cited_basis", "verified_reconstruction",
     )}, required=()),
     "purported_complete_route": _closed({field: {} for field in (
         "kind", "candidate_id", "claimed_scope",
@@ -3041,6 +3041,11 @@ def admission_review_request_schema() -> Mapping[str, Any]:
                         "mode": {"const": "submit"},
                         "disposition": _enum(*ADMISSION_REVIEW_DISPOSITIONS),
                         "review_finding": _TEXT,
+                        "reconstruction": _closed({
+                            "hypotheses": {**_TEXT, "description": "State the assumptions and domains actually checked."},
+                            "derivation": {**_TEXT, "description": "For a favorable complete-target Review, give your independent decisive inference. Use cited_basis for exact supporting sources."},
+                            "conclusion": {**_TEXT, "description": "State the result your derivation establishes, including its scope."},
+                        }),
                         "objections": _array(_admission_material_objection_schema()),
                         "objection_resolutions": _array(_closed({
                             "objection_index": {"type": "integer", "minimum": 0},
@@ -3089,6 +3094,7 @@ def admission_decision_request_schema() -> Mapping[str, Any]:
                         "mode": {"const": "submit"},
                         "disposition": {"const": "authorize_exact_delta"},
                         "decision_basis": _TEXT,
+                        "verified_reconstruction": {**_LOWER_SHA256, "description": "For a complete-target authorization, copy the exact independent Review's payload_sha256 from retrieval. Explain in decision_basis how its reconstruction establishes the frozen claim."},
                         "limitations": _TEXTS,
                         "non_inferences": _TEXTS,
                     },

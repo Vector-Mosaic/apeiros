@@ -1508,6 +1508,15 @@ Generic uncertainty, incomplete review, confidence, operational readiness, or
 a desire for more checking is neither an objection nor a basis for `reject`;
 it leaves the exact A1 live and persists no rejecting Decision.
 
+For a new `no_material_objection` Review of a complete-target Case, including
+a corrected Review, `reconstruction` carries three text fields.
+`hypotheses` states the premises the reviewer checked. `derivation` gives the
+independently reconstructed decisive inference. `conclusion` shows how that
+inference reaches the frozen target in the asserted direction. A reviewer
+relying on an archived derivation or certificate also identifies its exact
+revision through `cited_basis`. The mathematical argument may be given in prose
+or may use replayable computation or formal proof at its established scope.
+
 While the exact A1 remains open, a concrete challenge to a material-objection
 Review may justify its independent correction. The reviewer grant's `review_ref`
 binds that original Evidence revision. An eligible original or successor reviewer
@@ -1554,7 +1563,11 @@ the Candidate-authored Case basis. It atomically resolves
 only that exact A1 as independently invalidated while preserving the earlier
 immutable `admission_ready` triage and all prior Candidate/A1 history.
 Authorization requires the relied review to carry exact
-`no_material_objection` and the Decision to carry no objections. The admitting
+`no_material_objection` and the Decision to carry no objections. On a new
+complete-target authorization, `verified_reconstruction` identifies the exact
+effective Review by its SHA-256 digest. In `decision_basis` the admitter gives
+its own mathematical reason that the reconstructed inference under its checked
+hypotheses proves or disproves the target as the frozen Candidate asserts. The admitting
 role is disjoint from Candidate authorship, A1
 triage, its own active root, and the independent reviewer for that exact
 Candidate. No count, quorum, score, confidence threshold, or mandatory extra
@@ -1611,8 +1624,12 @@ the inactive operator-mediated controller boundary is intentional.
 The selected Store project binds the frozen Candidate, Case, Decision, canonical
 file and final result. For `project.birch_swinnerton_dyer` the selection is
 `birch_swinnerton_dyer` and its canonical target is `claim.BSD-RANK`.
-Either a universal proof of rank equality over the rationals or an exact
-counterexample can complete it. On rebind the BSD charter and all source
+Either a universal proof of rank equality over the rationals or an
+unconditional proof that some rational elliptic curve violates it can
+complete it. An individually certified witness and a contradiction to
+simultaneous equality both qualify. The canonical target read preserves
+the frozen charter and identifies the Mission revision and proof standard
+governing the requested cut. On rebind the BSD charter and all source
 citations must equal the authenticated predecessor apart from the authorized
 project disposition and its result record.
 

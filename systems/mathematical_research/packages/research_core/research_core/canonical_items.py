@@ -11,6 +11,7 @@ from .executive_orientation import canonical_snapshot_in_snapshot
 from .json_support import canonical_json_bytes
 from .research_model import CanonicalStateSnapshot
 from .project_preparation import CHARTER_PATHS
+from .scientific_target import for_project
 from .workspace_store import WorkspaceIntegrityError
 
 
@@ -233,6 +234,20 @@ def canonical_item_read(service: Any, requested: str, *, cut: int) -> dict[str, 
     document = {
         **selected, "project_commit_cut": cut, **_standing(lookup, selected, current),
     }
+    if (cut > 0 and service.project_id in CHARTER_PATHS and family == "claims"
+            and identity == for_project(service.project_id).claim_id):
+        mission = service._store.read_indexed_observation_owner(
+            mission_id=service._mission_id, kind="mission", identity=service._mission_id,
+            source_project_commit=cut,
+        )
+        if mission is not None:
+            owner = mission["owner"]
+            document["mission_proof_standard"] = {
+                "mission_revision": owner["reference"],
+                "proof_standard": owner["document"]["purpose"]["proof_standard"],
+                "scope": "This Mission revision governs what qualifies as a proof or disproof at the selected cut. "
+                         "The frozen charter describes an individually certified witness as one sufficient route.",
+            }
     criterion = proof_criterion_for_subject(service, family=family, identity=identity, cut=cut, cache=cache)
     if criterion is not None:
         document["proof_criterion"] = criterion

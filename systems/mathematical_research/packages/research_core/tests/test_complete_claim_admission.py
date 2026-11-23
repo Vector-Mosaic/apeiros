@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sys
 import unittest
 from dataclasses import replace
@@ -22,6 +23,7 @@ from research_core.complete_claim_admission import (  # noqa: E402
     AdmissionEvidenceRef,
     AdmissionMaterialObjection,
     AdmissionOwnerRevisionRef,
+    admission_lineage_authority_violation,
     admission_case_from_evidence,
     admission_decision_from_evidence,
     admission_review_from_evidence,
@@ -29,6 +31,24 @@ from research_core.complete_claim_admission import (  # noqa: E402
     prepare_admission_decision,
     prepare_admission_review,
 )
+from research_core.json_support import canonical_json_bytes
+
+
+# Toy derivations for the engineering fixtures. Neither concerns the production
+# conjecture. Each exercises the exact kind of argument the fixture is routing.
+FINITE_SUM_RECONSTRUCTION = {
+    "hypotheses": "Let n be any nonnegative integer and S the sum from 1 through n.",
+    "derivation": "Add the sum in forward and reverse order. Each of its n pairs contributes n+1, "
+                  "so 2S=n(n+1). For n=0 both sides are zero.",
+    "conclusion": "The identity S=n(n+1)/2 holds for every nonnegative integer n.",
+}
+BSD_DISPROOF_RECONSTRUCTION = {
+    "hypotheses": "In the synthetic specimen, two elliptic curves over Q have total arithmetic rank 4 "
+                  "and total order of vanishing at s=1 equal to 2.",
+    "derivation": "If rank agreed with analytic order for each curve, adding the two equalities would give 4=2. "
+                  "Since these totals differ, simultaneous equality is impossible.",
+    "conclusion": "At least one of these two curves violates rank BSD. The totals alone do not identify which one.",
+}
 
 
 class CompleteClaimAdmissionDomainTests(unittest.TestCase):
@@ -91,6 +111,28 @@ class CompleteClaimAdmissionDomainTests(unittest.TestCase):
                 AdmissionOwnerRevisionRef("evidence", "evidence.basis", 1, "e" * 64),
             ),
         )
+
+    def test_historical_favorable_records_retain_bytes_and_digest(self) -> None:
+        from research_core.workspace_store import _evidence_from_semantic_record
+
+        # Exact engineering Evidence read from the Nov 19 staged disproof
+        # rehearsal. Its digests came from that release's inactive Store.
+        path = Path(__file__).with_name("fixtures") / "terminal-admission-before-reconstruction.json"
+        archived = json.loads(path.read_bytes())
+        restored = {}
+        for role, read in (("case", admission_case_from_evidence), ("review", admission_review_from_evidence),
+                           ("decision", admission_decision_from_evidence)):
+            old = archived[role]["evidence"]
+            revision = old["revision"]
+            evidence = _evidence_from_semantic_record({key: value for key, value in old.items() if key != "revision"},
+                                                      revision=revision)
+            restored[role] = read(evidence)
+            self.assertEqual(restored[role].payload_digest, archived[role]["sha256"])
+            self.assertEqual(canonical_json_bytes(restored[role].evidence.to_payload()), canonical_json_bytes(old))
+        self.assertNotIn("reconstruction", restored["review"].subject_payload())
+        self.assertNotIn("verified_reconstruction", restored["decision"].subject_payload())
+        self.assertIsNone(admission_lineage_authority_violation(**restored,
+            candidate_ref=restored["case"].candidate_ref))
 
     def test_case_review_decision_are_inert_exact_round_trips(self) -> None:
         case = self.case()

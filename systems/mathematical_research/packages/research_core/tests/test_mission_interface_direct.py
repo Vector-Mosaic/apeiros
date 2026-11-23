@@ -51,6 +51,7 @@ from research_core.candidate_revision import (  # noqa: E402
     prepare_candidate_revision,
 )
 from research_core.complete_claim_admission import AdmissionEvidenceRef  # noqa: E402
+from test_complete_claim_admission import FINITE_SUM_RECONSTRUCTION
 from research_core.evidence_store import (  # noqa: E402
     EvidenceCAS,
     EvidenceItemRevision,
@@ -2147,6 +2148,8 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                                 "materiality_basis": "An omitted endpoint would defeat the conclusion.",
                             }],
                         })
+                    else:
+                        review_request["reconstruction"] = FINITE_SUM_RECONSTRUCTION
                     reviewed = self.interface.execute_admission_review(
                         review_request, grant=review_grant, binding=reviewer_binding
                     )
@@ -2169,6 +2172,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                             {
                                 "mode": "submit", "disposition": "no_material_objection",
                                 "review_finding": "The endpoint is included in the same frozen argument.",
+                                "reconstruction": FINITE_SUM_RECONSTRUCTION,
                                 "objection_resolutions": [{
                                     "objection_index": 0,
                                     "resolution": "The frozen finite-sum step treats n=0 explicitly: "
@@ -2236,6 +2240,8 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                         "disposition": disposition,
                         "decision_basis": "The exact Case and Review ground this decision.",
                     }
+                    if disposition == "authorize_exact_delta":
+                        request["verified_reconstruction"] = reviewed["record_ref"]["payload_sha256"]
                     if disposition == "reject":
                         request.update({
                             "objections": [{
@@ -2904,6 +2910,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                     "mode": "submit",
                     "disposition": "no_material_objection",
                     "review_finding": "The citation must still identify the exact outside source.",
+                    "reconstruction": FINITE_SUM_RECONSTRUCTION,
                     "cited_basis": [{**outside_ref, "payload_sha256": "0" * 64}],
                 },
                 grant=review_grant,
@@ -2921,6 +2928,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 "review_finding": (
                     "Independent Admission reconstruction found no material objection."
                 ),
+                "reconstruction": FINITE_SUM_RECONSTRUCTION,
                 "cited_basis": [
                     outside_ref,
                     {
@@ -2980,6 +2988,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             {
                 "mode": "submit",
                 "disposition": "authorize_exact_delta",
+                "verified_reconstruction": review_item["reference"]["payload_sha256"],
                 "decision_basis": (
                     "The exact frozen proof and independent no-objection review qualify."
                 ),
@@ -3014,6 +3023,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             {
                 "mode": "submit",
                 "disposition": "authorize_exact_delta",
+                "verified_reconstruction": review_item["reference"]["payload_sha256"],
                 "decision_basis": (
                     "The exact frozen proof and independent no-objection review qualify."
                 ),
@@ -3155,6 +3165,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                     "The independent reviewer found no material objection; the later "
                     "admitter must still be able to preserve a newly discovered fatal defect."
                 ),
+                "reconstruction": FINITE_SUM_RECONSTRUCTION,
                 "cited_basis": [
                     {
                         "kind": "candidate",

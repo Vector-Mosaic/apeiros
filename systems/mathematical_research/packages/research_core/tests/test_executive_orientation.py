@@ -15,6 +15,7 @@ for location in (PACKAGE_ROOT, TEST_ROOT):
         sys.path.insert(0, str(location))
 
 import test_mission_interface_direct as direct_fixture
+from test_complete_claim_admission import FINITE_SUM_RECONSTRUCTION
 from research_core.executive_orientation import (
     _canonical_status,
     failed_output_is_relevant,
@@ -2396,6 +2397,7 @@ class ExecutiveOrientationTests(unittest.TestCase):
                     {
                         "mode": "submit",
                         "disposition": "no_material_objection",
+                        "reconstruction": FINITE_SUM_RECONSTRUCTION,
                         "review_finding": "No exact material objection.",
                         "cited_basis": cited,
                     },
@@ -2412,6 +2414,8 @@ class ExecutiveOrientationTests(unittest.TestCase):
                     "disposition": disposition,
                     "decision_basis": "Exact Case and independent Review.",
                 }
+                if disposition == "authorize_exact_delta":
+                    decision_request["verified_reconstruction"] = decision_grant["review_ref"]["payload_sha256"]
                 if disposition == "reject":
                     decision_request.update(
                         {

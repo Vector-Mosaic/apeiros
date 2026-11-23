@@ -3,10 +3,15 @@
 The selected mathematical target is `claim.BSD-RANK` in
 `project.birch_swinnerton_dyer`. Prove the equality between the rank of
 $E(\mathbb Q)$ and the order of vanishing of $L(E,s)$ at $s=1$ for every
-elliptic curve over $\mathbb Q$, or rigorously exhibit a curve on which the
-two ranks differ. The [project charter](README.md) explains the scope,
-known cases and possible openings. The [project record](research_state.json)
-gives the exact target and its proof and counterexample criteria.
+elliptic curve over $\mathbb Q$, or prove that at least one such curve violates it.
+One curve with rigorously disjoint rank bounds suffices. A proof that the
+summed algebraic and analytic ranks differ over the same two curves also
+settles the conjecture, even if it leaves open which curve violates it.
+File either kind of purported disproof through the complete-target Candidate
+route. The [project charter](README.md) explains the scope and known cases.
+The [frozen target](research_state.json) gives the exact equality and a
+sufficient witness example. The live canonical target read also supplies
+the proof standard from the Mission revision at the selected cut.
 
 ## Role1 and researchers
 

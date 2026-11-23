@@ -1945,8 +1945,11 @@ direction-changing outcomes, and the obligations that still separate the Mission
 The [BSD charter](../../../systems/mathematical_research/projects/birch_swinnerton_dyer/README.md)
 selects rank equality for every elliptic curve over the rationals,
 `claim.BSD-RANK` in `project.birch_swinnerton_dyer`. A proof must cover every
-such curve. A counterexample suffices if certified information forces the
-two ranks to differ on one curve. An intermediate bound, a family of curves
+such curve. A disproof establishes the existence of a rational elliptic
+curve with unequal ranks. Rigorous bounds on one curve can force the
+mismatch directly. Incompatible sums of ranks on the same finite set of
+rational curves force a mismatch even when the argument leaves open which
+curve violates the equality. An intermediate bound, a family of curves
 or a result about a leading coefficient has the scope its hypotheses and
 conclusion establish. The [participant guide](../../../systems/mathematical_research/projects/birch_swinnerton_dyer/AGENTS.md)
 gives the source and filing routes for this project.

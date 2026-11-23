@@ -3656,6 +3656,11 @@ class ScriptedBoundary {
           mode: 'submit',
           disposition: 'no_material_objection',
           review_finding: 'Independent reconstruction found no remaining material objection.',
+          reconstruction: {
+            hypotheses: 'In this synthetic routing case the nonnegative error is at most 1/n for every positive integer n.',
+            derivation: 'If the error were positive, choosing an integer n greater than its reciprocal would violate the bound.',
+            conclusion: 'The error in the fixture must be zero.',
+          },
           cited_basis: citedBasis,
           ...(this.scenario.correctingObjection ? {
             objection_resolutions: [{
@@ -3702,7 +3707,8 @@ class ScriptedBoundary {
         : {
             mode: 'submit',
             disposition: 'authorize_exact_delta',
-            decision_basis: 'The frozen exact claim and role-disjoint review qualify.',
+            verified_reconstruction: '6'.repeat(64),
+            decision_basis: 'The frozen specimen asks whether the error is zero. The bound applies to every positive integer, so the contradiction rules out every positive error.',
             limitations: ['Canonical mutation remains an external exact writer action.'],
           }
       const decision = await callAs(
@@ -5964,6 +5970,16 @@ async function createHarness(scenarios: EpochScenario[]): Promise<Harness> {
             },
             review_finding: { type: 'string', minLength: 1 },
             objection_resolutions: { type: 'array', minItems: 1 },
+            reconstruction: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                hypotheses: { type: 'string', minLength: 1 },
+                derivation: { type: 'string', minLength: 1 },
+                conclusion: { type: 'string', minLength: 1 },
+              },
+              required: ['hypotheses', 'derivation', 'conclusion'],
+            },
             objections: { type: 'array' },
             cited_basis: { type: 'array' },
             limitations: { type: 'array' },
@@ -5978,6 +5994,7 @@ async function createHarness(scenarios: EpochScenario[]): Promise<Harness> {
             mode: { const: 'submit' },
             disposition: { const: 'authorize_exact_delta' },
             decision_basis: { type: 'string', minLength: 1 },
+            verified_reconstruction: { type: 'string', pattern: '^[0-9a-f]{64}(?![\\s\\S])' },
             limitations: { type: 'array' },
             non_inferences: { type: 'array' },
           },
@@ -10593,6 +10610,11 @@ test('Admission reaches one persisted Decision through exact disjoint child gran
           mode: 'submit',
           disposition: 'no_material_objection',
           review_finding: 'Independent reconstruction found no remaining material objection.',
+          reconstruction: {
+            hypotheses: 'In this synthetic routing case the nonnegative error is at most 1/n for every positive integer n.',
+            derivation: 'If the error were positive, choosing an integer n greater than its reciprocal would violate the bound.',
+            conclusion: 'The error in the fixture must be zero.',
+          },
           cited_basis: [{
             kind: 'candidate',
             identity: 'complete-rh',
@@ -10607,7 +10629,8 @@ test('Admission reaches one persisted Decision through exact disjoint child gran
       [{
         mode: 'submit',
         disposition: 'authorize_exact_delta',
-        decision_basis: 'The frozen exact claim and role-disjoint review qualify.',
+        verified_reconstruction: '6'.repeat(64),
+        decision_basis: 'The frozen specimen asks whether the error is zero. The bound applies to every positive integer, so the contradiction rules out every positive error.',
         limitations: ['Canonical mutation remains an external exact writer action.'],
       }],
     )

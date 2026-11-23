@@ -909,6 +909,25 @@ class MissionOperationContractTests(unittest.TestCase):
         self.assertEqual(
             deep_thaw(validate_admission_decision_request(decision)), decision
         )
+        reconstruction = {
+            "hypotheses": "In this finite specimen, m is an integer and n = 2m.",
+            "derivation": "n squared equals 4m squared, so dividing it by four leaves the integer m squared.",
+            "conclusion": "Every even integer has square divisible by four.",
+        }
+        complete_review = {**review, "reconstruction": reconstruction}
+        complete_decision = {**decision, "verified_reconstruction": "f" * 64}
+        self.assertEqual(deep_thaw(validate_admission_review_request(complete_review)), complete_review)
+        self.assertEqual(deep_thaw(validate_admission_decision_request(complete_decision)), complete_decision)
+        for changed in (
+            {key: value for key, value in reconstruction.items() if key != "derivation"},
+            {**reconstruction, "hypotheses": ""},
+            {**reconstruction, "confidence": 1},
+        ):
+            with self.subTest(changed=changed), self.assertRaises(MissionOperationContractError):
+                validate_admission_review_request({**review, "reconstruction": changed})
+        for digest in ("f" * 63, "F" * 64):
+            with self.subTest(digest=digest), self.assertRaises(MissionOperationContractError):
+                validate_admission_decision_request({**decision, "verified_reconstruction": digest})
         rejected = {
             "mode": "submit",
             "disposition": "reject",
@@ -925,6 +944,8 @@ class MissionOperationContractTests(unittest.TestCase):
         self.assertEqual(
             deep_thaw(validate_admission_decision_request(rejected)), rejected
         )
+        with self.assertRaises(MissionOperationContractError):
+            validate_admission_decision_request({**rejected, "verified_reconstruction": "f" * 64})
         child_branches = deep_thaw(admission_child_request_schema())["oneOf"]
         self.assertEqual(len(child_branches), 5)
         self.assertEqual(

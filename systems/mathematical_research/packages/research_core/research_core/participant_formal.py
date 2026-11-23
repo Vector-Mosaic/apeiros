@@ -23,7 +23,7 @@ from .complete_claim_admission import (
     ADMISSION_REVIEW_NO_MATERIAL_OBJECTION, ADMISSION_REVIEW_MATERIAL_OBJECTION, AdmissionActorProvenance,
     AdmissionEvidenceRef, AdmissionMaterialObjection, AdmissionOwnerRevisionRef,
     parse_objection_resolutions, validate_objection_resolution, prepare_admission_case,
-    prepare_admission_review, prepare_admission_decision,
+    prepare_admission_review, prepare_admission_decision, TERMINAL_RECONSTRUCTION_GUIDANCE,
 )
 from .intermediate_admission import (
     INTERMEDIATE_CASE_PREFIX, ClaimRevisionRef, IneligibleIntermediateClaimKind, IntermediateCase, IntermediateDecision,
@@ -442,6 +442,8 @@ def execute_participant_formal(service: Any, request: Mapping[str, Any], *, gran
         return deep_freeze({"schema_version": "mathematical_research.participant_formal_usage.v1", "mode": "usage",
                             "role": role, "allowed_modes": ["usage", "retrieve", "submit"],
                             "purpose": "Independently examine the exact assigned claim. A correction reviewer receives the prior material-objection Review and may report no remaining objection only with an individually source-backed resolution of each indexed objection on the unchanged case. Shared scientific sources remain available.",
+                            **({"terminal_reconstruction": TERMINAL_RECONSTRUCTION_GUIDANCE}
+                               if role != "candidate_a1_reviewer" and not intermediate else {}),
                             **({"submission_effect": "An author-disjoint approve Decision after a separate favorable review atomically publishes only this intermediate claim revision. The complete-target process owns the terminal verdict."} if intermediate else {}),
                             "target": deep_thaw(grant["candidate_ref"] if role == "candidate_a1_reviewer" else grant["case_ref"]),
                             "canonical_effect": "none", "public_effect": "none"})
@@ -498,6 +500,8 @@ def _submit_admission(service: Any, parsed: Mapping[str, Any], grant: Mapping[st
     case_ref = AdmissionEvidenceRef.from_payload(grant["case_ref"])
     intermediate = case_ref.evidence_id.startswith(INTERMEDIATE_CASE_PREFIX)
     if intermediate:
+        if "reconstruction" in parsed or "verified_reconstruction" in parsed:
+            _fail("admission_reconstruction_invalid", "Only complete-target Admission takes a terminal reconstruction.")
         case = service._store.read_intermediate_case(case_ref)
         baseline = _intermediate_baseline(service)
     else:
@@ -531,7 +535,8 @@ def _submit_admission(service: Any, parsed: Mapping[str, Any], grant: Mapping[st
                 record.check_prior_review(service._store.read_intermediate_review(prior))
             commit = service._store.commit_intermediate_review
         else:
-            record = prepare_admission_review(**details, project_id=case.project_id)
+            service._require_terminal_reconstruction(parsed, case_ref, actor.grant_id)
+            record = prepare_admission_review(**details, project_id=case.project_id, reconstruction=parsed.get("reconstruction"))
             if prior is not None:
                 validate_objection_resolution(service._store.read_complete_claim_admission_review(prior), record)
             commit = service._store.commit_complete_claim_admission_review
@@ -546,7 +551,9 @@ def _submit_admission(service: Any, parsed: Mapping[str, Any], grant: Mapping[st
             record = IntermediateDecision(**details)
             commit = service._store.commit_intermediate_decision
         else:
-            record = prepare_admission_decision(**details, project_id=case.project_id, candidate_disposition=case.candidate_disposition, exact_claim=case.exact_claim)
+            service._require_terminal_reconstruction(parsed, case_ref, actor.grant_id, review=review)
+            record = prepare_admission_decision(**details, project_id=case.project_id, candidate_disposition=case.candidate_disposition,
+                                                exact_claim=case.exact_claim, verified_reconstruction=parsed.get("verified_reconstruction"))
             commit = service._store.commit_complete_claim_admission_decision
         scope.update(review_id=review_ref.evidence_id, review_digest=review_ref.payload_sha256)
     capture_id = _capture(service, parsed, grant, authority)

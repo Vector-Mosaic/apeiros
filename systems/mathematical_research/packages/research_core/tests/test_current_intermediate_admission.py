@@ -16,6 +16,7 @@ for path in (Path(__file__).resolve().parents[1], Path(__file__).resolve().paren
 from current_participant_admission_fixture import (
     _assign_formal, _evidence_ref, current_participant_admission_case_fixture, open_complete_case,
 )
+from test_complete_claim_admission import FINITE_SUM_RECONSTRUCTION
 from research_core.mission_interface import MissionInterface, MissionInterfaceError
 from research_core.complete_claim_admission import AdmissionEvidenceRef
 from research_core.intermediate_admission import intermediate_decision_id
@@ -163,12 +164,14 @@ class IntermediateAdmissionHarness(unittest.TestCase):
                                       label=label, supporting_refs=[selector])
             actor, grant = case.assign("admission_reviewer", name=label + "-review")
             self.interface.execute_participant_formal({"mode": "submit", "disposition": "no_material_objection",
+                "reconstruction": FINITE_SUM_RECONSTRUCTION,
                 "review_finding": "Typed engineering fixture with a selected intermediate premise."},
                 grant=grant, binding=actor, operation_id=case.operation_ids["review"])
             actor, grant = case.assign("admitter", name=label + "-admitter")
             return case, actor, grant
         def authorize(case, actor, grant):
             return self.interface.execute_participant_formal({"mode": "submit", "disposition": "authorize_exact_delta",
+                "verified_reconstruction": grant["review_ref"]["payload_sha256"],
                 "decision_basis": "The engineering case relies on its exact frozen premise."},
                 grant=grant, binding=actor, operation_id=case.operation_ids["decision"])
 
@@ -861,6 +864,10 @@ class BSDIntermediateAdmissionTests(IntermediateAdmissionHarness):
             return _assign_formal(self.h, self.interface, self.existing.context_ref, role, target, name=name)
 
         reviewer, grant = assign("admission_reviewer", "square-objection")
+        with self.assertRaisesRegex(MissionInterfaceError, "reconstruction|complete.target|terminal"):
+            self.interface.execute_participant_formal({"mode": "submit", "disposition": "no_material_objection",
+                "review_finding": "Intermediate-only case.", "reconstruction": FINITE_SUM_RECONSTRUCTION},
+                grant=grant, binding=reviewer, operation_id="square-terminal-review-field")
         objection = {"exact_objection": "The domain of x is missing.", "affected_scope": "The asserted inequality.",
                      "materiality_basis": "Over the complex numbers, order is undefined."}
         initial = self.interface.execute_participant_formal({"mode": "submit", "disposition": "material_objection",
@@ -873,6 +880,10 @@ class BSDIntermediateAdmissionTests(IntermediateAdmissionHarness):
                 "objection_index": 0, "resolution": "The first four words quantify over all real x.",
                 "cited_basis": [citation]}]}, grant=grant, binding=corrected_reviewer, operation_id="square-reconsider")
         admitter, grant = assign("admitter", "square-admitter")
+        with self.assertRaisesRegex(MissionInterfaceError, "reconstruction|complete.target|terminal"):
+            self.interface.execute_participant_formal({"mode": "submit", "disposition": "authorize_exact_delta",
+                "decision_basis": "Intermediate-only case.", "verified_reconstruction": grant["review_ref"]["payload_sha256"]},
+                grant=grant, binding=admitter, operation_id="square-terminal-decision-field")
         packet = self.interface.execute_participant_formal({"mode": "retrieve"}, grant=grant, binding=admitter)
         self.assertEqual(len([row for row in packet["items"] if row["role"] == "independent_admission_review"]), 2)
         pending_actor, pending_grant = assign("admitter", "square-pending-admitter")
@@ -984,10 +995,14 @@ class BSDIntermediateAdmissionTests(IntermediateAdmissionHarness):
             supporting_refs=[{"id": "evidence:" + premise["evidence_id"], "revision": premise["revision"]}])
         reviewer, grant = complete.assign("admission_reviewer", name="bsd-using-lemma-review")
         self.interface.execute_participant_formal({"mode": "submit", "disposition": "no_material_objection",
+            "reconstruction": {"hypotheses": "The fixture uses an integer r.",
+                               "derivation": "Expanding (r+1)² and subtracting r² leaves 2r+1.",
+                               "conclusion": "The retained identity holds for every integer r."},
             "review_finding": "Engineering fixture cites the current intermediate claim."}, grant=grant,
             binding=reviewer, operation_id=complete.operation_ids["review"])
         admitter, grant = complete.assign("admitter", name="bsd-using-lemma-admitter")
         decision = self.interface.execute_participant_formal({"mode": "submit", "disposition": "authorize_exact_delta",
+            "verified_reconstruction": grant["review_ref"]["payload_sha256"],
             "decision_basis": "The exact fixture source still matches the reviewed revision."}, grant=grant,
             binding=admitter, operation_id=complete.operation_ids["decision"])
         self.assertEqual(decision["canonical_result_binding"]["target"], BSD.selector)

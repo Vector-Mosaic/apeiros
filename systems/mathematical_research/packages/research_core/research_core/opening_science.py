@@ -9,6 +9,7 @@ from .canonical_snapshot import load_canonical_snapshot
 from .context_revision import _validate_first_class_context_document
 from .evidence_store import EvidenceCAS
 from .mission_interface import MissionInterface
+from .mission_owner import BSD_MISSION_PURPOSE
 from .mission_preparation import CHARTER_MISSIONS, MISSION_ID
 from .research_model import deep_thaw
 from .scientific_target import BSD
@@ -24,12 +25,12 @@ def bsd_opening_context(state: Mapping[str, Any]) -> dict[str, Any]:
         "schema_version": 3, "kind": "first_class_context",
         "project_id": BSD.project_id, "mission_id": MISSION_ID, "context_id": "context.bsd.scientific",
         "purpose": "Preserve mathematical results, their scope, and the questions they leave open across changes in Strategy.",
-        "question": target["objective"],
+        "question": BSD.statement + " Can this equality be proved for all such curves, or can its universal claim be refuted?",
         "treatments": {
             "rank-conjecture": {
-                "question": "What establishes a proof or a counterexample?",
-                "account": f"{target['proof_criterion']} {target['counterexample_criterion']} "
-                           f"Read canonical:claims/{target['id']}@0 for the full release target. "
+                "question": "What establishes a proof or disproof of rank BSD?",
+                "account": f"{BSD_MISSION_PURPOSE['proof_standard']} "
+                           f"Read canonical:claims/{target['id']}@0 for the exact target and the Mission's proof standard. "
                            f"{source['author']}, {source['title']}, {source['locator']}: {source['url']}.",
                 "qualifications": [target["related_refinement"]], "sources": [],
             },

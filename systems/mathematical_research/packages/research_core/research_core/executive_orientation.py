@@ -194,6 +194,7 @@ _RESERVED_EVIDENCE_SUBJECT_FIELDS = {
         "cited_basis",
         "prior_review_ref",
         "objection_resolutions",
+        "reconstruction",
     ),
     "complete_claim_admission_decision": (
         "candidate_ref",
@@ -201,6 +202,7 @@ _RESERVED_EVIDENCE_SUBJECT_FIELDS = {
         "review_ref",
         "disposition",
         "decision_basis",
+        "verified_reconstruction",
         "objections",
         "cited_basis",
     ),

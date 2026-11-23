@@ -16,7 +16,7 @@ const subjects = {
     seedPath: 'systems/mathematical_research/contracts/bsd_autonomous_mission_seed.v1.json',
     projectionName: '.vector-mosaic-bsd-mission-model-projection.json',
     a1Classification: 'purported_complete_target_proof_or_disproof',
-    proofGuidance: 'Read canonical:claims/claim.BSD-RANK@0 for the exact rank conjecture for elliptic curves over the rationals. Use canonical_items to find separately reviewed intermediate claims.',
+    proofGuidance: 'Read canonical:claims/claim.BSD-RANK@0 for the exact rank conjecture and the Mission proof standard. A disproof may identify a curve with incompatible ranks or prove that a mismatch exists without identifying the curve. Use canonical_items to find separately reviewed intermediate claims.',
   },
 } as const
 

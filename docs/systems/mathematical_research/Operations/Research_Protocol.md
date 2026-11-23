@@ -722,10 +722,13 @@ Open with the precise proposed theorem, its current review status, and a short
 account of the idea that makes the argument work. Define the objects and
 normalization before using them. State the pivotal lemma with its hypotheses.
 Show how that lemma implies the conjecture as stated in the current Mission,
-or how the exhibited counterexample contradicts it. For the BSD rank conjecture,
-a proof must reach every elliptic curve over the rationals. For a counterexample,
-identify the curve and justify incompatible algebraic and analytic rank bounds
-for that same curve, with the complex L-function normalized at s = 1. Give
+or how the argument refutes it. For the BSD rank conjecture, a proof must
+reach every elliptic curve over the rationals. A disproof must show that some
+such curve has unequal algebraic and analytic ranks, with the complex
+L-function normalized at s = 1. For an explicit witness, identify the curve
+and justify its incompatible ranks or bounds. For an indirect disproof,
+derive the contradiction from simultaneous rank equality, checking that
+the algebraic and analytic quantities concern the same curves. Give
 exact citations for imported results and identify what the Mission derived. Make a gap,
 conditional step or unresolved objection visible where the reader encounters
 it. For a computational disproof, include the certificate, error bounds,
@@ -754,6 +757,14 @@ objections and cannot authorize. Generic uncertainty, incomplete checking,
 confidence, or operational readiness is not an objection: persist no `reject`
 and leave the exact A1 live. A Review with exact `no_material_objection` is then
 considered by a different independently assigned admitter for authorization.
+The favorable complete-target Review must show how the reviewer reconstructed
+the decisive inference and where it establishes the target. For example, a
+certified lower bound on a BSD curve's arithmetic rank can establish a
+counterexample when the argument independently supplies a smaller upper bound
+on the analytic rank of that same curve. The review should make both bounds
+and the contradiction checkable. A human-readable proof can stand on its own.
+When relying on Lean or another checker, identify the exact proposition and
+premises it checked and explain how they cover the claim.
 
 A specific rebuttal of a material Review objection may warrant independent
 re-examination by the original or a successor reviewer. Use the exact unchanged
@@ -771,10 +782,11 @@ and exact cited sources actually used, including sources outside the authored
 Case basis. It atomically resolves only that
 exact A1 as independently invalidated, preserves the earlier immutable
 `admission_ready` triage and all prior history, and changes no canonical truth
-or public state. `authorize_exact_delta` still requires exact
-`no_material_objection`, carries no Decision objections, and permits only the
-exact symmetric project result bound to that Candidate and Decision; it does
-not itself mutate the canonical file.
+or public state. For `authorize_exact_delta`, the admitter reads the effective
+`no_material_objection` Review, checks its decisive inference, identifies that
+Review by digest and records why the inference reaches the frozen target.
+The Decision carries no objections and permits only the exact symmetric project
+result bound to that Candidate and Decision. The separate writer applies it.
 
 The exclusive operator-mediated writer applies that delta only while the
 retained Mission is inactive at its authenticated predecessor. Current

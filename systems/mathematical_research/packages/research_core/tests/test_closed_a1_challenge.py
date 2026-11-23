@@ -2,6 +2,7 @@
 import unittest
 
 from current_participant_admission_fixture import _assign_formal, _evidence_ref, current_participant_admission_case_fixture
+from test_complete_claim_admission import FINITE_SUM_RECONSTRUCTION
 from research_core.candidate_a1_triage import CandidateA1Ref
 from research_core.complete_claim_admission import AdmissionEvidenceRef
 from research_core.mission_interface import MissionInterfaceError
@@ -136,6 +137,7 @@ class ClosedA1ChallengeTests(unittest.TestCase):
     def test_final_reject_and_existing_unmarked_rebuttal_receive_independent_reconsideration(self):
         reviewer, grant = self.case.assign("admission_reviewer")
         self.submit(reviewer, grant, "closed.review", disposition="no_material_objection",
+                    reconstruction=FINITE_SUM_RECONSTRUCTION,
                     review_finding="The fixed synthetic proof has the declared scope.")
         challenged, grant = self.case.assign("admitter")
         rejected = self.submit(challenged, grant, "closed.reject", disposition="reject", decision_basis=self.defect,

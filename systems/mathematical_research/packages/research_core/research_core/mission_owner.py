@@ -105,7 +105,7 @@ CURRENT_MISSION_PURPOSE = deep_freeze({
     "objective": SUCCESSOR_MISSION_OBJECTIVE,
     "proof_standard": "A genuinely correct, " + _PROOF_REQUIREMENTS,
 })
-BSD_MISSION_PURPOSE = deep_freeze({
+BSD_EXHIBITED_CURVE_MISSION_PURPOSE = deep_freeze({
     "objective": (
         "Aim to be the first to produce a correct, independently checkable proof or "
         "disproof of the rank form of the Birch and Swinnerton-Dyer conjecture. "
@@ -126,6 +126,18 @@ BSD_MISSION_PURPOSE = deep_freeze({
         *LEGACY_MISSION_PURPOSE["non_goals"][3:],
     ],
     "closeout_conditions": LEGACY_MISSION_PURPOSE["closeout_conditions"],
+})
+BSD_MISSION_PURPOSE = deep_freeze({
+    **BSD_EXHIBITED_CURVE_MISSION_PURPOSE,
+    "proof_standard": (
+        "Give an unconditional proof for every elliptic curve over Q, directly or "
+        "through a proved reduction, or prove that at least one such curve has "
+        "unequal algebraic and analytic ranks. A particular curve with rigorous "
+        "disjoint bounds suffices. A contradiction to simultaneous rank equality "
+        "on several curves also suffices even when it leaves open which curve "
+        "fails. State the exact dependencies and provide enough evidence "
+        "to reconstruct each mathematical inference and computational certificate."
+    ),
 })
 _CHARTER_PURPOSES = {BSD.project_id: BSD_MISSION_PURPOSE}
 _HISTORICAL_PURPOSES = {
@@ -345,6 +357,9 @@ def successor_mission_contract(
         objective = _text(purpose["objective"], "successor_mission_contract.purpose.objective")
         if not charter:
             expected_purpose = _HISTORICAL_PURPOSES.get(objective, CURRENT_MISSION_PURPOSE)
+        elif (project_id == BSD.project_id
+              and purpose["proof_standard"] == BSD_EXHIBITED_CURVE_MISSION_PURPOSE["proof_standard"]):
+            expected_purpose = BSD_EXHIBITED_CURVE_MISSION_PURPOSE
         closeout = _mapping(
             purpose["closeout_conditions"],
             "successor_mission_contract.purpose.closeout_conditions",
@@ -736,6 +751,9 @@ def direct_mission_purpose_successor(mission: Mapping[str, Any]) -> Mapping[str,
         revised_purpose = FINITE_EVIDENCE_MISSION_PURPOSE
     elif objective == FINITE_EVIDENCE_MISSION_PURPOSE["objective"]:
         revised_purpose = CURRENT_MISSION_PURPOSE
+    elif (record["project_id"] == BSD.project_id
+          and record["purpose"]["proof_standard"] == BSD_EXHIBITED_CURVE_MISSION_PURPOSE["proof_standard"]):
+        revised_purpose = BSD_MISSION_PURPOSE
     else:
         raise _error("mission_purpose_transition_invalid", "mission.purpose",
                      "the current Mission already has the revised scientific purpose")
@@ -892,6 +910,7 @@ __all__ = [
     "MissionOwnerError",
     "CURRENT_MISSION_PURPOSE",
     "BSD_MISSION_PURPOSE",
+    "BSD_EXHIBITED_CURVE_MISSION_PURPOSE",
     "FINITE_EVIDENCE_MISSION_PURPOSE",
     "LEGACY_MISSION_PURPOSE",
     "SUCCESSOR_MISSION_OBJECTIVE",

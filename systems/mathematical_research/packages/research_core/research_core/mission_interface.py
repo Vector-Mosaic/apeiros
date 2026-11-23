@@ -47,16 +47,20 @@ from .complete_claim_admission import (
     ADMISSION_REVIEWER_ROLE,
     ADMISSION_REVIEW_MATERIAL_OBJECTION,
     ADMISSION_REVIEW_NO_MATERIAL_OBJECTION,
+    TERMINAL_RECONSTRUCTION_GUIDANCE,
     AdmissionActorProvenance,
     AdmissionCaseRecord,
     AdmissionDecisionRecord,
     AdmissionEvidenceRef,
     AdmissionMaterialObjection,
     AdmissionOwnerRevisionRef,
+    AdmissionReviewRecord,
+    decision_reconstruction_error,
     parse_objection_resolutions,
     prepare_admission_case,
     prepare_admission_decision,
     prepare_admission_review,
+    review_reconstruction_error,
     validate_objection_resolution,
 )
 from .context_revision import (
@@ -2576,6 +2580,30 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
             raise WorkspaceIntegrityError("Admission capture returned the wrong identity")
         return capture_id
 
+    def _require_terminal_reconstruction(
+        self, parsed: Mapping[str, Any], case_ref: AdmissionEvidenceRef, grant_id: str,
+        *, review: AdmissionReviewRecord | None = None,
+    ) -> None:
+        if review is None:
+            value = parsed.get("reconstruction")
+            problem = review_reconstruction_error(parsed["disposition"], value)
+        else:
+            value = parsed.get("verified_reconstruction")
+            problem = decision_reconstruction_error(parsed["disposition"], value, review)
+        if problem is None:
+            return
+        if value is None:
+            # An original grant can retry a submission sealed under the earlier
+            # contract. The Capture and Store still check the exact original effect.
+            reviews, decision = self._store.read_complete_case_judgments(case_ref)
+            if review is None and any(item.reviewer.grant_id == grant_id and item.reconstruction is None
+                                      for item in reviews):
+                return
+            if (review is not None and decision is not None and decision.admitter.grant_id == grant_id
+                    and decision.verified_reconstruction is None):
+                return
+        raise MissionInterfaceError("admission_reconstruction_invalid", problem)
+
     def _execute_admission(
         self, request: Mapping[str, Any], *, grant: Mapping[str, Any],
         binding: Mapping[str, Any], role: str
@@ -2603,6 +2631,7 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
                         "findings and the resolution before deciding."
                     ),
                     "allowed_modes": list(ADMISSION_REVIEW_MODES if role == ADMISSION_REVIEWER_ROLE else ADMISSION_DECISION_MODES),
+                    "terminal_reconstruction": TERMINAL_RECONSTRUCTION_GUIDANCE,
                     "canonical_effect": "none", "public_effect": "none",
                 }
             )
@@ -2622,9 +2651,11 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
                 None if validated["review_ref"] is None
                 else AdmissionEvidenceRef.from_payload(validated["review_ref"])
             )
+            self._require_terminal_reconstruction(parsed, case_ref, actor.grant_id)
             record = prepare_admission_review(
                 project_id=case.project_id, candidate_ref=case.candidate_ref, case_ref=case_ref, reviewer=actor,
                 disposition=str(parsed["disposition"]), review_finding=str(parsed["review_finding"]),
+                reconstruction=parsed.get("reconstruction"),
                 objections=tuple(AdmissionMaterialObjection(**deep_thaw(item)) for item in parsed.get("objections", ())),
                 cited_basis=tuple(cited), limitations=tuple(parsed.get("limitations", ())),
                 non_inferences=tuple(parsed.get("non_inferences", ())),
@@ -2665,10 +2696,12 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
                     "admission_authorization_denied",
                     "authorize_exact_delta requires no_material_objection review.",
                 )
+            self._require_terminal_reconstruction(parsed, case_ref, actor.grant_id, review=review)
             record = prepare_admission_decision(
                 candidate_ref=case.candidate_ref, case_ref=case_ref, review_ref=review_ref,
                 admitter=actor, disposition=str(parsed["disposition"]),
                 decision_basis=str(parsed["decision_basis"]),
+                verified_reconstruction=parsed.get("verified_reconstruction"),
                 project_id=case.project_id, candidate_disposition=case.candidate_disposition, exact_claim=case.exact_claim,
                 objections=tuple(
                     AdmissionMaterialObjection(**deep_thaw(item))

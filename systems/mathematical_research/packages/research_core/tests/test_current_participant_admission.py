@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import os
+from contextvars import copy_context
+from dataclasses import replace
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 for path in (Path(__file__).resolve().parents[1], Path(__file__).resolve().parent):
     if str(path) not in sys.path:
@@ -13,10 +16,12 @@ for path in (Path(__file__).resolve().parents[1], Path(__file__).resolve().paren
 from current_participant_admission_fixture import (
     _evidence_ref, current_participant_admission_case_fixture, current_participant_admission_fixture,
 )
+from test_complete_claim_admission import BSD_DISPROOF_RECONSTRUCTION, FINITE_SUM_RECONSTRUCTION
 from research_core.mission_interface import MissionInterface, MissionInterfaceError
+from research_core.complete_claim_admission import admission_review_from_evidence, admission_decision_from_evidence
 from research_core.research_model import deep_thaw
 from research_core.workspace_paths import attest_current_principal
-from research_core.workspace_store import WorkspaceStore
+from research_core.workspace_store import WorkspaceStore, WorkspaceStoreError
 
 
 @unittest.skipUnless(os.name == "posix" and os.environ.get("RH_NATIVE_INDEX_LIBRARY")
@@ -37,6 +42,8 @@ class CurrentParticipantAdmissionTests(unittest.TestCase):
         review = reopened.read_complete_claim_admission_review(fixture.review_ref)
         decision = reopened.read_complete_claim_admission_decision(fixture.decision_ref)
         self.assertEqual(case.project_id, BSD.project_id)
+        self.assertEqual(review.evidence.subject["reconstruction"], FINITE_SUM_RECONSTRUCTION)
+        self.assertEqual(decision.evidence.subject["verified_reconstruction"], fixture.review_ref.payload_sha256)
         self.assertEqual(decision.canonical_result_binding["target"], BSD.selector)
         self.assertEqual(decision.canonical_result_binding["result"], "proved")
         stage = fixture.interface.read_organization({"mode": "mission_execution"})["open_a1"][0]["stage"]
@@ -57,6 +64,77 @@ class CurrentParticipantAdmissionTests(unittest.TestCase):
         self.assertFalse(validate_candidate_revision_v5(document).ok)
         document["complete_target_claim"]["target"] = RH.selector
         self.assertTrue(validate_candidate_revision_v5(document).ok)
+
+    def test_bsd_terminal_reconstruction_is_required_and_bound_to_the_returned_review(self):
+        from research_core.scientific_target import BSD
+
+        case = current_participant_admission_case_fixture(self, commissioning_project_id=BSD.project_id,
+                                                         disposition="disproof")
+        interface = case.interface
+        reviewer, grant = case.assign("admission_reviewer")
+        review = {"mode": "submit", "disposition": "no_material_objection", "review_finding": "Reviewed the totals in the synthetic two-curve example."}
+        bad_requests = {
+            "missing": review,
+            "blank": {**review, "reconstruction": {**BSD_DISPROOF_RECONSTRUCTION, "derivation": " "}},
+            "incomplete": {**review, "reconstruction": {"derivation": "9=3·3."}},
+            "wrong-disposition": {**review, "disposition": "material_objection",
+                "objections": [{"exact_objection": "An order of vanishing is missing.", "affected_scope": "The two-curve calculation.",
+                                "materiality_basis": "An unknown total would leave both equalities possible."}],
+                "reconstruction": BSD_DISPROOF_RECONSTRUCTION},
+        }
+        for label, request in bad_requests.items():
+            with self.subTest(label=label), self.assertRaises((MissionInterfaceError, ValueError)):
+                interface.execute_participant_formal(request, grant=grant, binding=reviewer,
+                    operation_id="terminal-reconstruction.review-" + label)
+        def reject_unsubmitted_records(commit, read, field, replacement):
+            # Bypass the request validator with internally consistent Evidence. The
+            # actual Store must still require the exact authenticated captured work.
+            def check(**kwargs):
+                record = kwargs["record"]
+                missing = record.subject_payload()
+                del missing[field]
+                changed = {**record.subject_payload(), **replacement}
+                before = case.store.read_metadata()["current_project_commit"]
+                for subject in (missing, changed):
+                    forged = read(replace(record.evidence, subject=subject))
+                    with self.assertRaises((ValueError, WorkspaceStoreError)):
+                        copy_context().run(commit, **{**kwargs, "record": forged})
+                    self.assertEqual(case.store.read_metadata()["current_project_commit"], before)
+                return commit(**kwargs)
+            return check
+
+        submit_review = reject_unsubmitted_records(interface._store.commit_complete_claim_admission_review,
+            admission_review_from_evidence, "reconstruction", {"reconstruction": FINITE_SUM_RECONSTRUCTION})
+        with patch.object(interface._store, "commit_complete_claim_admission_review", side_effect=submit_review):
+            result = interface.execute_participant_formal({**review, "reconstruction": BSD_DISPROOF_RECONSTRUCTION},
+                grant=grant, binding=reviewer, operation_id="terminal-reconstruction.review")
+        expected = _evidence_ref(result["record_ref"])
+
+        admitter, decision_grant = case.assign("admitter")
+        packet = interface.execute_participant_formal({"mode": "retrieve"}, grant=decision_grant, binding=admitter)
+        [item] = [row for row in packet["items"] if row["role"] == "independent_admission_review"]
+        self.assertEqual(item["document"]["subject"]["reconstruction"], BSD_DISPROOF_RECONSTRUCTION)
+        digest = item["reference"]["payload_sha256"]
+        self.assertEqual(digest, expected.payload_sha256)
+        decision = {"mode": "submit", "disposition": "authorize_exact_delta",
+                    "decision_basis": "The specimen supplies unequal totals on two curves over Q. "
+                                      "Agreement on every such curve would make those totals equal."}
+        wrong_review = {**decision, "verified_reconstruction": case.case_ref.payload_sha256}
+        for label, request in (("missing", decision), ("wrong-review", wrong_review)):
+            with self.subTest(label=label), self.assertRaises((MissionInterfaceError, ValueError)):
+                interface.execute_participant_formal(request, grant=decision_grant, binding=admitter,
+                    operation_id="terminal-reconstruction.decision-" + label)
+        submit_decision = reject_unsubmitted_records(interface._store.commit_complete_claim_admission_decision,
+            admission_decision_from_evidence, "verified_reconstruction", {"decision_basis": "Substituted explanation."})
+        with patch.object(interface._store, "commit_complete_claim_admission_decision", side_effect=submit_decision):
+            accepted = interface.execute_participant_formal({**decision, "verified_reconstruction": digest},
+                grant=decision_grant, binding=admitter, operation_id="terminal-reconstruction.decision")
+        cold = WorkspaceStore.open(case.store.paths)
+        stored = cold.read_complete_claim_admission_decision(_evidence_ref(accepted["record_ref"]))
+        self.assertEqual(stored.evidence.subject["verified_reconstruction"], digest)
+        self.assertEqual(stored.canonical_result_binding["result"], "disproved")
+        self.assertEqual(stored.canonical_result_binding["exact_claim"], BSD_DISPROOF_RECONSTRUCTION["conclusion"])
+        self.assertIsNone(cold.read_admitted_result(case.harness.mission_id))
 
     def test_explicit_correction_assignment_for_the_original_reviewer_is_visible(self):
         from research_core.scientific_target import BSD
@@ -146,6 +224,7 @@ class CurrentParticipantAdmissionTests(unittest.TestCase):
         self.assertEqual(first_review.case_ref, case.case_ref)
         self.assertEqual(len(first_review.objections), 2)
         decision_input = {"mode": "submit", "disposition": "authorize_exact_delta",
+            "verified_reconstruction": first_ref.payload_sha256,
             "decision_basis": "Synthetic acceptance of the fixture Case after an independent corrected review."}
         admitter, prior_decision_grant = case.assign("admitter")
         with self.assertRaisesRegex(MissionInterfaceError, "objection"):
@@ -164,6 +243,7 @@ class CurrentParticipantAdmissionTests(unittest.TestCase):
                         "cited_basis": [exact_candidate]} for index, objection in enumerate(first_review.objections)]
         correction = {"mode": "submit", "disposition": "no_material_objection",
             "review_finding": "Both textual objections fail against the original fixture statement.",
+            "reconstruction": FINITE_SUM_RECONSTRUCTION,
             "objection_resolutions": resolutions}
         invalid = {
             "missing": resolutions[:1],
@@ -203,6 +283,7 @@ class CurrentParticipantAdmissionTests(unittest.TestCase):
             "assignment_revision": prior_decision_grant["participant_binding"]["assignment_revision"],
         }, binding=case.actors["author"])
         self.assertEqual(deep_thaw(decision_grant["review_ref"]), corrected_ref.to_payload())
+        decision_input["verified_reconstruction"] = corrected_ref.payload_sha256
         for actor in (case.actors["author"], first_actor, reviewer):
             with self.subTest(actor=actor["participant_id"]), self.assertRaises(MissionInterfaceError):
                 interface.execute_participant_formal(decision_input, grant=decision_grant, binding=actor,

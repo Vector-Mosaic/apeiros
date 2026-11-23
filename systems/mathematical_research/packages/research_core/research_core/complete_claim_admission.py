@@ -21,7 +21,7 @@ from typing import Any, Callable, Mapping, Sequence
 from .candidate_a1_triage import CandidateA1Ref
 from .evidence_store import EvidenceItemRevision
 from .json_support import canonical_json_bytes
-from .research_model import deep_thaw
+from .research_model import deep_freeze, deep_thaw
 from .scientific_target import RH, TARGETS, for_project
 
 
@@ -43,6 +43,15 @@ ADMISSION_DECISION_AUTHORIZE = "authorize_exact_delta"
 ADMISSION_DECISION_REJECT = "reject"
 ADMISSION_DECISION_DISPOSITIONS = frozenset(
     {ADMISSION_DECISION_AUTHORIZE, ADMISSION_DECISION_REJECT}
+)
+
+TERMINAL_RECONSTRUCTION_GUIDANCE = (
+    "For a favorable complete-target Review, submit reconstruction with hypotheses, derivation, "
+    "and conclusion. State your independent decisive inference. Put the exact retained sources "
+    "of any cited calculation or derivation in cited_basis. For terminal authorization copy "
+    "the applicable independent_admission_review item's reference.payload_sha256 from retrieve "
+    "into verified_reconstruction. Explain in decision_basis why that derivation establishes "
+    "the frozen claim, including its scope and hypotheses."
 )
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -613,6 +622,7 @@ class AdmissionReviewRecord:
     payload_digest: str
     prior_review_ref: AdmissionEvidenceRef | None = None
     objection_resolutions: tuple[AdmissionObjectionResolution, ...] = ()
+    reconstruction: Mapping[str, str] | None = None
 
     @property
     def ref(self) -> AdmissionEvidenceRef:
@@ -624,6 +634,14 @@ class AdmissionReviewRecord:
         if self.disposition not in ADMISSION_REVIEW_DISPOSITIONS:
             raise ValueError("unsupported Admission Review disposition")
         _text(self.review_finding, "Admission review finding")
+        if self.reconstruction is not None:
+            if self.disposition != ADMISSION_REVIEW_NO_MATERIAL_OBJECTION:
+                raise ValueError("reconstruction belongs to a favorable complete-target Review")
+            reconstruction = _closed(self.reconstruction, frozenset({"hypotheses", "derivation", "conclusion"}),
+                                     "Admission reconstruction")
+            for name, value in reconstruction.items():
+                _text(value, f"Admission reconstruction {name}")
+            object.__setattr__(self, "reconstruction", deep_freeze(reconstruction))
         objections = tuple(sorted(self.objections))
         if any(type(item) is not AdmissionMaterialObjection for item in objections):
             raise TypeError("Admission objections require exact values")
@@ -676,6 +694,7 @@ class AdmissionReviewRecord:
             "reviewer": self.reviewer.to_payload(),
             "disposition": self.disposition,
             "review_finding": self.review_finding,
+            **({"reconstruction": deep_thaw(self.reconstruction)} if self.reconstruction is not None else {}),
             **({"prior_review_ref": self.prior_review_ref.to_payload(),
                 "objection_resolutions": [row.to_payload() for row in self.objection_resolutions]}
                if self.prior_review_ref is not None else {}),
@@ -705,6 +724,27 @@ def validate_objection_resolution(original_review: AdmissionReviewRecord, correc
         raise ValueError("correction must answer every objection in the exact prior Review of this Case")
 
 
+def review_reconstruction_error(disposition: str, reconstruction: object) -> str | None:
+    if disposition == ADMISSION_REVIEW_NO_MATERIAL_OBJECTION and reconstruction is None:
+        return "A favorable complete-target Review requires reconstruction with hypotheses, derivation and conclusion."
+    if disposition != ADMISSION_REVIEW_NO_MATERIAL_OBJECTION and reconstruction is not None:
+        return "Only a favorable complete-target Review takes a reconstruction."
+    return None
+
+
+def decision_reconstruction_error(disposition: str, verified: str | None, review: AdmissionReviewRecord) -> str | None:
+    if disposition != ADMISSION_DECISION_AUTHORIZE:
+        return "Only terminal authorization takes verified_reconstruction." if verified is not None else None
+    if review.reconstruction is None:
+        return ("This Review does not contain an independent reconstruction. A favorable Review sealed before "
+                "the new requirement remains readable. File a fresh complete Candidate revision preserving its "
+                "mathematics so a reviewer can supply a reconstruction before a new terminal authorization.")
+    if verified != review.payload_digest:
+        return ("For terminal authorization retrieve the exact favorable Review, check its reconstruction and "
+                "pass its reference.payload_sha256 in verified_reconstruction.")
+    return None
+
+
 def prepare_admission_review(
     *,
     candidate_ref: CandidateA1Ref,
@@ -712,6 +752,7 @@ def prepare_admission_review(
     reviewer: AdmissionActorProvenance,
     disposition: str,
     review_finding: str,
+    reconstruction: Mapping[str, str] | None = None,
     prior_review_ref: AdmissionEvidenceRef | None = None,
     objection_resolutions: Sequence[AdmissionObjectionResolution] = (),
     objections: Sequence[AdmissionMaterialObjection] = (),
@@ -739,6 +780,7 @@ def prepare_admission_review(
         "reviewer": reviewer.to_payload(),
         "disposition": disposition,
         "review_finding": review_finding,
+        **({"reconstruction": deep_thaw(reconstruction)} if reconstruction is not None else {}),
         **({"prior_review_ref": prior_review_ref.to_payload(),
             "objection_resolutions": [row.to_payload() for row in resolutions]}
            if prior_review_ref is not None else {}),
@@ -766,6 +808,7 @@ def prepare_admission_review(
         reviewer=reviewer,
         disposition=disposition,
         review_finding=review_finding,
+        reconstruction=reconstruction,
         prior_review_ref=prior_review_ref,
         objection_resolutions=resolutions,
         objections=obs,
@@ -793,6 +836,7 @@ class AdmissionDecisionRecord:
     limitations: tuple[str, ...]
     non_inferences: tuple[str, ...]
     payload_digest: str
+    verified_reconstruction: str | None = None
 
     def __post_init__(self) -> None:
         if self.admitter.role != ADMISSION_ADMITTER_ROLE:
@@ -800,6 +844,11 @@ class AdmissionDecisionRecord:
         if self.disposition not in ADMISSION_DECISION_DISPOSITIONS:
             raise ValueError("unsupported Admission Decision disposition")
         _text(self.decision_basis, "Admission decision basis")
+        if self.verified_reconstruction is not None and (
+            self.disposition != ADMISSION_DECISION_AUTHORIZE
+            or self.verified_reconstruction != self.review_ref.payload_sha256
+        ):
+            raise ValueError("verified_reconstruction must identify the exact Review of the authorized Case")
         objections = tuple(sorted(self.objections))
         if any(type(item) is not AdmissionMaterialObjection for item in objections):
             raise TypeError("Admission Decision objections require exact values")
@@ -886,6 +935,7 @@ class AdmissionDecisionRecord:
             "admitter": self.admitter.to_payload(),
             "disposition": self.disposition,
             "decision_basis": self.decision_basis,
+            **({"verified_reconstruction": self.verified_reconstruction} if self.verified_reconstruction is not None else {}),
             "objections": [item.to_payload() for item in self.objections],
             "cited_basis": [item.to_payload() for item in self.cited_basis],
             "canonical_result_binding": deep_thaw(self.canonical_result_binding),
@@ -910,6 +960,7 @@ def prepare_admission_decision(
     admitter: AdmissionActorProvenance,
     disposition: str,
     decision_basis: str,
+    verified_reconstruction: str | None = None,
     candidate_disposition: str,
     exact_claim: str,
     project_id: str = RH.project_id,
@@ -950,6 +1001,7 @@ def prepare_admission_decision(
         "admitter": admitter.to_payload(),
         "disposition": disposition,
         "decision_basis": decision_basis,
+        **({"verified_reconstruction": verified_reconstruction} if verified_reconstruction is not None else {}),
         "objections": [item.to_payload() for item in obs],
         "cited_basis": [item.to_payload() for item in cited],
         "canonical_result_binding": binding,
@@ -976,6 +1028,7 @@ def prepare_admission_decision(
         admitter=admitter,
         disposition=disposition,
         decision_basis=decision_basis,
+        verified_reconstruction=verified_reconstruction,
         objections=obs,
         cited_basis=cited,
         canonical_result_binding=binding,
@@ -1055,6 +1108,7 @@ def admission_review_from_evidence(
         frozenset(
             {
                 *correction_keys, "mission_id",
+                *({"reconstruction"} & raw.keys()),
                 "candidate_ref",
                 "case_ref",
                 "reviewer",
@@ -1080,6 +1134,7 @@ def admission_review_from_evidence(
         objection_resolutions=parse_objection_resolutions(subject.get("objection_resolutions", ()), AdmissionOwnerRevisionRef.from_payload),
         disposition=subject["disposition"],
         review_finding=subject["review_finding"],
+        reconstruction=subject.get("reconstruction"),
         objections=tuple(
             AdmissionMaterialObjection.from_payload(item)
             for item in subject["objections"]
@@ -1099,8 +1154,9 @@ def admission_review_from_evidence(
 def admission_decision_from_evidence(
     evidence: EvidenceItemRevision,
 ) -> AdmissionDecisionRecord:
+    raw = _evidence_from_subject(evidence, ADMISSION_DECISION_EVIDENCE_SUBTYPE)
     subject = _closed(
-        _evidence_from_subject(evidence, ADMISSION_DECISION_EVIDENCE_SUBTYPE),
+        raw,
         frozenset(
             {
                 "mission_id",
@@ -1110,6 +1166,7 @@ def admission_decision_from_evidence(
                 "admitter",
                 "disposition",
                 "decision_basis",
+                *({"verified_reconstruction"} & raw.keys()),
                 "objections",
                 "cited_basis",
                 "canonical_result_binding",
@@ -1130,6 +1187,7 @@ def admission_decision_from_evidence(
         admitter=AdmissionActorProvenance.from_payload(subject["admitter"]),
         disposition=subject["disposition"],
         decision_basis=subject["decision_basis"],
+        verified_reconstruction=subject.get("verified_reconstruction"),
         objections=tuple(
             AdmissionMaterialObjection.from_payload(item)
             for item in subject["objections"]
@@ -1208,6 +1266,10 @@ def admission_lineage_authority_violation(
         or binding["exact_claim"] != case.exact_claim
     ):
         return "Decision binding differs from the frozen project's complete claim"
+    if decision.disposition == ADMISSION_DECISION_AUTHORIZE and (
+        review.reconstruction is not None or decision.verified_reconstruction is not None
+    ) and (review.reconstruction is None or decision.verified_reconstruction != review_ref.payload_sha256):
+        return "Decision does not verify the reconstruction in the exact favorable Review"
     if review.prior_review_ref is not None:
         if prior_review is None:
             return "corrected Review lacks its exact prior Review"

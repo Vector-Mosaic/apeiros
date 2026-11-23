@@ -61,6 +61,8 @@ from .complete_claim_admission import (
     admission_review_from_evidence,
     ADMISSION_REVIEW_MATERIAL_OBJECTION,
     admission_lineage_authority_violation,
+    decision_reconstruction_error,
+    review_reconstruction_error,
     validate_objection_resolution,
 )
 from .evidence_store import (
@@ -15494,6 +15496,7 @@ def _admission_capture_matches_actor(
     mission_id: str,
     actor: Any,
     cas: EvidenceCAS,
+    reconstruction_fields: Mapping[str, Any] | None = None,
 ) -> None:
     rows = tuple(
         item for item in source_rows if item.table is AuxiliaryTable.EVIDENCE_CAPTURE_SOURCE
@@ -15545,12 +15548,6 @@ def _admission_capture_matches_actor(
             "Admission submission source artifact is absent or ambiguous"
         )
     blob_sha256 = str(artifacts[0]["blob_sha256"])
-    _require_selected_blob_physical_availability(
-        connection,
-        cas=cas,
-        blob_sha256s=(blob_sha256,),
-        label="Admission submission",
-    )
     try:
         _require_ordinary_security_availability(
             connection,
@@ -15562,6 +15559,20 @@ def _admission_capture_matches_actor(
         raise StaleCommandError(
             "Admission submission source is security-disposed"
         ) from exc
+    # Read the full, authenticated submission once when it is the source of a
+    # terminal reconstruction. Historical and negative records retain ordinary custody checks.
+    selected = _require_selected_blob_physical_availability(
+        connection, cas=cas, blob_sha256s=(blob_sha256,), label="Admission submission",
+        selected_range=_SelectedBlobRange(blob_sha256, 0, sys.maxsize) if reconstruction_fields is not None else None,
+    )
+    if reconstruction_fields is not None:
+        assert selected is not None
+        try:
+            submission = loads_strict_json_object(selected[1])
+        except (TypeError, ValueError) as exc:
+            raise StaleCommandError("Terminal mathematical evidence requires the actor's original JSON submission") from exc
+        if any(submission.get(field) != value for field, value in reconstruction_fields.items()):
+            raise StaleCommandError("Terminal mathematical evidence differs from its actor's captured submission")
 
 
 def _validate_complete_claim_admission_inputs(
@@ -15713,6 +15724,8 @@ def _validate_complete_claim_admission_inputs(
             journal_index=journal_index,
         )
     if isinstance(record, AdmissionReviewRecord):
+        if not replay and (problem := review_reconstruction_error(record.disposition, record.reconstruction)):
+            raise StaleCommandError(problem)
         if record.reviewer.thread_id in forbidden_threads:
             raise StaleCommandError("Admission reviewer has a conflicting prior role")
         _admission_capture_matches_actor(
@@ -15721,6 +15734,8 @@ def _validate_complete_claim_admission_inputs(
             mission_id=candidate_ref.mission_id,
             actor=record.reviewer,
             cas=cas,
+            reconstruction_fields=({"review_finding": record.review_finding, "reconstruction": record.reconstruction}
+                                   if record.reconstruction is not None else None),
         )
         return
 
@@ -15743,6 +15758,8 @@ def _validate_complete_claim_admission_inputs(
         raise StaleCommandError(
             "authorize_exact_delta requires an exact no_material_objection review"
         )
+    if not replay and (problem := decision_reconstruction_error(record.disposition, record.verified_reconstruction, review)):
+        raise StaleCommandError(problem)
     if record.canonical_result_binding is not None and (
         record.canonical_result_binding["target"] != for_project(case.project_id).selector
         or record.canonical_result_binding["candidate_disposition"] != case.candidate_disposition
@@ -15760,6 +15777,8 @@ def _validate_complete_claim_admission_inputs(
         mission_id=candidate_ref.mission_id,
         actor=record.admitter,
         cas=cas,
+        reconstruction_fields=({"decision_basis": record.decision_basis, "verified_reconstruction": record.verified_reconstruction}
+                               if record.verified_reconstruction is not None else None),
     )
 
 

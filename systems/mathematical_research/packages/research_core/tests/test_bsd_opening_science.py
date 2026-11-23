@@ -61,6 +61,13 @@ class BSDOpeningScienceTests(unittest.TestCase):
             document = item["document"]
             self.assertEqual(document["id"], BSD.claim_id)
             self.assertIn("disjoint bounds", document["counterexample_criterion"])
+            standard = item["mission_proof_standard"]
+            self.assertEqual(standard["mission_revision"]["identity"], owner.mission_id)
+            self.assertEqual(standard["mission_revision"]["revision"], 2)
+            self.assertIn("leaves open which curve fails", standard["proof_standard"])
+            treatment = next(x for x in orientation["scientific_context"]["treatments"]
+                             if x["treatment_id"] == "rank-conjecture")
+            self.assertIn(standard["proof_standard"], treatment["content"]["account"])
             self.assertEqual(item["cited_source"]["id"], document["source_ref"])
             self.assertEqual(item["cited_source"]["author"], "Andrew Wiles")
             self.assertIn("birchswin.pdf", item["cited_source"]["url"])

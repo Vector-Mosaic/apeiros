@@ -21,15 +21,24 @@ that equality for all such curves suffices. [Wiles, official Clay problem descri
 ## What would settle the question
 
 A proof must cover every rational elliptic curve, either directly or by a
-proved reduction. A disproof needs one such curve with rigorously incompatible
-ranks. Even one-sided bounds can suffice, for example three independent
-rational points on a curve whose analytic rank is proved at most two.
+proved reduction. A disproof must establish that at least one such curve
+has unequal ranks. One-sided bounds on an individual curve can suffice,
+for example three independent rational points on a curve whose analytic
+rank is proved at most two. A disproof can also establish existence indirectly.
+If the algebraic ranks of two rational curves have sum at least five and the
+analytic ranks of those same curves have sum at most four, at least one
+equality fails. Identifying which curve fails is a further question. In
+either approach the bounds and their connection to the stated ranks must
+have unconditional proofs.
 Rigorous computer-assisted arguments are admissible at the scope of their
 certificates. A decimal close to zero leaves exact vanishing open. Preserve
-the curve, argument, dependencies and any computational certificate so an
+the argument, the curves or hypotheses it uses, and any computational certificate so an
 independent reviewer can check the inference. Carry unproved assumptions into
 the stated result. The sources below are external references. Admission of a
-Mission result requires mathematical review.
+Mission result requires mathematical review. The [frozen project record](research_state.json)
+preserves the target equality and its single-curve witness example. The
+canonical target read shows the governing proof standard from the Mission
+revision at the requested cut alongside that original record.
 
 ## Where to begin
 

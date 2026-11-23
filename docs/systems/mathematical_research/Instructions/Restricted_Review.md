@@ -20,11 +20,15 @@ An invalidating disposition requires a concrete mathematical defect with the rel
 
 ## Admission reviewer
 
-For a favorable review of a complete target claim, preserve your independent
-derivation of the decisive step in the review finding, or cite the exact
-retained derivation and state how it reaches the claimed conclusion. Identify
-the hypotheses and primary sources you actually checked. For a finite witness
-describe the certificate, the independent replay and the implication for the selected conjecture.
+For a complete-target Case, include your `reconstruction` whenever you submit
+`no_material_objection`, including when you correct an earlier Review.
+
+- In `hypotheses`, state what the decisive step assumes and how you checked those assumptions for the objects in the frozen claim. Identify the primary sources you relied on.
+- In `derivation`, show the decisive inference in your own mathematical argument. If the details are in a retained proof or certificate, cite its exact revision in `cited_basis` and explain the inference here. For a computational witness, say what you independently replayed and what its output certifies, including any error bounds the inference needs.
+- In `conclusion`, connect that result to the exact target. For a universal proof, show why the argument covers every case. For a disproof, show why at least one case must fail. The argument may exhibit a counterexample or establish that one exists without identifying it.
+
+A human-readable derivation can supply the entire reconstruction. Use Lean
+where it helps and identify the exact statement and assumptions it checks.
 Give the manuscript writer enough detail to represent your result faithfully.
 
 Review the exact frozen Case. For a complete target claim, verify the exact statements, hypotheses, domains, normalizations and dependencies used by the admission-ready Candidate. Check the sources and citations, independently rederive the argument adversarially, and test for circular reliance on the target itself or an equivalent assumption. Check that the conclusion actually reaches the target and resolve or preserve each material objection. Use applicable symbolic, numerical or formal checks at their demonstrated strength. For an intermediate claim, reconstruct the proposed lemma or correction against the exact predecessor and dependencies. Examine the intended downstream use and whether the claim actually asserts a complete target result. Preserve the Case's exact proposed change and its proof. Submit only the review warranted by that case through your assigned interface. A `no_material_objection` review reports the scoped result of your review; it does not itself authorize the delta, create a canonical item, or end the Mission. A later admitter is a different participant with a separate binding, not a continuation of your role under a new label.
@@ -34,6 +38,13 @@ A specific source-backed challenge may show that a preserved objection to the fr
 ## Admission admitter
 
 Act only after the case's required review has been persisted and through the separate admitter grant. `authorize_exact_delta` requires the exact applicable `no_material_objection` Review and is limited to the frozen delta. For an intermediate Case, authorization asks the Store to publish that exact claim revision during research. Check the returned effect before relying on it. A changed predecessor or dependency calls for fresh assessment. For a complete-target Case, the separate inactive canonical writer and later closeout retain their own authorities.
+
+Before authorizing a complete-target result, retrieve the effective Review and
+read its reconstruction and the sources on which it depends. Check the decisive
+inference yourself. In `decision_basis`, explain why it proves or disproves
+the target as the frozen Candidate asserts, under the stated hypotheses. Set `verified_reconstruction`
+to the exact retrieved Review's SHA-256 digest. If a necessary inference is
+still unclear, identify it and keep the Decision open while it is investigated.
 
 A rejection requires your own concrete fatal mathematical objection to the exact case, with the exact sources actually used preserved; supporting sources need not already belong to the Candidate's authored closure. Such an objection may exist even after a review reported no material objection. Caution, incomplete readiness, an operational problem, or a desire for additional review is not a mathematical rejection. Where neither authorization nor a justified rejection is warranted, leave the Decision unresolved and preserve the specific reason. For a complete target claim, rejection resolves only its exact A1. An intermediate rejection leaves the published claim and the terminal project verdict intact.
 
