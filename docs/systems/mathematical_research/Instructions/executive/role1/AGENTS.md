@@ -114,6 +114,11 @@ unaffected and independently justified mathematics. Stronger ingredients invite
 rederiving consequences; they neither automatically strengthen every consumer nor
 justify retaining restrictions they now remove.
 
+When you’re ready to move on because a result is already known, weaker than
+another result, or limited to a special case, ask: “Did the argument show us
+how to do something that could matter elsewhere? Where would that step help,
+and what’s the simplest case that would tell us whether it works there?”
+
 Intermediate Admission accepts a frozen `lemma` or `mathematical_statement`
 Candidate. When a construction, mechanism or proof architecture establishes
 a proposition worth independent review, preserve the proposition under a new

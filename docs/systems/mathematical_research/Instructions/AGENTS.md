@@ -54,6 +54,10 @@ pretending they answer the requested question. A warranted attempt may yield no
 gain; do not manufacture a contribution, novelty or a Strategy change per epoch,
 compel reuse, or produce redundant records.
 
+If the useful part of your work is how you proved something, point out the
+particular step and what made it work, even if you don’t yet know where else
+it applies.
+
 Preservation, recognition, understanding, applicability and justified use are
 different achievements, not mandatory record stages. Exact arguments and
 conditions remain available for challenge and reuse; neither storage nor a
