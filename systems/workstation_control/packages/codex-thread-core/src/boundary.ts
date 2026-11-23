@@ -204,6 +204,8 @@ export type GoalProcessConfig = {
   appServerCwd: string
   protectedRoot: string
   readOnlyRoots?: readonly string[]
+  /** Optional immutable tools prepended to the standard command search path. */
+  shellBinPath?: string
   /** A release-supplied Python import directory for this Goal's shell commands. */
   pythonModulePath?: string
   /** Keep native proxy certificate artifacts in the private runtime outside the masked credential home. */
@@ -1599,12 +1601,14 @@ function normalizeGoalProcessConfig(config: GoalProcessConfig, workspaceRoot: st
   }
   const protectedRoot = path.resolve(protectedRootInput)
   const readOnlyRoots = normalizeRoots(config.readOnlyRoots, 'goalPolicy.readOnlyRoots')
-  const pythonModulePath = config.pythonModulePath
-  if (pythonModulePath !== undefined && (
-    path.resolve(pythonModulePath) !== pythonModulePath || pythonModulePath.includes(path.delimiter) ||
-    !readOnlyRoots.some(root => pathIsWithin(root, pythonModulePath))
-  )) {
-    throw new Error('goalPolicy.pythonModulePath must select one absolute directory within a read-only Goal root')
+  for (const field of ['shellBinPath', 'pythonModulePath'] as const) {
+    const dir = config[field]
+    if (dir !== undefined && (
+      path.resolve(dir) !== dir || dir.includes(path.delimiter) ||
+      !readOnlyRoots.some(root => pathIsWithin(root, dir))
+    )) {
+      throw new Error(`goalPolicy.${field} must select one absolute directory within a read-only Goal root`)
+    }
   }
   const writableRoot = path.resolve(workspaceRoot)
   if (
@@ -1650,7 +1654,8 @@ function normalizeGoalProcessConfig(config: GoalProcessConfig, workspaceRoot: st
     appServerCwd,
     protectedRoot,
     readOnlyRoots,
-    pythonModulePath,
+    shellBinPath: config.shellBinPath,
+    pythonModulePath: config.pythonModulePath,
     runtimeProxyCertificates: config.runtimeProxyCertificates,
     networkAccess,
   }
@@ -1697,7 +1702,7 @@ export function goalConfigArgs(config: GoalProcessConfig | undefined, workspaceR
     'apps._default.destructive_enabled=false',
     'apps._default.open_world_enabled=false',
     'shell_environment_policy.inherit="none"',
-    'shell_environment_policy.set.PATH="/usr/bin:/bin"',
+    'shell_environment_policy.set.PATH=' + JSON.stringify(policy.shellBinPath ? policy.shellBinPath + ':/usr/bin:/bin' : '/usr/bin:/bin'),
     ...(policy.pythonModulePath ? ['shell_environment_policy.set.PYTHONPATH=' + JSON.stringify(policy.pythonModulePath)] : []),
     'shell_environment_policy.ignore_default_excludes=false',
     'project_root_markers=[]',

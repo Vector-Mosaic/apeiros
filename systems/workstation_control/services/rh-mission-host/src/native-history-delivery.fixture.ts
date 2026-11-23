@@ -10,7 +10,7 @@ import path from 'node:path'
 
 import { scrubObservationText } from '../../../packages/codex-remote-core/dist/observation-content.js'
 import { CodexAppServerBoundary } from '../../../packages/codex-thread-core/dist/index.js'
-import { researchGoalProcessConfig, type MissionHostConfig, type MissionModelProjection } from './config.js'
+import { RESEARCH_LEAN_PIN_RELATIVE_PATH, researchGoalProcessConfig, type MissionHostConfig, type MissionModelProjection } from './config.js'
 import { PythonMissionBridge, type JsonObject } from './mission-bridge.js'
 import { MissionHost, type CodexEpochBoundaryFactory, type MissionHostStateStore } from './mission-host.js'
 
@@ -251,6 +251,9 @@ async function runNativeHistoryDeliveryInner(input: NativeHistoryInput,
     await fs.promises.copyFile(path.join(sourceRepoRoot, roleRelative, `${name}.toml`),
       path.join(input.config.repoRoot, roleRelative, `${name}.toml`), fs.constants.COPYFILE_EXCL)
   }
+  const leanPin = path.join(input.config.repoRoot, RESEARCH_LEAN_PIN_RELATIVE_PATH)
+  await fs.promises.mkdir(path.dirname(leanPin), { recursive: true })
+  await fs.promises.copyFile(path.join(sourceRepoRoot, RESEARCH_LEAN_PIN_RELATIVE_PATH), leanPin, fs.constants.COPYFILE_EXCL)
   await fs.promises.rmdir(input.config.missionWorkspaceRoot)
   progress.phase = 'seed_process'
   const seeded = spawnSync(input.config.pythonPath, [

@@ -803,6 +803,17 @@ test('a Goal may import Python modules from one explicitly selected read-only pa
   }
 })
 
+test('Goal commands can use tools from a selected read-only directory alongside system binaries', () => {
+  const shellBinPath = path.join(READ_ROOT, 'bin')
+  for (const networkAccess of [false, true]) {
+    const args = goalConfigArgs({ ...GOAL_POLICY, shellBinPath, networkAccess }, WORKSPACE)
+    assert.ok(args.includes('shell_environment_policy.set.PATH=' + JSON.stringify(shellBinPath + ':/usr/bin:/bin')))
+  }
+  for (const invalid of [WORKSPACE, shellBinPath + path.delimiter + WORKSPACE]) {
+    assert.throws(() => goalConfigArgs({ ...GOAL_POLICY, shellBinPath: invalid }, WORKSPACE), /shellBinPath/)
+  }
+})
+
 test('goalConfigArgs selects launch preferences and enforces process containment', () => {
   const args = goalConfigArgs(GOAL_POLICY, WORKSPACE)
   const joined = args.join('\n')

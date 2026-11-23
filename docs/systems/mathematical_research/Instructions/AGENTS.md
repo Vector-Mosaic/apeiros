@@ -145,6 +145,23 @@ distinct relationships.
 
 [Private operational or separate-project material omitted.]
 
+Every participant and helper can use the shared Lean and mathlib environment
+in their private research shell.
+Consider Lean when stating a conjectured step precisely could expose a missing
+hypothesis, when later work will reuse an implication, or when a decisive step
+would benefit from independent checking. For example, a computer algebra system
+can find a point and Lean can check why a point on that equation has the claimed
+consequence.
+
+Use `lean Proof.lean` to check a file importing `Mathlib`. For a private Lake
+project, copy the shared template into an empty directory with
+`cp -r "$(dirname "$(command -v lean)")/../project/." .`, then run `lake build`.
+When relying on a formal proof, replay the source with its specified versions, read the exact
+theorem against the mathematical claim, and use `#print axioms theoremName`
+to inspect its dependencies. Identify any unproved premises, including
+placeholders reported as `sorryAx`. Preserve the source, versions, command and
+precise result so a peer can replay it in a fresh workspace.
+
 Fetch public releases, source and datasets through the supplied network route.
 Unpack a compatible binary in your workspace and run it by path, or install a
 toolchain there and build from source. Set installation prefixes and caches
