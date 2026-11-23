@@ -285,7 +285,25 @@ The current canonical schema version is `2`. Unknown authority-bearing fields
 or vocabulary values are rejected. A validator pass is read-only and cannot
 change a verdict, admit a Candidate, or establish RH.
 
-[Private operational or separate-project material omitted.]
+The live intermediate claim interface adds effective versions to this
+release-bound state. Role1 selects an exact non-complete-target Candidate
+and a scoped claim identity. A new claim requires absence of a predecessor.
+A correction names the exact prior version. The case also binds its
+dependencies and the reason for the change. An independent reviewer and a
+separate admitter use their assigned personal grants. On authorization,
+the Store commits the Decision and exact publication together after
+checking the current predecessor and premises. A rejection changes no claim.
+While a Case awaits its Decision, an independent reviewer can answer an
+earlier material objection on the frozen argument, citing the exact sources
+for each resolution. A researcher can link a repaired Candidate to its
+predecessor with `repair_of`, identify the earlier Decision in the mathematical
+account, and seek a new Case. Its supporting sources establish the repair.
+The complete-target process below retains A1 and the inactive project writer.
+Each Mission protects its own target identity from intermediate publication.
+For the BSD project, `claim.BSD-RANK` remains the release-bound rank conjecture.
+Researchers can publish and revise separately identified intermediate results
+through the live path. A favorable downstream Decision checks any published
+premises against that same project's release and current publications.
 
 The `canonical_items` query enumerates published claim heads in pages. A
 normal read of `canonical:claims/<claim-id>` selects the effective claim
@@ -1154,8 +1172,6 @@ retain the Candidate and OPEN A1. Proof completeness, Evidence linkage, review
 state, confidence, and source readiness are not Candidate/A1 prerequisites.
 Existing structural validation, applicable participant or retained Executive
 Epoch authority, atomicity and Store integrity remain mandatory.
-
-[Private operational or separate-project material omitted.]
 
 Candidate identity follows the mathematics rather than its serialization
 version, so one stable Candidate can advance through supported revisions. A later

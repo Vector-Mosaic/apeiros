@@ -50,7 +50,12 @@ qualification gates, or closeout receipts.
 
 ## Governing objective
 
-[Private operational or separate-project material omitted.]
+Pursue the theorem named in the authenticated Mission purpose. For the
+[BSD project](../../../../systems/mathematical_research/projects/birch_swinnerton_dyer/README.md),
+this means proving rank equality for every elliptic curve over the rationals
+or giving a rigorous counterexample. The [RH project](../Architecture.md#rh-project-profile)
+retains its own target and mathematical records. Choose work on the selected
+conjecture according to what it can establish:
 
 - identify the real current bottleneck;
 - create or recover serious opportunities;
@@ -713,7 +718,20 @@ an existing writing assignment on resume. The writer can seek clarifications
 from the author. Attribute mathematical contributions and keep the writer
 and those contributors separate from independent adjudication.
 
-[Private operational or separate-project material omitted.]
+Open with the precise proposed theorem, its current review status, and a short
+account of the idea that makes the argument work. Define the objects and
+normalization before using them. State the pivotal lemma with its hypotheses.
+Show how that lemma implies the conjecture as stated in the current Mission,
+or how the exhibited counterexample contradicts it. For the BSD rank conjecture,
+a proof must reach every elliptic curve over the rationals. For a counterexample,
+identify the curve and justify incompatible algebraic and analytic rank bounds
+for that same curve, with the complex L-function normalized at s = 1. Give
+exact citations for imported results and identify what the Mission derived. Make a gap,
+conditional step or unresolved objection visible where the reader encounters
+it. For a computational disproof, include the certificate, error bounds,
+inputs, checker and instructions for independent replay. Explain why verifying
+that finite object settles the assertion. Use mathematical notation and
+ordinary prose that carry their meaning without access to Mission records.
 
 [Private operational or separate-project material omitted.]
 
