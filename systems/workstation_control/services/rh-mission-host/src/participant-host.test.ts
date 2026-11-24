@@ -280,6 +280,10 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
     }))
     if (assignmentId) rows.set(`assignment:${assignmentId}`, row('assignment', assignmentId, { instructions: 'Exact continuing fixture purpose', lifecycle: 'active', parent_assignment_id: null, current_holder_participant_id: participantId, responsibility_id: responsibility }))
     rows.set(`participant:${participantId}`, row('participant', participantId, { role, status: 'active', responsibility_id: responsibility, assignment_id: assignmentId }))
+    rows.set(`launch:launch-${id}`, row('launch', `launch-${id}`, {
+      state: 'materialized', purpose: 'initial', participant_id: participantId, execution_id: id, native_thread_id: `thread-${id}`,
+      target_kind: assignmentId ? 'assignment' : 'responsibility', target_id: assignmentId ?? responsibility,
+    }))
     const request: ManagedParticipantRequest = { executionId: id, mode: 'goal', objective: 'Exact continuing fixture purpose', developerInstructions: 'Fixture only',
       instructionHierarchy: participantInstructionLayout(config.repoRoot, role).instructionHierarchy,
       dynamicTools: [], environments: [{ environmentId: 'local', cwd: workspaceRoot }] }
@@ -297,6 +301,65 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
     get semanticCalls() { return semanticCalls }, loseSemanticReply() { semanticFailure = true },
     async cleanup() { await fs.promises.rm(directory, { recursive: true, force: true }) } }
 }
+
+test('only the addressed successor receives its one-time note in the native opening, including after a dispatch retry', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  const note = 'The retained argument uses an independent pair of bounds.\nSee the original calculation for both hypotheses.'
+  const mandate = 'Pursue the exact scientific purpose within the current responsibility.'
+  const launches = [
+    { id: 'incumbent', target: 'mission.role1', role: 'role1', purpose: 'initial' },
+    { id: 'successor', target: 'mission.role1', role: 'role1', purpose: 'succession' },
+    { id: 'other', target: 'investigation', role: 'executive', purpose: 'succession' },
+  ]
+  for (const { id, target, role, purpose } of launches) {
+    if (!h.rows.has(`responsibility:${target}`)) h.rows.set(`responsibility:${target}`, row('responsibility', target, {
+      role: role === 'role1' ? 'role1' : 'investigation', mandate, lifecycle: 'active',
+      parent_responsibility_id: null, current_holder_participant_id: `participant-${id}`,
+    }))
+    h.rows.set(`participant:participant-${id}`, row('participant', `participant-${id}`, {
+      role, status: purpose === 'succession' ? 'preparing' : 'active', responsibility_id: target, assignment_id: null,
+    }))
+    h.rows.set(`launch:${id}`, row('launch', id, { state: 'authorized', participant_id: `participant-${id}`,
+      target_kind: 'responsibility', target_id: target, purpose, ...(id === 'successor' ? { opening_note: note } : {}) }))
+  }
+  const execute = h.bridge.executeOrganizationOperation.bind(h.bridge)
+  h.bridge.executeOrganizationOperation = async (...args) => args[0].operation === 'authorize_dispatch'
+    ? { status: 'completed', operation_id: args[0].operation_id, result: { disposition: 'dispatch' }, changes: [] }
+    : execute(...args)
+  await h.host.initialize()
+  const overrides = new Map<string, string | null | undefined>()
+  const owner = h.host as unknown as {
+    launch(record: Row): Promise<void>
+    boundaryFactory: { create(workspace: string, callbacks: ParticipantBoundaryCallbacks): ParticipantNativeExecution }
+  }
+  const create = owner.boundaryFactory.create.bind(owner.boundaryFactory)
+  owner.boundaryFactory.create = (workspace, callbacks) => create(workspace, {
+    ...callbacks, onManagedParticipantIdentityMaterialized: async identity => {
+      const content = await callbacks.onManagedParticipantIdentityMaterialized(identity)
+      assert.equal(identity.activation, 'initial')
+      assert.equal(overrides.has(identity.executionId), false)
+      overrides.set(identity.executionId, content?.initialContextText)
+      return content
+    },
+  })
+  for (const { id, target } of launches) {
+    const launch = h.rows.get(`launch:${id}`)!
+    await owner.launch(launch)
+    await owner.launch(launch)
+    const execution = h.host.executions().find(item => item.launchId === id)!
+    const starts = h.nativeRequests.filter(item => item.operation === 'start' && item.request.executionId === execution.executionId)
+    assert.equal(starts.length, 1)
+    const ordinary = starts[0]!.request
+    assert.equal(JSON.stringify(ordinary).includes(note.split('\n')[0]!), false)
+    assert.equal(overrides.has(execution.executionId), true)
+    const effectiveOpening = overrides.get(execution.executionId) ?? ordinary.initialContextText
+    assert.equal(effectiveOpening!.split(note).length - 1, id === 'successor' ? 1 : 0)
+    if (id === 'successor') assert.ok(effectiveOpening!.endsWith('\nOne-time succession note:\n' + note))
+    assert.equal(h.rows.get(`responsibility:${target}`)!.document.mandate, mandate)
+    assert.equal(execution.request.initialContextText, ordinary.initialContextText)
+  }
+})
 
 test('live allowance selects the attached participant connection and never materializes a parked family', async t => {
   const h = await harness()

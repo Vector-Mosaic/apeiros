@@ -65,7 +65,12 @@ _INPUT_KEYS = {
     "revoke_maintenance": {"grant_id", "expected_revision", "expected_payload_digest", "reason"},
 }
 ORGANIZATION_OPERATIONS = tuple(_INPUT_KEYS)
-_OPTIONAL_INPUT_KEYS = {"bootstrap": {"mandate"}, "assign_work": {"formal_scope"}, "revise_assignment": {"formal_scope"}}
+_OPTIONAL_INPUT_KEYS = {
+    "bootstrap": {"mandate"},
+    "assign_work": {"formal_scope"},
+    "revise_assignment": {"formal_scope"},
+    "prepare_successor": {"opening_note"},
+}
 
 
 class OrganizationError(ValueError):
@@ -137,7 +142,10 @@ def _scopes(value: Any) -> tuple[Mapping[str, Any], ...]:
 def validate_organization_document(document: Mapping[str, Any]) -> Mapping[str, Any]:
     kind = document.get("record_kind") if isinstance(document, Mapping) else None
     _choice(kind, ORGANIZATION_KINDS, "record_kind")
-    value = _closed(document, _COMMON | _KEYS[kind], f"{kind} document")
+    keys = _COMMON | _KEYS[kind]
+    if kind == "launch" and document.get("purpose") == "succession" and "opening_note" in document:
+        keys.add("opening_note")
+    value = _closed(document, keys, f"{kind} document")
     if type(value["schema_version"]) is not int or value["schema_version"] != ORGANIZATION_SCHEMA_VERSION:
         _fail("mission_organization_invalid", "unsupported organization schema")
     _text(value["mission_id"], "mission_id")
@@ -189,6 +197,8 @@ def validate_organization_document(document: Mapping[str, Any]) -> Mapping[str, 
         _text(value["target_id"], "target_id")
         _text(value["participant_id"], "participant_id")
         _choice(value["purpose"], {"initial", "succession"}, "launch purpose")
+        if "opening_note" in value:
+            _text(value["opening_note"], "opening_note")
         _choice(value["state"], {"authorized", "dispatched", "materialized", "failed", "cancelled"}, "launch state")
         for key in ("dispatch_id", "execution_id", "native_thread_id", "failure"):
             _optional_text(value[key], key)
@@ -783,13 +793,16 @@ def authorize_scientific_effect(state: OrganizationState, binding: Mapping[str, 
     return facts
 
 
-def _new_participant_and_launch(state: OrganizationState, *, participant_id: str, launch_id: str, kind: str, target_id: str, responsibility_id: str, role: str, issuer: str, purpose: str) -> tuple[OrganizationWrite, OrganizationWrite]:
+def _new_participant_and_launch(state: OrganizationState, *, participant_id: str, launch_id: str, kind: str, target_id: str, responsibility_id: str, role: str, issuer: str, purpose: str,
+                                opening_note: str | None = None) -> tuple[OrganizationWrite, OrganizationWrite]:
     participant = _document(state, "participant", participant_id, role=role, responsibility_id=responsibility_id,
                             assignment_id=target_id if kind == "assignment" else None, status="pending", launch_id=launch_id,
                             execution_id=None, native_thread_id=None, execution_state="not_started", created_by=issuer)
     launch = _document(state, "launch", launch_id, target_kind=kind, target_id=target_id, participant_id=participant_id,
                        purpose=purpose, state="authorized", dispatch_id=None, dispatch_target_revision=None,
                        execution_id=None, native_thread_id=None, created_by=issuer, failure=None)
+    if opening_note is not None:
+        launch["opening_note"] = opening_note
     return _write(state, participant, new=True), _write(state, launch, new=True)
 
 
@@ -950,7 +963,8 @@ def derive_organization_operation(state: OrganizationState, request: Mapping[str
             responsibility_id = identity if kind == "responsibility" else document["responsibility_id"]
             role = ("role1" if document["role"] == "role1" else "executive") if kind == "responsibility" else document["role"]
             writes.extend(_new_participant_and_launch(state, participant_id=value["participant_id"], launch_id=value["launch_id"], kind=kind, target_id=identity,
-                                                      responsibility_id=responsibility_id, role=role, issuer=issuer, purpose="succession"))
+                                                      responsibility_id=responsibility_id, role=role, issuer=issuer, purpose="succession",
+                                                      opening_note=_text(value["opening_note"], "opening_note") if "opening_note" in value else None))
             result = {"target_kind": kind, "target_id": identity, "participant_id": value["participant_id"], "launch_id": value["launch_id"], "holder_changed": False}
         else:
             if document["current_holder_participant_id"] != value["expected_holder_participant_id"]:
@@ -1110,6 +1124,11 @@ def organization_usage(*, participant: bool, for_operation: str | None = None) -
                         "Ordinary roles omit formal_scope. Current Role1 must supply the matching formal_scope for formal roles. "
                         "A top-level assignment uses parent_assignment_id=null; a child uses its actual parent assignment ID.",
         }
+    elif for_operation == "prepare_successor":
+        guide["opening_note"] = (
+            "Optional nonempty text for this successor’s opening turn. Use it for an initial handoff or question. "
+            "The target responsibility or assignment retains its existing mandate or instructions."
+        )
     elif for_operation == "grant_maintenance":
         guide["candidate_scope_example"] = {
             "owner_kind": "candidate", "owner_id": "squarefree-product-cases", "treatment_ids": None,

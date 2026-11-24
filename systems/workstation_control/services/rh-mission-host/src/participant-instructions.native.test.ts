@@ -429,6 +429,8 @@ test('native held Role1 receives changed current instructions while preserving o
       initialContextText: 'Original fixture context: preserve this exact retained history through recovery.',
       dynamicTools: [],
     }
+    const note = 'The retained argument uses an independent pair of bounds.'
+    const firstOpening = request.initialContextText + '\nOne-time succession note:\n' + note
     const originalRequest = structuredClone(request)
     let initialIdentity: ManagedParticipantMaterializedIdentity | null = null
     phase = 'seed_held_native_thread'
@@ -444,6 +446,7 @@ test('native held Role1 receives changed current instructions while preserving o
       assertHeld(parked.participant)
       assert.equal(parked.participant.goal, null)
       phase = 'seed_initial_context_append'
+      return { initialContextText: firstOpening }
     })
     const started = await original.boundary.startManagedParticipant(request, t.signal)
     assert.ok(initialIdentity)
@@ -464,14 +467,14 @@ test('native held Role1 receives changed current instructions while preserving o
     const originalHistory = await history(original.boundary, started.threadId, t.signal)
     phase = 'seed_read_retained_context'
     const rolloutPath = await original.boundary.fixtureRolloutPath(started.threadId)
-    const originalContext = fixtureContextSnapshot(rolloutPath, codexHome, started.threadId, request.initialContextText!)
+    const originalContext = fixtureContextSnapshot(rolloutPath, codexHome, started.threadId, firstOpening)
     const oldCustodyId = parked.participant.control!.custodyId
     const originalGoal = structuredClone(parked.participant.goal)
     const beforeClose = original.boundary.methods.length
     await close(original)
     assert.equal(original.boundary.methods.slice(beforeClose).some(method =>
       ['thread/goal/set', 'thread/goal/clear', 'thread/archive', 'turn/interrupt'].includes(method)), false)
-    assert.deepEqual(fixtureContextSnapshot(rolloutPath, codexHome, started.threadId, request.initialContextText!), originalContext)
+    assert.deepEqual(fixtureContextSnapshot(rolloutPath, codexHome, started.threadId, firstOpening), originalContext)
     const proof: ManagedParticipantClosedCustody = {
       custodyId: oldCustodyId, executionId: started.executionId, nativeThreadId: started.threadId,
       closedAt: new Date().toISOString(), finalCommandSequence: parked.participant.control!.commandSequence,
@@ -522,13 +525,15 @@ test('native held Role1 receives changed current instructions while preserving o
     assertHeld(result)
     assert.equal(result.commandCoverage, 'closed_custody')
     assert.deepEqual(result.goal, originalGoal)
+    assert.equal(result.goal!.objective.includes(note), false)
+    assert.equal(recovered.boundary.resumeInstructions.some(instructions => instructions.includes(note)), false)
     assert.equal(recovered.boundary.resumeInstructions.length, 1)
     assert.ok(recovered.boundary.resumeInstructions[0]!.includes(currentMarker))
     assert.ok(recovered.boundary.resumeInstructions[0]!.includes('One organic helper generation per participant'))
     assert.deepEqual(await history(recovered.boundary, started.threadId, t.signal), originalHistory)
     phase = 'verify_recovered_retained_context'
     assert.equal(await recovered.boundary.fixtureRolloutPath(started.threadId), rolloutPath)
-    assert.deepEqual(fixtureContextSnapshot(rolloutPath, codexHome, started.threadId, request.initialContextText!), originalContext)
+    assert.deepEqual(fixtureContextSnapshot(rolloutPath, codexHome, started.threadId, firstOpening), originalContext)
     assert.equal(recovered.boundary.methods.filter(method => method === 'thread/resume').length, 1)
     assert.ok(recovered.boundary.methods.indexOf('thread/read') < recovered.boundary.methods.indexOf('thread/goal/get'))
     assert.ok(recovered.boundary.methods.indexOf('thread/goal/get') < recovered.boundary.methods.indexOf('thread/resume'))
@@ -544,7 +549,7 @@ test('native held Role1 receives changed current instructions while preserving o
       custodyId: recoveredPark.participant.control!.custodyId, closedAt: new Date().toISOString(),
       finalCommandSequence: recoveredPark.participant.control!.commandSequence, commands: recoveredPark.participant.commands,
     }
-    assert.deepEqual(fixtureContextSnapshot(rolloutPath, codexHome, started.threadId, request.initialContextText!), originalContext)
+    assert.deepEqual(fixtureContextSnapshot(rolloutPath, codexHome, started.threadId, firstOpening), originalContext)
     assertNoInferenceRequests()
     assert.equal(scriptedRequests, 0)
 
@@ -570,12 +575,37 @@ test('native held Role1 receives changed current instructions while preserving o
     assert.equal(correctedState.commandCoverage, 'closed_custody')
     assert.equal(correctedRecovery.boundary.methods.includes('thread/goal/set'), false)
     assert.deepEqual(await history(correctedRecovery.boundary, started.threadId, t.signal), originalHistory)
-    assert.deepEqual(fixtureContextSnapshot(rolloutPath, codexHome, started.threadId, request.initialContextText!), originalContext)
+    assert.deepEqual(fixtureContextSnapshot(rolloutPath, codexHome, started.threadId, firstOpening), originalContext)
     assert.equal(correctedRecovery.boundary.actions.includes('release'), false)
-    assert.equal((await correctedRecovery.boundary.parkManagedParticipant(started.threadId, 'operator_stop')).state, 'parked')
+    const correctedPark = await correctedRecovery.boundary.parkManagedParticipant(started.threadId, 'operator_stop')
+    assert.equal(correctedPark.state, 'parked')
     await close(correctedRecovery)
     assertNoInferenceRequests()
     assert.equal(scriptedRequests, 0)
+
+    // Direct cold resume may append the ordinary opening. Park at its materialization
+    // callback to exercise that path without starting cognition during this check.
+    phase = 'direct_cold_resume_of_one_time_opening'
+    const lastProof: ManagedParticipantClosedCustody = {
+      executionId: started.executionId, nativeThreadId: started.threadId, closedAt: new Date().toISOString(),
+      custodyId: correctedPark.participant.control!.custodyId, finalCommandSequence: 0, commands: [],
+    }
+    const direct = make(releaseB, async identity => {
+      assert.equal(identity.activation, 'resume')
+      assert.equal(identity.threadId, started.threadId)
+      direct.boundary.restoreClosedManagedCustody(identity.threadId, [proof, recoveredProof, lastProof], lastProof.custodyId)
+      assert.equal((await direct.boundary.parkManagedParticipant(identity.threadId, 'operator_stop')).state, 'parked')
+    })
+    const directIdentity = await direct.boundary.resumeManagedParticipant(started.threadId, { ...rebound, objective: replacement }, t.signal)
+    assert.equal(directIdentity.threadId, started.threadId)
+    assert.equal(direct.boundary.methods.filter(method => method === 'thread/inject_items').length, 1)
+    assert.equal(direct.boundary.resumeInstructions.some(instructions => instructions.includes(note)), false)
+    const directPath = await direct.boundary.fixtureRolloutPath(started.threadId)
+    fixtureContextSnapshot(directPath, codexHome, started.threadId, firstOpening)
+    fixtureContextSnapshot(directPath, codexHome, started.threadId, request.initialContextText!)
+    assert.equal(fs.readFileSync(directPath, 'utf8').split(note).length - 1, 1)
+    await close(direct)
+    assertNoInferenceRequests()
 
     phase = 'long_assignment_seed_without_goal'
     const longPurpose = 'Preserve every mathematical assumption, scope condition, qualification and unresolved question in this full assignment. '.repeat(50).trimEnd()

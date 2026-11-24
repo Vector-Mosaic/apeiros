@@ -171,6 +171,33 @@ class MissionOrganizationTests(unittest.TestCase):
         self.denied(lambda: authorize_inspection(self.h.state, self.executive, "responsibility", "investigation.b"))
         self.assertEqual("role1", authorize_inspection(self.h.state, self.role1, "responsibility", "investigation.b")["role"])
 
+    def test_successor_opening_note_belongs_only_to_its_authenticated_launch(self):
+        from research_core.mission_organization import organization_usage
+        h = self.h
+        target = role1_responsibility_id(h.mission_id)
+        before = h.expected("responsibility", target)
+        request = {"target_kind": "responsibility", "target_id": target, **before,
+                   "participant_id": "p.next", "launch_id": "l.next"}
+        usage = organization_usage(participant=True, for_operation="prepare_successor")
+        self.assertIn("opening_note", usage["optional_inputs"])
+        for invalid in (None, "  ", 1):
+            with self.subTest(invalid=invalid), self.assertRaises(OrganizationError):
+                h.apply("prepare_successor", {**request, "opening_note": invalid}, self.role1)
+        note = "Begin with the referee’s open question.\nRead the preserved argument first."
+        h.apply("prepare_successor", {**request, "opening_note": note}, self.role1)
+        launch = h.state.read("launch", "l.next")
+        self.assertEqual(launch["document"]["opening_note"], note)
+        self.assertNotEqual(launch["payload_digest"], organization_document_digest({**launch["document"], "opening_note": "different"}))
+        h.materialize("l.next")
+        self.assertEqual(h.state.read("launch", "l.next")["document"]["opening_note"], note)
+        self.assertNotIn("opening_note", h.state.read("participant", "p.next")["document"])
+        self.assertEqual(h.expected("responsibility", target), before)
+        self.assertNotIn("opening_note", h.state.read("launch", "l.role1")["document"])
+        with self.assertRaises(OrganizationError):
+            organization_document_digest({**h.state.read("launch", "l.role1")["document"], "opening_note": note})
+        h.apply("prepare_successor", {**request, "participant_id": "p.without", "launch_id": "l.without"}, self.role1)
+        self.assertNotIn("opening_note", h.state.read("launch", "l.without")["document"])
+
     def test_preparing_successor_can_inspect_but_not_direct(self):
         successor = self.h.successor(self.role1, "responsibility", "investigation.a", transfer=False)
         self.assertTrue(authorize_inspection(self.h.state, successor, "responsibility", "investigation.a")["preparing"])

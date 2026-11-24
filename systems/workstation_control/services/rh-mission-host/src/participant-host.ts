@@ -1186,14 +1186,21 @@ export class ParticipantMissionHost {
     await this.updateExecution(executionId, { disposition: disposition as ParticipantExecutionRecord['disposition'] })
     let activation: ManagedParticipantActivationContent | undefined
     if ('activation' in identity && identity.activation === 'initial') {
+      const launch = this.row('launch', execution.launchId)
       const target = this.row(execution.assignmentId === null ? 'responsibility' : 'assignment', execution.assignmentId ?? execution.responsibilityId).document
       const currentPurpose = text(execution.assignmentId === null ? target.mandate : target.instructions, 'current activation purpose')
       const currentObjective = execution.request.mode === 'goal'
         ? participantGoalObjective(currentPurpose, this.config.missionId, execution.responsibilityId, execution.assignmentId, this.config.projectId) : currentPurpose
       if (currentObjective !== execution.request.objective) {
-        const built = await this.constructRequest(this.row('launch', execution.launchId), executionId, execution.workspaceRoot)
+        const built = await this.constructRequest(launch, executionId, execution.workspaceRoot)
         await this.updateExecution(executionId, { request: built.request, openingPortions: built.portions })
         activation = { objective: built.request.objective, initialContextText: built.request.initialContextText, initialInput: built.request.initialInput }
+      }
+      if (launch.document.purpose === 'succession' && typeof launch.document.opening_note === 'string') {
+        // A cold resume can re-present the saved opening. Add the handoff only
+        // to the native thread's first activation, keeping that saved opening intact.
+        const opening = activation?.initialContextText ?? execution.request.initialContextText
+        activation = { ...activation, initialContextText: `${text(opening, 'participant opening')}\nOne-time succession note:\n${launch.document.opening_note}` }
       }
     } else if ('activation' in identity && identity.activation === 'recover' && identity.nativeGoalState === 'absent'
         && execution.request.mode === 'goal' && Array.from(execution.request.objective).length > 4000) {
