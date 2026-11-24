@@ -594,13 +594,14 @@ test('selected native command discovery checks permission and current member cus
   h.bridge.readOrganization = async (request, caller, signal) => {
     if (request.mode !== 'authorize_execution_control') return readOrganization(request, caller, signal)
     assert.equal(request.id, 'participant-owner')
-    assert.ok(['poll', 'interrupt'].includes(String(request.action)))
+    assert.ok(['poll', 'write', 'interrupt', 'terminate'].includes(String(request.action)))
     if (!caller || !['participant-owner', 'participant-leader'].includes(caller.participantId)) throw new Error('outside authority')
     return { mission_id: 'mission', authorization: { target_participant_id: 'participant-owner', target_execution_id: 'owner',
       target_native_thread_id: 'thread-owner', action: request.action } }
   }
   const config = { ...h.config, pythonPath: 'python3', codexHome: h.directory, missionWorkspaceRoot: h.directory, releaseSha: 'a'.repeat(40) }
   runtime = await createParticipantRuntime(config, h.bridge, { create: () => { throw new Error('No native launch needed') } })
+  let nativeInterrupts = 0
   const boundary = { readManagedParticipantState: async (thread: string) => {
     ownerReads++
     if (thread === 'thread-owner') {
@@ -610,6 +611,12 @@ test('selected native command discovery checks permission and current member cus
     }
     assert.equal(thread, helper)
     return state
+  }, controlManagedCommand: async (thread, operation) => {
+    assert.equal(thread, helper)
+    assert.equal(operation.action, 'interrupt')
+    assert.equal(operation.custodyId, custody)
+    nativeInterrupts++
+    return { executionId: 'owner', custodyId: custody, operationId: operation.operationId, state: 'completed', reason: null, result: null }
   } } as ParticipantNativeExecution
   runtime.host.boundaryForExecution = id => id === 'owner' ? boundary : null
   const host = runtime.host as unknown as { tool(id: string, call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult> }
@@ -655,13 +662,28 @@ test('selected native command discovery checks permission and current member cus
   }
   assert.equal(familyReads, 1)
   assert.equal(runtime.host.lookupExecution('owner')!.nativeHelpers![helper]!.nativeCustodyId, custody)
-  const selfControl = await list('owner', { ...ids, action: 'interrupt' })
-  assert.equal(selfControl.body.reason, 'same_family_command_control_requires_independent_caller')
-  assert.equal(selfControl.body.error.outcome, 'not_executed')
+  await runtime.control.snapshot()
+  const admissions = t.mock.method(runtime.control, 'admit')
+  for (const action of ['write', 'interrupt', 'terminate']) {
+    const selfControl = await list('owner', { ...ids, action, ...(action === 'write' ? { chars: 'x' } : {}) })
+    assert.equal(selfControl.body.reason, 'same_family_command_control_requires_independent_caller')
+    assert.equal(selfControl.body.error.outcome, 'not_executed')
+  }
+  assert.equal(admissions.mock.callCount(), 0)
+  assert.equal(nativeInterrupts, 0)
+  const blocked = t.mock.method(runtime.control, 'activationBlocked', () => true)
+  await list('owner', { ...ids, action: 'terminate' })
+  assert.equal(admissions.mock.callCount(), 1)
+  blocked.mock.restore()
   state = { ...state, control: { ...state.control!, held: false } }
   const activeTarget = await list('leader', { ...ids, action: 'interrupt' })
   assert.equal(activeTarget.body.reason, 'target_command_family_requires_held_settled_admission')
   assert.equal(activeTarget.body.error.outcome, 'not_executed')
+  state = { ...state, control: { ...state.control!, held: true, familyAdmittedTools: 0, admittedTools: 0 } }
+  const independent = await list('leader', { ...ids, action: 'interrupt' })
+  assert.equal(independent.body.state, 'completed')
+  assert.equal(admissions.mock.callCount(), 3)
+  assert.equal(nativeInterrupts, 1)
   assert.deepEqual((await list('owner', { ...selector, process_id: '41' })).body.commands, [])
   const previousReads = ownerReads
   const old = await list('owner', { ...selector, custody_id: 'old-custody' })

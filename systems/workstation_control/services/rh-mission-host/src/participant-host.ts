@@ -1840,8 +1840,11 @@ export class ParticipantMissionHost {
         const dispatch = () => this.requireTools().calculation(call.arguments, recipient, originalId)
         this.activeToolCalls.set(originalId, { executionId, nativeThreadId: call.threadId, turnId: text(call.turnId, 'native registration turn'), callId: call.callId })
         try {
-          output = ['write', 'interrupt', 'terminate'].includes(String(action))
-            ? await this.requireControl().admit(dispatch) : await dispatch()
+          // The calculation owner checks authority and can never dispatch command control
+          // against the authenticated caller's own execution. Preserve active pause and closure refusals.
+          const needsWriter = ['write', 'interrupt', 'terminate'].includes(String(action))
+            && (argumentsObject.execution_id !== executionId || this.requireControl().blocked())
+          output = needsWriter ? await this.requireControl().admit(dispatch) : await dispatch()
           calculationReadReturned = true
         } finally { this.activeToolCalls.delete(originalId) }
       } else if (call.tool === 'rh_mission_organization') {
