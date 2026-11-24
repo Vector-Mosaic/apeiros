@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest import mock
 
 from research_core import native_schema13_introduction as introduction
 from research_core import native_store_profile as profile
@@ -12,6 +13,7 @@ from research_core import schema13_index_placement as placement
 from research_core import schema13_index_snapshot as snapshot
 from research_core import schema13_index_transition as transition
 from research_core import workspace_schema as schema
+from research_core import workspace_store as store_module
 from research_core.retained_rebuild_contract import RebuildContractError
 from research_core.retained_rebuild_runtime import connect_working
 from research_core.workspace_paths import WorkspacePaths
@@ -55,6 +57,39 @@ class Schema13IndexTransitionTests(unittest.TestCase):
                     yield transition.verified_index(reader, request=self.request, source=source), source
             finally:
                 original.rollback()
+
+    def test_root_retrieval_authenticates_the_schema_effective_at_the_selected_cut(self):
+        shadow = self.directory / "historical-cut.sqlite3"
+        self.catch_up(shadow)
+        installed = placement.install(self.source, project_id=PROJECT, mission_id=MISSION, request=self.request,
+            shadow_database=shadow, expected_database_identity=self.database_identity,
+            command_id="test.historical-root-basis", created_at="2026-11-21T00:00:00Z")
+        self.assertEqual(installed["project_commit"], 7)
+        paths = WorkspacePaths.from_root(self.source)
+        store = store_module.WorkspaceStore.open(paths)
+        with store.snapshot_connection() as connection:
+            witness = profile.witness(connection)
+            source_cut, source_root_digest = witness["source_project_commit"], witness["source_root_digest"]
+        with store.direct_recovery_read_scope():
+            selected = store.read_root_retrieval_cut(cut_project_commit=source_cut)
+            self.assertEqual(selected["root_digest"], source_root_digest)
+            self.assertEqual(selected["observed_project_commit"], source_cut + 1)
+            head = store.read_root_retrieval_cut()
+            self.assertEqual(head["project_commit"], source_cut + 1)
+            self.assertNotEqual(selected["root_digest"], head["root_digest"])
+
+        original = store_module._root6_schema_contract_at_cut
+
+        def corrupted_basis(connection, *, project_commit_no, physical_schema):
+            basis = original(connection, project_commit_no=project_commit_no, physical_schema=physical_schema)
+            if project_commit_no == source_cut:
+                return {**basis, "schema_object_digest": "0" * 64}
+            return basis
+
+        with (store.direct_recovery_read_scope(),
+              mock.patch.object(store_module, "_root6_schema_contract_at_cut", side_effect=corrupted_basis)):
+            with self.assertRaisesRegex(store_module.WorkspaceIntegrityError, "differs from its root6 commitment"):
+                store.read_root_retrieval_cut(cut_project_commit=source_cut)
 
     def test_complete_zero_to_six_binding_rejects_changed_origin_or_endpoint(self):
         shadow = self.directory / "complete.sqlite3"

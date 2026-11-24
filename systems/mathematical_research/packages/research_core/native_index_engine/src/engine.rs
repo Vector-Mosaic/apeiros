@@ -32,13 +32,18 @@ mod save_refs;
 mod save_apply;
 #[path = "engine_profile_adoption.rs"]
 mod profile_adoption;
+use crate::posting_segments;
+#[path = "engine_posting_segments.rs"]
+mod engine_posting_segments;
 use temporal_index::{TemporalState, TemporalImport, OwnerTransition};
 
 const TAG: &str = "rhx-index-v1";
 const LEGACY_FORMAT_ID: &str = "rhx-temporal-compact-v2";
 const LEGACY_PROFILE: &str = "rhx-index-v2:mutable-authenticated-bplus16k:RHXMAP02:rhx.mutable-ordered-page.v2:authenticated-compact-temporal40:RHXTMV02:source-v2:field-v2:RHXBLK02:short-presence:trigram-positions:five-roles:python-bound-casefold";
-const FORMAT_ID: &str = "rhx-temporal-frontcoded-v3";
-const PROFILE: &str = "rhx-index-v3:mutable-authenticated-bplus:leaf-decoded16k:branch-frontcoded16k:expanded1m:RHXMAP02+RHXMAP03:rhx.mutable-ordered-page.v2+v3:authenticated-compact-temporal40:RHXTMV02:source-v2:field-v2:RHXBLK02:short-presence:trigram-positions:five-roles:python-bound-casefold";
+const FORMAT_ID: &str = "rhx-authenticated-posting-segments-v4";
+const PREDECESSOR_FORMAT_ID: &str = "rhx-temporal-frontcoded-v3";
+const PROFILE: &str = "rhx-index-v4:authenticated-posting-segments-v1:frozen-v3-posting-base:frontcoded-v3-subtrees:source-v2:field-v2:RHXBLK02:short-presence:trigram-positions:five-roles:python-bound-casefold";
+const PREDECESSOR_PROFILE: &str = "rhx-index-v3:mutable-authenticated-bplus:leaf-decoded16k:branch-frontcoded16k:expanded1m:RHXMAP02+RHXMAP03:rhx.mutable-ordered-page.v2+v3:authenticated-compact-temporal40:RHXTMV02:source-v2:field-v2:RHXBLK02:short-presence:trigram-positions:five-roles:python-bound-casefold";
 const ROLES: [&str; 5] = ["current", "events", "heads", "occurrences", "ordinary"];
 const MAX_BLOB: usize = 64 * 1024 * 1024;
 const MAX_AUDIT_PAGES: usize = 1_000_000;
@@ -86,11 +91,15 @@ struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     temporal: Option<TemporalState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    ordinary_posting_segments: Option<engine_posting_segments::OrdinarySegments>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     profile_adoption: Option<profile_adoption::Binding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    posting_segment_profile_adoption: Option<profile_adoption::Binding>,
 }
 impl Manifest {
     fn empty(profile: String) -> Self {
-        Self { profile, generation: 1, next_page: 1, roots: ROLES.into_iter().map(|s| (s.into(), None)).collect(), temporal:None, profile_adoption:None }
+        Self { profile, generation: 1, next_page: 1, roots: ROLES.into_iter().map(|s| (s.into(), None)).collect(), temporal:None, ordinary_posting_segments:None, profile_adoption:None, posting_segment_profile_adoption:None }
     }
     fn descriptor(&self) -> Result<Descriptor> {
         Ok(Descriptor { contract_version: 1, prototype: TAG.into(), projection_profile_digest: self.profile.clone(),
@@ -101,7 +110,20 @@ impl Manifest {
             || self.descriptor()? != *descriptor { return Err("native descriptor/manifest/profile mismatch".into()); }
         for root in self.roots.values().flatten() { pages::validate_root(root)?; }
         if let Some(temporal)=&self.temporal { temporal.check()?; }
-        if let Some(adoption)=&self.profile_adoption { adoption.check_manifest(self)?; }
+        match (self.ordinary_posting_segments.as_ref(),self.temporal.as_ref().and_then(|t|t.posting_segments.as_ref())){
+            (Some(o),Some(t)) if o.current.base_cut()==t.changes.base_cut() && o.events.base_cut()==t.changes.base_cut()
+                && o.events.latest_cut()==t.changes.latest_cut() && o.current.latest_cut()==t.changes.latest_cut()=>{},
+            (None,None) if self.posting_segment_profile_adoption.is_none()=>{},
+            _=>return Err("native posting domains do not share an authenticated horizon".into()),
+        }
+        if let Some(adoption) = &self.profile_adoption {
+            adoption.check_step(profile_adoption::Step::CompactPages)?;
+            adoption.check_manifest(self)?;
+        }
+        if let Some(adoption) = &self.posting_segment_profile_adoption {
+            adoption.check_step(profile_adoption::Step::PostingSegments)?;
+            adoption.check_manifest(self)?;
+        }
         Ok(())
     }
 }
@@ -130,7 +152,7 @@ fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
 
 #[derive(Default)]
 pub struct State {
-    folder: Option<model::Folder>, profile: String, legacy_profile: String, stage: Option<Stage>, next_token: u64,
+    folder: Option<model::Folder>, profile: String, predecessor_profile: String, legacy_profile: String, stage: Option<Stage>, next_token: u64,
     metrics: BTreeMap<String, u64>,
     bulk_driver: Option<crate::bulk_prepare::Driver>,
     bulk_assembly: Option<crate::bulk_packed::Shared>,
@@ -140,13 +162,34 @@ struct Stage { base: Option<Descriptor>, manifest: Manifest, next_page: u64, tok
 
 impl State {
     fn page_format_for_profile(&self, profile: &str) -> Result<pages::PageFormat> {
-        if profile == self.profile && !profile.is_empty() { Ok(pages::PageFormat::CompactV3) }
+        if (profile == self.profile || profile == self.predecessor_profile) && !profile.is_empty() { Ok(pages::PageFormat::CompactV3) }
         else if profile == self.legacy_profile && !profile.is_empty() { Ok(pages::PageFormat::LegacyV2) }
         else { Err("native descriptor profile is outside configured readable formats".into()) }
     }
     fn check_adoption_profiles(&self, manifest: &Manifest) -> Result<()> {
+        let temporal = manifest.temporal.as_ref().and_then(|state| state.posting_segments.as_ref());
+        let ordinary = manifest.ordinary_posting_segments.is_some();
+        if manifest.profile == self.profile {
+            let history = temporal.ok_or("native posting profile requires its frozen temporal basis")?;
+            if !ordinary {
+                return Err("native posting profile requires its frozen ordinary basis".into());
+            }
+            if let Some(binding) = &manifest.posting_segment_profile_adoption {
+                let original_cut = binding.source_cut();
+                if history.base_cut != original_cut || original_cut.checked_add(1) != Some(history.changes.base_cut()) {
+                    return Err("native posting basis differs from its recorded adoption cut".into());
+                }
+            } else if manifest.profile_adoption.is_some() || history.base_cut != history.changes.base_cut() {
+                return Err("native posting origin is missing its corresponding adoption".into());
+            }
+        } else if ordinary || temporal.is_some() || manifest.posting_segment_profile_adoption.is_some() {
+            return Err("predecessor profile cannot contain segmented postings".into());
+        }
         if let Some(binding) = &manifest.profile_adoption {
-            binding.check_profiles(&self.profile, &self.legacy_profile)?;
+            binding.check_profiles(&self.predecessor_profile, &self.legacy_profile)?;
+        }
+        if let Some(binding) = &manifest.posting_segment_profile_adoption {
+            binding.check_profiles(&self.profile, &self.predecessor_profile)?;
         }
         Ok(())
     }
@@ -159,6 +202,8 @@ impl State {
             None => Ok((&self.profile, pages::PageFormat::CompactV3, FORMAT_ID)),
             Some(Value::String(value)) if value == FORMAT_ID =>
                 Ok((&self.profile, pages::PageFormat::CompactV3, FORMAT_ID)),
+            Some(Value::String(value)) if value == PREDECESSOR_FORMAT_ID =>
+                Ok((&self.predecessor_profile, pages::PageFormat::CompactV3, PREDECESSOR_FORMAT_ID)),
             Some(Value::String(value)) if value == LEGACY_FORMAT_ID =>
                 Ok((&self.legacy_profile, pages::PageFormat::LegacyV2, LEGACY_FORMAT_ID)),
             _ => Err("native construction format selector is outside the closed supported formats".into()),
@@ -167,7 +212,10 @@ impl State {
     fn construction_request(&self, request: &Value) -> Result<(String, pages::PageFormat, Value)> {
         let mut control = request.as_object().ok_or("native construction request must be an object")?.clone();
         let format = control.remove("format_id");
-        let (profile, page_format, _) = self.construction_format(format.as_ref())?;
+        let (profile, page_format, format_id) = self.construction_format(format.as_ref())?;
+        if format_id == FORMAT_ID && !posting_segments::BULK_READY {
+            return Err("native posting-segment bulk construction is unavailable".into());
+        }
         Ok((profile.into(), page_format, Value::Object(control)))
     }
     pub fn dispatch(&mut self, db: Db, op: i32, args: &[Value]) -> Result<Value> {
@@ -180,11 +228,14 @@ impl State {
                 let folder = model::Folder::from_config(args[0].clone())?;
                 let schema = profile_schema_component(&crate::strict_json::value(SCHEMA.as_bytes())?)?;
                 self.profile = model::digest(format!("{PROFILE}\0{}\0{}\0{schema}", folder.version, folder.digest).as_bytes());
+                self.predecessor_profile = model::digest(format!("{PREDECESSOR_PROFILE}\0{}\0{}\0{schema}", folder.version, folder.digest).as_bytes());
                 self.legacy_profile = model::digest(format!("{LEGACY_PROFILE}\0{}\0{}\0{schema}", folder.version, folder.digest).as_bytes());
                 self.folder = Some(folder);
                 Ok(json!({"prototype":TAG,"format_id":FORMAT_ID,"projection_profile_digest":self.profile,"configured":true,
                     "legacy_format_id":LEGACY_FORMAT_ID,"legacy_projection_profile_digest":self.legacy_profile,
-                    "readable_format_ids":[LEGACY_FORMAT_ID,FORMAT_ID],"writable_format_ids":[FORMAT_ID]}))
+                    "predecessor_format_id":PREDECESSOR_FORMAT_ID,"predecessor_projection_profile_digest":self.predecessor_profile,
+                    "readable_format_ids":[LEGACY_FORMAT_ID,PREDECESSOR_FORMAT_ID,FORMAT_ID],
+                    "writable_format_ids":[FORMAT_ID]}))
             },
             4 if args.is_empty() => { self.stage = None; Ok(json!({"aborted":true,"requires_outer_rollback":db.in_transaction()})) },
             7 if args.is_empty() => {
@@ -227,7 +278,7 @@ impl State {
             15 if args.len() == 1 => {
                 if self.stage.is_some() { return Err("native operation=rebuild_manifest reason=binding_mismatch; ordinary successor pending".into()); }
                 let (profile, page_format, control) = self.construction_request(&args[0])?;
-                rebuild_manifest::dispatch(db, &profile, page_format, control, self.bulk_assembly.clone())
+                rebuild_manifest::dispatch(db, &profile, page_format, profile == self.profile, control, self.bulk_assembly.clone())
             },
             18 if args.len() == 1 => {
                 if self.stage.is_some() || self.bulk_driver.is_some() || self.bulk_assembly.is_some() {
@@ -270,12 +321,16 @@ impl State {
         Ok((manifest, next))
     }
     fn begin_stage(&mut self, db: Db, base: Option<Descriptor>) -> Result<()> {
-        self.begin_stage_for_profile(db, base, false)
+        self.begin_stage_for_profile(db, base, None)
     }
-    fn begin_stage_for_profile(&mut self, db: Db, base: Option<Descriptor>, adoption: bool) -> Result<()> {
+    fn begin_stage_for_profile(&mut self, db: Db, base: Option<Descriptor>, adoption: Option<profile_adoption::Step>) -> Result<()> {
         if !db.in_transaction() { return Err("native write requires the Store transaction".into()); }
         if self.stage.is_some() { return Err("native successor already pending; finalize or rollback/abort first".into()); }
-        let profile = if adoption { &self.legacy_profile } else { &self.profile };
+        let profile = match adoption {
+            Some(profile_adoption::Step::CompactPages) => &self.legacy_profile,
+            Some(profile_adoption::Step::PostingSegments) => &self.predecessor_profile,
+            None => &self.profile,
+        };
         if base.as_ref().is_some_and(|value| value.projection_profile_digest != *profile) {
             return Err("native write profile differs; legacy stores require explicit profile adoption".into());
         }
@@ -300,7 +355,7 @@ impl State {
             return Err("native operation=apply_delta reason=invalid_cursor; unreconciled save scratch requires outer rollback".into());
         }
         db.execute_exact("INSERT INTO temp.rhx_stage_control VALUES(?)", &[Bind::Int(self.next_token)],1)?;
-        self.stage = Some(Stage { base, manifest, next_page, token: self.next_token, poisoned: false, temporal_import:None, save_content:None, profile_adoption_pending:adoption });
+        self.stage = Some(Stage { base, manifest, next_page, token: self.next_token, poisoned: false, temporal_import:None, save_content:None, profile_adoption_pending:adoption.is_some() });
         Ok(())
     }
     fn stage_check(db: Db, stage: &Stage) -> Result<()> {
@@ -634,7 +689,7 @@ impl View<'_> {
         Ok(())
     }
     fn map_get(&mut self, manifest: &Manifest, role: &str, key: &[Value]) -> Result<Option<Value>> {
-        pages::get(self, manifest.roots[role].as_ref(), &model::encode_key(key)?)?.map(|b| crate::strict_json::value(&b)).transpose()
+        engine_posting_segments::get(self, manifest, role, &model::encode_key(key)?)?.map(|b| crate::strict_json::value(&b)).transpose()
     }
     fn map_edit(&mut self, manifest: &mut Manifest, role: &str, changes: BTreeMap<Vec<u8>, (Option<Value>, Option<Value>)>) -> Result<()> {
         let changes: Vec<_> = changes.into_iter().filter(|(_, (a,b))| a != b).map(|(key,(a,b))| {
@@ -654,7 +709,8 @@ impl View<'_> {
         manifest.roots.insert(role.into(),root);
         Ok(())
     }
-    fn map_edit_spilled(&mut self, manifest: &mut Manifest, role: &str, changes: &ChangeMap) -> Result<()> {
+    fn map_edit_spilled(&mut self, manifest: &mut Manifest, role: &str, changes: &ChangeMap, cut: Option<u64>) -> Result<()> {
+        if engine_posting_segments::apply_changes(self, manifest, role, cut, changes)? { return Ok(()); }
         let mut rows = changes.cursor()?;
         self.map_edit_stream(manifest, role, |_| {
             rows.next().transpose()?.map(|row| Ok(pages::Change {
@@ -665,7 +721,8 @@ impl View<'_> {
         })
     }
     fn map_assign_spilled(&mut self, manifest: &mut Manifest, role: &str,
-        assignments: &crate::native_save_scratch::AssignmentMap) -> Result<()> {
+        assignments: &crate::native_save_scratch::AssignmentMap, cut: Option<u64>) -> Result<()> {
+        if engine_posting_segments::apply_assignments(self, manifest, role, cut, assignments)? { return Ok(()); }
         let mut rows = assignments.cursor()?;
         let mut scratch = page_edit_scratch::Scratch::new(self.db);
         let root = pages::edit_observed_stream(self, &mut scratch,
@@ -886,7 +943,7 @@ impl View<'_> {
         let mut heads:BTreeMap<Vec<u8>,Value>=BTreeMap::new();
         for role in ROLES {
             let before=visited.len();let mut event_prefix:Option<Vec<Value>>=None;let mut event_present=false;
-            let rows=pages::audit(self,manifest.roots[role].as_ref(),&mut visited,MAX_AUDIT_PAGES,&mut |key,raw|{
+            let mut inspect=|key:&[u8],raw:&[u8]| -> Result<()> {
                 let parts=model::decode_key(key)?;
                 let value=crate::strict_json::value(raw)?;
                 match role {
@@ -919,10 +976,40 @@ impl View<'_> {
                     "ordinary"=>{if !value.is_object(){return Err("audit ordinary posting is not an object".into());}},
                     _=>unreachable!(),
                 }Ok(())
-            })?;
+            };
+            let rows=if manifest.ordinary_posting_segments.is_some() && matches!(role,"current"|"events"){
+                let mut old_prefix=None;let mut old_present=false;
+                pages::audit(self,manifest.roots[role].as_ref(),&mut visited,MAX_AUDIT_PAGES,&mut |key,raw|{
+                    let parts=model::decode_key(key)?;let value=crate::strict_json::value(raw)?;
+                    if role=="current"{
+                        if parts.len()!=7 || !parts.iter().all(Value::is_string) || value!=true{return Err("frozen current row is malformed".into())}
+                    }else{
+                        if parts.len()!=8 || !parts[..7].iter().all(Value::is_string) || !natural(&parts[7]){
+                            return Err("frozen event key shape differs".into())
+                        }
+                        let present=value.as_bool().ok_or("frozen event has non-boolean value")?;let prefix=parts[..7].to_vec();
+                        if old_prefix.as_ref()==Some(&prefix) && old_present==present || old_prefix.as_ref()!=Some(&prefix) && !present{
+                            return Err("frozen event presence chronology differs".into())
+                        }
+                        old_prefix=Some(prefix);old_present=present;
+                    }Ok(())
+                })?;
+                let mut count=0u64;
+                engine_posting_segments::visit_after(self,manifest,role,None,&mut |key,raw|{
+                    inspect(key,raw)?;count=count.checked_add(1).ok_or("posting count overflow")?;Ok(true)
+                })?;count
+            }else{pages::audit(self,manifest.roots[role].as_ref(),&mut visited,MAX_AUDIT_PAGES,&mut inspect)?};
             roles.insert(role.into(),json!({"rows":rows,"pages":visited.len()-before}));
         }
         if heads!=current_owners{return Err("audit heads and current occurrences disagree".into());}
+        if let Some(domains)=graph_audit::posting_roles(manifest)?{
+            for (_,domain) in domains {
+                for root in domain.audit_roots()? {
+                    pages::audit(self,Some(root),&mut visited,MAX_AUDIT_PAGES,&mut |_,_|Ok(()))?;
+                }
+                domain.audit_role(self)?;
+            }
+        }
         let temporal=temporal_index::audit(self,manifest,&mut visited)?;
         if visited.last().is_some_and(|id|*id>=manifest.next_page){return Err("audit page allocator precedes a live page".into());}
         let physical_pages=self.db.count("SELECT count(*) FROM rhx_index_pages")?;
@@ -1228,7 +1315,7 @@ impl State {
             add_change(&mut head_changes,owner_key.clone(),old_head,new_head)?;
         }
         view.map_edit(&mut manifest,"heads",head_changes)?;
-        view.map_edit_spilled(&mut manifest,"current",&current_changes)?;
+        view.map_edit_spilled(&mut manifest,"current",&current_changes,temporal_cut)?;
         // Retained presence events only change at altered occurrence boundaries
         // and their immediate retained successors, not every retained revision.
         let mut targets:BTreeMap<Vec<u8>,(Vec<Value>,Facts)>=BTreeMap::new();
@@ -1270,8 +1357,8 @@ impl State {
                 events.add_change(model::encode_key(&key)?,was,now)?;
             }
         }
-        view.map_edit_spilled(&mut manifest,"events",&events)?;
-        view.map_edit_spilled(&mut manifest,"ordinary",&ordinary_changes)?;
+        view.map_edit_spilled(&mut manifest,"events",&events,temporal_cut)?;
+        view.map_edit_spilled(&mut manifest,"ordinary",&ordinary_changes,temporal_cut)?;
         if let Some(cut)=temporal_cut {temporal_index::advance(&mut view,manifest.temporal.as_mut().unwrap(),cut,&temporal_changes)?;}
         for(_,old,new)in bindings.values() {
             if old.as_ref().map(|x|&x.source)!=new.as_ref().map(|x|&x.source) {
@@ -1312,7 +1399,7 @@ enum RunBound { First, Point(Vec<Value>), AfterOwner(Value) }
 struct PresenceRun { owner:Value, start:Value, end:Option<Value> }
 
 impl View<'_> {
-    fn current_intersection(&mut self,root:Option<&pages::Root>,terms:&[Vec<Value>],
+    fn current_intersection(&mut self,manifest:&Manifest,terms:&[Vec<Value>],
         mut lower:Option<Value>,mut strict:bool)->Result<Option<Value>> {
         // Leapfrog authenticated owner membership paths. No head, immutable
         // source, or position block is loaded until every query gram agrees.
@@ -1321,7 +1408,7 @@ impl View<'_> {
                 self.count("current_gram_membership_seeks",1);
                 let prefix=model::encode_key(term)?;
                 let bound=match &lower {Some(owner)=>scoped_key(term,&[owner.clone()])?,None=>prefix.clone()};
-                let Some((key,value))=pages::seek(self,root,Some(&bound),false,strict)?else{return Ok(None);};
+                let Some((key,value))=engine_posting_segments::seek(self,manifest,"current",Some(&bound),false,strict)?else{return Ok(None);};
                 if !key.starts_with(&prefix){return Ok(None);}
                 if crate::strict_json::value(&value)?!=true{return Err("current inverse membership is not present".into());}
                 let parts=model::decode_key(&key)?;
@@ -1341,7 +1428,7 @@ impl View<'_> {
             return Ok(lower);
         }
     }
-    fn retained_run(&mut self,root:Option<&pages::Root>,term:&[Value],lower:&RunBound)->Result<Option<PresenceRun>> {
+    fn retained_run(&mut self,manifest:&Manifest,term:&[Value],lower:&RunBound)->Result<Option<PresenceRun>> {
         self.count("retained_gram_run_seeks",1);
         let prefix=model::encode_key(term)?;
         let bound=match lower {
@@ -1351,7 +1438,7 @@ impl View<'_> {
         };
         let mut floor=None;
         if let RunBound::Point(point)=lower {
-            if let Some((key,value))=pages::seek(self,root,Some(&bound),true,false)? {
+            if let Some((key,value))=engine_posting_segments::seek(self,manifest,"events",Some(&bound),true,false)? {
                 if key.starts_with(&prefix) {
                     let parts=model::decode_key(&key)?;
                     if parts.len()!=term.len()+2||!parts[term.len()].is_string(){return Err("retained event key shape differs".into());}
@@ -1362,7 +1449,7 @@ impl View<'_> {
         }
         let mut next_bound=bound;let mut strict=false;
         loop {
-            let row=if floor.is_some(){floor.take()}else{pages::seek(self,root,Some(&next_bound),false,strict)?};
+            let row=if floor.is_some(){floor.take()}else{engine_posting_segments::seek(self,manifest,"events",Some(&next_bound),false,strict)?};
             let Some((key,value))=row else{return Ok(None);};
             if !key.starts_with(&prefix){return Ok(None);}
             let parts=model::decode_key(&key)?;
@@ -1371,7 +1458,7 @@ impl View<'_> {
             self.count("retained_gram_events_examined",1);
             if !present {next_bound=key;strict=true;continue;}
             let owner=parts[term.len()].clone();let mut start=parts[term.len()+1].clone();
-            let following=pages::seek(self,root,Some(&key),false,true)?;
+            let following=engine_posting_segments::seek(self,manifest,"events",Some(&key),false,true)?;
             let end=if let Some((next_key,next_value))=following {
                 if next_key.starts_with(&prefix) {
                     let next=model::decode_key(&next_key)?;
@@ -1389,13 +1476,13 @@ impl View<'_> {
             return Ok(Some(PresenceRun{owner,start,end}));
         }
     }
-    fn retained_intersection(&mut self,root:Option<&pages::Root>,terms:&[Vec<Value>],mut lower:RunBound)->Result<Option<PresenceRun>> {
+    fn retained_intersection(&mut self,manifest:&Manifest,terms:&[Vec<Value>],mut lower:RunBound)->Result<Option<PresenceRun>> {
         // Intersect run intervals, not expanded revision lists. Only the shared
         // interval is used to seek actual retained occurrence rows afterward.
         'advance: loop {
             let mut end:Option<Value>=None;
             for term in terms {
-                let Some(run)=self.retained_run(root,term,&lower)?else{return Ok(None);};
+                let Some(run)=self.retained_run(manifest,term,&lower)?else{return Ok(None);};
                 let point=vec![run.owner.clone(),run.start.clone()];
                 let same=matches!(&lower,RunBound::Point(old) if old==&point);
                 if !same {
@@ -1448,15 +1535,20 @@ impl State {
         };
         self.check_adoption_profiles(&manifest)?;
         let op=request.get("op").and_then(Value::as_str).ok_or("read operation missing")?;
-        if op=="profile_adoption" {
-            if request.as_object().ok_or("profile adoption read must be an object")?.len()!=1 {
+        if matches!(op, "profile_adoption" | "posting_segment_profile_adoption") {
+            if request.as_object().ok_or("profile adoption read must be an object")?.len() != 1 {
                 return Err("profile adoption read shape differs".into());
             }
-            return serde_json::to_value(&manifest.profile_adoption).map_err(|error|error.to_string());
+            let binding = if op == "profile_adoption" {
+                &manifest.profile_adoption
+            } else {
+                &manifest.posting_segment_profile_adoption
+            };
+            return serde_json::to_value(binding).map_err(|error|error.to_string());
         }
         if op.starts_with("audit_")&&(overlay||self.stage.is_some()) {return Err("complete audit/export requires a committed view without a pending native writer".into());}
         let mut view=View{db,overlay,next_page:&mut next_page,page_format,metrics:&mut self.metrics,work:None,pages:page_cache::Cache::default(),page_sql:page_sql::Pool::new(db,overlay),read_pages:(!op.starts_with("audit_")).then(pages::ReadCache::default),read_content:(!op.starts_with("audit_")).then(content::ReadCache::default),write_pages:None,temporal_scratch:temporal_index::scratch::Pool::default()};
-        if matches!(op,"audit_graph_roots"|"audit_graph_node"|"audit_graph_inventory") {
+        if matches!(op,"audit_graph_roots"|"audit_graph_posting_roots"|"audit_graph_posting_history"|"audit_graph_node"|"audit_graph_inventory") {
             return graph_audit::read(&mut view,&manifest,request,&mut self.graph_audit_cache);
         }
         if op=="audit_content" {return content::audit_content(&mut view,request);}
@@ -1494,7 +1586,7 @@ impl State {
             let limit=read_limit(request)?;let after=optional_array(request,"after")?;
             let bound=after.as_ref().map(|key|model::encode_key(key)).transpose()?;
             let mut result=Vec::new();let mut bytes=0usize;
-            let exhausted=pages::visit_after(&mut view,manifest.roots[role].as_ref(),bound.as_deref(),&mut |key,value|{
+            let exhausted=engine_posting_segments::visit_after(&mut view,&manifest,role,bound.as_deref(),&mut |key,value|{
                 let row=json!({"key":model::decode_key(key)?,"value":crate::strict_json::value(value)?});
                 let size=encode(&row)?.len();
                 if result.len()>=limit||bytes+size>8*1024*1024 {
@@ -1583,7 +1675,7 @@ impl State {
             let mut bound=after.as_ref().map(|key|key[1].clone());
             let mut strict=false;
             while result.len()<=limit {
-                let Some(identity)=view.current_intersection(manifest.roots["current"].as_ref(),&terms,bound.clone(),strict)?else{break;};
+                let Some(identity)=view.current_intersection(&manifest,&terms,bound.clone(),strict)?else{break;};
                 let owner=vec![directory[1].clone(),directory[2].clone(),directory[4].clone(),kind.clone(),identity.clone()];
                 let head=view.map_get(&manifest,"heads",&owner)?.ok_or("current membership has no head")?;
                 if latest_temporal_cut.is_some()&&!natural(&head["revision"]){return Err("temporal head target shape differs".into());}
@@ -1609,7 +1701,7 @@ impl State {
             // retained occurrences. This is NOT old-cut current-head selection.
             let mut bound=after.as_ref().map(|key|RunBound::Point(vec![key[1].clone(),key[2].clone()])).unwrap_or(RunBound::First);
             while result.len()<=limit {
-                let Some(run)=view.retained_intersection(manifest.roots["events"].as_ref(),&terms,bound)?else{break;};
+                let Some(run)=view.retained_intersection(&manifest,&terms,bound)?else{break;};
                 let owner=vec![directory[1].clone(),directory[2].clone(),directory[4].clone(),kind.clone(),run.owner.clone()];
                 let mut occurrence_bound=scoped_key(&owner,&[run.start.clone()])?;
                 let mut occurrence_strict=false;

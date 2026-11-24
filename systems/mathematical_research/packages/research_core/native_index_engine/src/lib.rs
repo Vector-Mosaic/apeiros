@@ -184,3 +184,5 @@ pub unsafe extern "C" fn rhx_checkpoint_block_sha256(block: *const u8, digest: *
     }))
     .unwrap_or(0)
 }
+
+mod posting_segments;

@@ -31303,9 +31303,9 @@ class WorkspaceStore:
                 )
             metadata = self._metadata(connection)
             route = _root_retrieval_route_from_connection(connection, metadata)
-            schema_contract: Mapping[str, Any] | None = None
+            physical_schema = None
             if route == "native_root6_indexed":
-                schema_contract = self._verify_native_root6_retrieval_boundary(
+                physical_schema = self._verify_native_root6_retrieval_boundary(
                     connection,
                     metadata,
                 )
@@ -31327,18 +31327,22 @@ class WorkspaceStore:
                 raise WorkspaceIntegrityError(
                     "root retrieval cut has no exact project commit"
                 )
-            if schema_contract is None:
+            if physical_schema is None:
                 _validated_commit_envelope(
                     connection,
                     project_id=self.project_id,
                     commit_no=selected_commit,
                 )
-            else:
+            elif selected_commit != observed_commit:
+                # The head was authenticated above. A retained cut can predate
+                # the physical Store profile and commits its own schema digest.
                 _root6_transition_bindings_at_cut(
                     connection,
                     project_id=self.project_id,
                     project_commit_no=selected_commit,
-                    schema_contract=schema_contract,
+                    schema_contract=_root6_schema_contract_at_cut(
+                        connection, project_commit_no=selected_commit, physical_schema=physical_schema,
+                    ),
                 )
             return deep_freeze(
                 {
@@ -31362,8 +31366,8 @@ class WorkspaceStore:
         self,
         connection: sqlite3.Connection,
         metadata: sqlite3.Row,
-    ) -> Mapping[str, Any]:
-        """Authenticate the native current cut without replaying its large delta."""
+    ) -> SchemaContractVerification | SchemaVerification:
+        """Authenticate the native current cut and return its verified physical schema."""
 
         try:
             schema = _active_audit_verified_schema(connection, project_id=self.project_id)
@@ -31553,7 +31557,7 @@ class WorkspaceStore:
                 raise WorkspaceIntegrityError(
                     "native root retrieval active workspace lacks its writer"
                 )
-            return MappingProxyType(schema_contract)
+            return schema
         except WorkspaceIntegrityError:
             raise
         except (
@@ -34205,7 +34209,26 @@ class WorkspaceStore:
         created_at: str,
         retained_writer_lease: WriterLease | None = None,
     ) -> Mapping[str, Any]:
-        """Adopt the qualified compact-page capability at one stopped native cut.
+        """Adopt the v3 front-coded profile at the original v2 Store boundary."""
+        from . import native_store_profile
+        return self.adopt_native_storage_profile(operation=native_store_profile.ADOPTION_COMMAND,
+            expected_project_commit=expected_project_commit, expected_root_digest=expected_root_digest,
+            expected_canonical_authority_digest=expected_canonical_authority_digest, command_id=command_id,
+            actor=actor, created_at=created_at, retained_writer_lease=retained_writer_lease)
+
+    def adopt_native_storage_profile(
+        self,
+        *,
+        operation: str,
+        expected_project_commit: int,
+        expected_root_digest: str,
+        expected_canonical_authority_digest: str,
+        command_id: str,
+        actor: str,
+        created_at: str,
+        retained_writer_lease: WriterLease | None = None,
+    ) -> Mapping[str, Any]:
+        """Adopt the selected qualified physical profile at one stopped native cut.
 
         Host containment and backup/release admission belong to their owners.
         This owner holds source exclusion and one SQLite transaction, verifies
@@ -34220,10 +34243,12 @@ class WorkspaceStore:
         from . import native_store_profile as native_profile
         from .native_store import bridge_for
 
-        if (type(expected_project_commit) is not int or expected_project_commit < 1
+        if (type(operation) is not str or operation not in
+                (native_profile.ADOPTION_COMMAND, native_profile.POSTING_ADOPTION_COMMAND)
+                or type(expected_project_commit) is not int or expected_project_commit < 1
                 or any(type(value) is not str or re.fullmatch(r"[0-9a-f]{64}", value) is None
                        for value in (expected_root_digest, expected_canonical_authority_digest))):
-            raise ValueError("invalid native compact-page adoption source")
+            raise ValueError("invalid native profile adoption operation or source")
         for name, value in (("command_id", command_id), ("actor", actor), ("created_at", created_at)):
             _require_text(value, name)
         if (self._checkpoint_write_connection.get() is not None
@@ -34260,7 +34285,12 @@ class WorkspaceStore:
                         self._release_writer_in_transaction(connection, retained_writer_lease,
                             lifecycle="quiesced", now=created_at)
                         metadata = self._metadata(connection)
-                    result = native_profile.adopt_compact_page_profile(connection,
+                    if operation == native_profile.POSTING_ADOPTION_COMMAND:
+                        principal = stable_principal_owner_binding(attest_current_principal())
+                        if actor != principal:
+                            raise StaleWriterError("posting profile adoption must preserve the serving OS principal")
+                        self._require_quiesced_participant_custody(connection, metadata, principal)
+                    result = native_profile.adopt_native_profile(connection, operation=operation,
                         source_metadata=metadata, command_id=command_id, actor=actor, created_at=created_at)
                     connection.execute("COMMIT")
                     return result
@@ -34629,30 +34659,7 @@ class WorkspaceStore:
                     if metadata["current_writer_epoch"] is not None:
                         lease = self._reissue_writer_lease_from_connection(connection, owner=owner)
                     else:
-                        if str(metadata["lifecycle"]) != "quiesced":
-                            raise StaleWriterError("participant runtime can claim only a cleanly quiesced Workspace")
-                        tail = _validated_writer_epoch_tail(connection, project_id=self.project_id)
-                        if tail is None or tail["lifecycle"] != "quiesced":
-                            raise StaleWriterError("participant runtime lacks a cleanly quiesced predecessor")
-                        custodian = tail
-                        if tail["owner"] == "workspace_schema.offline_migration":
-                            # The real additive migration has its own closed
-                            # writer, not a research principal. Authenticate
-                            # that exact current boundary before following its
-                            # immediate predecessor; a label is not custody.
-                            transition = _validated_schema_v13_root_transition(connection)
-                            if (transition["writer_epoch"] != tail["epoch"]
-                                    or transition["project_commit_no"] != metadata["current_project_commit"]
-                                    or transition["root_digest"] != metadata["current_root_digest"]
-                                    or transition["transition_digest"] != metadata["transition_head_digest"]
-                                    or transition["canonical_authority_digest"] != expected_canonical_authority_digest
-                                    or tail["predecessor_epoch"] != int(tail["epoch"]) - 1):
-                                raise StaleWriterError("participant runtime migration custody differs from its current cut")
-                            custodian = _validated_exact_writer(connection, project_id=self.project_id,
-                                epoch=int(tail["predecessor_epoch"]),
-                                error="participant runtime migration predecessor differs")
-                        if custodian["lifecycle"] != "quiesced" or custodian["owner"] != owner:
-                            raise StaleWriterError("participant runtime requires the same quiesced OS principal")
+                        self._require_quiesced_participant_custody(connection, metadata, owner)
                         cut = {"project_commit": int(metadata["current_project_commit"]),
                             "current_root_digest": str(metadata["current_root_digest"]),
                             "transition_head_digest": metadata["transition_head_digest"],
@@ -34684,6 +34691,30 @@ class WorkspaceStore:
                 self._observe_event(kind, {"project_id": self.project_id,
                     "writer_epoch": lease.epoch, "status": "active"})
         return result
+
+    def _require_quiesced_participant_custody(self, connection, metadata, owner):
+        """Require the principal that can claim the next participant writer."""
+        if str(metadata["lifecycle"]) != "quiesced":
+            raise StaleWriterError("participant runtime can claim only a cleanly quiesced Workspace")
+        tail = _validated_writer_epoch_tail(connection, project_id=self.project_id)
+        if tail is None or tail["lifecycle"] != "quiesced":
+            raise StaleWriterError("participant runtime lacks a cleanly quiesced predecessor")
+        custodian = tail
+        if tail["owner"] == "workspace_schema.offline_migration":
+            # Authenticate the additive migration before following its closed
+            # writer to the actual predecessor principal.
+            transition = _validated_schema_v13_root_transition(connection)
+            if (transition["writer_epoch"] != tail["epoch"]
+                    or transition["project_commit_no"] != metadata["current_project_commit"]
+                    or transition["root_digest"] != metadata["current_root_digest"]
+                    or transition["transition_digest"] != metadata["transition_head_digest"]
+                    or transition["canonical_authority_digest"] != metadata["canonical_authority_digest"]
+                    or tail["predecessor_epoch"] != int(tail["epoch"]) - 1):
+                raise StaleWriterError("participant runtime migration custody differs from its current cut")
+            custodian = _validated_exact_writer(connection, project_id=self.project_id,
+                epoch=int(tail["predecessor_epoch"]), error="participant runtime migration predecessor differs")
+        if custodian["lifecycle"] != "quiesced" or custodian["owner"] != owner:
+            raise StaleWriterError("participant runtime requires the same quiesced OS principal")
 
     def reissue_writer_lease(
         self,

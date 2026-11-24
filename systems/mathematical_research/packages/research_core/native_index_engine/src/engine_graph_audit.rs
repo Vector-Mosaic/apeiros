@@ -279,6 +279,9 @@ impl PageIo for ReadIo {
     }
 }
 
+#[path = "engine_graph_postings.rs"]
+mod postings;
+pub(super) fn posting_roles(manifest:&Manifest)->Result<Option<[(&'static str,&crate::posting_segments::Segments);3]>>{postings::roles(manifest)}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -326,6 +329,10 @@ impl Request {
                     && self.after.is_none()
                     && self.cursor == 0
             }
+            ("audit_graph_posting_roots", None) => self.role.is_none()&&self.root.is_none()&&self.id.is_none()
+                &&self.digest.is_none()&&self.table.is_none()&&self.after.is_none(),
+            ("audit_graph_posting_history", None) => matches!(self.role.as_deref(),Some("current"|"events"|"temporal"))&&self.root.is_none()
+                &&self.id.is_none()&&self.digest.is_none()&&self.table.is_none()&&self.cursor==0,
             ("audit_graph_inventory", None) => {
                 self.role.is_none()
                     && self.root.is_none()
@@ -483,11 +490,11 @@ fn root_summary(manifest: &Manifest) -> Result<Value> {
     } else {
         Value::Null
     };
-    Ok(
-        json!({"contract":CONTRACT,"descriptor":manifest.descriptor()?,
+    let mut result=json!({"contract":CONTRACT,"descriptor":manifest.descriptor()?,
         "next_page":manifest.next_page,"roots":refs,"domains":domains,"temporal":time,
-        "complete_graph":false,"source_relation":false}),
-    )
+        "complete_graph":false,"source_relation":false});
+    if let Some(info)=postings::summary(manifest)?{ result["posting_segments"]=info; }
+    Ok(result)
 }
 
 /// Rows and their edges are indivisible transport units; an insufficient byte
@@ -697,6 +704,9 @@ fn map_row(
             }
             json!({"type":"dictionary","role":role,"id":id,"digest":hex(&digest)})
         }
+        role if postings::is_role(role) => json!({"type":"posting_storage_row","role":role,
+            "key_hex":hex(key),"value_sha256":model::digest(raw),"value_bytes":raw.len(),
+            "mutation":postings::physical_mutation(io,manifest,role,key,raw)?}),
         _ => return Err("graph map role is unknown".into()),
     };
     Ok((row, refs))
@@ -705,11 +715,12 @@ fn map_row(
 fn map_node(io: &mut ReadIo, manifest: &Manifest, req: &Request) -> Result<Value> {
     let role = req.role.as_deref().unwrap();
     let expected = req.root.as_ref().unwrap();
-    let declared = roots(manifest)
-        .into_iter()
-        .find(|(r, _)| r == role)
-        .ok_or("graph map role is not declared by manifest")?
-        .1;
+    let declared = if postings::is_role(role){
+        postings::root(manifest,role)?.cloned()
+    }else{
+        roots(manifest).into_iter().find(|(r,_)|r==role)
+          .ok_or("graph map role is not declared by manifest")?.1
+    };
     let is_root = declared.as_ref() == Some(expected);
     let probe = pages::audit_probe(io, expected)?;
     let total = match &probe {
@@ -1325,6 +1336,8 @@ pub(super) fn read(
     let result = (|| {
         let result = match req.op.as_str() {
             "audit_graph_roots" => root_summary(manifest),
+            "audit_graph_posting_roots" => postings::root_page(manifest,&req),
+            "audit_graph_posting_history" => postings::history_page(&mut io,manifest,&req),
             "audit_graph_inventory" => inventory(view.db, manifest, &req),
             "audit_graph_node" => match req.kind.as_deref().unwrap() {
                 "map_page" => map_node(&mut io, manifest, &req),

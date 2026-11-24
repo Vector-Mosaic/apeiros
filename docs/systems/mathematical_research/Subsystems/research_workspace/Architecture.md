@@ -264,6 +264,59 @@ its runtime/adoption binding. Source, installed lifecycle and production evidenc
 remain separate; [focused qualification](Testing.md#compact-page-profile-adoption-qualification)
 owns the checks.
 
+### Authenticated posting changes at each scientific cut
+
+The `rhx-authenticated-posting-segments-v4` native writer keeps the existing
+current-membership, revision-event and historical membership maps as the
+starting point for subsequent changes. On an existing v3 Store, the adoption
+cut fixes their authenticated roots and the catalogues’ allocation boundaries.
+The first new scientific save can use that base immediately. On a fresh
+Store the corresponding starting point is the empty cut-zero index.
+
+For an existing schema13/root6 Mission, `WorkspaceStore.adopt_native_storage_profile`
+authenticates the expected project, cut, serving root, authority and original
+producer under the stopped Store's exclusive transition. The stable OS principal
+that owns the participant writer supplies its reissued lease or proves custody
+of the quiesced predecessor. Closing that writer and recording the eventless
+transition share one SQLite transaction. On startup the same principal claims
+the next participant writer. A cold operator resolves an interrupted response
+by reading the original command and resulting cut before deciding what to do.
+
+The installed `posting_segment_upgrade_read_write` binding identifies the
+original producer, the previously deployed v3 library, the candidate and
+the qualification for this transition. Historical v2, v3 and v4 roots retain
+their recorded formats. The candidate can start new v4 Missions and write an
+existing Mission once it serves an authenticated v4 root. After the adoption
+commits, recovery requires a reader and writer qualified for the new profile.
+
+A source can contribute thousands of search keys. The writer groups its sorted
+posting changes into runs. Each entry identifies its full key, scientific cut
+and replacement value or deletion. The current map checks the expected
+prior membership. A revision-event assignment uses the actual previous value
+and checks its canonical encoding. A temporal change verifies the prior
+selection and its exact owner and typed target. When an identity was first
+allocated after the frozen cut, the authenticated allocation boundary proves its
+absence from that cut. The Store’s existing transaction publishes the new native
+descriptor with the source, receipt and scientific revision. Independently
+submitted sources retain their individual commits.
+
+For an as-of query, the reader combines the frozen temporal map with the last
+change for each key at or before the requested cut. A deletion suppresses an
+older value, and a later insertion can restore it. Ordered lookup and pagination
+merge the base entries and visible changes in the existing canonical key order.
+Heads, source occurrences, text and position blocks, typed dictionaries and
+their references continue to use their original representations.
+
+As new runs arrive, each level merges a bounded portion of its input. The
+manifest binds the output already written, each unconsumed input suffix and
+its position. A cold reader can therefore serve the committed state while a merge
+is incomplete. Consumed pages become reclaimable within the same transaction.
+The retained graph verifier accounts for those physical roots and reconciles
+their individual key, cut and value changes with the ordered history. The
+independent scientific timeline verifier checks that selecting this history
+reproduces the original source selections, including intervals whose final
+head alone could conceal a withdrawal.
+
 ### Construction is a separate algorithm and operation
 
 The builder constructs from a complete immutable, authenticated live-Mission

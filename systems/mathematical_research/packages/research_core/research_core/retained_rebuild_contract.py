@@ -691,10 +691,13 @@ QUALIFICATION_NUMBERS = {
         "directives_consumed", "directives_total", "current_directive_digests_consumed", "current_directive_digests_total",
         "fence_offset", "fence_observed_bytes_total"),
 }
+POSTING_GRAPH_PHASES = ("posting_roots", "posting_history", "effective_current")
+
+
 QUALIFICATION_PHASES = {
     "derive": ("derive_relation", "derive_selections", "derive_spans", "normalize_expected", "observe", "semantic_complete"),
     "timeline": ("terms", "targets", "fragments", "normalize", "compare", "endpoint", "done"),
-    "graph": ("roots", "walk", "domains", "heads", "events", "root_intervals", "coverage", "targets",
+    "graph": ("roots", "walk", *POSTING_GRAPH_PHASES, "domains", "heads", "events", "root_intervals", "coverage", "targets",
               "inventory:pages", "inventory:blobs", "inventory:blob_refs", "complete"),
     "preservation": ("source", "target", "done"),
     "cas": ("directives", "expectations", "fence", "inventory", "hash", "closure", "complete"),
@@ -720,10 +723,11 @@ def validate_qualification(value: Any) -> dict[str, Any] | None:
         raise RebuildContractError("invalid qualification component")
     extra = ("last_object", "coverage") if component == "graph" else ("cell",) if component == "preservation" else ()
     width = ("max_source_key_bytes",) if component == "derive" and "max_source_key_bytes" in value else ()
-    row = _object(value, ("component", "phase") + QUALIFICATION_NUMBERS[component] + extra + width, "qualification context")
+    posting = ("posting_rows_checked", "posting_rows_total") if component == "graph" and value.get("phase") in POSTING_GRAPH_PHASES else ()
+    row = _object(value, ("component", "phase") + QUALIFICATION_NUMBERS[component] + extra + width + posting, "qualification context")
     if row["phase"] is not None and row["phase"] not in QUALIFICATION_PHASES[component]:
         raise RebuildContractError("invalid qualification component phase")
-    for key in QUALIFICATION_NUMBERS[component] + width:
+    for key in QUALIFICATION_NUMBERS[component] + width + posting:
         if row[key] is not None:
             _natural(row[key], key)
     pairs = {
@@ -745,6 +749,10 @@ def validate_qualification(value: Any) -> dict[str, Any] | None:
             ("inventory_records_consumed", "inventory_records_total"), ("directives_consumed", "directives_total"),
             ("current_directive_digests_consumed", "current_directive_digests_total"), ("fence_offset", "fence_observed_bytes_total")),
     }[component]
+    if posting:
+        pairs += (posting,)
+        if any(row[key] is None for key in posting):
+            raise RebuildContractError("posting graph phase requires its authenticated local extent")
     if any(row[done] is not None and row[total] is not None and row[done] > row[total] for done, total in pairs):
         raise RebuildContractError("qualification work exceeds its local extent")
     if component == "graph" and row["objects_discovered"] is not None and row["objects_checked"] is not None:
@@ -800,6 +808,8 @@ def project_qualification(component: str, value: Mapping[str, Any]) -> dict[str,
         # selection pass. Neither is a final extent before that pass closes.
         row["spans"] = row["span_rows_total"] = row["span_rows_upper_bound"] = None
     if component == "graph":
+        if phase in POSTING_GRAPH_PHASES:
+            row.update(posting_rows_checked=value.get("posting_rows_checked"), posting_rows_total=value.get("posting_rows_total"))
         row["objects_discovered"] = value.get("objects")
         discovered, checked = row["objects_discovered"], row["objects_checked"]
         row["discovered_pending"] = discovered - checked if type(discovered) is int and type(checked) is int else None
@@ -837,6 +847,8 @@ def qualification_advanced(before: Any, after: Any) -> bool:
     if any(type(before[name]) is int and type(after[name]) is int and after[name] > before[name]
            for name in _QUALIFICATION_ADVANCEMENT[component]):
         return True
+    if component == "graph" and after["phase"] in POSTING_GRAPH_PHASES:
+        return after["posting_rows_checked"] > before["posting_rows_checked"]
     if component == "graph" and type(after["objects_checked"]) is int and after["objects_checked"] == before["objects_checked"]:
         prior, current = before["last_object"], after["last_object"]
         return (prior is not None and current is not None and type(prior["checked_rows"]) is int

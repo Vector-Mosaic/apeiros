@@ -464,6 +464,23 @@ WorkspacePaths owner, not by rewriting that body. This representation does not
 alter BackupSet transport or grant disposal of the last useful resulting-format
 recovery.
 
+### Posting-segment serving-profile adoption
+
+`native_posting_segment_profile_adoption` records the transition from a v3
+serving root to `rhx-authenticated-posting-segments-v4` in one eventless
+schema13/root6 cut. Its authenticated body binds the exact predecessor
+descriptor, source cut, original introduction witness, two profile digests,
+qualification and closed writer identity. If the Store previously adopted v3
+from v2, its earlier adoption body and journal keep their own identity. A Store
+commissioned directly in a format begins with its corresponding introduction.
+To validate a read, Core follows each recorded transition in order and checks
+the format authorized at the requested cut.
+
+The v4 Manifest commits the frozen posting roots and the changes selected by
+cut. A search cursor continues from the ordering and mathematical sources visible
+at its bound revision, including across the adoption cut. Physical roots for
+ongoing merges belong to the retained graph and participate in reclamation.
+
 ### Private migration-seed artifact
 
 A retained migration seed is an independently copied staging derivative, not

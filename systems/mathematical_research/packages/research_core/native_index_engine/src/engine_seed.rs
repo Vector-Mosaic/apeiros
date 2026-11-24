@@ -74,6 +74,9 @@ fn successor<I: pages::PageIo + ?Sized>(
     {
         return Err(fail("request is not the original generation-one eventless introduction"));
     }
+    if original.ordinary_posting_segments.is_some() || original.temporal.as_ref().is_some_and(|state| state.posting_segments.is_some()) {
+        return Err(fail("seed normalization requires an original unsegmented construction"));
+    }
     let temporal = original.temporal.as_ref().ok_or_else(|| fail("temporal state is absent"))?;
     let tree = &temporal.tree;
     if temporal.project_id != request.project_id || tree.latest_cut != request.introduction_cut

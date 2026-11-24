@@ -17,7 +17,7 @@ def initialize(connection, *, project_id, canonical_authority_digest, owner_comm
     """Called inside the empty scientific schema transaction before commit zero exists."""
     from . import workspace_store as store
     bridge = native.bridge_for(connection)
-    if (not connection.in_transaction or bridge.format_id != native.FORMAT_ID
+    if (not connection.in_transaction or bridge.format_id not in (native.PREDECESSOR_FORMAT_ID, native.POSTING_SEGMENT_FORMAT_ID)
             or bridge.reader_admission is not None or bridge.writer_admission is not None
             or profile.has_profile(connection)
             or connection.execute("SELECT 1 FROM workspace_metadata LIMIT 1").fetchone()
@@ -40,7 +40,7 @@ def initialize(connection, *, project_id, canonical_authority_digest, owner_comm
     contract = profile.contract_value(profile.physical_contract(connection))
     from .workspace_paths import attest_current_principal, stable_principal_owner_binding
     owner_principal = stable_principal_owner_binding(attest_current_principal()) if owner_command_id is not None else None
-    value = dict(contract_version=4, profile=profile.TAG, format_id=native.FORMAT_ID,
+    value = dict(contract_version=4, profile=profile.TAG, format_id=bridge.format_id,
         native_sha256=bridge.library_sha256, project_id=project_id, source_project_commit=-1,
         target_schema_contract=contract, initial_index_descriptor=descriptor,
         canonical_authority_digest=canonical_authority_digest, owner_command_id=owner_command_id,
@@ -68,7 +68,7 @@ def read_origin(connection, *, schema_contract=None):
 def verify_witness(connection, value, row, payload, bridge):
     from . import workspace_store as store
     if (value.keys() != _FIELDS or payload.text != row["witness_json"] or payload.sha256 != row["witness_sha256"]
-            or value["profile"] != profile.TAG or value["format_id"] != native.FORMAT_ID
+            or value["profile"] != profile.TAG or value["format_id"] not in (native.PREDECESSOR_FORMAT_ID, native.POSTING_SEGMENT_FORMAT_ID)
             or type(value["source_project_commit"]) is not int or value["source_project_commit"] != -1
             or any(not profile._is_digest(value[k]) for k in ("native_sha256", "canonical_authority_digest"))
             or not all(type(value[k]) is str and value[k] for k in ("project_id", "actor", "created_at"))

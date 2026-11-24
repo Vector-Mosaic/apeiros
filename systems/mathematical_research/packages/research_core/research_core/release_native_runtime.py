@@ -5,7 +5,8 @@ and the sealed library in the existing authenticated built product. This owner
 does not infer compatibility or issue a Store/Mission writer grant. A v2 release
 can explicitly declare qualified format-compatible execution while preserving
 the database's original producer. V3 explicitly declares a qualified legacy
-reader/current writer pair; it does not implicitly adopt a database. It gives genuine
+reader/current writer pair. V4 qualifies historical v2/v3 reads and creation
+of v4 postings following an explicit v3 adoption. The release gives genuine
 Core CLI children the same explicit library binding even when their caller
 correctly clears the process environment.
 """
@@ -25,6 +26,7 @@ from . import native_store
 SCHEMA = "research_core.release_native_runtime.v1"
 COMPATIBLE_SCHEMA = "research_core.release_native_runtime.v2"
 PROFILE_UPGRADE_SCHEMA = "research_core.release_native_runtime.v3"
+POSTING_SEGMENT_SCHEMA = "research_core.release_native_runtime.v4"
 BINDING_NAME = ".vector-mosaic-rh-native-runtime.json"
 LIBRARY_NAME = "native/librh_index_engine_prototype.so"
 _FIELDS = {"schema", "release_sha", "library", "library_sha256", "qualification_sha256"}
@@ -69,10 +71,14 @@ def _read_binding(root: Path):
     finally:
         os.close(descriptor)
     value = loads_strict_json_object(bytes(raw))
-    compatible = value.get("schema") in (COMPATIBLE_SCHEMA, PROFILE_UPGRADE_SCHEMA)
+    capabilities = {COMPATIBLE_SCHEMA: native_store.InstalledRuntimeCompatibility,
+        PROFILE_UPGRADE_SCHEMA: native_store.InstalledRuntimeProfileUpgrade,
+        POSTING_SEGMENT_SCHEMA: native_store.InstalledPostingSegmentUpgrade}
+    schema = value.get("schema")
+    compatible = isinstance(schema, str) and schema in capabilities
     if (canonical_json_bytes(value) != bytes(raw)
             or set(value) != (_FIELDS | {"compatibility"} if compatible else _FIELDS)
-            or value["schema"] not in (SCHEMA, COMPATIBLE_SCHEMA, PROFILE_UPGRADE_SCHEMA)
+            or (not compatible and schema != SCHEMA)
             or value["release_sha"] != root.name
             or value["library"] != LIBRARY_NAME
             or any(type(value[key]) is not str or re.fullmatch(r"[0-9a-f]{64}", value[key]) is None
@@ -83,10 +89,10 @@ def _read_binding(root: Path):
     native_store.admitted_library(binding=(str(library), value["library_sha256"]))
     compatibility = (native_store.validate_installed_compatibility(value["compatibility"],
         runtime_native_sha256=value["library_sha256"]) if compatible else None)
-    if compatible and type(compatibility) is not (
-            native_store.InstalledRuntimeProfileUpgrade if value["schema"] == PROFILE_UPGRADE_SCHEMA
-            else native_store.InstalledRuntimeCompatibility):
+    if compatible and type(compatibility) is not capabilities[schema]:
         raise ValueError("native runtime release schema and compatibility mode differ")
+    if schema == POSTING_SEGMENT_SCHEMA and compatibility.qualification_sha256 != value["qualification_sha256"]:
+        raise ValueError("native posting segment runtime and compatibility qualification differ")
     return (str(library), value["library_sha256"]), compatibility
 
 

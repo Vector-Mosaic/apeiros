@@ -11,6 +11,8 @@ use pages::PageIo;
 use sha2::{Digest, Sha256};
 #[path = "engine_temporal_audit.rs"]
 mod audit_work;
+#[path = "engine_temporal_segments.rs"]
+mod segment;
 #[path = "engine_temporal_scratch.rs"]
 pub(super) mod scratch;
 
@@ -28,7 +30,29 @@ pub(super) struct TemporalState {
     pub(super) targets: Option<pages::Root>,
     pub(super) next_term: u64,
     pub(super) compact: CompactState,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub(super) posting_segments: Option<segment::PostingHistory>,
 }
+/// Called only after authenticating the v3 predecessor and its eventless
+/// successor horizon in the same stopped-Store transition.
+pub(super) fn bind_posting_base(state:&mut TemporalState, previous:u64, successor:u64)->Result<()> {
+    if previous.checked_add(1)!=Some(successor){return Err("posting segment adoption cut differs".into())}
+    segment::bind(state, previous, successor)
+}
+pub(super) fn bind_fresh_posting_base(state:&mut TemporalState)->Result<()> {
+    if state.tree.latest_cut!=0 || state.next_term!=1 || state.compact.owners.next_id!=1
+      || state.terms.is_some() || state.owner_keys.is_some() || state.targets.is_some(){
+        return Err("fresh posting segment base contains existing identities or history".into())
+    }
+    segment::bind(state,0,0)
+}
+/// Bind a verified complete compact construction at its materialized endpoint.
+pub(super) fn bind_rebuilt_postings(manifest: &mut Manifest, cut: u64) -> Result<()> {
+    let state = manifest.temporal.as_mut().ok_or("completed reconstruction lacks its temporal history")?;
+    segment::bind(state, cut, cut)?;
+    engine_posting_segments::bind_fresh_ordinary(manifest, cut)
+}
+
 impl TemporalState {
     pub(super) fn from_bulk(
         project_id: String,
@@ -47,6 +71,7 @@ impl TemporalState {
             targets,
             next_term,
             compact,
+            posting_segments:None,
         };
         state.check()?;
         Ok(state)
@@ -56,6 +81,7 @@ impl TemporalState {
     }
     pub(super) fn check(&self) -> Result<()> {
         self.compact.check()?;
+        if let Some(history)=&self.posting_segments{history.check(self)?;}
         if self.project_id.is_empty()
             || self.next_term == 0
             || self.tree.latest_cut > i64::MAX as u64
@@ -118,6 +144,7 @@ fn create_empty_temporal<'a>(
         targets: None,
         next_term: 1,
         compact,
+        posting_segments:None,
     };
     Ok((view, state))
 }
@@ -406,21 +433,10 @@ fn get(
     term_id: u64,
     owner: &[u8],
 ) -> Result<Option<temporal::Row>> {
-    let (row, loads) = temporal::get_at(
-        &mut KeyView {
-            view,
-            keys: &mut state.owner_keys,
-            compact: &mut state.compact,
-            cache: ReadCache::default(),
-            terms: state.terms.as_ref(),
-            targets: state.targets.as_ref(),
-        },
-        &state.tree,
-        cut,
-        term_id,
-        owner,
-    )?;
-    view.count("temporal_body_loads", loads);
+    let mut io=KeyView{view,keys:&mut state.owner_keys,compact:&mut state.compact,cache:ReadCache::default(),terms:state.terms.as_ref(),targets:state.targets.as_ref()};
+    let mut reader=segment::Reader::new(&mut io,&state.tree,state.posting_segments.as_ref(),cut)?;
+    let row=reader.get(term_id,owner)?;let loads=reader.finish()?;drop(io);
+    view.count("temporal_body_loads",loads);
     Ok(row)
 }
 fn seek(
@@ -431,22 +447,10 @@ fn seek(
     owner: Option<&[u8]>,
     strict: bool,
 ) -> Result<Option<temporal::Row>> {
-    let (row, loads) = temporal::seek_at(
-        &mut KeyView {
-            view,
-            keys: &mut state.owner_keys,
-            compact: &mut state.compact,
-            cache: ReadCache::default(),
-            terms: state.terms.as_ref(),
-            targets: state.targets.as_ref(),
-        },
-        &state.tree,
-        cut,
-        term_id,
-        owner,
-        strict,
-    )?;
-    view.count("temporal_body_loads", loads);
+    let mut io=KeyView{view,keys:&mut state.owner_keys,compact:&mut state.compact,cache:ReadCache::default(),terms:state.terms.as_ref(),targets:state.targets.as_ref()};
+    let mut reader=segment::Reader::new(&mut io,&state.tree,state.posting_segments.as_ref(),cut)?;
+    let row=reader.seek(term_id,owner,strict)?;let loads=reader.finish()?;drop(io);
+    view.count("temporal_body_loads",loads);
     Ok(row)
 }
 /// Small-call compatibility wrapper; the serving path streams owner transitions.
@@ -482,6 +486,12 @@ fn apply_planned(
 ) -> Result<()> {
     let prepared = pending.seal(view, state)?;
     let mut cursor = prepared.cursor()?;
+    if let Some(mut history)=state.posting_segments.take(){
+        let changed=segment::write(view,state,&mut history,cut,cursor);
+        state.posting_segments=Some(history);
+        changed?;
+        return prepared.close();
+    }
     state.tree = temporal::apply_stream(
         &mut KeyView {
             view,
@@ -577,10 +587,13 @@ impl State {
         self.begin_stage(db, None)?;
         let result = (|| {
             let stage = self.stage.as_mut().ok_or("native genesis stage absent")?;
-            let (view, state) = create_empty_temporal(db, &mut stage.next_page, &mut self.metrics, project_id)?;
+            let (view, mut state) = create_empty_temporal(db, &mut stage.next_page, &mut self.metrics, project_id)?;
             drop(view);
+            let segmented=stage.manifest.profile==self.profile;
+            if segmented{bind_fresh_posting_base(&mut state)?}
             stage.manifest.next_page = stage.next_page;
             stage.manifest.temporal = Some(state);
+            if segmented{engine_posting_segments::bind_fresh_ordinary(&mut stage.manifest,0)?;}
             serde_json::to_value(stage.manifest.descriptor()?).map_err(|e| e.to_string())
         })();
         if result.is_err() {
@@ -742,6 +755,9 @@ impl State {
             close_legacy_save_scratch(view.db)?;
             drop(view);
             stage.manifest.temporal = Some(state);
+            if stage.manifest.profile == self.profile {
+                bind_rebuilt_postings(&mut stage.manifest, spec.target_cut)?;
+            }
             stage.manifest.next_page = stage.next_page;
             stage.temporal_import = None;
             serde_json::to_value(stage.manifest.descriptor()?).map_err(|e| e.to_string())
@@ -869,7 +885,7 @@ pub(super) fn selected_occurrence(
     Ok(binding)
 }
 fn intersection<I: OwnerKeyIo + ?Sized>(
-    reader: &mut temporal::ReadSession<'_, I>,
+    reader: &mut segment::Reader<'_, I>,
     terms: &[u64],
     lower: Option<Vec<u8>>,
     strict: bool,
@@ -1126,7 +1142,7 @@ pub(super) fn read_at_cut(
         terms: state.terms.as_ref(),
         targets: state.targets.as_ref(),
     };
-    let mut reader = temporal::ReadSession::new(&mut key_view, &state.tree, cut)?;
+    let mut reader = segment::Reader::new(&mut key_view, &state.tree, state.posting_segments.as_ref(), cut)?;
     while result.len() <= limit {
         let owner_key = if lexical {
             intersection(&mut reader, &terms, lower.clone(), strict)?
@@ -1207,6 +1223,11 @@ pub(super) fn audit_export(
         .ok_or("native descriptor has no temporal history")?;
     let limit = read_limit(request)?;
     if request["op"] == "audit_temporal_fragments" {
+        if let (Some(history), Some(cursor)) = (&state.posting_segments, request["after"].as_array()) {
+            if cursor.first().and_then(Value::as_str) == Some("posting_segments") {
+                return audit_work::export_postings(view, manifest, &state, history, cursor, limit);
+            }
+        }
         let after = match request.get("after") {
             None | Some(Value::Null) => None,
             Some(value) => {
@@ -1234,6 +1255,9 @@ pub(super) fn audit_export(
             after,
             limit,
         )?;
+        if let Some(history) = &state.posting_segments {
+            return audit_work::finish_base_page(view, manifest, &state, history, rows, next, limit);
+        }
         let items=rows.into_iter().map(|row|Ok(json!({"page_id":row.page_id,"term":row.term,"owner":model::decode_key(&row.owner)?,"born":row.born,"end":if row.end==temporal::OPEN_END{Value::Null}else{json!(row.end)},"value":hex(&row.value)}))).collect::<Result<Vec<_>>>()?;
         return Ok(json!({"items":items,"next_after":next,"has_more":next.is_some()}));
     }

@@ -45,12 +45,14 @@ def configured_profile_digest(connection, format_id: str) -> str:
 
 def configured_bridge_profile_digest(bridge, format_id: str) -> str:
     """Metadata-only dispatch shared by retained target and isolated graph readers."""
-    from .native_store import FORMAT_ID, LEGACY_FORMAT_ID
+    from .native_store import LEGACY_FORMAT_ID, PREDECESSOR_FORMAT_ID, POSTING_SEGMENT_FORMAT_ID
 
-    if format_id == bridge.format_id and format_id in (LEGACY_FORMAT_ID, FORMAT_ID):
+    if format_id == bridge.format_id and format_id in (LEGACY_FORMAT_ID, PREDECESSOR_FORMAT_ID, POSTING_SEGMENT_FORMAT_ID):
         return bridge.profile_digest
-    if format_id == LEGACY_FORMAT_ID and bridge.format_id == FORMAT_ID:
+    if format_id == LEGACY_FORMAT_ID and bridge.format_id in (PREDECESSOR_FORMAT_ID, POSTING_SEGMENT_FORMAT_ID):
         return bridge.legacy_profile_digest
+    if format_id == PREDECESSOR_FORMAT_ID and bridge.format_id == POSTING_SEGMENT_FORMAT_ID:
+        return bridge.predecessor_profile_digest
     raise RebuildContractError("retained format differs from configured native profiles")
 
 

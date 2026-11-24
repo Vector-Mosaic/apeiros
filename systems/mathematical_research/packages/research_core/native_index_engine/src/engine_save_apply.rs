@@ -1087,7 +1087,7 @@ impl SaveApply {
             // All owner deltas now exist. Publish this one final role root
             // before any later phase can depend on its staged current view.
             let changes = ChangeMap::open(view.db, CURRENT.to_vec())?;
-            view.map_edit_spilled(manifest, "current", &changes)?;
+            view.map_edit_spilled(manifest, "current", &changes, self.cut)?;
             self.change_phase(Phase::Events);
             return Ok(());
         };
@@ -1123,7 +1123,7 @@ impl SaveApply {
     fn events(&mut self, view: &mut View<'_>, manifest: &mut Manifest) -> Result<()> {
         let Some(key) = active_key(self, view, TARGETS)? else {
             let assignments = AssignmentMap::open(view.db, EVENTS.to_vec())?;
-            view.map_assign_spilled(manifest, "events", &assignments)?;
+            view.map_assign_spilled(manifest, "events", &assignments, self.cut)?;
             self.change_phase(Phase::Ordinary);
             return Ok(());
         };
@@ -1166,7 +1166,7 @@ impl SaveApply {
     }
     fn ordinary(&mut self, view: &mut View<'_>, manifest: &mut Manifest) -> Result<()> {
         let changes = ChangeMap::open(view.db, ORDINARY.to_vec())?;
-        view.map_edit_spilled(manifest, "ordinary", &changes)?;
+        view.map_edit_spilled(manifest, "ordinary", &changes, self.cut)?;
         self.change_phase(Phase::Temporal);
         Ok(())
     }

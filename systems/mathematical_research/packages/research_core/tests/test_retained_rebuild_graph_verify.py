@@ -22,6 +22,9 @@ PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
+from research_core.native_store import FORMAT_ID, POSTING_SEGMENT_FORMAT_ID  # noqa: E402
+from research_core.retained_rebuild_contract import project_qualification, qualification_advanced  # noqa: E402
+from research_core.retained_rebuild_qualification import RetainedQualification  # noqa: E402
 from research_core.retained_rebuild_graph_verify import (  # noqa: E402
     GraphVerificationError,
     RetainedGraphVerifier,
@@ -178,6 +181,22 @@ class FakeGraphIndex:
             result = envelope(descriptor=self.descriptor, next_page=100, roots=self.roots,
                               domains=[{"role": role, "count": self.domains[role]} for role in ROLES],
                               temporal=self.temporal)
+            if hasattr(self, "posting_roots"):
+                result["posting_segments"] = {"contract": 1, "base_cut": 2, "root_count": len(self.posting_roots)}
+        elif request["op"] == "audit_graph_posting_roots":
+            start = request["cursor"]
+            rows = self.posting_roots[start:start + limit]
+            end = start + len(rows)
+            done = end == len(self.posting_roots)
+            result = envelope(rows=rows, done=done, next_cursor=None if done else end, total=len(self.posting_roots))
+        elif request["op"] == "audit_graph_posting_history":
+            changes = self.posting_history[request["role"]]
+            cursors = [[row["key"], row["cut"]] for row in changes]
+            start = 0 if request["after"] is None else cursors.index(request["after"]) + 1
+            rows = changes[start:start + limit]
+            end = start + len(rows)
+            done = end == len(changes)
+            result = envelope(rows=rows, done=done, next_after=None if done else cursors[end - 1])
         elif request["op"] == "audit_graph_node":
             kind = request["kind"]
             identity = request["root"]["id"] if kind == "map_page" else request["digest"] if kind == "blob" else request["id"]
@@ -296,6 +315,39 @@ def content_tree_graph():
     return index.finish_inventory()
 
 
+def posting_graph():
+    index = source_graph()
+    index.binding = {"format_id": POSTING_SEGMENT_FORMAT_ID}
+    old_key = IDENTITY[:4] + ["content", "old", "a"]
+    new_key = IDENTITY[:4] + ["title", "new", "a"]
+    index.map_page("current", 20, [(b"k", {"type": "map_row", "role": "current",
+                   "key": old_key.copy(), "value": True}, [])])
+    index.map_page("events", 21, [(b"e", {"type": "map_row", "role": "events",
+                   "key": old_key + [1], "value": True}, [])])
+    index.temporal_page(50, [epoch(0, 6, 0)])
+    target = index.nodes[("map_page", 15)][1][0][0]["digest"]
+    index.posting_history = {
+        "current": [{"key": old_key, "cut": 3, "value": None}, {"key": new_key, "cut": 3, "value": True}],
+        "events": [{"key": old_key + [1], "cut": 3, "value": None},
+                   {"key": new_key + [1], "cut": 3, "value": True},
+                   {"key": new_key + [2], "cut": 4, "value": False}],
+        "temporal": [{"key": [1, "a"], "cut": 3, "value": target},
+                     {"key": [1, "a"], "cut": 5, "value": None}],
+    }
+    index.posting_roots = []
+    for n, (domain, changes) in enumerate(index.posting_history.items()):
+        role = f"posting_{domain}_0"
+        records = []
+        for i, change in enumerate(changes, 1):
+            physical = bytes([i])
+            records.append((physical, {"type": "posting_storage_row", "role": role,
+                "key_hex": physical.hex(), "value_sha256": opaque_digest(f"{role}-{i}"), "value_bytes": 12,
+                "mutation": change}, []))
+        root = index.map_page(role, 30 + n, records, manifest=False)
+        index.posting_roots.append({"kind": "map_page", "role": role, "root": root})
+    return index.finish_inventory()
+
+
 class RetainedGraphVerifierTests(unittest.TestCase):
     def database(self, binding=BINDING, path=":memory:"):
         db = sqlite3.connect(path)
@@ -333,6 +385,119 @@ class RetainedGraphVerifierTests(unittest.TestCase):
         calls = len(index.requests)
         self.assertEqual(verifier.step(index), result)
         self.assertEqual(len(index.requests), calls)
+
+    def test_posting_tree_resume_and_apply_tombstones_to_final_membership(self):
+        index = posting_graph()
+        last = None
+        expected_extents = {"posting_roots": 3, "posting_history": 7, "effective_current": 1}
+        seen = set()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "check.sqlite3"
+            for _ in range(1000):
+                with sqlite3.connect(path) as db:
+                    db.execute("BEGIN")
+                    verifier = RetainedGraphVerifier(db, BINDING)
+                    result = verifier.step(index, max_units=1, limit=1, byte_limit=8192)
+                    projected = project_qualification("graph", result)
+                    if result["phase"] in expected_extents:
+                        phase, work = RetainedQualification._work("graph", result)
+                        seen.add(phase)
+                        self.assertEqual((work["completed_units"], work["total_units"], work["unit"]),
+                                         (projected["posting_rows_checked"], expected_extents[phase], "checked_graph_rows"))
+                        self.assertLessEqual(projected["posting_rows_checked"], projected["posting_rows_total"])
+                        if last and last["phase"] == phase and work["completed_units"] > last["posting_rows_checked"]:
+                            self.assertTrue(qualification_advanced(last, projected))
+                    last = projected
+                    if result["complete_graph"]:
+                        self.assertEqual(seen, set(expected_extents))
+                        self.assertEqual(result["domains_checked"], 18)
+                        self.assertEqual(result["posting_history_checked"], 7)
+                        self.assertEqual(result["events_checked"], 2)
+                        self.assertEqual(result["domain_totals"]["events"], 2)
+                        self.assertEqual(result["effective_current_checked"], 1)
+                        self.assertEqual(db.execute("SELECT used FROM rgv_target").fetchone()[0], 1)
+                        break
+            else:
+                self.fail("retained bounded graph did not finish across process-style reopen")
+        self.assertTrue(all(q["limit"] == 1 for q in index.requests))
+        self.assertEqual(len([q for q in index.requests if q["op"] == "audit_graph_posting_roots"]), 3)
+        self.assertEqual(len([q for q in index.requests if q["op"] == "audit_graph_posting_history"]), 7)
+
+    def test_posting_roots_reject_aliased_repeated_unbound_undercounted_or_malformed_graphs(self):
+        for case, message in (("alias", "aliased"), ("ordinal", "ordinal"), ("under", "allocator|extent|cardinality|orphan"),
+                ("foreign", "sealed artifact"), ("omitted", "sealed artifact"), ("leaf", "posting storage"),
+                ("cursor", "continuation")):
+            with self.subTest(case=case):
+                index = posting_graph()
+                if case == "foreign":
+                    index.binding["format_id"] = FORMAT_ID
+                def change(request, result):
+                    op = request["op"]
+                    if op == "audit_graph_roots" and case == "omitted":
+                        del result["posting_segments"]
+                    if op == "audit_graph_roots" and case == "under":
+                        result["posting_segments"]["root_count"] -= 1
+                    if op == "audit_graph_posting_roots" and request["cursor"] == 0:
+                        if case == "alias":
+                            result["rows"][0]["root"]["id"] = 1
+                        if case == "ordinal":
+                            result["rows"][0]["role"] = "posting_current_1"
+                        if case == "cursor":
+                            result["next_cursor"] += 1
+                    if op == "audit_graph_node" and request.get("role") == "posting_current_0" and case == "leaf":
+                        result["rows"][0]["key_hex"] = "fX"
+                index.rewrite_response = change
+                self.rejects(index, message)
+
+    def test_posting_history_rejects_false_membership_unbound_targets_and_bad_ranges(self):
+        for case, message in (("range", "sealed range"), ("duplicate", "repeats or reorders|repeats an immutable"),
+                ("no_prior", "no predecessor"), ("bad_owner", "no selected owner"), ("target", "absent target"),
+                ("owner", "crosses scope"), ("event", "presence events"), ("cursor", "continuation"),
+                ("ineligible", "not presence")):
+            with self.subTest(case=case):
+                index = posting_graph()
+                current, events, temporal = (index.posting_history[r] for r in ("current", "events", "temporal"))
+                if case == "range":
+                    current[0]["cut"] = 2
+                elif case == "duplicate":
+                    current[1]["key"] = current[0]["key"]
+                elif case == "no_prior":
+                    current[0]["key"][-1] = "ghost"
+                elif case == "bad_owner":
+                    current[1]["key"][-1] = "ghost"
+                elif case == "event":
+                    events[-1]["value"] = True
+                elif case == "target":
+                    temporal[0]["value"] = "ef" * 32
+                elif case == "owner":
+                    temporal[0]["key"][1] = "b"
+                elif case == "ineligible":
+                    current[1]["value"] = False
+                elif case == "cursor":
+                    def corrupt(request, result):
+                        if request["op"] == "audit_graph_posting_history" and not result["done"]:
+                            result["next_after"] = None
+                    index.rewrite_response = corrupt
+                self.rejects(index, message)
+
+    def test_posting_physical_and_logical_changes_bind_every_key_cut_and_value(self):
+        for case in ("omitted", "extra", "swapped", "metadata_only"):
+            with self.subTest(case=case):
+                index = posting_graph()
+                if case == "omitted":
+                    index.posting_history["temporal"].pop()
+                    self.rejects(index, "omits an authenticated physical mutation")
+                elif case == "extra":
+                    index.posting_history["temporal"].append({"key": [1, "a"], "cut": 5, "value": None})
+                    self.rejects(index, "repeats or reorders")
+                elif case == "swapped":
+                    index.posting_history["temporal"][0] = {"key": [1, "a"], "cut": 3, "value": "ef" * 32}
+                    self.rejects(index, "matching physical mutation")
+                else:
+                    # A physical auxiliary/consumed slot can only be omitted
+                    # when the independent logical stream has no such mutation.
+                    index.nodes[("map_page", 32)][1][1][0]["mutation"] = None
+                    self.rejects(index, "matching physical mutation")
 
     def test_temporal_disabled_or_missing_domain_is_not_complete_graph(self):
         for modification in ("no_temporal", "five_domains", "missing_root"):

@@ -24,16 +24,21 @@ from .operation_timing import operation_timing_stage
 from .research_model import deep_thaw
 
 LEGACY_FORMAT_ID = "rhx-temporal-compact-v2"
-FORMAT_ID = "rhx-temporal-frontcoded-v3"
+PREDECESSOR_FORMAT_ID = "rhx-temporal-frontcoded-v3"
+# The existing extraction and recovery contracts name this exact v3 encoding.
+FORMAT_ID = PREDECESSOR_FORMAT_ID
+POSTING_SEGMENT_FORMAT_ID = "rhx-authenticated-posting-segments-v4"
 DESCRIPTOR_TAG = "rhx-index-v1"
 READER_ADMISSION_SCHEMA = "research_core.native_reader_admission.v1"
 PROFILE_READER_ADMISSION_SCHEMA = "research_core.native_reader_admission.v2"
+SEGMENT_READER_ADMISSION_SCHEMA = "research_core.native_reader_admission.v3"
 _READER_ADMISSION_FIELDS = frozenset({
     "schema", "mode", "producer_native_sha256", "reader_native_sha256", "format_id",
     "projection_digest", "projection_profile_digest", "qualification_sha256",
 })
 WRITER_ADMISSION_SCHEMA = "research_core.native_writer_admission.v1"
 PROFILE_WRITER_ADMISSION_SCHEMA = "research_core.native_writer_admission.v2"
+SEGMENT_WRITER_ADMISSION_SCHEMA = "research_core.native_writer_admission.v3"
 _WRITER_ADMISSION_FIELDS = frozenset({
     "schema", "mode", "producer_native_sha256", "writer_native_sha256", "format_id",
     "projection_digest", "projection_profile_digest", "qualification_sha256", "target",
@@ -44,11 +49,14 @@ _WRITER_TARGET_FIELDS = frozenset({
 })
 INSTALLED_COMPATIBILITY_MODE = "format_compatible_read_write"
 INSTALLED_PROFILE_UPGRADE_MODE = "profile_upgrade_read_write"
+INSTALLED_SEGMENT_UPGRADE_MODE = "posting_segment_upgrade_read_write"
 _INSTALLED_COMPATIBILITY_FIELDS = frozenset({
     "mode", "producer_native_sha256", "format_id", "projection_digest",
     "projection_profile_digest", "qualification_sha256",
 })
 _PROFILE_UPGRADE_FIELDS = frozenset({"legacy_format_id", "legacy_projection_profile_digest"})
+_PREDECESSOR_FIELDS = frozenset({"predecessor_format_id", "predecessor_projection_profile_digest"})
+_SEGMENT_ADMISSION_FIELDS = _PROFILE_UPGRADE_FIELDS | _PREDECESSOR_FIELDS | {"predecessor_native_sha256"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +79,29 @@ class InstalledRuntimeProfileUpgrade(InstalledRuntimeCompatibility):
     legacy_projection_profile_digest: str
 
 
+@dataclass(frozen=True, slots=True)
+class InstalledPostingSegmentUpgrade(InstalledRuntimeProfileUpgrade):
+    predecessor_format_id: str
+    predecessor_projection_profile_digest: str
+    predecessor_native_sha256: str
+
+
+_INSTALLED_DECLARATIONS = {
+    INSTALLED_COMPATIBILITY_MODE: (LEGACY_FORMAT_ID, frozenset(), InstalledRuntimeCompatibility),
+    INSTALLED_PROFILE_UPGRADE_MODE: (PREDECESSOR_FORMAT_ID, _PROFILE_UPGRADE_FIELDS, InstalledRuntimeProfileUpgrade),
+    INSTALLED_SEGMENT_UPGRADE_MODE: (POSTING_SEGMENT_FORMAT_ID, _SEGMENT_ADMISSION_FIELDS, InstalledPostingSegmentUpgrade),
+}
+_WRITER_DECLARATIONS = {
+    WRITER_ADMISSION_SCHEMA: ("derivative_read_write", LEGACY_FORMAT_ID, frozenset()),
+    PROFILE_WRITER_ADMISSION_SCHEMA: ("profile_upgrade_derivative_read_write", PREDECESSOR_FORMAT_ID, _PROFILE_UPGRADE_FIELDS),
+    SEGMENT_WRITER_ADMISSION_SCHEMA: ("posting_segment_derivative_read_write", POSTING_SEGMENT_FORMAT_ID, _SEGMENT_ADMISSION_FIELDS),
+}
+_READER_DECLARATIONS = {
+    READER_ADMISSION_SCHEMA: ("read_only", LEGACY_FORMAT_ID, frozenset()),
+    PROFILE_READER_ADMISSION_SCHEMA: ("profile_upgrade_read_only", PREDECESSOR_FORMAT_ID, _PROFILE_UPGRADE_FIELDS),
+    SEGMENT_READER_ADMISSION_SCHEMA: ("posting_segment_read_only", POSTING_SEGMENT_FORMAT_ID, _SEGMENT_ADMISSION_FIELDS),
+}
+
 _INSTALLED_RUNTIME_COMPATIBILITY = ContextVar("installed_native_runtime_compatibility", default=None)
 
 
@@ -82,12 +113,13 @@ def validate_installed_compatibility(value, *, runtime_native_sha256):
     The original producer and its construction history remain unchanged.
     """
     from .owner_content_projection import projection_profile_digest as semantic_projection
-    upgrade = isinstance(value, Mapping) and value.get("mode") == INSTALLED_PROFILE_UPGRADE_MODE
+    mode = value.get("mode") if isinstance(value, Mapping) else None
+    if not isinstance(mode, str) or mode not in _INSTALLED_DECLARATIONS:
+        raise ValueError("installed native compatibility mode differs")
+    required_format, additional, binding_type = _INSTALLED_DECLARATIONS[mode]
+    fields = _INSTALLED_COMPATIBILITY_FIELDS | additional
     if (not isinstance(value, Mapping)
-            or set(value) != (_INSTALLED_COMPATIBILITY_FIELDS | _PROFILE_UPGRADE_FIELDS
-                             if upgrade else _INSTALLED_COMPATIBILITY_FIELDS)
-            or value["mode"] != (INSTALLED_PROFILE_UPGRADE_MODE if upgrade else INSTALLED_COMPATIBILITY_MODE)
-            or value["format_id"] != (FORMAT_ID if upgrade else LEGACY_FORMAT_ID)
+            or set(value) != fields or value["format_id"] != required_format
             or type(runtime_native_sha256) is not str
             or re.fullmatch(r"[0-9a-f]{64}", runtime_native_sha256) is None
             or any(type(value[key]) is not str or re.fullmatch(r"[0-9a-f]{64}", value[key]) is None
@@ -95,18 +127,19 @@ def validate_installed_compatibility(value, *, runtime_native_sha256):
                                "projection_profile_digest", "qualification_sha256"))
             or value["projection_digest"] != semantic_projection()):
         raise ValueError("installed native compatibility identity, format or projection differs")
-    if upgrade:
+    if additional:
         _validate_profile_upgrade(value)
-        return InstalledRuntimeProfileUpgrade(runtime_native_sha256=runtime_native_sha256,
-            **{key: value[key] for key in (_INSTALLED_COMPATIBILITY_FIELDS | _PROFILE_UPGRADE_FIELDS) - {"mode"}})
-    return InstalledRuntimeCompatibility(runtime_native_sha256=runtime_native_sha256,
-        **{key: value[key] for key in _INSTALLED_COMPATIBILITY_FIELDS - {"mode"}})
+    if binding_type is InstalledPostingSegmentUpgrade:
+        _validate_segment_predecessor(value, successor_native_sha256=runtime_native_sha256)
+    return binding_type(runtime_native_sha256=runtime_native_sha256,
+        **{key: value[key] for key in fields - {"mode"}})
 
 
 @contextmanager
 def _installed_compatibility_scope(binding):
     """Entered only after the immutable release owner authenticates its bytes."""
-    if binding is not None and type(binding) not in (InstalledRuntimeCompatibility, InstalledRuntimeProfileUpgrade):
+    if binding is not None and type(binding) not in (
+            InstalledRuntimeCompatibility, InstalledRuntimeProfileUpgrade, InstalledPostingSegmentUpgrade):
         raise ValueError("installed native compatibility must be an immutable validated binding")
     token = _INSTALLED_RUNTIME_COMPATIBILITY.set(binding)
     try:
@@ -117,15 +150,19 @@ def _installed_compatibility_scope(binding):
 
 def _validate_installed_connection(bridge, binding):
     from .owner_content_projection import projection_profile_digest as semantic_projection
-    upgrade = type(binding) is InstalledRuntimeProfileUpgrade
-    if (type(binding) not in (InstalledRuntimeCompatibility, InstalledRuntimeProfileUpgrade)
+    required_format = {InstalledRuntimeCompatibility: LEGACY_FORMAT_ID,
+        InstalledRuntimeProfileUpgrade: PREDECESSOR_FORMAT_ID, InstalledPostingSegmentUpgrade: POSTING_SEGMENT_FORMAT_ID}
+    if (type(binding) not in required_format
             or binding.runtime_native_sha256 != bridge.library_sha256
-            or binding.format_id != (FORMAT_ID if upgrade else LEGACY_FORMAT_ID)
+            or binding.format_id != required_format[type(binding)]
             or binding.format_id != bridge.format_id
             or binding.projection_digest != semantic_projection()
             or binding.projection_profile_digest != bridge.profile_digest
-            or (upgrade and (binding.legacy_format_id != LEGACY_FORMAT_ID
-                or binding.legacy_projection_profile_digest != bridge.legacy_profile_digest))):
+            or (isinstance(binding, InstalledRuntimeProfileUpgrade) and (binding.legacy_format_id != LEGACY_FORMAT_ID
+                or binding.legacy_projection_profile_digest != bridge.legacy_profile_digest))
+            or (type(binding) is InstalledPostingSegmentUpgrade
+                and (binding.predecessor_format_id != PREDECESSOR_FORMAT_ID
+                     or binding.predecessor_projection_profile_digest != bridge.predecessor_profile_digest))):
         raise ValueError("installed native runtime or loaded projection differs")
 
 
@@ -137,6 +174,19 @@ def _validate_profile_upgrade(value, *, legacy_projection_profile_digest=None):
             or (legacy_projection_profile_digest is not None
                 and value["legacy_projection_profile_digest"] != legacy_projection_profile_digest)):
         raise ValueError("native profile upgrade legacy format or profile differs")
+
+
+def _validate_segment_predecessor(value, *, successor_native_sha256=None, predecessor_projection_profile_digest=None):
+    predecessor = value.get("predecessor_projection_profile_digest")
+    if (value.get("predecessor_format_id") != PREDECESSOR_FORMAT_ID
+            or type(predecessor) is not str or re.fullmatch(r"[0-9a-f]{64}", predecessor) is None
+            or predecessor in (value["legacy_projection_profile_digest"], value["projection_profile_digest"])
+            or (predecessor_projection_profile_digest is not None and predecessor != predecessor_projection_profile_digest)):
+        raise ValueError("native posting segment predecessor format or profile differs")
+    if successor_native_sha256 is not None:
+        digest = value.get("predecessor_native_sha256")
+        if type(digest) is not str or re.fullmatch(r"[0-9a-f]{64}", digest) is None or digest == successor_native_sha256:
+            raise ValueError("native posting segment predecessor library differs")
 
 
 def is_native_descriptor(value):
@@ -236,8 +286,16 @@ def admitted_library(*, binding=None):
     return path, expected
 
 
+def _staging_profile_contract(value, *, writer):
+    declarations = _WRITER_DECLARATIONS if writer else _READER_DECLARATIONS
+    schema = value.get("schema") if isinstance(value, Mapping) else None
+    if type(schema) is not str or schema not in declarations:
+        raise ValueError("native admission schema differs")
+    return declarations[schema]
+
+
 def validate_reader_admission(value, *, reader_native_sha256, projection_profile_digest=None,
-                              legacy_projection_profile_digest=None, format_id=None):
+                              legacy_projection_profile_digest=None, predecessor_projection_profile_digest=None, format_id=None):
     """Validate an explicit qualified-reader binding, never infer compatibility.
 
     Qualification remains the issuing deployment owner's responsibility. Its
@@ -245,12 +303,10 @@ def validate_reader_admission(value, *, reader_native_sha256, projection_profile
     The producer identity continues to belong to the original Store witness.
     """
     from .owner_content_projection import projection_profile_digest as semantic_projection
-    upgrade = isinstance(value, Mapping) and value.get("schema") == PROFILE_READER_ADMISSION_SCHEMA
+    mode, required_format, additional = _staging_profile_contract(value, writer=False)
     if (not isinstance(value, Mapping)
-            or set(value) != (_READER_ADMISSION_FIELDS | _PROFILE_UPGRADE_FIELDS if upgrade else _READER_ADMISSION_FIELDS)
-            or value["schema"] != (PROFILE_READER_ADMISSION_SCHEMA if upgrade else READER_ADMISSION_SCHEMA)
-            or value["mode"] != ("profile_upgrade_read_only" if upgrade else "read_only")
-            or value["format_id"] != (FORMAT_ID if upgrade else LEGACY_FORMAT_ID)
+            or set(value) != _READER_ADMISSION_FIELDS | additional
+            or value["mode"] != mode or value["format_id"] != required_format
             or (format_id is not None and value["format_id"] != format_id)
             or any(type(value[key]) is not str or re.fullmatch(r"[0-9a-f]{64}", value[key]) is None
                    for key in ("producer_native_sha256", "reader_native_sha256", "projection_digest",
@@ -260,8 +316,11 @@ def validate_reader_admission(value, *, reader_native_sha256, projection_profile
             or (projection_profile_digest is not None
                 and value["projection_profile_digest"] != projection_profile_digest)):
         raise ValueError("native reader admission identity, format, projection or read-only scope differs")
-    if upgrade:
+    if additional:
         _validate_profile_upgrade(value, legacy_projection_profile_digest=legacy_projection_profile_digest)
+    if required_format == POSTING_SEGMENT_FORMAT_ID:
+        _validate_segment_predecessor(value, successor_native_sha256=reader_native_sha256,
+            predecessor_projection_profile_digest=predecessor_projection_profile_digest)
     return dict(value)
 
 
@@ -328,7 +387,7 @@ def _read_admission_record(name, expected, *, kind):
 
 
 def validate_writer_admission(value, *, writer_native_sha256, projection_profile_digest=None,
-                              legacy_projection_profile_digest=None, format_id=None):
+                              legacy_projection_profile_digest=None, predecessor_projection_profile_digest=None, format_id=None):
     """An exact qualified runtime on one disposable derivative, not provenance.
 
     The issuing owner authenticates derivative preparation/history and retained
@@ -337,12 +396,10 @@ def validate_writer_admission(value, *, writer_native_sha256, projection_profile
     evidence, not a permission to construct or rebind another database.
     """
     from .owner_content_projection import projection_profile_digest as semantic_projection
-    upgrade = isinstance(value, Mapping) and value.get("schema") == PROFILE_WRITER_ADMISSION_SCHEMA
+    mode, required_format, additional = _staging_profile_contract(value, writer=True)
     if (not isinstance(value, Mapping)
-            or set(value) != (_WRITER_ADMISSION_FIELDS | _PROFILE_UPGRADE_FIELDS if upgrade else _WRITER_ADMISSION_FIELDS)
-            or value["schema"] != (PROFILE_WRITER_ADMISSION_SCHEMA if upgrade else WRITER_ADMISSION_SCHEMA)
-            or value["mode"] != ("profile_upgrade_derivative_read_write" if upgrade else "derivative_read_write")
-            or value["format_id"] != (FORMAT_ID if upgrade else LEGACY_FORMAT_ID)
+            or set(value) != _WRITER_ADMISSION_FIELDS | additional
+            or value["mode"] != mode or value["format_id"] != required_format
             or (format_id is not None and value["format_id"] != format_id)
             or any(type(value[key]) is not str or re.fullmatch(r"[0-9a-f]{64}", value[key]) is None
                    for key in ("producer_native_sha256", "writer_native_sha256", "projection_digest",
@@ -352,8 +409,11 @@ def validate_writer_admission(value, *, writer_native_sha256, projection_profile
             or (projection_profile_digest is not None
                 and value["projection_profile_digest"] != projection_profile_digest)):
         raise ValueError("native writer admission identity, format, projection or derivative scope differs")
-    if upgrade:
+    if additional:
         _validate_profile_upgrade(value, legacy_projection_profile_digest=legacy_projection_profile_digest)
+    if required_format == POSTING_SEGMENT_FORMAT_ID:
+        _validate_segment_predecessor(value, successor_native_sha256=writer_native_sha256,
+            predecessor_projection_profile_digest=predecessor_projection_profile_digest)
     target = value["target"]
     if (not isinstance(target, Mapping) or set(target) != _WRITER_TARGET_FIELDS
             or any(type(target[key]) is not str or not target[key] or len(target[key]) > 4096
@@ -416,8 +476,9 @@ def validate_reader_for_producer(bridge, producer_native_sha256):
             raise ValueError("native reader and writer admissions are mutually exclusive")
         value = validate_writer_admission(writer, writer_native_sha256=bridge.library_sha256,
             projection_profile_digest=bridge.profile_digest, format_id=bridge.format_id,
-            legacy_projection_profile_digest=bridge.legacy_profile_digest)
-        if value["producer_native_sha256"] != producer_native_sha256:
+            legacy_projection_profile_digest=bridge.legacy_profile_digest,
+            predecessor_projection_profile_digest=getattr(bridge, "predecessor_profile_digest", None))
+        if producer_native_sha256 != value["producer_native_sha256"]:
             raise ValueError("native writer admission producer differs")
         validate_writer_target(bridge.connection, value)
         return
@@ -428,8 +489,9 @@ def validate_reader_for_producer(bridge, producer_native_sha256):
     from .workspace_schema import _is_read_only_workspace_snapshot
     value = validate_reader_admission(admission, reader_native_sha256=bridge.library_sha256,
         projection_profile_digest=bridge.profile_digest, format_id=bridge.format_id,
-        legacy_projection_profile_digest=bridge.legacy_profile_digest)
-    if (value["producer_native_sha256"] != producer_native_sha256
+        legacy_projection_profile_digest=bridge.legacy_profile_digest,
+        predecessor_projection_profile_digest=getattr(bridge, "predecessor_profile_digest", None))
+    if (producer_native_sha256 != value["producer_native_sha256"]
             or not _is_read_only_workspace_snapshot(bridge.connection)
             or bridge.connection.execute("PRAGMA query_only").fetchone()[0] != 1):
         raise ValueError("native reader admission producer or read-only connection differs")
@@ -675,30 +737,44 @@ class NativeConnection:
         configured = self.call("rhx_configure", casefold_configuration())
         self.format_id = configured.get("format_id")
         if (configured.get("configured") is not True or configured.get("prototype") != DESCRIPTOR_TAG
-                or self.format_id not in (LEGACY_FORMAT_ID, FORMAT_ID)):
+                or self.format_id not in (LEGACY_FORMAT_ID, PREDECESSOR_FORMAT_ID, POSTING_SEGMENT_FORMAT_ID)):
             raise ValueError("native extension configuration differs")
         self.profile_digest = configured["projection_profile_digest"]
         if type(self.profile_digest) is not str or re.fullmatch(r"[0-9a-f]{64}", self.profile_digest) is None:
             raise ValueError("native extension profile digest is invalid")
-        if self.format_id == FORMAT_ID:
-            if (set(configured) != {"prototype", "configured", "format_id", "projection_profile_digest",
-                    "legacy_format_id", "legacy_projection_profile_digest", "readable_format_ids", "writable_format_ids"}
+        self.predecessor_profile_digest = None
+        if self.format_id in (PREDECESSOR_FORMAT_ID, POSTING_SEGMENT_FORMAT_ID):
+            segmented = self.format_id == POSTING_SEGMENT_FORMAT_ID
+            fields = {"prototype", "configured", "format_id", "projection_profile_digest",
+                "legacy_format_id", "legacy_projection_profile_digest", "readable_format_ids", "writable_format_ids"}
+            readable = [LEGACY_FORMAT_ID, PREDECESSOR_FORMAT_ID]
+            if segmented:
+                fields.update(_PREDECESSOR_FIELDS)
+                readable.append(POSTING_SEGMENT_FORMAT_ID)
+            if (set(configured) != fields
                     or configured.get("legacy_format_id") != LEGACY_FORMAT_ID
-                    or configured.get("readable_format_ids") != [LEGACY_FORMAT_ID, FORMAT_ID]
-                    or configured.get("writable_format_ids") != [FORMAT_ID]):
+                    or configured.get("readable_format_ids") != readable
+                    or configured.get("writable_format_ids") != [self.format_id]):
                 raise ValueError("native extension profile capabilities differ")
             self.legacy_profile_digest = configured.get("legacy_projection_profile_digest")
             _validate_profile_upgrade(configured)
+            if segmented:
+                _validate_segment_predecessor(configured)
+                self.predecessor_profile_digest = configured["predecessor_projection_profile_digest"]
+            else:
+                self.predecessor_profile_digest = self.profile_digest
         else:
             self.legacy_profile_digest = self.profile_digest
         if self.reader_admission is not None:
             validate_reader_admission(self.reader_admission, reader_native_sha256=self.library_sha256,
                 projection_profile_digest=self.profile_digest, format_id=self.format_id,
-                legacy_projection_profile_digest=self.legacy_profile_digest)
+                legacy_projection_profile_digest=self.legacy_profile_digest,
+                predecessor_projection_profile_digest=self.predecessor_profile_digest)
         if self.writer_admission is not None:
             validate_writer_admission(self.writer_admission, writer_native_sha256=self.library_sha256,
                 projection_profile_digest=self.profile_digest, format_id=self.format_id,
-                legacy_projection_profile_digest=self.legacy_profile_digest)
+                legacy_projection_profile_digest=self.legacy_profile_digest,
+                predecessor_projection_profile_digest=self.predecessor_profile_digest)
         if self.installed_compatibility is not None:
             _validate_installed_connection(self, self.installed_compatibility)
 
@@ -711,7 +787,17 @@ class NativeConnection:
         if arity.get(name) != len(arguments):
             raise ValueError("unknown native Store operation")
         if name == "rhx_profile_adopt":
-            qualification = self.profile_adoption_qualification()
+            if self.format_id == POSTING_SEGMENT_FORMAT_ID:
+                binding = arguments[0]
+                if not isinstance(binding, Mapping) or binding.get("operation") != "native_posting_segment_profile_adoption":
+                    raise ValueError("native posting segment adoption operation differs")
+                qualification = self.profile_adoption_qualification(source_format_id=binding.get("source_format_id"),
+                    target_format_id=binding.get("target_format_id"))
+                if (binding.get("source_profile_digest") != self.predecessor_profile_digest
+                        or binding.get("target_profile_digest") != self.profile_digest):
+                    raise ValueError("native posting segment adoption profile digest differs")
+            else:
+                qualification = self.profile_adoption_qualification()
             if (not isinstance(arguments[0], Mapping)
                     or arguments[0].get("qualification_sha256") != qualification):
                 raise ValueError("native profile adoption qualification differs from its admission")
@@ -740,20 +826,25 @@ class NativeConnection:
         """Exact configured format identity; this does not admit a Store cut."""
         if format_id == self.format_id:
             return self.profile_digest
-        if format_id == LEGACY_FORMAT_ID and self.format_id == FORMAT_ID:
+        if format_id == LEGACY_FORMAT_ID and self.format_id in (PREDECESSOR_FORMAT_ID, POSTING_SEGMENT_FORMAT_ID):
             self._profile_upgrade_capability()
             return self.legacy_profile_digest
+        if format_id == PREDECESSOR_FORMAT_ID and self.format_id == POSTING_SEGMENT_FORMAT_ID:
+            self._profile_upgrade_capability()
+            return self.predecessor_profile_digest
         raise ValueError("native format is not admitted by the loaded runtime")
 
     def _profile_upgrade_capability(self):
-        """Return only a qualified dual-profile capability, never infer one."""
-        if self.format_id != FORMAT_ID:
+        """Authenticate the specific runtime's historical profile capability."""
+        if self.format_id not in (PREDECESSOR_FORMAT_ID, POSTING_SEGMENT_FORMAT_ID):
             raise ValueError("native runtime has no profile upgrade capability")
         installed = self.installed_compatibility
         if installed is not None:
             if self.reader_admission is not None or self.writer_admission is not None:
                 raise ValueError("installed native compatibility and staging admissions are mutually exclusive")
-            if type(installed) is not InstalledRuntimeProfileUpgrade:
+            expected_type = (InstalledPostingSegmentUpgrade if self.format_id == POSTING_SEGMENT_FORMAT_ID
+                             else InstalledRuntimeProfileUpgrade)
+            if type(installed) is not expected_type:
                 raise ValueError("native profile upgrade requires an explicit qualified capability")
             _validate_installed_connection(self, installed)
             return installed.qualification_sha256
@@ -763,21 +854,27 @@ class NativeConnection:
         if writer is not None:
             value = validate_writer_admission(writer, writer_native_sha256=self.library_sha256,
                 projection_profile_digest=self.profile_digest, format_id=self.format_id,
-                legacy_projection_profile_digest=self.legacy_profile_digest)
-            if value["schema"] == PROFILE_WRITER_ADMISSION_SCHEMA:
+                legacy_projection_profile_digest=self.legacy_profile_digest,
+                predecessor_projection_profile_digest=self.predecessor_profile_digest)
+            if value["schema"] in (PROFILE_WRITER_ADMISSION_SCHEMA, SEGMENT_WRITER_ADMISSION_SCHEMA):
                 return value["qualification_sha256"]
         elif reader is not None:
             value = validate_reader_admission(reader, reader_native_sha256=self.library_sha256,
                 projection_profile_digest=self.profile_digest, format_id=self.format_id,
-                legacy_projection_profile_digest=self.legacy_profile_digest)
-            if value["schema"] == PROFILE_READER_ADMISSION_SCHEMA:
+                legacy_projection_profile_digest=self.legacy_profile_digest,
+                predecessor_projection_profile_digest=self.predecessor_profile_digest)
+            if value["schema"] in (PROFILE_READER_ADMISSION_SCHEMA, SEGMENT_READER_ADMISSION_SCHEMA):
                 return value["qualification_sha256"]
         raise ValueError("native profile upgrade requires an explicit qualified capability")
 
-    def profile_adoption_qualification(self):
+    def profile_adoption_qualification(self, *, source_format_id=None, target_format_id=None):
         """A prerequisite for the stopped Store owner's explicit adoption only."""
         if self.reader_admission is not None or self._installed_read_only:
             raise ValueError("compatible native reader does not admit native writes")
+        if self.format_id == POSTING_SEGMENT_FORMAT_ID or source_format_id is not None or target_format_id is not None:
+            expected_source = PREDECESSOR_FORMAT_ID if self.format_id == POSTING_SEGMENT_FORMAT_ID else LEGACY_FORMAT_ID
+            if source_format_id != expected_source or target_format_id != self.format_id:
+                raise ValueError("native adoption requires the exact predecessor and writable successor")
         qualification = self._profile_upgrade_capability()
         if self.writer_admission is not None:
             validate_writer_target(self.connection, self.writer_admission)
@@ -788,10 +885,11 @@ class NativeConnection:
         selected = descriptor["projection_profile_digest"]
         if selected == self.profile_digest:
             return selected
-        if (not for_write and self.format_id == FORMAT_ID
-                and selected == self.legacy_profile_digest):
-            self._profile_upgrade_capability()
-            return selected
+        if not for_write and self.format_id in (PREDECESSOR_FORMAT_ID, POSTING_SEGMENT_FORMAT_ID):
+            if selected == self.legacy_profile_digest or (
+                    self.format_id == POSTING_SEGMENT_FORMAT_ID and selected == self.predecessor_profile_digest):
+                self._profile_upgrade_capability()
+                return selected
         raise ValueError("native descriptor profile requires explicit adoption before writes"
                          if for_write else "native descriptor profile is not admitted")
 
@@ -1230,9 +1328,12 @@ class NativeIndex:
         return self.bridge.call("rhx_read", self.descriptor, {"op": "temporal_info"})
 
     def audit_graph_probe(self, request):
-        if (not isinstance(request, Mapping)
-                or request.get("op") not in {
-                    "audit_graph_roots", "audit_graph_node", "audit_graph_inventory"}):
+        op = request.get("op") if isinstance(request, Mapping) else None
+        if op in ("audit_graph_posting_roots", "audit_graph_posting_history"):
+            if (self.bridge.format_id != POSTING_SEGMENT_FORMAT_ID
+                    or self.descriptor["projection_profile_digest"] != self.bridge.profile_digest):
+                raise ValueError("unknown native graph audit operation for this descriptor")
+        elif op not in ("audit_graph_roots", "audit_graph_node", "audit_graph_inventory"):
             raise ValueError("unknown native graph audit operation")
         # The native graph owner validates each operation's complete closed
         # request and bounded page limits; no other read operation is admitted.

@@ -304,6 +304,288 @@ impl Normalized {
     }
 }
 
+// A segment change is a logical state at a scientific cut. It owns no
+// single physical temporal leaf: page_id zero explicitly identifies such a
+// projected fragment. Legacy leaf IDs and their [page,row] cursors stay intact.
+const SEGMENT_CURSOR: &str = "posting_segments";
+type ChangeRow = (Vec<u8>, u64, Option<Vec<u8>>);
+
+#[derive(Clone, Debug)]
+struct Change {
+    key: Vec<u8>,
+    cut: u64,
+    term: u64,
+    value: Option<[u8; 32]>,
+}
+
+impl Change {
+    fn decode((key, cut, value): ChangeRow, base: u64, latest: u64) -> Result<Self> {
+        if key.len() <= 8 || key.len() - 8 > crate::temporal_codec::MAX_OWNER_BYTES
+            || cut <= base || cut > latest {
+            return Err("temporal posting audit change outside key or scientific horizon".into());
+        }
+        let term = u64::from_be_bytes(key[..8].try_into().unwrap());
+        let owner = model::decode_key(&key[8..])?;
+        if term == 0 || owner.len() != 1 || !owner[0].is_string()
+            || model::encode_key(&owner)? != key[8..] {
+            return Err("temporal posting audit key is not a canonical term and owner".into());
+        }
+        let value = value.map(|v| v.try_into().map_err(|_| "temporal posting audit value width differs"))
+            .transpose()?;
+        Ok(Self { key, cut, term, value })
+    }
+    fn owner(&self) -> &[u8] { &self.key[8..] }
+    fn fragment(&self, next: Option<&Self>) -> Result<Option<temporal::LeafFragment>> {
+        let end = if let Some(next) = next {
+            if (next.key.as_slice(), next.cut) <= (self.key.as_slice(), self.cut) {
+                return Err("temporal posting history repeated or moved backward".into());
+            }
+            if next.key == self.key {
+                if next.value == self.value {
+                    return Err("temporal posting history contains an ineffective change".into());
+                }
+                next.cut
+            } else { temporal::OPEN_END }
+        } else { temporal::OPEN_END };
+        Ok(self.value.map(|value| temporal::LeafFragment {
+            page_id: 0, term: self.term, owner: self.owner().to_vec(), born: self.cut, end, value,
+        }))
+    }
+    fn cursor(&self) -> Result<Value> {
+        Ok(json!([SEGMENT_CURSOR, self.term, model::decode_key(self.owner())?[0], self.cut]))
+    }
+}
+
+struct Changes {
+    rows: std::collections::VecDeque<ChangeRow>,
+    after: Option<(Vec<u8>, u64)>,
+    exhausted: bool,
+    remaining: Option<usize>,
+}
+impl Changes {
+    fn after(after: Option<(Vec<u8>, u64)>, remaining: Option<usize>) -> Self {
+        Self { rows: Default::default(), after, exhausted: false, remaining }
+    }
+    fn next(&mut self, view: &mut View<'_>, history: &segment::PostingHistory) -> Result<Option<Change>> {
+        if self.rows.is_empty() && !self.exhausted {
+            let bound = self.after.as_ref().map(|(key, cut)| (key.as_slice(), *cut));
+            let limit = self.remaining.unwrap_or(128).min(128);
+            if limit == 0 { return Err("temporal fragment exporter exceeded its scan envelope".into()); }
+            self.rows = history.changes.history_page(view, bound, bound.is_some(), limit, 2 * 1024 * 1024)?.into();
+            self.exhausted = self.rows.is_empty();
+        }
+        let Some(row) = self.rows.pop_front() else { return Ok(None) };
+        if let Some(remaining) = self.remaining.as_mut() { *remaining -= 1; }
+        let event = Change::decode(row, history.changes.base_cut(), history.changes.latest_cut())?;
+        if self.after.as_ref().is_some_and(|(k,c)| (k.as_slice(),*c) >= (event.key.as_slice(),event.cut)) {
+            return Err("temporal posting history did not advance".into());
+        }
+        self.after = Some((event.key.clone(), event.cut));
+        Ok(Some(event))
+    }
+}
+
+fn fragment_json(row: &temporal::LeafFragment) -> Result<Value> {
+    Ok(json!({"page_id":row.page_id,"term":row.term,"owner":model::decode_key(&row.owner)?,
+        "born":row.born,"end":if row.end==temporal::OPEN_END{Value::Null}else{json!(row.end)},
+        "value":hex(&row.value)}))
+}
+
+fn qualify_change(view: &mut View<'_>, manifest: &Manifest, state: &TemporalState, e: &Change) -> Result<bool> {
+    let digest = temporal::owner_key_digest(e.owner());
+    let owner_id = state.compact.owner_id(view, &digest)?;
+    if state.compact.owner_bytes(view, state.owner_keys.as_ref(), owner_id)? != e.owner() {
+        return Err("temporal posting owner escaped its authenticated catalogue".into());
+    }
+    let lexical = state.compact.lexical(view, state.terms.as_ref(), e.term)?;
+    if let Some(v) = e.value {
+        state.compact.value_id(view, state.terms.as_ref(), e.term, &v)?;
+        if !lexical {
+            let identity = target_identity(view, state, &v)?;
+            let term_key = pages::get(view, state.compact.terms_by_id.as_ref(), &e.term.to_be_bytes())?
+                .ok_or("temporal posting head term is absent")?;
+            let qualified = head_term(&identity[..5]);
+            if model::encode_key(&qualified)? != term_key || one_owner(&identity[..5])? != e.owner() {
+                return Err("temporal posting head target crosses scientific scope".into());
+            }
+            selected_occurrence(view, manifest, &identity, e.cut)?;
+        }
+    }
+    Ok(lexical)
+}
+
+// All base fragments have already been authenticated and placed in the audit
+// workspace. Only the open fragment of a key's actual base value is cut short.
+fn audit_changes(view: &mut View<'_>, manifest: &Manifest, state: &mut TemporalState,
+                 history: &segment::PostingHistory) -> Result<u64> {
+    let db = view.db;
+    let mut stream = Changes::after(None, None);
+    let mut current = stream.next(view, history)?;
+    let mut previous_key: Option<Vec<u8>> = None;
+    let mut positives = 0;
+    while let Some(event) = current.take() {
+        current = stream.next(view, history)?;
+        let fragment = event.fragment(current.as_ref())?;
+        let lexical = qualify_change(view, manifest, state, &event)?;
+        if previous_key.as_deref() != Some(event.key.as_slice()) {
+            let base = get(view, state, history.base_cut, event.term, event.owner())?.map(|row| row.value);
+            if base == event.value { return Err("first temporal posting change leaves the base value unchanged".into()); }
+            if let Some(old) = base {
+                let close = event.cut.to_be_bytes();
+                let open = temporal::OPEN_END.to_be_bytes();
+                if lexical {
+                    db.execute_exact("UPDATE temp.rhx_audit_intervals SET end=? WHERE role=0 AND term=? AND owner=? AND end=? AND value=?",
+                        &[Bind::Blob(&close), Bind::Int(event.term), Bind::Blob(event.owner()), Bind::Blob(&open), Bind::Blob(&old)], 1)?;
+                } else {
+                    db.execute_exact("UPDATE temp.rhx_audit_heads SET end=? WHERE target=? AND owner=? AND end=?",
+                        &[Bind::Blob(&close), Bind::Blob(&old), Bind::Blob(event.owner()), Bind::Blob(&open)], 1)?;
+                }
+            }
+        }
+        if let Some(fragment) = fragment {
+            record_fragment(db, fragment)?;
+            positives += 1;
+        }
+        previous_key = Some(event.key);
+    }
+    Ok(positives)
+}
+
+fn clip_base(view: &mut View<'_>, history: &segment::PostingHistory, f: &mut temporal::LeafFragment) -> Result<()> {
+    if f.born > history.base_cut || (f.end != temporal::OPEN_END && f.end > history.base_cut) {
+        return Err("frozen temporal fragment crosses its scientific horizon".into());
+    }
+    if f.end != temporal::OPEN_END { return Ok(()) }
+    let mut key = f.term.to_be_bytes().to_vec();
+    key.extend_from_slice(&f.owner);
+    let found = history.changes.history_seek(view, Some((&key, history.changes.base_cut())), true)?;
+    if let Some(row) = found {
+        let event = Change::decode(row, history.changes.base_cut(), history.changes.latest_cut())?;
+        if event.key < key { return Err("temporal posting boundary seek moved backward".into()); }
+        if event.key == key {
+            if event.value == Some(f.value) { return Err("first temporal posting change duplicates base value".into()); }
+            f.end = event.cut;
+        }
+    }
+    Ok(())
+}
+
+fn read_cursor(view: &mut View<'_>, history: &segment::PostingHistory, cursor: &[Value]) -> Result<Option<Change>> {
+    if cursor.len() == 1 && cursor[0] == SEGMENT_CURSOR { return Ok(None) }
+    if cursor.len()!=4 || cursor[0]!=SEGMENT_CURSOR || !cursor[2].is_string() {
+        return Err("temporal posting cursor must identify a prior emitted fragment".into());
+    }
+    let term = cursor[1].as_u64().filter(|t| *t>0).ok_or("invalid temporal posting cursor term")?;
+    let cut = cursor[3].as_u64().ok_or("invalid temporal posting cursor cut")?;
+    let owner = model::encode_key(&cursor[2..3])?;
+    if owner.len() > crate::temporal_codec::MAX_OWNER_BYTES { return Err("temporal posting cursor owner exceeds its envelope".into()); }
+    let mut key = term.to_be_bytes().to_vec();
+    key.extend(owner);
+    let raw = history.changes.history_seek(view, Some((&key,cut)), false)?
+        .ok_or("temporal posting cursor outside committed history")?;
+    let event = Change::decode(raw,history.changes.base_cut(),history.changes.latest_cut())?;
+    if event.key != key || event.cut != cut {
+        return Err("temporal posting cursor did not identify a committed change".into());
+    }
+    Ok(Some(event))
+}
+
+pub(super) fn export_postings(view: &mut View<'_>, manifest: &Manifest, state: &TemporalState,
+                             history: &segment::PostingHistory, cursor: &[Value], limit: usize) -> Result<Value> {
+    let from = read_cursor(view, history, cursor)?;
+    if let Some(e) = &from { qualify_change(view, manifest, state, e)?; }
+    let mut stream = Changes::after(from.as_ref().map(|e|(e.key.clone(),e.cut)), Some(129));
+    let mut current = stream.next(view,history)?;
+    if let Some(e) = from { e.fragment(current.as_ref())?; }
+    let mut items = Vec::new();
+    let mut bytes = 0;
+    let mut scanned = 0;
+    let mut next_after = Value::Null;
+    while let Some(event) = current.take() {
+        // A positive value requires one successor lookahead for its exact end.
+        // Tombstones have cursor positions too; an all-deletion prefix yields
+        // a bounded, resumable empty page instead of an unbounded search.
+        if scanned == 128 || items.len() == limit
+            || (event.value.is_some() && bytes + event.owner().len() + 64 > 16 * 1024 * 1024) {
+            return Ok(json!({"items":items,"scanned_records":scanned,"has_more":true,"next_after":next_after}));
+        }
+        current = stream.next(view,history)?;
+        let candidate = event.fragment(current.as_ref())?;
+        qualify_change(view, manifest, state, &event)?;
+        if let Some(fragment) = candidate {
+            bytes += fragment.owner.len() + 64;
+            items.push(fragment_json(&fragment)?);
+        }
+        scanned += 1;
+        next_after = event.cursor()?;
+    }
+    Ok(json!({"items":items,"scanned_records":scanned,"has_more":false,"next_after":null}))
+}
+
+pub(super) fn finish_base_page(view: &mut View<'_>, manifest: &Manifest, state: &TemporalState,
+                             history: &segment::PostingHistory, mut rows: Vec<temporal::LeafFragment>,
+                             next: Option<(u64,usize)>, limit: usize) -> Result<Value> {
+    for row in &mut rows { clip_base(view,history,row)?; }
+    if rows.is_empty() {
+        return export_postings(view, manifest, state, history, &[json!(SEGMENT_CURSOR)], limit);
+    }
+    let items = rows.iter().map(fragment_json).collect::<Result<Vec<_>>>()?;
+    let cursor = if let Some(position) = next { json!(position) } else {
+        let start = [json!(SEGMENT_CURSOR)];
+        if history.changes.history_seek(view,None,false)?.is_some() { json!(start) } else { Value::Null }
+    };
+    Ok(json!({"items":items,"has_more":!cursor.is_null(),"next_after":cursor}))
+}
+
+fn record_fragment(db: Db, fragment: temporal::LeafFragment) -> Result<()> {
+    let parts = model::decode_key(&blob(
+        db,
+        "SELECT key FROM temp.rhx_audit_terms WHERE id=?",
+        &[Bind::Int(fragment.term)],
+    )?)?;
+    let one = model::decode_key(&fragment.owner)?;
+    if one.len() != 1 || !one[0].is_string() {
+        return Err("temporal leaf owner shape differs".into());
+    }
+    if parts[0] == "lexical" {
+        if fragment.value != PRESENT {
+            return Err("temporal lexical payload is not presence".into());
+        }
+        return interval(
+            db,
+            0,
+            fragment.term,
+            &fragment.owner,
+            fragment.born,
+            fragment.end,
+            &fragment.value,
+        );
+    }
+    let identity = model::decode_key(&blob(
+        db,
+        "SELECT identity FROM temp.rhx_audit_targets WHERE digest=?",
+        &[Bind::Blob(&fragment.value)],
+    )?)?;
+    if identity[..5] != [&parts[1..5], one.as_slice()].concat() {
+        return Err("temporal head and target owners differ".into());
+    }
+    db.execute_exact(
+        "UPDATE temp.rhx_audit_targets SET used=1 WHERE digest=?",
+        &[Bind::Blob(&fragment.value)],
+        1,
+    )?;
+    bounded(&fragment.owner, &fragment.value)?;
+    db.execute(
+        "INSERT INTO temp.rhx_audit_heads VALUES(?,?,?,?)",
+        &[
+            Bind::Blob(&fragment.value),
+            Bind::Blob(&fragment.owner),
+            Bind::Blob(&fragment.born.to_be_bytes()),
+            Bind::Blob(&fragment.end.to_be_bytes()),
+        ],
+    )
+}
+
 fn relations(
     view: &mut View<'_>,
     manifest: &Manifest,
@@ -395,6 +677,8 @@ fn relations(
         },
     )?;
     audit_compact(view, state, visited, owner_count, target_count, term_count)?;
+    let mut basis = state.tree.clone();
+    if let Some(history) = &state.posting_segments { basis.latest_cut = history.base_cut; }
     let summary = temporal::audit(
         &mut AuditView {
             view,
@@ -404,55 +688,15 @@ fn relations(
             terms: state.terms.clone(),
             targets: state.targets.clone(),
         },
-        &state.tree,
+        &basis,
         MAX_AUDIT_PAGES,
         |fragment| {
-            let parts = model::decode_key(&blob(
-                db,
-                "SELECT key FROM temp.rhx_audit_terms WHERE id=?",
-                &[Bind::Int(fragment.term)],
-            )?)?;
-            let one = model::decode_key(&fragment.owner)?;
-            if one.len() != 1 || !one[0].is_string() {
-                return Err("temporal leaf owner shape differs".into());
-            }
-            if parts[0] == "lexical" {
-                if fragment.value != PRESENT {
-                    return Err("temporal lexical payload is not presence".into());
+            if let Some(history) = &state.posting_segments {
+                if fragment.born > history.base_cut || (fragment.end != temporal::OPEN_END && fragment.end > history.base_cut) {
+                    return Err("frozen temporal audit fragment exceeds its scientific horizon".into());
                 }
-                return interval(
-                    db,
-                    0,
-                    fragment.term,
-                    &fragment.owner,
-                    fragment.born,
-                    fragment.end,
-                    &fragment.value,
-                );
             }
-            let identity = model::decode_key(&blob(
-                db,
-                "SELECT identity FROM temp.rhx_audit_targets WHERE digest=?",
-                &[Bind::Blob(&fragment.value)],
-            )?)?;
-            if identity[..5] != [&parts[1..5], one.as_slice()].concat() {
-                return Err("temporal head and target owners differ".into());
-            }
-            db.execute_exact(
-                "UPDATE temp.rhx_audit_targets SET used=1 WHERE digest=?",
-                &[Bind::Blob(&fragment.value)],
-                1,
-            )?;
-            bounded(&fragment.owner, &fragment.value)?;
-            db.execute(
-                "INSERT INTO temp.rhx_audit_heads VALUES(?,?,?,?)",
-                &[
-                    Bind::Blob(&fragment.value),
-                    Bind::Blob(&fragment.owner),
-                    Bind::Blob(&fragment.born.to_be_bytes()),
-                    Bind::Blob(&fragment.end.to_be_bytes()),
-                ],
-            )
+            record_fragment(db, fragment)
         },
     )?;
     for id in &summary.page_ids {
@@ -463,6 +707,9 @@ fn relations(
     if visited.len() > MAX_AUDIT_PAGES {
         return Err("combined temporal/ordinary audit exceeds page envelope".into());
     }
+    let added_fragments = if let Some(history) = state.posting_segments.clone() {
+        audit_changes(view, manifest, state, &history)?
+    } else { 0 };
     if db.count("SELECT count(*) FROM temp.rhx_audit_targets WHERE used=0")? != 0 {
         return Err("temporal target catalogue contains an unreferenced occurrence".into());
     }
@@ -545,7 +792,7 @@ fn relations(
     }
     verify_current_endpoint(view, manifest, state)?;
     Ok(
-        json!({"pages":summary.pages,"leaf_fragments":summary.leaf_rows,"root_intervals":summary.root_intervals,
+        json!({"pages":summary.pages,"leaf_fragments":summary.leaf_rows+added_fragments,"root_intervals":summary.root_intervals,
         "term_count":term_count,"target_count":target_count,"latest_cut":state.tree.latest_cut,
         "selected_source_relation_checked":true,"scientific_selection_timeline_checked":false}),
     )
@@ -703,4 +950,44 @@ fn audit_compact(
         return Err("compact term allocator differs".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod posting_audit_tests {
+    use super::*;
+
+    fn raw(term: u64, owner: &str, cut: u64, v: Option<u8>) -> ChangeRow {
+        let mut key = term.to_be_bytes().to_vec();
+        key.extend(model::encode_key(&[json!(owner)]).unwrap());
+        (key, cut, v.map(|n| vec![n;32]))
+    }
+
+    #[test]
+    fn posting_audit_preserves_withdrawal_reselection_and_owner_boundaries() {
+        let rows = [
+            raw(2,"same",7,Some(1)), raw(2,"same",9,None),
+            raw(2,"same",11,Some(1)), raw(2,"same",12,Some(4)),
+            raw(3,"same",11,Some(4)),
+        ].into_iter().map(|r| Change::decode(r, 6, 12).unwrap()).collect::<Vec<_>>();
+        let fragments = (0..rows.len()).filter_map(|i| rows[i].fragment(rows.get(i+1)).unwrap())
+            .map(|f|(f.term,f.born,f.end,f.value[0],f.page_id)).collect::<Vec<_>>();
+        assert_eq!(fragments, [(2,7,9,1,0),(2,11,12,1,0),(2,12,temporal::OPEN_END,4,0),
+            (3,11,temporal::OPEN_END,4,0)]);
+    }
+
+    #[test]
+    fn posting_audit_rejects_future_bytes_and_overlapping_or_ineffective_changes() {
+        for row in [raw(1,"v",6,None),raw(1,"v",13,None),raw(0,"v",8,None),
+            (vec![0;8],9,None),([1u64.to_be_bytes().as_slice(), &[0xfe]].concat(),9,None),
+            (raw(1,"v",8,None).0,8,Some(vec![7;31]))] {
+            assert!(Change::decode(row,6,12).is_err());
+        }
+        let first = Change::decode(raw(2,"v",8,Some(1)), 6,12).unwrap();
+        for row in [raw(2,"v",8,None),raw(2,"v",7,Some(3)),raw(2,"v",9,Some(1)),raw(1,"v",9,None)] {
+            assert!(first.fragment(Some(&Change::decode(row,6,12).unwrap())).is_err());
+        }
+        let drop = Change::decode(raw(2,"v",9,None),6,12).unwrap();
+        let repeated = Change::decode(raw(2,"v",10,None),6,12).unwrap();
+        assert!(drop.fragment(Some(&repeated)).is_err());
+    }
 }

@@ -36,6 +36,90 @@ def installed_upgrade():
 
 
 class NativeProfileAdmissionTests(unittest.TestCase):
+    def segment_configuration(self):
+        return {**self.configured(), "format_id": native.POSTING_SEGMENT_FORMAT_ID,
+            "projection_profile_digest": "7" * 64, "predecessor_format_id": native.PREDECESSOR_FORMAT_ID,
+            "predecessor_projection_profile_digest": CURRENT_PROFILE,
+            "readable_format_ids": [native.LEGACY_FORMAT_ID, native.PREDECESSOR_FORMAT_ID, native.POSTING_SEGMENT_FORMAT_ID],
+            "writable_format_ids": [native.POSTING_SEGMENT_FORMAT_ID]}
+
+    def segment_contract(self):
+        config = self.segment_configuration()
+        return {key: config[key] for key in ("format_id", "projection_profile_digest", "legacy_format_id",
+            "legacy_projection_profile_digest", "predecessor_format_id", "predecessor_projection_profile_digest")} | {
+            "mode": native.INSTALLED_SEGMENT_UPGRADE_MODE, "qualification_sha256": "4" * 64,
+            "projection_digest": projection_profile_digest(), "producer_native_sha256": "1" * 64,
+            "predecessor_native_sha256": "9" * 64}
+
+    def test_segments_allow_two_historical_reads_and_only_v4_writes(self):
+        binding = native.validate_installed_compatibility(self.segment_contract(), runtime_native_sha256="2" * 64)
+        config = self.segment_configuration()
+        bridge = self.connect(config, installed=binding)
+        for fmt, profile in ((native.LEGACY_FORMAT_ID, LEGACY_PROFILE),
+                (native.PREDECESSOR_FORMAT_ID, CURRENT_PROFILE), (native.POSTING_SEGMENT_FORMAT_ID, "7" * 64)):
+            point = self.descriptor(profile)
+            self.assertEqual(bridge.profile_digest_for_format(fmt), profile)
+            self.assertEqual(bridge.admitted_profile_digest(point), profile)
+            if fmt == native.POSTING_SEGMENT_FORMAT_ID:
+                self.assertEqual(bridge.admitted_profile_digest(point, for_write=True), profile)
+            else:
+                for op in (lambda: bridge.admitted_profile_digest(point, for_write=True),
+                           lambda: bridge.call("rhx_apply_delta", point, {}), lambda: bridge.save_content(point, {})):
+                    with self.assertRaisesRegex(ValueError, "adoption before writes"):
+                        op()
+        for digest in ("1" * 64, "2" * 64):
+            native.validate_reader_for_producer(bridge, digest)
+        for other in ("9" * 64, "a" * 64):
+            with self.assertRaisesRegex(ValueError, "producer differs"):
+                native.validate_reader_for_producer(bridge, other)
+        new_index = native.NativeIndex(bridge, self.descriptor("7" * 64))
+        old_index = native.NativeIndex(bridge, self.descriptor(CURRENT_PROFILE))
+        for probe in ("audit_graph_posting_roots", "audit_graph_posting_history"):
+            request = {"op": probe, "limit": 1, "byte_limit": 4096}
+            with patch.object(bridge, "call", return_value={}) as native_call:
+                self.assertEqual(new_index.audit_graph_probe(request), {})
+                native_call.assert_called_once_with("rhx_read", new_index.descriptor, request)
+                with self.assertRaisesRegex(ValueError, "unknown native graph audit"):
+                    old_index.audit_graph_probe(request)
+        self.assertEqual(bridge.profile_adoption_qualification(source_format_id=native.PREDECESSOR_FORMAT_ID,
+            target_format_id=native.POSTING_SEGMENT_FORMAT_ID), "4" * 64)
+        for source, target in ((None, None), (native.LEGACY_FORMAT_ID, native.POSTING_SEGMENT_FORMAT_ID),
+                               (native.PREDECESSOR_FORMAT_ID, native.LEGACY_FORMAT_ID)):
+            with self.assertRaisesRegex(ValueError, "exact predecessor"):
+                bridge.profile_adoption_qualification(source_format_id=source, target_format_id=target)
+        previous = self.connect(config)
+        with self.assertRaisesRegex(ValueError, "explicit qualified capability"):
+            previous.admitted_profile_digest(self.descriptor(CURRENT_PROFILE))
+        with self.assertRaises(ValueError):
+            self.connect(config, installed=installed_upgrade())
+        for change in ({"writable_format_ids": []}, {"writable_format_ids": [native.PREDECESSOR_FORMAT_ID]},
+                       {"predecessor_format_id": native.LEGACY_FORMAT_ID},
+                       {"predecessor_projection_profile_digest": LEGACY_PROFILE},
+                       {"predecessor_projection_profile_digest": "8" * 64},
+                       {"readable_format_ids": [native.PREDECESSOR_FORMAT_ID, native.POSTING_SEGMENT_FORMAT_ID]}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.connect({**config, **change}, installed=binding)
+
+    def test_segment_derivative_grant_revalidates_actual_writable_target(self):
+        from test_native_writer_admission import NativeWriterAdmissionTests
+        helper = NativeWriterAdmissionTests(methodName="runTest")
+        self.addCleanup(helper.doCleanups)
+        with tempfile.TemporaryDirectory() as directory:
+            _, connection, old = helper.fixture(directory)
+            grant = {**old, **self.segment_contract(), "schema": native.SEGMENT_WRITER_ADMISSION_SCHEMA,
+                     "mode": "posting_segment_derivative_read_write"}
+            cfg = self.segment_configuration()
+            bridge = self.connect(cfg)
+            bridge.connection, bridge.writer_admission = connection, grant
+            source, target = native.PREDECESSOR_FORMAT_ID, native.POSTING_SEGMENT_FORMAT_ID
+            self.assertEqual(bridge.profile_adoption_qualification(source_format_id=source, target_format_id=target), "4" * 64)
+            native.validate_reader_for_producer(bridge, "1" * 64)
+            for change in ({"writer_native_sha256": "a" * 64}, {"predecessor_projection_profile_digest": "e" * 64},
+                           {"predecessor_native_sha256": "2" * 64}, {"target": {**grant["target"], "database_identity": [0, 0]}}):
+                bridge.writer_admission = {**grant, **change}
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    bridge.profile_adoption_qualification(source_format_id=source, target_format_id=target)
+
     def configured(self, *, format_id=native.FORMAT_ID):
         if format_id == native.LEGACY_FORMAT_ID:
             return dict(prototype=native.DESCRIPTOR_TAG, configured=True,
@@ -197,6 +281,14 @@ class NativeProfileAdmissionTests(unittest.TestCase):
     def test_retained_metadata_profile_selection_does_not_grant_store_reads(self):
         from research_core.retained_rebuild_native import configured_profile_digest
         from research_core.retained_rebuild_contract import RebuildContractError
+        segment_bridge = self.connect(self.segment_configuration())
+        segment_bridge.connection._native_store_bridge = segment_bridge
+        for fmt, result in ((native.LEGACY_FORMAT_ID, LEGACY_PROFILE),
+                            (native.PREDECESSOR_FORMAT_ID, CURRENT_PROFILE),
+                            (native.POSTING_SEGMENT_FORMAT_ID, "7" * 64)):
+            self.assertEqual(configured_profile_digest(segment_bridge.connection, fmt), result)
+        with self.assertRaisesRegex(ValueError, "explicit qualified capability"):
+            segment_bridge.admitted_profile_digest(self.descriptor(CURRENT_PROFILE))
         bridge = self.connect()
         bridge.connection._native_store_bridge = bridge
         self.assertEqual(configured_profile_digest(bridge.connection, native.LEGACY_FORMAT_ID), LEGACY_PROFILE)

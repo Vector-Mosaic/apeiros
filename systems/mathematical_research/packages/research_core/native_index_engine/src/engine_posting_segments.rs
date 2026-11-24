@@ -1,0 +1,676 @@
+//! Native current and revision-event inverse maps after a posting-profile adoption.
+//! Preserve each frozen ordinary root and the role's original edit semantics.
+use super::*;
+use crate::native_save_scratch::AssignmentMap;
+use crate::posting_segments::Segments;
+use std::collections::VecDeque;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct OrdinarySegments {
+    pub(super) current: Segments,
+    pub(super) events: Segments,
+}
+
+fn role<'a>(m: &'a Manifest, name: &str) -> Option<&'a Segments> {
+    let ordinary = m.ordinary_posting_segments.as_ref()?;
+    match name {
+        "current" => Some(&ordinary.current),
+        "events" => Some(&ordinary.events),
+        _ => None,
+    }
+}
+
+pub(super) fn bind_fresh_ordinary(m: &mut Manifest, cut: u64) -> Result<()> {
+    if m.ordinary_posting_segments.is_some()
+        || !m.roots.contains_key("current")
+        || !m.roots.contains_key("events")
+        || m.temporal
+            .as_ref()
+            .is_none_or(|state| state.tree.latest_cut != cut)
+    {
+        return Err("cannot bind ordinary posting segments to this horizon".into());
+    }
+    m.ordinary_posting_segments = Some(OrdinarySegments {
+        current: Segments::new(cut),
+        events: Segments::new(cut),
+    });
+    Ok(())
+}
+
+pub(super) fn bind_ordinary_base(
+    m: &mut Manifest,
+    previous_cut: u64,
+    successor_cut: u64,
+) -> Result<()> {
+    if previous_cut.checked_add(1) != Some(successor_cut) {
+        return Err("ordinary posting adoption requires the next cut".into());
+    }
+    bind_fresh_ordinary(m, successor_cut)
+}
+
+pub(super) fn get<I: pages::PageIo + ?Sized>(
+    io: &mut I,
+    m: &Manifest,
+    name: &str,
+    key: &[u8],
+) -> Result<Option<Vec<u8>>> {
+    if let Some(overlay) = role(m, name) {
+        if let Some(value) = overlay.selection(io, key, overlay.latest_cut())? {
+            return Ok(value);
+        }
+    }
+    pages::get(io, m.roots[name].as_ref(), key)
+}
+
+pub(super) fn seek<I: pages::PageIo + ?Sized>(
+    io: &mut I,
+    m: &Manifest,
+    name: &str,
+    bound: Option<&[u8]>,
+    reverse: bool,
+    strict: bool,
+) -> Result<Option<pages::Entry>> {
+    let base = m.roots[name].as_ref();
+    match role(m, name) {
+        Some(overlay) => overlay.merged_seek(
+            io,
+            bound,
+            reverse,
+            strict,
+            overlay.latest_cut(),
+            |io, bound, backwards, exclusive| pages::seek(io, base, bound, backwards, exclusive),
+        ),
+        None => pages::seek(io, base, bound, reverse, strict),
+    }
+}
+
+// The source role plans already live in bounded TEMP storage. Do not collect
+// the whole role or execute a legacy-tree seek for every gram. At most one
+// maximum-width record extends the working-byte batch limit.
+const BATCH_KEYS: usize = 1024;
+const BATCH_BYTES: usize = 1024 * 1024;
+
+enum Preimage {
+    Exact(Option<Vec<u8>>),
+    Observed,
+}
+struct Update {
+    key: Vec<u8>,
+    before: Preimage,
+    value: Option<Vec<u8>>,
+}
+
+impl Update {
+    fn bytes(&self) -> usize {
+        self.key.len()
+            + self.value.as_ref().map_or(0, Vec::len)
+            + match &self.before {
+                Preimage::Exact(Some(v)) => v.len(),
+                _ => 0,
+            }
+    }
+    fn changed(&self, actual: Option<&[u8]>) -> Result<bool> {
+        if let Preimage::Exact(expected) = &self.before {
+            if actual != expected.as_deref() {
+                return Err("exact streamed edit preimage or absence mismatch".into());
+            }
+        } else if let Some(raw) = actual {
+            // Existing event assignment consumes the value actually observed,
+            // and rejects a noncanonical encoding even if it denotes true/false.
+            if encode(&crate::strict_json::value(raw)?)? != raw {
+                return Err("exact streamed edit preimage or absence mismatch".into());
+            }
+        }
+        Ok(actual != self.value.as_deref())
+    }
+}
+
+fn apply<I: pages::PageIo + ?Sized, T>(
+    io: &mut I,
+    overlay: &mut Segments,
+    base: Option<&pages::Root>,
+    cut: u64,
+    rows: T,
+) -> Result<()>
+where
+    T: Iterator<Item = Result<Update>>,
+{
+    let source = overlay.latest_cut();
+    if source.checked_add(1) != Some(cut) {
+        return Err("ordinary posting change does not succeed its selected role".into());
+    }
+    let mut rows = rows.fuse();
+    let mut ready = VecDeque::new();
+    let mut previous = None;
+    overlay.apply_sorted(io, cut, |io, segments| {
+        loop {
+            if let Some(row) = ready.pop_front() {
+                return Ok(Some(row));
+            }
+            let mut batch = Vec::new();
+            let mut bytes = 0;
+            while batch.len() < BATCH_KEYS && bytes < BATCH_BYTES {
+                let Some(row) = rows.next().transpose()? else {
+                    break;
+                };
+                if row.key.len() > pages::MAX_KEY_BYTES
+                    || previous.as_ref().is_some_and(|p: &Vec<u8>| p >= &row.key)
+                {
+                    return Err("ordinary posting changes are outside ordered key bounds".into());
+                }
+                previous = Some(row.key.clone());
+                bytes += row.bytes();
+                batch.push(row);
+            }
+            if batch.is_empty() {
+                return Ok(None);
+            }
+            let mut changed = vec![false; batch.len()];
+            let mut missing = Vec::new();
+            for (i, row) in batch.iter().enumerate() {
+                match segments.selection(io, &row.key, source)? {
+                    Some(actual) => changed[i] = row.changed(actual.as_deref())?,
+                    None => missing.push(i),
+                }
+            }
+            let keys: Vec<_> = missing.iter().map(|&i| batch[i].key.as_slice()).collect();
+            let mut indexes = missing.iter();
+            pages::visit_keys(io, base, &keys, &mut |key, actual| {
+                let i = *indexes.next().ok_or("extra ordinary base result")?;
+                if key != batch[i].key {
+                    return Err("ordinary base lookup returned a different key".into());
+                }
+                changed[i] = batch[i].changed(actual)?;
+                Ok(())
+            })?;
+            if indexes.next().is_some() {
+                return Err("ordinary base lookup did not exhaust its keys".into());
+            }
+            for (row, needed) in batch.into_iter().zip(changed) {
+                if needed {
+                    ready.push_back((row.key, row.value));
+                }
+            }
+        }
+    })
+}
+
+fn writer<'m>(
+    m: &'m mut Manifest,
+    name: &str,
+    cut: Option<u64>,
+) -> Result<(&'m mut Segments, Option<&'m pages::Root>, u64)> {
+    let cut = cut.ok_or("segmented ordinary write lacks the scientific target cut")?;
+    let base = m
+        .roots
+        .get(name)
+        .ok_or("ordinary posting role absent")?
+        .as_ref();
+    let ordinary = m
+        .ordinary_posting_segments
+        .as_mut()
+        .ok_or("ordinary posting state absent")?;
+    let overlay = match name {
+        "current" => &mut ordinary.current,
+        "events" => &mut ordinary.events,
+        _ => return Err("non-posting role selected an ordinary segment writer".into()),
+    };
+    Ok((overlay, base, cut))
+}
+
+pub(super) fn apply_changes(
+    io: &mut View<'_>,
+    m: &mut Manifest,
+    name: &str,
+    cut: Option<u64>,
+    changes: &ChangeMap,
+) -> Result<bool> {
+    if role(m, name).is_none() {
+        return Ok(false);
+    }
+    let (overlay, base, target) = writer(m, name, cut)?;
+    apply(
+        io,
+        overlay,
+        base,
+        target,
+        changes.cursor()?.map(|row| {
+            let row = row?;
+            Ok(Update {
+                key: row.key,
+                before: Preimage::Exact(row.expected.as_ref().map(encode).transpose()?),
+                value: row.new.as_ref().map(encode).transpose()?,
+            })
+        }),
+    )?;
+    Ok(true)
+}
+
+pub(super) fn apply_assignments(
+    io: &mut View<'_>,
+    m: &mut Manifest,
+    name: &str,
+    cut: Option<u64>,
+    assignments: &AssignmentMap,
+) -> Result<bool> {
+    if role(m, name).is_none() {
+        return Ok(false);
+    }
+    let (overlay, base, target) = writer(m, name, cut)?;
+    apply(
+        io,
+        overlay,
+        base,
+        target,
+        assignments.cursor()?.map(|row| {
+            let row = row?;
+            Ok(Update {
+                key: row.key,
+                before: Preimage::Observed,
+                value: row.new.as_ref().map(encode).transpose()?,
+            })
+        }),
+    )?;
+    Ok(true)
+}
+
+/// A broad logical audit streams the frozen map in authenticated page-sized
+/// batches and holds the next overlay key across old-only rows.
+pub(super) fn visit_after<I, F>(
+    io: &mut I,
+    m: &Manifest,
+    name: &str,
+    after: Option<&[u8]>,
+    visit: &mut F,
+) -> Result<bool>
+where
+    I: pages::PageIo + ?Sized,
+    F: FnMut(&[u8], &[u8]) -> Result<bool>,
+{
+    let base = m.roots[name].as_ref();
+    let Some(overlay) = role(m, name) else {
+        return pages::visit_after(io, base, after, visit);
+    };
+    let cut = overlay.latest_cut();
+    let mut base_after = after.map(<[u8]>::to_vec);
+    let mut base_end = false;
+    let mut block = VecDeque::new();
+    let mut newer = overlay.seek_overlay(io, after, false, after.is_some(), cut)?;
+    loop {
+        if block.is_empty() && !base_end {
+            let mut bytes = 0;
+            base_end = pages::visit_after(io, base, base_after.as_deref(), &mut |k, v| {
+                if block.len() >= BATCH_KEYS || bytes >= BATCH_BYTES {
+                    return Ok(false);
+                }
+                bytes += k.len() + v.len();
+                block.push_back((k.to_vec(), v.to_vec()));
+                Ok(true)
+            })?;
+            if let Some((key, _)) = block.back() {
+                base_after = Some(key.clone());
+            }
+        }
+        match (block.front(), newer.as_ref()) {
+            (None, None) => return Ok(true),
+            (Some((bk, bv)), next) if next.is_none_or(|(nk, _)| bk < nk) => {
+                if !visit(bk, bv)? {
+                    return Ok(false);
+                }
+                block.pop_front();
+            }
+            (_, Some((nk, value))) => {
+                if block.front().is_some_and(|(bk, _)| bk == nk) {
+                    block.pop_front();
+                }
+                if let Some(raw) = value {
+                    if !visit(nk, raw)? {
+                        return Ok(false);
+                    }
+                }
+                newer = overlay.seek_overlay(io, Some(nk), false, true, cut)?;
+            }
+            (Some(_), None) => unreachable!(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct TestPages {
+        next: u64,
+        data: BTreeMap<u64, Vec<u8>>,
+        cache: pages::WriteCache,
+    }
+    impl Clone for TestPages {
+        fn clone(&self) -> Self {
+            Self {
+                next: self.next,
+                data: self.data.clone(),
+                cache: Default::default(),
+            }
+        }
+    }
+    impl pages::PageIo for TestPages {
+        fn get(&mut self, id: u64) -> Result<Vec<u8>> {
+            self.data
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| "missing test page".into())
+        }
+        fn put(&mut self, id: u64, bytes: Vec<u8>) -> Result<()> {
+            self.cache.invalidate(id);
+            self.data.insert(id, bytes);
+            Ok(())
+        }
+        fn allocate(&mut self) -> Result<u64> {
+            self.next += 1;
+            Ok(self.next)
+        }
+        fn retire(&mut self, id: u64) -> Result<()> {
+            self.cache.invalidate(id);
+            self.data.remove(&id).ok_or("retired missing test page")?;
+            Ok(())
+        }
+        fn page_format(&self) -> pages::PageFormat {
+            pages::PageFormat::CompactV3
+        }
+        fn write_cache(&mut self) -> Option<&mut pages::WriteCache> {
+            Some(&mut self.cache)
+        }
+    }
+
+    fn with_root(io: &mut TestPages, name: &str, rows: &[(&[u8], &[u8])]) -> Manifest {
+        let mut m = Manifest::empty("ordinary-adapter-fixture".into());
+        let changes = rows
+            .iter()
+            .map(|(key, value)| pages::Change {
+                key: key.to_vec(),
+                expected: None,
+                new: Some(value.to_vec()),
+            })
+            .collect::<Vec<_>>();
+        m.roots
+            .insert(name.into(), pages::edit(io, None, &changes).unwrap());
+        m.ordinary_posting_segments = Some(OrdinarySegments {
+            current: Segments::new(5),
+            events: Segments::new(5),
+        });
+        m
+    }
+    fn exact(key: &[u8], before: Option<&[u8]>, value: Option<&[u8]>) -> Update {
+        Update {
+            key: key.to_vec(),
+            before: Preimage::Exact(before.map(<[u8]>::to_vec)),
+            value: value.map(<[u8]>::to_vec),
+        }
+    }
+    fn observed(key: &[u8], value: Option<&[u8]>) -> Update {
+        Update {
+            key: key.to_vec(),
+            before: Preimage::Observed,
+            value: value.map(<[u8]>::to_vec),
+        }
+    }
+    fn change(
+        io: &mut TestPages,
+        m: &mut Manifest,
+        name: &str,
+        cut: u64,
+        updates: Vec<Update>,
+    ) -> Result<()> {
+        let (segments, base, cut) = writer(m, name, Some(cut))?;
+        apply(io, segments, base, cut, updates.into_iter().map(Ok))
+    }
+
+    #[test]
+    fn ordinary_posting_adapters_merge_replacements_deletions_and_continuations() {
+        let mut io = TestPages::default();
+        let mut m = with_root(
+            &mut io,
+            "events",
+            &[(b"a", b"true"), (b"c", b"false"), (b"e", b"true")],
+        );
+        let frozen = m.roots["events"].clone();
+        change(
+            &mut io,
+            &mut m,
+            "events",
+            6,
+            vec![
+                observed(b"a", None),
+                observed(b"b", Some(b"true")),
+                observed(b"c", Some(b"true")),
+                observed(b"e", Some(b"true")),
+                observed(b"z", None),
+            ],
+        )
+        .unwrap();
+        assert_eq!(m.roots["events"], frozen);
+        assert_eq!(get(&mut io, &m, "events", b"a").unwrap(), None);
+        assert_eq!(
+            get(&mut io, &m, "events", b"c").unwrap(),
+            Some(b"true".to_vec())
+        );
+        let selected = |key: &[u8], value: &[u8]| Some((key.to_vec(), value.to_vec()));
+        assert_eq!(
+            seek(&mut io, &m, "events", Some(b"a"), false, false).unwrap(),
+            selected(b"b", b"true")
+        );
+        assert_eq!(
+            seek(&mut io, &m, "events", Some(b"c"), true, true).unwrap(),
+            selected(b"b", b"true")
+        );
+        assert_eq!(
+            seek(&mut io, &m, "events", Some(b"c"), true, false).unwrap(),
+            selected(b"c", b"true")
+        );
+        assert_eq!(
+            seek(&mut io, &m, "events", None, true, false).unwrap(),
+            selected(b"e", b"true")
+        );
+
+        let mut first = Vec::new();
+        let end = visit_after(&mut io, &m, "events", None, &mut |k, v| {
+            if first.len() == 2 {
+                return Ok(false);
+            }
+            first.push((k.to_vec(), v.to_vec()));
+            Ok(true)
+        })
+        .unwrap();
+        assert!(!end);
+        assert_eq!(
+            first,
+            vec![
+                (b"b".to_vec(), b"true".to_vec()),
+                (b"c".to_vec(), b"true".to_vec())
+            ]
+        );
+        let mut rest = Vec::new();
+        assert!(
+            visit_after(&mut io, &m, "events", Some(b"c"), &mut |k, v| {
+                rest.push((k.to_vec(), v.to_vec()));
+                Ok(true)
+            })
+            .unwrap()
+        );
+        assert_eq!(rest, vec![(b"e".to_vec(), b"true".to_vec())]);
+
+        change(
+            &mut io,
+            &mut m,
+            "events",
+            7,
+            vec![
+                observed(b"a", Some(b"true")),
+                observed(b"b", Some(b"false")),
+            ],
+        )
+        .unwrap();
+        let s = role(&m, "events").unwrap();
+        assert_eq!(s.selection(&mut io, b"a", 6).unwrap(), Some(None));
+        assert_eq!(
+            s.selection(&mut io, b"b", 6).unwrap(),
+            Some(Some(b"true".to_vec()))
+        );
+        assert_eq!(
+            get(&mut io, &m, "events", b"b").unwrap(),
+            Some(b"false".to_vec())
+        );
+        change(&mut io, &mut m, "events", 8, vec![]).unwrap();
+        assert_eq!(role(&m, "events").unwrap().latest_cut(), 8);
+        assert!(change(&mut io, &mut m.clone(), "events", 8, vec![]).is_err());
+    }
+
+    #[test]
+    fn ordinary_posting_preimages_preserve_exact_and_observed_contracts() {
+        let mut io = TestPages::default();
+        let mut m = with_root(&mut io, "current", &[(b"a", b"true"), (b"d", b"true")]);
+        assert!(
+            change(
+                &mut io,
+                &mut m.clone(),
+                "current",
+                6,
+                vec![exact(b"a", None, None)]
+            )
+            .is_err()
+        );
+        change(
+            &mut io,
+            &mut m,
+            "current",
+            6,
+            vec![
+                exact(b"a", Some(b"true"), None),
+                exact(b"b", None, Some(b"true")),
+            ],
+        )
+        .unwrap();
+        assert!(
+            change(
+                &mut io,
+                &mut m.clone(),
+                "current",
+                7,
+                vec![exact(b"a", Some(b"true"), Some(b"true"))]
+            )
+            .is_err()
+        );
+        assert!(
+            change(
+                &mut io,
+                &mut m.clone(),
+                "current",
+                7,
+                vec![exact(b"b", None, None)]
+            )
+            .is_err()
+        );
+        assert!(
+            change(
+                &mut io,
+                &mut m.clone(),
+                "current",
+                7,
+                vec![
+                    exact(b"d", Some(b"true"), Some(b"true")),
+                    exact(b"d", Some(b"true"), Some(b"true"))
+                ]
+            )
+            .is_err()
+        );
+        assert_eq!(
+            get(&mut io, &m, "current", b"d").unwrap(),
+            Some(b"true".to_vec())
+        );
+
+        for malformed in [&b" true"[..], &b"yes"[..]] {
+            let m = with_root(&mut io, "events", &[(b"x", malformed)]);
+            assert!(
+                change(
+                    &mut io,
+                    &mut m.clone(),
+                    "events",
+                    6,
+                    vec![observed(b"x", None)]
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_posting_batched_preimages_and_partial_failure_leave_the_predecessor_readable() {
+        let mut io = TestPages::default();
+        let keys = (0u32..3_308).map(u32::to_be_bytes).collect::<Vec<_>>();
+        let original = keys
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % 2 == 0)
+            .map(|(_, key)| (key.as_slice(), &b"true"[..]))
+            .collect::<Vec<_>>();
+        let mut m = with_root(&mut io, "current", &original);
+        let updates = keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| exact(key, (i % 2 == 0).then_some(b"true"), Some(b"true")))
+            .collect();
+        change(&mut io, &mut m, "current", 6, updates).unwrap();
+
+        // The last incorrect assertion comes after several blocks of staged
+        // work, mixing predecessor lookups satisfied by the base and overlay.
+        // A real Store discards those writes with its outer transaction.
+        let prepare = |wrong: bool| {
+            keys.iter()
+                .enumerate()
+                .map(|(i, key)| {
+                    exact(
+                        key,
+                        (!(wrong && i == keys.len() - 1)).then_some(b"true"),
+                        None,
+                    )
+                })
+                .collect()
+        };
+        let mut aborted = io.clone();
+        assert!(change(&mut aborted, &mut m.clone(), "current", 7, prepare(true)).is_err());
+        assert_eq!(role(&m, "current").unwrap().latest_cut(), 6);
+        let mut seen = 0;
+        assert!(
+            visit_after(&mut io, &m, "current", None, &mut |key, value| {
+                assert_eq!(key, keys[seen]);
+                assert_eq!(value, b"true");
+                seen += 1;
+                Ok(true)
+            })
+            .unwrap()
+        );
+        assert_eq!(seen, keys.len());
+        change(&mut io, &mut m, "current", 7, prepare(false)).unwrap();
+        assert!(
+            seek(&mut io, &m, "current", None, false, false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            seek(&mut io, &m, "current", None, true, false)
+                .unwrap()
+                .is_none()
+        );
+        let mut count = 0;
+        assert!(
+            visit_after(&mut io, &m, "current", None, &mut |_, _| {
+                count += 1;
+                Ok(true)
+            })
+            .unwrap()
+        );
+        assert_eq!(count, 0);
+    }
+}

@@ -25,6 +25,7 @@ import time
 
 from .json_support import canonical_json_bytes, loads_strict_json_bytes
 from .owner_content_projection import projection_profile_digest
+from .retained_rebuild_contract import POSTING_GRAPH_PHASES
 from .retained_rebuild_verify import RetainedVerifier, VerificationError, admit_derivation_boundary
 
 
@@ -440,7 +441,10 @@ class RetainedQualification:
                 work.update(unit="checked_endpoint_sources", completed_units=component["endpoint_sources_complete"],
                             total_units=component.get("sources"))
         elif phase == "graph":
-            if subphase == "walk":
+            if subphase in POSTING_GRAPH_PHASES:
+                work.update(unit="checked_graph_rows", completed_units=component["posting_rows_checked"],
+                            total_units=component["posting_rows_total"])
+            elif subphase == "walk":
                 # The frontier grows as references are discovered; discovered
                 # object count is not a final total or remaining-work bound.
                 work.update(unit="checked_graph_objects", completed_units=component.get("objects_checked", 0))

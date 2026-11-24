@@ -15,7 +15,7 @@ from research_core.retained_rebuild_contract import (
     RebuildContractError, request_digest, safe_failure, is_sqlite_interrupt,
     validate_progress, validate_request, validate_result, CONSTRUCTION_PHASES,
     CONSTRUCTION_ORDINARY_ROLES, construction_checkpoint_phase, BULK_RUN_COUNTERS, BULK_NATIVE_COUNTERS,
-    QUALIFICATION_NUMBERS, QUALIFICATION_PHASES, project_qualification,
+    POSTING_GRAPH_PHASES, QUALIFICATION_NUMBERS, QUALIFICATION_PHASES, project_qualification,
 )
 from research_core.retained_rebuild_job import RetainedJob, RebuildUnitExceeded, StopControl, StopRequested
 
@@ -715,7 +715,9 @@ class RetainedRebuildJobTests(unittest.TestCase):
                            **{name: maximum for name in QUALIFICATION_NUMBERS[component]}}
                 if component == "graph":
                     context.update(discovered_pending=0, last_object=None, coverage=None)
-                    if phase_name == "walk":
+                    if phase_name in POSTING_GRAPH_PHASES:
+                        context.update(posting_rows_checked=maximum, posting_rows_total=maximum)
+                    elif phase_name == "walk":
                         context["last_object"] = {"kind": "temporal_page", "checked_rows": maximum,
                                                   "total_rows": maximum, "body_bytes": maximum}
                     elif phase_name == "coverage":

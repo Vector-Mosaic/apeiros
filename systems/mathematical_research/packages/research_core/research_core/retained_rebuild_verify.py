@@ -1109,6 +1109,57 @@ class RetainedVerifier:
                 _fail("native temporal value has the wrong kind")
             self._raw_interval("actual", term, owner, value, item["born"], item["end"], work=work)
 
+    def _temporal_fragment_page(self, index, page, previous, limit):
+        """Check physical-page handoff and bounded v4 key-major change cursors."""
+        def tagged(value):
+            return type(value) is list and bool(value) and value[0] == "posting_segments"
+
+        def position(value):
+            if (not tagged(value) or len(value) != 4 or type(value[1]) is not int or value[1] <= 0
+                    or type(value[2]) is not str or type(value[3]) is not int
+                    or not 0 <= value[3] <= self.binding["target_cut"]):
+                _fail("temporal posting fragment cursor is malformed")
+            return value[1], _key([value[2]]), value[3]
+
+        next_after = page.get("next_after") if isinstance(page, Mapping) else None
+        extended = isinstance(page, Mapping) and "scanned_records" in page
+        if not (extended or tagged(previous) or tagged(next_after)):
+            self._page(page, previous)
+            return
+        from .native_store import POSTING_SEGMENT_FORMAT_ID
+        bridge = getattr(index, "bridge", None)
+        profile = index.descriptor.get("projection_profile_digest")
+        if (getattr(bridge, "format_id", None) != POSTING_SEGMENT_FORMAT_ID or not profile
+                or profile != bridge.profile_digest):
+            _fail("temporal posting fragment page belongs to another descriptor profile")
+        if not extended:
+            self._page(page, previous)
+            if (tagged(previous) or next_after != ["posting_segments"]
+                    or any(not isinstance(item, Mapping) or type(item.get("page_id")) is not int
+                           or item["page_id"] <= 0 for item in page["items"])):
+                _fail("invalid boundary between physical and posting fragments")
+            return
+        self._page(page, previous, content_export=True, allow_scanned_records=True)
+        scanned, items = page["scanned_records"], page["items"]
+        if (scanned > 128 or len(items) > min(scanned, limit)
+                or (previous is not None and not tagged(previous))):
+            _fail("temporal posting scan count or predecessor differs")
+        prior = None if previous is None or previous == ["posting_segments"] else position(previous)
+        last = prior
+        for item in items:
+            if (not isinstance(item, Mapping) or type(item.get("page_id")) is not int or item["page_id"] != 0
+                    or type(item.get("owner")) is not list or len(item["owner"]) != 1):
+                _fail("temporal posting export contains a physical or malformed fragment")
+            here = position(["posting_segments", item.get("term"), item["owner"][0], item.get("born")])
+            if last is not None and here <= last:
+                _fail("temporal posting export did not advance in qualified key order")
+            last = here
+        if page["has_more"]:
+            end = position(next_after)
+            if ((prior is not None and end <= prior) or (last is not None and end < last)
+                    or (scanned == len(items) and end != last)):
+                _fail("temporal posting scan did not account for its last change")
+
     def observe_timeline_step(self, index, *, limit=128, max_units=128,
                               deadline_monotonic=None, stop_requested=None):
         """Export, normalize and compare the complete temporal relation.
@@ -1131,7 +1182,10 @@ class RetainedVerifier:
         work = self._cursor("semantic_work")
         if stage in ("terms", "targets", "fragments"):
             page = index.audit_temporal(stage, after=cursor["native"], limit=limit)
-            self._page(page, cursor["native"])
+            if stage == "fragments":
+                self._temporal_fragment_page(index, page, cursor["native"], limit)
+            else:
+                self._page(page, cursor["native"])
             for item in page["items"]:
                 try:
                     self._temporal_item(stage, item, work=work)

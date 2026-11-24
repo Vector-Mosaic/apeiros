@@ -161,6 +161,72 @@ class VerifierTests(unittest.TestCase):
             self.verifier.add_selection("evidence", "E", "", cut, revision)
         derive(self.verifier)
 
+    def test_segment_timeline_resumes_across_physical_pages_and_deletions(self):
+        from types import SimpleNamespace
+        from research_core.native_store import POSTING_SEGMENT_FORMAT_ID
+
+        self.db.rollback()
+        self.db.execute("BEGIN")
+        profile = "1" * 64
+        descriptor = {"projection_profile_digest": profile}
+        self.verifier = RetainedVerifier(self.db, {**binding(), "target_descriptor": descriptor})
+        self.timeline()
+
+        class MixedIndex(LiteralTemporalIndex):
+            bridge = SimpleNamespace(format_id=POSTING_SEGMENT_FORMAT_ID, profile_digest=profile)
+
+            def __init__(self):
+                super().__init__(literal_intervals())
+                self.descriptor = descriptor
+                self.events = {}
+                self.base = []
+                self.empty_advances = 0
+                for row in self.pages["fragments"]:
+                    term, owner = row["term"], row["owner"][0]
+                    if row["born"] == 2:
+                        self.base.append(row)
+                    else:
+                        self.events[term, owner, row["born"]] = {**row, "page_id": 0}
+                    if row["end"] is not None:
+                        self.events.setdefault((term, owner, row["end"]), None)
+
+            def audit_temporal(self, role, *, after=None, limit=128):
+                if role != "fragments":
+                    return super().audit_temporal(role, after=after, limit=limit)
+                if after is None or after[0] != "posting_segments":
+                    n = 0 if after is None else after[1] + 1
+                    cursor = [11,n] if n+1<len(self.base) else ["posting_segments"]
+                    return {"items": [self.base[n]], "has_more": True, "next_after": cursor}
+                previous = tuple(after[1:])
+                key = next(k for k in sorted(self.events) if k > previous)
+                row = self.events[key]
+                more = key != max(self.events)
+                if more and row is None:
+                    self.empty_advances += 1
+                return {"items": [] if row is None else [row], "scanned_records": 1,
+                        "has_more": more, "next_after": ["posting_segments", *key] if more else None}
+
+        index = MixedIndex()
+        while not self.verifier.progress()["timeline_done"]:
+            self.verifier.observe_timeline_step(index, limit=1, max_units=16)
+            self.db.commit()
+            self.db.execute("BEGIN")
+            self.verifier = RetainedVerifier(self.db, {**binding(), "target_descriptor": descriptor})
+        self.assertGreater(index.empty_advances, 0)
+        self.assertEqual(self.verifier.progress()["actual_raw_intervals"], len(literal_intervals()))
+
+        previous = ["posting_segments", 1, "E", 2]
+        page = {"items": [], "next_after": ["posting_segments", 1, "E", 4], "has_more": True,
+                "scanned_records": 1}
+        for wrong in ({"scanned_records": 0}, {"scanned_records": 129}, {"next_after": previous},
+                      {"next_after": ["posting_segments", 1, "D", 5]},
+                      {"next_after": ["posting_segments", 1, "E", 6]}):
+            with self.subTest(wrong=wrong), self.assertRaises(VerificationError):
+                self.verifier._temporal_fragment_page(index, page | wrong, previous, 1)
+        index.bridge = SimpleNamespace(format_id=POSTING_SEGMENT_FORMAT_ID, profile_digest="2" * 64)
+        with self.assertRaises(VerificationError):
+            self.verifier._temporal_fragment_page(index, page, previous, 1)
+
     def test_semantic_work_counters_commit_rollback_reopen_and_close_exact_totals(self):
         add_source(self.verifier, 1, 1, "aba")
         add_source(self.verifier, 2, 3, "aca")

@@ -6,6 +6,28 @@
 use super::*;
 
 const OPERATION: &str = "native_compact_page_profile_adoption";
+const POSTING_SEGMENT_OPERATION: &str = "native_posting_segment_profile_adoption";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Step {
+    CompactPages,
+    PostingSegments,
+}
+
+impl Step {
+    fn formats(self) -> (&'static str, &'static str, u32) {
+        match self {
+            Self::CompactPages => (LEGACY_FORMAT_ID, PREDECESSOR_FORMAT_ID, 12),
+            Self::PostingSegments => (PREDECESSOR_FORMAT_ID, FORMAT_ID, 13),
+        }
+    }
+    fn profiles(self, state: &State) -> (&str, &str) {
+        match self {
+            Self::CompactPages => (&state.legacy_profile, &state.predecessor_profile),
+            Self::PostingSegments => (&state.predecessor_profile, &state.profile),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,6 +67,19 @@ pub(super) struct Binding {
 }
 
 impl Binding {
+    fn step(&self) -> Result<Step> {
+        match self.operation.as_str() {
+            OPERATION => Ok(Step::CompactPages),
+            POSTING_SEGMENT_OPERATION => Ok(Step::PostingSegments),
+            _ => Err("native profile adoption operation is unknown".into()),
+        }
+    }
+    pub(super) fn source_cut(&self) -> u64 { self.source_tail.project_commit }
+
+    pub(super) fn check_step(&self, expected: Step) -> Result<()> {
+        if self.step()? != expected { return Err("native profile binding occupies the wrong manifest field".into()); }
+        Ok(())
+    }
     pub(super) fn check_profiles(&self, current_profile: &str, legacy_profile: &str) -> Result<()> {
         if self.source_profile_digest != legacy_profile || self.target_profile_digest != current_profile {
             return Err("native profile adoption differs from configured source/target profiles".into());
@@ -52,8 +87,9 @@ impl Binding {
         Ok(())
     }
     fn check_shape(&self) -> Result<()> {
-        if self.contract_version != 1 || self.operation != OPERATION
-            || self.source_format_id != LEGACY_FORMAT_ID || self.target_format_id != FORMAT_ID
+        let (source, target, schema) = self.step()?.formats();
+        if self.contract_version != 1
+            || self.source_format_id != source || self.target_format_id != target
             || self.source_profile_digest == self.target_profile_digest
             || [&self.project_id, &self.root_identity, &self.command_id, &self.actor, &self.created_at]
                 .into_iter().any(|text| text.is_empty() || text.chars().count() > 4096)
@@ -63,7 +99,7 @@ impl Binding {
             || encode(self)?.len() > 16384
             || self.writer_epoch == 0 || self.writer_epoch > i64::MAX as u64
             || self.source_tail.project_id != self.project_id
-            || self.source_tail.schema_version != 12 || self.source_tail.root_digest_version != 6
+            || self.source_tail.schema_version != schema || self.source_tail.root_digest_version != 6
             || self.source_tail.project_commit >= i64::MAX as u64
             || self.source_tail.current_dependency_entry_count > i64::MAX as u64
             || self.source_tail.capture_coverage_entry_count > i64::MAX as u64
@@ -89,7 +125,8 @@ impl Binding {
         self.check_profiles(current_profile, legacy_profile)?;
         manifest.check(&self.previous_index_descriptor, legacy_profile)?;
         let temporal = manifest.temporal.as_ref().ok_or("native profile adoption requires temporal source custody")?;
-        if manifest.profile_adoption.is_some()
+        if manifest.posting_segment_profile_adoption.is_some()
+            || (self.step()? == Step::CompactPages && manifest.profile_adoption.is_some())
             || temporal.project_id != self.project_id || temporal.tree.latest_cut != self.source_tail.project_commit
         { return Err("native profile adoption differs from the exact legacy project/cut/profile".into()); }
         Ok(())
@@ -98,7 +135,22 @@ impl Binding {
     pub(super) fn check_manifest(&self, manifest: &Manifest) -> Result<()> {
         self.check_shape()?;
         let temporal = manifest.temporal.as_ref().ok_or("native adopted manifest requires temporal custody")?;
-        if manifest.profile != self.target_profile_digest
+        let newer = manifest.posting_segment_profile_adoption.as_ref();
+        let profile_at_step = if self.step()? == Step::CompactPages {
+            newer.map_or(&manifest.profile, |binding| &binding.source_profile_digest)
+        } else {
+            &manifest.profile
+        };
+        if self.step()? == Step::CompactPages && newer.is_some_and(|b|
+            b.project_id != self.project_id || b.root_identity != self.root_identity
+                || b.original_witness_sha256 != self.original_witness_sha256
+                || b.writer_epoch <= self.writer_epoch
+                || b.source_tail.project_commit <= self.source_tail.project_commit
+                || b.previous_index_descriptor.generation <= self.previous_index_descriptor.generation
+        ) {
+            return Err("native consecutive adoptions differ from their original custody".into());
+        }
+        if profile_at_step != &self.target_profile_digest
             || manifest.generation <= self.previous_index_descriptor.generation
             || temporal.project_id != self.project_id
             || temporal.tree.latest_cut <= self.source_tail.project_commit
@@ -124,14 +176,22 @@ impl State {
         }
         let binding: Binding = serde_json::from_value(request.clone())
             .map_err(|_| "native profile adoption has a different closed shape")?;
-        let (source, _) = Self::committed(db, &self.legacy_profile)?;
-        binding.check_source(&source, &self.profile, &self.legacy_profile)?;
-        let target_cut = binding.source_tail.project_commit.checked_add(1).ok_or("native adoption cut overflow")?;
-        self.begin_stage_for_profile(db, Some(binding.previous_index_descriptor.clone()), true)?;
+        let step = binding.step()?;
+        let (from_profile, to_profile) = step.profiles(self);
+        let (source, _) = Self::committed(db, from_profile)?;
+        self.check_adoption_profiles(&source)?;
+        binding.check_source(&source, to_profile, from_profile)?;
+        let target_profile = to_profile.to_owned();
+        let previous_cut = binding.source_tail.project_commit;
+        let target_cut = previous_cut.checked_add(1).ok_or("native adoption cut overflow")?;
+        self.begin_stage_for_profile(db, Some(binding.previous_index_descriptor.clone()), Some(step))?;
         let stage = self.stage.as_mut().ok_or("native adoption stage absent")?;
         Self::stage_check(db, stage)?;
-        stage.manifest.profile = self.profile.clone();
-        stage.manifest.profile_adoption = Some(binding);
+        stage.manifest.profile = target_profile.clone();
+        match step {
+            Step::CompactPages => stage.manifest.profile_adoption = Some(binding),
+            Step::PostingSegments => stage.manifest.posting_segment_profile_adoption = Some(binding),
+        }
         // Reuse the existing exact empty temporal transition. It authenticates
         // the current root and advances the horizon, but must not rewrite any
         // ordinary/temporal page or allocate replacement physical identities.
@@ -151,15 +211,32 @@ impl State {
             };
             temporal_index::advance(&mut view, temporal, target_cut, &[])?;
         }
+        if encode(temporal)? != encode(&expected_temporal)? {
+            return Err("native profile adoption attempted to change the frozen temporal roots".into());
+        }
+        if step == Step::PostingSegments {
+            // The empty v3 advance authenticated the old temporal root. Its
+            // allocator cutoffs and all physical base roots still equal the
+            // predecessor's, while latest_cut now includes this eventless cut.
+            temporal_index::bind_posting_base(temporal, previous_cut, target_cut)?;
+            // Check the hook's one authorized addition against every
+            // serialized predecessor field, including future physical roots.
+            let mut unchanged = serde_json::to_value(&*temporal).map_err(|e| e.to_string())?;
+            unchanged.as_object_mut().and_then(|fields| fields.remove("posting_segments"))
+                .ok_or("native posting-segment adoption lacks its initial temporal binding")?;
+            if unchanged != serde_json::to_value(&expected_temporal).map_err(|e| e.to_string())? {
+                return Err("native posting-segment adoption changed frozen temporal custody".into());
+            }
+            engine_posting_segments::bind_ordinary_base(&mut stage.manifest, previous_cut, target_cut)?;
+        }
         if stage.next_page != old_next || encode(&stage.manifest.roots)? != old_roots
-            || encode(stage.manifest.temporal.as_ref().unwrap())? != encode(&expected_temporal)?
             || db.count("SELECT count(*) FROM temp.rhx_stage_pages")? != 0
             || db.count("SELECT count(*) FROM temp.rhx_stage_blobs")? != 0
             || db.count("SELECT count(*) FROM temp.rhx_stage_blob_refs")? != 0
         { return Err("native profile adoption attempted a nonempty physical/source transition".into()); }
         stage.manifest.next_page = stage.next_page;
         let successor = stage.manifest.descriptor()?;
-        stage.manifest.check(&successor, &self.profile)?;
+        stage.manifest.check(&successor, &target_profile)?;
         serde_json::to_value(successor).map_err(|error| error.to_string())
     }
 }
@@ -181,6 +258,7 @@ mod tests {
             },
             terms: None, owner_keys: None, targets: None, next_term: 1,
             compact: crate::compact_dictionary::CompactState::default(),
+            posting_segments: None,
         });
         let binding = Binding {
             contract_version: 1, operation: OPERATION.into(), project_id: "project".into(),
@@ -193,7 +271,7 @@ mod tests {
                 capture_coverage_root_digest: "1".repeat(64), capture_coverage_entry_count: 9,
             },
             previous_index_descriptor: source.descriptor().unwrap(), original_witness_sha256: "2".repeat(64),
-            source_format_id: LEGACY_FORMAT_ID.into(), target_format_id: FORMAT_ID.into(),
+            source_format_id: LEGACY_FORMAT_ID.into(), target_format_id: PREDECESSOR_FORMAT_ID.into(),
             source_profile_digest: legacy, target_profile_digest: current,
             command_id: "adoption-command".into(), actor: "operator".into(), writer_epoch: 5,
             created_at: "2026-10-22T00:00:00Z".into(), qualification_sha256: "3".repeat(64),
@@ -279,6 +357,89 @@ mod tests {
     }
 
     #[test]
+    fn configured_profile_requires_its_own_complete_posting_basis() {
+        let (compact, _) = fixture();
+        let current = "4".repeat(64);
+        let state = State { profile:current.clone(), predecessor_profile:compact.profile.clone(), ..Default::default() };
+        state.check_adoption_profiles(&compact).unwrap();
+        let mut future=compact.clone();
+        future.profile=current;
+        assert!(state.check_adoption_profiles(&future).is_err());
+        let cut=future.temporal.as_ref().unwrap().tree.latest_cut;
+        temporal_index::bind_rebuilt_postings(&mut future,cut).unwrap();
+        state.check_adoption_profiles(&future).unwrap();
+        future.profile=compact.profile;
+        assert!(state.check_adoption_profiles(&future).is_err());
+    }
+
+    #[test]
+    fn posting_adoption_preserves_both_original_histories_and_rejects_invalid_chain() {
+        let (legacy, compact) = fixture();
+        let v4 = "3".repeat(64);
+        let state = State {
+            profile: v4.clone(), predecessor_profile: compact.target_profile_digest.clone(),
+            legacy_profile: compact.source_profile_digest.clone(), ..Default::default()
+        };
+        for adopted_from_v2 in [false, true] {
+            let mut middle = legacy.clone();
+            middle.profile = state.predecessor_profile.clone();
+            middle.generation += 1;
+            middle.temporal.as_mut().unwrap().tree.latest_cut += 1;
+            if adopted_from_v2 { middle.profile_adoption = Some(compact.clone()); }
+            let mut segments = compact.clone();
+            segments.operation = POSTING_SEGMENT_OPERATION.into();
+            segments.source_format_id = PREDECESSOR_FORMAT_ID.into();
+            segments.target_format_id = FORMAT_ID.into();
+            segments.source_profile_digest = state.predecessor_profile.clone();
+            segments.target_profile_digest = state.profile.clone();
+            segments.source_tail.project_commit += 1;
+            segments.source_tail.schema_version = 13;
+            segments.writer_epoch += 1;
+            segments.previous_index_descriptor = middle.descriptor().unwrap();
+            segments.check_source(&middle, &state.profile, &state.predecessor_profile).unwrap();
+            for mutate in [0,1,2] {
+                let mut bad = segments.clone();
+                match mutate {
+                    0 => bad.source_tail.schema_version = 12,
+                    1 => bad.source_tail.project_commit += 1,
+                    _ => bad.previous_index_descriptor.root_digest = "7".repeat(64),
+                }
+                assert!(bad.check_source(&middle,&state.profile,&state.predecessor_profile).is_err());
+            }
+            let mut successor = middle.clone();
+            successor.profile = state.profile.clone();
+            successor.generation += 1;
+            successor.temporal.as_mut().unwrap().tree.latest_cut += 1;
+            successor.posting_segment_profile_adoption = Some(segments.clone());
+            let cut = segments.source_tail.project_commit;
+            temporal_index::bind_posting_base(successor.temporal.as_mut().unwrap(), cut, cut + 1).unwrap();
+            engine_posting_segments::bind_ordinary_base(&mut successor, cut, cut + 1).unwrap();
+            let descriptor = successor.descriptor().unwrap();
+            successor.check(&descriptor, &state.profile).unwrap();
+            state.check_adoption_profiles(&successor).unwrap();
+            assert_eq!(successor.profile_adoption.is_some(), adopted_from_v2);
+            assert_eq!(segments.previous_index_descriptor, middle.descriptor().unwrap());
+            assert!(segments.check_source(&successor,&state.profile,&state.predecessor_profile).is_err());
+            let mut cross = successor.clone();
+            cross.profile_adoption = Some(segments.clone());
+            assert!(cross.check(&cross.descriptor().unwrap(), &state.profile).is_err());
+            if adopted_from_v2 {
+                for mutate in [0,1,2,3] {
+                    let mut wrong_chain = successor.clone();
+                    let after = wrong_chain.posting_segment_profile_adoption.as_mut().unwrap();
+                    match mutate {
+                        0 => after.original_witness_sha256 = "8".repeat(64),
+                        1 => after.root_identity = "other root".into(),
+                        2 => after.writer_epoch = compact.writer_epoch,
+                        _ => after.source_tail.project_commit = compact.source_tail.project_commit,
+                    }
+                    assert!(wrong_chain.check(&wrong_chain.descriptor().unwrap(), &state.profile).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn profile_adoption_bounds_match_store_unicode_and_canonical_envelope() {
         let (_, binding) = fixture();
         let mut boundary = binding.clone(); boundary.actor = "a".repeat(4096);
@@ -295,10 +456,19 @@ mod tests {
     #[test]
     fn profile_adoption_construction_selects_explicit_legacy_or_current() {
         let state = State { profile: "b".repeat(64), legacy_profile: "a".repeat(64), ..Default::default() };
-        let (profile, mode, request) = state.construction_request(&json!({"action":"inspect"})).unwrap();
-        assert_eq!(profile, state.profile);
+        let control = json!({"action":"inspect"});
+        if posting_segments::BULK_READY {
+            let (profile, mode, request) = state.construction_request(&control).unwrap();
+            assert_eq!(profile, state.profile);
+            assert!(matches!(mode, pages::PageFormat::CompactV3));
+            assert_eq!(request, control);
+        } else {
+            assert!(state.construction_request(&control).is_err());
+        }
+        let (profile, mode, request) = state.construction_request(&json!({"action":"inspect","format_id":PREDECESSOR_FORMAT_ID})).unwrap();
+        assert_eq!(profile, state.predecessor_profile);
         assert!(matches!(mode, pages::PageFormat::CompactV3));
-        assert_eq!(request, json!({"action":"inspect"}));
+        assert_eq!(request, control);
         let (profile, mode, request) = state.construction_request(&json!({"action":"inspect","format_id":LEGACY_FORMAT_ID})).unwrap();
         assert_eq!(profile, state.legacy_profile);
         assert!(matches!(mode, pages::PageFormat::LegacyV2));

@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 
 from research_core import retained_rebuild_evaluation as evaluation
 from research_core import retained_rebuild_graph_reader as reader
-from research_core.native_store import FORMAT_ID, LEGACY_FORMAT_ID, admitted_library
+from research_core.native_store import FORMAT_ID, LEGACY_FORMAT_ID, POSTING_SEGMENT_FORMAT_ID, admitted_library
 from research_core.owner_content_projection import projection_profile_digest
 from research_core.retained_rebuild_contract import (
     EVALUATION_GRAPH_BINDING_SCHEMA, RebuildContractError, evaluation_binding_digest,
@@ -128,6 +128,17 @@ class GraphReaderTests(unittest.TestCase):
                 with self.assertRaises(RebuildContractError):
                     reader.admit_graph_reader(binding, request)  # Legacy code cannot read a v3 artifact.
 
+                capabilities["format_id"] = POSTING_SEGMENT_FORMAT_ID
+                all_formats = [LEGACY_FORMAT_ID, FORMAT_ID, POSTING_SEGMENT_FORMAT_ID]
+                for selected_format in all_formats:
+                    request, _descriptor, _completion, binding, receipt = graph_fixture(selected_format)
+                    for wrong in ([POSTING_SEGMENT_FORMAT_ID], list(reversed(all_formats)), all_formats[1:]):
+                        capabilities["readable_format_ids"] = wrong
+                        with self.subTest(formats=wrong), self.assertRaises(RebuildContractError):
+                            reader.admit_graph_reader(binding, request)
+                    capabilities["readable_format_ids"] = all_formats
+                    self.assertEqual(reader.admit_graph_reader(binding, request)[1], receipt)
+
     def test_graph_connection_is_immutable_and_separate_without_environment_changes(self):
         request, descriptor, _completion, binding, receipt = graph_fixture(LEGACY_FORMAT_ID)
         with tempfile.TemporaryDirectory() as directory:
@@ -160,7 +171,8 @@ class GraphReaderTests(unittest.TestCase):
                 for operation in ("audit_graph_roots", "audit_graph_node", "audit_graph_inventory"):
                     self.assertEqual(graph.audit_graph_probe({"op": operation}), {"probe": True})
                     self.assertEqual(probes[-1], (descriptor, {"op": operation}))
-                for query in ({"op": "apply_delta"}, {"op": "temporal_info"}, {"op": "rhx_profile_adopt"}, []):
+                for query in ({"op": "apply_delta"}, {"op": "temporal_info"}, {"op": "rhx_profile_adopt"},
+                              {"op": "audit_graph_posting_roots"}, {"op": "audit_graph_posting_history"}, []):
                     with self.subTest(query=query), self.assertRaises(ValueError):
                         graph.audit_graph_probe(query)
                 self.assertEqual(len(probes), 3)
@@ -180,7 +192,8 @@ class GraphReaderTests(unittest.TestCase):
 
     def test_graph_connection_requires_exact_configured_receipt_profile_and_descriptor(self):
         for selected_format, runtime_format in ((LEGACY_FORMAT_ID, LEGACY_FORMAT_ID),
-                (LEGACY_FORMAT_ID, FORMAT_ID), (FORMAT_ID, FORMAT_ID)):
+                (LEGACY_FORMAT_ID, FORMAT_ID), (FORMAT_ID, FORMAT_ID),
+                (POSTING_SEGMENT_FORMAT_ID, POSTING_SEGMENT_FORMAT_ID)):
             with self.subTest(selected_format=selected_format, runtime_format=runtime_format), tempfile.TemporaryDirectory() as directory:
                 request, descriptor, _completion, binding, receipt = graph_fixture(selected_format)
                 database = Path(directory) / "workspace.sqlite3"
@@ -195,6 +208,14 @@ class GraphReaderTests(unittest.TestCase):
                 with patch.object(reader, "admit_graph_reader", return_value=(Path(directory) / "reader.so", receipt)), \
                         patch.object(reader, "NativeConnection", side_effect=loaded), patch.object(evaluation, "_bind_files"):
                     graph = reader.GraphReader(layout, request, binding, descriptor)
+                    if selected_format == POSTING_SEGMENT_FORMAT_ID:
+                        calls = []
+                        graph.connection.create_function("rhx_read", 2, lambda _d, q: calls.append(json.loads(q)) or "{}")
+                        for op in ("audit_graph_posting_roots", "audit_graph_posting_history"):
+                            self.assertEqual(graph.audit_graph_probe({"op": op}), {})
+                            self.assertEqual(calls[-1], {"op": op})
+                        with self.assertRaises(ValueError):
+                            graph.audit_graph_probe({"op": "profile_adoption"})
                     graph.close()
                     with self.assertRaises(RebuildContractError):
                         reader.GraphReader(layout, request, binding, {**descriptor, "root_digest": "0" * 64})

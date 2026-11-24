@@ -15,6 +15,7 @@ from collections.abc import Mapping
 import sqlite3
 import time
 
+from .native_store import POSTING_SEGMENT_FORMAT_ID
 from .json_support import canonical_json_bytes, loads_strict_json_bytes
 
 
@@ -24,6 +25,20 @@ PRESENT = "01" * 32
 ROLES = frozenset(("current", "events", "heads", "occurrences", "ordinary",
     "temporal_directory", "temporal_roots", "terms", "owner_keys", "targets",
     "owner_by_digest", "owner_by_id", "target_by_digest", "target_by_id", "term_by_id"))
+
+
+POSTING_ROLES = ("current", "events", "temporal")
+
+
+def _posting_root_name(role):
+    if type(role) is not str:
+        _fail("posting root role is missing")
+    parts = role.split("_")
+    if (len(parts) != 3 or parts[0] != "posting" or parts[1] not in POSTING_ROLES
+            or not 1 <= len(parts[2]) <= 19 or not parts[2].isascii() or not parts[2].isdecimal()
+            or len(parts[2]) > 1 and parts[2][0] == "0"):
+        _fail("posting root has an invalid group or ordinal")
+    return POSTING_ROLES.index(parts[1]), int(parts[2])
 
 
 class GraphVerificationError(ValueError):
@@ -89,6 +104,8 @@ _DDL = (
     "CREATE INDEX IF NOT EXISTS rgv_incoming_order ON rgv_incoming(child,born,end,serial)",
     "CREATE TABLE IF NOT EXISTS rgv_roots(cut BLOB PRIMARY KEY,child INTEGER NOT NULL) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS rgv_head(side TEXT NOT NULL,owner BLOB NOT NULL,revision BLOB NOT NULL,PRIMARY KEY(side,owner)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS rgv_posting_mutation(role TEXT NOT NULL,key BLOB NOT NULL,cut BLOB NOT NULL,value BLOB NOT NULL,PRIMARY KEY(role,key,cut)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS rgv_posting_current(key BLOB PRIMARY KEY,owner BLOB NOT NULL) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS rgv_event(key BLOB PRIMARY KEY,prefix BLOB NOT NULL,present INTEGER NOT NULL) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS rgv_occurrence(key BLOB PRIMARY KEY,digest TEXT NOT NULL) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS rgv_term(id INTEGER PRIMARY KEY,value BLOB NOT NULL)",
@@ -152,6 +169,12 @@ class RetainedGraphVerifier:
 
     def progress(self):
         state = self._state()
+        if state["phase"] == "posting_roots":
+            state.update(posting_rows_checked=state["posting_cursor"], posting_rows_total=state["posting_segments"]["root_count"])
+        elif state["phase"] == "posting_history":
+            state.update(posting_rows_checked=state["posting_history_checked"], posting_rows_total=state["posting_history_total"])
+        elif state["phase"] == "effective_current":
+            state.update(posting_rows_checked=state["effective_current_checked"], posting_rows_total=state["effective_current_total"])
         return {"contract": "research_core.retained_graph_verifier.v1", **state,
                 "complete_graph": state["phase"] == "complete", "source_relation": False,
                 "qualification_complete": False}
@@ -168,7 +191,10 @@ class RetainedGraphVerifier:
     def _enqueue(self, reference, state, *, identity=None):
         kind = reference.get("kind")
         if kind == "map_page":
-            if set(reference) != {"kind", "role", "root"} or reference["role"] not in ROLES:
+            if set(reference) != {"kind", "role", "root"}:
+                _fail("map frontier reference differs")
+            if reference["role"] not in ROLES and (not state.get("posting_segments")
+                    or self.db.execute("SELECT 1 FROM rgv_domain WHERE role=?", (reference["role"],)).fetchone() is None):
                 _fail("map frontier reference differs")
             number = _nat(reference["root"]["id"], positive=True)
             key, priority, expected = f"p:{number:020d}", 0, {}
@@ -245,6 +271,175 @@ class RetainedGraphVerifier:
             _fail("native manifest nonempty domain has no exact root")
         state.update(phase="walk", temporal=dict(temporal), next_page=result["next_page"])
 
+        # The graph-only reader binds the exact sealed artifact. Ordinary native
+        # readers can select an older descriptor on a newer writer binary.
+        bound = getattr(index, "binding", None)
+        if isinstance(bound, Mapping) and "format_id" in bound:
+            segmented = bound["format_id"] == POSTING_SEGMENT_FORMAT_ID
+        elif getattr(index, "bridge", None) is not None:
+            segmented = (index.bridge.format_id == POSTING_SEGMENT_FORMAT_ID
+                         and index.descriptor["projection_profile_digest"] == index.bridge.profile_digest)
+        else:
+            segmented = None
+        if segmented is not None and segmented != ("posting_segments" in result):
+            _fail("posting root metadata differs from the sealed artifact profile")
+        if "posting_segments" in result:
+            posting = result["posting_segments"]
+            if (not isinstance(posting, Mapping) or set(posting) != {"contract", "base_cut", "root_count"}
+                    or type(posting["contract"]) is not int or posting["contract"] != 1
+                    or _nat(posting["base_cut"]) > self.binding["target_cut"]
+                    or _nat(posting["root_count"]) >= result["next_page"]):
+                _fail("posting segment base or physical root count differs")
+            state.update(phase="posting_roots", posting_segments=dict(posting), posting_cursor=0,
+                         posting_group=-1, posting_ordinal=-1, posting_history_checked=0, posting_history_total=0,
+                         effective_current_checked=0,
+                         effective_current_total=next(d["count"] for d in domains if d["role"] == "current"))
+
+    def _posting_roots(self, index, state, limit, byte_limit):
+        start = state["posting_cursor"]
+        total = state["posting_segments"]["root_count"]
+        page = self._probe(index, {"op": "audit_graph_posting_roots", "cursor": start}, limit, byte_limit)
+        rows, done = page.get("rows"), page.get("done")
+        if (type(rows) is not list or len(rows) > limit or _nat(page.get("total")) != total
+                or type(done) is not bool or "next_cursor" not in page or start + len(rows) > total
+                or done != (start + len(rows) == total)
+                or (page.get("next_cursor") is not None if done else
+                    not rows or _nat(page.get("next_cursor")) != start + len(rows))):
+            _fail("posting root page has an invalid extent or continuation")
+        for ref in rows:
+            if not isinstance(ref, Mapping) or set(ref) != {"kind", "role", "root"} or ref["kind"] != "map_page":
+                _fail("posting root reference differs")
+            group, ordinal = _posting_root_name(ref["role"])
+            if (group < state["posting_group"]
+                    or ordinal != (state["posting_ordinal"] + 1 if group == state["posting_group"] else 0)):
+                _fail("posting root group or ordinal is missing or repeated")
+            root = ref["root"]
+            if (not isinstance(root, Mapping) or _nat(root.get("id"), positive=True) >= state["next_page"]):
+                _fail("posting root exceeds its authenticated page allocator")
+            count = _nat(root.get("count"), positive=True)
+            self.db.execute("INSERT INTO rgv_domain(role,expected) VALUES(?,?)", (ref["role"], count))
+            self._enqueue(ref, state)
+            state["map_rows_total"] += count
+            state["domains_total"] += 1
+            state.update(posting_group=group, posting_ordinal=ordinal)
+        state["posting_cursor"] += len(rows)
+        if done:
+            state.update(phase="walk")
+        return len(rows)
+
+    def _selected_temporal_value(self, term_id, owner_hex, value):
+        term = self.db.execute("SELECT value FROM rgv_term WHERE id=?", (_nat(term_id, positive=True),)).fetchone()
+        if term is None:
+            _fail("temporal leaf references an absent term")
+        term = _load(term[0])
+        if value is None:
+            return
+        _digest(value)
+        if term[0] == "lexical":
+            if value != PRESENT:
+                _fail("lexical temporal value is not presence")
+            return
+        target = self.db.execute("SELECT value FROM rgv_target WHERE digest=?", (value,)).fetchone()
+        if target is None:
+            _fail("temporal leaf references an absent target")
+        target = _load(target[0])
+        if (target[:4] != term[1:5] or _key([target[4]]).hex() != owner_hex
+                or self.db.execute("SELECT 1 FROM rgv_occurrence WHERE key=?", (_key(target),)).fetchone() is None):
+            _fail("temporal head target crosses scope or has no exact occurrence")
+        self.db.execute("UPDATE rgv_target SET used=1 WHERE digest=?", (value,))
+
+    def _posting_change(self, state, role, item):
+        if not isinstance(item, Mapping) or set(item) != {"key", "cut", "value"} or type(item["key"]) is not list:
+            _fail("posting history row has an invalid shape")
+        key, cut, value = item["key"], _nat(item["cut"]), item["value"]
+        if not state["posting_segments"]["base_cut"] < cut <= self.binding["target_cut"]:
+            _fail("posting history mutation is outside its sealed range")
+        if role == "temporal":
+            if len(key) != 2 or _nat(key[0], positive=True) >= state["temporal"]["next_term"] or type(key[1]) is not str:
+                _fail("temporal posting identity differs")
+            if value is not None:
+                _digest(value)
+        else:
+            if (len(key) != (7 if role == "current" else 8) or any(type(k) is not str for k in key[:7])
+                    or role == "events" and (type(key[7]) is not int or key[7] < 0)):
+                _fail("ordinary posting history key differs")
+            if role == "current" and value is not None and value is not True:
+                _fail("current posting membership is not presence")
+            if role == "events" and value is not None and type(value) is not bool:
+                _fail("event posting is not boolean or absent")
+        return key, cut, value
+
+    def _posting_history(self, index, state, limit, byte_limit):
+        role = state["history_role"]
+        after = state["history_after"]
+        page = self._probe(index, {"op": "audit_graph_posting_history", "role": role, "after": after},
+                           limit, byte_limit)
+        rows, done = page.get("rows"), page.get("done")
+        if type(rows) is not list or len(rows) > limit or type(done) is not bool:
+            _fail("posting history page is invalid")
+        previous = (_key(after[0]), after[1]) if after is not None else None
+        last = None
+        for item in rows:
+            key, cut, value = self._posting_change(state, role, item)
+            encoded = _key(key)
+            if previous is not None and (encoded, cut) <= previous:
+                _fail("posting history repeats or reorders a key and cut")
+            previous, last = (encoded, cut), [key, cut]
+            matched = self.db.execute("DELETE FROM rgv_posting_mutation WHERE role=? AND key=? AND cut=? AND value=?",
+                                      (role, encoded, _time(cut), _raw(value)))
+            if matched.rowcount != 1:
+                _fail("posting history change has no matching physical mutation")
+            if role == "temporal":
+                self._selected_temporal_value(key[0], _key(key[1:]).hex(), value)
+            elif role == "current":
+                if value is None:
+                    if self.db.execute("DELETE FROM rgv_posting_current WHERE key=?", (encoded,)).rowcount != 1:
+                        _fail("posting removal has no predecessor")
+                    state["effective_current_total"] -= 1
+                elif value is True:
+                    state["effective_current_total"] += 1
+                    self.db.execute("INSERT INTO rgv_posting_current VALUES(?,?)", (encoded, _key(key[:4] + key[6:7])))
+            else:
+                old = self.db.execute("SELECT present FROM rgv_event WHERE key=?", (encoded,)).fetchone()
+                if value is None:
+                    if old is None:
+                        _fail("event removal has no predecessor")
+                    self.db.execute("DELETE FROM rgv_event WHERE key=?", (encoded,))
+                    state["domain_totals"]["events"] -= 1
+                elif type(value) is bool and (old is None or bool(old[0]) != value):
+                    if old is None:
+                        state["domain_totals"]["events"] += 1
+                    self.db.execute("INSERT INTO rgv_event VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET present=excluded.present",
+                                    (encoded, _key(key[:7]), int(value)))
+                else:
+                    _fail("event posting is malformed or repeats its predecessor")
+            self._checked(state, "posting_history_checked")
+        if "next_after" not in page or (page["next_after"] is not None if done else
+                last is None or _raw(page["next_after"]) != _raw(last)):
+            _fail("posting history continuation does not name the last change")
+        if done:
+            if self.db.execute("SELECT 1 FROM rgv_posting_mutation WHERE role=? LIMIT 1", (role,)).fetchone():
+                _fail("posting history omits an authenticated physical mutation")
+            group = POSTING_ROLES.index(role) + 1
+            if group == len(POSTING_ROLES):
+                state.update(phase="effective_current", after=None)
+            else:
+                state.update(history_role=POSTING_ROLES[group], history_after=None)
+        else:
+            state["history_after"] = last
+        return len(rows)
+
+    def _effective_current(self, state):
+        after = b"" if state["after"] is None else bytes.fromhex(state["after"])
+        row = self.db.execute("SELECT key,owner FROM rgv_posting_current WHERE key>? ORDER BY key LIMIT 1", (after,)).fetchone()
+        if row is None:
+            state.update(phase="domains", after="")
+        else:
+            if self.db.execute("SELECT 1 FROM rgv_head WHERE side='head' AND owner=?", (row[1],)).fetchone() is None:
+                _fail("effective current posting has no selected owner")
+            state["after"] = bytes(row[0]).hex()
+            self._checked(state, "effective_current_checked")
+
     def _incoming(self, state, child, born, end, root, height, lo, hi):
         _nat(child, positive=True)
         if not _nat(born) < _nat(end):
@@ -288,22 +483,7 @@ class RetainedGraphVerifier:
                 self.db.execute("INSERT INTO rgv_epoch VALUES(?,?,?,?,?)", (node["id"], _time(row["born"]),
                                 _time(row["end"]), _nat(row["live"]), int(row["branch_partition"])))
             elif tag == "leaf":
-                term = self.db.execute("SELECT value FROM rgv_term WHERE id=?", (row["term"],)).fetchone()
-                if term is None:
-                    _fail("temporal leaf references an absent term")
-                term = _load(term[0])
-                if term[0] == "lexical":
-                    if row["value_digest"] != PRESENT:
-                        _fail("lexical temporal value is not presence")
-                else:
-                    target = self.db.execute("SELECT value FROM rgv_target WHERE digest=?", (row["value_digest"],)).fetchone()
-                    if target is None:
-                        _fail("temporal leaf references an absent target")
-                    target = _load(target[0])
-                    if (target[:4] != term[1:5] or _key([target[4]]).hex() != row["owner_key_hex"]
-                            or self.db.execute("SELECT 1 FROM rgv_occurrence WHERE key=?", (_key(target),)).fetchone() is None):
-                        _fail("temporal head target crosses scope or has no exact occurrence")
-                    self.db.execute("UPDATE rgv_target SET used=1 WHERE digest=?", (row["value_digest"],))
+                self._selected_temporal_value(row["term"], row["owner_key_hex"], _digest(row["value_digest"]))
             else:
                 _fail("native temporal row is unsupported")
             return []
@@ -312,6 +492,21 @@ class RetainedGraphVerifier:
             return [({"kind": "map_page", "role": role, "root": row["root"]}, None)]
         self.db.execute("UPDATE rgv_domain SET seen=seen+1 WHERE role=?", (role,))
         state["map_rows_checked"] += 1
+        if role not in ROLES and state.get("posting_segments"):
+            group, _ = _posting_root_name(role)
+            if (tag != "posting_storage_row" or set(row) != {"type", "role", "key_hex", "value_sha256", "value_bytes", "mutation"}
+                    or row["role"] != role or type(row["key_hex"]) is not str or not row["key_hex"]
+                    or len(row["key_hex"]) % 2 or any(c not in "0123456789abcdef" for c in row["key_hex"])):
+                _fail("posting storage leaf has an invalid shape")
+            _digest(row["value_sha256"])
+            _nat(row["value_bytes"])
+            if row["mutation"] is not None:
+                domain = POSTING_ROLES[group]
+                key, cut, value = self._posting_change(state, domain, row["mutation"])
+                state["posting_history_total"] += 1
+                self.db.execute("INSERT INTO rgv_posting_mutation VALUES(?,?,?,?)",
+                                (domain, _key(key), _time(cut), _raw(value)))
+            return []
         if tag == "directory" and role == "temporal_directory":
             return [({"kind": "temporal_page", "id": row["id"]}, None)]
         if tag == "temporal_root" and role == "temporal_roots":
@@ -328,6 +523,10 @@ class RetainedGraphVerifier:
             key, value = row["key"], row["value"]
             if role == "heads":
                 self.db.execute("INSERT INTO rgv_head VALUES('head',?,?)", (_key(key), _raw(value["revision"])))
+            elif role == "current" and state.get("posting_segments"):
+                if type(key) is not list or len(key) != 7 or any(type(k) is not str for k in key) or value is not True:
+                    _fail("frozen current posting differs")
+                self.db.execute("INSERT INTO rgv_posting_current VALUES(?,?)", (_key(key), _key(key[:4] + key[6:7])))
             elif role == "events":
                 self.db.execute("INSERT INTO rgv_event VALUES(?,?,?)", (_key(key), _key(key[:7]), int(value)))
             elif role == "occurrences":
@@ -344,7 +543,10 @@ class RetainedGraphVerifier:
         found = self.db.execute("SELECT key,request,expected,cursor,total,node FROM rgv_object WHERE done=0 "
                                 "ORDER BY priority,key LIMIT 1").fetchone()
         if found is None:
-            state.update(phase="domains", after="", last_object=None)
+            if state.get("posting_segments"):
+                state.update(phase="posting_history", history_role=POSTING_ROLES[0], history_after=None, last_object=None)
+            else:
+                state.update(phase="domains", after="", last_object=None)
             return
         key, raw_request, raw_expected, cursor, total, previous = found
         request, expected = _load(raw_request), _load(raw_expected)
@@ -579,9 +781,9 @@ class RetainedGraphVerifier:
             self.db.execute("SAVEPOINT retained_graph_unit")
             try:
                 phase = state["phase"]
-                if phase in {"roots", "walk", "inventory"}:
+                if phase in {"roots", "posting_roots", "posting_history", "walk", "inventory"}:
                     rows = getattr(self, "_" + phase)(index, state, min(limit, remaining), byte_limit)
-                elif phase in {"domains", "heads", "events", "root_intervals", "coverage", "targets"}:
+                elif phase in {"effective_current", "domains", "heads", "events", "root_intervals", "coverage", "targets"}:
                     getattr(self, "_" + phase)(state)
                     rows = None
                 else:

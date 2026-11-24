@@ -416,6 +416,7 @@ fn assemble(
     cut: u64,
     next_page: u64,
     parts: &BTreeMap<Role, Part>,
+    segmented: bool,
 ) -> Result<Manifest> {
     if profile.is_empty()
         || project_id.is_empty()
@@ -487,6 +488,9 @@ fn assemble(
         next_term,
         context.compact,
     )?);
+    if segmented {
+        temporal_index::bind_rebuilt_postings(&mut manifest, cut)?;
+    }
     manifest.check(&manifest.descriptor()?, profile)?;
     Ok(manifest)
 }
@@ -608,6 +612,7 @@ pub(super) fn dispatch(
     db: Db,
     configured_profile: &str,
     page_format: pages::PageFormat,
+    segmented: bool,
     request: Value,
     assembly: Option<crate::bulk_packed::Shared>,
 ) -> Result<Value> {
@@ -708,6 +713,7 @@ pub(super) fn dispatch(
                 closure.cut,
                 actual_next_page(db)?,
                 &components,
+                segmented,
             )?;
             authenticate_roots(db, page_format, &components)?;
             let descriptor = manifest.descriptor()?;
@@ -741,6 +747,7 @@ pub(super) fn dispatch(
                 closure.cut,
                 actual_next_page(db)?,
                 &components,
+                segmented,
             )?;
             if encode(&manifest)? != encode(&seal.manifest)?
                 || manifest.descriptor()? != seal.descriptor
@@ -850,7 +857,7 @@ mod tests {
     }
     #[test]
     fn generation_is_fresh_not_scientific_cut_and_manifest_reopens() {
-        let manifest = assemble("profile", "project", 41, 4, &empty_parts(41)).unwrap();
+        let manifest = assemble("profile", "project", 41, 4, &empty_parts(41), false).unwrap();
         assert_eq!(manifest.generation, 1);
         assert_eq!(manifest.next_page, 4);
         assert_eq!(manifest.roots.len(), 5);
@@ -868,29 +875,43 @@ mod tests {
     fn missing_component_count_cut_context_and_allocator_are_rejected() {
         let mut p = empty_parts(4);
         p.remove(&Role::Current);
-        assert!(assemble("p", "project", 4, 4, &p).is_err());
+        assert!(assemble("p", "project", 4, 4, &p, false).is_err());
         p = empty_parts(4);
         p.insert(Role::EndpointClosure, Part::Endpoints(1));
-        assert!(assemble("p", "project", 4, 4, &p).is_err());
+        assert!(assemble("p", "project", 4, 4, &p, false).is_err());
         p = empty_parts(4);
-        assert!(assemble("p", "project", 5, 4, &p).is_err());
-        assert!(assemble("p", "project", 4, 3, &p).is_err());
+        assert!(assemble("p", "project", 5, 4, &p, false).is_err());
+        assert!(assemble("p", "project", 4, 3, &p, false).is_err());
         if let Part::Temporal { context, .. } = p.get_mut(&Role::Temporal).unwrap() {
             context.compact.owners.next_id = 2;
         }
-        assert!(assemble("p", "project", 4, 4, &p).is_err());
+        assert!(assemble("p", "project", 4, 4, &p, false).is_err());
         p = empty_parts(4);
         p.insert(Role::OwnerFull, Part::Ordinary(Some(page(4, 1))));
-        assert!(assemble("p", "project", 4, 5, &p).is_err());
+        assert!(assemble("p", "project", 4, 5, &p, false).is_err());
     }
+    #[test]
+    fn bulk_frozen_endpoint_keeps_all_predecessor_roots_and_pages() {
+        let source = empty_parts(41);
+        let old = assemble("old", "project", 41, 4, &source, false).unwrap();
+        let next = assemble("new", "project", 41, 4, &source, true).unwrap();
+        let temporal = next.temporal.as_ref().unwrap();
+        let history = temporal.posting_segments.as_ref().unwrap();
+        let ordinary = next.ordinary_posting_segments.as_ref().unwrap();
+        assert_eq!(next.next_page, old.next_page);
+        assert_eq!(encode(&next.roots).unwrap(), encode(&old.roots).unwrap());
+        assert_eq!(encode(&temporal.tree).unwrap(), encode(&old.temporal.as_ref().unwrap().tree).unwrap());
+        assert_eq!((history.base_cut, history.changes.base_cut(), ordinary.current.base_cut(), ordinary.events.base_cut()), (41,41,41,41));
+    }
+
     #[test]
     fn roots_cannot_alias_across_roles_or_temporal_directory() {
         let mut p = empty_parts(4);
         p.insert(Role::Current, Part::Ordinary(Some(page(2, 1))));
-        assert!(assemble("p", "project", 4, 5, &p).is_err());
+        assert!(assemble("p", "project", 4, 5, &p, false).is_err());
         p.insert(Role::Current, Part::Ordinary(Some(page(4, 1))));
         p.insert(Role::Events, Part::Ordinary(Some(page(4, 1))));
-        assert!(assemble("p", "project", 4, 5, &p).is_err());
+        assert!(assemble("p", "project", 4, 5, &p, false).is_err());
     }
     #[test]
     fn target_reserved_identity_and_root_fences_are_not_invented() {

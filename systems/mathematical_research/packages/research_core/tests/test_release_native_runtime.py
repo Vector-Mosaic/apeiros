@@ -80,6 +80,32 @@ class ReleaseNativeRuntimeTests(unittest.TestCase):
                     "projection_digest": projection_profile_digest(),
                     "projection_profile_digest": "c" * 64, "qualification_sha256": "e" * 64}}
 
+    def test_segment_package_identifies_earlier_producer_and_delegated_writer(self):
+        native = runtime.native_store
+        compat = self._compatible_binding()["compatibility"] | {
+            "mode": native.INSTALLED_SEGMENT_UPGRADE_MODE, "format_id": native.POSTING_SEGMENT_FORMAT_ID,
+            "projection_profile_digest": "5" * 64, "legacy_format_id": native.LEGACY_FORMAT_ID,
+            "legacy_projection_profile_digest": "6" * 64, "predecessor_format_id": native.PREDECESSOR_FORMAT_ID,
+            "predecessor_projection_profile_digest": "7" * 64, "predecessor_native_sha256": "8" * 64}
+        val = self.binding | {"schema": runtime.POSTING_SEGMENT_SCHEMA, "compatibility": compat,
+            "qualification_sha256": compat["qualification_sha256"]}
+        self._write_binding(val)
+        with runtime.release_native_environment(self.root):
+            self._assert_runtime()
+            conf = native._INSTALLED_RUNTIME_COMPATIBILITY.get()
+            self.assertIs(type(conf), native.InstalledPostingSegmentUpgrade)
+            self.assertEqual(conf.predecessor_native_sha256, "8" * 64)
+            self.assertEqual(conf.producer_native_sha256, "d" * 64)
+        for changed in (val | {"schema": runtime.PROFILE_UPGRADE_SCHEMA},
+                     val | {"qualification_sha256": "0" * 64},
+                     val | {"compatibility": compat | {"predecessor_native_sha256": self.digest}},
+                     val | {"compatibility": compat | {"predecessor_projection_profile_digest": "6" * 64}},
+                     val | {"compatibility": {k:v for k,v in compat.items() if k!="predecessor_native_sha256"}}):
+            self._write_binding(changed)
+            with self.assertRaises(ValueError):
+                with runtime.release_native_environment(self.root):
+                    self.fail("invalid posting segment release admitted")
+
     def test_installed_v2_contract_is_closed_and_keeps_v1_scope(self):
         native = runtime.native_store
         value = self._compatible_binding()
