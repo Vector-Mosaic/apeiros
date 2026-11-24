@@ -708,8 +708,12 @@ test('calculation output listing corrects a thread selector and keeps root and h
   }
   const readOrg = h.bridge.readOrganization.bind(h.bridge)
   let failRead = false
+  let denyInspection = false
   const privateMarker = 'private calculation owner diagnostic'
   h.bridge.readOrganization = async (request, ...args) => {
+    if (denyInspection && request.mode === 'inspect') {
+      throw new MissionBridgeError(privateMarker, 1, [{ code: 'permission_denied' }])
+    }
     if (request.mode !== 'authorize_execution_control') return readOrg(request, ...args)
     assert.deepEqual(args[0], principal)
     if (failRead) throw new Error(privateMarker)
@@ -761,9 +765,36 @@ test('calculation output listing corrects a thread selector and keeps root and h
   assert.equal(last.body.next_after, null)
   assert.deepEqual([...first.body.collections, ...last.body.collections], listed.body.collections)
   const helperHead = listed.body.collections.find((item: JsonObject) => item.native_thread_id === helper.nativeThreadId)
-  const receipt = await invoke('helper-output', { action: 'code_mode_receipt', execution_id: 'root', collection_key: helperHead.collection_key, ordinal: 0 })
+  assert.match(listed.body.receipt_selection, /collection_key.*ordinal/)
+  const rowSelection = { action: 'code_mode_receipt', execution_id: listed.body.execution_id, collection_key: helperHead.collection_key }
+  const erroneous = { ...rowSelection, native_thread_id: helperHead.native_thread_id }
+  const missingOrdinal = await invoke('receipt-without-ordinal', erroneous)
+  assert.equal(missingOrdinal.success, false)
+  assert.equal(missingOrdinal.body.error.code, 'participant_native_output_ordinal_invalid')
+  assert.deepEqual(missingOrdinal.body.correction.call, { tool: 'rh_mission_calculation', arguments: { action: 'code_mode_list', execution_id: 'root' } })
+  assert.deepEqual(await invoke('receipt-without-ordinal', erroneous), missingOrdinal)
+  const retryList = await invoke('choose-receipt', missingOrdinal.body.correction.call.arguments)
+  const row = retryList.body.collections.find((item: JsonObject) => item.collection_key === rowSelection.collection_key)
+  const selection = { ...rowSelection, ordinal: row.ordinal }
+  const extraThread = await invoke('receipt-with-thread', { ...erroneous, ordinal: row.ordinal })
+  assert.equal(extraThread.success, false)
+  assert.equal(extraThread.body.error.code, 'participant_calculation_fields_invalid')
+  assert.deepEqual(extraThread.body.correction.call, { tool: 'rh_mission_calculation', arguments: selection })
+  const wrongKey = await invoke('receipt-with-custody-id', { ...erroneous, collection_key: row.custodyId, ordinal: row.ordinal })
+  assert.equal(wrongKey.success, false)
+  assert.equal(wrongKey.body.error.code, 'participant_native_output_collection_key_invalid')
+  assert.deepEqual(wrongKey.body.correction.call, missingOrdinal.body.correction.call)
+  const receipt = await invoke('helper-output', extraThread.body.correction.call.arguments)
   assert.equal(receipt.success, true)
   assert.equal(receipt.body.original.response.output, 'helper exact result')
+  denyInspection = true
+  const denied = await invoke('denied-receipt', selection)
+  assert.equal(denied.success, false)
+  assert.equal(denied.body.status, 'read_failed')
+  assert.equal(denied.body.original, undefined)
+  assert.equal(denied.body.correction, undefined)
+  assert.equal(JSON.stringify(denied.body).includes(privateMarker), false)
+  denyInspection = false
   failRead = true
   const unavailable = await invoke('unavailable-list', valid)
   assert.equal(unavailable.success, false)
