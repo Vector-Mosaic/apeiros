@@ -624,6 +624,8 @@ export type CodexAppServerBoundaryOptions = {
   ) => Promise<void | ManagedParticipantActivationContent>
   /** Held canonical history is ready; retain current developer policy before release. */
   onManagedParticipantBeforeRelease?: (identity: ManagedParticipantIdentity & { custodyId: string }) => Promise<void>
+  /** Current Host restriction, checked at the native release after asynchronous policy delivery. */
+  mayReleaseManagedParticipant?: () => boolean
   /** An opportunity, not an assertion that queued input has been read. */
   onParticipantInputOpportunity?: (identity: ManagedParticipantIdentity) => void | Promise<void>
   onManagedHelperInputOpportunity?: (opportunity: ManagedHelperTurn) => void
@@ -4953,7 +4955,7 @@ export class CodexAppServerBoundary
         }
         if (managed.lifecycle !== 'active') return
       }
-      await this.nativeManagedControl(managed, 'release')
+      if ((await this.releaseManagedControl(managed)).held) return
       if (original) await this.activateManagedTurn(runtime, request.initialInput!)
       runtime.acceptingTools = true
     })
@@ -4967,7 +4969,7 @@ export class CodexAppServerBoundary
       // Parking may win after identity binding or context injection. A materialized
       // execution is still returned to its owner, without starting cognition.
       if (runtime.managed!.lifecycle !== 'active') return false
-      await this.nativeManagedControl(runtime.managed!, 'release')
+      if ((await this.releaseManagedControl(runtime.managed!)).held) return false
       if (request.mode === 'turn') {
         await this.activateManagedTurn(runtime, request.initialInput!)
       } else {
@@ -5359,11 +5361,23 @@ export class CodexAppServerBoundary
     return this.serializeManagedControl(managed, () => this.nativeManagedControl(managed, 'hold'))
   }
 
+  /** Called inside the native control queue. A pause crossing a sent release
+   * reholds that same Session before a new Goal or bounded turn can start. */
+  private async releaseManagedControl(managed: ManagedParticipantRecord): Promise<ManagedParticipantControl> {
+    if (this.options.mayReleaseManagedParticipant?.() !== false) {
+      const released = await this.nativeManagedControl(managed, 'release')
+      if (this.options.mayReleaseManagedParticipant?.() !== false) return released
+    }
+    managed.lifecycle = 'parking'
+    managed.signalInactive()
+    return this.nativeManagedControl(managed, 'hold')
+  }
+
   releaseManagedParticipant(threadId: string): Promise<ManagedParticipantControl> {
     const managed = this.managedParticipant(threadId)
     return this.serializeManagedControl(managed, () => {
       if (managed.lifecycle !== 'active') throw new Error('inactive managed participant cannot be released by a direction-only control')
-      return this.nativeManagedControl(managed, 'release')
+      return this.releaseManagedControl(managed)
     })
   }
 

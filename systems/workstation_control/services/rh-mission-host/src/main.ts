@@ -622,6 +622,7 @@ export async function runMissionHostProcess(
           onGoalTermination: callbacks.onGoalTermination, onMissionFence: callbacks.onMissionFence,
           onManagedParticipantIdentityMaterialized: callbacks.onManagedParticipantIdentityMaterialized,
           onManagedParticipantBeforeRelease: callbacks.onManagedParticipantBeforeRelease,
+          mayReleaseManagedParticipant: callbacks.mayReleaseManagedParticipant,
           onParticipantInputOpportunity: callbacks.onParticipantInputOpportunity,
           onManagedHelperInputOpportunity: callbacks.onManagedHelperInputOpportunity,
         })

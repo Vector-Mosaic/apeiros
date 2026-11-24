@@ -283,6 +283,7 @@ test('current participant delivers exact original page through native and code m
         onNativeMaterialObserved: callbacks.onNativeMaterialObserved, onGoalTermination: callbacks.onGoalTermination,
         onMissionFence: callbacks.onMissionFence, onManagedParticipantIdentityMaterialized: callbacks.onManagedParticipantIdentityMaterialized,
         onManagedParticipantBeforeRelease: callbacks.onManagedParticipantBeforeRelease,
+        mayReleaseManagedParticipant: callbacks.mayReleaseManagedParticipant,
         onParticipantInputOpportunity: callbacks.onParticipantInputOpportunity,
       })
       const start = boundary.startManagedParticipant.bind(boundary)

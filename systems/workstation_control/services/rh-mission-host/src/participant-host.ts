@@ -60,6 +60,7 @@ export interface ParticipantBoundaryCallbacks {
   onMissionFence(context: GoalEpochStopContext): Promise<void>
   onManagedParticipantIdentityMaterialized(identity: ManagedParticipantMaterializedIdentity): Promise<ManagedParticipantActivationContent | void>
   onManagedParticipantBeforeRelease(identity: ManagedParticipantIdentity & { custodyId: string }): Promise<void>
+  mayReleaseManagedParticipant?(): boolean
   onParticipantInputOpportunity(identity: ManagedParticipantIdentity): void
   onManagedHelperInputOpportunity?(opportunity: ManagedHelperTurn): void
 }
@@ -70,8 +71,8 @@ export interface ParticipantBoundaryFactory {
 
 /** Operational restrictions are independent of scientific authority and proof state. */
 export interface ParticipantOperationalControl {
-  admit<T>(admission: () => Promise<T>): Promise<T>
-  settle<T>(settlement: () => Promise<T>): Promise<T>
+  admit<T>(admission: () => Promise<T>, order?: 'ordered' | 'scientific_material'): Promise<T>
+  settle<T>(settlement: () => Promise<T>, order?: 'ordered' | 'scientific_material' | 'materialization'): Promise<T>
   blocked(): boolean
   quotaSuspended(evidence: JsonObject): Promise<void>
   refreshCapacity?(): Promise<void>
@@ -1211,7 +1212,7 @@ export class ParticipantMissionHost {
         launch_id: execution.launchId, dispatch_id: execution.dispatchId, execution_id: executionId, native_thread_id: threadId,
       } })
       this.applyChanges(committed)
-    })
+    }, execution.nativeThreadId === null && !this.activeDirections.size && !this.pendingDirections.size ? 'materialization' : 'ordered')
     // An idempotent bind returns the ORIGINAL outcome. Refresh current target
     // authority before activation; a later withdrawal must still reach it.
     await this.refreshExecutionAuthority(execution)
@@ -1274,6 +1275,7 @@ export class ParticipantMissionHost {
       onMissionFence: async context => { await this.updateExecution(executionId, { phase: 'unknown', failure: { reason: context.reason } }); this.fail(new Error('Participant boundary reported a shared Mission fence')) },
       onManagedParticipantIdentityMaterialized: identity => this.materialized(executionId, identity),
       onManagedParticipantBeforeRelease: identity => this.deliverCurrentRuntimePolicy(executionId, identity),
+      mayReleaseManagedParticipant: () => !this.stopping && !this.closing && !this.requireControl().blocked(),
       onParticipantInputOpportunity: () => { this.nativeChanged.add(executionId); void this.toolOwners?.inputOpportunity(opportunity).catch(error => this.fail(error)); this.wake() },
       onManagedHelperInputOpportunity: event => { if (event.executionId === executionId) this.helperInputOpportunity(event, participantId) },
     }
@@ -1899,7 +1901,9 @@ export class ParticipantMissionHost {
             if (submission) output.original_submission = submission
           }
         } else {
-          output = await this.changeOrganization({ operation_id: originalId, operation, input }, binding, context.signal)
+          this.activeDirections.add(originalId)
+          try { output = await this.changeOrganization({ operation_id: originalId, operation, input }, binding, context.signal) }
+          finally { this.activeDirections.delete(originalId) }
         }
       } else if (call.tool === 'rh_mission') {
         const raw = modelMissionCall(call.arguments)
@@ -1918,7 +1922,10 @@ export class ParticipantMissionHost {
             ownerDispatchStarted = true
             return this.bridge.executeParticipantSemanticOperation(request, binding, context.signal, { cursor_mac_key: this.state.snapshot().queryCursorKey }, undefined, undefined, originalId)
           }
-          output = read ? await action() : await this.requireControl().admit(action)
+          const material = (raw.operation === 'record_candidate' && !Object.hasOwn(raw.input, 'complete_target_claim'))
+            || (raw.operation === 'interpret_material' && !['judgment', 'scientific_continuation', 'answers_closed_finding']
+              .some(field => Object.hasOwn(raw.input, field)))
+          output = read ? await action() : await this.requireControl().admit(action, material ? 'scientific_material' : 'ordered')
         }
       } else {
         output = await this.requireControl().admit(() => {
@@ -2140,7 +2147,6 @@ export class ParticipantMissionHost {
       await Promise.allSettled(starting)
     }
     this.pendingDirections.set(request.operation_id, planned)
-    this.activeDirections.add(request.operation_id)
     this.directionsNotDispatchedHere.add(request.operation_id)
     try {
       await this.holdDirection(planned)
@@ -2158,7 +2164,7 @@ export class ParticipantMissionHost {
       // reads that owner outcome; it never resubmits the scientific direction.
       this.wake()
       throw error
-    } finally { this.activeDirections.delete(request.operation_id) }
+    }
   }
 
   private async holdDirection(record: ParticipantDirectionRecord): Promise<void> {
@@ -2298,7 +2304,7 @@ export class ParticipantMissionHost {
         observation_id: observation.observationId, material_kind: observation.materialKind, content: observation.content,
         native_lineage: { root_thread_id: observation.rootThreadId, parent_thread_id: observation.parentThreadId,
           child_thread_id: observation.childThreadId },
-      }, this.binding(execution)))
+      }, this.binding(execution)), 'scientific_material')
       if (typeof output.material_id !== 'string' || !output.material_id.startsWith('capture:') || output.material_id.length === 8
           || !Number.isSafeInteger(output.revision) || Number(output.revision) < 1
           || output.custody_status !== 'store_cas_verified' || output.canonical_effect !== 'none') {
