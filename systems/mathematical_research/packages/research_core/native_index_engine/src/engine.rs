@@ -35,6 +35,10 @@ mod profile_adoption;
 use crate::posting_segments;
 #[path = "engine_posting_segments.rs"]
 mod engine_posting_segments;
+#[path = "engine_ordinary_owner_census.rs"]
+mod engine_ordinary_owner_census;
+#[path = "engine_frozen_owner_set.rs"]
+mod engine_frozen_owner_set;
 use temporal_index::{TemporalState, TemporalImport, OwnerTransition};
 
 const TAG: &str = "rhx-index-v1";
@@ -1551,6 +1555,7 @@ impl State {
         if matches!(op,"audit_graph_roots"|"audit_graph_posting_roots"|"audit_graph_posting_history"|"audit_graph_node"|"audit_graph_inventory") {
             return graph_audit::read(&mut view,&manifest,request,&mut self.graph_audit_cache);
         }
+        if op=="audit_frozen_ordinary_owner_census" {return engine_ordinary_owner_census::read(&mut view,&manifest,request);}
         if op=="audit_content" {return content::audit_content(&mut view,request);}
         if op=="json_value" {return content::json_value(&mut view,request);}
         if op=="json_values" {return content::json_values(&mut view,request);}

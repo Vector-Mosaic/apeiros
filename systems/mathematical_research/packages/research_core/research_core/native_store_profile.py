@@ -869,7 +869,8 @@ class _AdoptionRead:
                 or bridge.writer_admission is not None):
             return schema_at_cut(connection, cut, physical)
         try:
-            validate_reader_for_producer(bridge, self.value["native_sha256"])
+            genesis_format = self.value["format_id"] if self.value["contract_version"] == 4 else None
+            validate_reader_for_producer(bridge, self.value["native_sha256"], genesis_format_id=genesis_format)
         except ValueError as exc:
             _fail(str(exc))
         return _schema_from_introduction(connection, cut, physical, self.value)

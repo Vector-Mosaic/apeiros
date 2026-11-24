@@ -50,6 +50,7 @@ _WRITER_TARGET_FIELDS = frozenset({
 INSTALLED_COMPATIBILITY_MODE = "format_compatible_read_write"
 INSTALLED_PROFILE_UPGRADE_MODE = "profile_upgrade_read_write"
 INSTALLED_SEGMENT_UPGRADE_MODE = "posting_segment_upgrade_read_write"
+INSTALLED_SEGMENT_COMPATIBLE_MODE = "posting_segment_compatible_read_write"
 _INSTALLED_COMPATIBILITY_FIELDS = frozenset({
     "mode", "producer_native_sha256", "format_id", "projection_digest",
     "projection_profile_digest", "qualification_sha256",
@@ -84,12 +85,15 @@ class InstalledPostingSegmentUpgrade(InstalledRuntimeProfileUpgrade):
     predecessor_format_id: str
     predecessor_projection_profile_digest: str
     predecessor_native_sha256: str
+    v4_genesis_producer_sha256s: tuple[str, ...] = ()
 
 
 _INSTALLED_DECLARATIONS = {
     INSTALLED_COMPATIBILITY_MODE: (LEGACY_FORMAT_ID, frozenset(), InstalledRuntimeCompatibility),
     INSTALLED_PROFILE_UPGRADE_MODE: (PREDECESSOR_FORMAT_ID, _PROFILE_UPGRADE_FIELDS, InstalledRuntimeProfileUpgrade),
     INSTALLED_SEGMENT_UPGRADE_MODE: (POSTING_SEGMENT_FORMAT_ID, _SEGMENT_ADMISSION_FIELDS, InstalledPostingSegmentUpgrade),
+    INSTALLED_SEGMENT_COMPATIBLE_MODE: (POSTING_SEGMENT_FORMAT_ID,
+        _SEGMENT_ADMISSION_FIELDS | {"v4_genesis_producer_sha256s"}, InstalledPostingSegmentUpgrade),
 }
 _WRITER_DECLARATIONS = {
     WRITER_ADMISSION_SCHEMA: ("derivative_read_write", LEGACY_FORMAT_ID, frozenset()),
@@ -131,8 +135,16 @@ def validate_installed_compatibility(value, *, runtime_native_sha256):
         _validate_profile_upgrade(value)
     if binding_type is InstalledPostingSegmentUpgrade:
         _validate_segment_predecessor(value, successor_native_sha256=runtime_native_sha256)
-    return binding_type(runtime_native_sha256=runtime_native_sha256,
-        **{key: value[key] for key in fields - {"mode"}})
+    arguments = {key: value[key] for key in fields - {"mode"}}
+    if mode == INSTALLED_SEGMENT_COMPATIBLE_MODE:
+        origins = value["v4_genesis_producer_sha256s"]
+        already_bound = {runtime_native_sha256, value["producer_native_sha256"], value["predecessor_native_sha256"]}
+        if (not isinstance(origins, list) or not origins
+                or any(type(item) is not str or re.fullmatch(r"[0-9a-f]{64}", item) is None for item in origins)
+                or origins != sorted(set(origins)) or not already_bound.isdisjoint(origins)):
+            raise ValueError("same-format native package requires distinct exact v4 genesis producers")
+        arguments["v4_genesis_producer_sha256s"] = tuple(origins)
+    return binding_type(runtime_native_sha256=runtime_native_sha256, **arguments)
 
 
 @contextmanager
@@ -457,7 +469,7 @@ def validate_writer_target(connection, admission):
         raise ValueError("native writer admission project or root identity differs")
 
 
-def validate_reader_for_producer(bridge, producer_native_sha256):
+def validate_reader_for_producer(bridge, producer_native_sha256, *, genesis_format_id=None):
     """Keep original construction provenance distinct from current runtime."""
     if type(producer_native_sha256) is not str or re.fullmatch(r"[0-9a-f]{64}", producer_native_sha256) is None:
         raise ValueError("native producer digest is invalid")
@@ -468,9 +480,12 @@ def validate_reader_for_producer(bridge, producer_native_sha256):
         if admission is not None or writer is not None:
             raise ValueError("installed native compatibility and staging admissions are mutually exclusive")
         _validate_installed_connection(bridge, installed)
-        if producer_native_sha256 not in (bridge.library_sha256, installed.producer_native_sha256):
-            raise ValueError("installed native compatibility producer differs")
-        return
+        if producer_native_sha256 in (bridge.library_sha256, installed.producer_native_sha256):
+            return
+        if (genesis_format_id == POSTING_SEGMENT_FORMAT_ID and type(installed) is InstalledPostingSegmentUpgrade
+                and producer_native_sha256 in installed.v4_genesis_producer_sha256s):
+            return
+        raise ValueError("installed native compatibility producer differs")
     if writer is not None:
         if admission is not None:
             raise ValueError("native reader and writer admissions are mutually exclusive")

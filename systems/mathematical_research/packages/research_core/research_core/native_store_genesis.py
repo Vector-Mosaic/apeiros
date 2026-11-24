@@ -82,7 +82,7 @@ def verify_witness(connection, value, row, payload, bridge):
     descriptor = native.validate_descriptor(value["initial_index_descriptor"], bridge.profile_digest_for_format(value["format_id"]))
     if descriptor["generation"] != 1:
         profile._fail("native genesis descriptor is not the construction generation")
-    native.validate_reader_for_producer(bridge, value["native_sha256"])
+    native.validate_reader_for_producer(bridge, value["native_sha256"], genesis_format_id=value["format_id"])
     root = store._root6_commitment(project_id=value["project_id"], schema_contract=value["target_schema_contract"],
         project_commit_no=0, canonical_authority_digest=value["canonical_authority_digest"],
         predecessor_project_commit_no=None, predecessor_root_digest=None, predecessor_transition_head_digest=None,

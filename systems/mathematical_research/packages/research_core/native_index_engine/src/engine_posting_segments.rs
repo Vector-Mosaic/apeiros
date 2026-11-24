@@ -1,9 +1,10 @@
 //! Native current and revision-event inverse maps after a posting-profile adoption.
 //! Preserve each frozen ordinary root and the role's original edit semantics.
+use super::engine_frozen_owner_set::{admitted, key_owner, FrozenOwnerSet};
 use super::*;
 use crate::native_save_scratch::AssignmentMap;
 use crate::posting_segments::Segments;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -126,13 +127,39 @@ impl Update {
     }
 }
 
+#[derive(Debug, Default, PartialEq)]
+struct FrozenLookups {
+    proved_absent: u64,
+    physical: u64,
+}
+
+impl FrozenLookups {
+    fn record(&self, io: &mut View<'_>, name: &str, admitted: bool) {
+        let selection = if admitted { "admitted" } else { "unavailable" };
+        io.count(
+            &format!("ordinary_{name}_frozen_census_{selection}_applies"),
+            1,
+        );
+        io.count(
+            &format!("ordinary_{name}_frozen_census_absent_keys"),
+            self.proved_absent,
+        );
+        io.count(
+            &format!("ordinary_{name}_frozen_physical_keys"),
+            self.physical,
+        );
+    }
+}
+
 fn apply<I: pages::PageIo + ?Sized, T>(
     io: &mut I,
     overlay: &mut Segments,
     base: Option<&pages::Root>,
     cut: u64,
+    name: &str,
+    frozen_owners: Option<&FrozenOwnerSet>,
     rows: T,
-) -> Result<()>
+) -> Result<FrozenLookups>
 where
     T: Iterator<Item = Result<Update>>,
 {
@@ -143,6 +170,7 @@ where
     let mut rows = rows.fuse();
     let mut ready = VecDeque::new();
     let mut previous = None;
+    let mut lookups = FrozenLookups::default();
     overlay.apply_sorted(io, cut, |io, segments| {
         loop {
             if let Some(row) = ready.pop_front() {
@@ -168,13 +196,28 @@ where
             }
             let mut changed = vec![false; batch.len()];
             let mut missing = Vec::new();
+            // The set covers only the frozen roots. Consult the selected
+            // mutable state first, including its explicit tombstones.
+            let mut absent_by_owner = HashMap::new();
             for (i, row) in batch.iter().enumerate() {
                 match segments.selection(io, &row.key, source)? {
                     Some(actual) => changed[i] = row.changed(actual.as_deref())?,
+                    None if frozen_owners.is_some_and(|set| {
+                        key_owner(&row.key, name).is_some_and(|owner| {
+                            *absent_by_owner
+                                .entry(owner)
+                                .or_insert_with_key(|id| set.absent(id))
+                        })
+                    }) =>
+                    {
+                        changed[i] = row.changed(None)?;
+                        lookups.proved_absent += 1;
+                    }
                     None => missing.push(i),
                 }
             }
             let keys: Vec<_> = missing.iter().map(|&i| batch[i].key.as_slice()).collect();
+            lookups.physical += keys.len() as u64;
             let mut indexes = missing.iter();
             pages::visit_keys(io, base, &keys, &mut |key, actual| {
                 let i = *indexes.next().ok_or("extra ordinary base result")?;
@@ -193,7 +236,8 @@ where
                 }
             }
         }
-    })
+    })?;
+    Ok(lookups)
 }
 
 fn writer<'m>(
@@ -229,12 +273,15 @@ pub(super) fn apply_changes(
     if role(m, name).is_none() {
         return Ok(false);
     }
+    let frozen_owners = admitted(m);
     let (overlay, base, target) = writer(m, name, cut)?;
-    apply(
+    let lookups = apply(
         io,
         overlay,
         base,
         target,
+        name,
+        frozen_owners.as_deref(),
         changes.cursor()?.map(|row| {
             let row = row?;
             Ok(Update {
@@ -244,6 +291,7 @@ pub(super) fn apply_changes(
             })
         }),
     )?;
+    lookups.record(io, name, frozen_owners.is_some());
     Ok(true)
 }
 
@@ -257,12 +305,15 @@ pub(super) fn apply_assignments(
     if role(m, name).is_none() {
         return Ok(false);
     }
+    let frozen_owners = admitted(m);
     let (overlay, base, target) = writer(m, name, cut)?;
-    apply(
+    let lookups = apply(
         io,
         overlay,
         base,
         target,
+        name,
+        frozen_owners.as_deref(),
         assignments.cursor()?.map(|row| {
             let row = row?;
             Ok(Update {
@@ -272,6 +323,7 @@ pub(super) fn apply_assignments(
             })
         }),
     )?;
+    lookups.record(io, name, frozen_owners.is_some());
     Ok(true)
 }
 
@@ -423,8 +475,158 @@ mod tests {
         cut: u64,
         updates: Vec<Update>,
     ) -> Result<()> {
+        with_census(io, m, name, cut, updates, None).map(|_| ())
+    }
+
+    fn with_census(
+        io: &mut TestPages,
+        m: &mut Manifest,
+        name: &str,
+        cut: u64,
+        updates: Vec<Update>,
+        owners: Option<&FrozenOwnerSet>,
+    ) -> Result<FrozenLookups> {
         let (segments, base, cut) = writer(m, name, Some(cut))?;
-        apply(io, segments, base, cut, updates.into_iter().map(Ok))
+        apply(
+            io,
+            segments,
+            base,
+            cut,
+            name,
+            owners,
+            updates.into_iter().map(Ok),
+        )
+    }
+
+    fn inverse_key(role: &str, owner: &str) -> Vec<u8> {
+        let mut parts = vec![
+            json!("p"),
+            json!("m"),
+            json!("delegated"),
+            json!("capture"),
+            json!("content"),
+            json!("abc"),
+            json!(owner),
+        ];
+        if role == "events" {
+            parts.push(json!(0));
+        }
+        model::encode_key(&parts).unwrap()
+    }
+
+    #[test]
+    fn frozen_owner_absence_preserves_strict_preimages_and_subsequent_overlay_hits() {
+        let existing = inverse_key("current", "A-known");
+        let fresh = inverse_key("current", "B-new");
+        let other = inverse_key("current", "C-also-new");
+        let mut io = TestPages::default();
+        let mut m = with_root(&mut io, "current", &[(&existing, b"true")]);
+        let owners = super::super::engine_frozen_owner_set::for_test(&["A-known"]);
+        let mut ordinary_io = io.clone();
+        let mut ordinary_m = m.clone();
+        let edits = || {
+            vec![
+                exact(&existing, Some(b"true"), None),
+                exact(&fresh, None, Some(b"true")),
+            ]
+        };
+        assert_eq!(
+            with_census(
+                &mut ordinary_io,
+                &mut ordinary_m,
+                "current",
+                6,
+                edits(),
+                None
+            )
+            .unwrap(),
+            FrozenLookups {
+                proved_absent: 0,
+                physical: 2
+            },
+        );
+        assert_eq!(
+            with_census(&mut io, &mut m, "current", 6, edits(), Some(&owners)).unwrap(),
+            FrozenLookups {
+                proved_absent: 1,
+                physical: 1
+            },
+        );
+        assert_eq!(encode(&m).unwrap(), encode(&ordinary_m).unwrap());
+        assert_eq!(io.data, ordinary_io.data);
+
+        let edits = || {
+            vec![
+                exact(&existing, None, Some(b"true")),
+                exact(&fresh, Some(b"true"), None),
+            ]
+        };
+        let counts = with_census(&mut io, &mut m, "current", 7, edits(), Some(&owners)).unwrap();
+        assert_eq!(counts, FrozenLookups::default());
+        change(&mut ordinary_io, &mut ordinary_m, "current", 7, edits()).unwrap();
+        assert_eq!(encode(&m).unwrap(), encode(&ordinary_m).unwrap());
+        assert_eq!(io.data, ordinary_io.data);
+
+        let mut aborted = io.clone();
+        assert!(with_census(
+            &mut aborted,
+            &mut m.clone(),
+            "current",
+            8,
+            vec![exact(&other, Some(b"true"), None)],
+            Some(&owners)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn frozen_owner_absence_preserves_observed_false_and_unclassifiable_key_fallback() {
+        let existing = inverse_key("events", "A-known");
+        let fresh = inverse_key("events", "B-new");
+        let mut io = TestPages::default();
+        let raw = b"z:legacy";
+        let mut m = with_root(&mut io, "events", &[(&existing, b"false"), (raw, b"true")]);
+        let owners = super::super::engine_frozen_owner_set::for_test(&["A-known"]);
+        let mut ordinary_io = io.clone();
+        let mut ordinary_m = m.clone();
+        let edits = || {
+            vec![
+                observed(&existing, None),
+                observed(&fresh, None),
+                observed(raw, Some(b"false")),
+            ]
+        };
+        let counts = with_census(&mut io, &mut m, "events", 6, edits(), Some(&owners)).unwrap();
+        assert_eq!(
+            counts,
+            FrozenLookups {
+                proved_absent: 1,
+                physical: 2
+            }
+        );
+        change(&mut ordinary_io, &mut ordinary_m, "events", 6, edits()).unwrap();
+        assert_eq!(encode(&m).unwrap(), encode(&ordinary_m).unwrap());
+        assert_eq!(io.data, ordinary_io.data);
+        let overlay = role(&m, "events").unwrap();
+        assert_eq!(
+            overlay.selection(&mut io, &existing, 6).unwrap(),
+            Some(None)
+        );
+        assert_eq!(overlay.selection(&mut io, &fresh, 6).unwrap(), None);
+
+        for key in [existing.as_slice(), raw.as_slice()] {
+            let mut damaged = TestPages::default();
+            let mut m = with_root(&mut damaged, "events", &[(key, b" false")]);
+            assert!(with_census(
+                &mut damaged,
+                &mut m,
+                "events",
+                6,
+                vec![observed(key, None)],
+                Some(&owners)
+            )
+            .is_err());
+        }
     }
 
     #[test]
@@ -492,13 +694,11 @@ mod tests {
             ]
         );
         let mut rest = Vec::new();
-        assert!(
-            visit_after(&mut io, &m, "events", Some(b"c"), &mut |k, v| {
-                rest.push((k.to_vec(), v.to_vec()));
-                Ok(true)
-            })
-            .unwrap()
-        );
+        assert!(visit_after(&mut io, &m, "events", Some(b"c"), &mut |k, v| {
+            rest.push((k.to_vec(), v.to_vec()));
+            Ok(true)
+        })
+        .unwrap());
         assert_eq!(rest, vec![(b"e".to_vec(), b"true".to_vec())]);
 
         change(
@@ -531,16 +731,14 @@ mod tests {
     fn ordinary_posting_preimages_preserve_exact_and_observed_contracts() {
         let mut io = TestPages::default();
         let mut m = with_root(&mut io, "current", &[(b"a", b"true"), (b"d", b"true")]);
-        assert!(
-            change(
-                &mut io,
-                &mut m.clone(),
-                "current",
-                6,
-                vec![exact(b"a", None, None)]
-            )
-            .is_err()
-        );
+        assert!(change(
+            &mut io,
+            &mut m.clone(),
+            "current",
+            6,
+            vec![exact(b"a", None, None)]
+        )
+        .is_err());
         change(
             &mut io,
             &mut m,
@@ -552,39 +750,33 @@ mod tests {
             ],
         )
         .unwrap();
-        assert!(
-            change(
-                &mut io,
-                &mut m.clone(),
-                "current",
-                7,
-                vec![exact(b"a", Some(b"true"), Some(b"true"))]
-            )
-            .is_err()
-        );
-        assert!(
-            change(
-                &mut io,
-                &mut m.clone(),
-                "current",
-                7,
-                vec![exact(b"b", None, None)]
-            )
-            .is_err()
-        );
-        assert!(
-            change(
-                &mut io,
-                &mut m.clone(),
-                "current",
-                7,
-                vec![
-                    exact(b"d", Some(b"true"), Some(b"true")),
-                    exact(b"d", Some(b"true"), Some(b"true"))
-                ]
-            )
-            .is_err()
-        );
+        assert!(change(
+            &mut io,
+            &mut m.clone(),
+            "current",
+            7,
+            vec![exact(b"a", Some(b"true"), Some(b"true"))]
+        )
+        .is_err());
+        assert!(change(
+            &mut io,
+            &mut m.clone(),
+            "current",
+            7,
+            vec![exact(b"b", None, None)]
+        )
+        .is_err());
+        assert!(change(
+            &mut io,
+            &mut m.clone(),
+            "current",
+            7,
+            vec![
+                exact(b"d", Some(b"true"), Some(b"true")),
+                exact(b"d", Some(b"true"), Some(b"true"))
+            ]
+        )
+        .is_err());
         assert_eq!(
             get(&mut io, &m, "current", b"d").unwrap(),
             Some(b"true".to_vec())
@@ -592,16 +784,14 @@ mod tests {
 
         for malformed in [&b" true"[..], &b"yes"[..]] {
             let m = with_root(&mut io, "events", &[(b"x", malformed)]);
-            assert!(
-                change(
-                    &mut io,
-                    &mut m.clone(),
-                    "events",
-                    6,
-                    vec![observed(b"x", None)]
-                )
-                .is_err()
-            );
+            assert!(change(
+                &mut io,
+                &mut m.clone(),
+                "events",
+                6,
+                vec![observed(b"x", None)]
+            )
+            .is_err());
         }
     }
 
@@ -653,24 +843,18 @@ mod tests {
         );
         assert_eq!(seen, keys.len());
         change(&mut io, &mut m, "current", 7, prepare(false)).unwrap();
-        assert!(
-            seek(&mut io, &m, "current", None, false, false)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            seek(&mut io, &m, "current", None, true, false)
-                .unwrap()
-                .is_none()
-        );
-        let mut count = 0;
-        assert!(
-            visit_after(&mut io, &m, "current", None, &mut |_, _| {
-                count += 1;
-                Ok(true)
-            })
+        assert!(seek(&mut io, &m, "current", None, false, false)
             .unwrap()
-        );
+            .is_none());
+        assert!(seek(&mut io, &m, "current", None, true, false)
+            .unwrap()
+            .is_none());
+        let mut count = 0;
+        assert!(visit_after(&mut io, &m, "current", None, &mut |_, _| {
+            count += 1;
+            Ok(true)
+        })
+        .unwrap());
         assert_eq!(count, 0);
     }
 }

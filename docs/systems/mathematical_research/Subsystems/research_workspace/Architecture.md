@@ -289,6 +289,14 @@ their recorded formats. The candidate can start new v4 Missions and write an
 existing Mission once it serves an authenticated v4 root. After the adoption
 commits, recovery requires a reader and writer qualified for the new profile.
 
+A subsequent writer that uses the same v4 format can retain the existing
+serving root and adoption receipt through an ordinary software change. Its
+installed `posting_segment_compatible_read_write` declaration lists the exact
+earlier native libraries whose fresh v4 genesis it has qualified alongside the
+original producer. The reader applies those additional identities to v4
+genesis witnesses only. The v3 predecessor identity and all three physical
+profile digests retain their original meanings.
+
 A source can contribute thousands of search keys. The writer groups its sorted
 posting changes into runs. Each entry identifies its full key, scientific cut
 and replacement value or deletion. The current map checks the expected
@@ -299,6 +307,26 @@ allocated after the frozen cut, the authenticated allocation boundary proves its
 absence from that cut. The Store’s existing transaction publishes the new native
 descriptor with the source, receipt and scientific revision. Independently
 submitted sources retain their individual commits.
+
+For an existing v4 Mission, an optional census can establish that an owner
+has no postings in either frozen ordinary map. The native census walks the
+original current and revision-event roots in bounded ordinal ranges. It
+authenticates each page against its parent and counts every key, including
+events retained after a withdrawal. It extracts the owner from the complete
+typed key and records its digest. The operator admits a completed census after
+the ranges cover both roots’ exact row counts. The selected release pins the
+file digest. The native writer checks the file’s protected custody, digest,
+profile, base cut, row counts and both complete roots before using it.
+
+On a save, the writer checks newer posting changes first. An owner absent from
+the certified set has no prior value in either frozen map for any search term.
+The writer still checks the required preimage for that key. Owners present in
+the set use the existing authenticated lookup, including when only a different
+term or a different kind of record used the same owner identifier.
+Unrecognized keys and an unavailable or mismatched census also use the
+existing lookup. The census is a release asset. Store backups, historical
+readers, graph verification and recovery continue to operate on the original
+scientific cuts and native pages.
 
 For an as-of query, the reader combines the frozen temporal map with the last
 change for each key at or before the requested cut. A deletion suppresses an

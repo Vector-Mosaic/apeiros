@@ -106,6 +106,40 @@ class ReleaseNativeRuntimeTests(unittest.TestCase):
                 with runtime.release_native_environment(self.root):
                     self.fail("invalid posting segment release admitted")
 
+    def test_same_v4_writer_admits_only_qualified_prior_v4_genesis(self):
+        native = runtime.native_store
+        donor = "7" * 64
+        original = "d" * 64
+        predecessor = "8" * 64
+        material = self._compatible_binding()["compatibility"] | {
+            "mode": native.INSTALLED_SEGMENT_COMPATIBLE_MODE, "format_id": native.POSTING_SEGMENT_FORMAT_ID,
+            "projection_profile_digest": "5" * 64, "legacy_format_id": native.LEGACY_FORMAT_ID,
+            "legacy_projection_profile_digest": "6" * 64, "predecessor_format_id": native.PREDECESSOR_FORMAT_ID,
+            "predecessor_projection_profile_digest": "7" * 64, "predecessor_native_sha256": predecessor,
+            "v4_genesis_producer_sha256s": [donor],
+        }
+        value = self.binding | {"schema":runtime.POSTING_SEGMENT_SCHEMA, "compatibility":material,
+                                "qualification_sha256":material["qualification_sha256"]}
+        self._write_binding(value)
+        with runtime.release_native_environment(self.root):
+            conf = native._INSTALLED_RUNTIME_COMPATIBILITY.get()
+            self.assertEqual(conf.v4_genesis_producer_sha256s, (donor,))
+            bridge = SimpleNamespace(library_sha256=self.digest, profile_digest=conf.projection_profile_digest,
+                format_id=conf.format_id, legacy_profile_digest=conf.legacy_projection_profile_digest,
+                predecessor_profile_digest=conf.predecessor_projection_profile_digest, installed_compatibility=conf)
+            for eligible in (original, self.digest):
+                native.validate_reader_for_producer(bridge, eligible)
+            native.validate_reader_for_producer(bridge, donor, genesis_format_id=native.POSTING_SEGMENT_FORMAT_ID)
+            for who, form in ((donor, None), (donor, native.PREDECESSOR_FORMAT_ID), (donor,native.LEGACY_FORMAT_ID),
+                    (predecessor,native.POSTING_SEGMENT_FORMAT_ID), ("c" * 64,native.POSTING_SEGMENT_FORMAT_ID)):
+                with self.assertRaisesRegex(ValueError, "producer differs"):
+                    native.validate_reader_for_producer(bridge, who, genesis_format_id=form)
+        for malformed in ([], None, donor, ["7"], [donor, donor], [self.digest], [original], [predecessor]):
+            self._write_binding(value | {"compatibility": material | {"v4_genesis_producer_sha256s": malformed}})
+            with self.assertRaisesRegex(ValueError,"exact v4 genesis"):
+                with runtime.release_native_environment(self.root):
+                    self.fail("unqualified producer declaration accepted")
+
     def test_installed_v2_contract_is_closed_and_keeps_v1_scope(self):
         native = runtime.native_store
         value = self._compatible_binding()

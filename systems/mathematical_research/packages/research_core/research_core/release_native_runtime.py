@@ -29,6 +29,9 @@ PROFILE_UPGRADE_SCHEMA = "research_core.release_native_runtime.v3"
 POSTING_SEGMENT_SCHEMA = "research_core.release_native_runtime.v4"
 BINDING_NAME = ".vector-mosaic-rh-native-runtime.json"
 LIBRARY_NAME = "native/librh_index_engine_prototype.so"
+FROZEN_OWNER_SET_NAME = "native/frozen-ordinary-owner-set.json"
+_OWNER_PIN = "frozen_ordinary_owner_set_sha256"
+_OWNER_ENV = ("RHX_FROZEN_ORDINARY_OWNER_SET_PATH", "RHX_FROZEN_ORDINARY_OWNER_SET_SHA256")
 _FIELDS = {"schema", "release_sha", "library", "library_sha256", "qualification_sha256"}
 _LIBRARY_ENV = ("RH_NATIVE_INDEX_LIBRARY", "RH_NATIVE_INDEX_SHA256")
 _ADMISSION_ENV = (
@@ -41,7 +44,7 @@ def _identity(value):
     return (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
 
 
-def _read_binding(root: Path):
+def _read_release(root: Path):
     path = root / BINDING_NAME
     if not os.path.lexists(path):
         return None
@@ -76,8 +79,11 @@ def _read_binding(root: Path):
         POSTING_SEGMENT_SCHEMA: native_store.InstalledPostingSegmentUpgrade}
     schema = value.get("schema")
     compatible = isinstance(schema, str) and schema in capabilities
+    fields = _FIELDS | {"compatibility"} if compatible else _FIELDS
+    if schema == POSTING_SEGMENT_SCHEMA and _OWNER_PIN in value:
+        fields = fields | {_OWNER_PIN}
     if (canonical_json_bytes(value) != bytes(raw)
-            or set(value) != (_FIELDS | {"compatibility"} if compatible else _FIELDS)
+            or set(value) != fields
             or (not compatible and schema != SCHEMA)
             or value["release_sha"] != root.name
             or value["library"] != LIBRARY_NAME
@@ -93,7 +99,31 @@ def _read_binding(root: Path):
         raise ValueError("native runtime release schema and compatibility mode differ")
     if schema == POSTING_SEGMENT_SCHEMA and compatibility.qualification_sha256 != value["qualification_sha256"]:
         raise ValueError("native posting segment runtime and compatibility qualification differ")
-    return (str(library), value["library_sha256"]), compatibility
+    pin = value.get(_OWNER_PIN)
+    owner_set = ((str(root / FROZEN_OWNER_SET_NAME), pin)
+                 if isinstance(pin, str) and re.fullmatch(r"[0-9a-f]{64}", pin) else (None, None))
+    return (str(library), value["library_sha256"]), compatibility, owner_set
+
+
+def _read_binding(root: Path):
+    selected = _read_release(root)
+    return selected[:2] if selected is not None else None
+
+
+@contextmanager
+def _environment_binding(keys, selected):
+    def apply(values):
+        for key, value in zip(keys, values):
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+    previous = tuple(os.environ.get(key) for key in keys)
+    try:
+        apply(selected)
+        yield
+    finally:
+        apply(previous)
 
 
 @contextmanager
@@ -113,7 +143,7 @@ def _release_native_environment(root: Path):
     legacy reader and successor writer. Neither adopts a Store. The release owner
     authenticates that declaration, not an ambient process override.
     """
-    selected = _read_binding(Path(root))
+    selected = _read_release(Path(root))
     explicit = tuple(os.environ.get(key) for key in _LIBRARY_ENV)
     if selected is None:
         if any(item is not None for item in explicit):
@@ -122,22 +152,16 @@ def _release_native_environment(root: Path):
             raise ValueError("native compatibility admission has no explicit runtime")
         # An uninstalled dispatch must not inherit a surrounding installed
         # compatibility declaration; its existing explicit staging lane stands.
+        # A separately admitted engineering runtime checks root custody and the
+        # content pin itself. Installed dispatches select exclusively below.
         with native_store._installed_compatibility_scope(None):
             yield
         return
-    selected, compatibility = selected
+    selected, compatibility, owner_set = selected
     if any(key in os.environ for key in _ADMISSION_ENV):
         raise ValueError("installed native runtime cannot inherit a staging compatibility admission")
     if any(item is not None for item in explicit) and explicit != selected:
         raise ValueError("explicit native runtime conflicts with the immutable release binding")
-    try:
-        for key, value in zip(_LIBRARY_ENV, selected):
-            os.environ[key] = value
-        with native_store._installed_compatibility_scope(compatibility):
-            yield
-    finally:
-        for key, value in zip(_LIBRARY_ENV, explicit):
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
+    with (_environment_binding(_LIBRARY_ENV, selected), _environment_binding(_OWNER_ENV, owner_set),
+          native_store._installed_compatibility_scope(compatibility)):
+        yield
