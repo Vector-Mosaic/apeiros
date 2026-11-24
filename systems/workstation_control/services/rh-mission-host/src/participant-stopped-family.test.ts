@@ -61,3 +61,19 @@ test('parked goal preserves a waiting turn and all open helper originals; unreso
   await fs.rename(helperFd.path,helperFd.path+'.previous');await fs.writeFile(helperFd.path,'retained original')
   await assert.rejects(verifyPeerNativeFiles(result.proof),/canonical_original_changed/)
 })
+
+test('parked current investigation and bounded review maintain the original held family during retired preflight recovery', async t => {
+  const f = await fixture(t,true)
+  f.execution.role='executive'; f.row.role='executive'
+  const recover = () => unstartedPeerFamily(f.execution,f.row,f.before,f.after,'pause',true)
+  assert.equal(recover().helpers.length,1)
+  assert.throws(f.run,/completed_assignment_unestablished/)
+  f.execution.role='candidate_a1_reviewer'; f.row.role=f.execution.role
+  f.execution.assignmentId='independent-review'; f.row.assignmentId=f.execution.assignmentId
+  Object.assign(f.execution.request,{mode:'turn'})
+  Object.assign(f.native,{mode:'turn',goalStatus:null})
+  f.row.requestBindingMetadata=participantRequestBindingMetadata(f.execution.request)
+  assert.equal(recover().proof.basis,'parked_original_turn')
+  f.native.control.activeOwnerOperations=1
+  assert.throws(recover,/member_work_unresolved/)
+})

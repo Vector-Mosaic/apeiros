@@ -9,6 +9,7 @@ import test from 'node:test'
 
 import type { ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
 import type { JsonObject, ParticipantBinding } from './mission-bridge.js'
+import { verifyClosedRetiredPreflight } from './participant-stopped-former.js'
 import { ParticipantCommunications, participantDigest, participantEffectiveInputOutcome,
   type ParticipantCommunication, type ParticipantCommunicationOwners } from './participant-communications.js'
 import { ParticipantControl, readStoppedParticipantControl } from './participant-control.js'
@@ -985,4 +986,31 @@ test('stopped native thread before first turn preserves assignment and closes on
   assert.deepEqual(await readStoppedParticipantRecovery(request), applied)
   assert.deepEqual(await applyStoppedParticipantRecovery(request), applied)
   assert.deepEqual(await readStoppedParticipantControl(path.join(runtime, 'participant-control'), bound, pauseId), pause)
+})
+
+test('a former executive requires completed original Goal, pre-submission failure, settled helpers and retired authority', () => {
+  const e = execution('/tmp', inputId, inputThread, 'closed-custody')
+  e.role = 'executive'; e.phase = 'unknown'; e.assignmentId = null; e.disposition = 'stop'
+  const prior = {executionId:inputId,nativeThreadId:inputThread,custodyId:'closed-custody',
+    closedAt:'2026-11-17T10:00:00Z',finalCommandSequence:0,commands:[]}
+  e.closedNativeCustodies = {'closed-custody':prior}
+  e.nativeHelpers = {helper:{nativeThreadId:'helper',parentThreadId:inputThread,nativeCustodyId:'helper-custody',
+    nativeCodeModeCollections:{},closedNativeCustodies:{'helper-custody':{...prior,nativeThreadId:'helper',custodyId:'helper-custody'}}}}
+  e.failure = {stage:'request_binding',site:'request_binding',execution_id:inputId,recovery_code:'instruction_source_invalid',
+    outcome:'unresolved',native_submission_started:false,recovery_required:true,native_boundary_closed:true}
+  e.lastNativeState={executionId:inputId,threadId:inputThread,goalStatus:'complete',mode:'goal',lifecycle:'suspended',freshness:'fresh',
+    pendingOwnerOperations:0,activeTurnId:null,uncertainInputs:[],control:{executionId:inputId,custodyId:prior.custodyId,held:true}}
+  const authority = {participant_id:e.participantId,execution_id:e.executionId,native_thread_id:e.nativeThreadId,
+    status:'retired',execution_state:'stopped',goal_status:'complete'}
+  const row = (record: ParticipantExecutionRecord): JsonObject => ({...record, requestBindingMetadata:participantRequestBindingMetadata(record.request),
+    pending_native_output_collections:[]})
+  verifyClosedRetiredPreflight(e,row(e),authority)
+  for (const change of [(r: ParticipantExecutionRecord) => {r.phase='completed'}, (r: ParticipantExecutionRecord) => {r.failure!.native_submission_started=true},
+    (r: ParticipantExecutionRecord) => {r.lastNativeState!.goalStatus='paused'}, (r: ParticipantExecutionRecord) => {r.nativeHelpers!.helper!.closedNativeCustodies={}},
+    (r: ParticipantExecutionRecord) => {r.closedNativeCustodies['closed-custody']!.finalCommandSequence=null}]) {
+    const changed=structuredClone(e)
+    change(changed)
+    assert.throws(() => verifyClosedRetiredPreflight(changed,row(changed),authority),/closed_retired_preflight_unestablished/)
+  }
+  assert.throws(() => verifyClosedRetiredPreflight(e,row(e),{...authority,status:'active'}),/closed_retired_preflight_unestablished/)
 })

@@ -60,9 +60,10 @@ function closure(execution: ParticipantExecutionRecord, member: JsonObject, cust
 
 // Waiting at a held admission boundary is resumable. A registered tool or an
 // actively running inference, command, or owner operation cannot be closed here.
-export function unstartedPeerFamily(execution: ParticipantExecutionRecord, row: JsonObject, before: JsonObject, after: JsonObject, pauseId: string):
+export function unstartedPeerFamily(execution: ParticipantExecutionRecord, row: JsonObject, before: JsonObject, after: JsonObject, pauseId: string, roleGeneral = false):
   { closed: ParticipantClosedNativeCustody; helpers: ParticipantClosedNativeCustody[]; proof: JsonObject } {
-  const parked = execution.role === 'role1', last = object(row.lastNativeState), native = object(last.participant ?? last)
+  const last = object(row.lastNativeState), native = object(last.participant ?? last)
+  const parked = roleGeneral ? last.state === 'parked' : execution.role === 'role1'
   const persisted = object(execution.lastNativeState), root = object(native.control), closeTime = text(after.observed_at)
   for (const key of ['nativeThreadId','nativeCustodyId','participantId','executionId','workspaceRoot','role','assignmentId','responsibilityId',
     'disposition','launchId','dispatchId','dispatchRequest','formalGrant','originalOperationId'] as const) {
@@ -78,14 +79,17 @@ export function unstartedPeerFamily(execution: ParticipantExecutionRecord, row: 
   if (parked) {
     const calculations = object(last.calculations), outputs = object(last.nativeOutputs)
     requireFact(['suspended','suspending'].includes(execution.phase) && ['suspended','suspending'].includes(String(row.phase))
-      && native.mode === 'goal' && execution.request.mode === 'goal' && native.goalStatus === 'paused' && last.state === 'parked'
+      && native.mode === execution.request.mode && (native.mode === 'goal' ? native.goalStatus === 'paused'
+        : roleGeneral && native.mode === 'turn' && native.goalStatus === null && native.latestTurn !== null && native.latestTurn !== undefined)
+      && last.state === 'parked'
       && last.pause_operation_id === pauseId && calculations.status === 'ready' && empty(calculations.unregistered_pending_commands)
       && empty(calculations.unresolved_native_helpers) && outputs.status === 'ready' && outputs.execution_id === execution.executionId
       && empty(outputs.pending), 'original_pause_incomplete')
   } else {
-    requireFact(execution.phase === 'completed' && row.phase === 'completed' && execution.request.mode === 'turn' && native.mode === 'turn'
-      && execution.assignmentId && !last.participant && native.goalStatus === null && native.activeTurnId === null
-      && object(native.latestTurn).status === 'completed' && object(native.threadStatus).type === 'idle', 'completed_assignment_unestablished')
+    const terminal = execution.request.mode === 'turn' ? execution.assignmentId && native.goalStatus === null && object(native.latestTurn).status === 'completed'
+      : roleGeneral && execution.request.mode === 'goal' && native.goalStatus === 'complete'
+    requireFact(execution.phase === 'completed' && row.phase === 'completed' && native.mode === execution.request.mode && terminal
+      && !last.participant && native.activeTurnId === null && object(native.threadStatus).type === 'idle', 'completed_assignment_unestablished')
   }
   requireFact(native.lifecycle === 'suspended' && root.helpersCoverage === 'current_family_incarnation' && natural(root.helperGeneration)
     && ['familyAdmittedTools','familyActiveInference','familyActiveOwnerOperations'].every(key => root[key] === 0)
@@ -135,7 +139,8 @@ export function unstartedPeerFamily(execution: ParticipantExecutionRecord, row: 
     }
   }
   return { closed, helpers, proof: { execution_id: execution.executionId, native_thread_id: closed.nativeThreadId, custody_id: closed.custodyId,
-    basis: parked ? 'parked_original_goal' : 'completed_scientific_turn', process_id: owner.pid, start_ticks: owner.start_ticks,
+    basis: parked ? (native.mode === 'goal' ? 'parked_original_goal' : 'parked_original_turn')
+      : (native.mode === 'goal' ? 'completed_original_goal' : 'completed_scientific_turn'), process_id: owner.pid, start_ticks: owner.start_ticks,
     original_canonical_files: files, helper_generation: root.helperGeneration, closed_helper_threads: helpers.map(h => h.nativeThreadId) } }
 }
 
