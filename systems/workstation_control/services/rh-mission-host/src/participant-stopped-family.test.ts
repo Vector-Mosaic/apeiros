@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import type { JsonObject } from './mission-bridge.js'
 import { participantRequestBindingMetadata, type ParticipantExecutionRecord } from './participant-state.js'
-import { unstartedPeerFamily, verifyPeerNativeFiles } from './participant-stopped-family.js'
+import { failedCommandFamily, readFailedCommandOriginal, unstartedPeerFamily, verifyPeerNativeFiles } from './participant-stopped-family.js'
 
 const observedAt = '2026-11-23T20:30:00.000Z', stoppedAt = '2026-11-23T20:31:00.000Z'
 const command = { itemId: 'command', turnId: 'turn', processId: '197', status: 'completed', exitCode: 0, descendantStatus: 'settled' }
@@ -112,4 +113,75 @@ test('terminal original review may retain held completed helpers before their op
   const recover=()=>unstartedPeerFamily(f.execution,f.row,f.before,f.after,'pause',true,true)
   assert.equal(recover().helpers[0]?.nativeThreadId,'helper')
   helper.latestTurn.status='inProgress'; assert.throws(recover,/open_helper_not_held/)
+})
+
+test('held failed command closes only its proven native startup refusal and preserves the evidence on reread', async t => {
+  const f = await fixture(t,false)
+  const runtime = {version:'0.169.0',sha256:'fab71a378a60a57859b1e5dc64381735e14e4a9e54564d257db20e50263cfb80',approval_policy:'never',environment:'local'}
+  Object.assign(f.before.processes[0]!, {native_runtime:runtime})
+  const failed = {itemId:'no-start',turnId:'turn',status:'failed',exitCode:-1,processId:null,descendantStatus:'unestablished'}
+  const originalItem = {type:'CommandExecution',id:failed.itemId,source:'unified_exec_startup',status:'failed',exit_code:-1,
+    duration:{secs:0,nanos:0},cwd:f.execution.workspaceRoot,command:['/bin/sh','-c','true'],
+    aggregated_output:'Failed to create unified exec process: Argument list too long (os error 7)'}
+  const event = {type:'event_msg',payload:{type:'item_completed',thread_id:'root',turn_id:'turn',item:originalItem}}
+  const prefix = '{"type":"session_meta"}\n', line = JSON.stringify(event)+'\n', name = f.files[0]!.path
+  await fs.writeFile(name,prefix+line)
+  f.files[0]!.bytes = Buffer.byteLength(prefix+line)
+  const target = {execution_id:'execution',native_thread_id:'root',custody_id:'root-session',turn_id:'turn',item_id:'no-start',
+    canonical_item:{path:name,start_byte:Buffer.byteLength(prefix),end_byte:f.files[0]!.bytes,sha256:createHash('sha256').update(line).digest('hex')}}
+  f.execution.phase='suspending';f.row.phase='suspending';f.native.lifecycle='parking'
+  const pending = {nativeThreadId:'root',...failed}
+  const last = {state:'retained_execution',pause_operation_id:'pause',participant:f.native,
+    calculations:{status:'pending',calculations:[] as Array<{state:string}>,command_coverage:f.native.commandCoverage,
+      unregistered_pending_commands:[pending],unresolved_native_helpers:[]},
+    nativeOutputs:{status:'ready',execution_id:'execution',pending:[]}}
+  f.execution.lastNativeState=last;f.row.lastNativeState=last
+  Object.assign(f.native,{commands:[command,failed]})
+  const original = await readFailedCommandOriginal(target,f.execution,f.before)
+  const run = (archived:JsonObject) => failedCommandFamily(f.execution,f.row,f.before,f.after,'pause',target,archived)
+  const proof = run(original)
+  assert.deepEqual(proof.closed.commands,[command,{...failed,descendantStatus:'settled'}])
+  assert.equal(proof.closed.finalCommandSequence,1)
+  assert.equal(failed.descendantStatus,'unestablished')
+  assert.deepEqual(proof.helpers,[])
+  assert.deepEqual(run(JSON.parse(JSON.stringify(original))),proof)
+  assert.throws(()=>run({canonical_line:String(original.canonical_line)+' '}),/digest_changed/)
+  f.native.control.commandSequence=2;assert.throws(()=>run(original),/registered_coverage/);f.native.control.commandSequence=1
+  Object.assign(failed,{processId:'177'});assert.throws(()=>run(original),/status_changed/);Object.assign(failed,{processId:null})
+  last.calculations.unregistered_pending_commands.push({...pending,itemId:'different'})
+  assert.throws(()=>run(original),/pending_set_changed/)
+  last.calculations.unregistered_pending_commands.pop()
+  last.calculations.calculations.push({state:'pending'})
+  assert.throws(()=>run(original),/pending_set_changed/)
+  last.calculations.calculations.pop()
+  runtime.approval_policy='on-request';assert.throws(()=>run(original),/native_runtime_changed/);runtime.approval_policy='never'
+  for (const changed of [{source:'agent'}, {process_id:'177'}, {exit_code:1}, {duration:{secs:0,nanos:1}}, {id:'wrong'}]) {
+    const changedLine = JSON.stringify({...event,payload:{...event.payload,item:{...originalItem,...changed}}})+'\n'
+    const changedTarget = {...target,canonical_item:{...target.canonical_item,end_byte:target.canonical_item.start_byte+Buffer.byteLength(changedLine),
+      sha256:createHash('sha256').update(changedLine).digest('hex')}}
+    f.files[0]!.bytes=changedTarget.canonical_item.end_byte
+    assert.throws(()=>failedCommandFamily(f.execution,f.row,f.before,f.after,'pause',changedTarget,{canonical_line:changedLine}),/not_original_startup_refusal/)
+  }
+  f.files[0]!.bytes=target.canonical_item.end_byte
+  await fs.rename(name,name+'.previous');await fs.writeFile(name,prefix+line)
+  await assert.rejects(()=>readFailedCommandOriginal(target,f.execution,f.before),/original_changed/)
+})
+
+test('ordinary stopped family counts native registrations separately from already settled processless attempts', async t => {
+  const f=await fixture(t,false)
+  const refusal={...command,itemId:'no-process',processId:null,status:'failed',exitCode:-1,descendantStatus:'settled'}
+  const decline={...refusal,itemId:'declined',status:'declined',exitCode:null,descendantStatus:'unestablished'}
+  const reused={...command,itemId:'different-native-item'}
+  Object.assign(f.native,{commands:[command,reused,refusal,decline]})
+  f.native.control.commandSequence=2
+  assert.deepEqual(f.run().closed.commands,[command,reused,refusal,decline])
+  f.native.control.commandSequence=3
+  assert.throws(f.run,/command_coverage_incomplete/)
+  f.native.control.commandSequence=2
+  Object.assign(f.native,{commands:[command,{...command,turnId:'another-turn'},refusal,decline]})
+  assert.throws(f.run,/command_coverage_incomplete/)
+  Object.assign(f.native,{commands:[command,reused,{...refusal,descendantStatus:'unestablished'}]})
+  assert.throws(f.run,/command_unsettled/)
+  Object.assign(f.native,{commands:[command,reused,{...refusal,exitCode:2}]})
+  assert.throws(f.run,/command_unsettled/)
 })

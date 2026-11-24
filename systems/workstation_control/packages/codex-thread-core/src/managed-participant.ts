@@ -108,6 +108,20 @@ export type ManagedParticipantCommand = Readonly<{
   exitCode: number | null
   descendantStatus: 'settled' | 'unestablished'
 }>
+
+/** Linux unified-exec producer qualified for the exact refusal below. */
+export const NATIVE_ARGUMENT_LIST_REFUSAL_EXECUTABLE_SHA256 = 'fab71a378a60a57859b1e5dc64381735e14e4a9e54564d257db20e50263cfb80'
+
+/** Call only with an original, bound native item. Shell output alone cannot establish launch failure. */
+export function isNativeArgumentListStartupRefusal(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const item = value as Record<string, unknown>
+  return item.type === 'commandExecution' && typeof item.id === 'string' && item.id.length > 0 &&
+    item.source === 'unifiedExecStartup' && item.status === 'failed' && item.processId === null &&
+    item.exitCode === -1 && item.durationMs === 0 &&
+    item.aggregatedOutput === 'Failed to create unified exec process: Argument list too long (os error 7)'
+}
+
 /** Original Session registration frontier, independent of projected conversation history. */
 export type ManagedParticipantCommandScope = Readonly<{
   executionId: string

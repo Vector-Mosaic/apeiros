@@ -14,6 +14,8 @@ import type {
 
 import { createLogger } from './logger.js'
 import {
+  isNativeArgumentListStartupRefusal,
+  NATIVE_ARGUMENT_LIST_REFUSAL_EXECUTABLE_SHA256,
   projectManagedCapacity,
   type CodexManagedParticipantBoundary,
   type ManagedCapacityObservation,
@@ -193,6 +195,8 @@ export type GoalEpochDiagnosticEvent = Readonly<{
 export type GoalProcessConfig = {
   permissionProfileId: string
   expectedCliVersion: string
+  /** From the release owner's verified native executable identity. */
+  nativeExecutableSha256?: string
   expectedModelProvider: 'openai'
   expectedModel: string
   reasoningEffort: string
@@ -1648,6 +1652,7 @@ function normalizeGoalProcessConfig(config: GoalProcessConfig, workspaceRoot: st
   return {
     permissionProfileId,
     expectedCliVersion,
+    nativeExecutableSha256: config.nativeExecutableSha256,
     expectedModelProvider: 'openai',
     expectedModel,
     reasoningEffort,
@@ -4017,8 +4022,11 @@ export class CodexAppServerBoundary
         return
       }
       const item = message?.params?.item
+      const member = binding.descendant ? this.managedParticipants.get(threadId) : binding.runtime.managed
+      if (member && !member.internalHelperClosed) {
+        this.observeManagedCommand(member, message?.params?.turnId, item, method === 'item/completed')
+      }
       if (binding.runtime.managed && !binding.descendant) {
-        this.observeManagedCommand(binding.runtime.managed, message?.params?.turnId, item)
         if (method === 'item/completed' && item?.type === 'contextCompaction') this.notifyManagedInputOpportunity(binding.runtime)
       } else if (method === 'item/completed' && item?.type === 'contextCompaction' && typeof message.params?.turnId === 'string') {
         this.notifyManagedHelperInputOpportunity(binding, message.params.turnId)
@@ -5002,10 +5010,19 @@ export class CodexAppServerBoundary
       .catch((error) => this.logger.warn('managed input opportunity callback failed', { error: String(error) }))
   }
 
-  private observeManagedCommand(record: ManagedParticipantRecord, turnId: unknown, item: any): void {
+  private observeManagedCommand(record: ManagedParticipantRecord, turnId: unknown, item: any, nativeCompletion = false): void {
     if (item?.type !== 'commandExecution' || typeof item.id !== 'string' || typeof turnId !== 'string') return
     const prior = record.commands.get(item.id)
-    if (prior && (prior.turnId !== turnId || (typeof item.processId === 'string' && prior.processId !== null && prior.processId !== item.processId))) {
+    // Projected history can cross Session and release boundaries. Only a native
+    // completion from this bound producer (which runs under never-approval)
+    // establishes the pre-exec refusal here.
+    const refusedBeforeExec = nativeCompletion && record.custodyId !== null && process.platform === 'linux' &&
+      this.options.goalPolicy?.nativeExecutableSha256 === NATIVE_ARGUMENT_LIST_REFUSAL_EXECUTABLE_SHA256 &&
+      isNativeArgumentListStartupRefusal(item)
+    const previouslyFailedWithoutProcess = prior?.processId === null && prior.status === 'failed' && prior.descendantStatus === 'settled'
+    const differentProcess = prior && typeof item.processId === 'string' &&
+      ((prior.processId !== null && prior.processId !== item.processId) || previouslyFailedWithoutProcess)
+    if (prior && (prior.turnId !== turnId || differentProcess || (refusedBeforeExec && prior.processId !== null))) {
       record.commandCoverage = 'recovered_partial'
       throw new Error('native command observation contradicts its original identity')
     }
@@ -5022,7 +5039,7 @@ export class CodexAppServerBoundary
       itemId: item.id, turnId, processId: typeof item.processId === 'string' ? item.processId : prior?.processId ?? null,
       status: typeof item.status === 'string' ? item.status : 'unknown',
       exitCode: typeof item.exitCode === 'number' ? item.exitCode : null,
-      descendantStatus: prior?.descendantStatus ?? 'unestablished',
+      descendantStatus: refusedBeforeExec ? 'settled' : prior?.descendantStatus ?? 'unestablished',
     })
   }
 

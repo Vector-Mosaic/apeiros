@@ -1014,3 +1014,115 @@ test('a former executive requires completed original Goal, pre-submission failur
   }
   assert.throws(() => verifyClosedRetiredPreflight(e,row(e),{...authority,status:'active'}),/closed_retired_preflight_unestablished/)
 })
+
+test('failed prelaunch command recovery preserves ordinary held and completed families', rootLane, async t => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'bsd-failed-command-master-'))
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true }))
+  const runtime = path.join(root, 'runtime'), evidenceDir = path.join(root, 'evidence')
+  await Promise.all([runtime,evidenceDir].map(dir => fs.promises.mkdir(dir,{mode:0o700})))
+  const bound = {mission_id:'mission.example.bsd.fixture1', workspace_root:path.join(root,'store'), release_sha:release}
+  const forbidden=async():Promise<never>=>{throw new Error('No live work belongs in a stopped recovery')}
+  const control = new ParticipantControl({directory:path.join(runtime,'participant-control'),binding:bound,accountBinding:'fixture',
+    owners:{stop:async()=>({state:'pending',result:{participant_quiescence:null}}),
+      prepareResume:forbidden,prepareRecoverySource:forbidden,reconcileOperation:forbidden,readCapacity:forbidden,readAllowance:forbidden}})
+  t.after(()=>control.close())
+  await control.execute({operation:'pause',operation_id:pauseId,binding:bound,input:{reason:'operator',detail:'Keep original research paused.'}})
+  const pause = await readStoppedParticipantControl(path.join(runtime,'participant-control'),bound,pauseId)
+  const stamp = new Date().toISOString(), turnId = randomUUID(), itemId = randomUUID()
+  const worker = (kind:'failed'|'parked'|'turn'|'goal'|'closed') => {
+    const e = execution(root,randomUUID(),randomUUID(),randomUUID())
+    e.nativeHelpers = {}; e.responsibilityId = bound.mission_id + '.role1'
+    e.phase = kind==='failed' ? 'suspending' : kind==='parked' ? 'suspended' : 'completed'
+    e.request = {...e.request,mode:kind==='goal'||kind==='parked' ? 'goal' : 'turn'}
+    const failed = {turnId,itemId,processId:null,status:'failed',exitCode:-1,descendantStatus:'unestablished'}
+    const native = {executionId:e.executionId,threadId:e.nativeThreadId,mode:e.request.mode,threadStatus:{type:'idle'},
+      freshness:'fresh',observedAt:stamp,readErrors:[],uncertainInputs:[],commands:kind==='failed' ? [failed] : [],
+      pendingOwnerOperations:0,activeTurnId:null,goalStatus:e.request.mode==='goal' ? kind==='parked' ? 'paused':'complete':null,
+      latestTurn:{id:turnId,status:'completed'},commandCoverage:'connection_lifetime',lifecycle:kind==='failed'?'parking':'suspended',
+      internalHelpers:[],control:{executionId:e.executionId,custodyId:e.nativeCustodyId,held:true,admittedTools:0,admittedToolCalls:[],
+        activeInference:0,waitingInference:0,blockedTools:0,activeOwnerOperations:0,commandSequence:0,unresolvedCodeModeExecutions:[],
+        helpersCoverage:'current_family_incarnation',helperGeneration:0,helperMembers:[],familyAdmittedTools:0,familyActiveInference:0,
+        familyWaitingInference:0,familyActiveOwnerOperations:0}}
+    e.lastNativeState = e.phase==='completed' ? native : { participant:native,pause_operation_id:pauseId,
+      state:kind==='failed'?'retained_execution':'parked',
+      nativeOutputs:{execution_id:e.executionId,status:'ready',pending:[],receipts:[]},
+      calculations:{observed_at:stamp,status:kind==='failed'?'pending':'ready',command_coverage:native.commandCoverage,calculations:[],unresolved_native_helpers:[],
+        unregistered_pending_commands:kind==='failed'?[{nativeThreadId:e.nativeThreadId,...failed}]:[]}}
+    if (kind==='closed') e.closedNativeCustodies[e.nativeCustodyId!] = {executionId:e.executionId,nativeThreadId:e.nativeThreadId!,
+      custodyId:e.nativeCustodyId!,commands:[],finalCommandSequence:0,closedAt:stamp}
+    return e
+  }
+  const anchor=worker('failed'), retained=worker('closed'), families=[anchor,worker('parked'),worker('turn'),worker('goal'),retained]
+  const store=new ParticipantStateStore(path.join(runtime,'participants.json'),bound.mission_id)
+  await store.load(); await store.update(s=>{s.executions=Object.fromEntries(families.map(e=>[e.executionId,e]))})
+  await fs.promises.mkdir(path.join(runtime,'participant-communications'),{mode:0o700})
+  const prior=await store.readStoppedRecoveryState()
+  const rows=families.map(e=>({...e,pending_native_output_collections:[],requestBindingMetadata:participantRequestBindingMetadata(e.request)}))
+  const status={result:{binding:bound,state:pause.state,host:{participants:{restriction_active:true,stopping:true,
+    unresolved_material_custody:[],pending_direction_operations:[],executions:rows}}}}
+  const originalLine=JSON.stringify({type:'event_msg',payload:{type:'item_completed',thread_id:anchor.nativeThreadId,turn_id:turnId,
+    item:{type:'CommandExecution',id:itemId,cwd:anchor.workspaceRoot,source:'unified_exec_startup',status:'failed',exit_code:-1,
+      aggregated_output:'Failed to create unified exec process: Argument list too long (os error 7)',duration:{secs:0,nanos:0},command:['/bin/sh','-c','true']}}})+'\n'
+  const paths:string[]=[]
+  for (const e of families) {
+    await fs.promises.mkdir(e.workspaceRoot,{recursive:true,mode:0o700})
+    const file=path.join(evidenceDir,'rollout-'+e.nativeThreadId+'.jsonl')
+    if(e!==retained) await fs.promises.writeFile(file,e===anchor?originalLine:'{}\n',{mode:0o600})
+    paths.push(e===retained?'':file)
+  }
+  // The fixture parent and all children exit normally. The residual completed
+  // peer has a real process but never opens a rollout in this incarnation.
+  const spawnCode = `
+    const {spawn}=require('node:child_process');
+    const specs=JSON.parse(process.argv[1]);
+    const children=specs.map(x=>spawn(process.execPath,['-e',"const fs=require('node:fs');const file=process.argv[1];process.stdout.write(String(file?fs.openSync(file,'r'):-1)+'\\\\n');process.stdin.resume();",x.file],
+      {cwd:x.cwd,stdio:['pipe','pipe','inherit']}));
+    Promise.all(children.map(p=>new Promise(resolve=>p.stdout.once('data',b=>resolve([p.pid,Number(b)])))))
+      .then(values=>{process.stdout.write(JSON.stringify(values)+'\\n');process.stdin.resume();process.stdin.once('end',()=>children.forEach(p=>p.stdin.end()));});
+  `
+  const host=spawn(process.execPath,['-e',spawnCode,JSON.stringify(families.map((e,i)=>({cwd:e.workspaceRoot,file:paths[i]})))],{stdio:['pipe','pipe','pipe']})
+  const exit=once(host,'exit'); t.after(async()=>{host.stdin.end(); await exit})
+  const [line]=await once(host.stdout,'data')
+  const opened=JSON.parse(String(line)) as Array<[number,number]>
+  async function proc(pid:number) {
+    const raw=await fs.promises.readFile('/proc/'+pid+'/stat','utf8'), fields=raw.slice(raw.lastIndexOf(')')+2).trim().split(/\s+/)
+    return {pid,ppid:Number(fields[1]),start_ticks:Number(fields[19])}
+  }
+  const processes:JsonObject[]=[{...await proc(host.pid!),canonical_fds:[]}]
+  for (const [i,[pid,fd]] of opened.entries()) {
+    const files:JsonObject[]=[]
+    if (fd>=0) {
+      const name=await fs.promises.readlink('/proc/'+pid+'/fd/'+fd)
+      assert.equal(name,paths[i])
+      const stat=await fs.promises.stat(name);files.push({fd,path:name,device:stat.dev,inode:stat.ino,bytes:stat.size})
+    }
+    processes.push({...await proc(pid),workspace_root:await fs.promises.readlink('/proc/'+pid+'/cwd'),canonical_fds:files,
+      ...(i===0?{native_runtime:{version:'0.169.0',sha256:'fab71a378a60a57859b1e5dc64381735e14e4a9e54564d257db20e50263cfb80',approval_policy:'never',environment:'local'}}:{})})
+  }
+  const unit={ActiveState:'deactivating',MainPID:String(host.pid),InvocationID:randomUUID().replaceAll('-',''),ControlGroup:'/system.slice/bsd-test-'+randomUUID()+'.service'}
+  const before={observed_at:new Date().toISOString(),unit,processes}
+  host.stdin.end(); await exit
+  const after={observed_at:new Date().toISOString(),unit:{...unit,ActiveState:'inactive',MainPID:'0'},processes:[]}
+  const request:StoppedParticipantRecoveryRequest={schema_version:'workstation_control.rh_stopped_participant_recovery_request.v1',...bound,
+    runtime_dir:runtime,operation_id:'closed-'+randomUUID(),participant_index_sha256:prior.participantIndexSha256,anchor_execution_id:anchor.executionId,
+    original_pause:{operation_id:pauseId,revision:pause.state.revision,state_sha256:pause.stateSha256,operation_sha256:pause.operationSha256},
+    input_reconciliations:[],collection_reconciliations:[],failed_command_family:{execution_id:anchor.executionId,native_thread_id:anchor.nativeThreadId!,
+      custody_id:anchor.nativeCustodyId!,turn_id:turnId,item_id:itemId,canonical_item:{path:paths[0]!,start_byte:0,end_byte:Buffer.byteLength(originalLine),sha256:hash(originalLine)}},
+    evidence:{status:await seal(evidenceDir,'status.json',status),processes_before:await seal(evidenceDir,'before.json',before),
+      processes_after:await seal(evidenceDir,'after.json',after),observations:await seal(evidenceDir,'observations.json',{source_binding:release,observations:[]})}}
+  const wrong=structuredClone(before); wrong.processes[wrong.processes.length-1]!.canonical_fds=structuredClone(wrong.processes[1]!.canonical_fds)
+  await assert.rejects(inspectStoppedParticipantRecovery({...request,evidence:{...request.evidence,processes_before:await seal(evidenceDir,'wrong.json',wrong)}}),/process_ambiguous|terminal_process_present/)
+  assert.equal((await inspectStoppedParticipantRecovery(request)).status,'ready')
+  const completed=await applyStoppedParticipantRecovery(request)
+  assert.equal(completed.status,'completed');assert.equal(completed.participant_quiescence,null)
+  const now=(await store.readStoppedRecoveryState()).state
+  assert.deepEqual(now.executions[retained.executionId],prior.state.executions[retained.executionId])
+  for(const e of families.filter(e=>e!==retained)){
+    const current=now.executions[e.executionId]!
+    assert.deepEqual(current.lastNativeState,e.lastNativeState);assert.equal(current.phase,e.phase)
+    const closed=current.closedNativeCustodies[e.nativeCustodyId!]!
+    assert.equal(closed.finalCommandSequence,0)
+    if(e===anchor) assert.deepEqual(closed.commands,[{itemId,turnId,status:'failed',exitCode:-1,processId:null,descendantStatus:'settled'}])
+  }
+  assert.deepEqual(await applyStoppedParticipantRecovery(request),completed)
+})
