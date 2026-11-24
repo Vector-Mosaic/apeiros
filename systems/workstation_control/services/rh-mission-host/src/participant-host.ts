@@ -652,7 +652,7 @@ export class ParticipantMissionHost {
   }
 
   lookupExecution(executionId: string): ParticipantExecutionRecord | null {
-    return this.state.snapshot().executions[executionId] ?? null
+    return this.state.readExecution(executionId)
   }
 
   executions(): ParticipantExecutionRecord[] { return Object.values(this.state.snapshot().executions) }
@@ -1828,7 +1828,7 @@ export class ParticipantMissionHost {
         return { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify(page) }] }
       }
       if (call.tool === 'rh_mission_research_read') {
-        output = await this.bridge.executeParticipantResearchRead(call.arguments, binding, context.signal, { cursor_mac_key: this.state.snapshot().queryCursorKey })
+        output = await this.bridge.executeParticipantResearchRead(call.arguments, binding, context.signal, { cursor_mac_key: this.state.readQueryCursorKey() })
       } else if (call.tool === 'rh_mission_inspect') {
         output = await this.requireTools().inspect(call.arguments, binding)
       } else if (call.tool === 'rh_mission_message') {
@@ -1930,7 +1930,7 @@ export class ParticipantMissionHost {
           const read = raw.operation === 'orient' || raw.operation === 'retrieve'
           const action = () => {
             ownerDispatchStarted = true
-            return this.bridge.executeParticipantSemanticOperation(request, binding, context.signal, { cursor_mac_key: this.state.snapshot().queryCursorKey }, undefined, undefined, originalId)
+            return this.bridge.executeParticipantSemanticOperation(request, binding, context.signal, { cursor_mac_key: this.state.readQueryCursorKey() }, undefined, undefined, originalId)
           }
           const material = (raw.operation === 'record_candidate' && !Object.hasOwn(raw.input, 'complete_target_claim'))
             || (raw.operation === 'interpret_material' && !['judgment', 'scientific_continuation', 'answers_closed_finding']

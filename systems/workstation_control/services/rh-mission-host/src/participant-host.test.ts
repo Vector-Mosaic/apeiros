@@ -1041,13 +1041,15 @@ test('Role1 receives exact launch-pending and signed Decision grant refusals whi
   }
 })
 
-test('organic helper contributions use current parent authority and retain the actual native actor', async () => {
+test('organic helper contributions use current parent authority and retain the actual native actor', async t => {
   const h = await harness()
   try {
     await h.add('root', 'mission.role1', 'role1')
     await h.store.update(state => { state.executions.root!.nativeCustodyId = 'root-custody' })
     await h.store.reconcileNativeHelpers({ executionId: 'root', rootNativeThreadId: 'thread-root', rootCustodyId: 'root-custody',
       members: [{ threadId: 'native-helper', parentThreadId: 'thread-root', custodyId: 'helper-custody' }] })
+    const cursor = h.store.snapshot().queryCursorKey
+    const fullRoster = t.mock.method(h.store, 'snapshot')
     const calls: unknown[][] = []
     h.bridge.executeParticipantSemanticOperation = async (...args) => { calls.push(args); return { status: 'recorded', operation_id: args[6] } }
     const owner = h.host as unknown as { tool(executionId: string, call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult>;
@@ -1060,6 +1062,7 @@ test('organic helper contributions use current parent authority and retain the a
     const saved = await owner.tool('root', call, context)
     assert.equal(saved.success, true)
     assert.deepEqual(calls[0]![1], { participantId: 'participant-root', executionId: 'root', nativeThreadId: 'thread-root' })
+    assert.deepEqual(calls[0]![3], { cursor_mac_key: cursor })
     const operationId = String(JSON.parse(saved.contentItems[0]!.text).operation_id)
     const retained = await owner.operations.read(operationId, calls[0]![1])
     assert.deepEqual(retained.request.native_actor, { root_thread_id: 'thread-root', parent_thread_id: 'thread-root',
@@ -1070,6 +1073,11 @@ test('organic helper contributions use current parent authority and retain the a
     assert.match(blocked.contentItems[0]!.text, /parent_participant_action_required/)
     assert.equal(calls.length, 1)
     await assert.rejects(owner.tool('root', call, { ...context, internalHelper: undefined }), /authenticated/)
+    await assert.rejects(owner.tool('root', call, { ...context, parentThreadId: 'former-parent' }), /exact parent custody/)
+    await assert.rejects(owner.tool('root', call, { ...context, turnId: 'former-turn' }), /authenticated/)
+    assert.deepEqual(await owner.tool('root', call, context), saved)
+    assert.equal(calls.length, 1)
+    assert.equal(fullRoster.mock.callCount(), 0)
   } finally { await h.cleanup() }
 })
 
@@ -3123,7 +3131,13 @@ test('research read failures show the selected public fields only for a rejected
     executionId: 'root', mode: 'goal' } as GoalEpochOperationContext
   let failure = new MissionBridgeError('private exception', 1, [])
   let calls = 0
-  h.bridge.executeParticipantResearchRead = async () => { calls++; throw failure }
+  const cursor = h.store.snapshot().queryCursorKey
+  const fullRoster = t.mock.method(h.store, 'snapshot')
+  h.bridge.executeParticipantResearchRead = async (_request, _binding, _signal, query) => {
+    assert.deepEqual(query, { cursor_mac_key: cursor })
+    calls++
+    throw failure
+  }
   const read = async (selection: JsonObject) => {
     const result = await owner.tool('root', { threadId: 'thread-root', turnId: 'turn', callId: 'read-' + calls,
       tool: 'rh_mission_research_read', namespace: null, arguments: { mode: 'retrieve', selection } }, context)
@@ -3157,6 +3171,7 @@ test('research read failures show the selected public fields only for a rejected
   }
   assert.equal(calls, 5)
   assert.equal(h.semanticCalls, 0)
+  assert.equal(fullRoster.mock.callCount(), 0)
 })
 
 test('concurrent launch and recovery reserve one actual native materialization', async () => {

@@ -633,49 +633,61 @@ export class ParticipantStateStore {
     return this.snapshot()
   }
 
-  snapshot(): ParticipantHostState {
+  private currentState(): ParticipantHostState {
     if (this.state === null) throw new Error('Participant state has not been recovered')
     if (this.needsReconciliation) throw new Error('Participant state publication requires reconciliation')
-    return this.copyState(this.state)
+    return this.state
+  }
+
+  snapshot(): ParticipantHostState {
+    return this.copyState(this.currentState())
+  }
+
+  readExecution(executionId: string): ParticipantExecutionRecord | null {
+    const executions = this.currentState().executions
+    return Object.hasOwn(executions, executionId) ? this.copyExecution(executions[executionId]!) : null
+  }
+
+  readQueryCursorKey(): string {
+    return this.currentState().queryCursorKey
   }
 
   async update<T>(change: (next: ParticipantHostState) => T): Promise<T> {
     let result!: T
     const next = this.tail.then(async () => {
-      if (this.state === null) throw new Error('Participant state has not been recovered')
-      if (this.needsReconciliation) throw new Error('Participant state publication requires reconciliation')
-      const candidate = this.copyState(this.state)
+      const previous = this.currentState()
+      const candidate = this.copyState(previous)
       result = change(candidate)
       // Asynchronous mutation could continue after the publication boundary.
       if (result !== null && typeof result === 'object' && 'then' in result) throw new Error('Participant state change must be synchronous')
       candidate.updatedAt = new Date().toISOString()
       validateState(candidate, this.missionId)
-      if (candidate.queryCursorKey !== this.state.queryCursorKey || candidate.bootstrapOperationId !== this.state.bootstrapOperationId) {
+      if (candidate.queryCursorKey !== previous.queryCursorKey || candidate.bootstrapOperationId !== previous.bootstrapOperationId) {
         throw new Error('Participant bootstrap and query identities cannot change')
       }
-      for (const id of Object.keys(this.state.executions)) {
+      for (const id of Object.keys(previous.executions)) {
         if (!Object.hasOwn(candidate.executions, id)) throw new Error('Participant state cannot discard retained execution custody')
-        if (this.state.executions[id]!.unstartedTurnFailure !== undefined
-            && !isDeepStrictEqual(this.state.executions[id]!.unstartedTurnFailure, candidate.executions[id]!.unstartedTurnFailure)) {
+        if (previous.executions[id]!.unstartedTurnFailure !== undefined
+            && !isDeepStrictEqual(previous.executions[id]!.unstartedTurnFailure, candidate.executions[id]!.unstartedTurnFailure)) {
           throw new Error('Participant state cannot discard or replace an unstarted turn failure')
         }
-        for (const [custodyId, closed] of Object.entries(this.state.executions[id]!.closedNativeCustodies)) {
+        for (const [custodyId, closed] of Object.entries(previous.executions[id]!.closedNativeCustodies)) {
           const retained = candidate.executions[id]!.closedNativeCustodies[custodyId]
           if (!Object.hasOwn(candidate.executions[id]!.closedNativeCustodies, custodyId) || !retained || !sameClosedNativeCustody(closed, retained)) {
             throw new Error('Participant state cannot discard or change closed native custody originals')
           }
         }
-        for (const [custodyId, original] of Object.entries(this.state.executions[id]!.closedNativeCustodyRecovery ?? {})) {
+        for (const [custodyId, original] of Object.entries(previous.executions[id]!.closedNativeCustodyRecovery ?? {})) {
           if (!isDeepStrictEqual(original, candidate.executions[id]!.closedNativeCustodyRecovery?.[custodyId])) {
             throw new Error('Participant state cannot discard or change cold custody recovery')
           }
         }
-        for (const [key, original] of Object.entries(this.state.executions[id]!.nativeCodeModeCollections)) {
+        for (const [key, original] of Object.entries(previous.executions[id]!.nativeCodeModeCollections)) {
           if (original.resolution !== undefined && !isDeepStrictEqual(original, candidate.executions[id]!.nativeCodeModeCollections[key])) {
             throw new Error('Participant state cannot discard or change terminal preservation originals')
           }
         }
-        for (const [threadId, helper] of Object.entries(this.state.executions[id]!.nativeHelpers ?? {})) {
+        for (const [threadId, helper] of Object.entries(previous.executions[id]!.nativeHelpers ?? {})) {
           const retained = candidate.executions[id]!.nativeHelpers?.[threadId]
           if (!retained || retained.nativeThreadId !== helper.nativeThreadId || retained.parentThreadId !== helper.parentThreadId) {
             throw new Error('Participant state cannot discard or rewrite native helper lineage')
@@ -895,12 +907,15 @@ export class ParticipantStateStore {
     })
   }
 
+  private copyExecution(execution: ParticipantExecutionRecord): ParticipantExecutionRecord {
+    // Detach mutable controls. Requests and other frozen payloads are shared.
+    return composeExecution(structuredClone(controlOf(execution)), payloadOf(execution))
+  }
+
   private copyState(state: ParticipantHostState): ParticipantHostState {
     const executions: Record<string, ParticipantExecutionRecord> = {}
     for (const [id, execution] of Object.entries(state.executions)) {
-      // Mutable control snapshots remain isolated. Immutable payload objects
-      // are shared and frozen; a revised request is supplied by replacement.
-      Object.defineProperty(executions, id, { value: composeExecution(structuredClone(controlOf(execution)), payloadOf(execution)), enumerable: true, configurable: true, writable: true })
+      Object.defineProperty(executions, id, { value: this.copyExecution(execution), enumerable: true, configurable: true, writable: true })
     }
     return { ...state, executions, materialCustodyFailures: structuredClone(state.materialCustodyFailures) }
   }
