@@ -613,7 +613,15 @@ not a combined process-RSS guarantee or a change to on-disk format.
 
 [Private operational or separate-project material omitted.]
 
-Temporal mutation scratch reuses seven closed SQL templates only within one
+Temporal mutation scratch keeps its variable-length values in a SQLite TEMP
+rowid table with a separate unique index on its non-null binary keys. Exact
+and ordered key lookups can traverse that index without reading the larger
+value records along the search path. SQLite can spill the table to a file.
+Both released temporal page formats retain their original profile identities
+for the same durable native index and Store declarations. Each writer verifies
+its complete temporary schema on its own connection. Changing a durable
+declaration produces a different profile digest.
+The native writer reuses seven closed SQL templates only within one
 callback's connection-bound View. Each operation resets the cursor and clears
 bindings before returning, including exhausted-prefix lookahead; any SQL,
 guard or accounting error discards every template. No cursor or prepared

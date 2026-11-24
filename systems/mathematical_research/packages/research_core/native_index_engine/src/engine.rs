@@ -45,6 +45,34 @@ const MAX_AUDIT_PAGES: usize = 1_000_000;
 const MAX_AUDIT_BLOBS: usize = 1_000_000;
 const SCHEMA: &str = include_str!("../../research_core/native_store_schema.json");
 
+// Both released formats included the original schema file's hash in their
+// profile identities. Keep that component for the same durable declarations.
+// A different main or store declaration gets its own digest. Connection-local
+// TEMP layout does not change how existing Store pages are read or written.
+fn profile_schema_component(schema: &Value) -> Result<String> {
+    const RELEASED_DURABLE_DDL: &str = "68791ffba3edc125132fff34de0947ee6b9f1b9065a52da8e338bda68a20955c";
+    const RELEASED_PROFILE_COMPONENT: &str = "dc6b749bf8764687309a6c94b19194af9a9cef35c1439054b2c7934aee91fcff";
+    let main = schema["main"].as_array().ok_or("compiled schema main shape")?;
+    let store = schema["store"].as_array().ok_or("compiled schema store shape")?;
+    let durable = model::digest(&encode(&(main, store))?);
+    Ok(if durable == RELEASED_DURABLE_DDL { RELEASED_PROFILE_COMPONENT.into() } else { durable })
+}
+
+#[cfg(test)]
+#[test]
+fn profile_schema_identity_tracks_durable_tables_and_preserves_released_formats() {
+    let mut schema = crate::strict_json::value(SCHEMA.as_bytes()).unwrap();
+    let original = profile_schema_component(&schema).unwrap();
+    assert_eq!(original, "dc6b749bf8764687309a6c94b19194af9a9cef35c1439054b2c7934aee91fcff");
+    schema["temp"] = json!(["CREATE TEMP TABLE scratch(value BLOB)"]);
+    assert_eq!(profile_schema_component(&schema).unwrap(), original);
+    for name in ["main", "store"] {
+        let mut changed = schema.clone();
+        changed[name].as_array_mut().unwrap().push(json!("CREATE TABLE example(value BLOB)"));
+        assert_ne!(profile_schema_component(&changed).unwrap(), original);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Descriptor {
@@ -150,8 +178,9 @@ impl State {
             6 if args.len() == 1 => {
                 if self.stage.is_some() || self.folder.is_some() { return Err("configuration is once per fresh connection".into()); }
                 let folder = model::Folder::from_config(args[0].clone())?;
-                self.profile = model::digest(format!("{PROFILE}\0{}\0{}\0{}", folder.version, folder.digest, model::digest(SCHEMA.as_bytes())).as_bytes());
-                self.legacy_profile = model::digest(format!("{LEGACY_PROFILE}\0{}\0{}\0{}", folder.version, folder.digest, model::digest(SCHEMA.as_bytes())).as_bytes());
+                let schema = profile_schema_component(&crate::strict_json::value(SCHEMA.as_bytes())?)?;
+                self.profile = model::digest(format!("{PROFILE}\0{}\0{}\0{schema}", folder.version, folder.digest).as_bytes());
+                self.legacy_profile = model::digest(format!("{LEGACY_PROFILE}\0{}\0{}\0{schema}", folder.version, folder.digest).as_bytes());
                 self.folder = Some(folder);
                 Ok(json!({"prototype":TAG,"format_id":FORMAT_ID,"projection_profile_digest":self.profile,"configured":true,
                     "legacy_format_id":LEGACY_FORMAT_ID,"legacy_projection_profile_digest":self.legacy_profile,
