@@ -139,6 +139,32 @@ impl Iterator for SetCursor {
     }
 }
 impl std::iter::FusedIterator for SetCursor {}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FactDirection { Removed, Added }
+impl FactDirection {
+    pub fn transition<T>(self, present: T) -> (Option<T>, Option<T>) {
+        match self {
+            Self::Removed => (Some(present), None),
+            Self::Added => (None, Some(present)),
+        }
+    }
+}
+pub(crate) struct DifferenceCursor { facts: SetCursor }
+impl Iterator for DifferenceCursor {
+    type Item = Result<((String, String), FactDirection)>;
+    fn next(&mut self) -> Option<Self::Item> {
+        let fact = self.facts.next()?;
+        let result = fact.and_then(|pair| match self.facts.rows.query.integer(4)? {
+            0 => Ok((pair, FactDirection::Removed)),
+            1 => Ok((pair, FactDirection::Added)),
+            _ => Err("invalid save fact change direction".into()),
+        });
+        if result.is_err() { self.facts.rows.done = true; }
+        Some(result)
+    }
+}
+impl std::iter::FusedIterator for DifferenceCursor {}
 impl SqlSet {
     /// The caller assigns a fresh logical namespace; recreation explicitly
     /// replaces only that namespace's ephemeral rows, never any index data.
@@ -224,11 +250,16 @@ impl SqlSet {
         };
         Ok(SetCursor { rows })
     }
-    pub fn symmetric_difference(&self, other: &Self) -> Result<SetCursor> {
+    pub fn symmetric_difference(&self, other: &Self) -> Result<DifferenceCursor> {
         same_connection(self.db, other.db)?;
-        Ok(SetCursor { rows: Rows::new(self.db,
-            "SELECT length(a.key),length(a.value),a.key,a.value FROM temp.rhx_save_scratch AS a WHERE a.namespace=? AND NOT EXISTS(SELECT 1 FROM temp.rhx_save_scratch AS b WHERE b.namespace=? AND b.key=a.key) UNION ALL SELECT length(a.key),length(a.value),a.key,a.value FROM temp.rhx_save_scratch AS a WHERE a.namespace=? AND NOT EXISTS(SELECT 1 FROM temp.rhx_save_scratch AS b WHERE b.namespace=? AND b.key=a.key) ORDER BY 3",
-            &[Bind::Blob(&self.namespace), Bind::Blob(&other.namespace), Bind::Blob(&other.namespace), Bind::Blob(&self.namespace)], 0)? })
+        let rows = Rows::new(self.db,
+            "SELECT length(a.key),length(a.value),a.key,a.value,0 FROM temp.rhx_save_scratch AS a
+             WHERE a.namespace=? AND NOT EXISTS(SELECT 1 FROM temp.rhx_save_scratch AS b WHERE b.namespace=? AND b.key=a.key)
+             UNION ALL SELECT length(a.key),length(a.value),a.key,a.value,1 FROM temp.rhx_save_scratch AS a
+             WHERE a.namespace=? AND NOT EXISTS(SELECT 1 FROM temp.rhx_save_scratch AS b WHERE b.namespace=? AND b.key=a.key)
+             ORDER BY 3",
+            &[Bind::Blob(&self.namespace), Bind::Blob(&other.namespace), Bind::Blob(&other.namespace), Bind::Blob(&self.namespace)], 0)?;
+        Ok(DifferenceCursor { facts: SetCursor { rows } })
     }
     /// SQL performs the union in the existing spillable workspace. Both handles
     /// name producer-owned sets; source namespaces cannot be concurrently edited.
@@ -504,8 +535,12 @@ pub(crate) fn guard(db: Db) -> Result<()> {
             return Err("save set resume cursor differs".into());
         }
         let difference = left.symmetric_difference(&right)?.collect::<Result<Vec<_>>>()?;
-        if difference.len()!=2 || !difference.contains(&a) || !difference.contains(&c) {
-            return Err("save set symmetric difference differs".into());
+        if difference != [(a.clone(), FactDirection::Removed), (c.clone(), FactDirection::Added)] {
+            return Err("save set difference order or direction differs".into());
+        }
+        let reverse = right.symmetric_difference(&left)?.collect::<Result<Vec<_>>>()?;
+        if reverse != [(a.clone(), FactDirection::Added), (c.clone(), FactDirection::Removed)] {
+            return Err("save set reverse difference order or direction differs".into());
         }
         left.union_into(&union)?; union.merge(&right)?;
         if union.cursor()?.collect::<Result<Vec<_>>>()?.len()!=3 || left.same_keys(&union)? {
@@ -556,6 +591,9 @@ pub(crate) fn guard(db: Db) -> Result<()> {
         let fresh = ("content".to_owned(), "fresh".to_owned());
         if right.insert_batch(&[fresh.clone(), poisoned]).is_ok() || right.contains(&fresh)? {
             return Err("save fact batch ignored a typed collision or partially wrote rows".into());
+        }
+        if left.symmetric_difference(&right)?.collect::<Result<Vec<_>>>().is_ok() {
+            return Err("save set difference accepted a malformed added fact".into());
         }
         Ok(())
     })();

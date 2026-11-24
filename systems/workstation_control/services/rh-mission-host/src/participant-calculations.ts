@@ -173,26 +173,51 @@ const RECORD_LIMIT = 1024 * 1024
 const RECEIPT_LIMIT = 64 * 1024
 const SCHEMA = 'workstation_control.rh_calculation_custody.v1' as const
 const CALCULATION_READ_FIELDS = ['action', 'execution_id', 'calculation_id'] as const
+const LIST_FIELDS = ['action', 'execution_id'] as const
+const COMMAND_LIST_FIELDS = [...LIST_FIELDS, 'native_thread_id'] as const
+const COMMAND_FILTERS = ['process_id', 'custody_id'] as const
+const LIST_GUIDANCE = 'Use list with an execution_id for registrations. To inspect active commands, supply the native_thread_id as well and optionally process_id or custody_id. For pages of retained code-mode output, use code_mode_list with execution_id and optional after/page_size.'
 
 export class CalculationReadFieldError extends Error {
-  constructor(readonly field: 'execution_id' | 'calculation_id') {
-    super(`Supply ${field} as a nonempty string. Use list with the registration's execution_id to find its plan.calculationId.`)
-  }
-  get code(): string { return `participant_calculation_${this.field}_required` }
+  constructor(readonly field: string, readonly code: string, message: string,
+    private readonly required: readonly string[], private readonly listSelectors: JsonObject | null = {}) { super(message) }
+
   correction(executionId: string): JsonObject {
-    return { message: this.message, required: CALCULATION_READ_FIELDS,
-      list_call: { tool: 'rh_mission_calculation', arguments: { action: 'list', execution_id: executionId } } }
+    const call = this.listSelectors === null
+      ? { usage_call: { tool: 'rh_mission_calculation', arguments: { action: 'usage' } } }
+      : { list_call: { tool: 'rh_mission_calculation', arguments: { action: 'list', execution_id: executionId, ...this.listSelectors } } }
+    return { message: this.message, required: this.required, ...call }
   }
 }
 
-/** A registered-calculation lookup uses both identifiers before any owner lookup. */
+function selectedText(value: unknown): boolean {
+  return typeof value === 'string' && value.trim() !== '' && !value.includes('\0')
+}
+
+/** Reject malformed inspections before looking up or authorizing a target. */
 export function calculationReadFieldError(input: unknown): CalculationReadFieldError | null {
   if (input === null || typeof input !== 'object' || Array.isArray(input)) return null
   const request = input as JsonObject
+  if (request.action === 'list') {
+    const memberList = request.native_thread_id !== undefined || COMMAND_FILTERS.some(key => request[key] !== undefined)
+    const required = memberList ? COMMAND_LIST_FIELDS : LIST_FIELDS
+    const allowed: readonly string[] = memberList ? [...required, ...COMMAND_FILTERS] : required
+    const invalid = allowed.find(key => key !== 'action' && (request[key] !== undefined || required.some(r => r === key)) && !selectedText(request[key]))
+    const unexpected = Object.keys(request).find(key => !allowed.includes(key))
+    if (!invalid && !unexpected) return null
+    const field = invalid ?? unexpected!
+    const selectors: JsonObject = {}
+    for (const key of allowed) if (key !== 'action' && selectedText(request[key])) selectors[key] = request[key]
+    // Show the caller's own registrations for an unscoped list. Never replace
+    // a malformed supplied selector or discard a member/filter to offer a broader read.
+    const canCorrect = !invalid || (invalid === 'execution_id' && request.execution_id === undefined && !memberList)
+    const code = invalid ? `participant_calculation_${field}_required` : 'participant_calculation_fields_invalid'
+    return new CalculationReadFieldError(field, code, LIST_GUIDANCE, required, canCorrect ? selectors : null)
+  }
   if (request.action !== 'read') return null
   for (const field of ['execution_id', 'calculation_id'] as const) {
-    const value = request[field]
-    if (typeof value !== 'string' || !value.trim() || value.includes('\0')) return new CalculationReadFieldError(field)
+    if (!selectedText(request[field])) return new CalculationReadFieldError(field, `participant_calculation_${field}_required`,
+      `Supply ${field} as a nonempty string. Use list with the registration's execution_id to find its plan.calculationId.`, CALCULATION_READ_FIELDS)
   }
   return null
 }
@@ -1359,8 +1384,7 @@ export function participantCalculationCustodyUsage(): JsonObject {
       scope: 'Exact inline bytes and invocation metadata are bound. Transitive mutable dependencies and semantic safety are not certified. Other calculation owners require their actual supported bindings.',
     },
     read: { required: CALCULATION_READ_FIELDS, meaning: 'Read a registered calculation using its owning execution_id and plan.calculationId. Use list with that execution_id to discover its registrations.' },
-    list: { required: ['action', 'execution_id'], optional: ['native_thread_id', 'process_id', 'custody_id'],
-      meaning: 'Without a member selector, list registrations. With native_thread_id, list active commands for that member of the execution. process_id narrows the selection and custody_id checks the expected Session.' },
+    list: { required: LIST_FIELDS, optional: ['native_thread_id', ...COMMAND_FILTERS], meaning: LIST_GUIDANCE },
     continuation: { required: ['action', 'execution_id', 'calculation_id'], meaning: 'Returns actual saved or completed material, never executes resume instructions.' },
     delivery_prepare: { required: ['action', 'source_execution_id', 'calculation_id'], meaning: 'Selects the exact retained saved outcome and reports size before copying all its needed files into the authorized current execution workspace. Same-filesystem publication only.' },
     delivery_read: { required: ['action', 'delivery_id'], meaning: 'Fresh progress and completed local mapping; unfinished mappings are never offered as resume inputs.' },

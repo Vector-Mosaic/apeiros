@@ -251,6 +251,15 @@ struct Work<'a, I: OwnerKeyIo + ?Sized> {
     // Installed only by batch::apply; immutable originals are not current nodes.
     originals: Option<batch::Originals>,
 }
+// One node validation holds only its two fences and adjacent row bounds.
+// Variant/field order is the tree order: -infinity, (term, canonical owner
+// bytes), +infinity. Owner allocation order has no mathematical meaning.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum ResolvedBound {
+    Minus,
+    Key(u64, Arc<[u8]>),
+    Plus,
+}
 impl<I: OwnerKeyIo + ?Sized> Work<'_, I> {
     fn cmp(&mut self, a: Key, b: Key) -> Result<Ordering> {
         self.keys.cmp(self.dir.raw_io()?, a, b)
@@ -292,69 +301,71 @@ impl<I: OwnerKeyIo + ?Sized> Work<'_, I> {
     fn fresh(&mut self) -> Result<u64> {
         pages::PageIo::allocate(&mut self.dir)
     }
-    fn validate(&mut self, n: &Node) -> Result<()> {
-        for bound in [n.lo, n.hi] {
-            if let Bound::Key(k) = bound {
+    fn resolve_bound(&mut self, bound: Bound) -> Result<ResolvedBound> {
+        match bound {
+            Bound::Minus => Ok(ResolvedBound::Minus),
+            Bound::Plus => Ok(ResolvedBound::Plus),
+            Bound::Key(k) => {
                 self.dir.raw_io()?.validate_term(k.term)?;
-                self.keys.get(self.dir.raw_io()?, k.owner)?;
+                let owner = self.keys.get(self.dir.raw_io()?, k.owner)?;
+                Ok(ResolvedBound::Key(k.term, owner))
             }
         }
-        if self.bounds(n.lo, n.hi)? != Ordering::Less || n.born >= n.end {
+    }
+    fn validate(&mut self, n: &Node) -> Result<()> {
+        let lo = self.resolve_bound(n.lo)?;
+        let hi = self.resolve_bound(n.hi)?;
+        if lo >= hi || n.born >= n.end {
             return Err(fail("invalid page rectangle"));
         }
         match &n.body {
             Body::Leaf(rows) => {
-                let mut previous: Option<&Leaf> = None;
+                let mut previous: Option<(ResolvedBound, &Leaf)> = None;
                 for r in rows {
-                    self.dir.raw_io()?.validate_term(r.key.term)?;
-                    self.keys.get(self.dir.raw_io()?, r.key.owner)?;
+                    let key = self.resolve_bound(Bound::Key(r.key))?;
                     self.dir.raw_io()?.value_hash(r.key.term, r.value)?;
                     if r.born < n.born
                         || r.born >= r.end
                         || r.end > n.end
-                        || self.bounds(n.lo, Bound::Key(r.key))? == Ordering::Greater
-                        || self.bounds(Bound::Key(r.key), n.hi)? != Ordering::Less
+                        || key < lo
+                        || key >= hi
                     {
                         return Err(fail("leaf entry outside rectangle"));
                     }
-                    if let Some(p) = previous {
-                        let c = self.cmp(p.key, r.key)?;
+                    if let Some((prior_key, p)) = &previous {
+                        let c = prior_key.cmp(&key);
                         if c == Ordering::Greater
                             || (c == Ordering::Equal && (p.born >= r.born || p.end > r.born))
                         {
                             return Err(fail("leaf versions overlap or are unordered"));
                         }
                     }
-                    previous = Some(r);
+                    previous = Some((key, r));
                 }
             }
             Body::Branch(rows) => {
-                let mut previous: Option<&Router> = None;
+                let mut previous: Option<(ResolvedBound, u64)> = None;
                 for r in rows {
-                    for bound in [r.lo, r.hi] {
-                        if let Bound::Key(k) = bound {
-                            self.dir.raw_io()?.validate_term(k.term)?;
-                            self.keys.get(self.dir.raw_io()?, k.owner)?;
-                        }
-                    }
+                    let child_lo = self.resolve_bound(r.lo)?;
+                    let child_hi = self.resolve_bound(r.hi)?;
                     if r.child == 0
                         || r.child == n.id
                         || r.born < n.born
                         || r.born >= r.end
                         || r.end > n.end
-                        || self.bounds(r.lo, r.hi)? != Ordering::Less
-                        || self.bounds(n.lo, r.lo)? == Ordering::Greater
-                        || self.bounds(r.hi, n.hi)? == Ordering::Greater
+                        || child_lo >= child_hi
+                        || child_lo < lo
+                        || child_hi > hi
                     {
                         return Err(fail("router outside rectangle"));
                     }
-                    if let Some(p) = previous {
-                        let c = self.bounds(p.lo, r.lo)?;
-                        if c == Ordering::Greater || (c == Ordering::Equal && p.born >= r.born) {
+                    if let Some((prior_lo, born)) = &previous {
+                        let c = prior_lo.cmp(&child_lo);
+                        if c == Ordering::Greater || (c == Ordering::Equal && *born >= r.born) {
                             return Err(fail("routers unordered"));
                         }
                     }
-                    previous = Some(r);
+                    previous = Some((child_lo, r.born));
                 }
             }
         }
@@ -1026,6 +1037,45 @@ mod read_session_tests {
         assert!(keys.get(&mut io, OwnerId(1)).is_err());
         assert!(keys.values.is_empty());
         assert_eq!(keys.bytes, 0);
+    }
+
+    #[test]
+    fn temporal_page_validation_uses_authenticated_fences_order_and_versions() {
+        let mut io = Memory::default();
+        let mut key = |raw: &[u8]| {
+            let digest = key_hash(raw);
+            io.retain_owner_key(digest, raw).unwrap();
+            Key { term: 1, owner: io.owner_id(&digest).unwrap() }
+        };
+        // Reverse allocation order deliberately. All these keys share a term.
+        let hi = key(b"c");
+        let mid = key(b"b");
+        let lo = key(b"a");
+        let value = io.value_id(1, &[7; 32]).unwrap();
+        let mut work = Work {
+            dir: Directory::new(&mut io, None).unwrap(), config: Config::default(),
+            keys: Keys::default(), cut: 5, loaded: 0, read_nodes: None, originals: None,
+        };
+        let node = |height, body| Node { id: 4, height, lo: Bound::Key(lo), hi: Bound::Key(hi),
+            born: 0, end: INF, body };
+        let row = |key, born, end| Leaf { key, born, end, value };
+        let leaf = |rows| node(0, Body::Leaf(rows));
+        work.validate(&leaf(vec![row(lo, 0, 3), row(lo, 3, 4), row(lo, 5, INF), row(mid, 0, INF)])).unwrap();
+        assert!(work.validate(&leaf(vec![row(hi, 0, INF)])).is_err());
+        assert!(work.validate(&leaf(vec![row(mid, 0, INF), row(lo, 0, INF)])).is_err());
+        assert!(work.validate(&leaf(vec![row(lo, 0, 4), row(lo, 3, INF)])).is_err());
+        assert!(work.validate(&leaf(vec![Leaf { value: ValueId(999), ..row(lo, 0, INF) }])).is_err());
+
+        let router = |lo, hi, born, end| Router {
+            lo: Bound::Key(lo), hi: Bound::Key(hi), born, end, child: 2,
+        };
+        let branch = |rows| node(1, Body::Branch(rows));
+        work.validate(&branch(vec![router(lo, mid, 0, 3), router(lo, mid, 3, INF), router(mid, hi, 0, INF)])).unwrap();
+        assert!(work.validate(&branch(vec![router(mid, mid, 0, INF)])).is_err());
+        assert!(work.validate(&branch(vec![router(lo, mid, 3, INF), router(lo, mid, 0, 3)])).is_err());
+        let missing = Key { term: 2, owner: OwnerId(999) };
+        let bad = Node { hi: Bound::Key(missing), ..leaf(Vec::new()) };
+        assert!(work.validate(&bad).is_err());
     }
 
     #[test]

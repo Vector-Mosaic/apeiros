@@ -88,6 +88,7 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
   const config = { runtimeDir: directory, statePath: path.join(directory, 'legacy.json'), goalsRoot: path.join(directory, 'goals'),
     repoRoot: path.join(directory, 'release'), projectId: 'project.riemann_hypothesis', missionId: 'mission', pollIntervalMs: 10,
     expectedModelProvider: 'openai', expectedModel: 'gpt-6-astra', reasoningEffort: 'ultra' } as MissionHostConfig
+  config.admissionRequestSchema = { oneOf: [{ type: 'object', properties: { mode: { const: 'usage' } }, required: ['mode'], additionalProperties: false }] }
   const operations = ['retrieve', 'record_context', 'interpret_material', 'checkpoint']
   config.missionModelProjection = {
     semanticRequestSchemaVersion: 'mathematical_research.mission_semantic_request.v1',
@@ -550,17 +551,31 @@ test('selected native command discovery checks permission and current member cus
   runtime.host.boundaryForExecution = id => id === 'owner' ? boundary : null
   const host = runtime.host as unknown as { tool(id: string, call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult> }
   let serial = 0
-  async function list(id: string, input: JsonObject) {
+  async function list(id: string, input: JsonObject, execution: JsonObject = { execution_id: 'owner' }) {
     const thread = id === 'owner' ? helper : 'thread-' + id
     const context = { signal: new AbortController().signal, rootThreadId: 'thread-' + id, callerThreadId: thread, turnId: 'turn',
       parentThreadId: id === 'owner' ? 'thread-owner' : null, depth: id === 'owner' ? 1 : 0, internalHelper: id === 'owner',
       status: 'active', executionId: id, grantId: null, assignmentId: null, mode: 'goal' } as GoalEpochOperationContext
     const result = await host.tool(id, { callId: 'lookup-' + serial++, tool: 'rh_mission_calculation', threadId: thread,
-      turnId: 'turn', namespace: null, arguments: { action: 'list', execution_id: 'owner', ...input } }, context)
+      turnId: 'turn', namespace: null, arguments: { action: 'list', ...execution, ...input } }, context)
     return { success: result.success, body: JSON.parse(result.contentItems[0]!.text) }
   }
+  const missing = await list('owner', { page_size: 6 }, {})
+  assert.equal(missing.success, false)
+  assert.equal(missing.body.status, 'read_failed')
+  assert.deepEqual(missing.body.error, { code: 'participant_calculation_execution_id_required', field: 'execution_id' })
+  assert.deepEqual(missing.body.correction.list_call, { tool: 'rh_mission_calculation', arguments: { action: 'list', execution_id: 'owner' } })
+  assert.match(missing.body.correction.message, /code_mode_list/)
+  assert.equal((await list('owner', missing.body.correction.list_call.arguments)).success, true)
   assert.deepEqual((await list('owner', {})).body.calculations, [])
   const selector = { native_thread_id: helper }
+  const scoped = await list('outside', { ...selector, process_id: '28874', custody_id: custody, page_size: 6 })
+  assert.deepEqual(scoped.body.error, { code: 'participant_calculation_fields_invalid', field: 'page_size' })
+  assert.deepEqual(scoped.body.correction.list_call.arguments, { action: 'list', execution_id: 'owner', ...selector, process_id: '28874', custody_id: custody })
+  assert.equal((await list('outside', scoped.body.correction.list_call.arguments)).success, false)
+  const noMember = await list('owner', { process_id: '28874' })
+  assert.equal(noMember.body.error.field, 'native_thread_id')
+  assert.deepEqual(noMember.body.correction.usage_call.arguments, { action: 'usage' })
   const denied = await list('outside', selector)
   assert.equal(denied.success, false)
   assert.equal(denied.body.commands, undefined)

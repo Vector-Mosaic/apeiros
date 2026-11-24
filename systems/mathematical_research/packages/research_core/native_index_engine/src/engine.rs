@@ -1190,11 +1190,11 @@ impl State {
             if temporal_cut.is_some(){temporal_changes.push(OwnerTransition{owner:owner.clone(),
                 before:old_head.as_ref().map(|h|h["revision"].clone()),after:revision.clone(),
                 before_facts:old_facts.clone(),after_facts:new_facts.clone()});}
-            if !Arc::ptr_eq(old_facts,&new_facts) {for pair in old_facts.symmetric_difference(&new_facts)? {
-                let(field,gram)=pair?;
+            if !Arc::ptr_eq(old_facts,&new_facts) {for difference in old_facts.symmetric_difference(&new_facts)? {
+                let ((field, gram), direction) = difference?;
                 let key=[&owner[..4],&[json!(field),json!(gram),owner[4].clone()]].concat();
-                current_changes.add_change(model::encode_key(&key)?,old_facts.contains(&(field.clone(),gram.clone()))?.then(||json!(true)),
-                    new_facts.contains(&(field.clone(),gram.clone()))?.then(||json!(true)))?;
+                let (expected, new) = direction.transition(json!(true));
+                current_changes.add_change(model::encode_key(&key)?, expected, new)?;
             }}
             add_change(&mut head_changes,owner_key.clone(),old_head,new_head)?;
         }

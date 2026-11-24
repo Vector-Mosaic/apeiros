@@ -107,16 +107,13 @@ fn clear(db: Db) -> Result<()> {
             if keys.is_empty() {
                 break;
             }
-            // Do not mutate a namespace while its ordered cursor is active.
-            // Each exact delete is bounded; the entire cleanup still belongs
-            // to the same callback/transaction, not a durable resume boundary.
-            for key in keys {
-                db.execute_exact(
-                    "DELETE FROM temp.rhx_save_scratch WHERE namespace=? AND key=?",
-                    &[Bind::Blob(namespace), Bind::Blob(&key)],
-                    1,
-                )?;
-            }
+            let sql = format!(
+                "DELETE FROM temp.rhx_save_scratch WHERE namespace=? AND key IN ({})",
+                vec!["?"; keys.len()].join(",")
+            );
+            let mut bindings = vec![Bind::Blob(namespace)];
+            bindings.extend(keys.iter().map(|key| Bind::Blob(key)));
+            db.execute_exact(&sql, &bindings, keys.len() as u64)?;
         }
     }
     Ok(())
@@ -353,14 +350,12 @@ impl Plan {
             )?;
         }
         if !Arc::ptr_eq(&change.before_facts, &change.after_facts) {
-            for pair in change
+            for difference in change
                 .before_facts
                 .symmetric_difference(&change.after_facts)?
             {
-                let (field, gram) = pair?;
-                let pair = (field.clone(), gram.clone());
-                let expected = change.before_facts.contains(&pair)?.then_some(PRESENT);
-                let new = change.after_facts.contains(&pair)?.then_some(PRESENT);
+                let ((field, gram), direction) = difference?;
+                let (expected, new) = direction.transition(PRESENT);
                 self.row(
                     model::encode_key(&lexical_term(&change.owner, &field, &gram))?,
                     &owner,
