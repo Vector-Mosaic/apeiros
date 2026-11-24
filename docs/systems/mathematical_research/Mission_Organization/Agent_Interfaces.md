@@ -446,11 +446,21 @@ without A's agreement, preserving the original history and attribution of the
 correction. The result must not make A appear to have authored or endorsed B's
 interpretation.
 
-For an existing Evidence record, Role1 or an authorized holder can use
-`rh_mission_organization`'s `grant_maintenance` operation with the record's
-bare ID, `owner_kind="evidence"` and `treatment_ids=null`. A native helper
-shares its parent's enrolled participant binding and can ask the parent to
-arrange that grant or to send the proposed change to the maintainer.
+An active research participant may submit a corrected revision to its own
+working Evidence or Candidate. The Store uses the enrolled participant that
+committed the record’s first revision. Organic helpers contribute under that
+participant’s permissions, with their actual authorship preserved. A later
+holder of the same assignment has its own participant identity. A Candidate
+qualification can stay on its existing lineage. A change to a defining
+argument belongs in a linked successor, and formal review continues to refer
+to the frozen revision it actually examined.
+
+For a different participant to maintain the record, Role1 or an authorized
+holder can use `rh_mission_organization`’s `grant_maintenance` operation with
+the record’s bare ID, `owner_kind="evidence"` or `"candidate"`, and
+`treatment_ids=null`. A researcher can also send a correction and exact sources
+to its maintainer. Scientific accuracy and downstream reliance must still be
+judged on the merits of the corrected argument.
 
 Record identity follows the mathematical subject and relationship, not an
 author's identity. Another proof of the same conclusion may deserve separately

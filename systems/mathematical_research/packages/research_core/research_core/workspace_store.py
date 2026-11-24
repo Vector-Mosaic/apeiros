@@ -6639,6 +6639,34 @@ class _OrganizationRecords(Mapping[tuple[str, str], Mapping[str, Any]]):
                 (self.mission_id, value)))
         return tuple(sorted(result))
 
+    def is_contribution_creator(self, kind: str, identity: str, binding: Mapping[str, Any]) -> bool:
+        """Who actually filed revision one, independently of its scientific ancestry."""
+        if kind == "candidate":
+            row = self.connection.execute(
+                "SELECT * FROM candidate_revision WHERE object_id=? AND revision=1", (identity,)).fetchone()
+            if row is None:
+                return False
+            origin = _require_historical_typed_revision_origin(self.connection, project_id=self.project_id,
+                object_id=TypedWorkspaceId(IdentityKind.CANDIDATE, identity), row=row)
+            commands = {"commit_candidate_revision"}
+        elif kind == "evidence":
+            row = self.connection.execute(
+                "SELECT * FROM evidence_item_revision WHERE evidence_id=? AND revision=1", (identity,)).fetchone()
+            if row is None or row["subtype"] != "evidence_meaning" or row["canonical_effect"] != "none":
+                return False
+            origin = _require_historical_evidence_revision_origin(self.connection, project_id=self.project_id, row=row)
+            commands = {"commit_evidence_meaning_revision", "commit_scientific_context_publication"}
+        else:
+            return False
+        journal = _validated_commit_envelope(self.connection, project_id=self.project_id, commit_no=origin)
+        if journal is None or journal.result_payload_digest is None or journal.row["command_kind"] not in commands:
+            return False
+        record = self.connection.execute(
+            "SELECT result_json FROM command_result WHERE project_commit_no=?", (origin,)).fetchone()
+        receipt = loads_strict_json_object(str(record["result_json"]))["result"].get("participant_operation")
+        return (isinstance(receipt, Mapping) and receipt.get("mission_id") == self.mission_id
+                and receipt.get("binding") == binding)
+
     def maintenance_grant_ids(self, *, participant_id: str, responsibility_id: str,
                               assignment_id: str | None, current_holder: bool,
                               preparing: bool) -> tuple[str, ...]:

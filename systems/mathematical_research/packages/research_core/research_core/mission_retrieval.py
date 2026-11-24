@@ -235,17 +235,38 @@ def _candidate_link_notices(service: Any, handle: str, cut: int) -> dict[str, An
     return notices
 
 
-def _attach_candidate_links(service: Any, items: list, *, cut: int) -> None:
-    """Add read-time discovery links outside the immutable scientific body."""
-    candidates = [item for item in items if item.get("kind") == "candidate" and item.get("id")]
-    if not candidates or service._store.read_metadata()["schema_version"] not in {12, 13}:
+def working_record_navigation(service: Any, handle: str, *, cut: int, cache: dict,
+                              known_current: bool = False) -> dict[str, Any]:
+    """Add navigation for an authenticated exact working record at the reader's cut."""
+    key = ("working_record_navigation", cut, handle)
+    if key in cache:
+        return cache[key]
+    kind, identity, revision = service._parse_retrieval_id(handle)
+    if kind not in {"evidence", "candidate"} or revision is None:
+        raise ValueError("Working record navigation requires exact Evidence or Candidate")
+    notices = _candidate_link_notices(service, handle, cut) if kind == "candidate" else {}
+    if not known_current:
+        head_key = ("working_record_head", cut, kind, identity)
+        if head_key not in cache:
+            head = _owner(service, kind, identity, None, source_project_commit=cut)
+            cache[head_key] = head["reference"] if head is not None else None
+        head_ref = cache[head_key]
+        if head_ref is not None and head_ref["revision"] > revision:
+            notices["newer_revision"] = {"as_of_project_commit": cut, "handle": _ref_handle(head_ref)}
+    cache[key] = notices
+    return notices
+
+
+def _attach_working_record_navigation(service: Any, items: list, *, cut: int, known_current: bool = False) -> None:
+    """Keep current working relationships outside the original content and search match."""
+    records = [item for item in items if item.get("kind") in {"evidence", "candidate"} and item.get("id")]
+    if not records or service._store.read_metadata()["schema_version"] not in {12, 13}:
         return
-    notices = {}
-    for item in candidates:
-        handle = item["id"]
-        if handle not in notices:
-            notices[handle] = _candidate_link_notices(service, handle, cut)
-        item.update(notices[handle])
+    cache: dict = {}
+    for item in records:
+        request_selected_head = item.get("requested_id") == item["id"].rsplit("@", 1)[0]
+        item.update(working_record_navigation(service, item["id"], cut=cut, cache=cache,
+                                              known_current=known_current or request_selected_head))
 
 
 def _exact_read(
@@ -1724,8 +1745,8 @@ def research_retrieve(
         result = deep_thaw(historical["result"])
         continuation = result["next_cursor"]
         result["next_cursor"] = None
-    if mode in {"read", "history_read"}:
-        _attach_candidate_links(service, result["items"], cut=cut)
+    if mode in {"read", "search", "history_read", "history_search"}:
+        _attach_working_record_navigation(service, result["items"], cut=cut, known_current=mode == "search")
     if continuation is not None:
         fixed = service._store.read_root_retrieval_cut(cut_project_commit=cut)
         result["next_cursor"] = service._store.issue_historical_read_cursor(
@@ -1788,7 +1809,7 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
             )
             cut = int(cut_profile["project_commit"])
             items = [_exact_read(service, value, source_project_commit=indexed_cut, canonical_cut=cut) for value in selection["ids"]]
-            _attach_candidate_links(service, items, cut=cut)
+            _attach_working_record_navigation(service, items, cut=cut)
             return {"mode": mode, "purpose": selection["purpose"], "scope": {"basis": "exact_selection", "checkpoint_id": None, "selection": deep_thaw(selection)}, "completeness": "exhausted", "state": "present", "items": items, "next_cursor": None}
         if mode in HISTORICAL_RETRIEVE_MODES and key is None:
             _error("mission_retrieval_context_required", "Root history retrieval requires its private Host signing context.")
@@ -2080,9 +2101,11 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
             # Never expose the inner history cursor without the root's live
             # Epoch/query/cut binding, including after a fresh facade opens.
             historical_result["next_cursor"] = next_cursor
-            if mode == "history_read":
-                _attach_candidate_links(service, historical_result["items"], cut=cut)
+            if mode in {"history_read", "history_search"}:
+                _attach_working_record_navigation(service, historical_result["items"], cut=cut)
             return historical_result
+        if mode == "search":
+            _attach_working_record_navigation(service, page, cut=cut, known_current=True)
         result = {"mode": mode, "purpose": query["purpose"], "scope": {"basis": basis, "checkpoint_id": checkpoint_id, "selection": query},
                   "completeness": "page" if more else "exhausted", "state": "no_checkpoint" if checkpoint is None and mode in {"checkpoint", "changes_since_checkpoint"} else "present" if page else "none",
                   "items": page, "next_cursor": next_cursor}

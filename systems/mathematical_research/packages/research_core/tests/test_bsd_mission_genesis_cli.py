@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 from contextlib import redirect_stdout
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -15,7 +16,7 @@ from unittest.mock import patch
 
 from test_rh_mission_cli import REPO_ROOT, TOOL
 from test_workspace_organization_store import StoreOrganizationHarness
-from research_core.candidate_revision import read_candidate_revision, validate_candidate_revision_v5
+from research_core.candidate_revision import prepare_candidate_revision, read_candidate_revision, validate_candidate_revision_v5
 from research_core.mission_operation_contract import MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION
 from research_core.mission_owner import BSD_MISSION_PURPOSE
 from research_core.project_preparation import BSD_STATE_PATH
@@ -221,7 +222,7 @@ class BSDMissionGenesisCliTests(unittest.TestCase):
         ))
         return mission, organization
 
-    def test_evidence_revision_reports_missing_maintenance_scope_and_keeps_capture(self):
+    def test_evidence_author_revision_and_explicit_maintenance_grants(self):
         mission, organization = self.open_organization()
         executive = organization.bootstrap()
         worker = organization.assignment(executive, responsibility_id=TOOL.BSD_MISSION_ID + ".role1")
@@ -229,7 +230,7 @@ class BSDMissionGenesisCliTests(unittest.TestCase):
             "observation_id": "worker-calculation", "material_kind": "output",
             "content": "This test records an initial calculation and a stronger consequence.",
         }, binding=worker)
-        def interpret(name, statement, operation):
+        def interpret(name, statement, operation, *, caller=worker):
             request = {"schema_version": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
                        "operation": "interpret_material", "input": {
                            "evidence_id": "evidence:" + name,
@@ -239,10 +240,13 @@ class BSDMissionGenesisCliTests(unittest.TestCase):
                            "interpretation": statement, "scope": "Fixture only.", "strength": "heuristic",
                            "limitations": ["Further justification required."], "significance": "Direct next test.",
                        }}
-            return mission.execute_participant_semantic_operation(request, binding=worker, operation_id=operation)
+            return mission.execute_participant_semantic_operation(request, binding=caller, operation_id=operation)
 
         self.assertEqual(interpret("calculation", "Initial calculation.", "initial")["status"], "completed")
-        denied = interpret("calculation", "Stronger consequence.", "attempt-revision")
+        corrected = interpret("calculation", "Rechecked calculation.", "author-revision")
+        self.assertEqual(corrected["status"], "completed", corrected)
+        colleague = organization.assignment(executive, responsibility_id=TOOL.BSD_MISSION_ID + ".role1", identity="colleague")
+        denied = interpret("calculation", "Stronger consequence.", "attempt-revision", caller=colleague)
         self.assertEqual(denied["error"]["code"], "mission_operation_not_allowed", denied)
         message = denied["error"]["message"]
         self.assertIn("grant_maintenance", message)
@@ -250,13 +254,23 @@ class BSDMissionGenesisCliTests(unittest.TestCase):
         self.assertIn("native helper", message)
         scope, _ = json.JSONDecoder().raw_decode(message.partition("grant_maintenance with scope ")[2])
         self.assertEqual(scope, {"owner_kind": "evidence", "owner_id": "calculation", "treatment_ids": None})
-        self.assertEqual(interpret("stronger-result", "Stronger consequence.", "new-evidence")["status"], "completed")
         organization.apply("grant_maintenance", {
             "grant_id": "grant-calculation", "grantee_kind": "participant", "grantee_id": worker["participant_id"],
             "scope": scope,
             "reason": "Maintain the original calculation.",
         }, executive)
         self.assertEqual(interpret("calculation", "Updated calculation.", "granted-revision")["status"], "completed")
+        organization.apply("revoke_maintenance", {
+            "grant_id": "grant-calculation", **organization.expected("maintenance_grant", "grant-calculation"),
+            "reason": "The worker should no longer revise this Evidence.",
+        }, executive)
+        withheld = interpret("calculation", "Another correction.", "revoked-revision")
+        self.assertEqual(withheld["error"]["code"], "mission_operation_not_allowed", withheld)
+        organization.apply("grant_maintenance", {
+            "grant_id": "grant-colleague", "grantee_kind": "participant", "grantee_id": colleague["participant_id"],
+            "scope": scope, "reason": "Assign maintenance to the colleague.",
+        }, executive)
+        self.assertEqual(interpret("calculation", "Independent correction.", "maintainer-revision", caller=colleague)["status"], "completed")
 
     def test_candidate_updates_and_linked_correction_from_bsd_participant(self):
         mission, organization = self.open_organization()
@@ -269,11 +283,11 @@ class BSDMissionGenesisCliTests(unittest.TestCase):
         }, host=True)
         executive = organization.materialize("l.role1")
 
-        def file_candidate(operation_id, fields):
+        def file_candidate(operation_id, fields, *, caller=executive):
             return mission.execute_participant_semantic_operation(
                 {"schema_version": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
                  "operation": "record_candidate", "input": fields},
-                binding=executive, operation_id=operation_id,
+                binding=caller, operation_id=operation_id,
             )
 
         def stored(name):
@@ -324,10 +338,16 @@ class BSDMissionGenesisCliTests(unittest.TestCase):
         self.assertEqual(stored(identity), prior)
 
         repaired_id = "simple-polynomial-zero"
-        accepted = file_candidate("file-linked-repair", {
+        researcher = organization.assignment(executive, responsibility_id=TOOL.BSD_MISSION_ID + ".role1")
+        repair_fields = {
             **repair, "candidate_id": "candidate:" + repaired_id,
             "genealogy": [{"relation": "repair_of", "candidate": predecessor}],
-        })
+        }
+        # Exercise existing Core clients that preserve the predecessor's actual
+        # mathematical ancestry when a different participant files a repair.
+        inherited = partial(prepare_candidate_revision, provenance=prior["payload"]["provenance"])
+        with patch("research_core.mission_interface.prepare_candidate_revision", inherited):
+            accepted = file_candidate("file-linked-repair", repair_fields, caller=researcher)
         self.assertEqual(accepted["status"], "completed", accepted)
         successor = stored(repaired_id)
         self.assertEqual(successor["revision"], 1)
@@ -338,6 +358,13 @@ class BSDMissionGenesisCliTests(unittest.TestCase):
             "candidate_id": identity, "revision": 2, "digest_sha256": prior["payload_digest"],
         })
         self.assertEqual(stored(identity), prior)
+        self.assertEqual(successor["payload"]["provenance"], prior["payload"]["provenance"])
+        update = {**repair_fields, "predecessor": {"id": "candidate:" + repaired_id, "revision": 1},
+                  "limitations": ["Applies to rational polynomials only."]}
+        blocked = file_candidate("ancestor-is-not-filer", update)
+        self.assertEqual(blocked["error"]["code"], "mission_operation_not_allowed", blocked)
+        own = file_candidate("actual-filer-updates", update, caller=researcher)
+        self.assertEqual(own["status"], "completed", own)
 
     def test_candidate_mechanism_erratum_and_corroboration_use_existing_revision_fields(self):
         mission, organization = self.open_organization()
@@ -385,20 +412,7 @@ class BSDMissionGenesisCliTests(unittest.TestCase):
                 self.assertEqual(link, {"predecessor": update["predecessor"],
                                         "genealogy": [{"relation": "repair_of", "candidate": update["predecessor"]}]})
 
-                denied = file("qualify-without-grant", update)
-                self.assertEqual(denied["error"]["code"], "mission_operation_not_allowed", denied)
-                denial = denied["error"]["message"]
-                for hint in ("rh_mission_message", "grant_maintenance"):
-                    self.assertIn(hint, denial)
-                scope, _ = json.JSONDecoder().raw_decode(denial[denial.index("{"):])
-                self.assertEqual(scope, {"owner_kind": "candidate", "owner_id": identity, "treatment_ids": None})
-                organization.apply("grant_maintenance", {
-                    "grant_id": "grant-" + identity, "grantee_kind": "participant",
-                    "grantee_id": writer["participant_id"],
-                    "scope": scope,
-                    "reason": "Maintain this Candidate's exact qualification.",
-                }, role1)
-                revised = file("qualify-with-grant", update)
+                revised = file("qualify-own-candidate", update)
                 self.assertEqual(revised["status"], "completed", revised)
                 stored = mission._store.read_candidate_revision(mission_id=TOOL.BSD_MISSION_ID,
                                                                  candidate_id=identity)

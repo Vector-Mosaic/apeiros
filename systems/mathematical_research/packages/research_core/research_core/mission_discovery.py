@@ -196,6 +196,8 @@ def _source_authorized(service: Any, source: Mapping[str, Any], cut: int, *, cur
         item = _exact_read(service, handle, source_project_commit=cut, include_publication_standing=False)
         if item.get("status") != "readable":
             return False
+        if handle.startswith(("candidate:", "evidence:")) and item["id"] != handle:
+            raise WorkspaceIntegrityError("internal discovery working record lacks its exact revision")
         actual = hashlib.sha256(item["readable_content"].encode("utf-8")).hexdigest()
         if actual != expected_digest:
             raise WorkspaceIntegrityError("derived discovery projection differs from its exact scientific source")
@@ -279,7 +281,7 @@ def _authorize_notice_targets(service: Any, item: dict[str, Any], *, cut: int, c
 
 
 def _qualify_source(service: Any, item: dict[str, Any], *, cut: int, purpose: str, cache: dict,
-                    shared_library: bool = False) -> None:
+                    shared_library: bool = False, known_current: bool = False) -> None:
     """Keep exact scientific bytes distinct from the standing of that revision at the selected cut."""
     source = item["source"]
     item["trust_class"] = _trust_class(source)
@@ -289,10 +291,16 @@ def _qualify_source(service: Any, item: dict[str, Any], *, cut: int, purpose: st
     item.pop("qualified_item_read", None)
     item.pop("admission_qualifications", None)
     item.pop("reviewed_proof_criterion", None)
+    for field in ("newer_revision", "linked_repair_candidates", "linked_complete_target_successors"):
+        item.pop(field, None)
     if source.get("corpus") != "internal":
         return
     metadata = source["metadata"]
     selected = metadata.get("canonical_record")
+    if selected is None and metadata["source_handle"].startswith(("candidate:", "evidence:")):
+        from .mission_retrieval import working_record_navigation
+        item.update(working_record_navigation(service, metadata["source_handle"], cut=cut, cache=cache,
+                                              known_current=known_current))
     if selected is None and metadata.get("source_family") == "evidence":
         from .intermediate_admission import published_claim_prefix
         prefix = "evidence:" + published_claim_prefix(service._mission_id)
@@ -369,7 +377,8 @@ def _authorized_hit(service: Any, item: dict[str, Any], *, cut: int, current: bo
     if occurrences is None:
         if not _source_authorized(service, item["source"], cut, current=current, canonical_cache=canonical_cache):
             return None
-        _qualify_source(service, item, cut=cut, purpose=purpose, cache=canonical_cache, shared_library=shared_library)
+        _qualify_source(service, item, cut=cut, purpose=purpose, cache=canonical_cache,
+                        shared_library=shared_library, known_current=current)
         return item
     if not isinstance(occurrences, list) or not occurrences:
         raise WorkspaceIntegrityError("discovery occurrence group is empty or malformed")
@@ -399,7 +408,7 @@ def _authorized_hit(service: Any, item: dict[str, Any], *, cut: int, current: bo
             continue
         seen.add(handle)
         occurrence = deep_thaw(occurrence)
-        _qualify_source(service, occurrence, cut=cut, purpose=purpose, cache=canonical_cache)
+        _qualify_source(service, occurrence, cut=cut, purpose=purpose, cache=canonical_cache, known_current=current)
         occurrence["passage"].pop("text", None)
         authorized.append(occurrence)
     if not authorized:

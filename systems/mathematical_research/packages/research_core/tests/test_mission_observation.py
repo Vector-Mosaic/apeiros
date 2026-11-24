@@ -2241,6 +2241,9 @@ class MissionOperatorResearchQueryTests(CurrentParticipantReadFixture, unittest.
             self.assertEqual(item["linked_repair_candidates"], expected)
             self.assertNotIn("linked_complete_target_successors", item)
             self.assertEqual(item["readable_content"], preserved["readable_content"])
+        matches = self._research("search", kinds=["candidate"], fields=["id"], query=original)["items"][0]["result"]["items"]
+        original_hit = next(item for item in matches if item["id"] == original + "@1")
+        self.assertEqual(original_hit["linked_repair_candidates"], expected)
         for mode in ("read", "history_read"):
             query = {"mode": mode, "purpose": "Recover the exact frozen argument.", "ids": [original + "@1"]}
             if mode == "history_read":
@@ -2271,6 +2274,21 @@ class MissionOperatorResearchQueryTests(CurrentParticipantReadFixture, unittest.
         write("repair-2", "alternative_to")
         fresh = self._research("read", ids=[original])["items"][0]["result"]["items"][0]
         self.assertEqual(fresh["linked_repair_candidates"]["handles"], ["candidate:repair-1@1"])
+        prior_id = "candidate:repair-2@1"
+        head_id = "candidate:repair-2@2"
+        changed = self._research("read", ids=[prior_id, head_id])
+        latest_cut = changed["source_binding"]["project_commit"]
+        old, head = changed["items"][0]["result"]["items"]
+        newer = {"as_of_project_commit": latest_cut, "handle": head_id}
+        self.assertEqual(old["newer_revision"], newer)
+        self.assertNotIn("newer_revision", head)
+        old_at_cut = self._research("read", ids=[prior_id], source_binding=cut)["items"][0]["result"]["items"][0]
+        self.assertNotIn("newer_revision", old_at_cut)
+        self.assertEqual(old["readable_content"], old_at_cut["readable_content"])
+        history = self._research("history_search", source_families=["candidates"], fields=["id"], query="repair-2")
+        hits = {item["id"]: item for item in history["items"][0]["result"]["items"]}
+        self.assertEqual(hits[prior_id]["newer_revision"], newer)
+        self.assertNotIn("newer_revision", hits[head_id])
         for mode in ("read", "history_read"):
             args = {"ids": [original + "@1"]}
             if mode == "history_read":

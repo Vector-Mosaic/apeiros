@@ -734,10 +734,12 @@ remain distinguishable.
 
 In the selected organization, maintenance authority attaches to the actual
 scientific subject or treatment and its continuing responsibility or explicit
-delegation. A researcher can hold that authority within its scope. Direct
-contribution and original authorship do not themselves authorize revision of
-a maintained treatment, grant an author a permanent veto over warranted
-correction, or authorize editing enclosing restrictions, exposure or
+delegation. Within its active research assignment or executive responsibility,
+the enrolled participant that created working Evidence or a Candidate can
+revise that record under its ordinary revision rules. Other maintained
+treatments require their applicable authority. A correction retains its
+author and history. The original author has no veto over a warranted correction
+and no right, by authorship, to edit enclosing restrictions, exposure or
 independence meaning. Permission to maintain an account does not establish
 mathematical correctness or settle a substantive dispute. Exact historical
 revisions and attribution retain their meanings.

@@ -306,6 +306,43 @@ class DiscoveryCoreTests(unittest.TestCase):
                 discovery._authorized_hit(self.service, grouped, cut=self.cut, current=False,
                     purpose="Inspect exact occurrences", canonical_cache={})
 
+    def test_old_working_record_search_and_source_read_qualify_exact_bytes_at_the_selected_cut(self):
+        from research_core.discovery_feed import source_from_selector
+        from research_core.mission_evidence import CaptureScope
+
+        first = self.fixture._source_evidence(self.epoch, "evidence.discovery-revision", sources=(
+            CaptureScope(self.capture_id, 0, "Initial estimate only."),))
+        with self.service._store.direct_recovery_read_scope():
+            before = self.service._store.read_root_retrieval_cut()["project_commit"]
+            source = source_from_selector(self.service, {"source_family": "evidence", "identity": first.evidence_id,
+                                          "revision": first.revision}, cut=before)
+        second = self.fixture._source_evidence(self.epoch, first.evidence_id, previous=first, sources=(
+            CaptureScope(self.capture_id, 0, "Revised estimate with an additional hypothesis."),))
+        with self.service._store.direct_recovery_read_scope():
+            after = self.service._store.read_root_retrieval_cut()["project_commit"]
+            passage = source["passages"][0]
+            hit = {**self.hit(source), "passage": passage, "newer_revision": {"handle": "forged"},
+                   "linked_repair_candidates": {"handles": ["forged"]},
+                   "linked_complete_target_successors": {"handles": ["forged"]}}
+            query = {"mode": "discover", "purpose": "Inspect the original estimate", "query": "estimate"}
+            for cut in (before, after):
+                with mock.patch.object(discovery, "_request", return_value=self.response([deep_thaw(hit)])):
+                    search, _ = discovery.retrieve(self.service, query, cut=cut, position=None)
+                found, = search["items"]
+                with mock.patch.object(discovery, "_request", return_value={
+                        "status": "ok", "snapshot": 3, "index_id": "index.test", **deep_thaw(hit)}):
+                    read, _ = discovery.retrieve(self.service, found["read"], cut=cut, position=None)
+                for item in (found, read["items"][0]):
+                    self.assertEqual(item["passage"], passage)
+                    self.assertEqual(item["source"]["original"], source["original"])
+                    self.assertNotIn("linked_repair_candidates", item)
+                    self.assertNotIn("linked_complete_target_successors", item)
+                    if cut == before:
+                        self.assertNotIn("newer_revision", item)
+                    else:
+                        self.assertEqual(item["newer_revision"]["handle"], f"evidence:{first.evidence_id}@{second.revision}")
+                        self.assertEqual(item["newer_revision"]["as_of_project_commit"], cut)
+
     def test_canonical_discovery_exposes_complete_authenticated_record_read(self):
         from research_core.discovery_feed import _scope, source_from_canonical_record
         from research_core.discovery_semantic import canonical_records

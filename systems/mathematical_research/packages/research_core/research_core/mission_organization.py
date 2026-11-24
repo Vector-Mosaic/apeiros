@@ -662,8 +662,9 @@ def derive_context_entrustment(state: OrganizationState, binding: Mapping[str, A
     return OrganizationChange((_write(state, document),), result)
 
 
-def _maintenance_scope(state: OrganizationState, facts: Mapping[str, Any], scope: Mapping[str, Any], grant_id: str | None = None) -> bool:
-    if facts["current_holder"] and not facts["preparing"] and facts["assignment_id"] is None:
+def _maintenance_scope(state: OrganizationState, facts: Mapping[str, Any], scope: Mapping[str, Any],
+                       grant_id: str | None = None, *, lifecycle: str = "active") -> bool:
+    if lifecycle == "active" and facts["current_holder"] and not facts["preparing"] and facts["assignment_id"] is None:
         responsibility = state.read("responsibility", facts["responsibility_id"])["document"]
         if any(_covers(item, scope) for item in responsibility["maintenance_scopes"]):
             return True
@@ -682,7 +683,7 @@ def _maintenance_scope(state: OrganizationState, facts: Mapping[str, Any], scope
             _fail("mission_organization_integrity", "persistent authority requires an indexed applicable-grant lookup")
     for identity in grant_ids:
         grant = state.read("maintenance_grant", identity)["document"]
-        if grant["lifecycle"] != "active" or not _covers(grant["scope"], scope):
+        if grant["lifecycle"] != lifecycle or not _covers(grant["scope"], scope):
             continue
         if grant["grantee_kind"] == "participant":
             if grant["grantee_id"] == facts["participant_id"]:
@@ -769,6 +770,16 @@ def authorize_scientific_effect(state: OrganizationState, binding: Mapping[str, 
         elif value["creation"] and scope["owner_kind"] == "context" and scope["treatment_ids"] is None and facts["role"] in {"role1", "executive"} and facts["current_holder"] and not facts["preparing"]:
             continue
         elif not _maintenance_scope(state, facts, scope, grant_id):
+            # Authorship of a contribution is established by its creating
+            # transaction. An inherited proof attribution or a model field
+            # cannot stand in for that transaction's hosted participant.
+            creator = getattr(state.records, "is_contribution_creator", None)
+            if (command_kind in {"commit_candidate_revision", "commit_evidence_meaning_revision", "commit_scientific_context_publication"}
+                    and scope["owner_kind"] in {"candidate", "evidence"} and not value["creation"]
+                    and facts["current_holder"] and not facts["preparing"] and grant_id is None
+                    and creator is not None and creator(scope["owner_kind"], scope["owner_id"], binding)
+                    and not _maintenance_scope(state, facts, scope, lifecycle="revoked")):
+                continue
             message = f"Revising {scope['owner_kind']} {scope['owner_id']} requires its current maintenance scope."
             if scope["owner_kind"] == "evidence":
                 message += (
