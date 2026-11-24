@@ -463,6 +463,13 @@ def migration_set_digest(migrations: Iterable[Migration] | None = None) -> str:
 class _WorkspaceConnection(sqlite3.Connection):
     """Marker for connections that surface contention to the operation owner."""
 
+    def set_authorizer(self, authorizer_callback):
+        # A private verification interval must preserve a caller's policy.
+        if getattr(self, "_workspace_proof_authorizer_held", False):
+            raise sqlite3.ProgrammingError("active native verification owns the read authorizer")
+        super().set_authorizer(authorizer_callback)
+        self._workspace_authorizer_active = authorizer_callback is not None
+
     def cursor(self, *args, **kwargs):
         cursor = super().cursor(*args, **kwargs)
         cursors = getattr(self, "_workspace_lifecycle_cursors", None)

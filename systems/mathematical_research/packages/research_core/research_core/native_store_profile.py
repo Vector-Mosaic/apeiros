@@ -12,7 +12,7 @@ from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from functools import lru_cache
+from functools import lru_cache, wraps
 import hashlib
 import json
 import os
@@ -87,6 +87,8 @@ class _DirectReadProofs:
 _DIRECT_READ_PROOFS: ContextVar[_DirectReadProofs | None] = ContextVar(
     "native_store_direct_read_proofs", default=None,
 )
+_SCIENTIFIC_CONNECTION = ContextVar("native_scientific_write_connection", default=None)
+_WRITER_VERIFICATION_PROOFS = ContextVar("native_writer_verification_proofs", default=None)
 _READ_PRAGMAS = frozenset({
     "application_id", "busy_timeout", "cache_size", "collation_list", "compile_options",
     "database_list", "data_version", "encoding", "foreign_keys", "freelist_count",
@@ -154,7 +156,10 @@ def _direct_read_snapshot_proofs(connection):
 
 
 def _direct_read_proofs(connection):
-    proofs = _DIRECT_READ_PROOFS.get()
+    return _checked_read_proofs(connection, _DIRECT_READ_PROOFS.get())
+
+
+def _checked_read_proofs(connection, proofs):
     if proofs is None or proofs.connection is not connection:
         return None
     bridge = getattr(connection, "_native_store_bridge", None)
@@ -165,6 +170,79 @@ def _direct_read_proofs(connection):
                 getattr(bridge, "installed_compatibility", None)) != proofs.runtime_binding):
         _fail("native proof reuse lost its owned read snapshot")
     return proofs
+
+
+def _profile_proofs(connection):
+    return (_direct_read_proofs(connection)
+            or _checked_read_proofs(connection, _WRITER_VERIFICATION_PROOFS.get()))
+
+
+def _writer_verification_authorizer(action, first, second, database, trigger):
+    if action == sqlite3.SQLITE_FUNCTION:
+        name = str(second).casefold()
+        # Native finalization, abort, configure and admission can affect the
+        # connection's staged state even when invoked through a SELECT.
+        if name == "load_extension" or (name.startswith("rhx_") and name not in {"rhx_read", "rhx_stats"}):
+            return sqlite3.SQLITE_DENY
+    return _immutable_read_authorizer(action, first, second, database, trigger)
+
+
+@contextmanager
+def scientific_writer_checks(connection):
+    """Identify the owner of a scientific transaction. This retains no proofs."""
+    token = _SCIENTIFIC_CONNECTION.set(connection)
+    try:
+        yield
+    finally:
+        _SCIENTIFIC_CONNECTION.reset(token)
+
+
+@contextmanager
+def _writer_profile_verification(connection):
+    """Validate shared prerequisites inside one SQL-enforced read interval.
+
+    An actual write, schema edit, commit, or rollback is forbidden while this
+    scope holds proof. The owner must start a fresh check after it changes any
+    state. Handle only private installed Store connections. A caller with its
+    own authorizer or separate filesystem admissions keeps its original checks.
+    """
+    if (_profile_proofs(connection) is not None
+            or not isinstance(connection, schema._WorkspaceConnection)
+            or not connection.in_transaction
+            or getattr(connection, "_workspace_authorizer_active", False)):
+        yield
+        return
+    bridge = getattr(connection, "_native_store_bridge", None)
+    if (bridge is None or bridge.connection is not connection
+            or bridge.installed_compatibility is None
+            or bridge.writer_admission is not None or bridge.reader_admission is not None):
+        yield
+        return
+    proofs = _DirectReadProofs(connection, bridge,
+        (bridge.library_sha256, bridge.profile_digest, bridge.predecessor_profile_digest,
+         bridge.legacy_profile_digest, bridge.format_id, None, bridge.installed_compatibility),
+        connection.total_changes)
+    connection.set_authorizer(_writer_verification_authorizer)
+    connection._workspace_proof_authorizer_held = True
+    try:
+        token = _WRITER_VERIFICATION_PROOFS.set(proofs)
+        try:
+            yield
+        finally:
+            _WRITER_VERIFICATION_PROOFS.reset(token)
+    finally:
+        connection._workspace_proof_authorizer_held = False
+        connection.set_authorizer(None)
+
+
+def _scientific_profile_check(check):
+    @wraps(check)
+    def run(connection, *args, **kwargs):
+        if _SCIENTIFIC_CONNECTION.get() is not connection:
+            return check(connection, *args, **kwargs)
+        with _writer_profile_verification(connection):
+            return check(connection, *args, **kwargs)
+    return run
 
 
 def _fail(message):
@@ -261,7 +339,7 @@ def declared_physical_contract(schema_version):
 
 
 def physical_contract(connection, *, allow_sealed_delete=False):
-    proofs = _direct_read_proofs(connection)
+    proofs = _profile_proofs(connection)
     if proofs is not None and allow_sealed_delete in proofs.physical:
         return proofs.physical[allow_sealed_delete]
     verified = _verify_physical_contract(connection, allow_sealed_delete=allow_sealed_delete)
@@ -421,11 +499,11 @@ def witness(connection):
     # the private proved value rather than copying/recanonicalizing the entire
     # migration history once per selected Capture.
     value = _authenticated_witness(connection)
-    return deepcopy(value) if _direct_read_proofs(connection) is not None else value
+    return deepcopy(value) if _profile_proofs(connection) is not None else value
 
 
 def _authenticated_witness(connection):
-    proofs = _direct_read_proofs(connection)
+    proofs = _profile_proofs(connection)
     if proofs is not None and proofs.introduction is not None:
         return proofs.introduction
     value = _verify_witness(connection)
@@ -652,7 +730,7 @@ def _schema13_transition(connection, physical):
     through profile verification.  Absence is not accepted for a schema13 Store
     carrying the original schema12 native introduction.
     """
-    proofs = _direct_read_proofs(connection)
+    proofs = _profile_proofs(connection)
     if proofs is not None and proofs.schema_transition is not None:
         if proofs.schema_transition["target_schema_contract"] != contract_value(physical):
             _fail("cached schema transition belongs to another physical contract")
@@ -686,6 +764,7 @@ def _verify_introduction_schema_lineage(connection, introduction, physical):
         _fail("schema13 transition changed or preceded the original native introduction")
 
 
+@_scientific_profile_check
 def verify_schema_contract(connection, *, allow_sealed_delete=False, schema_version=None):
     if schema_version is not None and (type(schema_version) is not int or schema_version not in {12, 13}):
         _fail("native physical profile requires scientific schema12 or schema13")
@@ -718,6 +797,7 @@ def _schema_from_introduction(connection, project_commit_no, physical_schema, va
     return physical_schema
 
 
+@_scientific_profile_check
 def validate_cut_descriptor(connection, project_commit_no, descriptor):
     if not has_profile(connection):
         if is_native_descriptor(descriptor):
@@ -876,13 +956,14 @@ class _AdoptionRead:
         return _schema_from_introduction(connection, cut, physical, self.value)
 
 
+@_scientific_profile_check
 def _authenticated_adoptions(connection):
     """Authenticate each format transition in order from the current committed graph.
 
     Historical operation target identity is retained, not compared to a restored
     Store's new physical root. WorkspacePaths separately owns current custody.
     """
-    proofs = _direct_read_proofs(connection)
+    proofs = _profile_proofs(connection)
     if proofs is not None and proofs.adoption_checked:
         return proofs.adoptions
     checked = _AdoptionRead.authenticate(connection)

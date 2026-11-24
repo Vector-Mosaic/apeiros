@@ -41339,6 +41339,11 @@ class WorkspaceStore:
                 cache_token = _ACTIVE_COMMIT_ENVELOPE_CACHE.set((connection, {}))
             owner_content_scope = ExitStack()
             try:
+                if successor_source.command_kind in {
+                    "commit_raw_capture", "commit_candidate_revision", _EVIDENCE_MEANING_COMMAND_KIND,
+                }:
+                    from .native_store_profile import scientific_writer_checks
+                    owner_content_scope.enter_context(scientific_writer_checks(connection))
                 replay = self._replay_if_present(
                     connection,
                     command_id=command_id,

@@ -543,13 +543,19 @@ Exact semantic-owner reads reuse the parsed authenticated
 document without building discovery strings; reference, cut, source, schema and
 closure validation remain authoritative.
 
-One adoption check can use its authenticated introduction to select the
-historical schema for the serving cut, predecessor and adoption boundary. The
-three reads run synchronously inside the same transaction. Each authenticates
-its own physical schema, runtime/producer binding, root and descriptor. An
-intervening write, different connection or bridge, or a derivative writer
-admission requires a fresh introduction check. The next adoption check starts
-with the ordinary introduction proof.
+An adoption check can use its authenticated introduction to select the
+historical schema for the serving cut, predecessor and adoption boundary in
+one transaction. Each cut has its own authenticated root and descriptor.
+During ordinary Capture, Candidate and Evidence filings the installed writer
+can share a verified physical schema,
+introduction witness and adoption chain among the nested reads of one
+verification call. The Store holds the same SQLite connection and native
+binding throughout that call. Its temporary SQLite authorizer rejects writes,
+transaction changes and native mutators. The Store releases the authorizer
+and discards the proofs before returning to the writer on success or error.
+The next verification starts fresh, including after any write or rollback.
+Connections with separate filesystem admissions or an existing caller
+authorizer retain their original verification path.
 
 Within the native Store's owned immutable direct-read snapshot, successful
 schema10/12 transition, root6-start and exact writer-row proofs can be reused.
