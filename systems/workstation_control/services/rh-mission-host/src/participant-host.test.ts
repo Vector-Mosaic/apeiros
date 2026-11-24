@@ -2431,6 +2431,50 @@ test('a lost scientific reply retains the original operation and never repeats i
   } finally { controller.abort(); await running?.catch(() => undefined); await h.cleanup() }
 })
 
+test('organization succession field refusal precedes dispatch and preserves uncertain outcomes', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  await h.add('root', 'mission.role1', 'role1')
+  const controller = new AbortController()
+  const running = h.host.run(controller.signal)
+  try {
+    await h.waitFor(() => h.host.lookupExecution('root')?.phase === 'running')
+    const callback = h.callbacks.get('root')!
+    const context: GoalEpochOperationContext = { signal: controller.signal, rootThreadId: 'thread-root',
+      callerThreadId: 'thread-root', parentThreadId: null, depth: 0, turnId: 'turn', status: 'root',
+      grantId: null, assignmentId: null, executionId: 'root', mode: 'goal' }
+    const invoke = async (callId: string, operation: string, input: JsonObject) => {
+      const result = await callback.onDynamicToolCall({ threadId: 'thread-root', turnId: 'turn', callId,
+        tool: 'rh_mission_organization', namespace: null, arguments: { operation, input } }, context)
+      return JSON.parse(result.contentItems[0]!.text)
+    }
+    const execute = h.bridge.executeOrganizationOperation.bind(h.bridge)
+    h.bridge.originalOrganizationInvocation = async () => ({ state: 'unknown', evidence: { reason: 'original reply lost' } })
+    let dispatches = 0
+    h.bridge.executeOrganizationOperation = async (...args) => {
+      const outcome = await execute(...args)
+      if (args[0].operation === 'establish_investigation') {
+        dispatches++
+        throw new Error('lost organization reply after dispatch')
+      }
+      return outcome
+    }
+    const investigation = { investigation_id: 'investigation', mandate: 'Try the construction',
+      participant_id: 'research-executive', launch_id: 'launch-research-executive', maintenance_scopes: [] }
+    const bad = await invoke('invalid', 'establish_investigation', { ...investigation, routine_succession: 'manual' })
+    assert.equal(bad.error.outcome, 'not_executed')
+    assert.equal(bad.correction.location, '$.input.routine_succession')
+    assert.equal(dispatches, 0)
+    const valid = { ...investigation, routine_succession: false }
+    const unknown = await invoke('valid', 'establish_investigation', valid)
+    assert.equal(unknown.status, 'not_confirmed')
+    assert.equal(unknown.correction, undefined)
+    assert.equal(unknown.owner_read.arguments.input.operation_id, unknown.operation_id)
+    assert.deepEqual(await invoke('valid', 'establish_investigation', valid), unknown)
+    assert.equal(dispatches, 1)
+  } finally { controller.abort(); await running }
+})
+
 test('participant usage guides use the independent lane and authenticate the actual caller', async t => {
   const h = await harness()
   t.after(() => h.cleanup())
@@ -5060,7 +5104,7 @@ test('installed BSD release delivers a fresh Role1 and its independent research 
   const active = (role: string) => runtime.host.executions().find(item => item.role === role && item.phase === 'running')
   try {
     const role1 = await until(() => active('role1'))
-    const invoke = async (execution: ParticipantExecutionRecord, name: string, id: string, args: JsonObject) => {
+    const invoke = async (execution: ParticipantExecutionRecord, name: string, id: string, args: JsonObject, success = true) => {
       const threadId = execution.nativeThreadId!
       const turnId = 'staging-' + id
       const context: GoalEpochOperationContext = {
@@ -5071,13 +5115,24 @@ test('installed BSD release delivers a fresh Role1 and its independent research 
       const outcome = await h.callbacks.get(execution.executionId)!.onDynamicToolCall({
         threadId, turnId, callId: id, tool: name, namespace: null, arguments: args,
       }, context)
-      assert.ok(outcome.success, JSON.stringify(outcome))
+      assert.equal(outcome.success, success, JSON.stringify(outcome))
       return outcome.contentItems
     }
-    const outcome = await invoke(role1, 'rh_mission_organization', 'staging-researcher', { operation: 'assign_work',
-      input: { assignment_id: `assign.${fixtureId}.staging`, responsibility_id: role1.responsibilityId, parent_assignment_id: null,
+    const assignment = { assignment_id: `assign.${fixtureId}.staging`, responsibility_id: role1.responsibilityId, parent_assignment_id: null,
         role: 'researcher', instructions: scenario.assignment,
-        participant_id: `researcher.${fixtureId}.staging`, launch_id: `launch.${fixtureId}.staging`, routine_succession: false } })
+        participant_id: `researcher.${fixtureId}.staging`, launch_id: `launch.${fixtureId}.staging` }
+    const request = { operation: 'assign_work', input: { ...assignment, routine_succession: 'manual' } }
+    const [refusalItem] = await invoke(role1, 'rh_mission_organization', 'staging-bad-succession', request, false)
+    const refusal = JSON.parse(refusalItem!.text)
+    assert.equal(refusal.status, 'rejected')
+    assert.equal(refusal.error.outcome, 'not_executed')
+    assert.equal(refusal.correction.location, '$.input.routine_succession')
+    const [original] = await invoke(role1, 'rh_mission_organization', 'staging-read-bad-succession', refusal.owner_read.arguments)
+    assert.deepEqual(JSON.parse(original!.text).original_response, refusal)
+    const [guide] = await invoke(role1, 'rh_mission_organization', 'staging-succession-guide', refusal.correction.usage_call.arguments)
+    assert.equal(JSON.parse(guide!.text).routine_succession.type, 'boolean')
+    const outcome = await invoke(role1, 'rh_mission_organization', 'staging-researcher', { operation: 'assign_work',
+      input: { ...assignment, routine_succession: true } })
     assert.ok(JSON.stringify(outcome).includes(`assign.${fixtureId}.staging`))
     const researcher = await until(() => active('researcher'))
     assert.notEqual(researcher.nativeThreadId, role1.nativeThreadId)

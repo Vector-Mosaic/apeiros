@@ -1126,6 +1126,13 @@ def organization_usage(*, participant: bool, for_operation: str | None = None) -
             "correction": {"operation": "usage", "input": {}},
         }
     guide = {"operation": for_operation, "required_inputs": required, "optional_inputs": optional, **terms}
+    if "routine_succession" in required:
+        guide["routine_succession"] = {
+            "type": "boolean",
+            "guidance": "Use JSON true to let an eligible holder direct its own routine succession, or false "
+                        "to leave that decision to a directing participant. Formal assignments require Role1 "
+                        "for succession with either value. Neither choice launches a successor.",
+        }
     if for_operation == "assign_work":
         guide["assignment_roles"] = {
             "ordinary": sorted(_ASSIGNMENT_ROLES - _FORMAL_ROLES - {"closeout"}),

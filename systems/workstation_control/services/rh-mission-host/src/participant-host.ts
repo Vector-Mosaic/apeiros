@@ -229,6 +229,7 @@ function retainedAdmissionDenial(original: ParticipantOperationState): boolean {
   if (tool === 'rh_mission_formal_grant' && (error?.code === 'participant_formal_case_decided'
     || error?.code === 'participant_formal_grant_launch_pending')) return error.outcome === 'grant_not_issued'
   if (error?.outcome !== 'not_executed') return false
+  if (tool === 'rh_mission_organization' && error.code === 'participant_organization_input_invalid') return true
   if (tool === 'rh_mission_admission' && error.code === 'intermediate_admission_terminal_field') return true
   if (tool === 'rh_mission' && error.code === 'mission_operation_request_invalid') return true
   if (tool === 'rh_mission_message' && error.code === 'participant_message_send_invalid') return true
@@ -1900,6 +1901,15 @@ export class ParticipantMissionHost {
               : original
             if (submission) output.original_submission = submission
           }
+        } else if ((operation === 'assign_work' || operation === 'establish_investigation')
+            && Object.hasOwn(input, 'routine_succession') && typeof input.routine_succession !== 'boolean') {
+          output = { status: 'rejected', operation_id: originalId,
+            error: { code: 'participant_organization_input_invalid', outcome: 'not_executed' },
+            correction: { location: '$.input.routine_succession', field_constraints: [{ type: 'boolean' }],
+              message: 'Choose JSON true or false for routine_succession and submit the corrected request.',
+              usage_call: { tool: 'rh_mission_organization', arguments: { operation: 'usage', input: { for_operation: operation } } } },
+            owner_read: originalOperationRead(originalId),
+            meaning: 'The Host rejected this request before preparing or dispatching the organization change.' }
         } else {
           this.activeDirections.add(originalId)
           try { output = await this.changeOrganization({ operation_id: originalId, operation, input }, binding, context.signal) }
