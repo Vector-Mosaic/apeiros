@@ -25,6 +25,7 @@ from .research_model import deep_thaw
 from .workspace_store import RawCaptureArtifactUnavailableError, WorkspaceIntegrityError
 from .discovery_semantic import (RECIPE, PREVIOUS_RECIPE, LEGACY_RECIPE, canonical_records, canonical_handle,
                                  published_item, semantic_passages)
+from .discovery_continuity import enrolled_lineage, index_scope, scientific_binding
 
 SCHEMA = "mathematical_research.internal_discovery_feed.v2"
 LEGACY_SCHEMA = "mathematical_research.internal_discovery_feed.v1"
@@ -48,7 +49,7 @@ def _digest(value: bytes) -> str:
 
 def _scope(service: Any, cut: Mapping[str, Any]) -> dict[str, Any]:
     return {"project_id": service.project_id, "mission_id": service._mission_id,
-            **{key: deep_thaw(cut[key]) for key in _BINDING_FIELDS}}
+            **{key: deep_thaw(cut[key]) for key in _BINDING_FIELDS}, **index_scope(service, cut)}
 
 
 def source_identity(binding: Mapping[str, Any], handle: str, *, work: bool = False) -> str:
@@ -116,7 +117,7 @@ def source_from_selector(service: Any, selector: Mapping[str, Any], *, cut: int)
     binding = _scope(service, service._store.read_observation_cut(cut_project_commit=origin))
     metadata: dict[str, Any] = {"project_id": service.project_id,
         "root_identity": binding["root_identity"], "source_handle": handle,
-        "source_family": family, "source_binding": binding}
+        "source_family": family, "source_binding": scientific_binding(binding)}
     qualifications: list[str] = []
     availability = "available"
     text = ""
@@ -202,7 +203,7 @@ def source_from_canonical_record(service: Any, record: Mapping[str, Any], *,
             "locator": handle, "meaning": "exact_authenticated_canonical_record_not_mission_authored_state"},
         "metadata": {"project_id": service.project_id, "root_identity": binding["root_identity"],
             "source_handle": handle, "source_family": "canonical." + record["family"],
-            "source_binding": dict(binding), "source_commit_meaning": "authenticated_availability_cut_not_authorship",
+            "source_binding": scientific_binding(binding), "source_commit_meaning": "authenticated_availability_cut_not_authorship",
             "canonical_authority": deep_thaw(authority),
             "canonical_record": {key: record[key] for key in ("family", "identity", "json_pointer")}
                 | {"authority_digest": authority_digest},
@@ -238,18 +239,19 @@ def _published_claim_source(service: Any, selector: Mapping[str, Any], evidence:
         or item["origin_project_commit"] != evidence["source_commit"]):
         raise WorkspaceIntegrityError("published claim differs from authenticated discovery origin")
     binding = evidence["metadata"]["source_binding"]
+    index_binding = {**binding, "root_identity": evidence["metadata"]["root_identity"]}
     authority_digest = binding["canonical_authority_digest"]
     handle = item["handle"]
     claim = deep_thaw(item["document"])
     original_digest = _digest(canonical_json_bytes(claim))
     work_handle = canonical_handle(authority_digest, selected["family"], selected["identity"])
     return ({
-        "source_id": source_identity(binding, handle), "work_id": source_identity(binding, work_handle, work=True),
+        "source_id": source_identity(index_binding, handle), "work_id": source_identity(index_binding, work_handle, work=True),
         "version": str(revision), "title": str(claim.get("title", selected["identity"])),
         "corpus": "internal", "mission_id": service._mission_id, "source_commit": item["origin_project_commit"],
         "original": {"sha256": original_digest, "media_type": "application/json", "encoding": "utf-8",
                      "locator": handle, "meaning": "exact_published_canonical_item_document"},
-        "metadata": {"project_id": service.project_id, "root_identity": binding["root_identity"],
+        "metadata": {"project_id": service.project_id, "root_identity": index_binding["root_identity"],
                      "source_handle": handle, "source_family": "canonical.claims", "source_binding": binding,
                      "canonical_record": {**selected, "revision": revision, "authority_digest": authority_digest,
                                           "decision_ref": deep_thaw(item["decision_ref"])},
@@ -321,7 +323,11 @@ def _read_page_plan(service: Any, checkpoint: dict | None, index_id: str, page_s
         state = checkpoint.copy() if checkpoint is not None else None
         with service._store.direct_recovery_read_scope():
             if pinned is None:
-                pinned = _scope(service, service._store.read_observation_cut())
+                raw = service._store.read_observation_cut()
+                lineage = enrolled_lineage(service, raw["root_identity"])
+                if lineage is not None and (checkpoint is None or index_id != lineage["index"]):
+                    raise WorkspaceIntegrityError("transferred Discovery requires its original index and feed checkpoint")
+                pinned = _scope(service, raw)
             elif _scope(service, service._store.read_observation_cut(cut_project_commit=pinned["project_commit"])) != pinned:
                 raise WorkspaceIntegrityError("feed source binding changed during page retry")
             observed = pinned

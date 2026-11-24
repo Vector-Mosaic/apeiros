@@ -31717,6 +31717,18 @@ class WorkspaceStore:
             revision_scope=revision_scope, after=after, page_size=page_size,
         )
 
+    def read_stopped_transfer_writer(self, epoch: int) -> Mapping[str, Any]:
+        """Recheck the previously admitted transfer writer inside this held scientific snapshot."""
+        from .workspace_recovery import _STOPPED_TRANSFER_CREATION_BASIS
+        bound = self._direct_recovery_read_connection.get()
+        if bound is None or not bound.in_transaction:
+            raise WorkspaceIntegrityError("stopped transfer writer requires a held read snapshot")
+        row = bound.execute("SELECT * FROM writer_epoch WHERE epoch=?", (epoch,)).fetchone()
+        if (row is None or row["project_id"] != self.project_id or row["row_digest"] != _writer_digest(row)
+                or row["creation_basis"] != _STOPPED_TRANSFER_CREATION_BASIS or not row["takeover_evidence_json"]):
+            raise WorkspaceIntegrityError("enrolled stopped transfer writer is absent or invalid")
+        return deep_freeze(loads_strict_json_object(row["takeover_evidence_json"]))
+
     def read_observation_cut(
         self, *, cut_project_commit: int | None = None,
     ) -> Mapping[str, Any]:

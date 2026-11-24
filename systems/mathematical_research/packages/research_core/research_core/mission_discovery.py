@@ -15,6 +15,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from .discovery_continuity import enrolled_lineage, index_scope, scientific_binding
 from .research_model import deep_thaw
 from .workspace_store import RawCaptureArtifactUnavailableError, StaleCommandError, WorkspaceIntegrityError
 
@@ -134,11 +135,23 @@ def _source_authorized(service: Any, source: Mapping[str, Any], cut: int, *, cur
     if not isinstance(metadata, Mapping) or metadata.get("project_id") != service.project_id:
         return False
     observed = service._store.read_observation_cut()
-    if metadata.get("root_identity") != observed["root_identity"]:
+    if metadata.get("root_identity") != index_scope(service, observed)["root_identity"]:
         return False
     source_commit = source.get("source_commit")
     if type(source_commit) is not int or not 0 <= source_commit <= cut:
         return False
+    if enrolled_lineage(service, observed["root_identity"]) is not None:
+        key = ("discovery_transfer_origin", source_commit)
+        cache = canonical_cache if canonical_cache is not None else {}
+        if key not in cache:
+            raw = service._store.read_observation_cut(cut_project_commit=source_commit)
+            cache[key] = {**raw, **scientific_binding(index_scope(service, raw))}
+        origin = cache[key]
+        declared = metadata.get("source_binding", {})
+        if (declared.get("project_id") != service.project_id or declared.get("mission_id") != service._mission_id
+                or any(declared.get(key) != origin[key] for key in
+                       ("root_identity", "project_commit", "root_digest", "transition_head_digest", "canonical_authority_digest"))):
+            raise WorkspaceIntegrityError("discovery source differs from its authenticated transfer history")
     handle = metadata.get("source_handle")
     if not isinstance(handle, str):
         raise WorkspaceIntegrityError("internal discovery source lacks its exact scientific handle")
@@ -503,9 +516,21 @@ def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
     selection = normalize(selection)
     shared_library = selection.get("collection") == "shared-library"
     request_reader = _external_library_request if shared_library else _request
-    binding = {} if shared_library else {"mission_id": service._mission_id, "project_id": service.project_id,
-               "root_identity": service._store.read_observation_cut()["root_identity"],
-               "project_commit_cut": cut}
+    binding = {}
+    if not shared_library:
+        physical = service._store.read_observation_cut()
+        binding = {"mission_id": service._mission_id, "project_id": service.project_id,
+                   "root_identity": index_scope(service, physical)["root_identity"], "project_commit_cut": cut}
+        lineage = enrolled_lineage(service, physical["root_identity"])
+        if lineage is not None:
+            def request_reader(payload, *, source_read=False):
+                expected = lineage["index"]
+                if payload.get("index_id", expected) != expected:
+                    _error("research_read_cursor_invalid", "Discovery selection differs from the transferred index.")
+                answer = _request({**payload, "index_id": expected}, source_read=source_read)
+                if answer.get("status") == "ok" and answer.get("index_id") != expected:
+                    raise WorkspaceIntegrityError("discovery reader answered from a different transferred index")
+                return answer
     if mode == "discovery_status":
         observed = request_reader({"operation": "status", **binding})
         result.update(state="present", snapshot=observed.get("snapshot"), recipe_id=observed.get("recipe_id"),

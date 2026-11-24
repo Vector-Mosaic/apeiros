@@ -86,7 +86,9 @@ def canonical_source_document(service: Any, source: Mapping[str, Any], *, cut: i
     availability_cut = source["source_commit"]
     if type(availability_cut) is not int or not 0 <= availability_cut <= cut:
         return None
-    binding = service._store.read_observation_cut(cut_project_commit=availability_cut)
+    from .discovery_continuity import index_scope, scientific_binding
+    raw_binding = service._store.read_observation_cut(cut_project_commit=availability_cut)
+    binding = {**raw_binding, **scientific_binding(index_scope(service, raw_binding))}
     authority_digest = selected.get("authority_digest")
     if binding["canonical_authority_digest"] != authority_digest:
         raise WorkspaceIntegrityError("canonical discovery source is not bound at its declared availability cut")

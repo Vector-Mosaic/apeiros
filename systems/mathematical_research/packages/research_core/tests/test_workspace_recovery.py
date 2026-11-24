@@ -229,6 +229,152 @@ class SQLiteIntegrityConnectionTests(unittest.TestCase):
         )
 
 
+class CanonicalBindingRecoveryTests(unittest.TestCase):
+    def test_canonical_binding_separates_backup_commit_from_live_authority_origin(self) -> None:
+        source_commit, _archive_bound = resolve_verified_test_source_commit(REPO_ROOT)
+        snapshot = load_canonical_snapshot(REPO_ROOT, source_commit=source_commit).value
+        self.assertIsNotNone(snapshot)
+        authority = snapshot.authority_vector.to_mapping()
+        binding = CanonicalBinding(
+            path=str(authority["canonical_state_path"]),
+            sha256=str(authority["canonical_state_sha256"]),
+            source_commit=source_commit,
+            authority_vector=authority,
+        )
+        self.assertEqual(binding.authority_payload(), authority)
+        self.assertNotIn("validation_contract_sha256", binding.to_payload())
+        authority_raw = canonical_json_bytes(authority)
+        from_metadata = _canonical_binding_from_metadata(
+            {
+                "project_id": "project.riemann_hypothesis",
+                "canonical_authority_json": authority_raw.decode("utf-8"),
+                "canonical_authority_digest": digest(authority_raw),
+            },
+            source_commit=source_commit,
+        )
+        self.assertEqual(from_metadata, binding)
+
+        # A valid, independently hashed authority for one project is not
+        # authority for a Store of the other project.
+        with self.assertRaisesRegex(RecoveryError, "Store project"):
+            _canonical_binding_from_metadata(
+                {"project_id": "project.birch_swinnerton_dyer",
+                 "canonical_authority_json": authority_raw.decode("utf-8"),
+                 "canonical_authority_digest": digest(authority_raw)},
+                source_commit=source_commit,
+            )
+
+        legacy_authority = {
+            "source_class": "live_canonical",
+            "canonical_state_path": authority["canonical_state_path"],
+            "canonical_state_sha256": authority["canonical_state_sha256"],
+            "canonical_schema_version": 2,
+            "validation_contract_sha256": "1" * 64,
+            "campaign_path": None,
+            "campaign_sha256": None,
+            "protocol_path": None,
+            "protocol_sha256": None,
+            "state_schema_path": "legacy/state.schema.json",
+            "state_schema_sha256": "2" * 64,
+            "workbench_schema_path": None,
+            "workbench_schema_sha256": None,
+            "architecture_sha256": "3" * 64,
+            "contracts_sha256": "4" * 64,
+            "status_sha256": "5" * 64,
+            "testing_sha256": "6" * 64,
+            "workbench_sha256": None,
+            "workbench_record_revisions": [],
+            "renderer_contract_version": None,
+            "source_commit": None,
+        }
+        legacy = CanonicalBinding(
+            path=str(legacy_authority["canonical_state_path"]),
+            sha256=str(legacy_authority["canonical_state_sha256"]),
+            source_commit=source_commit,
+            authority_vector=legacy_authority,
+            validation_contract_sha256="1" * 64,
+        )
+        legacy_authority["workbench_record_revisions"].append(
+            {"ref": "forged.after.decode", "revision": 99}
+        )
+        self.assertEqual(
+            deep_thaw(legacy.authority_vector)["workbench_record_revisions"],
+            [],
+        )
+        self.assertIn("validation_contract_sha256", legacy.to_payload())
+
+        installed_digest = _verify_installed_release_canonical_binding(
+            legacy,
+            REPO_ROOT,
+            exact_source_commit=source_commit,
+        )
+        self.assertEqual(
+            installed_digest,
+            digest(canonical_json_bytes(legacy.to_payload())),
+        )
+        with self.assertRaises(RecoveryError) as live_contract_mismatch:
+            verify_live_canonical_binding(legacy, REPO_ROOT)
+        self.assertEqual(live_contract_mismatch.exception.code, "canonical_binding_stale")
+        self.assertEqual(
+            str(live_contract_mismatch.exception),
+            "legacy validation-contract bytes changed",
+        )
+        with self.assertRaises(RecoveryError) as source_release_mismatch:
+            _verify_installed_release_canonical_binding(
+                legacy,
+                REPO_ROOT,
+                exact_source_commit="f" * 40,
+            )
+        self.assertEqual(source_release_mismatch.exception.code, "canonical_binding_stale")
+        source_bound_authority = deep_thaw(legacy.authority_vector)
+        source_bound_authority["source_commit"] = source_commit
+        source_bound_legacy = CanonicalBinding(
+            path=legacy.path,
+            sha256=legacy.sha256,
+            source_commit=source_commit,
+            authority_vector=source_bound_authority,
+            validation_contract_sha256=legacy.validation_contract_sha256,
+        )
+        with self.assertRaises(RecoveryError) as source_bound_contract_mismatch:
+            _verify_installed_release_canonical_binding(
+                source_bound_legacy,
+                REPO_ROOT,
+                exact_source_commit=source_commit,
+            )
+        self.assertEqual(
+            str(source_bound_contract_mismatch.exception),
+            "legacy validation-contract bytes changed",
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            installed_root = Path(temporary).resolve()
+            canonical_path = installed_root / legacy.path
+            canonical_path.parent.mkdir(parents=True)
+            canonical_path.write_bytes(b"different canonical state")
+            with self.assertRaises(RecoveryError) as canonical_mismatch:
+                _verify_installed_release_canonical_binding(
+                    legacy,
+                    installed_root,
+                    exact_source_commit=source_commit,
+                )
+            self.assertEqual(canonical_mismatch.exception.code, "canonical_binding_stale")
+
+        for malformed in (
+            {**authority, "binding_version": 3},
+            {**authority, "source_class": "synthetic_fixture"},
+            {**authority, "source_commit": None},
+            {**authority, "extra": "receipt"},
+        ):
+            with self.subTest(malformed=malformed):
+                with self.assertRaises(ValueError):
+                    CanonicalBinding(
+                        path=str(authority["canonical_state_path"]),
+                        sha256=str(authority["canonical_state_sha256"]),
+                        source_commit=source_commit,
+                        authority_vector=malformed,
+                    )
+
+
+
 class BackupIdentityTests(unittest.TestCase):
     def test_portable_backup_identity_has_no_arbitrary_character_ceiling(self) -> None:
         self.assertIsNotNone(BACKUP_ID_RE.fullmatch("backup." + "a" * 512))
@@ -5988,136 +6134,6 @@ recovery.activate_portable_checkpoint_source_takeover_from_owner(
             self.closure.blob_sha256s,
         )
         self.assertNotIn("cas_inventory_contract", verified.manifest.body_payload())
-
-    def test_canonical_binding_separates_backup_commit_from_live_authority_origin(self) -> None:
-        source_commit, _archive_bound = resolve_verified_test_source_commit(REPO_ROOT)
-        authority = self.snapshot.authority_vector.to_mapping()
-        binding = CanonicalBinding(
-            path=str(authority["canonical_state_path"]),
-            sha256=str(authority["canonical_state_sha256"]),
-            source_commit=source_commit,
-            authority_vector=authority,
-        )
-        self.assertEqual(binding.authority_payload(), authority)
-        self.assertNotIn("validation_contract_sha256", binding.to_payload())
-        authority_raw = canonical_json_bytes(authority)
-        from_metadata = _canonical_binding_from_metadata(
-            {
-                "canonical_authority_json": authority_raw.decode("utf-8"),
-                "canonical_authority_digest": digest(authority_raw),
-            },
-            source_commit=source_commit,
-        )
-        self.assertEqual(from_metadata, binding)
-
-        legacy_authority = {
-            "source_class": "live_canonical",
-            "canonical_state_path": authority["canonical_state_path"],
-            "canonical_state_sha256": authority["canonical_state_sha256"],
-            "canonical_schema_version": 2,
-            "validation_contract_sha256": "1" * 64,
-            "campaign_path": None,
-            "campaign_sha256": None,
-            "protocol_path": None,
-            "protocol_sha256": None,
-            "state_schema_path": "legacy/state.schema.json",
-            "state_schema_sha256": "2" * 64,
-            "workbench_schema_path": None,
-            "workbench_schema_sha256": None,
-            "architecture_sha256": "3" * 64,
-            "contracts_sha256": "4" * 64,
-            "status_sha256": "5" * 64,
-            "testing_sha256": "6" * 64,
-            "workbench_sha256": None,
-            "workbench_record_revisions": [],
-            "renderer_contract_version": None,
-            "source_commit": None,
-        }
-        legacy = CanonicalBinding(
-            path=str(legacy_authority["canonical_state_path"]),
-            sha256=str(legacy_authority["canonical_state_sha256"]),
-            source_commit=source_commit,
-            authority_vector=legacy_authority,
-            validation_contract_sha256="1" * 64,
-        )
-        legacy_authority["workbench_record_revisions"].append(
-            {"ref": "forged.after.decode", "revision": 99}
-        )
-        self.assertEqual(
-            deep_thaw(legacy.authority_vector)["workbench_record_revisions"],
-            [],
-        )
-        self.assertIn("validation_contract_sha256", legacy.to_payload())
-
-        installed_digest = _verify_installed_release_canonical_binding(
-            legacy,
-            REPO_ROOT,
-            exact_source_commit=source_commit,
-        )
-        self.assertEqual(
-            installed_digest,
-            digest(canonical_json_bytes(legacy.to_payload())),
-        )
-        with self.assertRaises(RecoveryError) as live_contract_mismatch:
-            verify_live_canonical_binding(legacy, REPO_ROOT)
-        self.assertEqual(live_contract_mismatch.exception.code, "canonical_binding_stale")
-        self.assertEqual(
-            str(live_contract_mismatch.exception),
-            "legacy validation-contract bytes changed",
-        )
-        with self.assertRaises(RecoveryError) as source_release_mismatch:
-            _verify_installed_release_canonical_binding(
-                legacy,
-                REPO_ROOT,
-                exact_source_commit="f" * 40,
-            )
-        self.assertEqual(source_release_mismatch.exception.code, "canonical_binding_stale")
-        source_bound_authority = deep_thaw(legacy.authority_vector)
-        source_bound_authority["source_commit"] = source_commit
-        source_bound_legacy = CanonicalBinding(
-            path=legacy.path,
-            sha256=legacy.sha256,
-            source_commit=source_commit,
-            authority_vector=source_bound_authority,
-            validation_contract_sha256=legacy.validation_contract_sha256,
-        )
-        with self.assertRaises(RecoveryError) as source_bound_contract_mismatch:
-            _verify_installed_release_canonical_binding(
-                source_bound_legacy,
-                REPO_ROOT,
-                exact_source_commit=source_commit,
-            )
-        self.assertEqual(
-            str(source_bound_contract_mismatch.exception),
-            "legacy validation-contract bytes changed",
-        )
-        with tempfile.TemporaryDirectory() as temporary:
-            installed_root = Path(temporary).resolve()
-            canonical_path = installed_root / legacy.path
-            canonical_path.parent.mkdir(parents=True)
-            canonical_path.write_bytes(b"different canonical state")
-            with self.assertRaises(RecoveryError) as canonical_mismatch:
-                _verify_installed_release_canonical_binding(
-                    legacy,
-                    installed_root,
-                    exact_source_commit=source_commit,
-                )
-            self.assertEqual(canonical_mismatch.exception.code, "canonical_binding_stale")
-
-        for malformed in (
-            {**authority, "binding_version": 3},
-            {**authority, "source_class": "synthetic_fixture"},
-            {**authority, "source_commit": None},
-            {**authority, "extra": "receipt"},
-        ):
-            with self.subTest(malformed=malformed):
-                with self.assertRaises(ValueError):
-                    CanonicalBinding(
-                        path=str(authority["canonical_state_path"]),
-                        sha256=str(authority["canonical_state_sha256"]),
-                        source_commit=source_commit,
-                        authority_vector=malformed,
-                    )
 
     def test_backup_rejects_non_live_copied_store_without_publish(self) -> None:
         source_commit, _archive_bound = resolve_verified_test_source_commit(REPO_ROOT)

@@ -292,14 +292,20 @@ impl Engine {
         if source.get("corpus").and_then(Value::as_str) == Some("external") {
             return Ok(&config.external_library_root);
         }
+        let metadata = &source["metadata"];
+        // The index namespace survives a stopped transfer. Original file
+        // custody follows the physical Store that accepted this revision.
+        let physical_origin = match metadata.get("source_binding") {
+            Some(binding) => binding["root_identity"].as_str(),
+            None => metadata["root_identity"].as_str(),
+        };
         config
             .internal_roots
             .iter()
             .find(|r| {
                 source["metadata"]["project_id"].as_str() == Some(r.project_id.as_str())
                     && source["mission_id"].as_str() == Some(r.mission_id.as_str())
-                    && source["metadata"]["root_identity"].as_str()
-                        == Some(r.root_identity.as_str())
+                    && physical_origin == Some(r.root_identity.as_str())
             })
             .map(|r| r.root.as_path())
             .ok_or_else(|| {

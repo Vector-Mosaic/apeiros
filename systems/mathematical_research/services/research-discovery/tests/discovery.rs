@@ -122,6 +122,12 @@ fn unenrolled_capture_identity_is_retrievable_and_can_later_be_enriched() {
         "source_extraction_unavailable"
     );
     fs::write(f.root.join("body.tex.gz"), bytes).unwrap();
+    let mut transferred = manifest.clone();
+    transferred["source"]["metadata"]["source_binding"] = json!({"root_identity":"another-physical-store"});
+    assert_eq!(
+        f.engine.execute(transferred).unwrap_err().code,
+        "source_root_unavailable"
+    );
     let enriched = f.engine.execute(manifest).unwrap()["source"].clone();
     assert_eq!(enriched["original"], original);
     assert_eq!(enriched["metadata"]["source_handle"], capture);

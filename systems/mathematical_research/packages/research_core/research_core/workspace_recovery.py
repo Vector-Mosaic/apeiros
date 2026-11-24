@@ -31,7 +31,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
-from .canonical_snapshot import CANONICAL_STATE_REPO_PATH
+from .canonical_snapshot import CANONICAL_STATE_REPO_PATH, canonical_state_path_for_project
+from .scientific_target import TARGETS
 from .evidence_store import (
     BlobRecord,
     ClosureManifest,
@@ -1369,6 +1370,7 @@ def _verify_sqlite_store_binding(
         authority = loads_strict_json_object(str(metadata["canonical_authority_json"]))
         persisted_canonical = _canonical_binding_from_authority(
             authority,
+            project_id=str(metadata["project_id"]),
             source_commit=canonical.source_commit,
         )
     except Exception as exc:
@@ -3705,8 +3707,11 @@ def transition_recovery(
 def _canonical_binding_from_authority(
     authority: Mapping[str, Any],
     *,
+    project_id: str,
     source_commit: str,
 ) -> CanonicalBinding:
+    if authority["canonical_state_path"] != canonical_state_path_for_project(project_id):
+        raise ValueError("canonical authority path does not belong to the Store project")
     if authority.get("binding_version") == 2:
         return CanonicalBinding(
             path=str(authority["canonical_state_path"]),
@@ -3737,6 +3742,7 @@ def _canonical_binding_from_metadata(
             raise ValueError("stored canonical authority is not exact canonical JSON")
         binding = _canonical_binding_from_authority(
             authority,
+            project_id=str(metadata["project_id"]),
             source_commit=source_commit,
         )
     except (KeyError, TypeError, ValueError) as exc:
@@ -3830,12 +3836,17 @@ def _verify_canonical_state_bytes(
     repo_root: Path | str,
 ) -> Path:
     root = Path(repo_root).resolve()
-    if binding.path != CANONICAL_STATE_REPO_PATH:
+    if binding.validation_contract_sha256 is None:
+        admitted_paths = (canonical_state_path_for_project(target.project_id) for target in TARGETS)
+    else:
+        # Only historical RH authorities used the unversioned validation contract.
+        admitted_paths = (CANONICAL_STATE_REPO_PATH,)
+    if binding.path not in admitted_paths:
         raise RecoveryError(
-            "canonical_source_not_authoritative", "binding is not the RH canonical path"
+            "canonical_source_not_authoritative", "binding path is not a supported canonical authority"
         )
     canonical_path = _contained(root, root / binding.path)
-    if canonical_path.is_symlink() or not canonical_path.is_file():
+    if canonical_path != root / binding.path or not canonical_path.is_file():
         raise RecoveryError(
             "canonical_source_not_authoritative", "canonical source is unavailable"
         )
