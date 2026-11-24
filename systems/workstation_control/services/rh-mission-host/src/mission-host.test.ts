@@ -518,18 +518,18 @@ function scientificGuideForTest(name: string): string {
 /** Check positive policy in the resolved carrier, not a match inside its rejection of the old policy. */
 function assertSelectedExecutiveOpeningContract(instructions: string): void {
   const text = instructions.replace(/\s+/g, ' ')
-  assert.match(text, /At the start of each fresh ordinary Executive Epoch, ground yourself in Mission, complete current Strategy, independent Mission-wide scientific Context/)
+  assert.match(text, /When newly assuming executive responsibility, ground yourself in Mission, complete current Strategy, independent Mission-wide scientific Context/)
   assert.match(text, /Before a consequential research commitment, make a substantive wider encounter beyond the account's inherited selection and current uses/)
   assert.match(text, /Examine actual mathematics and relationships, including material that could change the question, representation or consumer/)
   assert.match(text, /Develop your own command of the mathematics and its qualifications/)
   assert.match(text, /Continuing a well-grounded current direction is legitimate without inventing novelty/)
   assert.match(text, /Reconstruction can be extensive or encompass the full progression when its scientific purpose warrants that work; it is no longer a universal prerequisite at every fresh epoch/)
-  assert.match(text, /Develop and revise the question during this encounter, doing mathematics directly when useful/)
+  assert.match(text, /Develop and revise the question during this encounter\. An investigation executive can test it directly\. Role1 commissions any mathematical test, including a small probe, through a separately assigned worker/)
   assert.match(text, /Commit when your actual understanding supports the proposed investigation's question, available access, possible contribution, consequential uncertainties and place in the wider position/)
   assert.match(text, /An unknown can be the object of investigation; it cannot silently serve as an established premise/)
-  assert.match(text, /Your first calculation or owner write is not automatically that commitment, and warranted substantial research is not restricted to tiny probes/)
+  assert.match(text, /An initial calculation or owner write is not automatically that commitment, and warranted substantial research is not restricted to tiny probes/)
   assert.match(text, /no artificial time, token or record allowance, mandatory historical quota, whole-history first prompt, reproof duty, coverage receipt or Host-issued readiness gate/i)
-  assert.match(text, /In a genuinely resumed Goal, preserve its actual suspended history and orientation rather than treating it as a fresh epoch/)
+  assert.match(text, /Genuine resume or context renewal continues the actual work after recovering missing ground; it does not require a fresh scientific beginning or universal opening replay/)
   for (const chapter of ['Executive_Opening', 'Opening_Encounter_And_Commitment', 'Scientific_Inheritance_And_Maintenance', 'Opening_Cases']) {
     assert.ok(text.includes(`../../Research_Method/${chapter}.md`), `missing opening owner route: ${chapter}`)
   }

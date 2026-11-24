@@ -14,9 +14,9 @@ the rest of the Mission documentation.
 The selected target is one continuing Mission with distributed scientific
 work, explicit current responsibility and independently managed participant
 execution. [Status](Status.md#continuing-mission-organization--selected-target)
-records the installed capabilities. The BSD Mission has used Role1 and separate
-investigation executives concurrently. Role1 can also pursue a line directly.
-Which arrangement serves the mathematics is a decision for the live Mission.
+records the installed capabilities. Role1 directs scientific work across the
+Mission. Independently assigned researchers and investigation executives
+execute its individual proof attempts, calculations and research projects.
 
 ## Why the responsibilities are separated
 
@@ -34,13 +34,15 @@ not a periodic status aggregator, and executives are not merely executors of
 predefined questions. Findings from any level can change the questions and
 possibilities the whole Mission ought to consider.
 
-Role1's distinct responsibility does not reserve global thought to one model.
-An executive or researcher can discover a global reformulation; Role1 can work
-deeply on a consequential argument. The organization must preserve both the
-meaning of that contribution and continuing responsibility for the surrounding
-work. Adaptive decomposition and sustained global reasoning are not mapped to
-exclusive tiers, equal time allocations or a compulsory global-plan/local-work/
-synthesis cycle.
+Role1 reads the underlying mathematics, judges its reach, originates
+questions and combines findings across investigations. It keeps independently
+worthwhile research moving in parallel as opportunities become actionable,
+and brings investigators' findings together when a relationship changes a
+scientific decision. An executive or researcher can discover a global
+reformulation. Role1 can examine the exact argument and its consequences,
+then commission any new proof or calculation it calls for. A private helper
+of Role1 shares that strategic remit. No fixed number of workers, bets or
+reconciliation meetings follows from this division.
 
 Existing scientific functions remain useful: research, bounded help,
 historical opportunity scouting, lifecycle history, alternative construction,

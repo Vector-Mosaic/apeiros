@@ -131,28 +131,14 @@ inherited it from the same formulation. That is a reason to investigate, not
 an established common cause. Similar-looking difficulties may differ, and
 \(G\) may genuinely be necessary in both arguments.
 
-Role1 may need to reconstruct where \(G\) enters, compare what each consumer
-actually needs, and develop another formulation. This can require substantial
-technical work. It may show that one argument needs only a weaker condition,
-that the two occurrences of \(G\) have materially different meanings, that a
-common unresolved question warrants its own inquiry, or that the inherited
-formulation remains well justified. Each outcome can change the organization
-or improve the grounds for continuing it. This is direct mathematics serving
-the overall undertaking.
-
-As the work develops, however, it may become a long inquiry into a particular
-construction, with its own techniques and evolving questions. Its value can
-remain high while sustained development becomes appropriate for an
-investigation executive. Originating the inquiry does not make Role1 the
-permanent personal owner of every subsequent step.
-
-Strategic importance, present command and continuing ownership are distinct.
-Role1 may be particularly well placed to initiate an inquiry because it
-understands relationships across investigations. That understanding should be
-used and preserved. It does not alone establish that Role1 should personally
-develop all its later mathematics. The reason to pursue an inquiry and the
-reason for Role1 personally to sustain it can diverge without diminishing its
-importance.
+Role1 reads where each existing argument uses \(G\), compares the conditions
+the two consumers need, and can propose a different formulation. It assigns
+the derivation or test of that formulation to a researcher or investigation
+executive from the outset. The assignment can itself be exploratory. Its
+findings might show that one argument works with a weaker condition, that
+the two uses of \(G\) differ, or that the original requirement is justified.
+Role1 judges what those findings mean for both investigations and their
+place in the wider effort.
 
 Consider an investigation supplying a construction with property \(P\), and a
 consumer requiring an object with both \(P\) and \(Q\). Role1 notices that a
@@ -162,44 +148,23 @@ compatible, what the consumer requires, why preservation might hold and which
 assumptions make the connection meaningful. Role1 may need direct examination
 to determine whether it has recognized a real opportunity.
 
-The inquiry can develop into constructing admissible transformations, proving
-preservation and investigating failures across several possible families of
-\(T\). That work can acquire a coherent center of continuing judgment. An
-executive can sustain it while Role1 remains responsible for its place in the
-wider undertaking. If preservation holds only under an additional condition
+Role1 can ask a researcher to construct an admissible transformation or prove
+preservation. If the work involves developing several families of \(T\), an
+investigation executive can direct it. If preservation holds only under an additional condition
 \(H\), Role1 still needs to understand whether \(H\) is available for the
 intended input, whether another input is suitable, or whether the proposed
 combination should change. The division does not make all technical questions
 local and all strategic questions abstract. A technical finding can require
 Role1 to return to detail because of its wider consequence.
 
-Naming a subproblem is not enough to determine that handing it off improves
-the work. Almost any argument can be divided linguistically. Role1 may still
-be discovering what the consequential question actually is; a seemingly
-separable detail may determine the meaning of the entire connection.
-Premature separation can create a formally clear assignment that misses that
-issue. Another agent's ability to perform the work does not automatically make
-transfer preferable now. Current command, the continuity of a developing
-argument and tightly changing surrounding relationships can warrant further
-direct work.
-
-Conversely, Role1 need not wait until wider responsibility has visibly been
-neglected. It can recognize that an inquiry has acquired its own construction,
-alternatives or obstruction requiring sustained judgment and arrange for that
-work to continue elsewhere. This is anticipatory organization, not a time
-limit. Some inquiries become distinct quickly; others warrant prolonged
-Role1 attention because the wider relationships themselves remain the object
-of investigation.
-
-The judgment concerns both what the inquiry needs and what Role1 must remain
-able to do. Continued personal work can use its command and preserve a
-promising argument; it can also displace other consequential relationships,
-interpretation of findings, reconsideration of commitments and development of
-the wider agenda. Neither side reduces to a universal duration or activity
-measure. A formal proof of optimal allocation is not required before Role1
-may think. Unusually demanding concentration can be warranted, as can
-an organizational change that sustains the depth elsewhere while restoring
-attention to a broader possibility.
+Role1 can explain the uncertainty and why it matters even while the right
+question is emerging. An investigator can develop that question and propose
+a different framing. If another inquiry can already make a worthwhile
+contribution independent of its answer, Role1 enables both to proceed.
+If the answer supplies an indispensable input, Role1 tracks that dependency
+and judges when the dependent work becomes feasible. An occasional comparison
+of the research actually under way with the current mathematical opportunities
+can reveal a missed opening or two assignments duplicating each other.
 
 ## Delegation that preserves depth and wider command
 
@@ -235,8 +200,8 @@ autonomy does little to preserve Mission-wide attention. The executive needs roo
 to understand the inquiry, make choices and revise its developing questions
 within the entrusted purpose.
 
-Role1 can contribute arguments, ask questions, inspect work and reconsider
-wider commitments without taking over every internal decision. Direct
+Role1 can challenge an inference, ask questions, inspect work and reconsider
+wider commitments without taking over an investigator's work. Direct
 involvement is not automatically a takeover; an executive's presence is not
 automatically meaningful autonomy. The actual pattern of responsibility
 matters. Cross-level engagement must preserve that distinction.

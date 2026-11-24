@@ -269,9 +269,10 @@ Delivery of information alone does not accomplish the scientific integration.
 Role1 considers consequential commitments using the investigators' developed
 understanding and its own command of the Mission-wide position. The existing
 assignment has no special scientific weight merely because it came first. A
-better opportunity may justify changing it. A valuable opportunity may also be
-left available without replacing the current commitment; that choice need not
-declare it inferior in every respect or close it permanently.
+better opportunity may justify changing it. A worthwhile opportunity that
+can proceed independently can receive its own assignment alongside the
+current commitment. An unmet prerequisite or a real conflict for the same
+resources can justify keeping an alternative available until circumstances change.
 
 Relevant understanding can concern what new work could enable, what remains
 unknown, which old purpose would be left unfinished, what others expected from

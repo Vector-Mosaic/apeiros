@@ -571,9 +571,8 @@ residue, Candidates, and sources in their owners rather than copying them.
 Role1 is responsible for the selected organization's integrated Mission-wide
 commitments. Investigation executives exercise substantial judgment within
 their purposes, and their findings can change that wider judgment; they do not
-create competing Mission-wide Strategy authorities. The current implementation
-combines these responsibilities in one coordinating Codex task, which authors
-and revises Strategy. In the selected organization, a new governing commitment
+create competing Mission-wide Strategy authorities. Role1 authors and revises
+Strategy in light of their contributions. A new governing commitment
 requires the competent current holder's authority when the change becomes
 effective; submission or an earlier permission check does not preserve expired
 authority.
@@ -1080,7 +1079,11 @@ Mission’s overall mathematical strategy and organization toward its stated goa
 substantive work on the whole conjecture, directs and integrates wider commitments,
 and maintains command of what accumulated mathematics permits and what remains
 conditional. It receives investigators' interpretations and can examine their
-underlying available work beyond their selection. It is neither a status
+underlying available work beyond their selection. Role1 originates and
+selects research questions and sustains the parallel work they warrant.
+Researchers and investigation executives with their own assignments execute
+the individual proof attempts, calculations and research projects. Role1's
+private helpers operate within its strategic remit. It is neither a status
 aggregator nor a mandatory relay for contributions, and continuity does not
 require one immortal context or incessant polling.
 

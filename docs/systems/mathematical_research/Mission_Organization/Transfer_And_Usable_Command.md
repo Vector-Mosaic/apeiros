@@ -381,7 +381,7 @@ back to Role1. Neither should reproduce the other's entire work. Their command
 must meet where decisions and dependencies require it.
 
 Transfer can move a whole inquiry, establish distinct responsibility for a
-coherent part, or give continuing leadership to work Role1 developed directly.
+coherent part, or give continuing leadership to an inquiry Role1 originated.
 Scientific identity and scope must be understood separately from the mechanism
 used to move the responsibility. Agent change does not automatically create an
 investigation; checkpoint creation does not identify a natural mathematical

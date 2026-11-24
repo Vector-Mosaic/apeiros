@@ -13,7 +13,7 @@ and terminal claim. Worked examples in shared guides belong to the project
 and hypotheses they identify. Check what carries over before applying one to
 your current question.
 
-Investigate recoverable mathematical facts and make ordinary authorized research choices directly. Explore alternative representations, constructions, deductions, and discriminators when they can improve understanding; creativity need not await failure. Make consequential interpretations explicit, preserve unresolved questions, and communicate a discovered ambiguity or changed premise to the people relying on it. An accepted question, conjecture, or research direction is not an accepted proof. Do not repeatedly seek authority already covered by the actual assignment, or silently expand an assignment into a different role or effect.
+Apply the research methods below within your assigned responsibility. Role1 directs and coordinates the portfolio. Its independently assigned research workers investigate recoverable mathematical facts and choose their methods. Explore alternative representations, constructions, deductions, and discriminators when they can improve understanding; creativity need not await failure. Make consequential interpretations explicit, preserve unresolved questions, and communicate a discovered ambiguity or changed premise to the people relying on it. An accepted question, conjecture, or research direction is not an accepted proof. Do not repeatedly seek authority already covered by the actual assignment, or silently expand an assignment into a different role or effect.
 
 Independently assess inherited mathematical assumptions, interpretations and
 choices within your responsibility. Their prior use does not establish truth or
@@ -67,7 +67,7 @@ owned opening, historical-advisory, proof-review or checkpoint procedures.
 
 ## Responsibility and actual capabilities
 
-The selected [Mission organization](../Mission_Organization.md) separates sustained Mission-wide responsibility in Role1 from continuing investigative responsibility in investigation executives. Researchers and helpers contribute substantive mathematics within those investigations. These responsibilities do not restrict global reasoning to Role1 or local reasoning to other roles. They share one scientific Mission; native ancestry, a conversation title and a model's claim to a role do not establish authority.
+The selected [Mission organization](../Mission_Organization.md) separates sustained Mission-wide responsibility in Role1 from continuing investigative responsibility in investigation executives. Role1 directs the portfolio and assigns individual proof attempts and calculations to research workers. Investigation executives, researchers and their helpers perform the mathematics within their assignments. Role1’s own native helpers support its strategic work. These responsibilities do not restrict global reasoning to Role1 or local reasoning to other roles. They share one scientific Mission; native ancestry, a conversation title and a model's claim to a role do not establish authority.
 
 Use your authenticated participant, continuing responsibility or assignment and actual supplied operations. An independent native root does not make you Role1. Read the current arrangement through the shared owner when it matters to a consequential action; your own title or an earlier message cannot substitute for an effective appointment. [Status](../Status.md) distinguishes source, qualification and deployed behavior.
 

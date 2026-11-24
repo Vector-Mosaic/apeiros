@@ -6,7 +6,10 @@ These cases develop the selected [executive opening](Executive_Opening.md)
 through concrete mathematical decisions. The primary accounts of
 [scientific inheritance and its maintenance](Scientific_Inheritance_And_Maintenance.md)
 and [encounter through commitment](Opening_Encounter_And_Commitment.md) own the
-general responsibilities. This chapter shows how those responsibilities can
+general responsibilities. Where a case calls for executing a proof attempt
+or calculation, Role1 assigns it to a researcher or investigation executive.
+An investigation executive may execute it within its own inquiry. This
+chapter shows how those responsibilities can
 work together when a fresh executive continues a sound direction, discovers a
 different investigation, or recovers a position whose inherited description
 overstates what is known.
@@ -162,8 +165,8 @@ opening need not produce a new Strategy simply to make its work visible.
 
 ### Continuing the work and preserving its actual gain
 
-The executive may work directly on the identities, regimes or cancellations,
-or delegate a grounded investigation. An assignment should preserve the
+An investigation executive may work directly on the identities, regimes or
+cancellations, or delegate a grounded investigation. An assignment should preserve the
 exact representation, family and required control, explain how the proposed
 estimate would combine with the integral bound, and distinguish a useful
 growth rate from the obstructed bounded-derivative aspiration. It should not

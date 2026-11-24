@@ -319,9 +319,12 @@ subsidiary question can be highly consequential without needing its own
 executive; several questions can form one coherent inquiry, and different
 inquiries can address the same larger question for warranted reasons.
 
-Role1 sustains its own mathematical agenda and enough command of the wider
-position to judge consequences, conditions, alternatives and commitments. It
-receives investigators' interpretations and can inspect the underlying available
+Role1's agenda is the Mission-wide strategy. It originates questions, assesses
+the evidence, and gives each proof attempt, calculation and individual research
+project to an independently assigned researcher or investigation executive.
+It enables concurrent work wherever the inquiries are independently worthwhile
+and reconciles consequential findings across them. It receives investigators'
+interpretations and can inspect the underlying available
 work beyond their selection. Visibility concerns attributable work, actual
 execution and preserved reasoning, not access to private unexpressed thought.
 It does not require continuous inspection of every action, universal independent
@@ -635,8 +638,8 @@ checkpoint. Only the private exact admitted-result reaction may record a new
 
 Its core research loop is semantic rather than procedural: compare the current
 opportunity portfolio; choose one or more deliberately distinct research bets;
-use whatever combination of reasoning, construction, source transfer,
-computation, delegation, and falsification serves them; extract exact lemmas,
+assign individual research projects to independent researchers or investigation
+executives, sustaining independently useful lines in parallel; extract exact lemmas,
 failure scopes, constraints, representation mappings, residue, and composition
 hooks; synthesize decision-relevant relations among results; update the
 mathematical frontier and Strategy only where the meaning warrants it;
@@ -850,8 +853,8 @@ interpretation describe that path, not the participant role hierarchy.
 The [agent interfaces](Mission_Organization/Agent_Interfaces.md) own the selected
 role-scoped contribution, maintenance, delegation and governing permissions.
 
-Native Codex subagents are the current adaptive cognitive workforce. The root
-executive creates branch researchers and dynamically chooses exploration,
+In the retained native delegation path, the root creates branch researchers
+and dynamically chooses exploration,
 construction, falsification, source-audit, computation, formalization,
 reconstruction, synthesis, and review branches according to the mathematical
 frontier. A serious branch normally uses one branch researcher with two leaf
@@ -860,8 +863,10 @@ a productive default, not a quota; the researcher may skip, reuse, or enlarge
 its helper portfolio when the mathematics warrants. Each helper is a depth-two
 leaf and cannot spawn. The researcher receives its helpers' results directly,
 resolves their conflicts, and synthesizes the branch before returning it to the
-executive. The executive may run zero branches, work directly, or create
-strategically different branch researchers in parallel.
+executive. In the participant organization, Role1 assigns the underlying
+investigations through the organization owner. Its private helpers share
+its Mission-wide strategic work. Investigation executives and researchers
+carry out the proof attempts and calculations within their assignments.
 Ordinary native delegation is executive-internal cognition, not automatically
 a persisted Research Session or recoverable Workstation Attempt. Purpose-shaped
 Context preserves the relied-on mathematical question and indispensable ground
@@ -1695,9 +1700,10 @@ consequence, novelty against known failures and target restatements, decisive
 falsifiability or information gain, dependency readiness, useful residue on
 failure, composition with other routes, shared-obstruction leverage,
 circularity or hypothesis risk, serious alternatives and opportunity cost, and
-actual source or capability fit where relevant. The executive may select one
-opportunity, several complementary opportunities, or only synthesis or
-reassessment. There is no probability score, expected-value formula, ordinal
+actual source or capability fit where relevant. Role1 keeps independently
+worthwhile opportunities moving together as their inputs and actual resources
+permit. Their number can change. When only one line has useful work ready,
+it can receive the entire investigative effort. There is no probability score, expected-value formula, ordinal
 rank, allocation ratio, forced rotation, active-Branch count, or portfolio-size
 quota.
 
@@ -2376,8 +2382,7 @@ create a parallel ledger.
 
 For historical advisory assignments, Mathematical Research owns the Scout and
 Historian purposes, Context and read-cut meaning, historical source semantics,
-retrieval variants, and integration at the responsible scientific scope. The
-current runtime implements that integration through its sole executive.
+retrieval variants, and integration at the responsible scientific scope.
 Workstation Control owns
 authenticated live caller facts, shared-read transport, replay/page custody,
 lifecycle termination and pre-effect denial for foreign calls or non-read effects.
@@ -2387,8 +2392,7 @@ consequence.
 
 Role1 and investigation executives exercise the selected organization of
 Mission-wide and investigative responsibility over those semantic owners;
-researchers and helpers contribute within their actual scope. The current
-runtime combines the first two roles in one coordinating Codex. The Mission
+researchers and helpers contribute within their actual scope. The Mission
 Controller validates and routes typed
 decisions, and the workspace writer persists accepted transitions; neither can
 invent them or bypass their required authority and identity bindings.

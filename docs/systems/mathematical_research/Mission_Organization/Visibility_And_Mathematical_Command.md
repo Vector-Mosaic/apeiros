@@ -401,8 +401,8 @@ requires suspension of unrelated investigations or reconstruction of all
 surrounding mathematics.
 
 Likewise, a promising interpretation does not establish a missing connection.
-Role1 can pursue a speculative representation, sustain a difficult but
-consequential question or examine a relationship whose success would change
+Role1 can ask an investigator to develop a speculative representation and
+judge whether the argument answers a consequential question or changes
 several approaches. The intended benefit remains anticipated until it is
 available. A conjectural relationship stays conjectural, and a missing
 condition stays visible.

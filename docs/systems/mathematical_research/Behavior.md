@@ -250,13 +250,16 @@ them.
 
 ## Adaptive research and learning
 
-The current coordinating executive may do useful work itself or create whatever
-branch researcher portfolio serves the current mathematical frontier. A material
+Role1 judges the mathematics across the Mission and keeps independently
+valuable lines staffed through researcher or investigation executive
+assignments. Investigators carry out proof attempts, constructions and
+calculations. A material
 change in capability prompts consideration of consequences across the Mission,
 including unselected history, before a particular old connection is already
 suspected. Known interfaces can route exact retrieval; genuinely unlinked
 history needs discovery beyond authored links and present Strategy/Context
-membership. The executive may investigate directly or use the existing
+membership. Role1 may examine the mathematical grounds of a prior decision
+directly or use the existing
 temporary Historical Opportunity Scout or Lifecycle Historian. This adds no
 standing role, every-epoch assignment, no-trigger receipt or completion gate.
 

@@ -2467,8 +2467,9 @@ sequence:
    retrieval authority, independence treatment, or invalidation meaning changes.
    Cataloging and rendering may resolve exact material but cannot infer
    relevance or direction.
-4. The executive reasons directly, retrieves, computes, constructs, falsifies,
-   or dynamically delegates native subagents in any useful combination. Each
+4. Role1 reads and compares the arguments and gives individual inquiries to
+   independently assigned researchers or investigation executives. They compute,
+   construct, test, and use helpers within their own responsibilities. Each
    worker receives its mathematical assignment, the Mission safety boundary,
    and role-optimal mathematical view; general software-repository workflow is
    not injected. Purposeful source-first or anti-anchoring isolation withholds no

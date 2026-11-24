@@ -93,8 +93,8 @@ seniority, supervisory responsibility or agreement in a message supplies none
 of those formal powers.
 
 At every level an agent can notice a global consequence, challenge a premise
-or develop an argument beyond what its supervisor anticipated. Role1 can work
-through detailed mathematics. The breadth of a contribution and the scope of
+or develop an argument beyond what its supervisor anticipated. Role1 can read
+and judge the detailed mathematics supporting a strategic decision. The breadth of a contribution and the scope of
 a governing action are different. A helper's sound global insight may change
 the Mission's understanding without making the helper Role1.
 

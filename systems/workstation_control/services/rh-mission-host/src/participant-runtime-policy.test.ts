@@ -80,6 +80,9 @@ test('the BSD native helper family receives its actual assignment and its own re
   const held = participantRuntimePolicyText({ ...projectPolicy, developerInstructions: fresh.developerInstructions, assignmentInstructions: assignment })
   for (const text of [fresh.developerInstructions, held]) {
     assert.match(text, /independently hosted BSD participant/)
+    assert.match(text, /Helpers of Role1 assist with portfolio decisions, synthesis of established results and coordination/)
+    assert.match(text, /including its first test, to separately appointed research workers/)
+    assert.match(text, /Helpers of research workers may perform ordinary scoped research, analysis, computation and contributions/)
     assert.match(text, /Native helpers remain available for every BSD role/)
     assert.match(text, /current authenticated BSD organizational owner/)
     assert.match(text, /Check the order of vanishing on this curve/)

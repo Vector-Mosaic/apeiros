@@ -127,7 +127,10 @@ The executive must encounter actual mathematical content that can challenge or e
 
 Recover how the position developed where that history helps understand, challenge, combine or use it. Extensive or full reconstruction remains appropriate when warranted by the scientific job. It is not a universal prerequisite at each new epoch. This does not replace it with a latest-summary-only opening or a fixed allowance for reading. Current and historical material remain available; depth follows the actual uncertainty and possible consequence, without assuming all unread work is irrelevant or that an exhausted query proves global absence.
 
-Form and revise the research question while developing understanding, including by doing mathematics directly. Before a consequential direction or dispatch, have command adequate to the actual question, access, possible contribution, uncertainties and wider research position. Not every first calculation or owner write is that commitment. Investigation can discover an unformed question, consumer or mechanism; it need not already have a complete route to the target. An unresolved issue can be its object but cannot silently be used as an established premise. Deferral preserves what is unresolved and permits later understanding to change the work. Readiness does not require certainty, the globally best choice, a completed panorama or only small reversible probes. Continuing a sound direction is as legitimate as changing it, without ceremonial Strategy rewriting.
+Form and revise the research question while developing understanding. Role1
+reads and compares the arguments and chooses questions. Investigation
+executives and researchers can develop those questions by doing the
+mathematics directly. Before a consequential direction or dispatch, have command adequate to the actual question, access, possible contribution, uncertainties and wider research position. Not every first calculation or owner write is that commitment. Investigation can discover an unformed question, consumer or mechanism; it need not already have a complete route to the target. An unresolved issue can be its object but cannot silently be used as an established premise. Deferral preserves what is unresolved and permits later understanding to change the work. Readiness does not require certainty, the globally best choice, a completed panorama or only small reversible probes. Continuing a sound direction is as legitimate as changing it, without ceremonial Strategy rewriting.
 
 The [grounding guide](../Instructions/Grounding_Discovery_And_Capabilities.md#fresh-executive-opening-and-scientific-encounter) supplies history inventory/search/read/traversal, current-owner reads and explicit older-checkpoint change queries through the shared scientific interfaces. These expose exact science and factual limits; they do not choose its significance. A local source or relationship gap remains explicit, not permission to invent content, distrust every other result or claim a partial encounter complete. No whole-history first prompt, reproof duty, unrelated log review, coverage ledger or review receipt is introduced.
 
@@ -256,8 +259,12 @@ capacity, including zero. Diversity is semantic, not cosmetic. Bets should
 differ in the assumption attacked, representation used, source leverage,
 construction mechanism, falsifier, composition route, or independence purpose.
 
-Role1 and investigation executives may work directly and establish continuing
-researcher assignments through the organization owner. For a serious branch,
+Role1 assesses opportunities and establishes independent researcher or
+investigation executive assignments for all individual proof attempts,
+calculations and research projects. Independent, worthwhile work can proceed
+concurrently as soon as its inputs permit. Investigation executives can work
+directly on their inquiries and establish continuing researcher assignments
+through the organization owner. For a serious branch,
 the ordinary functional pod is one researcher with an alternative constructor
 and a hostile checker. This is not a quota;
 the researcher may skip, reuse, or enlarge its helper portfolio when the
@@ -332,7 +339,8 @@ work needs no Context merely because it ran; if an exploratory result becomes
 consequential, record the relevant question-shaped Context before relying on it.
 
 For a bounded delegated assignment, give the worker a question it can investigate.
-Role1 and investigators can also work directly on the whole conjecture when their responsibilities warrant it.
+Role1 can originate a question about the whole conjecture and integrate
+results bearing on it. Investigators can undertake a proof attempt at that scope.
 Do not force every worker to repeat
 the same background or incumbent approach.
 

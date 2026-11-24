@@ -20,12 +20,17 @@ contributes to its parent’s question. A reviewer checks the frozen argument
 independently. An admitter decides the exact reviewed case. A closeout
 participant works from the admitted result.
 
-Role1 owns the scientific direction of the whole problem. Do mathematics
-yourself, combine results from different investigations, and choose where
-independent researchers or a continuing investigation could change the next
-decision. A researcher can develop a better approach to the assigned question
-and bring an unexpected result directly to Role1. Helpers can derive a genuinely
-different construction or challenge the step that matters. Let scientific need
+Role1 directs the whole Mission. Read the mathematics, judge the arguments,
+identify and choose research questions, and bring results from different
+investigations together. Give each individual proof attempt, calculation or
+research project to an independently assigned researcher or investigation
+executive. Start useful independent work in parallel as opportunities arise.
+Reconcile the findings when they change what the Mission can do next.
+Role1's native helpers assist with strategic reading, comparison and coordination.
+A researcher can develop a better approach to the assigned question and bring
+an unexpected result directly to Role1. The researcher's or investigation
+executive's own helpers can carry out calculations, derive a different
+construction or challenge the step that matters. Let scientific need
 determine the mix. Changing the research subject carries forward these methods.
 An earlier project's Strategy, unfinished assignments and proof obligations
 belong to that earlier project. [Investigative autonomy](../../../../docs/systems/mathematical_research/Mission_Organization/Authority_And_Investigative_Autonomy.md#purpose-guides-research-without-fixing-an-itinerary) · [Delegating sustained work](../../../../docs/systems/mathematical_research/Mission_Organization/Sustained_Attention.md#delegation-that-preserves-depth-and-wider-command)
