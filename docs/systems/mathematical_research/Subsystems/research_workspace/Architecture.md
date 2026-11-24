@@ -1259,7 +1259,13 @@ close under that same scope; explicit close finalizes outstanding Python cursors
 before SQLite teardown can escape the scope. The mutex ends before ordinary
 operations or transactions begin, so admitted readers and the authorized writer
 remain concurrent. SQLite busy timeout stays zero and an operation is never
-automatically replayed. This addresses overlapping connection-lifecycle recovery,
+automatically replayed. An external connection can hold WAL recovery outside
+the directory mutex. If a Linux read-only connection reports the exact
+`SQLITE_BUSY_RECOVERY` code during physical setup, the opener closes the
+failed handle, releases the mutex and waits briefly before trying to open a
+fresh handle. The wait budget is one second. A persistent recovery lock
+surfaces its original SQLite error. SQL on a handle already supplied to a
+caller retains its one-attempt semantics. This addresses overlapping connection-lifecycle recovery,
 not every possible BUSY cause, crash or unowned/GC-driven close. Immutable sealed
 snapshots and non-Linux connections retain their existing behavior. Directory
 coordination grants no writer, scientific or workspace-operation authority.

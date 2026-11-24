@@ -4,8 +4,8 @@ All processes and databases belong to temporary test directories. The natural
 WAL-recovery reproducer uses one 64 MiB WAL per arm, eight independent processes,
 and one burst only. Failure to observe real SQLITE_BUSY_RECOVERY in the control
 is explicitly INCONCLUSIVE, not evidence that recovery contention was repaired.
-No production database, retained staging fixture, retry policy, or SQLite lock
-byte/header manipulation is involved.
+The external-reader test pauses a fixture process during a real WAL rebuild
+to exercise bounded snapshot admission. SQLite manages the WAL and its locks.
 """
 
 from __future__ import annotations
@@ -13,11 +13,13 @@ from __future__ import annotations
 import json
 import multiprocessing
 import os
+import signal
 import sqlite3
 import sys
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -173,6 +175,24 @@ def _first_open_reader(channel, database, start, candidate):
             connection.close()
     result["elapsed_seconds"] = time.monotonic() - started
     channel.send(result)
+
+
+def _ungated_recovering_reader(channel, database):
+    # Only the schema is requested. The multi-MiB read observed by the parent
+    # therefore belongs to SQLite rebuilding the WAL index, not a payload scan.
+    connection = sqlite3.connect(
+        Path(database).as_uri() + "?mode=ro", uri=True, timeout=0, isolation_level=None,
+    )
+    try:
+        channel.send({"kind": "ready"})
+        if channel.recv() != "recover":
+            raise AssertionError("expected fixture recovery command")
+        connection.execute("SELECT name FROM sqlite_schema LIMIT 1").fetchone()
+        channel.send({"kind": "recovered"})
+        if channel.recv() != "release":
+            raise AssertionError("expected fixture release command")
+    finally:
+        connection.close()
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "Linux directory-flock lifecycle")
@@ -334,6 +354,46 @@ class WorkspaceConnectionLifecycleTests(unittest.TestCase):
             first.close()
             second.close()
 
+    def test_snapshot_open_recovery_deadline_returns_final_sqlite_error(self):
+        # Exercise expiry without delaying the suite or depending on scheduler
+        # timing. The external-WAL test obtains the error from SQLite itself.
+        elapsed = 0.0
+        failures = []
+
+        def fail_open(*_args, **_kwargs):
+            self.assertLess(len(failures), 100, "bounded retry did not terminate")
+            failure = sqlite3.OperationalError("fixture recovery is still active")
+            failure.sqlite_errorcode = sqlite3.SQLITE_BUSY_RECOVERY
+            failures.append(failure)
+            raise failure
+
+        def advance(delay):
+            nonlocal elapsed
+            self.assertGreater(delay, 0)
+            elapsed += delay
+
+        with patch.object(schema, "_connect_workspace", side_effect=fail_open), \
+             patch.object(schema.time, "monotonic", side_effect=lambda: elapsed), \
+             patch.object(schema.time, "sleep", side_effect=advance):
+            with self.assertRaises(sqlite3.OperationalError) as failure:
+                schema.open_snapshot_connection(self.database)
+        self.assertIs(failure.exception, failures[-1])
+        self.assertGreater(len(failures), 1)
+        self.assertAlmostEqual(elapsed, 1.0)
+
+    def test_snapshot_open_other_lock_errors_are_immediate(self):
+        for code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_BUSY_SNAPSHOT, sqlite3.SQLITE_LOCKED):
+            with self.subTest(code=code):
+                original = sqlite3.OperationalError("fixture lock")
+                original.sqlite_errorcode = code
+                with patch.object(schema, "_connect_workspace", side_effect=original) as connect, \
+                     patch.object(schema.time, "sleep") as sleep:
+                    with self.assertRaises(sqlite3.OperationalError) as failure:
+                        schema.open_snapshot_connection(self.database)
+                self.assertIs(failure.exception, original)
+                connect.assert_called_once_with(self.database, read_only=True)
+                sleep.assert_not_called()
+
     def test_killed_fixture_holder_releases_kernel_gate_without_lock_artifact(self):
         holder, channel = self._start(_mutex_worker, str(self.root))
         self._receive(channel, "held")
@@ -457,6 +517,72 @@ class WorkspaceConnectionLifecycleTests(unittest.TestCase):
             "261; candidate success alone does not prove recovery-race repair. "
             + json.dumps(reports, sort_keys=True),
         )
+
+    def test_snapshot_admission_recovers_from_external_hot_wal_before_one_write(self):
+        seed, seed_channel = self._start(_crash_wal_writer, str(self.database))
+        wal = self._receive(seed_channel, "committed_wal")
+        self._finished(seed)
+        self.assertGreaterEqual(wal["bytes"], _WAL_PAYLOAD_BYTES)
+
+        holder, channel = self._start(_ungated_recovering_reader, str(self.database))
+        self._receive(channel, "ready")
+        io_path = Path(f"/proc/{holder.pid}/io")
+
+        def bytes_read():
+            for line in io_path.read_text().splitlines():
+                if line.startswith("rchar:"):
+                    return int(line.split()[1])
+            self.fail("kernel did not report bytes read by the fixture process")
+
+        initial_bytes = bytes_read()
+        channel.send("recover")
+        deadline = time.monotonic() + _WAIT_SECONDS
+        while bytes_read() - initial_bytes < 1024 * 1024:
+            self.assertLess(time.monotonic(), deadline, "no external WAL recovery observed")
+        os.kill(holder.pid, signal.SIGSTOP)
+        try:
+            while not os.waitpid(holder.pid, os.WNOHANG | os.WUNTRACED)[0]:
+                self.assertLess(time.monotonic(), deadline, "fixture process did not stop")
+            failures = []
+            original_connect = schema._connect_workspace
+
+            def observe_attempt(*args, **kwargs):
+                try:
+                    return original_connect(*args, **kwargs)
+                except sqlite3.OperationalError as exc:
+                    failures.append(exc.sqlite_errorcode)
+                    # Resume only after SQLite itself has returned the error.
+                    os.kill(holder.pid, signal.SIGCONT)
+                    raise
+
+            with patch.object(schema, "_connect_workspace", side_effect=observe_attempt) as attempts:
+                snapshot = schema.open_snapshot_connection(self.database)
+            try:
+                self.assertIn(sqlite3.SQLITE_BUSY_RECOVERY, failures, failures)
+                self.assertEqual(set(failures), {sqlite3.SQLITE_BUSY_RECOVERY})
+                self.assertEqual(attempts.call_count, len(failures) + 1)
+                self.assertEqual(snapshot.execute("SELECT count(*) FROM sample").fetchone()[0], 3)
+            finally:
+                snapshot.close()
+            self._receive(channel, "recovered")
+
+            connection = schema._connect_workspace(self.database)
+            try:
+                connection.execute("INSERT INTO sample(value) VALUES (4)")
+            finally:
+                connection.close()
+            channel.send("release")
+            self._finished(holder)
+        finally:
+            if holder.is_alive():
+                os.kill(holder.pid, signal.SIGCONT)
+        with closing(sqlite3.connect(self.database)) as check:
+            self.assertEqual(check.execute("SELECT value FROM sample ORDER BY value").fetchall(),
+                             [(1,), (2,), (3,), (4,)])
+        print("WAL_EXTERNAL_RECOVERY " + json.dumps({
+            "wal_bytes": wal["bytes"], "sqlite_version": sqlite3.sqlite_version,
+            "open_failure_codes": failures, "successful_opens": 1, "inserted_rows": 1,
+        }), flush=True)
 
 
 if __name__ == "__main__":

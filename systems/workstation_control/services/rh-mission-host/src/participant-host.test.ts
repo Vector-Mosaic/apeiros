@@ -2284,20 +2284,25 @@ test('original scientific submission read returns the exact native author’s re
   await h.add('root', 'mission.role1', 'role1')
   await h.add('other', 'mission.other', 'executive')
   await h.store.update(state => { state.executions.root!.nativeCustodyId = 'root-custody' })
-  const helpers = ['helper-writer', 'helper-sibling']
+  const parents = new Map([['helper-writer', 'thread-root'], ['helper-sibling', 'thread-root'], ['nested-helper', 'helper-writer']])
   await h.store.reconcileNativeHelpers({ executionId: 'root', rootNativeThreadId: 'thread-root', rootCustodyId: 'root-custody',
-    members: helpers.map(threadId => ({ threadId, parentThreadId: 'thread-root', custodyId: 'custody-' + threadId })) })
-  const owner = h.host as unknown as { tool(id: string, call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult> }
+    members: Array.from(parents, ([threadId, parentThreadId]) => ({ threadId, parentThreadId, custodyId: 'custody-' + threadId })) })
+  const owner = h.host as unknown as { operations: ParticipantOperationCustody; tool(id: string, call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult> }
   const invoke = async (thread: string, callId: string, tool: string, args: JsonObject) => {
-    const helper = helpers.includes(thread)
+    const parent = parents.get(thread) ?? null
+    const helper = parent !== null
     const id = thread === 'thread-other' ? 'other' : 'root'
     const context = { signal: new AbortController().signal, rootThreadId: 'thread-' + id, callerThreadId: thread,
-      parentThreadId: helper ? 'thread-root' : null, depth: helper ? 1 : 0, internalHelper: helper, turnId: 'turn',
+      parentThreadId: parent, depth: parent === 'helper-writer' ? 2 : Number(helper), internalHelper: helper, turnId: 'turn',
       status: helper ? 'active' : 'root', grantId: null, assignmentId: null, executionId: id, mode: 'goal' } as GoalEpochOperationContext
     const reply = await owner.tool(id, { threadId: thread, turnId: 'turn', callId, tool, namespace: null, arguments: args }, context)
     return JSON.parse(reply.contentItems[0]!.text)
   }
-  const filing = { operation: 'record_candidate', input: { candidate_id: 'private-filing', exact_statement: 'exact private calculation' } }
+  const candidate = { operation: 'record_candidate', input: { candidate_id: 'private-filing', exact_statement: 'exact private calculation' } }
+  const evidence = { operation: 'interpret_material', input: { evidence_id: 'evidence:private-filing', capture_scopes: [{
+    adopted_root_material: { channel: 'shell', content: 'exact private calculation' }, exact_scope: 'the displayed sum', coverage: 'complete_artifact',
+  }], interpretation: 'The total is zero.', scope: 'The finite sum.', strength: 'exact_finite_identity',
+    limitations: ['Other sums are unchecked.'], significance: 'This sum cancels.' } }
   const read = (thread: string, id: string, input: JsonObject = {}) => invoke(thread, 'read-' + id, 'rh_mission_organization',
     { operation: 'original_operation', input: { operation_id: id, ...input } })
   let attempts = 0
@@ -2309,13 +2314,14 @@ test('original scientific submission read returns the exact native author’s re
     return receipt
   }
   const binding = { participant_id: 'participant-root', execution_id: 'root', native_thread_id: 'thread-root' }
-  const scenarios = [
-    { thread: 'thread-root', effects: [], units: [] },
-    { thread: 'helper-writer', effects: [{ command_id: 'first-effect' }], units: [
-      { unit_id: 'first', disposition: 'committed_effects_recorded' }, { unit_id: 'second', disposition: 'no_committed_effect_recorded' }] },
-  ]
-  for (const { thread, effects, units } of scenarios) {
-    const failure = await invoke(thread, 'file', 'rh_mission', filing)
+  const partial = { effects: [{ command_id: 'first-effect' }], units: [
+    { unit_id: 'first', disposition: 'committed_effects_recorded' }, { unit_id: 'second', disposition: 'no_committed_effect_recorded' }] }
+  const empty = { effects: [], units: [] }
+  for (const { thread, filing, effects, units } of [
+    { thread: 'thread-root', filing: candidate, ...empty }, { thread: 'helper-writer', filing: candidate, ...partial },
+    { thread: 'thread-root', filing: evidence, ...empty }, { thread: 'nested-helper', filing: evidence, ...partial },
+  ]) {
+    const failure = await invoke(thread, filing.operation, 'rh_mission', filing)
     assert.equal(failure.status, 'not_confirmed')
     const id = failure.operation_id
     const receipt = { operation_id: id, state: effects.length ? 'effects_recorded' : 'no_committed_effects',
@@ -2332,13 +2338,14 @@ test('original scientific submission read returns the exact native author’s re
     if (thread !== 'thread-root') assert.equal(recovered.original_submission.request.native_actor.thread_id, thread)
     assert.deepEqual(recovered.original_submission.custody_reference, recovered.custody_reference)
     assert.match(recovered.custody_reference.identity, /^sha256:[a-f0-9]{64}$/)
-    for (const other of ['helper-sibling', 'thread-other', thread === 'thread-root' ? 'helper-writer' : 'thread-root']) {
+    for (const other of ['thread-root', ...parents.keys(), 'thread-other'].filter(other => other !== thread)) {
       const observed = await read(other, id)
       assert.equal(observed.original_submission, undefined)
       assert.doesNotMatch(JSON.stringify(observed), /exact private calculation/)
     }
     const selectedExecution = await read(thread, id, { source_execution_id: 'root' })
     assert.equal(selectedExecution.original_submission, undefined)
+    assert.deepEqual(await invoke(thread, filing.operation, 'rh_mission', filing), failure)
     receipts.delete(id)
     assert.equal((await read(thread, id)).original_submission, undefined)
   }
@@ -2347,7 +2354,15 @@ test('original scientific submission read returns the exact native author’s re
   const note = await read('thread-root', unbound.operation_id)
   assert.equal(note.state, 'no_committed_effects')
   assert.equal(note.original_submission, undefined)
-  assert.equal(attempts, 3)
+  const historicalId = createHash('sha256').update('root\0historical-evidence').digest('hex')
+  const root = { participantId: 'participant-root', executionId: 'root', nativeThreadId: 'thread-root' }
+  const historical = { tool: 'rh_mission', arguments: evidence }
+  await owner.operations.begin(historicalId, root, historical)
+  await owner.operations.complete(historicalId, root, historical, { status: 'not_confirmed', operation_id: historicalId }, false)
+  receipts.set(historicalId, { operation_id: historicalId, state: 'no_committed_effects', original_binding: null, effects: [] })
+  assert.equal((await invoke('thread-root', 'historical-evidence', 'rh_mission', evidence)).status, 'not_confirmed')
+  assert.equal((await read('thread-root', historicalId)).original_submission, undefined)
+  assert.equal(attempts, 5)
 })
 
 test('a lost scientific reply retains the original operation and never repeats its effect', async () => {

@@ -5,7 +5,7 @@
 //! is introduced here. Namespace handles do not own automatic deletion. An open
 //! cursor requires its source namespaces to remain immutable until it is dropped;
 //! the caller may write other namespaces in the same Store transaction.
-use crate::{model, pages, sql::{Bind, Db, Result, Statement}};
+use crate::{model, pages, sql::{Bind, Db, Result, ReusableStatement, Statement}};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -75,19 +75,17 @@ fn stored_row(query: &Statement, max_value: usize) -> Result<(Vec<u8>, Vec<u8>)>
     }
     Ok((key, value))
 }
-fn get_raw(db: Db, namespace: &[u8], key: &[u8], max_value: usize) -> Result<Option<Vec<u8>>> {
+const LOOKUP_SQL: &str = "SELECT length(key),length(value),key,value FROM temp.rhx_save_scratch WHERE namespace=? AND key=?";
+fn get_raw(query: &ReusableStatement, db: Db, namespace: &[u8], key: &[u8], max_value: usize) -> Result<Option<Vec<u8>>> {
     transaction(db)?;
     key_check(key)?;
-    let mut query = db.prepare(
-        "SELECT length(key),length(value),key,value FROM temp.rhx_save_scratch WHERE namespace=? AND key=?",
-        &[Bind::Blob(namespace), Bind::Blob(key)],
-    )?;
-    // SQLITE_DONE exhausts this bound execution; only a present row needs the
-    // uniqueness step. Stepping an empty result again must not restart it.
-    if !query.step()? { return Ok(None); }
-    let value = stored_row(&query, max_value)?.1;
-    if query.step()? { return Err("save scratch exact lookup is not unique".into()); }
-    Ok(Some(value))
+    query.run(&[Bind::Blob(namespace), Bind::Blob(key)], |query| {
+        // A second step after SQLITE_DONE would restart an absent lookup.
+        if !query.step()? { return Ok(None); }
+        let value = stored_row(query, max_value)?.1;
+        if query.step()? { return Err("save scratch exact lookup is not unique".into()); }
+        Ok(Some(value))
+    })
 }
 struct Rows {
     db: Db,
@@ -116,7 +114,7 @@ impl Rows {
 }
 
 #[derive(Clone)]
-pub(crate) struct SqlSet { db: Db, namespace: Vec<u8> }
+pub(crate) struct SqlSet { db: Db, namespace: Vec<u8>, lookup: ReusableStatement }
 pub(crate) type Facts = SqlSet;
 pub(crate) struct SetCursor { rows: Rows }
 impl Iterator for SetCursor {
@@ -177,7 +175,7 @@ impl SqlSet {
     /// An empty namespace is a valid empty set, not a persisted existence claim.
     pub fn open(db: Db, namespace: Vec<u8>) -> Result<Self> {
         open_namespace(db, &namespace)?;
-        Ok(Self { db, namespace })
+        Ok(Self { db, namespace, lookup: ReusableStatement::new(db, LOOKUP_SQL) })
     }
     pub fn namespace(&self) -> &[u8] { &self.namespace }
     pub fn insert(&self, pair: (String, String)) -> Result<()> {
@@ -229,7 +227,7 @@ impl SqlSet {
     }
     pub fn contains(&self, pair: &(String, String)) -> Result<bool> {
         let key = model::encode_key(&[Value::String(pair.0.clone()), Value::String(pair.1.clone())])?;
-        Ok(get_raw(self.db, &self.namespace, &key, 0)?.is_some())
+        Ok(get_raw(&self.lookup, self.db, &self.namespace, &key, 0)?.is_some())
     }
     pub fn is_empty(&self) -> Result<bool> { is_empty(self.db, &self.namespace) }
     pub fn cursor(&self) -> Result<SetCursor> {
@@ -319,7 +317,7 @@ fn change_decode(raw: &[u8]) -> Result<StoredChange> {
     Ok(change)
 }
 #[derive(Clone)]
-pub(crate) struct ChangeMap { db: Db, namespace: Vec<u8> }
+pub(crate) struct ChangeMap { db: Db, namespace: Vec<u8>, lookup: ReusableStatement }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ChangeRow {
     pub key: Vec<u8>,
@@ -348,12 +346,12 @@ impl ChangeMap {
     }
     pub fn open(db: Db, namespace: Vec<u8>) -> Result<Self> {
         open_namespace(db, &namespace)?;
-        Ok(Self { db, namespace })
+        Ok(Self { db, namespace, lookup: ReusableStatement::new(db, LOOKUP_SQL) })
     }
     pub fn namespace(&self) -> &[u8] { &self.namespace }
     pub fn is_empty(&self) -> Result<bool> { is_empty(self.db, &self.namespace) }
     fn stored(&self, key: &[u8]) -> Result<Option<StoredChange>> {
-        get_raw(self.db, &self.namespace, key, MAX_STORED_CHANGE)?.map(|raw| change_decode(&raw)).transpose()
+        get_raw(&self.lookup, self.db, &self.namespace, key, MAX_STORED_CHANGE)?.map(|raw| change_decode(&raw)).transpose()
     }
     pub fn get(&self, key: &[u8]) -> Result<Option<ChangeRow>> {
         Ok(self.stored(key)?.map(|value| ChangeRow {
@@ -433,7 +431,7 @@ fn assignment_matches(raw: &[u8], wanted: &StoredAssignment) -> Result<()> {
     }
     Ok(())
 }
-pub(crate) struct AssignmentMap { db: Db, namespace: Vec<u8> }
+pub(crate) struct AssignmentMap { db: Db, namespace: Vec<u8>, lookup: ReusableStatement, insert: ReusableStatement }
 pub(crate) struct AssignmentRow { pub key: Vec<u8>, pub new: Option<Value> }
 pub(crate) struct AssignmentCursor { rows: Rows }
 impl Iterator for AssignmentCursor {
@@ -452,20 +450,22 @@ impl std::iter::FusedIterator for AssignmentCursor {}
 impl AssignmentMap {
     pub fn open(db: Db, namespace: Vec<u8>) -> Result<Self> {
         open_namespace(db, &namespace)?;
-        Ok(Self { db, namespace })
+        Ok(Self {
+            db, namespace, lookup: ReusableStatement::new(db, LOOKUP_SQL),
+            insert: ReusableStatement::new(db, "INSERT INTO temp.rhx_save_scratch(namespace,key,value) VALUES(?,?,?)"),
+        })
     }
     pub fn add_assignment(&self, key: Vec<u8>, new: Option<Value>) -> Result<()> {
         transaction(self.db)?;
         key_check(&key)?;
         let value = StoredAssignment { new: new.into() };
         value_check(&value.new)?;
-        if let Some(raw) = get_raw(self.db, &self.namespace, &key, MAX_STORED_CHANGE)? {
+        if let Some(raw) = get_raw(&self.lookup, self.db, &self.namespace, &key, MAX_STORED_CHANGE)? {
             return assignment_matches(&raw, &value);
         }
         let raw = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
         if raw.len() > MAX_STORED_CHANGE { return Err("save assignment wrapper exceeds its row envelope".into()); }
-        self.db.execute_exact(
-            "INSERT INTO temp.rhx_save_scratch(namespace,key,value) VALUES(?,?,?)",
+        self.insert.execute_exact(
             &[Bind::Blob(&self.namespace), Bind::Blob(&key), Bind::Blob(&raw)], 1,
         )
     }

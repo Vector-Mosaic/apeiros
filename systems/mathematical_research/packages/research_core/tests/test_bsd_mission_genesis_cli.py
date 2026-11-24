@@ -6,6 +6,7 @@ import io
 import json
 import os
 import sqlite3
+import sys
 from contextlib import redirect_stdout
 from functools import partial
 from pathlib import Path
@@ -271,6 +272,54 @@ class BSDMissionGenesisCliTests(unittest.TestCase):
             "scope": scope, "reason": "Assign maintenance to the colleague.",
         }, executive)
         self.assertEqual(interpret("calculation", "Independent correction.", "maintainer-revision", caller=colleague)["status"], "completed")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "selected Linux reader admission")
+    def test_wal_recovery_during_owner_open_dispatches_one_original_interpretation(self):
+        from research_core import native_store_profile
+
+        mission, organization = self.open_organization()
+        worker = organization.assignment(organization.bootstrap(), responsibility_id=TOOL.BSD_MISSION_ID + ".role1")
+        captured = mission.capture_participant_material_observation({
+            "observation_id": "wal-recovery-source", "material_kind": "output", "content": "Exact test output.",
+        }, binding=worker)
+        stage = {}
+        busy = sqlite3.OperationalError("WAL recovery at first physical read")
+        busy.sqlite_errorcode = sqlite3.SQLITE_BUSY_RECOVERY
+        failed_reads = []
+        requires_runtime = native_store_profile.requires_runtime
+
+        def first_read(connection):
+            if not failed_reads and stage.get("stage") == "owner_open":
+                failed_reads.append(connection)
+                raise busy
+            return requires_runtime(connection)
+
+        operation_id = "interpret-during-reader-admission"
+        request = {"schema_version": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION, "operation": "interpret_material", "input": {
+            "evidence_id": "evidence:wal-recovery-check",
+            "capture_scopes": [{"captured_material_id": captured["material_id"], "artifact_ordinal": 0,
+                                "exact_scope": "Entire output.", "coverage": "complete_artifact"}],
+            "interpretation": "An exact output was captured.", "scope": "This fixture only.", "strength": "heuristic",
+            "limitations": ["No general claim."], "significance": "One recorded interpretation.",
+        }}
+        with patch.object(native_store_profile, "requires_runtime", first_read), patch.object(
+                TOOL.MissionInterface, "execute_participant_semantic_operation", autospec=True,
+                side_effect=TOOL.MissionInterface.execute_participant_semantic_operation) as dispatch:
+            reply = TOOL._dispatch_host_bridge_attempt(workspace_root=str(self.workspace), project_id=TOOL.BSD_PROJECT_ID,
+                mission_id=TOOL.BSD_MISSION_ID, action="execute_participant_semantic_operation", failure_stage=stage,
+                payload={"operation_id": operation_id, "binding": worker, "request": request})
+        self.assertEqual(reply["status"], "completed", reply)
+        dispatch.assert_called_once()
+        self.assertEqual(len(failed_reads), 1)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            failed_reads[0].execute("SELECT 1")
+        original = mission._store.read_mission_participant_operation(
+            mission_id=TOOL.BSD_MISSION_ID, operation_id=operation_id, host_action=True)
+        effect, = original["effects"]
+        self.assertEqual(effect["participant_operation"]["command_kind"], "commit_evidence_meaning_revision")
+        reference, = effect["participant_operation"]["owner_references"]
+        self.assertEqual((reference["kind"], reference["identity"], reference["revision"]),
+                         ("evidence", "wal-recovery-check", 1))
 
     def test_candidate_updates_and_linked_correction_from_bsd_participant(self):
         mission, organization = self.open_organization()

@@ -1800,8 +1800,8 @@ export class ParticipantMissionHost {
       if (!readOnly) {
         const nativeSource = { threadId: call.threadId, turnId: call.turnId, callId: call.callId }
         const archiveIntent = a1ArchiveIntent(call.tool, argumentsObject, execution.formalGrant)
-        const candidateSource = call.tool === 'rh_mission' && ['record_candidate', 'synthesize'].includes(String(argumentsObject.operation))
-        const original = await this.operations.begin(originalId, binding, originalRequest, (archiveIntent || candidateSource) ? nativeSource : undefined)
+        const scientificSubmission = call.tool === 'rh_mission' && ['record_candidate', 'interpret_material', 'synthesize'].includes(String(argumentsObject.operation))
+        const original = await this.operations.begin(originalId, binding, originalRequest, (archiveIntent || scientificSubmission) ? nativeSource : undefined)
         if (archiveIntent && original.nativeSource) {
           try { await this.a1Archive.track({ ...original.nativeSource, principal: binding, operationId: originalId }) }
           catch { this.a1Archive.issue(originalId, 'private_archive_registration_failed') }

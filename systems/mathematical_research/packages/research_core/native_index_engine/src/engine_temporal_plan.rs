@@ -38,27 +38,31 @@ fn record_shape(key: &[u8], value: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn get(db: Db, namespace: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>> {
-    let mut q = db.prepare(
-        "SELECT value FROM temp.rhx_save_scratch WHERE namespace=? AND key=?",
-        &[Bind::Blob(namespace), Bind::Blob(key)],
-    )?;
-    if !q.step()? {
-        return Ok(None);
-    }
-    let value = q.blob(0)?;
-    if q.step()? {
-        return Err("temporal plan exact row duplicated".into());
-    }
-    Ok(Some(value))
+struct PlanQueries {
+    db: Db,
+    lookup: crate::sql::ReusableStatement,
+    insert: crate::sql::ReusableStatement,
 }
-fn insert(db: Db, namespace: &[u8], key: &[u8], value: &[u8]) -> Result<()> {
-    record_shape(key, value)?;
-    db.execute_exact(
-        "INSERT INTO temp.rhx_save_scratch(namespace,key,value) VALUES(?,?,?)",
-        &[Bind::Blob(namespace), Bind::Blob(key), Bind::Blob(value)],
-        1,
-    )
+impl PlanQueries {
+    fn new(db: Db) -> Self {
+        Self {
+            db,
+            lookup: crate::sql::ReusableStatement::new(db, "SELECT value FROM temp.rhx_save_scratch WHERE namespace=? AND key=?"),
+            insert: crate::sql::ReusableStatement::new(db, "INSERT INTO temp.rhx_save_scratch(namespace,key,value) VALUES(?,?,?)"),
+        }
+    }
+    fn get(&self, namespace: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.lookup.run(&[Bind::Blob(namespace), Bind::Blob(key)], |query| {
+            if !query.step()? { return Ok(None); }
+            let value = query.blob(0)?;
+            if query.step()? { return Err("temporal plan exact row duplicated".into()); }
+            Ok(Some(value))
+        })
+    }
+    fn insert(&self, namespace: &[u8], key: &[u8], value: &[u8]) -> Result<()> {
+        record_shape(key, value)?;
+        self.insert.execute_exact(&[Bind::Blob(namespace), Bind::Blob(key), Bind::Blob(value)], 1)
+    }
 }
 fn replace(db: Db, namespace: &[u8], key: &[u8], value: &[u8]) -> Result<()> {
     record_shape(key, value)?;
@@ -125,17 +129,17 @@ fn required(raw: &[u8]) -> Result<bool> {
         _ => Err("temporal plan requirement flag differs".into()),
     }
 }
-fn need(db: Db, namespace: &[u8], key: &[u8], must_exist: bool) -> Result<bool> {
-    match get(db, namespace, key)? {
+fn need(queries: &PlanQueries, namespace: &[u8], key: &[u8], must_exist: bool) -> Result<bool> {
+    match queries.get(namespace, key)? {
         Some(old) => {
             let prior = required(&old)?;
             if must_exist && !prior {
-                replace(db, namespace, key, &[1])?;
+                replace(queries.db, namespace, key, &[1])?;
             }
             Ok(false)
         }
         None => {
-            insert(db, namespace, key, &[u8::from(must_exist)])?;
+            queries.insert(namespace, key, &[u8::from(must_exist)])?;
             Ok(true)
         }
     }
@@ -225,7 +229,7 @@ fn decode_values(raw: &[u8]) -> Result<(Option<[u8; 32]>, Option<[u8; 32]>)> {
     Ok((expected, new))
 }
 fn identity(
-    db: Db,
+    queries: &PlanQueries,
     namespace: &[u8],
     order: &[u8],
     raw: &[u8],
@@ -235,7 +239,7 @@ fn identity(
     if raw.len() > pages::MAX_VALUE_BYTES {
         return Err("temporal identity exceeds existing page value envelope".into());
     }
-    if let Some(prior) = get(db, namespace, &digest)? {
+    if let Some(prior) = queries.get(namespace, &digest)? {
         if prior.get(1..) != Some(raw) {
             return Err("temporal planned identity digest collision".into());
         }
@@ -243,19 +247,19 @@ fn identity(
         if must_exist && !prior_required {
             let mut next = vec![1];
             next.extend_from_slice(raw);
-            replace(db, namespace, &digest, &next)?;
+            replace(queries.db, namespace, &digest, &next)?;
         }
         return Ok(false);
     }
     let mut value = vec![u8::from(must_exist)];
     value.extend_from_slice(raw);
-    insert(db, namespace, &digest, &value)?;
-    insert(db, order, raw, &digest)?;
+    queries.insert(namespace, &digest, &value)?;
+    queries.insert(order, raw, &digest)?;
     Ok(true)
 }
 
 pub(super) struct Plan {
-    db: Db,
+    queries: PlanQueries,
     rows: u64,
     bytes: u64,
     terms: u64,
@@ -269,7 +273,7 @@ impl Plan {
         }
         assert_empty(view.db)?;
         Ok(Self {
-            db: view.db,
+            queries: PlanQueries::new(view.db),
             rows: 0,
             bytes: 0,
             terms: 0,
@@ -288,7 +292,7 @@ impl Plan {
         {
             return Err("temporal term/owner exceeds existing codec envelope".into());
         }
-        if need(self.db, TERMS, &term, expected.is_some())? {
+        if need(&self.queries, TERMS, &term, expected.is_some())? {
             self.terms = self
                 .terms
                 .checked_add(1)
@@ -296,10 +300,10 @@ impl Plan {
         }
         let key = pair(&term, owner);
         let value = values(expected, new);
-        if get(self.db, ROWS, &key)?.is_some() {
+        if self.queries.get(ROWS, &key)?.is_some() {
             return Err("duplicate temporal term-owner transition".into());
         }
-        insert(self.db, ROWS, &key, &value)?;
+        self.queries.insert(ROWS, &key, &value)?;
         self.rows = self
             .rows
             .checked_add(1)
@@ -316,7 +320,7 @@ impl Plan {
         }
         let raw = model::encode_key(&[owner, &[revision.clone()]].concat())?;
         let digest = hash(&raw);
-        if identity(self.db, TARGETS, TARGET_ORDER, &raw, digest, must_exist)? {
+        if identity(&self.queries, TARGETS, TARGET_ORDER, &raw, digest, must_exist)? {
             self.targets = self
                 .targets
                 .checked_add(1)
@@ -367,7 +371,7 @@ impl Plan {
         if self.rows != prior_rows {
             let must_exist = change.before.is_some() || !change.before_facts.is_empty()?;
             if identity(
-                self.db,
+                &self.queries,
                 OWNERS,
                 OWNER_ORDER,
                 &owner,
@@ -390,13 +394,13 @@ impl Plan {
         view.count("temporal_transition_plan_spilled_bytes", self.bytes);
         let loads = view.metrics.get("page_loads").copied().unwrap_or(0);
         let writes = view.metrics.get("page_writes_staged").copied().unwrap_or(0);
-        admit_terms(view, state, self.db)?;
-        admit_identities(view, state, self.db, false)?;
-        admit_identities(view, state, self.db, true)?;
-        let mut rows = ordered(self.db, ROWS)?;
+        admit_terms(view, state, &self.queries)?;
+        admit_identities(view, state, self.queries.db, false)?;
+        admit_identities(view, state, self.queries.db, true)?;
+        let mut rows = ordered(self.queries.db, ROWS)?;
         while rows.step()? {
             let (term, owner) = unpair(&rows.blob(0)?)?;
-            let id = get(self.db, TERM_IDS, &term)?.ok_or("planned term ID absent")?;
+            let id = self.queries.get(TERM_IDS, &term)?.ok_or("planned term ID absent")?;
             if id.len() != 8 {
                 return Err("planned term ID width differs".into());
             }
@@ -404,7 +408,7 @@ impl Plan {
             key.extend_from_slice(&owner);
             let value = rows.blob(1)?;
             decode_values(&value)?;
-            insert(self.db, DELTA, &key, &value)?;
+            self.queries.insert(DELTA, &key, &value)?;
         }
         drop(rows);
         view.count(
@@ -415,10 +419,11 @@ impl Plan {
             "temporal_catalogue_page_writes_staged",
             view.metrics.get("page_writes_staged").copied().unwrap_or(0) - writes,
         );
-        Ok(Prepared { db: self.db })
+        Ok(Prepared { db: self.queries.db })
     }
 }
-fn admit_terms(view: &mut View<'_>, state: &mut TemporalState, db: Db) -> Result<()> {
+fn admit_terms(view: &mut View<'_>, state: &mut TemporalState, queries: &PlanQueries) -> Result<()> {
+    let db = queries.db;
     let mut selected = ordered(db, TERMS)?;
     let mut finished = false;
     let mut next_term = state.next_term;
@@ -469,13 +474,13 @@ fn admit_terms(view: &mut View<'_>, state: &mut TemporalState, db: Db) -> Result
                 });
                 id
             };
-            if let Some(other) = get(db, IDS_TERMS, &id.to_be_bytes())? {
+            if let Some(other) = queries.get(IDS_TERMS, &id.to_be_bytes())? {
                 if other != key {
                     return Err("temporal catalogue aliases selected terms".into());
                 }
             }
-            insert(db, TERM_IDS, key, &id.to_be_bytes())?;
-            insert(db, IDS_TERMS, &id.to_be_bytes(), key)?;
+            queries.insert(TERM_IDS, key, &id.to_be_bytes())?;
+            queries.insert(IDS_TERMS, &id.to_be_bytes(), key)?;
             Ok(())
         })?;
         if !edits.is_empty() {

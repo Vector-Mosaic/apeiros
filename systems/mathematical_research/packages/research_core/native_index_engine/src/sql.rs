@@ -29,6 +29,39 @@ unsafe extern "C" {
 pub struct Db(pub *mut c_void);
 pub enum Bind<'a> { Blob(&'a [u8]), Text(&'a str), Int(u64) }
 pub struct Statement { raw: *mut c_void, db: Db, query_id: String, ready: bool }
+/// One static SQL program, bound to the connection of its enclosing logical
+/// map or plan. No cursor or parameter survives a borrow. A failed statement is
+/// finalized and the original SQLite/validation error is returned to the caller.
+pub(crate) struct ReusableStatement {
+    db: Db,
+    sql: &'static str,
+    idle: std::cell::Cell<Option<Statement>>,
+}
+impl Clone for ReusableStatement {
+    fn clone(&self) -> Self { Self::new(self.db, self.sql) }
+}
+impl ReusableStatement {
+    pub fn new(db: Db, sql: &'static str) -> Self {
+        Self { db, sql, idle: std::cell::Cell::new(None) }
+    }
+    pub fn run<T>(&self, bindings: &[Bind<'_>], operation: impl FnOnce(&mut Statement) -> Result<T>) -> Result<T> {
+        let mut statement = match self.idle.take() {
+            Some(statement) => statement,
+            None => self.db.prepare_unbound(self.sql)?,
+        };
+        statement.rebind(bindings)?;
+        let value = operation(&mut statement)?;
+        statement.reset_and_clear()?;
+        self.idle.set(Some(statement));
+        Ok(value)
+    }
+    pub fn execute_exact(&self, bindings: &[Bind<'_>], expected: u64) -> Result<()> {
+        self.run(bindings, |statement| {
+            if statement.step()? { return Err("effect statement unexpectedly returned a row".into()); }
+            self.db.expect_changes(expected)
+        })
+    }
+}
 impl Db {
     fn error(self, operation: &str, query_id: &str, rc: c_int) -> String {
         // Capture before reset/finalize can replace connection diagnostics. SQL
@@ -79,6 +112,9 @@ impl Db {
     }
     pub fn execute_exact(self, sql: &str, bindings: &[Bind<'_>], expected: u64) -> Result<()> {
         self.execute(sql, bindings)?;
+        self.expect_changes(expected)
+    }
+    fn expect_changes(self, expected: u64) -> Result<()> {
         let actual = unsafe { rx_changes(self.0) };
         if actual < 0 || actual as u64 != expected {
             return Err(format!("native persistence affected {actual} rows; expected {expected}"));

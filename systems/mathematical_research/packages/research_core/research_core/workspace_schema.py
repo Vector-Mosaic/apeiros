@@ -11,6 +11,7 @@ import hashlib
 import re
 import sqlite3
 import sys
+import time
 import weakref
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -618,9 +619,23 @@ def _connect_workspace(
 
 
 def open_snapshot_connection(database: Path) -> sqlite3.Connection:
-    """Open a read-only SQLite snapshot; no public mutable connection exists."""
-
-    return _connect_workspace(database, read_only=True)
+    """Finish read-only WAL admission before a caller can issue any operation."""
+    if not sys.platform.startswith("linux"):
+        return _connect_workspace(database, read_only=True)
+    deadline = time.monotonic() + 1.0
+    delay = 0.005
+    while True:
+        try:
+            return _connect_workspace(database, read_only=True)
+        except sqlite3.OperationalError as exc:
+            # An ungated reader or crash recovery can already own WAL recovery.
+            # Setup has closed the failed handle and released the directory
+            # mutex. No handle, transaction or result has reached the caller.
+            remaining = deadline - time.monotonic()
+            if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY_RECOVERY or remaining <= 0:
+                raise
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, 0.05)
 
 
 def open_immutable_snapshot_connection(database: Path) -> sqlite3.Connection:
