@@ -370,6 +370,22 @@ export class ParticipantDirectionCustody {
     return this.locked(async () => copy(await this.record(text(operationId))))
   }
 
+  /** Observe original metadata under the stopped runtime lease. No directory creation,
+   * index cleanup or publication is part of a stopped inspection. */
+  async readStoppedPendingIds(): Promise<string[]> {
+    return this.locked(async () => {
+      for (let current = this.directory; ; current = path.dirname(current)) {
+        const stat = await fs.promises.lstat(current)
+        if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('participant_direction_parent_changed')
+        if (path.dirname(current) === current) break
+      }
+      privateStat(await fs.promises.lstat(this.directory), true)
+      privateStat(await fs.promises.lstat(path.join(this.directory, 'records')), true)
+      this.directoryReady = true
+      return [...await this.pendingIndex()].sort()
+    })
+  }
+
   /** Enumerates only unresolved admitted work, never all retained direction history. */
   async pending(): Promise<ParticipantDirectionRecord[]> {
     return this.locked(async () => {

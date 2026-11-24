@@ -7,6 +7,7 @@ import test from 'node:test'
 
 import type { JsonObject, OrganizationOperationRequest, ParticipantBinding } from './mission-bridge.js'
 import { ParticipantDirectionCustody } from './participant-directions.js'
+import { checkFailedScheduler } from './participant-stopped-directions.js'
 
 const author: ParticipantBinding = { participantId: 'executive-A1', executionId: 'execution-A1', nativeThreadId: 'native-A1' }
 const direction = (id = 'change-one'): OrganizationOperationRequest => ({ operation_id: id, operation: 'revise_assignment',
@@ -224,4 +225,41 @@ test('a direction plan requires distinct actual execution identities without a f
   await assert.rejects(h.custody.planned('change-one', { preflight: {}, execution_ids: ['same', 'same'] }), /duplicate_execution/)
   await h.custody.planned('change-one', { preflight: { no_active_recipient: true }, execution_ids: [] })
   assert.deepEqual((await h.custody.read('change-one')).plan!.execution_ids, [])
+})
+
+
+test('self-stopped scheduler settles only the specific original Core noncommits after competing writers have exited', async t => {
+  const h = await fixture(t)
+  const original = {operation_id:'assignment',operation:'assign_work',input:{instructions:'Investigate the bound.'}}
+  const admitted = await h.custody.admit(original, author)
+  await h.custody.planned('assignment',{execution_ids:[],preflight:{outcome:'eligible'}})
+  const stop = 'original-pause', observedAt = '2026-11-24T14:31:00Z', invocation = 'original-unit'
+  const disposition = {operation_id:'assignment',operation:'assign_work',request_digest:admitted.request_digest,core_state:'no_command_result'}
+  const failure = {site:'read_started_participant',error_class:'MissionBridgeError',outcome:'unresolved',execution_id:author.executionId,
+    owner_command:{action:'read_organization',owner_failure_diagnostic:{stage:'owner_open',sqlite_errorname:'SQLITE_BUSY_RECOVERY',sqlite_errorcode:261}}}
+  const record = {schema_version:'workstation_control.rh_stopped_scheduler_failure.v1',mission_id:'mission-one',release_sha:'donor',
+    pause_id:stop,invocation_id:invocation,host_pid:25,failure,directions:[disposition],core_checked_at:observedAt}
+  const participants = {executions:[author],pending_direction_operations:['assignment'],stopping:false,restriction_active:true}
+  const input = {missionId:'mission-one',release:'donor',pauseId:stop,operationId:'cold-original',receiptDigest:'a'.repeat(64),
+    record,host:{initialized:true,closing:false,participants},pauses:[{reason:'operator',operation_id:stop,detail:'Native operator requested this Host to stop.'}],
+    before:{unit:{InvocationID:invocation,MainPID:'25',ActiveState:'deactivating'}},after:{observed_at:observedAt},directions:h.open()}
+  const [decision] = await checkFailedScheduler(input)
+  assert.equal(decision?.operationId,'assignment'); assert.equal((await h.custody.read('assignment')).state,'admitted')
+  const rejected = async (changes: Partial<typeof record>) =>
+    assert.rejects(checkFailedScheduler({...input,record:{...record,...changes}}),/failed_scheduler_or_direction/)
+  await rejected({host_pid:26})
+  await rejected({core_checked_at:'2026-11-24T14:30:59Z'})
+  await rejected({directions:[{...disposition,core_state:'unknown'}]})
+  await rejected({directions:[{...disposition,request_digest:'b'.repeat(64)}]})
+  await rejected({failure:{...failure,site:'another_read'}})
+  await assert.rejects(checkFailedScheduler({...input,host:{...input.host,participants:{...participants,
+    executions:[{...author,nativeThreadId:'other-curator'}]}}}),/failed_scheduler_or_direction/)
+  await assert.rejects(checkFailedScheduler({...input,host:{...input.host,participants:{...participants,
+    pending_direction_operations:['assignment','unaccounted']}}}),/failed_scheduler_or_direction/)
+  await h.custody.markNotCommitted('assignment',decision!.evidence)
+  assert.deepEqual((await checkFailedScheduler({...input,directions:h.open()}))[0],decision)
+  const final = await h.open().read('assignment')
+  assert.deepEqual(final.request,original); assert.deepEqual(final.binding,author)
+  assert.equal(final.state,'not_committed'); assert.equal(final.original_result,null)
+  assert.deepEqual(await h.open().readStoppedPendingIds(),[])
 })

@@ -2278,6 +2278,78 @@ test('a personal grant request closed before dispatch goes only to its requester
   assert.equal(h.stoppedNotices.length, 3)
 })
 
+test('original scientific submission read returns the exact native author’s request alongside Core effects', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  await h.add('root', 'mission.role1', 'role1')
+  await h.add('other', 'mission.other', 'executive')
+  await h.store.update(state => { state.executions.root!.nativeCustodyId = 'root-custody' })
+  const helpers = ['helper-writer', 'helper-sibling']
+  await h.store.reconcileNativeHelpers({ executionId: 'root', rootNativeThreadId: 'thread-root', rootCustodyId: 'root-custody',
+    members: helpers.map(threadId => ({ threadId, parentThreadId: 'thread-root', custodyId: 'custody-' + threadId })) })
+  const owner = h.host as unknown as { tool(id: string, call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult> }
+  const invoke = async (thread: string, callId: string, tool: string, args: JsonObject) => {
+    const helper = helpers.includes(thread)
+    const id = thread === 'thread-other' ? 'other' : 'root'
+    const context = { signal: new AbortController().signal, rootThreadId: 'thread-' + id, callerThreadId: thread,
+      parentThreadId: helper ? 'thread-root' : null, depth: helper ? 1 : 0, internalHelper: helper, turnId: 'turn',
+      status: helper ? 'active' : 'root', grantId: null, assignmentId: null, executionId: id, mode: 'goal' } as GoalEpochOperationContext
+    const reply = await owner.tool(id, { threadId: thread, turnId: 'turn', callId, tool, namespace: null, arguments: args }, context)
+    return JSON.parse(reply.contentItems[0]!.text)
+  }
+  const filing = { operation: 'record_candidate', input: { candidate_id: 'private-filing', exact_statement: 'exact private calculation' } }
+  const read = (thread: string, id: string, input: JsonObject = {}) => invoke(thread, 'read-' + id, 'rh_mission_organization',
+    { operation: 'original_operation', input: { operation_id: id, ...input } })
+  let attempts = 0
+  h.bridge.executeParticipantSemanticOperation = async () => { attempts++; throw Error('lost scientific reply') }
+  const receipts = new Map<string, JsonObject>()
+  h.bridge.originalParticipantOperation = async id => {
+    const receipt = receipts.get(id)
+    if (!receipt) throw Error('Core did not authorize reconciliation')
+    return receipt
+  }
+  const binding = { participant_id: 'participant-root', execution_id: 'root', native_thread_id: 'thread-root' }
+  const scenarios = [
+    { thread: 'thread-root', effects: [], units: [] },
+    { thread: 'helper-writer', effects: [{ command_id: 'first-effect' }], units: [
+      { unit_id: 'first', disposition: 'committed_effects_recorded' }, { unit_id: 'second', disposition: 'no_committed_effect_recorded' }] },
+  ]
+  for (const { thread, effects, units } of scenarios) {
+    const failure = await invoke(thread, 'file', 'rh_mission', filing)
+    assert.equal(failure.status, 'not_confirmed')
+    const id = failure.operation_id
+    const receipt = { operation_id: id, state: effects.length ? 'effects_recorded' : 'no_committed_effects',
+      original_binding: effects.length ? binding : null, effects, units, may_reexecute_original_request: false }
+    receipts.set(id, receipt)
+    const recovered = await read(thread, id)
+    assert.deepEqual(recovered.effects, effects)
+    assert.deepEqual(recovered.units, units)
+    assert.equal(recovered.state, receipt.state)
+    assert.equal(recovered.may_reexecute_original_request, false)
+    assert.equal(recovered.original_submission?.status, 'host_retained_submission_outcome_unconfirmed')
+    assert.deepEqual(recovered.original_submission.request.arguments, filing)
+    assert.equal(recovered.original_submission.request.tool, 'rh_mission')
+    if (thread !== 'thread-root') assert.equal(recovered.original_submission.request.native_actor.thread_id, thread)
+    assert.deepEqual(recovered.original_submission.custody_reference, recovered.custody_reference)
+    assert.match(recovered.custody_reference.identity, /^sha256:[a-f0-9]{64}$/)
+    for (const other of ['helper-sibling', 'thread-other', thread === 'thread-root' ? 'helper-writer' : 'thread-root']) {
+      const observed = await read(other, id)
+      assert.equal(observed.original_submission, undefined)
+      assert.doesNotMatch(JSON.stringify(observed), /exact private calculation/)
+    }
+    const selectedExecution = await read(thread, id, { source_execution_id: 'root' })
+    assert.equal(selectedExecution.original_submission, undefined)
+    receipts.delete(id)
+    assert.equal((await read(thread, id)).original_submission, undefined)
+  }
+  const unbound = await invoke('thread-root', 'old-note', 'rh_mission', { operation: 'record_context', input: { exact: 'private note' } })
+  receipts.set(unbound.operation_id, { operation_id: unbound.operation_id, state: 'no_committed_effects', original_binding: null, effects: [] })
+  const note = await read('thread-root', unbound.operation_id)
+  assert.equal(note.state, 'no_committed_effects')
+  assert.equal(note.original_submission, undefined)
+  assert.equal(attempts, 3)
+})
+
 test('a lost scientific reply retains the original operation and never repeats its effect', async () => {
   const h = await harness()
   const controller = new AbortController()
@@ -2690,6 +2762,61 @@ test('managed participant validates before writer admission and preserves origin
   const prePauseCount = validations
   assert.equal(await early('already-parked'), null)
   assert.equal(validations, prePauseCount)
+})
+
+test('unconfirmed participant writes retain closed operator diagnostics separately from original responses', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  await h.add('root', 'mission.role1', 'role1')
+  const reports: JsonObject[] = []
+  t.mock.method(process.stderr, 'write', (chunk: string | Uint8Array) => {
+    const record = JSON.parse(Buffer.from(chunk).toString('utf8'))
+    if (record.event === 'rh_mission.participant_write_unconfirmed') reports.push(record)
+    return true
+  })
+  h.config.missionModelProjection = { ...h.config.missionModelProjection,
+    operationGuides: { ...h.config.missionModelProjection.operationGuides, record_candidate: { operation: 'record_candidate' } } }
+  const busy = { stage: 'owner_execution', sqlite_errorcode: 517, sqlite_errorname: 'SQLITE_BUSY_SNAPSHOT' } as const
+  const command = { action: 'execute_participant_semantic_operation', owner_failure_diagnostic: busy }
+  let failure = new MissionBridgeError('private owner message', 1, [{ code: 'mission_operation_unavailable', message: 'private SQL' },
+    { code: 'private_code' }], null, { exitCode: 1, terminationSignal: null, stderrTail: 'private stderr', stderrTruncated: false,
+    responseError: null }, command)
+  let calls = 0
+  h.bridge.executeParticipantSemanticOperation = async () => { calls++; throw failure }
+  const owner = h.host as unknown as { tool(id: string, call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult> }
+  const context = { signal: new AbortController().signal, rootThreadId: 'thread-root', callerThreadId: 'thread-root',
+    parentThreadId: null, depth: 0, turnId: 'turn', status: 'root', grantId: null, assignmentId: null,
+    executionId: 'root', mode: 'goal' } as GoalEpochOperationContext
+  const call = (id: string, operation: string) => owner.tool('root', {
+    threadId: 'thread-root', turnId: 'turn', callId: id, tool: 'rh_mission', namespace: null,
+    arguments: { operation, input: { material: 'private research' } },
+  }, context)
+  const failed = await call('busy', 'record_candidate')
+  const result = JSON.parse(failed.contentItems[0]!.text)
+  assert.equal(result.status, 'not_confirmed')
+  assert.deepEqual(result.error, { error_class: 'MissionBridgeError', outcome: 'unresolved' })
+  assert.equal(result.owner_read.arguments.input.operation_id, result.operation_id)
+  const report = reports[0]!
+  assert.equal(report.operation_id, result.operation_id)
+  assert.equal(report.semantic_operation, 'record_candidate')
+  assert.equal(report.tool, 'rh_mission')
+  assert.deepEqual(report.owner_codes, ['mission_operation_unavailable'])
+  assert.deepEqual(report.owner_command, command)
+  assert.equal(report.exit_code, 1)
+  assert.equal(report.host_response_saved, false)
+  assert.equal(report.outcome, 'unresolved')
+  assert.deepEqual(await call('busy', 'record_candidate'), failed)
+  assert.equal(calls, 1)
+  assert.equal(reports.length, 1)
+  failure = new MissionBridgeError('private', 1, [], null, { exitCode: 1, terminationSignal: null,
+    responseError: 'private response failure', stderrTail: 'private stderr', stderrTruncated: true })
+  const unknown = await call('lost', 'private_operation')
+  assert.equal(JSON.parse(unknown.contentItems[0]!.text).status, 'not_confirmed')
+  assert.equal(reports[1]!.response_error, 'other')
+  assert.equal(reports[1]!.semantic_operation, undefined)
+  assert.equal(reports[1]!.owner_command, undefined)
+  assert.doesNotMatch(JSON.stringify(reports), /private/)
+  assert.doesNotMatch(failed.contentItems[0]!.text, /SQLITE|owner_command|owner_execution|private/)
 })
 
 test('participant shape failures distinguish verified pre-dispatch rejection from uncertain effects', async t => {
@@ -3359,6 +3486,54 @@ test('a missing stop-report reply recovers its original report without repeating
 const executionPollUnavailable = [{ code: 'mission_operation_unavailable', message: 'private owner detail' }]
 const executionPollCommand = { action: 'read_organization', mode: 'mission_execution',
   owner_failure_diagnostic: { stage: 'owner_open', sqlite_errorcode: 5, sqlite_errorname: 'SQLITE_BUSY' } } as const
+
+test('a busy running report lookup keeps the confirmed native Goal and reconciles its original report on the ordinary poll', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  await h.add('worker', 'mission.role1', 'researcher', 'assignment')
+  const participant = 'participant:participant-worker'
+  h.rows.get(participant)!.document.execution_state = 'suspended'
+  await h.host.initialize()
+  const reportReads: string[] = []
+  const reports: string[] = []
+  let busy = true
+  const read = h.bridge.readOrganization.bind(h.bridge)
+  h.bridge.readOrganization = async (...args) => {
+    const request = args[0]
+    if (request.mode === 'original_operation' && h.host.lookupExecution('worker')!.phase === 'running') {
+      reportReads.push(request.id!)
+      if (busy) throw new MissionBridgeError('busy', 1, executionPollUnavailable, null, undefined, {
+        action: 'read_organization', mode: 'original_operation',
+        owner_failure_diagnostic: { stage: 'owner_open', sqlite_errorcode: 261, sqlite_errorname: 'SQLITE_BUSY_RECOVERY' },
+      })
+    }
+    return read(...args)
+  }
+  const execute = h.bridge.executeOrganizationOperation.bind(h.bridge)
+  h.bridge.executeOrganizationOperation = async (...args) => {
+    if (args[0].operation === 'report_execution' && args[0].input.execution_state === 'running') reports.push(args[0].operation_id)
+    return execute(...args)
+  }
+  const controller = new AbortController()
+  const running = h.host.run(controller.signal)
+  try {
+    await h.waitFor(() => reportReads.length >= 2)
+    assert.equal(h.host.lookupExecution('worker')!.phase, 'running')
+    assert.equal(h.live.get('worker')!.goal?.status, 'active')
+    assert.equal(h.rows.get(participant)!.document.execution_state, 'suspended')
+    assert.equal(reports.length, 0)
+    busy = false
+    h.host.wake()
+    await h.waitFor(() => h.rows.get(participant)!.document.execution_state === 'running')
+    assert.deepEqual(reports, [reportReads[0]])
+    assert.equal(new Set(reportReads).size, 1)
+    assert.deepEqual(h.nativeRequests.map(value => value.operation), ['recover', 'resume'])
+  } finally {
+    controller.abort()
+    await running
+    await h.host.close()
+  }
+})
 
 test('ordinary scheduling reports a closed unstarted turn once without reopening its native thread or changing its assignment', async t => {
   const h = await harness(async () => { throw new Error('research admission is held') }, async settle => settle(), () => true)

@@ -147,6 +147,25 @@ const SAFE_OWNER_FAILURE_CODES = new Set([
   'mission_host_bridge_request_invalid', 'mission_organization_invalid',
   'mission_organization_permission_denied', 'invalid_invocation', 'workspace_error',
 ])
+const OPERATOR_OWNER_FAILURE_CODES = new Set([...SAFE_OWNER_FAILURE_CODES, 'mission_operation_unavailable'])
+
+function bridgeFailureLogFields(error: MissionBridgeError): JsonObject {
+  const codes = new Set<string>()
+  for (const issue of error.ownerErrors) {
+    if (!issue || typeof issue !== 'object' || Array.isArray(issue)) continue
+    const code = (issue as JsonObject).code
+    if (typeof code === 'string' && OPERATOR_OWNER_FAILURE_CODES.has(code)) codes.add(code)
+  }
+  const { exitCode, responseError } = error.processDiagnostic
+  return {
+    ...(error.commandDiagnostic ? { owner_command: error.commandDiagnostic } : {}),
+    owner_codes: [...codes],
+    exit_code: typeof exitCode === 'number' && Number.isInteger(exitCode) && exitCode >= 0 && exitCode <= 255 ? exitCode : null,
+    signal_reported: error.terminationSignal !== null,
+    ...(responseError === null ? {} : { response_error:
+      ['ENOENT', 'SyntaxError', 'invalid_owner_envelope'].includes(responseError) ? responseError : 'other' }),
+  }
+}
 // Native and Host failures can embed provider text in their message and frame names.
 // Only emit stable installed module identities plus numeric coordinates from real frames.
 const diagnosticModules = new Map([
@@ -181,6 +200,20 @@ function participantFailureLocations(error: unknown): JsonObject[] {
 
 export function originalOperationRead(originalId: string): JsonObject {
   return { tool: 'rh_mission_organization', arguments: { operation: 'original_operation', input: { operation_id: originalId } } }
+}
+
+function ownUnconfirmedScientificSubmission(original: ParticipantOperationState | null, recipient: ParticipantBinding): JsonObject | null {
+  if (!original || original.state !== 'completed' || original.success !== false || original.response?.status !== 'not_confirmed'
+    || original.response.operation_id !== original.operationId || (original.request as JsonObject | null)?.tool !== 'rh_mission') return null
+  const source = original.nativeSource
+  if (!source || original.binding.participantId !== recipient.participantId || original.binding.executionId !== recipient.executionId
+    || source.threadId !== recipient.nativeThreadId) return null
+  // Helpers share their parent's Core binding. The source and the Host-assigned
+  // operation ID identify the exact native author of this private submission.
+  const callKey = source.threadId === original.binding.nativeThreadId ? source.callId : `${source.threadId}\0${source.callId}`
+  if (operationId(recipient.executionId, callKey) !== original.operationId) return null
+  return { status: 'host_retained_submission_outcome_unconfirmed', request: original.request,
+    custody_reference: { reference: `participant-operation:${original.binding.executionId}#${original.operationId}`, identity: `sha256:${original.requestDigest}` } }
 }
 
 function retainedAdmissionDenial(original: ParticipantOperationState): boolean {
@@ -231,11 +264,11 @@ function wireError(error: unknown): JsonObject {
       recovery_stage: error.stage, native_submission_started: error.nativeSubmissionStarted } : {}) }
 }
 
-function missionExecutionReadBusy(error: unknown): boolean {
+function organizationReadBusy(error: unknown, mode: 'mission_execution' | 'original_operation'): boolean {
   if (!(error instanceof MissionBridgeError) || error.exitCode !== 1 || error.terminationSignal !== null) return false
   const command = error.commandDiagnostic
   const [owner] = error.ownerErrors
-  return command?.action === 'read_organization' && command.mode === 'mission_execution' &&
+  return command?.action === 'read_organization' && command.mode === mode &&
     command.owner_failure_diagnostic !== undefined && error.ownerErrors.length === 1 &&
     owner !== null && typeof owner === 'object' && !Array.isArray(owner) &&
     (owner as JsonObject).code === 'mission_operation_unavailable'
@@ -514,6 +547,7 @@ export class ParticipantMissionHost {
     boundaryClosed: boolean; originalCustodyParked: boolean;
   }>()
   private readonly nativeChanged = new Set<string>()
+  private readonly deferredRunningReports = new Set<string>()
   private readonly checkingHelperNotices = new Set<string>()
   /** Pending retirement survives an ordinary poll without a native notification.
    * Only an admission hold introduced here may be released here. */
@@ -1844,6 +1878,11 @@ export class ParticipantMissionHost {
             custody_reference: { reference: `participant-operation:${own.binding.executionId}#${requestedId}`, identity: `sha256:${own.requestDigest}` } }
           else {
             const original = await this.bridge.originalParticipantOperation(requestedId, binding, context.signal)
+            // Only the caller's own receipt may supply the private original input.
+            // The authorized read below can instead select a predecessor's response.
+            const submission = input.source_execution_id === undefined && original.operation_id === requestedId
+              && (original.state === 'no_committed_effects' || original.state === 'effects_recorded')
+              ? ownUnconfirmedScientificSubmission(own, recipient) : null
             // Core authenticates current inspection of the original author before
             // returning this binding. Preserve that author and issue fresh pages
             // for this recipient; never reuse the predecessor's private handle.
@@ -1857,6 +1896,7 @@ export class ParticipantMissionHost {
               ? { ...original, status: 'completed', original_response: own.response, original_success: own.success, response_custody: 'exact_host_retained_response',
                 custody_reference: { reference: `participant-operation:${own.binding.executionId}#${requestedId}`, identity: `sha256:${own.requestDigest}` } }
               : original
+            if (submission) output.original_submission = submission
           }
         } else {
           output = await this.changeOrganization({ operation_id: originalId, operation, input }, binding, context.signal)
@@ -1954,6 +1994,18 @@ export class ParticipantMissionHost {
       } else {
         response = { status: 'not_confirmed', operation_id: originalId, error: wireError(error),
           ...originalEffectRecovery(call.tool, messageRequest, binding, originalId) }
+        try {
+          const operation = argumentsObject.operation
+          createLogger('rh_mission_host').error('rh_mission.participant_write_unconfirmed', {
+            mission_id: this.config.missionId, execution_id: executionId, operation_id: originalId,
+            ...(call.tool === 'rh_mission' || execution.request.dynamicTools.some(spec => spec.name === call.tool) ? { tool: call.tool } : {}),
+            ...(call.tool === 'rh_mission' && typeof operation === 'string' &&
+              Object.hasOwn(this.config.missionModelProjection.operationGuides, operation) ? { semantic_operation: operation } : {}),
+            outcome: 'unresolved', host_response_saved: responseRecorded,
+            error_class: (response.error as JsonObject).error_class,
+            ...(error instanceof MissionBridgeError ? bridgeFailureLogFields(error) : {}),
+          })
+        } catch { /* Diagnostic delivery cannot change the original response or its custody. */ }
       }
       const correction = call.tool === 'rh_mission' ? participantRequestCorrection(error, argumentsObject, this.missionProjection(execution.role)) : null
       if (correction) response.correction = correction
@@ -2287,16 +2339,34 @@ export class ParticipantMissionHost {
       const phases: ParticipantExecutionRecord['phase'][] = state === 'stopped' ? ['completed', 'retiring', 'execution_custody', 'retired'] : [state]
       if (!phases.includes(current.phase)) return
       const participant = this.row('participant', current.participantId)
-      if (participant.document.execution_state === state) return
+      if (participant.document.execution_state === state) {
+        this.deferredRunningReports.delete(current.executionId)
+        return
+      }
       // Parallel stop callers recheck the current custody and state inside the
       // same lane as admitted scientific writes. An uncertain reply retains
       // this exact report identity; it does not become a fresh random effect.
       const id = operationId(current.executionId, JSON.stringify({ kind: 'report_execution', state,
         native_custody_id: current.nativeCustodyId, participant_revision: participant.revision, participant_digest: participant.payload_digest }))
-      const value = await this.retainedOrganizationOperation({ operation_id: id, operation: 'report_execution', input: {
-        participant_id: current.participantId, execution_id: current.executionId, native_thread_id: text(current.nativeThreadId, 'reported execution'), execution_state: state,
-      } })
+      let value: JsonObject
+      try {
+        value = await this.retainedOrganizationOperation({ operation_id: id, operation: 'report_execution', input: {
+          participant_id: current.participantId, execution_id: current.executionId, native_thread_id: text(current.nativeThreadId, 'reported execution'), execution_state: state,
+        } })
+      } catch (error) {
+        if (state !== 'running' || !organizationReadBusy(error, 'original_operation')) throw error
+        // The native activation was confirmed. Only the report's read of its
+        // original outcome was busy. Release the lane; the scheduler will
+        // reconcile this report against the then-current custody and revision.
+        if (!this.deferredRunningReports.has(current.executionId)) process.stderr.write(`${JSON.stringify({
+          subsystem: 'participant_running_report', status: 'waiting_for_store', execution_id: current.executionId,
+          operation_id: id, ...this.describeFailure(error),
+        })}\n`)
+        this.deferredRunningReports.add(current.executionId)
+        return
+      }
       this.applyChanges(value)
+      this.deferredRunningReports.delete(current.executionId)
     })
   }
 
@@ -2665,6 +2735,7 @@ export class ParticipantMissionHost {
 
   private async reconcileExecution(execution: ParticipantExecutionRecord,
     parkedThisPass?: ReadonlyMap<ParticipantNativeExecution, string>): Promise<void> {
+    if (execution.phase !== 'running') this.deferredRunningReports.delete(execution.executionId)
     if (execution.phase === 'dispatch_prepared') {
       if (this.requireControl().blocked()) return
       await this.requireControl().admit(() => this.reconcileDispatch(execution))
@@ -2760,6 +2831,8 @@ export class ParticipantMissionHost {
         && (execution.lastNativeState?.control as JsonObject | undefined)?.held === true) {
       await this.releaseHeldCompletion(execution, boundary)
     }
+    if (this.deferredRunningReports.has(execution.executionId) && execution.phase === 'running'
+        && !this.starts.has(execution.executionId)) await this.reportExecution(execution, 'running')
   }
 
   async readStatus(): Promise<JsonObject> {
@@ -2827,7 +2900,7 @@ export class ParticipantMissionHost {
             mission = await this.bridge.readOrganization({ mode: 'mission_execution',
               ...(proofProgressKey === null ? {} : { known_proof_progress: proofProgressKey }) })
           } catch (error) {
-            if (!missionExecutionReadBusy(error)) throw error
+            if (!organizationReadBusy(error, 'mission_execution')) throw error
             if (++busyPolls === 1) process.stderr.write(`${JSON.stringify({
               subsystem: 'participant_mission_poll', status: 'waiting_for_store', ...this.describeFailure(error),
             })}\n`)

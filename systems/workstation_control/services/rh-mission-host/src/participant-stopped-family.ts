@@ -60,7 +60,7 @@ function closure(execution: ParticipantExecutionRecord, member: JsonObject, cust
 
 // Waiting at a held admission boundary is resumable. A registered tool or an
 // actively running inference, command, or owner operation cannot be closed here.
-export function unstartedPeerFamily(execution: ParticipantExecutionRecord, row: JsonObject, before: JsonObject, after: JsonObject, pauseId: string, roleGeneral = false):
+export function unstartedPeerFamily(execution: ParticipantExecutionRecord, row: JsonObject, before: JsonObject, after: JsonObject, pauseId: string, roleGeneral = false, failedScheduler = false):
   { closed: ParticipantClosedNativeCustody; helpers: ParticipantClosedNativeCustody[]; proof: JsonObject } {
   const last = object(row.lastNativeState), native = object(last.participant ?? last)
   const parked = roleGeneral ? last.state === 'parked' : execution.role === 'role1'
@@ -76,10 +76,13 @@ export function unstartedPeerFamily(execution: ParticipantExecutionRecord, row: 
   const pre = time(before.observed_at), post = time(closeTime), persistedTime = time(object(persisted.participant ?? persisted).observedAt)
   requireFact(time(native.observedAt) <= pre && time(native.observedAt) <= persistedTime && persistedTime <= post
     && pre <= post && empty(after.processes), 'observation_time_invalid')
+  const completedGoal = failedScheduler && native.mode === 'goal' && native.goalStatus === 'complete' && native.activeTurnId === null
+    && object(native.threadStatus).type === 'idle' && object(native.latestTurn).status === 'completed'
+    && root.waitingInference === 0 && root.blockedTools === 0 && root.familyWaitingInference === 0
   if (parked) {
     const calculations = object(last.calculations), outputs = object(last.nativeOutputs)
     requireFact(['suspended','suspending'].includes(execution.phase) && ['suspended','suspending'].includes(String(row.phase))
-      && native.mode === execution.request.mode && (native.mode === 'goal' ? native.goalStatus === 'paused'
+      && native.mode === execution.request.mode && (native.mode === 'goal' ? (native.goalStatus === 'paused' || (failedScheduler && completedGoal))
         : roleGeneral && native.mode === 'turn' && native.goalStatus === null && native.latestTurn !== null && native.latestTurn !== undefined)
       && last.state === 'parked'
       && last.pause_operation_id === pauseId && calculations.status === 'ready' && empty(calculations.unregistered_pending_commands)
@@ -88,7 +91,8 @@ export function unstartedPeerFamily(execution: ParticipantExecutionRecord, row: 
   } else {
     const terminal = execution.request.mode === 'turn' ? execution.assignmentId && native.goalStatus === null && object(native.latestTurn).status === 'completed'
       : roleGeneral && execution.request.mode === 'goal' && native.goalStatus === 'complete'
-    requireFact(execution.phase === 'completed' && row.phase === 'completed' && native.mode === execution.request.mode && terminal
+    const terminalPhase = (phase: unknown) => phase === 'completed' || (failedScheduler && phase === 'suspending')
+    requireFact(terminalPhase(execution.phase) && terminalPhase(row.phase) && native.mode === execution.request.mode && terminal
       && !last.participant && native.activeTurnId === null && object(native.threadStatus).type === 'idle', 'completed_assignment_unestablished')
   }
   requireFact(native.lifecycle === 'suspended' && root.helpersCoverage === 'current_family_incarnation' && natural(root.helperGeneration)
@@ -110,7 +114,9 @@ export function unstartedPeerFamily(execution: ParticipantExecutionRecord, row: 
         && text(member.retirementOperationId) && member.finalCommandSequence === result.finalCommandSequence
         && same({...old,closedAt:closeTime},result), 'retired_helper_original_changed')
     } else {
-      requireFact(parked && member.closed === false && !old && actual.lifecycle === 'parking'
+      const finishedUnderHold = failedScheduler && actual.activeTurnId === null && object(actual.threadStatus).type === 'idle'
+        && object(actual.latestTurn).status === 'completed' && control.waitingInference === 0 && control.blockedTools === 0
+      requireFact((parked || finishedUnderHold) && member.closed === false && !old && actual.lifecycle === 'parking'
         && control.helpersCoverage === root.helpersCoverage && control.helperGeneration === root.helperGeneration
         && same(control.helperMembers,root.helperMembers) && ['familyAdmittedTools','familyActiveInference','familyActiveOwnerOperations','familyWaitingInference'].every(key => control[key] === root[key]), 'open_helper_not_held')
       helpers.push(result); expectedFiles.add(id)

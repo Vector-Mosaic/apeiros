@@ -77,3 +77,39 @@ test('parked current investigation and bounded review maintain the original held
   f.native.control.activeOwnerOperations=1
   assert.throws(recover,/member_work_unresolved/)
 })
+
+
+test('failed-scheduler stop preserves genuinely completed Goals during parking and exact finished flat turns', async t => {
+  const goal = await fixture(t,true)
+  goal.execution.phase='suspending'; goal.row.phase='suspending'
+  Object.assign(goal.native,{goalStatus:'complete',activeTurnId:null,threadStatus:{type:'idle'},latestTurn:{id:'turn',status:'completed'}})
+  goal.native.control.waitingInference=0; goal.native.control.familyWaitingInference=0
+  goal.native.internalHelpers[0]!.control.familyWaitingInference=0
+  const recover = () => unstartedPeerFamily(goal.execution,goal.row,goal.before,goal.after,'pause',true,true)
+  assert.equal(recover().helpers[0]?.nativeThreadId,'helper')
+  assert.throws(goal.run,/original_pause_incomplete/)
+  goal.native.latestTurn.status='inProgress'
+  assert.throws(recover,/original_pause_incomplete/)
+  const turn=await fixture(t,false)
+  turn.execution.phase='suspending'; turn.row.phase='suspending'
+  const recoverTurn = () => unstartedPeerFamily(turn.execution,turn.row,turn.before,turn.after,'pause',true,true)
+  assert.equal(recoverTurn().proof.basis,'completed_scientific_turn')
+  assert.throws(turn.run,/completed_assignment/)
+  turn.native.control.held=false
+  assert.throws(recoverTurn,/work_unresolved/)
+})
+
+
+test('terminal original review may retain held completed helpers before their open Sessions close', async t => {
+  const f=await fixture(t,true)
+  f.execution.phase='suspending'; f.row.phase='completed'; f.execution.role='admission_reviewer'; f.row.role=f.execution.role
+  f.execution.assignmentId='review'; f.row.assignmentId=f.execution.assignmentId
+  Object.assign(f.execution.request,{mode:'turn'}); f.row.requestBindingMetadata=participantRequestBindingMetadata(f.execution.request)
+  Object.assign(f.native,{mode:'turn',goalStatus:null,activeTurnId:null,threadStatus:{type:'idle'},latestTurn:{id:'turn',status:'completed'}})
+  f.native.control.waitingInference=0; f.native.control.familyWaitingInference=0
+  const helper=f.native.internalHelpers[0]!; helper.control.familyWaitingInference=0
+  f.execution.lastNativeState=f.native; f.row.lastNativeState=f.native
+  const recover=()=>unstartedPeerFamily(f.execution,f.row,f.before,f.after,'pause',true,true)
+  assert.equal(recover().helpers[0]?.nativeThreadId,'helper')
+  helper.latestTurn.status='inProgress'; assert.throws(recover,/open_helper_not_held/)
+})
