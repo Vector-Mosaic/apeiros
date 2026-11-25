@@ -484,10 +484,14 @@ fn apply_planned(
     cut: u64,
     pending: plan::Plan,
 ) -> Result<()> {
+    // seal authenticates and extends both append-only dictionaries. Their
+    // incoming bounds identify keys that cannot occur anywhere at cut-1.
+    let prior_next_term = state.next_term;
+    let prior_next_owner = state.compact.owners.next_id;
     let prepared = pending.seal(view, state)?;
     let mut cursor = prepared.cursor()?;
     if let Some(mut history)=state.posting_segments.take(){
-        let changed=segment::write(view,state,&mut history,cut,cursor);
+        let changed=segment::write(view,state,&mut history,cut,cursor,prior_next_term,prior_next_owner);
         state.posting_segments=Some(history);
         changed?;
         return prepared.close();

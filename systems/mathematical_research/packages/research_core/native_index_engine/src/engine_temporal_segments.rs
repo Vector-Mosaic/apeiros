@@ -173,6 +173,8 @@ pub(super) fn write(
     history: &mut PostingHistory,
     cut: u64,
     mut cursor: plan::DeltaCursor,
+    prior_next_term: u64,
+    prior_next_owner: u64,
 ) -> Result<()> {
     let previous = state.tree.latest_cut;
     if cut
@@ -210,16 +212,24 @@ pub(super) fn write(
                 return Err("temporal term/value types or custody differ".into());
             }
         }
-        let actual = match seen.selection(io, &k, previous)? {
-            Some(stored) => stored
-                .map(|v| row(c.term, &c.owner, &v).map(|r| r.value))
-                .transpose()?,
-            None if c.term >= history.base_next_term || owner_id.0 >= history.base_next_owner => {
-                None
+        let actual = if c.term >= prior_next_term || owner_id.0 >= prior_next_owner {
+            // Each predecessor posting needed both of its dictionary IDs.
+            // An ID allocated by this very plan proves predecessor absence
+            // across both the mutable segments and the sealed base.
+            io.view.count("temporal_predecessor_absent_new_identity", 1);
+            None
+        } else {
+            match seen.selection(io, &k, previous)? {
+                Some(stored) => stored
+                    .map(|v| row(c.term, &c.owner, &v).map(|r| r.value))
+                    .transpose()?,
+                None if c.term >= history.base_next_term || owner_id.0 >= history.base_next_owner => {
+                    None
+                }
+                None => temporal::get_at(io, tree, base_cut, c.term, &c.owner)?
+                    .0
+                    .map(|r| r.value),
             }
-            None => temporal::get_at(io, tree, base_cut, c.term, &c.owner)?
-                .0
-                .map(|r| r.value),
         };
         if actual != c.expected || c.expected == c.new {
             return Err("temporal posting preimage mismatch or ineffective duplicate".into());
