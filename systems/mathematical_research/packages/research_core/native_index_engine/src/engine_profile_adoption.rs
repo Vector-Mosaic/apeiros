@@ -178,7 +178,7 @@ impl State {
             .map_err(|_| "native profile adoption has a different closed shape")?;
         let step = binding.step()?;
         let (from_profile, to_profile) = step.profiles(self);
-        let (source, _) = Self::committed(db, from_profile)?;
+        let (source, _) = Self::committed(db, &binding.previous_index_descriptor)?;
         self.check_adoption_profiles(&source)?;
         binding.check_source(&source, to_profile, from_profile)?;
         let target_profile = to_profile.to_owned();

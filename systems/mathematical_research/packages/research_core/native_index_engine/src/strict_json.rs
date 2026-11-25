@@ -5,7 +5,7 @@
 //! Ordinary objects are never sent through serde's private number-marker path.
 use serde_json::{Map, Value};
 
-const MAX_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CONTAINER_DEPTH: usize = 128;
 
 struct Parser<'a> {

@@ -106,12 +106,18 @@ impl Manifest {
         Self { profile, generation: 1, next_page: 1, roots: ROLES.into_iter().map(|s| (s.into(), None)).collect(), temporal:None, ordinary_posting_segments:None, profile_adoption:None, posting_segment_profile_adoption:None }
     }
     fn descriptor(&self) -> Result<Descriptor> {
-        Ok(Descriptor { contract_version: 1, prototype: TAG.into(), projection_profile_digest: self.profile.clone(),
-            generation: self.generation, root_digest: model::digest(&encode(self)?) })
+        Ok(self.descriptor_for(&encode(self)?))
+    }
+    fn descriptor_for(&self, encoded: &[u8]) -> Descriptor {
+        Descriptor { contract_version: 1, prototype: TAG.into(), projection_profile_digest: self.profile.clone(),
+            generation: self.generation, root_digest: model::digest(encoded) }
     }
     fn check(&self, descriptor: &Descriptor, profile: &str) -> Result<()> {
+        self.check_encoded(descriptor, profile, &encode(self)?)
+    }
+    fn check_encoded(&self, descriptor: &Descriptor, profile: &str, encoded: &[u8]) -> Result<()> {
         if self.profile != profile || self.roots.keys().map(String::as_str).collect::<BTreeSet<_>>() != ROLES.into_iter().collect()
-            || self.descriptor()? != *descriptor { return Err("native descriptor/manifest/profile mismatch".into()); }
+            || self.descriptor_for(encoded) != *descriptor { return Err("native descriptor/manifest/profile mismatch".into()); }
         for root in self.roots.values().flatten() { pages::validate_root(root)?; }
         if let Some(temporal)=&self.temporal { temporal.check()?; }
         match (self.ordinary_posting_segments.as_ref(),self.temporal.as_ref().and_then(|t|t.posting_segments.as_ref())){
@@ -315,12 +321,29 @@ impl State {
         }
         Ok(())
     }
-    fn committed(db: Db, profile: &str) -> Result<(Manifest, u64)> {
+    fn committed_manifest(bytes: &[u8], expected: &Descriptor) -> Result<Manifest> {
+        if bytes.len() > crate::strict_json::MAX_DOCUMENT_BYTES {
+            return Err("JSON document exceeds 64 MiB".into());
+        }
+        // The Store writes this closed type canonically. Equality with its exact
+        // serialization proves the input cannot contain a duplicate decoded key,
+        // an alternate number spelling, or an ignored field. Older valid JSON
+        // spellings retain the original strict decoding and descriptor rules.
+        if let Ok(manifest) = serde_json::from_slice::<Manifest>(bytes) {
+            if encode(&manifest)? == bytes {
+                manifest.check_encoded(expected, &expected.projection_profile_digest, bytes)?;
+                return Ok(manifest);
+            }
+        }
+        let manifest: Manifest = decode(bytes)?;
+        manifest.check(expected, &expected.projection_profile_digest)?;
+        Ok(manifest)
+    }
+    fn committed(db: Db, expected: &Descriptor) -> Result<(Manifest, u64)> {
         let mut q = db.prepare("SELECT manifest,next_page FROM rhx_index_meta WHERE singleton=1", &[])?;
         if !q.step()? { return Err("native index manifest is absent".into()); }
-        let manifest: Manifest = decode(&q.blob(0)?)?;
+        let manifest = Self::committed_manifest(&q.blob(0)?, expected)?;
         let next = q.integer(1)?;
-        manifest.check(&manifest.descriptor()?, profile)?;
         if next == 0 || next != manifest.next_page { return Err("native page allocator differs from its authenticated manifest".into()); }
         Ok((manifest, next))
     }
@@ -343,8 +366,7 @@ impl State {
         if check.step()? { return Err("unreconciled native stage requires outer rollback".into()); }
         drop(check);
         let (manifest, next_page) = if let Some(ref expected) = base {
-            let (mut manifest, next) = Self::committed(db, profile)?;
-            manifest.check(expected, profile)?;
+            let (mut manifest, next) = Self::committed(db, expected)?;
             self.check_adoption_profiles(&manifest)?;
             manifest.generation = manifest.generation.checked_add(1).ok_or("native generation overflow")?;
             (manifest, next)
@@ -427,8 +449,7 @@ impl State {
         if previous != stage.base || successor != stage.manifest.descriptor()? { return Err("late finalization changed its exact predecessor/successor".into()); }
         if let Some(ref base) = stage.base {
             self.page_format_for_profile(&base.projection_profile_digest)?;
-            let (committed, _) = Self::committed(db, &base.projection_profile_digest)?;
-            committed.check(base, &base.projection_profile_digest)?;
+            let (committed, _) = Self::committed(db, base)?;
             self.check_adoption_profiles(&committed)?;
         }
         self.check_adoption_profiles(&stage.manifest)?;
@@ -1535,7 +1556,7 @@ impl State {
             }
             (stage.manifest.clone(),stage.next_page,true)
         }else{
-            let(manifest,next)=Self::committed(db,&descriptor.projection_profile_digest)?;manifest.check(&descriptor,&descriptor.projection_profile_digest)?;(manifest,next,false)
+            let(manifest,next)=Self::committed(db,&descriptor)?;(manifest,next,false)
         };
         self.check_adoption_profiles(&manifest)?;
         let op=request.get("op").and_then(Value::as_str).ok_or("read operation missing")?;
@@ -1750,4 +1771,30 @@ fn validate_directory(parts:&[Value],lexical:bool)->Result<()> {
         if !kinds.contains(&s[5]){return Err("source family is outside native projection variant".into());}
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn committed_manifest_accepts_all_original_spellings_and_rejects_false_authority() {
+    let m = Manifest::empty("manifest-profile".into());
+    let descriptor = m.descriptor().unwrap();
+    let encoded = encode(&m).unwrap();
+    let variants = [
+        encoded.clone(),
+        serde_json::to_vec_pretty(&m).unwrap(),
+        String::from_utf8(encoded.clone()).unwrap().replacen("manifest-profile", "manifest-\\u0070rofile", 1).into_bytes(),
+    ];
+    for bytes in variants {
+        let mid = State::committed_manifest(&bytes, &descriptor).unwrap();
+        assert_eq!(encode(&mid).unwrap(), encoded);
+    }
+    let raw = String::from_utf8(encoded).unwrap();
+    let repeated = raw.replacen("\"roots\":{", "\"roots\":{\"current\":null,", 1);
+    assert!(State::committed_manifest(repeated.as_bytes(), &descriptor).unwrap_err().contains("duplicate key"));
+    let repeated = raw.replacen("\"roots\":{", "\"roots\":{\"curr\\u0065nt\":null,", 1);
+    assert!(State::committed_manifest(repeated.as_bytes(), &descriptor).unwrap_err().contains("duplicate key"));
+    let mut forged = descriptor.clone();
+    forged.root_digest = model::digest(repeated.as_bytes());
+    assert!(State::committed_manifest(repeated.as_bytes(), &forged).is_err());
+    assert!(State::committed_manifest(raw.as_bytes(), &forged).is_err());
 }

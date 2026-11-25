@@ -127,7 +127,7 @@ pub(super) fn normalize(db: Db, profile: &str, page_format: pages::PageFormat, v
     if has_control && db.prepare("SELECT 1 FROM temp.rhx_stage_control LIMIT 1", &[])?.step()? {
         return Err(fail("ordinary stage control is still active"));
     }
-    let (original, next_page) = State::committed(db, profile)?;
+    let (original, next_page) = State::committed(db, &request.origin_descriptor)?;
     let mut io = Readback { db, page_format, reads: 0 };
     let (next, structure) = successor(&mut io, &original, profile, &request)?;
     let original_bytes = encode(&original)?;
