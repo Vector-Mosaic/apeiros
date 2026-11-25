@@ -251,7 +251,7 @@ function assertMessage(value: ParticipantCommunication, id: string): void {
       ...(value.held_author === undefined ? {} : { held_author: value.held_author }) }) !== value.body_digest) {
     throw new Error('participant_communication_custody_invalid')
   }
-  const stoppedCall = 'owner' in value.author && value.author.owner === STOPPED_CALL_OWNER
+  const stoppedCall = 'owner' in value.author && (value.author.owner === STOPPED_CALL_OWNER || endedRootSubmission(value))
   if (stoppedCall !== (value.held_author !== undefined)) throw new Error('participant_communication_custody_invalid')
   if (value.held_author !== undefined) {
     const recipient = exactRecipient(value.held_author)
@@ -290,6 +290,11 @@ export function participantEffectiveInputOutcome(delivery: ParticipantCommunicat
 const OPERATOR = 'mission_operator'
 const PROOF_OWNER = 'mission_proof_attention'
 const STOPPED_CALL_OWNER = 'participant_stopped_scientific_call'
+const COMPLETED_TURN_OWNER = 'participant_completed_turn_scientific_call'
+
+function endedRootSubmission(message: ParticipantCommunication): boolean {
+  return 'owner' in message.author && message.author.owner === COMPLETED_TURN_OWNER
+}
 
 function exactRecipient(value: ParticipantCaller): ParticipantCaller {
   const caller = record(value)
@@ -428,13 +433,15 @@ export class ParticipantCommunications {
     const carry = handling?.carry_forward !== false && (handling?.carry_forward === true || message.attention === 'next_input')
     const latest = message.deliveries.at(-1)
     if (message.held_author) {
-      // Ordinary organizational mail opportunities never present a stopped call.
+      const pending = !latest || participantEffectiveInputOutcome(latest).state !== 'accepted'
+      const completedTurn = endedRootSubmission(message)
       this.pendingByTarget.update(stoppedAuthorKey(message.held_author), message.message_id,
-        !latest || participantEffectiveInputOutcome(latest).state !== 'accepted')
+        pending)
+      if (completedTurn) this.pendingByTarget.update(`participant:${message.held_author.participantId}`, message.message_id, pending)
       // The original active queue must also be checked during park, before
       // closing its native custody. This index never schedules a presentation.
       this.uncertainByExecution.update(message.held_author.executionId, message.message_id,
-        latest?.active_helper_turn !== undefined && participantEffectiveInputOutcome(latest).state === 'uncertain')
+        !!latest && (completedTurn || latest.active_helper_turn !== undefined) && participantEffectiveInputOutcome(latest).state === 'uncertain')
       return
     }
     const uncertain = new Set(message.deliveries.filter(delivery => participantEffectiveInputOutcome(delivery).state === 'uncertain')
@@ -540,11 +547,12 @@ export class ParticipantCommunications {
   }
 
   /** Record the original refusal even while stopping; queuing and replay never invoke native input. */
-  async queueStoppedScientificCall(input: { recipient: ParticipantCaller; operationId: string; body: string; references: unknown[] }): Promise<void> {
+  async queueStoppedScientificCall(input: { recipient: ParticipantCaller; operationId: string; body: string; references: unknown[];
+    completedRootTurn?: true }): Promise<void> {
     const recipient = exactRecipient(input.recipient)
     if (!Array.isArray(input.references)) throw new Error('participant_request_invalid')
     assertStoppedCallReference(input.references)
-    await this.sendOwnerMessage({ owner: STOPPED_CALL_OWNER, operation_id: input.operationId,
+    await this.sendOwnerMessage({ owner: input.completedRootTurn ? COMPLETED_TURN_OWNER : STOPPED_CALL_OWNER, operation_id: input.operationId,
       target: { kind: 'participant', id: recipient.participantId }, held_author: recipient,
       body: input.body, references: structuredClone(input.references) }, 'normal')
   }
@@ -655,8 +663,11 @@ export class ParticipantCommunications {
   private async deliver(message: ParticipantCommunication, opportunityExecutionId?: string,
     authorOpportunity?: { author: ParticipantCaller; activeHelperTurn?: ParticipantActiveHelperTurn }): Promise<void> {
     if (!this.proofMessageCurrent(message)) return
-    if (!isDeepStrictEqual(message.held_author, authorOpportunity?.author)) return
+    const activeOriginal = !authorOpportunity && endedRootSubmission(message)
+    if (!activeOriginal && !isDeepStrictEqual(message.held_author, authorOpportunity?.author)) return
     const recipient = authorOpportunity ? { ...authorOpportunity.author, acceptsInput: true } : await this.owners.resolve(message.target)
+    if (activeOriginal && (!recipient || recipient.participantId !== message.held_author!.participantId
+      || recipient.executionId !== message.held_author!.executionId || recipient.nativeThreadId !== message.held_author!.nativeThreadId)) return
     if (opportunityExecutionId !== undefined && recipient?.executionId !== opportunityExecutionId) return
     if (!authorOpportunity && message.attention_notes.at(-1)?.carry_forward === false) return
     const prior = recipient ? message.deliveries.filter((item) => item.target.executionId === recipient.executionId).at(-1) : undefined
@@ -695,7 +706,7 @@ export class ParticipantCommunications {
       if (!authorOpportunity || outcome.state !== 'unavailable') return
     }
     const deliveryId = participantDigest({ message_id: message.message_id, execution_id: recipient.executionId })
-    const presentation = JSON.stringify(authorOpportunity ? { kind: 'stopped_scientific_call', body: message.body,
+    const presentation = JSON.stringify(message.held_author ? { kind: 'stopped_scientific_call', body: message.body,
       original_read: message.references[0] } : { kind: 'participant_communication', message_id: message.message_id,
       author: message.author, target: message.target, body: message.body, references: message.references,
       requested_attention: message.attention, prior_attention: message.attention_notes,
@@ -734,7 +745,7 @@ export class ParticipantCommunications {
       let changed = false
       for (const attempt of message.deliveries) {
         if (attempt.target.executionId !== executionId || participantEffectiveInputOutcome(attempt).state !== 'uncertain') continue
-        if (message.held_author && (!attempt.active_helper_turn || attempt !== message.deliveries.at(-1))) continue
+        if (message.held_author && (attempt !== message.deliveries.at(-1) || (!endedRootSubmission(message) && !attempt.active_helper_turn))) continue
         const result = await this.owners.reconcile(attempt.target, attempt.delivery_id,
           attempt.native_prepared === undefined ? undefined : { text: attempt.presentation!, locator: attempt.native_prepared }, attempt.active_helper_turn)
         if (result.state !== 'uncertain') { attempt.outcome = result; changed = true }

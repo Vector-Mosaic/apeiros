@@ -308,7 +308,8 @@ export type DynamicToolCallResult = {
 }
 
 export type ManagedToolParkEvent = Readonly<{
-  pauseId: string
+  /** Null only for an observed, normally completed root turn with continuing custody. */
+  pauseId: string | null
   argumentsPosition: Readonly<{ incarnation: string; sequence: number; contentKey: string }> | null
 }>
 
@@ -766,7 +767,7 @@ type ManagedParticipantRecord = {
   closedCommands: Map<string, { custodyId: string; command: ManagedParticipantCommand }>
   pendingOwnerCalls: Set<string>
   /** Shared by ordered calls admitted under this root turn before its next park. */
-  queuedRootToolTurn?: { turnId: string; plannedPauseId?: string }
+  queuedRootToolTurn?: { turnId: string; plannedPauseId?: string; completed?: true }
   inputQueue: Promise<void>
   inactive: Promise<void>
   signalInactive: () => void
@@ -3967,6 +3968,8 @@ export class CodexAppServerBoundary
         )
         if (binding.runtime.managed) this.notifyManagedInputOpportunity(binding.runtime)
       } else {
+        const queued = binding.runtime.managed?.queuedRootToolTurn
+        if (queued && queued.turnId === endedTurnId && status === 'completed') queued.completed = true
         binding.runtime.activeTurnId = null
         binding.runtime.acceptingTools = false
         this.notifyManagedInputOpportunity(binding.runtime)
@@ -4232,6 +4235,7 @@ export class CodexAppServerBoundary
           : 'dynamic tool caller is no longer active' }],
     })
     const managed = binding.runtime.managed
+    const activeLifetime = managed?.inactive
     let queuedRootTurn: ManagedParticipantRecord['queuedRootToolTurn']
     if (!cached && managed && !descendant && !independentRead && this.options.onManagedToolParkedBeforeDispatch) {
       if (managed.queuedRootToolTurn?.turnId !== call.turnId) managed.queuedRootToolTurn = { turnId: call.turnId }
@@ -4241,8 +4245,11 @@ export class CodexAppServerBoundary
       // An admitted effect can wait behind earlier effects. Never execute it
       // after its actual caller/Goal lifetime has ended in the meantime.
       if (callerEnded()) {
-        const pauseId = queuedRootTurn?.plannedPauseId
-        if (!pauseId) return inactiveResult()
+        const pauseId = queuedRootTurn?.plannedPauseId ?? null
+        const completed = queuedRootTurn?.completed && managed?.lifecycle === 'active' && managed.inactive === activeLifetime &&
+          !operationSignal.aborted && !admittedBinding.runtime.stopping &&
+          this.activeGoals.get(admittedBinding.rootThreadId) === admittedBinding.runtime
+        if (!pauseId && !completed) return inactiveResult()
         try {
           const response = await this.options.onManagedToolParkedBeforeDispatch!(call, context, {
             pauseId, argumentsPosition: observation?.argumentsPosition ?? null,
@@ -4253,8 +4260,9 @@ export class CodexAppServerBoundary
           return checked
         } catch {
           return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({
-            status: 'not_executed', dispatch_state: 'not_started', reason: 'planned_pause_before_dispatch',
-            pause_operation_id: pauseId, thread_id: call.threadId, turn_id: call.turnId,
+            status: 'not_executed', dispatch_state: 'not_started',
+            reason: pauseId ? 'planned_pause_before_dispatch' : 'root_turn_completed_before_dispatch',
+            ...(pauseId ? { pause_operation_id: pauseId } : {}), thread_id: call.threadId, turn_id: call.turnId,
             call_id: call.callId, notice_delivery: 'unconfirmed',
           }) }] }
         }

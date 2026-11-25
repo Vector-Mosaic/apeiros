@@ -73,6 +73,28 @@ test('stopped scientific calls stay private and reach only their original held n
   assert.equal(f.calls.length, 1)
 })
 
+test('a completed root turn notice survives restart and reaches only the same active author once', async t => {
+  const f = await fixture(t)
+  const recipient = { participantId: 'original', executionId: 'exact-author-execution', nativeThreadId: 'exact-author-thread' }
+  const notice = { recipient, completedRootTurn: true as const, operationId: 'original-operation', body: 'Read the original filing.',
+    references: [{ tool: 'rh_mission_page', arguments: { handle: 'original-input', offset: 0 } }] }
+  await f.instance.queueStoppedScientificCall(notice)
+  assert.equal(f.calls.length, 0)
+  const opportunity = { ...recipient, responsibilityId: null }
+  for (const replacement of [{ ...recipient, executionId: 'other-execution' }, { ...recipient, nativeThreadId: 'other-thread' }]) {
+    const wrong = new ParticipantCommunications(f.directory, { ...f.owners, resolve: async () => ({ ...replacement, acceptsInput: true }) })
+    await wrong.onParticipantInputOpportunity(opportunity)
+  }
+  assert.equal(f.calls.length, 0)
+  const restarted = new ParticipantCommunications(f.directory, f.owners)
+  await restarted.onParticipantInputOpportunity(opportunity)
+  await restarted.queueStoppedScientificCall(notice)
+  await restarted.onParticipantInputOpportunity(opportunity)
+  assert.equal(f.calls.length, 1)
+  assert.equal(f.calls[0]!.requireHeld, undefined)
+  assert.deepEqual(JSON.parse(f.calls[0]!.text), { kind: 'stopped_scientific_call', body: notice.body, original_read: notice.references[0] })
+})
+
 test('an exact held author reconciles its original uncertain append without starting a second presentation', async t => {
   const f = await fixture(t)
   const recipient = { participantId: 'p', executionId: 'execution', nativeThreadId: 'root' }

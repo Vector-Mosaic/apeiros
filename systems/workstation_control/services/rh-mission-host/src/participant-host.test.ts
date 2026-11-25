@@ -2192,6 +2192,37 @@ test('a queued scientific submission at planned park gives only its original aut
   assert.deepEqual(nativePauseIds, ['operator-maintenance', undefined, undefined])
 })
 
+test('completed root turn preserves its scientific arguments in author-only pages beyond observer retention', async t => {
+  const h = await harness()
+  t.after(h.cleanup)
+  await h.add('root', 'mission.role1', 'role1')
+  await h.host.initialize()
+  await (h.host as unknown as { startExecution(e: ParticipantExecutionRecord, recover: boolean): Promise<void> })
+    .startExecution(h.host.lookupExecution('root')!, true)
+  const context = { signal: new AbortController().signal, rootThreadId: 'thread-root', callerThreadId: 'thread-root',
+    parentThreadId: null, depth: 0, turnId: 'turn', status: 'root', grantId: null, assignmentId: null, executionId: 'root',
+    mode: 'goal' } as GoalEpochOperationContext
+  const callback = h.callbacks.get('root')!
+  const filing = { threadId: 'thread-root', turnId: 'turn', callId: 'filing', tool: 'rh_mission', namespace: null,
+    arguments: { operation: 'record_context', input: { question: 'An exact original question.' } } }
+  const completed = { pauseId: null, argumentsPosition: { incarnation: 'expired-observer', sequence: 11, contentKey: 'original' } }
+  const refused = await callback.onManagedToolParkedBeforeDispatch!(filing, context, completed)
+  const receipt = JSON.parse(refused!.contentItems[0]!.text)
+  assert.equal(receipt.reason, 'root_turn_completed_before_dispatch')
+  assert.equal(receipt.notice_delivery, 'queued_for_original_author')
+  assert.equal(receipt.dispatch_state, 'not_started')
+  assert.equal(h.semanticCalls, 0)
+  assert.equal(h.stoppedNotices[0]!.completedRootTurn, true)
+  const read = receipt.original_arguments_read
+  assert.equal(read.tool, 'rh_mission_page')
+  const page = await callback.onDynamicToolCall({ ...filing, ...read, callId: 'read-retained' }, context)
+  assert.deepEqual(JSON.parse(JSON.parse(page.contentItems[0]!.text).content), { tool: filing.tool, arguments: filing.arguments })
+  assert.equal(await callback.onManagedToolParkedBeforeDispatch!({ ...filing, arguments: { operation: 'retrieve', input: {} } }, context, completed), null)
+  assert.equal(await callback.onManagedToolParkedBeforeDispatch!({ ...filing, tool: 'rh_mission_organization',
+    arguments: { operation: 'assign_work', input: {} } }, context, completed), null)
+  assert.equal(h.stoppedNotices.length, 1)
+})
+
 test('an organically reopened helper receives its private notice on its current turn and fresh custody', async t => {
   let paused = false
   const h = await harness(undefined, undefined, () => paused)

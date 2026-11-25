@@ -1282,7 +1282,7 @@ export class ParticipantMissionHost {
     }
   }
 
-  private helperNoticeAllowed(execution: ParticipantExecutionRecord): boolean {
+  private authorNoticeAllowed(execution: ParticipantExecutionRecord): boolean {
     return !this.stopping && !this.closing && !this.requireControl().blocked()
       && !this.directionBlocks(execution) && !this.calculationRegistrationHolds.has(execution.executionId)
       && this.disposition(execution) === 'continue'
@@ -1292,7 +1292,7 @@ export class ParticipantMissionHost {
     const execution = this.lookupExecution(author.executionId)
     if (!execution || execution.participantId !== author.participantId) return false
     const helper = execution.nativeHelpers?.[author.nativeThreadId]
-    return helper?.nativeCustodyId === custodyId && !helper.closedNativeCustodies[custodyId] && this.helperNoticeAllowed(execution)
+    return helper?.nativeCustodyId === custodyId && !helper.closedNativeCustodies[custodyId] && this.authorNoticeAllowed(execution)
   }
 
   /** A helper may open a new Session on the same native thread after its parent resumed.
@@ -1301,11 +1301,11 @@ export class ParticipantMissionHost {
     const key = JSON.stringify([event.executionId, event.threadId, event.turnId])
     if (this.checkingHelperNotices.has(key)) return
     this.checkingHelperNotices.add(key)
-    void this.deliverActiveHelperNotices(event, participantId).catch(() => this.unconfirmedHelperNotice(event.executionId, event.threadId))
+    void this.deliverActiveHelperNotices(event, participantId).catch(() => this.unconfirmedAuthorNotice(event.executionId, event.threadId))
       .finally(() => this.checkingHelperNotices.delete(key))
   }
 
-  private unconfirmedHelperNotice(executionId: string, nativeThreadId: string): void {
+  private unconfirmedAuthorNotice(executionId: string, nativeThreadId: string): void {
     createLogger('rh_mission_host').error('rh_mission.stopped_submission_delivery_unconfirmed', {
       mission_id: this.config.missionId, execution_id: executionId, native_thread_id: nativeThreadId,
     })
@@ -1317,7 +1317,7 @@ export class ParticipantMissionHost {
     if (!await this.requireTools().hasPendingStoppedScientificCalls(author)) return
     const execution = this.lookupExecution(event.executionId), boundary = this.boundaries.get(event.executionId)
     if (!execution || execution.participantId !== participantId || !boundary || !execution.nativeCustodyId
-        || execution.nativeThreadId !== event.rootThreadId || event.threadId === event.rootThreadId || !this.helperNoticeAllowed(execution)) return
+        || execution.nativeThreadId !== event.rootThreadId || event.threadId === event.rootThreadId || !this.authorNoticeAllowed(execution)) return
     const family = await boundary.readManagedParticipantState(event.rootThreadId)
     if (family.freshness !== 'fresh' || family.executionId !== event.executionId || family.threadId !== event.rootThreadId
         || family.control?.custodyId !== execution.nativeCustodyId || family.control.held
@@ -1337,14 +1337,14 @@ export class ParticipantMissionHost {
   private async deliverHeldHelperNotices(family: ManagedParticipantState): Promise<void> {
     const execution = this.lookupExecution(family.executionId)
     if (!execution || execution.nativeThreadId !== family.threadId || execution.nativeCustodyId !== family.control?.custodyId
-        || !this.helperNoticeAllowed(execution)) return
+        || !this.authorNoticeAllowed(execution)) return
     for (const helper of family.internalHelpers ?? []) {
       if (helper.internalHelperClosed || helper.lifecycle === 'retired' || helper.freshness !== 'fresh' || !helper.control?.held
           || execution.nativeHelpers?.[helper.threadId]?.nativeCustodyId !== helper.control.custodyId) continue
       const author = { ...this.binding(execution), nativeThreadId: helper.threadId }
       try {
         if (await this.requireTools().hasPendingStoppedScientificCalls(author)) await this.requireTools().deliverStoppedScientificCalls(author)
-      } catch { this.unconfirmedHelperNotice(execution.executionId, helper.threadId) }
+      } catch { this.unconfirmedAuthorNotice(execution.executionId, helper.threadId) }
     }
   }
 
@@ -1673,24 +1673,27 @@ export class ParticipantMissionHost {
     return execution
   }
 
-  /** The native queue calls this only when the planned park itself closed a previously admitted root call. */
+  /** Preserve an original submission whose ordered handler never started. */
   private async parkedSubmission(executionId: string, call: DynamicToolCall, context: GoalEpochOperationContext,
     event: ManagedToolParkEvent): Promise<DynamicToolCallResult | null> {
     const execution = this.authenticated(executionId, call, context)
     const selection = stoppedSubmission(call, execution, this.missionProjection(execution.role).operationGuides)
     if (selection === null || call.threadId !== execution.nativeThreadId) return null
+    const completedRootTurn = event.pauseId === null
+    if (completedRootTurn && (!this.authorNoticeAllowed(execution) || call.tool !== 'rh_mission' ||
+        !['interpret_material', 'record_candidate', 'record_context', 'record_strategy'].includes(selection))) return null
     const recipient = this.binding(execution)
     const id = operationId(executionId, call.callId)
     const position = event.argumentsPosition
     let read: JsonObject
-    if (execution.role !== 'closeout' && position) {
+    if (!completedRootTurn && execution.role !== 'closeout' && position) {
       read = { tool: 'rh_mission_inspect', arguments: { operation: 'content', target: { kind: 'participant', id: recipient.participantId },
         execution_id: executionId, incarnation: position.incarnation, revision: position.sequence,
         content_id: createHash('sha256').update(position.contentKey).digest('hex') } }
     } else {
-      // Closeout has only private paging. Failed observer coverage also needs a readable original.
+      // A completed turn can outlive observer retention. Keep its private original on the same terms as closeout and missing observer coverage.
       const page = await this.pages.retain({ tool: call.tool, arguments: scrubObservationValue(call.arguments).value },
-        recipient, 'planned-park-input:' + id)
+        recipient, (completedRootTurn ? 'completed-turn-input:' : 'planned-park-input:') + id)
       read = { tool: 'rh_mission_page', arguments: { handle: page.handle, offset: 0 } }
     }
     const followup = selection === 'send'
@@ -1698,10 +1701,15 @@ export class ParticipantMissionHost {
       : selection === 'resolve_grant' ? 'Check the current assignment and personal grant before deciding whether this request is still needed.'
         : 'Compare with current work before deciding whether to submit again.'
     const body = `Your ${call.tool} ${selection} submission from turn ${call.turnId}, call ${call.callId}, stopped before its handler ran. Read your original arguments. ${followup}`
-    await this.requireTools().queueStoppedScientificCall({ recipient, operationId: id, body, references: [read] })
+    await this.requireTools().queueStoppedScientificCall({ recipient, operationId: id, body, references: [read],
+      ...(completedRootTurn ? { completedRootTurn: true } : {}) })
+    // The next turn can already be working by the time the old filing reaches the queue head.
+    if (completedRootTurn) void this.requireTools().inputOpportunity({ executionId, participantId: recipient.participantId, responsibilityId: null })
+      .catch(() => this.unconfirmedAuthorNotice(executionId, recipient.nativeThreadId))
     return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({
-      status: 'not_executed', dispatch_state: 'not_started', reason: 'planned_pause_before_dispatch',
-      pause_operation_id: event.pauseId, thread_id: call.threadId, turn_id: call.turnId, call_id: call.callId,
+      status: 'not_executed', dispatch_state: 'not_started',
+      reason: completedRootTurn ? 'root_turn_completed_before_dispatch' : 'planned_pause_before_dispatch',
+      ...(completedRootTurn ? {} : { pause_operation_id: event.pauseId }), thread_id: call.threadId, turn_id: call.turnId, call_id: call.callId,
       notice_delivery: 'queued_for_original_author', original_arguments_read: read,
     }) }] }
   }
