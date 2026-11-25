@@ -31,6 +31,58 @@ def _seal(path, data):
     return hashlib.sha256(raw).hexdigest()
 
 
+class ReceiverPinCheckpointTests(unittest.TestCase):
+    def test_crash_before_first_group_commit_resumes_from_legacy_cursor(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        items = [{"path": f"item-{index}"} for index in range(128)]
+        pins = {item["path"]: [1, index, 3, 4, 5] for index, item in enumerate(items)}
+
+        # Exercise the checkpoint owner itself. The complete BSD fixture below
+        # covers the Store, native hashing, manifest, grants, and activation.
+        def open_receiver():
+            receiver = object.__new__(transfer.BackupReceiver)
+            receiver.root = root
+            receiver.binding = {"operation_id": "checkpoint-test"}
+            receiver.files = items
+            receiver.restore_files = items
+            receiver._verified_pin_prefixes = {}
+            return receiver
+
+        cursor = root / "receiver-cursor.json"
+        receiver = open_receiver()
+        state = {"binding": receiver.binding, "stage_identity": [1, 2],
+                 "phase": "backup_copy", "index": 127, "file": None,
+                 "backup_pins": dict(list(pins.items())[:127]), "target_pins": {}}
+        receiver._save_state(state)
+        prior = cursor.read_bytes()
+        state.update(index=128, backup_pins=pins)
+        save = transfer._save
+
+        def fail_at_cursor(path, value):
+            if path == cursor:
+                raise InterruptedError("after pin block, before cursor rename")
+            save(path, value)
+
+        with patch.object(transfer, "_save", side_effect=fail_at_cursor), self.assertRaises(InterruptedError):
+            receiver._save_state(state)
+        self.assertEqual(cursor.read_bytes(), prior)
+        block, = root.glob("receiver-pins-*.json")
+        inode = block.stat().st_ino
+        replay = receiver._state()
+        self.assertEqual(replay["index"], 127)
+        replay.update(index=128, backup_pins=pins)
+        receiver._save_state(replay)
+        self.assertEqual(block.stat().st_ino, inode)
+        compact = loads_strict_json_object(cursor.read_bytes())
+        self.assertEqual(compact["backup_pins"], {})
+        self.assertEqual(len(compact["pin_blocks"]["backup_pins"]), 1)
+        reopened = open_receiver()._state()
+        self.assertEqual(dict(reopened["backup_pins"]), pins)
+        block.write_bytes(b"{}")
+        with self.assertRaisesRegex(recovery.RecoveryError, "receiver pin block differs"):
+            open_receiver()._state()
+
+
 @unittest.skipUnless(os.name == "posix" and os.environ.get("RH_NATIVE_INDEX_INSTALLED_TEST_LIBRARY"),
                      "requires an actual installed native staging product")
 class BSDStoppedTransferTests(unittest.TestCase):

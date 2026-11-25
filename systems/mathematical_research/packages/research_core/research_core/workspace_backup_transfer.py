@@ -18,6 +18,8 @@ restart rehashes the copied current-file prefix without recopying its bytes.
 """
 from __future__ import annotations
 
+from collections import ChainMap
+
 from contextlib import closing, contextmanager
 import hashlib
 import os
@@ -620,13 +622,62 @@ class BackupReceiver:
             "target_root": str(self.target), "target_identity": _pair(self.target, directory=True),
             "state_identity": self.root_identity, "disk_reserve_bytes": self.reserve}
         self._verification = None
+        self._verified_pin_prefixes = {}
+        self._restore_bytes = sum(item["length"] for item in self.restore_files)
+
+    _PIN_BLOCK = 128
+
+    def check_cursor_binding(self, state: Mapping[str, Any]) -> None:
+        expected = self.binding
+        if "pin_blocks" in state:
+            expected = {**expected, "receiver_pin_layout": "sha256-blocks.v1"}
+        if state["binding"] != expected:
+            _fail("receiver cursor belongs to another physical operation")
+
+    def _pin_series(self, state):
+        backup_count = state["index"] if state["phase"] == "backup_copy" else len(self.files)
+        target_count = state["index"] if state["phase"] == "restore_copy" else 0
+        return (("backup_pins", self.files, backup_count), ("target_pins", self.restore_files, target_count))
+
+    def _unpack_pins(self, state):
+        blocks = state["pin_blocks"]
+        if (state["phase"] not in {"backup_copy", "restore_copy"}
+                or not isinstance(blocks, dict) or set(blocks) != {"backup_pins", "target_pins"}):
+            _fail("invalid receiver pin block descriptor")
+        for name, items, count in self._pin_series(state):
+            refs = blocks[name]
+            tail = state[name]
+            if (type(count) is not int or not 0 <= count <= len(items)
+                    or not isinstance(refs, list) or len(refs) != count // self._PIN_BLOCK
+                    or not isinstance(tail, dict)
+                    or set(tail) != {i["path"] for i in items[len(refs)*self._PIN_BLOCK:count]}):
+                _fail("receiver pin blocks differ from completed inventory prefix")
+            previous, prefix = self._verified_pin_prefixes.get(name, ([], {}))
+            if refs != previous:
+                prefix = {}
+                for index, digest in enumerate(refs):
+                    if (not isinstance(digest, str) or len(digest) != 64
+                            or any(ch not in "0123456789abcdef" for ch in digest)):
+                        _fail("invalid receiver pin block digest")
+                    block = _small(self.root / ("receiver-pins-" + digest + ".json"))
+                    start = index * self._PIN_BLOCK
+                    if (_sha(block) != digest
+                            or set(block) != {i["path"] for i in items[start:start + self._PIN_BLOCK]}):
+                        _fail("receiver pin block differs from its digest or declared extent")
+                    prefix.update(block)
+                self._verified_pin_prefixes[name] = (refs, prefix)
+            state[name] = ChainMap(tail, prefix)
+        state["binding"] = self.binding
 
     def _state(self) -> dict[str, Any]:
         path = self.root / "receiver-cursor.json"
         if path.exists():
             state = _small(path)
-            if state["binding"] != self.binding:
-                _fail("receiver cursor belongs to another physical operation")
+            self.check_cursor_binding(state)
+            if "pin_blocks" in state:
+                self._unpack_pins(state)
+            else:
+                self._verified_pin_prefixes.clear()
         else:
             if self.final.exists() or self.stage.exists() or any(self.target.iterdir()):
                 _fail("new receiver requires empty target and absent backup stage")
@@ -651,7 +702,51 @@ class BackupReceiver:
         return state
 
     def _save_state(self, state: dict[str, Any]) -> None:
-        _save(self.root / "receiver-cursor.json", state)
+        path = self.root / "receiver-cursor.json"
+        if state["phase"] not in {"backup_copy", "restore_copy"}:
+            # The unchanged sealing and publication code uses the complete
+            # pin maps, and its terminal cursor is also readable by older tools.
+            state.pop("pin_blocks", None)
+            for name in ("backup_pins", "target_pins"):
+                if isinstance(state[name], ChainMap):
+                    state[name] = dict(state[name])
+            _save(path, state)
+            return
+        series = self._pin_series(state)
+        if "pin_blocks" not in state and all(count < self._PIN_BLOCK for _, _, count in series):
+            _save(path, state)
+            return
+        # Persist each completed group exactly once. The cursor rename commits
+        # its digest only after the block is durable. An orphan after a crash
+        # can be reused only if its bytes exactly match the rederived group.
+        old = state.get("pin_blocks", {})
+        blocks = {}
+        output = {**state, "binding": {**self.binding, "receiver_pin_layout": "sha256-blocks.v1"}}
+        for name, items, count in series:
+            pins = state[name]
+            refs = list(old.get(name, []))
+            if name not in old and len(pins) != count:
+                _fail("legacy receiver pins differ from completed inventory prefix")
+            previous, prefix = self._verified_pin_prefixes.get(name, ([], {}))
+            if previous != refs:
+                _fail("receiver pin prefix differs from validated state")
+            for group in range(len(refs), count // self._PIN_BLOCK):
+                start = group * self._PIN_BLOCK
+                block = {i["path"]: pins[i["path"]] for i in items[start:start + self._PIN_BLOCK]}
+                digest = _sha(block)
+                block_path = self.root / ("receiver-pins-" + digest + ".json")
+                if block_path.exists():
+                    if _small(block_path) != block:
+                        _fail("existing receiver pin block differs")
+                else:
+                    _save(block_path, block)
+                refs.append(digest)
+                prefix.update(block)
+            blocks[name] = refs
+            self._verified_pin_prefixes[name] = (refs, prefix)
+            output[name] = {i["path"]: pins[i["path"]] for i in items[len(refs)*self._PIN_BLOCK:count]}
+        state["pin_blocks"] = blocks
+        _save(path, {**output, "pin_blocks": blocks})
 
     def _check_pins(self, root: Path, pins: Mapping[str, Any]) -> None:
         for relative, pin in pins.items():
@@ -661,9 +756,9 @@ class BackupReceiver:
     def _progress(self, state: Mapping[str, Any]) -> dict[str, Any]:
         return {"phase": state["phase"], "completed_bytes": state["completed_bytes"], "total_bytes": self.total,
             "copy_maximum_repeated_bytes": MAX_CHUNK,
-            "final_verification_payload_bytes": sum(item["length"] for item in self.restore_files),
+            "final_verification_payload_bytes": self._restore_bytes,
             "final_verification_maximum_repeated_bytes": max(
-                2 * sum(item["length"] for item in self.restore_files), self.total),
+                2 * self._restore_bytes, self.total),
             "backup_manifest_sha256": state["manifest"]["manifest_sha256"] if state["manifest"] else None,
             **(self._verification or {})}
 
