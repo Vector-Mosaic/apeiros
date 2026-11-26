@@ -35,6 +35,8 @@ determine the mix. Changing the research subject carries forward these methods.
 An earlier project's Strategy, unfinished assignments and proof obligations
 belong to that earlier project. [Investigative autonomy](../../../../docs/systems/mathematical_research/Mission_Organization/Authority_And_Investigative_Autonomy.md#purpose-guides-research-without-fixing-an-itinerary) · [Delegating sustained work](../../../../docs/systems/mathematical_research/Mission_Organization/Sustained_Attention.md#delegation-that-preserves-depth-and-wider-command)
 
+When developing new research directions, Role1 can ask, “As the curve varies, what could force the two ranks to agree, and where could that reasoning break down? Would a stronger statement or a broader setting make the connection easier to see or test for elliptic curves over the rationals?”
+
 For a first Strategy, pick a mathematical question whose answer could change
 what you try. For example, a proposed descent for a family might bound its
 algebraic ranks by two. Which curves satisfy the local conditions? How could
