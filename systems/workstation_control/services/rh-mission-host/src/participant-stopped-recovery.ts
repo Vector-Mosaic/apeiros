@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 import type { ManagedParticipantCommand } from '../../../packages/codex-thread-core/dist/index.js'
+import { missionPermissionProfileId, RELEASE_CODEX_CLI_RELATIVE_PATH } from './config.js'
 import { ParticipantCommunications, participantDigest, type ParticipantCommunicationOwners } from './participant-communications.js'
 import { readStoppedParticipantControl } from './participant-control.js'
 import { ParticipantDirectionCustody } from './participant-directions.js'
@@ -10,7 +11,10 @@ import { checkFailedScheduler } from './participant-stopped-directions.js'
 import { ParticipantCalculations } from './participant-calculations.js'
 import { heldFamilyAtReboot, verifyRebootWitness, verifyCurrentReboot } from './participant-stopped-reboot.js'
 import { verifyClosedRetiredPreflight } from './participant-stopped-former.js'
-import { failedCommandFamily, readFailedCommandOriginal, type FailedCommandFamily, unstartedPeerFamily, verifyPeerNativeFiles } from './participant-stopped-family.js'
+import { containedHelperCommandFamily, failedCommandFamily, readContainedHelperCommandOriginal, readFailedCommandOriginal,
+  type ContainedHelperCommand, type FailedCommandFamily, unstartedPeerFamily, verifyPeerNativeFiles } from './participant-stopped-family.js'
+import { requireCurrentStoppedCommandScope, verifyStoppedCommandScope } from './participant-stopped-physical-closure.js'
+import { identifyStoppedAuxiliaryReaders } from './participant-stopped-readers.js'
 import { participantInstructionSourceRoot, rebindParticipantInstructions } from './participant-instructions.js'
 import { ParticipantNativeOutputCustody } from './participant-native-output.js'
 import { ParticipantOperationCustody, ParticipantResultCustody } from './participant-results.js'
@@ -36,11 +40,13 @@ export interface StoppedParticipantRecoveryRequest {
   unstarted_turn?: { execution_id: string; native_pid: number; start_request_sequence: number; start_response_sequence: number }
   /** A held family with a failed command proven to have created no process. */
   failed_command_family?: FailedCommandFamily
+  /** The original supervisor could not establish settlement. Separate service closure settles its physical scope later. */
+  contained_helper_command?: ContainedHelperCommand
   /** Former executives whose failed preflight never opened their already-closed original Session. */
   closed_retired_preflights?: { execution_ids: string[]; organization: Evidence; failed_scheduler?: Evidence }
   rebooted_parked?: { shutdown: Evidence; kernel: Evidence }
   original_pause: { operation_id: string; revision: number; state_sha256: string; operation_sha256: string }
-  evidence: { status: Evidence; processes_before: Evidence; processes_after: Evidence; observations: Evidence }
+  evidence: { status: Evidence; processes_before: Evidence; processes_after: Evidence; observations: Evidence; service_scope?: Evidence }
   input_reconciliations: Array<{ executionId: string; messageId: string; deliveryId: string; attemptIndex: number;
     expectedAttemptSha256: string; presentationSha256: string; rejection: Rejection }>
   collection_reconciliations: Array<{ executionId: string; collectionKey: string; expectedHead: ParticipantCodeModeCollection;
@@ -48,7 +54,7 @@ export interface StoppedParticipantRecoveryRequest {
 }
 // Reboot evidence is disjoint from before/after process-FD inventories.
 export type RebootedParkedRecoveryRequest = Omit<StoppedParticipantRecoveryRequest,
-  'evidence' | 'rebooted_parked' | 'failed_command_family' | 'held_rebind' | 'closed_retired_preflights' | 'unstarted_turn'> & {
+  'evidence' | 'rebooted_parked' | 'failed_command_family' | 'contained_helper_command' | 'held_rebind' | 'closed_retired_preflights' | 'unstarted_turn'> & {
     rebooted_parked: { shutdown: Evidence; kernel: Evidence }
   }
 const hash = (value: string | Buffer): string => createHash('sha256').update(value).digest('hex')
@@ -86,18 +92,24 @@ function parseRequest(value: unknown): StoppedParticipantRecoveryRequest {
   if (!Number.isSafeInteger(pause.revision) || (pause.revision as number) < 0) throw new Error('stopped_recovery_revision_invalid')
   if (request.rebooted_parked !== undefined) {
     const reboot = obj(request.rebooted_parked)
-    if (['evidence','failed_command_family','unstarted_turn','closed_retired_preflights','held_rebind'].some(k => request[k] !== undefined)
+    if (['evidence','failed_command_family','contained_helper_command','unstarted_turn','closed_retired_preflights','held_rebind'].some(k => request[k] !== undefined)
         || list(request.input_reconciliations).length || list(request.collection_reconciliations).length
         || !same(Object.keys(reboot).sort(), ['kernel','shutdown'])) throw new Error('stopped_recovery_reboot_request_invalid')
     evidenceRef(reboot.kernel); evidenceRef(reboot.shutdown)
   } else {
     const proof = obj(request.evidence)
     for (const name of ['status','processes_before','processes_after','observations']) evidenceRef(proof[name])
+    if ((proof.service_scope !== undefined) !== (request.contained_helper_command !== undefined)) throw new Error('stopped_recovery_service_scope_binding_invalid')
+    if (proof.service_scope !== undefined) evidenceRef(proof.service_scope)
   }
   list(request.input_reconciliations); list(request.collection_reconciliations)
-  if (request.failed_command_family !== undefined) {
-    const failure = obj(request.failed_command_family), item = obj(failure.canonical_item)
-    if (!same(Object.keys(failure).sort(), ['canonical_item','custody_id','execution_id','item_id','native_thread_id','turn_id'])
+  if (request.failed_command_family !== undefined || request.contained_helper_command !== undefined) {
+    const contained = request.contained_helper_command !== undefined
+    if (contained && request.failed_command_family !== undefined) throw new Error('stopped_recovery_conflicting_command_sources')
+    const failure = obj(contained ? request.contained_helper_command : request.failed_command_family), item = obj(failure.canonical_item)
+    const required = ['canonical_item','custody_id','execution_id','item_id','native_thread_id','turn_id']
+    if (contained) { required.push('process_id'); str(failure.process_id) }
+    if (!same(Object.keys(failure).sort(), required.sort())
         || !same(Object.keys(item).sort(), ['end_byte','path','sha256','start_byte'])
         || request.held_rebind !== undefined || request.unstarted_turn !== undefined || request.closed_retired_preflights !== undefined
         || str(failure.execution_id) !== request.anchor_execution_id || !path.isAbsolute(str(item.path))
@@ -212,7 +224,7 @@ function previouslyClosed(execution: ParticipantExecutionRecord, includeCertifie
   return true
 }
 
-async function containmentProof(request: StoppedParticipantRecoveryRequest, executions: ParticipantExecutionRecord[]) {
+async function containmentProof(request: StoppedParticipantRecoveryRequest, executions: ParticipantExecutionRecord[], host?: JsonObject) {
   const before = await evidence(request.evidence.processes_before), after = await evidence(request.evidence.processes_after)
   const preUnit = obj(before.unit), postUnit = obj(after.unit)
   const processes = list(before.processes).map(value => obj(value))
@@ -233,9 +245,33 @@ async function containmentProof(request: StoppedParticipantRecoveryRequest, exec
     if (remaining.trim()) throw new Error('stopped_recovery_cgroup_not_empty')
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
   const canonical = processes.flatMap(process => list(process.canonical_fds).map(value => ({ process, fd: obj(value) })))
-  if (request.failed_command_family) {
+  const scopeEvidence = request.contained_helper_command ? await evidence(request.evidence.service_scope) : null
+  const physicalClosure = scopeEvidence ? verifyStoppedCommandScope(before, after, scopeEvidence) : null
+  if (scopeEvidence) await requireCurrentStoppedCommandScope(scopeEvidence)
+  let readers = new Set<number>()
+  if (request.contained_helper_command && scopeEvidence) {
+    if (!host) throw new Error('stopped_recovery_verified_host_missing')
+    const declared = host.retained_readers === undefined ? [] : list(host.retained_readers)
+    if (declared.length || processes.some(p => Object.hasOwn(p, 'capacity_reader_workspace_root') || Object.hasOwn(p, 'native_control_stdio'))) {
+      const anchor = executions.find(e => e.executionId === request.anchor_execution_id)
+      const origins = canonical.filter(({ process, fd }) => process.workspace_root === anchor?.workspaceRoot
+        && fd.path === request.contained_helper_command!.canonical_item.path)
+      if (origins.length !== 1) throw new Error('stopped_recovery_original_helper_process_ambiguous')
+      const original = origins[0]!.process, executable = str(original.exe)
+      const profileId = missionPermissionProfileId(request.mission_id, request.release_sha)
+      const serviceUid = obj(scopeEvidence.before).principal_uid as number
+      if (original.ppid !== Number(preUnit.MainPID) || original.uid !== serviceUid || original.permission_profile_id !== profileId
+          || !path.isAbsolute(executable) || path.normalize(executable) !== executable
+          || !executable.endsWith('/' + request.release_sha + '/' + RELEASE_CODEX_CLI_RELATIVE_PATH)) {
+        throw new Error('stopped_recovery_original_native_runtime_unestablished')
+      }
+      readers = identifyStoppedAuxiliaryReaders(before, host, executions, { workspace_root: request.workspace_root,
+        release_sha: request.release_sha, native_executable: executable, permission_profile_id: profileId, service_uid: serviceUid })
+    }
+  }
+  if (request.failed_command_family || request.contained_helper_command) {
     const roots = new Set(executions.map(execution => execution.workspaceRoot))
-    if (processes.some(process => (process.workspace_root != null || list(process.canonical_fds).length > 0)
+    if (processes.some(process => !readers.has(process.pid as number) && (process.workspace_root != null || list(process.canonical_fds).length > 0)
         && !roots.has(String(process.workspace_root)))) throw new Error('stopped_recovery_unbound_native_process')
   }
   for (const execution of executions) {
@@ -258,9 +294,9 @@ async function containmentProof(request: StoppedParticipantRecoveryRequest, exec
       continue
     }
     if (isClosedRecoveryPeer(request, execution)) {
-      if (request.failed_command_family) {
+      if (request.failed_command_family || request.contained_helper_command) {
         const threads = new Set([execution.nativeThreadId, ...Object.keys(execution.nativeHelpers ?? {})])
-        const owners = processes.filter(process => process.workspace_root === execution.workspaceRoot)
+        const owners = processes.filter(process => process.workspace_root === execution.workspaceRoot && !readers.has(process.pid as number))
         if (canonical.some(({fd}) => [...threads].some(thread => str(fd.path).endsWith('-' + thread + '.jsonl')))
             || owners.length > 1 || (owners.length && (execution.phase !== 'completed' || owners[0]!.ppid !== Number(preUnit.MainPID)
               || list(owners[0]!.canonical_fds).length !== 0))) throw new Error('stopped_recovery_terminal_process_present')
@@ -300,7 +336,7 @@ async function containmentProof(request: StoppedParticipantRecoveryRequest, exec
           || stat.dev !== source.device || stat.ino !== source.inode || stat.size < (source.bytes as number)) throw new Error('stopped_recovery_canonical_identity_changed')
     }
   }
-  return { before, after, closedAt: str(after.observed_at) }
+  return { before, after, closedAt: str(after.observed_at), scopeEvidence, physicalClosure }
 }
 function nativeSnapshot(execution: ParticipantExecutionRecord, row: JsonObject, request: StoppedParticipantRecoveryRequest) {
   const unbound = request.held_rebind?.execution_id === execution.executionId ? request.held_rebind : undefined
@@ -493,13 +529,13 @@ function protectedExecution(execution: ParticipantExecutionRecord): JsonObject {
 }
 
 function familyRecovery(request: StoppedParticipantRecoveryRequest): boolean {
-  return Boolean(request.unstarted_turn || request.closed_retired_preflights || request.failed_command_family || request.rebooted_parked)
+  return Boolean(request.unstarted_turn || request.closed_retired_preflights || request.failed_command_family || request.contained_helper_command || request.rebooted_parked)
 }
 
 function isClosedRecoveryPeer(request: StoppedParticipantRecoveryRequest, execution: ParticipantExecutionRecord): boolean {
   const current = execution.nativeCustodyId
   return Boolean((request.held_rebind || (familyRecovery(request) && current && Object.hasOwn(execution.closedNativeCustodies, current)))
-    && previouslyClosed(execution, Boolean(request.closed_retired_preflights || request.failed_command_family)))
+    && previouslyClosed(execution, Boolean(request.closed_retired_preflights || request.failed_command_family || request.contained_helper_command)))
 }
 
 async function loadContext(value: unknown) {
@@ -523,6 +559,28 @@ type Plan = { execution: ParticipantExecutionRecord; closed: ParticipantClosedNa
   inputs: StoppedParticipantRecoveryRequest['input_reconciliations'];
   collections: Array<StoppedParticipantRecoveryRequest['collection_reconciliations'][number] & { terminalResultSha256: string }>;
   originals: JsonObject[] }
+
+/** A family can already be held by its own genuine quota pause when the operator shuts the service.
+ * Authenticate the original reason against the stopped control state, and retain it for replay. */
+function containedFamilyPause(request: StoppedParticipantRecoveryRequest, row: JsonObject, active: unknown[]) {
+  const operator = request.original_pause.operation_id
+  if (!request.contained_helper_command) return { id: operator, quota: null }
+  const last = obj(row.lastNativeState)
+  if (last.state !== 'parked' && last.state !== 'retained_execution') return { id: operator, quota: null }
+  const id = str(last.pause_operation_id), native = obj(last.participant)
+  if (id === operator && native.goalStatus !== 'usageLimited') return { id, quota: null }
+  const quotas = active.map(value => obj(value)).filter(pause => pause.reason === 'quota' && (id === operator || pause.operation_id === id))
+  const quota = quotas.find(pause => {
+    const original = obj(pause.original_request), input = obj(original.input), evidence = obj(input.evidence)
+    return original.operation_id === pause.operation_id && original.operation === 'pause' && input.reason === 'quota'
+      && same(original.binding, { mission_id: request.mission_id, release_sha: request.release_sha, workspace_root: request.workspace_root })
+      && evidence.fresh === true && evidence.availability === 'unavailable'
+      && str(pause.account_binding) === evidence.account_binding && str(pause.observation_id) === evidence.observation_id
+      && pause.observed_at === evidence.observed_at
+  })
+  if (!quota) throw new Error('stopped_recovery_original_family_pause_unestablished')
+  return { id, quota }
+}
 
 async function heldRebindProof(context: Context, execution: ParticipantExecutionRecord, row: JsonObject, observations: JsonObject,
   physical: Awaited<ReturnType<typeof containmentProof>>, activePauses: unknown[]) {
@@ -696,7 +754,7 @@ async function validateEffects(context: Context) {
       || obj(observed.state).revision !== request.original_pause.revision || participants.restriction_active !== true || (participants.stopping !== true && !request.closed_retired_preflights?.failed_scheduler)
       || !same(participants.unresolved_material_custody, stopped.state.materialCustodyFailures)) throw new Error('stopped_recovery_status_binding_changed')
   if (rows.length !== executions.length || new Set(rows.map(row => row.executionId)).size !== rows.length) throw new Error('stopped_recovery_participant_membership_changed')
-  const physical = await containmentProof(request, baselines), observations = await evidence(request.evidence.observations)
+  const physical = await containmentProof(request, baselines, host), observations = await evidence(request.evidence.observations)
   if (observations.source_binding !== request.release_sha) throw new Error('stopped_recovery_observation_release_changed')
   const plans: Plan[] = []
   let heldRebind: Awaited<ReturnType<typeof heldRebindProof>> | null = null
@@ -753,17 +811,30 @@ async function validateEffects(context: Context) {
       if (request.unstarted_turn?.execution_id === execution.executionId) {
         const result = unstartedTurnProof(request, execution, row, observations, physical.before, physical.after)
         plans.push({ execution, closed: result.closed, inputs: [], collections: [], originals: [result.original] })
+      } else if (request.contained_helper_command?.execution_id === execution.executionId) {
+        const target = request.contained_helper_command
+        if (!physical.physicalClosure || !physical.scopeEvidence) throw new Error('stopped_recovery_command_scope_missing')
+        const original = await readContainedHelperCommandOriginal(target, execution, physical.before)
+        const pause = containedFamilyPause(request, row, list(obj(observed.state).pauses))
+        const family = containedHelperCommandFamily(execution, row, physical.before, physical.after, pause.id, target, original, physical.physicalClosure)
+        await verifyPeerNativeFiles(family.proof)
+        plans.push({ execution, closed: family.closed, helperClosures: family.helpers, inputs: [], collections: [],
+          originals: [{ kind: 'contained_helper_command', original_command: original, service_scope: physical.scopeEvidence,
+            family_quota: pause.quota,
+            closed: family.closed, helpers: family.helpers, proof: family.proof, held_status_execution: row,
+            before: physical.before, after: physical.after }] })
       } else {
         const target = request.failed_command_family?.execution_id === execution.executionId ? request.failed_command_family : undefined
         const original = target ? await readFailedCommandOriginal(target, execution, physical.before) : undefined
+        const pause = containedFamilyPause(request, row, list(obj(observed.state).pauses))
         const family = target && original
           ? failedCommandFamily(execution, row, physical.before, physical.after, request.original_pause.operation_id, target, original)
-          : unstartedPeerFamily(execution, row, physical.before, physical.after, request.original_pause.operation_id,
-              Boolean(closedFormer || request.failed_command_family), Boolean(failureRef))
+          : unstartedPeerFamily(execution, row, physical.before, physical.after, pause.id,
+              Boolean(closedFormer || request.failed_command_family || request.contained_helper_command), Boolean(failureRef), !!pause.quota)
         await verifyPeerNativeFiles(family.proof)
         plans.push({ execution, closed: family.closed, helperClosures: family.helpers, inputs: [], collections: [],
           originals: [{ kind: target ? 'failed_command_family' : 'bound_peer_family', ...(target ? { original_command: original } : {}),
-            closed: family.closed, helpers: family.helpers, proof: family.proof, held_status_execution: row, before: physical.before, after: physical.after }] })
+            ...(request.contained_helper_command ? { family_quota: pause.quota } : {}), closed: family.closed, helpers: family.helpers, proof: family.proof, held_status_execution: row, before: physical.before, after: physical.after }] })
       }
       continue
     }
@@ -852,6 +923,8 @@ async function validateEffects(context: Context) {
   if (request.unstarted_turn && !plans.some(plan => plan.execution.executionId === request.unstarted_turn!.execution_id)) throw new Error('stopped_recovery_unstarted_execution_missing')
   if (request.failed_command_family && !plans.some(plan => plan.execution.executionId === request.anchor_execution_id
       && plan.originals.some(item => item.kind === 'failed_command_family'))) throw new Error('stopped_recovery_failed_command_family_missing')
+  if (request.contained_helper_command && !plans.some(plan => plan.execution.executionId === request.anchor_execution_id
+      && plan.originals.some(item => item.kind === 'contained_helper_command'))) throw new Error('stopped_recovery_contained_helper_missing')
   return { plans, heldRebind, directionNoncommits }
 }
 
@@ -1201,7 +1274,8 @@ export async function validateParticipantRecoveryReferences(execution: Participa
     const originals = list(proof.originals).map(value => obj(value))
     const closureProof = originals.filter(value => value.kind === (masterRequest.rebooted_parked ? 'held_native_family_after_guest_reboot' : familyRecovery(masterRequest)
       ? (masterRequest.unstarted_turn?.execution_id === execution.executionId ? 'closed_before_first_turn'
-        : masterRequest.failed_command_family?.execution_id === execution.executionId ? 'failed_command_family' : 'bound_peer_family')
+        : masterRequest.failed_command_family?.execution_id === execution.executionId ? 'failed_command_family'
+        : masterRequest.contained_helper_command?.execution_id === execution.executionId ? 'contained_helper_command' : 'bound_peer_family')
       : 'external_physical_closure'))
     if (closureProof.length !== 1 || !same(closureProof[0]!.closed, receipt.closed)) throw new Error('stopped_recovery_closure_receipt_changed')
     // Original-operation custody canonicalizes object keys when it persists
@@ -1250,10 +1324,15 @@ export async function validateParticipantRecoveryReferences(execution: Participa
       } else {
         const target = masterRequest.failed_command_family?.execution_id === execution.executionId ? masterRequest.failed_command_family : undefined
         const row = obj(source.held_status_execution), before = obj(source.before), after = obj(source.after)
-        const family = target
-          ? failedCommandFamily(snapshotBaseline, row, before, after, masterRequest.original_pause.operation_id, target, obj(source.original_command))
-          : unstartedPeerFamily(snapshotBaseline, row, before, after, masterRequest.original_pause.operation_id,
-              Boolean(masterRequest.closed_retired_preflights || masterRequest.failed_command_family), Boolean(masterRequest.closed_retired_preflights?.failed_scheduler))
+        const contained = masterRequest.contained_helper_command?.execution_id === execution.executionId ? masterRequest.contained_helper_command : undefined
+        const pause = containedFamilyPause(masterRequest, row, source.family_quota ? [source.family_quota] : [])
+        const family = contained
+          ? containedHelperCommandFamily(snapshotBaseline, row, before, after, pause.id, contained,
+              obj(source.original_command), verifyStoppedCommandScope(before, after, obj(source.service_scope)))
+          : target ? failedCommandFamily(snapshotBaseline, row, before, after, masterRequest.original_pause.operation_id, target, obj(source.original_command))
+          : unstartedPeerFamily(snapshotBaseline, row, before, after, pause.id,
+              Boolean(masterRequest.closed_retired_preflights || masterRequest.failed_command_family || masterRequest.contained_helper_command),
+              Boolean(masterRequest.closed_retired_preflights?.failed_scheduler), !!pause.quota)
         if (!same(family.closed, source.closed) || !same(family.proof, source.proof) || !same(family.helpers, source.helpers)
             || !same(receipt.helper_closures, family.helpers) || family.helpers.some(closed =>
               !same(execution.nativeHelpers?.[closed.nativeThreadId]?.closedNativeCustodies[closed.custodyId], closed))) {

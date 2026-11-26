@@ -107,7 +107,17 @@ export type ManagedParticipantCommand = Readonly<{
   status: string
   exitCode: number | null
   descendantStatus: 'settled' | 'unestablished'
+  /** Exact startup terminal record for a physically closed command whose Session reported 137. */
+  canonicalStartupFailureSha256?: string
 }>
+
+export function hasQualifiedCanonicalStartupFailure(command: {
+  canonicalStartupFailureSha256?: unknown; processId?: unknown; status?: unknown; exitCode?: unknown; descendantStatus?: unknown
+}): boolean {
+  return typeof command.canonicalStartupFailureSha256 === 'string' && /^[a-f0-9]{64}$/.test(command.canonicalStartupFailureSha256)
+    && typeof command.processId === 'string' && command.processId.length > 0 && command.status === 'failed'
+    && command.exitCode === 137 && command.descendantStatus === 'settled'
+}
 
 /** Linux unified-exec producer qualified for the exact refusal below. */
 export const NATIVE_ARGUMENT_LIST_REFUSAL_EXECUTABLE_SHA256 = 'fab71a378a60a57859b1e5dc64381735e14e4a9e54564d257db20e50263cfb80'

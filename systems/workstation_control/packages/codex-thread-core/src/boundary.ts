@@ -14,6 +14,7 @@ import type {
 
 import { createLogger } from './logger.js'
 import {
+  hasQualifiedCanonicalStartupFailure,
   isNativeArgumentListStartupRefusal,
   NATIVE_ARGUMENT_LIST_REFUSAL_EXECUTABLE_SHA256,
   projectManagedCapacity,
@@ -2204,6 +2205,8 @@ export class CodexAppServerBoundary
   private readonly terminalStates = new Map<string, GoalEpochState>()
   private readonly dynamicToolCalls = new Map<string, CachedDynamicToolCall>()
   private child: ReturnType<typeof spawn> | null = null
+  // Retain the origin of a projected failure if its page arrived before cold custody restoration.
+  private readonly projectedStartupFailures = new WeakSet<ManagedParticipantCommand>()
   private childClosed = true
   private nativeUltraPolicy: unknown = null
   private nativeReasoningPolicy: unknown = null
@@ -4031,7 +4034,7 @@ export class CodexAppServerBoundary
       const item = message?.params?.item
       const member = binding.descendant ? this.managedParticipants.get(threadId) : binding.runtime.managed
       if (member && !member.internalHelperClosed) {
-        this.observeManagedCommand(member, message?.params?.turnId, item, method === 'item/completed')
+        this.observeManagedCommand(member, message?.params?.turnId, item, method === 'item/completed' ? 'nativeCompletion' : undefined)
       }
       if (binding.runtime.managed && !binding.descendant) {
         if (method === 'item/completed' && item?.type === 'contextCompaction') this.notifyManagedInputOpportunity(binding.runtime)
@@ -5022,13 +5025,13 @@ export class CodexAppServerBoundary
       .catch((error) => this.logger.warn('managed input opportunity callback failed', { error: String(error) }))
   }
 
-  private observeManagedCommand(record: ManagedParticipantRecord, turnId: unknown, item: any, nativeCompletion = false): void {
+  private observeManagedCommand(record: ManagedParticipantRecord, turnId: unknown, item: any, origin?: 'nativeCompletion' | 'historyPage'): void {
     if (item?.type !== 'commandExecution' || typeof item.id !== 'string' || typeof turnId !== 'string') return
     const prior = record.commands.get(item.id)
     // Projected history can cross Session and release boundaries. Only a native
     // completion from this bound producer (which runs under never-approval)
     // establishes the pre-exec refusal here.
-    const refusedBeforeExec = nativeCompletion && record.custodyId !== null && process.platform === 'linux' &&
+    const refusedBeforeExec = origin === 'nativeCompletion' && record.custodyId !== null && process.platform === 'linux' &&
       this.options.goalPolicy?.nativeExecutableSha256 === NATIVE_ARGUMENT_LIST_REFUSAL_EXECUTABLE_SHA256 &&
       isNativeArgumentListStartupRefusal(item)
     const previouslyFailedWithoutProcess = prior?.processId === null && prior.status === 'failed' && prior.descendantStatus === 'settled'
@@ -5038,8 +5041,11 @@ export class CodexAppServerBoundary
       record.commandCoverage = 'recovered_partial'
       throw new Error('native command observation contradicts its original identity')
     }
+    const projectedStartup = origin === 'historyPage' && item.source === 'unifiedExecStartup'
+      && item.status === 'failed' && item.exitCode === -1 && typeof item.processId === 'string' && item.processId.length > 0
     if (record.closedCommands.has(item.id)) {
-      if (typeof item.exitCode === 'number' && prior?.exitCode !== null && item.exitCode !== prior?.exitCode) {
+      const qualifiedProjection = projectedStartup && prior && item.processId === prior.processId && hasQualifiedCanonicalStartupFailure(prior)
+      if (typeof item.exitCode === 'number' && prior?.exitCode !== null && item.exitCode !== prior?.exitCode && !qualifiedProjection) {
         record.commandCoverage = 'recovered_partial'
         throw new Error('native command history contradicts its closed custody')
       }
@@ -5047,12 +5053,14 @@ export class CodexAppServerBoundary
     }
     if (prior && ['completed', 'failed', 'declined'].includes(prior.status) &&
         !['completed', 'failed', 'declined'].includes(item.status)) return
-    record.commands.set(item.id, {
+    const command: ManagedParticipantCommand = {
       itemId: item.id, turnId, processId: typeof item.processId === 'string' ? item.processId : prior?.processId ?? null,
       status: typeof item.status === 'string' ? item.status : 'unknown',
       exitCode: typeof item.exitCode === 'number' ? item.exitCode : null,
       descendantStatus: refusedBeforeExec ? 'settled' : prior?.descendantStatus ?? 'unestablished',
-    })
+    }
+    if (projectedStartup) this.projectedStartupFailures.add(command)
+    record.commands.set(item.id, command)
   }
 
   restoreClosedManagedCustody(threadId: string, proofs: readonly ManagedParticipantClosedCustody[], priorCustodyId?: string | null): void {
@@ -5080,20 +5088,23 @@ export class CodexAppServerBoundary
         if (!command || typeof command.itemId !== 'string' || !command.itemId || typeof command.turnId !== 'string' || !command.turnId ||
             !(command.processId === null || (typeof command.processId === 'string' && command.processId !== '')) ||
             !(command.exitCode === null || Number.isSafeInteger(command.exitCode)) ||
+            (Object.hasOwn(command, 'canonicalStartupFailureSha256') && !hasQualifiedCanonicalStartupFailure(command)) ||
             !['settled', 'unestablished'].includes(command.descendantStatus) ||
             !((command.status === 'declined' && command.processId === null) || (['completed', 'failed'].includes(command.status) && command.descendantStatus === 'settled'))) {
           throw new Error('closed custody cannot restore live or unestablished command execution')
         }
         const previous = additions.get(command.itemId) ?? managed.closedCommands.get(command.itemId)
         if (previous && (previous.custodyId !== proof.custodyId ||
-            (['itemId', 'turnId', 'processId', 'status', 'exitCode', 'descendantStatus'] as const).some(field => previous.command[field] !== command[field]))) {
+            (['itemId', 'turnId', 'processId', 'status', 'exitCode', 'descendantStatus', 'canonicalStartupFailureSha256'] as const).some(field => previous.command[field] !== command[field]))) {
           throw new Error('closed command custody has conflicting original source facts')
         }
         const observed = managed.commands.get(command.itemId)
+        const qualifiedProjection = observed && this.projectedStartupFailures.has(observed)
+          && observed.processId === command.processId && hasQualifiedCanonicalStartupFailure(command)
         if (observed && (observed.turnId !== command.turnId ||
             (observed.processId !== null && observed.processId !== command.processId) ||
             !['completed', 'failed', 'declined'].includes(observed.status) ||
-            (observed.exitCode !== null && command.exitCode !== null && observed.exitCode !== command.exitCode))) {
+            (observed.exitCode !== null && command.exitCode !== null && observed.exitCode !== command.exitCode && !qualifiedProjection))) {
           throw new Error('closed custody contradicts a retained command observation')
         }
         additions.set(command.itemId, { custodyId: proof.custodyId, command: structuredClone(command) })
@@ -5252,7 +5263,7 @@ export class CodexAppServerBoundary
       !(result.backwardsCursor == null || typeof result.backwardsCursor === 'string')) {
       throw new Error('native managed history response has an invalid page')
     }
-    if (record) for (const entry of result.data) this.observeManagedCommand(record, entry.turnId, entry.item)
+    if (record) for (const entry of result.data) this.observeManagedCommand(record, entry.turnId, entry.item, 'historyPage')
     // Projected history can omit or delay original command registrations. Its
     // final page cannot establish Session execution coverage or a safe stop.
     return { data: result.data, nextCursor: result.nextCursor ?? null, backwardsCursor: result.backwardsCursor ?? null }

@@ -6,7 +6,7 @@ import path from 'node:path'
 import test from 'node:test'
 import type { JsonObject } from './mission-bridge.js'
 import { participantRequestBindingMetadata, type ParticipantExecutionRecord } from './participant-state.js'
-import { failedCommandFamily, readFailedCommandOriginal, unstartedPeerFamily, verifyPeerNativeFiles } from './participant-stopped-family.js'
+import { containedHelperCommandFamily, failedCommandFamily, heldMemberClosure, readContainedHelperCommandOriginal, readFailedCommandOriginal, unstartedPeerFamily, verifyPeerNativeFiles } from './participant-stopped-family.js'
 
 const observedAt = '2026-11-23T20:30:00.000Z', stoppedAt = '2026-11-23T20:31:00.000Z'
 const command = { itemId: 'command', turnId: 'turn', processId: '197', status: 'completed', exitCode: 0, descendantStatus: 'settled' }
@@ -184,4 +184,85 @@ test('ordinary stopped family counts native registrations separately from alread
   assert.throws(f.run,/command_unsettled/)
   Object.assign(f.native,{commands:[command,reused,{...refusal,exitCode:2}]})
   assert.throws(f.run,/command_unsettled/)
+})
+
+
+test('later physical closure preserves the distinct terminal readings and original helper under a held Goal', async t => {
+  const f = await fixture(t, true)
+  Object.assign(f.execution, {role:'researcher', phase:'suspending'})
+  Object.assign(f.row, {role:'researcher', phase:'suspending'})
+  Object.assign(f.native, {lifecycle:'parking', goalStatus:'usageLimited', activeTurnId:null,
+    threadStatus:{type:'systemError'}, latestTurn:{id:'later-root-turn',status:'failed'}})
+  const child = f.native.internalHelpers[0]!
+  Object.assign(child, {activeTurnId:null, threadStatus:{type:'systemError'}, latestTurn:{id:'later-helper-turn',status:'failed'}})
+  const opaque = {itemId:'terminal-item', turnId:'original-turn', processId:'opaque-41', status:'failed', exitCode:137,
+    descendantStatus:'unestablished'}
+  Object.assign(child, {commands:[command,opaque]})
+  child.control.commandSequence = 2
+  const terminal = {type:'CommandExecution', id:opaque.itemId, source:'unified_exec_startup', process_id:opaque.processId,
+    status:'failed', exit_code:-1, cwd:f.execution.workspaceRoot, duration:{secs:1,nanos:374}, command:['program','arg'],
+    aggregated_output:'Original record retained in full.'}
+  const event = {type:'event_msg', payload:{type:'item_completed', thread_id:'helper', turn_id:opaque.turnId,
+    started_at_ms:Date.parse(observedAt)-2000,completed_at_ms:Date.parse(observedAt)-1000,item:terminal}}
+  const file = f.files[1]!, line = JSON.stringify(event)+'\n'
+  await fs.writeFile(file.path,line)
+  file.bytes = Buffer.byteLength(line)
+  Object.assign(f.before.processes[0]!, {native_runtime:{version:'0.169.0',
+    sha256:'fab71a378a60a57859b1e5dc64381735e14e4a9e54564d257db20e50263cfb80',approval_policy:'never',environment:'local'}})
+  const target = {execution_id:'execution',native_thread_id:'helper',custody_id:'helper-session',
+    turn_id:opaque.turnId,item_id:opaque.itemId,process_id:opaque.processId,
+    canonical_item:{path:file.path,start_byte:0,end_byte:file.bytes,sha256:createHash('sha256').update(line).digest('hex')}}
+  const pending = {nativeThreadId:'helper',...opaque}
+  const last = {state:'retained_execution',pause_operation_id:'pause',participant:f.native,
+    calculations:{status:'pending',command_coverage:f.native.commandCoverage,calculations:[],
+      unregistered_pending_commands:[pending],unresolved_native_helpers:[]},
+    nativeOutputs:{status:'ready',execution_id:'execution',pending:[]}}
+  f.execution.lastNativeState=last; f.row.lastNativeState=last
+  const physicalClosure = {basis:'verified_service_cgroup_closure',observed_at:'2026-11-23T20:31:10.000Z',evidence_sha256:'b'.repeat(64)}
+  const original = await readContainedHelperCommandOriginal(target, f.execution, f.before)
+  const recover = (closure:JsonObject = physicalClosure, selected=target, originalBytes=original) =>
+    containedHelperCommandFamily(f.execution,f.row,f.before,f.after,'pause',selected,originalBytes,closure)
+  const result = recover()
+  assert.deepEqual(result.helpers[0]!.commands,[command,{...opaque,descendantStatus:'settled',
+    canonicalStartupFailureSha256:target.canonical_item.sha256}])
+  assert.equal(result.helpers[0]!.finalCommandSequence,2)
+  const closed = result.helpers[0]!
+  const reread = {...child, commands:structuredClone(closed.commands)}
+  const previous = {[closed.custodyId]:closed}
+  assert.deepEqual(heldMemberClosure(f.execution,reread,closed.custodyId,previous,closed.closedAt),closed)
+  assert.throws(()=>heldMemberClosure(f.execution,reread,closed.custodyId,{},closed.closedAt),/unsubstantiated_startup_failure_reference/)
+  const tampered = {...reread,commands:[command,{...closed.commands[1],canonicalStartupFailureSha256:'f'.repeat(64)}]}
+  assert.throws(()=>heldMemberClosure(f.execution,tampered,closed.custodyId,previous,closed.closedAt),/unsubstantiated_startup_failure_reference/)
+  assert.equal(closed.closedAt,physicalClosure.observed_at)
+  assert.equal(result.closed.closedAt,physicalClosure.observed_at)
+  assert.deepEqual(result.proof.original_command,opaque)
+  assert.deepEqual(result.proof.physical_closure,physicalClosure)
+  assert.equal(opaque.descendantStatus,'unestablished')
+  assert.equal(JSON.parse(String(original.canonical_line)).payload.item.exit_code,-1)
+  assert.deepEqual(recover(physicalClosure,target,JSON.parse(JSON.stringify(original))),result)
+  assert.throws(()=>recover({...physicalClosure,observed_at:observedAt}), /physical_closure_missing/)
+  assert.throws(()=>recover(physicalClosure,{...target,process_id:'opaque-42'}), /canonical_terminal_changed/)
+  await assert.rejects(()=>readContainedHelperCommandOriginal({...target,native_thread_id:'root'}, f.execution, f.before), /binding_changed/)
+  assert.throws(()=>recover(physicalClosure,target,{canonical_line:String(original.canonical_line)+' '}), /digest_changed/)
+  Object.assign(opaque,{canonicalStartupFailureSha256:target.canonical_item.sha256})
+  assert.throws(()=>recover(),/unsubstantiated_startup_failure_reference/)
+  Reflect.deleteProperty(opaque,'canonicalStartupFailureSha256')
+  child.control.activeOwnerOperations=1
+  assert.throws(()=>recover(),/work_unresolved/); child.control.activeOwnerOperations=0
+  child.control.commandSequence=3
+  assert.throws(()=>recover(),/registered_coverage/); child.control.commandSequence=2
+  last.calculations.unregistered_pending_commands.push({...pending,itemId:'another'})
+  assert.throws(()=>recover(),/pending_set_changed/); last.calculations.unregistered_pending_commands.pop()
+  Object.assign(opaque,{exitCode:0})
+  assert.throws(()=>recover(),/status_changed/)
+})
+
+
+test('a parked usage-limited peer requires its independently verified original quota hold', async t => {
+  const f = await fixture(t, true)
+  f.native.goalStatus = 'usageLimited'
+  assert.throws(() => unstartedPeerFamily(f.execution,f.row,f.before,f.after,'pause',true), /original_pause_incomplete/)
+  assert.throws(() => unstartedPeerFamily(f.execution,f.row,f.before,f.after,'other-pause',true,false,true), /original_pause_incomplete/)
+  const receipt = unstartedPeerFamily(f.execution,f.row,f.before,f.after,'pause',true,false,true)
+  assert.equal(receipt.proof.basis,'parked_original_goal')
 })

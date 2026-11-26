@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 
 import type { ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
 import type { JsonObject, ParticipantBinding } from './mission-bridge.js'
@@ -1180,4 +1181,189 @@ test('held guest reboot inspects, applies, replays, and admits the same original
   const results=new ParticipantResultCustody(path.join(runtime,'participant-results'))
   await validateParticipantRecoveryReferences(current,new ParticipantOperationCustody(path.join(runtime,'participant-operations'),results),results)
   assert.equal((await readStoppedParticipantControl(path.join(runtime,'participant-control'),bound,pauseId)).operationSha256,pause.operationSha256)
+})
+
+/** A real, disposable systemd service owns the fixture processes and rollout FDs. Only the
+ * scientific/native records are fixtures. The separate scope witness is read from the kernel. */
+async function observeTerminatedFixtureFamilies(root: string, owners: { workspace: string; files: string[] }[]) {
+  const unit = 'bsd-helper-closure-test-' + randomUUID() + '.service'
+  const unitPath = path.join('/run/systemd/system', unit)
+  const collector = fileURLToPath(new URL('../../../ops/rh_stopped_command_scope.py', import.meta.url))
+  const script = path.join(root, 'hold.py'), stop = path.join(root, 'finish')
+  const config = path.join(root, 'files.json')
+  const systemctl = (...args: string[]) => execFileSync('/usr/bin/systemctl', args, { encoding: 'utf8', timeout: 15_000 })
+  const collect = (phase: string) => JSON.parse(execFileSync('/usr/bin/python3',
+    ['-I', '-B', collector, phase, '--unit', unit], { encoding: 'utf8' })) as JsonObject
+  await fs.promises.writeFile(config, JSON.stringify(owners), { mode: 0o444 })
+  await fs.promises.writeFile(script, [
+    'import sys, os, json, signal, subprocess, time',
+    'from pathlib import Path',
+    'signal.signal(signal.SIGTERM, lambda *args: None)',
+    'if sys.argv[1] == "holder":',
+    '    handles = [open(f, "rb") for f in json.loads(sys.argv[3])]',
+    '    while not Path(sys.argv[2]).exists(): time.sleep(.02)',
+    'else:',
+    '    workers = [subprocess.Popen([sys.executable, "-I", "-B", __file__, "holder", sys.argv[2], json.dumps(v["files"])], cwd=v["workspace"]) for v in json.loads(Path(sys.argv[1]).read_text())]',
+    '    for worker in workers: worker.wait()',
+  ].join('\n') + '\n', { mode: 0o444 })
+  await fs.promises.writeFile(unitPath, [
+    '[Unit]', 'Description=Isolated BSD stopped-recovery fixture',
+    '[Service]', 'Type=exec', 'User=build-user', 'NoNewPrivileges=yes', 'CapabilityBoundingSet=',
+    'Delegate=no', 'KillMode=control-group', 'TimeoutStopSec=20',
+    'ExecStart=/usr/bin/python3 -I -B ' + script + ' ' + config + ' ' + stop,
+  ].join('\n') + '\n', { mode: 0o644, flag: 'wx' })
+  try {
+    systemctl('daemon-reload')
+    systemctl('start', unit)
+    const main = Number(systemctl('show', unit, '-p', 'MainPID', '--value').trim())
+    const pending = new Set(owners.flatMap(owner => owner.files))
+    const processes: JsonObject[] = []
+    const deadline = Date.now() + 10_000
+    while (pending.size && Date.now() < deadline) {
+      processes.length = 0
+      const children = (await fs.promises.readFile('/proc/' + main + '/task/' + main + '/children', 'utf8')).trim()
+      for (const pid of [main, ...(children ? children.split(/\s+/).map(Number) : [])]) {
+        const raw = await fs.promises.readFile('/proc/' + pid + '/stat', 'utf8')
+        const stat = raw.slice(raw.lastIndexOf(')') + 2).split(/\s+/)
+        const workspace = await fs.promises.readlink('/proc/' + pid + '/cwd')
+        const owner = owners.find(item => item.workspace === workspace)
+        const files: JsonObject[] = []
+        for (const fd of await fs.promises.readdir('/proc/' + pid + '/fd')) {
+          const handle = '/proc/' + pid + '/fd/' + fd
+          const target = await fs.promises.readlink(handle).catch(() => '')
+          if (!owner?.files.includes(target)) continue
+          const f = await fs.promises.stat(handle)
+          files.push({ fd: Number(fd), path: target, device: f.dev, inode: f.ino, bytes: f.size })
+          pending.delete(target)
+        }
+        processes.push({ pid, ppid: Number(stat[1]), start_ticks: Number(stat[19]), canonical_fds: files,
+          ...(owner ? { workspace_root: workspace, native_runtime: { version: '0.169.0', approval_policy: 'never',
+            environment: 'local', sha256: 'fab71a378a60a57859b1e5dc64381735e14e4a9e54564d257db20e50263cfb80' } } : {}) })
+      }
+      if (pending.size) await new Promise(resolve => setTimeout(resolve, 25))
+    }
+    assert.deepEqual([...pending], [])
+    systemctl('stop', '--no-block', unit)
+    const first = collect('before')
+    assert.equal(asObject(first.unit).ActiveState, 'deactivating')
+    const before = { observed_at: first.observed_at, unit: first.unit, processes }
+    await fs.promises.writeFile(stop, '', { mode: 0o444 })
+    systemctl('stop', unit)
+    const last = collect('after')
+    const after = { observed_at: last.observed_at, unit: last.unit, processes: [] }
+    return { before, after, scope: { schema: 'workstation_control.command_scope_closure.v1', before: first, after: last } }
+  } finally {
+    await fs.promises.writeFile(stop, '', { mode: 0o444 })
+    try { systemctl('stop', unit) } finally {
+      await fs.promises.unlink(unitPath)
+      systemctl('daemon-reload')
+    }
+  }
+}
+
+test('contained helper command preserves both native outcomes and admits only independently closed custody', {
+  skip: rootLane.skip || (os.hostname() !== 'staging.example.invalid' && 'requires the isolated staging systemd host'),
+}, async t => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'bsd-helper-closure-'))
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true }))
+  await fs.promises.chmod(root, 0o755)
+  const runtime = path.join(root, 'runtime')
+  const bound = { mission_id: 'mission.example.bsd.fixture1', workspace_root: path.join(root,'store'), release_sha: release }
+  const anchor = execution(root, randomUUID(), randomUUID(), randomUUID())
+  const peer = execution(root, randomUUID(), randomUUID(), randomUUID())
+  const helperId = randomUUID(), waitingId = randomUUID(), helperCustody = randomUUID(), waitingCustody = randomUUID()
+  const members = [[helperId,helperCustody],[waitingId,waitingCustody]].map(([id, custody]) =>
+    ({ threadId: id!, custodyId: custody!, parentThreadId: anchor.nativeThreadId!, closed: false }))
+  anchor.nativeHelpers = Object.fromEntries(members.map(member => [member.threadId, {
+    nativeThreadId: member.threadId, nativeCustodyId: member.custodyId, parentThreadId: member.parentThreadId,
+    closedNativeCustodies: {}, nativeCodeModeCollections: {},
+  }]))
+  peer.nativeHelpers = {}
+  peer.phase = 'suspended'
+  const when = new Date().toISOString(), turn = randomUUID(), item = 'exec-' + randomUUID(), opaque = '41041'
+  const managed = { itemId: item, turnId: turn, processId: opaque, status: 'failed', exitCode: 137, descendantStatus: 'unestablished' }
+  function member(ex: ParticipantExecutionRecord, id: string, custody: string, kind: 'anchor'|'offender'|'waiting'|'peer') {
+    const helper = kind === 'offender' || kind === 'waiting'
+    const waiting = kind === 'waiting', parked = kind === 'peer'
+    return { executionId: ex.executionId, threadId: id, mode: helper ? 'turn' : 'goal', observedAt: when, freshness: 'fresh',
+      lifecycle: parked ? 'suspended' : 'parking', goalStatus: helper ? null : 'usageLimited',
+      threadStatus: { type: waiting ? 'active' : parked ? 'idle' : 'systemError' },
+      activeTurnId: waiting ? turn : null, latestTurn: { id: randomUUID(), status: waiting ? 'inProgress' : parked ? 'completed' : 'failed' },
+      pendingOwnerOperations: 0, uncertainInputs: [], readErrors: [], commandCoverage: 'connection_lifetime',
+      commands: kind === 'offender' ? [managed] : [], internalHelpers: [] as JsonObject[],
+      ...(helper ? { internalHelperParentThreadId: ex.nativeThreadId } : {}),
+      control: { held: true, executionId: ex.executionId, custodyId: custody, commandSequence: kind === 'offender' ? 1 : 0,
+        admittedTools: 0, activeInference: 0, activeOwnerOperations: 0, waitingInference: waiting ? 1 : 0,
+        blockedTools: waiting ? 1 : 0, admittedToolCalls: [], unresolvedCodeModeExecutions: [], familyAdmittedTools: 0,
+        familyActiveInference: 0, familyActiveOwnerOperations: 0, familyWaitingInference: parked ? 0 : 1,
+        helperGeneration: parked ? 0 : 2, helpersCoverage: 'current_family_incarnation', helperMembers: parked ? [] : members } }
+  }
+  const native = member(anchor, anchor.nativeThreadId!, anchor.nativeCustodyId!, 'anchor')
+  native.internalHelpers = [member(anchor, helperId, helperCustody, 'offender'), member(anchor, waitingId, waitingCustody, 'waiting')]
+  const quotaId = 'quota-' + randomUUID()
+  for (const [ex, state] of [[anchor, native], [peer, member(peer, peer.nativeThreadId!, peer.nativeCustodyId!, 'peer')]] as const) {
+    const failed = ex === anchor
+    ex.lastNativeState = { state: failed ? 'retained_execution' : 'parked', participant: state, pause_operation_id: quotaId,
+      nativeOutputs: { execution_id: ex.executionId, status: 'ready', pending: [], receipts: [] },
+      calculations: { observed_at: when, command_coverage: 'connection_lifetime', status: failed ? 'pending' : 'ready',
+        calculations: [], unresolved_native_helpers: [], unregistered_pending_commands: failed ? [{ nativeThreadId: helperId, ...managed }] : [] } }
+    await fs.promises.mkdir(ex.workspaceRoot, { recursive: true, mode: 0o755 })
+  }
+  const controlDir = path.join(runtime, 'participant-control')
+  const forbidden = async (): Promise<never> => { throw new Error('stopped owner cannot start research or check allowance') }
+  const control = new ParticipantControl({ directory: controlDir, binding: bound, accountBinding: 'fixture', owners: {
+    stop: async () => ({ state: 'pending', result: { participant_quiescence: null } }), prepareResume: forbidden,
+    prepareRecoverySource: forbidden, reconcileOperation: forbidden, readCapacity: forbidden, readAllowance: forbidden } })
+  t.after(() => control.close())
+  await control.recordQuotaSuspension({ operation_id: quotaId, detail: 'Original account hold', evidence: {
+    account_binding: 'fixture', observation_id: randomUUID(), observed_at: when, fresh: true, availability: 'unavailable', reset_at: null } })
+  await control.execute({ operation: 'pause', operation_id: pauseId, binding: bound,
+    input: { reason: 'operator', detail: 'Keep research held across the original service stop.' } })
+  const pause = await readStoppedParticipantControl(controlDir, bound, pauseId)
+  const statusRows = [anchor, peer].map(ex => ({ ...ex, requestBindingMetadata: participantRequestBindingMetadata(ex.request),
+    pending_native_output_collections: [] }))
+  const status = { result: { binding: bound, state: pause.state, host: { participants: { restriction_active: true,
+    stopping: true, unresolved_material_custody: [], pending_direction_operations: [], executions: statusRows } } } }
+  const store = new ParticipantStateStore(path.join(runtime, 'participants.json'), bound.mission_id)
+  await store.load()
+  await store.update(state => { state.executions = { [anchor.executionId]: anchor, [peer.executionId]: peer } })
+  await fs.promises.mkdir(path.join(runtime, 'participant-communications'), { mode: 0o700 })
+  const original = await store.readStoppedRecoveryState()
+  const line = JSON.stringify({ type: 'event_msg', payload: { type: 'item_completed', thread_id: helperId, turn_id: turn,
+    started_at_ms: Date.parse(when)-1891, completed_at_ms: Date.parse(when), item: { type: 'CommandExecution', id: item,
+      process_id: opaque, cwd: anchor.workspaceRoot, command: ['/usr/bin/true'], source: 'unified_exec_startup', status: 'failed',
+      exit_code: -1, duration: { secs: 1, nanos: 891231497 }, aggregated_output: 'Fixture command refused by the sandbox.' } } }) + '\n'
+  const rollout = (id: string) => path.join(root, 'rollout-fixture-' + id + '.jsonl')
+  const owners = [{ workspace: anchor.workspaceRoot, files: [anchor.nativeThreadId!, helperId, waitingId].map(rollout) },
+    { workspace: peer.workspaceRoot, files: [rollout(peer.nativeThreadId!)] }]
+  for (const f of owners.flatMap(o => o.files)) await fs.promises.writeFile(f, f === rollout(helperId) ? line : '{}\n', { mode: 0o444 })
+  const { scope, before, after } = await observeTerminatedFixtureFamilies(root, owners)
+  const request: StoppedParticipantRecoveryRequest = { schema_version: 'workstation_control.rh_stopped_participant_recovery_request.v1',
+    ...bound, runtime_dir: runtime, operation_id: randomUUID(), participant_index_sha256: original.participantIndexSha256,
+    anchor_execution_id: anchor.executionId, original_pause: { operation_id: pauseId, revision: pause.state.revision,
+      state_sha256: pause.stateSha256, operation_sha256: pause.operationSha256 }, input_reconciliations: [], collection_reconciliations: [],
+    contained_helper_command: { execution_id: anchor.executionId, native_thread_id: helperId, custody_id: helperCustody, process_id: opaque,
+      turn_id: turn, item_id: item, canonical_item: { path: rollout(helperId), start_byte: 0, end_byte: Buffer.byteLength(line), sha256: hash(line) } },
+    evidence: { status: await seal(root,'status.json',status), observations: await seal(root,'observations.json',{ source_binding: release, observations: [] }),
+      processes_before: await seal(root,'before.json',before), processes_after: await seal(root,'after.json',after),
+      service_scope: await seal(root,'scope.json',scope) } }
+  assert.equal((await inspectStoppedParticipantRecovery(request)).status, 'ready')
+  assert.equal((await store.readStoppedRecoveryState()).participantIndexSha256, original.participantIndexSha256)
+  const applied = await applyStoppedParticipantRecovery(request)
+  assert.equal(applied.status, 'completed')
+  assert.equal(applied.participant_quiescence, null)
+  const closedState = (await store.readStoppedRecoveryState()).state.executions
+  const recovered = closedState[anchor.executionId]!
+  const helper = recovered.nativeHelpers![helperId]!
+  assert.deepEqual(helper.closedNativeCustodies[helperCustody]!.commands, [{ ...managed, descendantStatus: 'settled',
+    canonicalStartupFailureSha256: hash(line) }])
+  assert.equal(helper.closedNativeCustodies[helperCustody]!.finalCommandSequence, 1)
+  for (const ex of [anchor,peer]) {
+    assert.deepEqual(closedState[ex.executionId]!.lastNativeState, ex.lastNativeState)
+    assert.deepEqual(closedState[ex.executionId]!.request, ex.request)
+  }
+  assert.equal(await fs.promises.readFile(rollout(helperId), 'utf8'), line)
+  assert.deepEqual(await readStoppedParticipantRecovery(request), applied)
+  assert.deepEqual(await applyStoppedParticipantRecovery(request), applied)
+  assert.deepEqual(await readStoppedParticipantControl(controlDir, bound, pauseId), pause)
 })

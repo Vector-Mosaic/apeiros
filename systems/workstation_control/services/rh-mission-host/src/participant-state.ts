@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 
-import type { ManagedParticipantCommand, ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
+import { hasQualifiedCanonicalStartupFailure, type ManagedParticipantCommand, type ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
 import type { JsonObject } from './mission-bridge.js'
 
 export type ParticipantRole = 'role1' | 'executive' | 'researcher' | 'helper' | 'advisory' | 'candidate_a1_reviewer' | 'admission_reviewer' | 'admitter' | 'closeout'
@@ -338,12 +338,13 @@ function validateCodeModeCollections(value: unknown): void {
 }
 
 const closedNativeCommandFields = ['itemId', 'turnId', 'processId', 'status', 'exitCode', 'descendantStatus'] as const
+const comparableClosedCommandFields = [...closedNativeCommandFields, 'canonicalStartupFailureSha256'] as const
 
 function sameClosedNativeCustody(left: ParticipantClosedNativeCustody, right: ParticipantClosedNativeCustody): boolean {
   return left.custodyId === right.custodyId && left.executionId === right.executionId && left.nativeThreadId === right.nativeThreadId
     && left.unsubmittedInitialTurnSha256 === right.unsubmittedInitialTurnSha256
     && left.closedAt === right.closedAt && left.finalCommandSequence === right.finalCommandSequence && left.commands.length === right.commands.length
-    && left.commands.every((command, index) => closedNativeCommandFields.every(field => command[field] === right.commands[index]![field]))
+    && left.commands.every((command, index) => comparableClosedCommandFields.every(field => command[field] === right.commands[index]![field]))
 }
 
 function validateClosedNativeCustodies(value: unknown, executionId: string, nativeThreadId: unknown): void {
@@ -368,7 +369,9 @@ function validateClosedNativeCustodies(value: unknown, executionId: string, nati
     }
     const inEntry = new Set<string>()
     for (const command of closed.commands) {
-      if (!record(command) || Object.keys(command).length !== closedNativeCommandFields.length || closedNativeCommandFields.some(field => !Object.hasOwn(command, field))) {
+      if (!record(command) || closedNativeCommandFields.some(field => !Object.hasOwn(command, field))
+          || Object.keys(command).some(field => !(comparableClosedCommandFields as readonly string[]).includes(field))
+          || (Object.hasOwn(command, 'canonicalStartupFailureSha256') && !hasQualifiedCanonicalStartupFailure(command))) {
         throw new Error('Invalid closed native custody command')
       }
       for (const field of ['itemId', 'turnId', 'status']) required(command[field], `closed native custody command ${field}`)
@@ -382,7 +385,7 @@ function validateClosedNativeCustodies(value: unknown, executionId: string, nati
       if (inEntry.has(identity)) throw new Error('Duplicate closed native custody command')
       inEntry.add(identity)
       const original = originalCommands.get(identity)
-      if (original && closedNativeCommandFields.some(field => original[field] !== command[field])) {
+      if (original && comparableClosedCommandFields.some(field => original[field] !== command[field])) {
         throw new Error('Contradictory closed native custody command originals')
       }
       originalCommands.set(identity, command as unknown as ManagedParticipantCommand)
