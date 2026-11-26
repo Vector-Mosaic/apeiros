@@ -529,10 +529,9 @@ export class ParticipantMissionHost {
   private readonly directionsNotDispatchedHere = new Set<string>()
   private missionTerminal: JsonObject | null = null
   private readonly boundaries = new Map<string, ParticipantNativeExecution>()
-  // Only cold-recovered boundaries use a current-policy clarification. Fresh
-  // dispatch and uncertain initial-materialization lookup retain their exact
-  // original request. This mode follows the physical boundary, not history.
-  private readonly modelPolicyRebindings = new Set<string>()
+  // The native binding includes the assignment text used to configure this physical
+  // boundary. Held runtime-policy delivery carries later authorized revisions.
+  private readonly boundAssignmentInstructions = new Map<string, string>()
   private readonly work = new Map<string, Promise<void>>()
   private readonly organization = new Map<string, RecordRead>()
   private readonly inertRecoveries = new Set<string>()
@@ -1439,7 +1438,7 @@ export class ParticipantMissionHost {
     })
     this.boundaries.set(execution.executionId, boundary)
     this.helperRetirementsPending.delete(execution.executionId)
-    this.modelPolicyRebindings.delete(execution.executionId)
+    this.boundAssignmentInstructions.delete(execution.executionId)
     let boundaryStarted = false
     let resumedExisting = false
     let preparationStage = 'request_binding'
@@ -1465,7 +1464,7 @@ export class ParticipantMissionHost {
         let current = this.lookupExecution(execution.executionId)!
         // Retained dispatches need current inherited developer configuration
         // even when the original native creation is confirmed absent.
-        this.modelPolicyRebindings.add(execution.executionId)
+        this.boundAssignmentInstructions.set(execution.executionId, this.currentAssignmentInstructions(current))
         if (current.nativeThreadId !== null) {
           preparationStage = 'reconcile_stopped_role1_goal'
           current = await this.reconcileStoppedRole1Goal(current, boundary)
@@ -1484,7 +1483,7 @@ export class ParticipantMissionHost {
           if (inert) {
             await boundary.stop()
             this.boundaries.delete(execution.executionId)
-            this.modelPolicyRebindings.delete(execution.executionId)
+            this.boundAssignmentInstructions.delete(execution.executionId)
             await this.updateExecution(execution.executionId, { phase: 'dispatch_authorized' })
             return
           }
@@ -1543,7 +1542,7 @@ export class ParticipantMissionHost {
           await boundary.stop()
           if (this.boundaries.get(execution.executionId) !== boundary) throw new Error('Failed recovery boundary binding changed during close')
           this.boundaries.delete(execution.executionId)
-          this.modelPolicyRebindings.delete(execution.executionId)
+          this.boundAssignmentInstructions.delete(execution.executionId)
           marker.boundaryClosed = true
         } catch (closeError) {
           await this.updateExecution(execution.executionId, { failure: { ...failure, native_boundary_closed: false,
@@ -1570,11 +1569,12 @@ export class ParticipantMissionHost {
   }
 
   private nativeRequest(execution: ParticipantExecutionRecord): ManagedParticipantRequest {
-    if (!this.modelPolicyRebindings.has(execution.executionId) && execution.request.allowInternalHelpers !== false) return execution.request
-    // All roles retain native helpers within their actual assignment. Derive the
-    // current native configuration without rewriting the saved request or opening.
+    const boundAssignment = this.boundAssignmentInstructions.get(execution.executionId)
+    if (boundAssignment === undefined && execution.request.allowInternalHelpers !== false) return execution.request
+    const assignment = boundAssignment ?? this.currentAssignmentInstructions(execution)
+    if (boundAssignment === undefined) this.boundAssignmentInstructions.set(execution.executionId, assignment)
     const current = effectiveParticipantInstructions(execution.request, execution.role, this.config.repoRoot, this.config.projectId)
-    return effectiveParticipantModelRequest({ ...current, allowInternalHelpers: true }, this.config, this.currentAssignmentInstructions(execution))
+    return effectiveParticipantModelRequest({ ...current, allowInternalHelpers: true }, this.config, assignment)
   }
 
   private resumeExistingExecution(execution: ParticipantExecutionRecord, boundary: ParticipantNativeExecution): Promise<void> {
@@ -2760,7 +2760,7 @@ export class ParticipantMissionHost {
       await this.closeNativeExecution(id, boundary)
       if (this.boundaries.get(id) === boundary) {
         this.boundaries.delete(id)
-        this.modelPolicyRebindings.delete(id)
+        this.boundAssignmentInstructions.delete(id)
       }
     })().finally(() => { if (this.completedReleases.get(id) === release) this.completedReleases.delete(id) })
     this.completedReleases.set(id, release)
@@ -2799,7 +2799,7 @@ export class ParticipantMissionHost {
         await this.updateExecution(execution.executionId, { phase: 'retired', lastNativeState: outcome })
         await this.closeNativeExecution(execution.executionId, boundary)
         this.boundaries.delete(execution.executionId)
-        this.modelPolicyRebindings.delete(execution.executionId)
+        this.boundAssignmentInstructions.delete(execution.executionId)
       } else {
         const state = retirement.participant
         await this.updateExecution(execution.executionId, { phase: state.activeTurnId === null ? 'execution_custody' : 'retiring', lastNativeState: outcome })
@@ -3025,7 +3025,7 @@ export class ParticipantMissionHost {
       await this.closeNativeExecution(id, boundary)
       if (this.boundaries.get(id) === boundary) {
         this.boundaries.delete(id)
-        this.modelPolicyRebindings.delete(id)
+        this.boundAssignmentInstructions.delete(id)
       }
     }))
     await this.bridge.close?.()

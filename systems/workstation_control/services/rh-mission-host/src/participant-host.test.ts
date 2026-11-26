@@ -1501,8 +1501,8 @@ test('Host release delivers complete current instructions and assignment to the 
     await h.host.freshOrganization({ mode: 'read', kind: 'responsibility', id: 'mission.role1' })
     // The callback must derive the current body even without the recovery flag
     // that nativeRequest uses to distinguish an already-retained request.
-    const policyOwner = h.host as unknown as { modelPolicyRebindings: Set<string> }
-    policyOwner.modelPolicyRebindings.delete('root')
+    const policyOwner = h.host as unknown as { boundAssignmentInstructions: Map<string, string> }
+    policyOwner.boundAssignmentInstructions.delete('root')
     const original = h.live.get('root')!
     const helper: ManagedParticipantState = { ...structuredClone(original), threadId: 'thread-helper', mode: 'turn', goal: null,
       internalHelperParentThreadId: 'thread-root', control: { ...original.control!, custodyId: 'custody-helper', held: true } }
@@ -1758,13 +1758,17 @@ test('cold recovery and later same-boundary resume use one current-policy clarif
     resumeExistingExecution(execution: ParticipantExecutionRecord, boundary: ParticipantNativeExecution): Promise<void>
   }
   try {
-    await h.add('root', 'mission.role1', 'role1')
+    await h.add('root', 'mission.role1', 'researcher', 'original-assignment')
     const original = structuredClone(h.store.snapshot().executions.root!.request)
     await h.host.initialize()
     await privateHost.startExecution(h.store.snapshot().executions.root!, true, true)
     assert.deepEqual(h.nativeRequests.map(item => item.operation), ['recover'])
     assert.deepEqual(h.nativeRequests[0]!.request, effectiveParticipantModelRequest({ ...original, allowInternalHelpers: true }, h.config, original.objective))
     assert.deepEqual(h.store.snapshot().executions.root!.request, original)
+    const assignment = h.rows.get('assignment:original-assignment')!
+    h.rows.set('assignment:original-assignment', { ...assignment, revision: assignment.revision + 1,
+      document: { ...assignment.document, instructions: 'Revised direction for the original assignment on this same family.' } })
+    await h.host.freshOrganization({ mode: 'read', kind: 'assignment', id: 'original-assignment' })
     blocked = false
     await privateHost.resumeExistingExecution(h.store.snapshot().executions.root!, privateHost.boundaries.get('root')!)
     assert.deepEqual(h.nativeRequests.map(item => item.operation), ['recover', 'resume'])
