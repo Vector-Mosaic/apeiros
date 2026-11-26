@@ -525,8 +525,8 @@ export class ParticipantCalculations {
   private filename(executionId: string, id: string): string {
     return path.join(this.options.directory, digest(executionId), digest(id) + '.json')
   }
-  private async directory(): Promise<void> {
-    await fs.promises.mkdir(this.options.directory, { recursive: true, mode: 0o700 })
+  private async directory(create = true): Promise<void> {
+    if (create) await fs.promises.mkdir(this.options.directory, { recursive: true, mode: 0o700 })
     let current = this.options.directory
     while (true) {
       const stat = await fs.promises.lstat(current)
@@ -597,9 +597,12 @@ export class ParticipantCalculations {
     } finally { await file.close() }
   }
   async read(executionId: string, calculationId: string): Promise<CalculationRecord | null> {
-    await this.directory()
+    return this.readRegistered(executionId, calculationId, true)
+  }
+  private async readRegistered(executionId: string, calculationId: string, createDirectory: boolean): Promise<CalculationRecord | null> {
+    await this.directory(createDirectory)
     let raw: unknown
-    try { raw = await this.readJson(this.filename(executionId, calculationId), RECORD_LIMIT, true) }
+    try { raw = await this.readJson(this.filename(executionId, calculationId), RECORD_LIMIT, true, createDirectory ? undefined : this.options.directory) }
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error }
     const record = object(raw) as unknown as CalculationRecord
     if (record.schemaVersion !== SCHEMA || record.missionId !== this.options.missionId ||
@@ -717,6 +720,7 @@ export class ParticipantCalculations {
   }
   private exactOutcome(record: CalculationRecord, operationId: string, outcome: ManagedParticipantCommandOutcome): void {
     if (outcome.executionId !== record.registeredBy.executionId || outcome.operationId !== operationId ||
+        (outcome.state === 'completed' && outcome.custodyId !== record.launchScope.custodyId) ||
         (record.stop?.operation.custodyId && outcome.custodyId !== record.stop.operation.custodyId) ||
         (outcome.result && (outcome.result.itemId !== record.target?.itemId || outcome.result.processId !== record.target?.processId ||
           outcome.result.turnId !== record.target?.turnId || outcome.result.sourceCommandMatches !== true))) throw new Error('calculation_native_outcome_binding_changed')
@@ -787,12 +791,14 @@ export class ParticipantCalculations {
   }
   /** Called only for an effective Host operational pause after native admission
    * is held. It cannot create a scientific withdrawal or resume a calculation. */
-  async stop(executionId: string, calculationId: string, pauseOperationId: string): Promise<CalculationDisposition> {
+  async stop(executionId: string, calculationId: string, pauseOperationId: string,
+    closedOriginal?: ParticipantClosedNativeCustody): Promise<CalculationDisposition> {
     string(pauseOperationId)
     return this.locked(executionId, async () => {
       const record = await this.read(executionId, calculationId)
       if (!record) return pending('calculation_not_registered')
       if (!(await this.options.owners.admissionHeld(record.registeredBy))) return pending('native_admission_not_held', record.target)
+      if (closedOriginal && this.canReadClosedCompletion(record)) return this.closedCompletion(record, closedOriginal)
       if (record.retainedTerminal && record.observation?.settlement?.descendantStatus === 'settled') {
         const prior = record.observation
         try {
@@ -812,13 +818,13 @@ export class ParticipantCalculations {
         record.observation = observation; await this.write(record); return observation
       }
       if (problem) return pending(problem, record.target)
-      if (record.admission.state !== 'supported') return pending('calculation_source_or_stopping_support_unverified', record.target)
       const pollId = randomUUID()
       const before = await this.options.owners.control(record.target!, this.operation(record, 'poll', pollId))
       this.exactOutcome(record, pollId, before)
       let current = before
       if (before.state !== 'completed' || before.result === null || before.result.error !== null || before.result.snapshotMode !== 'current') return pending('current_command_state_unknown', record.target)
       if (!before.result.exited) {
+        if (record.admission.state !== 'supported') return pending('calculation_source_or_stopping_support_unverified', record.target)
         if (!record.stop) {
           const operation: ManagedParticipantCommandOperation = {
             ...this.operation(record, 'poll', 'calculation-stop-' + digest([this.options.missionId, record.registrationOperationId])),
@@ -865,7 +871,7 @@ export class ParticipantCalculations {
         if (current.result.descendantStatus !== 'settled') observation.reason = 'calculation_tree_unestablished'
         else {
           try {
-            const retained = await this.receipt(record)
+            const retained = record.admission.state === 'supported' ? await this.receipt(record) : await this.completedMaterials(record)
             if (retained.receipt.exitCode !== current.result.exitCode) throw new Error('calculation_receipt_exit_mismatch')
             observation = { ...observation, state: 'stopped', reason: 'terminal_workload_state_retained',
               disposition: retained.receipt.disposition, receipt: retained.receipt, files: retained.files }
@@ -880,6 +886,66 @@ export class ParticipantCalculations {
       await this.write(record)
       return observation
     })
+  }
+  /** A target is published only after the native owner matched its original
+   * command and working directory in its single-use registration interval. */
+  private canReadClosedCompletion(record: CalculationRecord): boolean {
+    return record.target !== null && record.stop === null && (!record.retainedTerminal
+      || record.observation?.settlement?.source === 'original_closed_native_command')
+  }
+  private async completedMaterials(record: CalculationRecord, recheckDigests = false): Promise<NonNullable<CalculationRecord['retainedTerminal']>> {
+    const retained = await this.receipt(record)
+    if (retained.receipt.disposition !== 'completed') throw new Error('calculation_completion_receipt_required')
+    if (record.retainedTerminal && !recheckDigests) return retained // receipt() rechecked the original file pins
+    for (const pin of retained.files) {
+      if (!/^sha256:[0-9a-f]{64}$/.test(pin.identity)) throw new Error('calculation_completion_file_digest_required')
+      const file = await fs.promises.open(pin.path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
+      try {
+        if (await fs.promises.realpath('/proc/self/fd/' + file.fd) !== pin.path || !this.matchesPin(await file.stat(), pin)) throw new Error('calculation_saved_material_changed')
+        const hash = createHash('sha256')
+        for await (const chunk of file.createReadStream({ autoClose: false })) hash.update(chunk)
+        if ('sha256:' + hash.digest('hex') !== pin.identity || !this.matchesPin(await file.stat(), pin)) throw new Error('calculation_saved_material_changed')
+      } finally { await file.close() }
+    }
+    return retained
+  }
+  /** The stopped recovery owner supplies its own authenticated closure under the
+   * actual runtime lease. Inspection has no native or publication capability. */
+  static async inspectClosedCompletion(input: {
+    directory: string; missionId: string; executionId: string; participantId: string; workspaceRoot: string;
+    calculationId: string; closed: ParticipantClosedNativeCustody
+  }): Promise<CalculationDisposition> {
+    const reader = new ParticipantCalculations({ directory: input.directory, missionId: input.missionId,
+      get owners(): CalculationOwners { throw new Error('stopped_calculation_native_owner_unavailable') } })
+    const record = await reader.readRegistered(input.executionId, input.calculationId, false)
+    if (!record || record.registeredBy.participantId !== input.participantId || record.workspaceRoot !== input.workspaceRoot
+        || !reader.canReadClosedCompletion(record)) return pending('closed_calculation_registration_not_confirmed')
+    return reader.closedCompletion(record, input.closed, false)
+  }
+  private async closedCompletion(record: CalculationRecord, closed: ParticipantClosedNativeCustody, publish = true): Promise<CalculationDisposition> {
+    const target = record.target!
+    const commands = closed.commands.filter(command => command.itemId === target.itemId)
+    const command = commands[0]
+    if (closed.custodyId !== record.launchScope.custodyId || closed.executionId !== target.executionId || closed.nativeThreadId !== target.nativeThreadId
+        || closed.finalCommandSequence === null || closed.finalCommandSequence <= record.launchScope.afterCommandSequence
+        || commands.length !== 1 || !command || command.turnId !== target.turnId || command.processId !== target.processId
+        || !['completed', 'failed'].includes(command.status) || command.descendantStatus !== 'settled' || !Number.isSafeInteger(command.exitCode)) {
+      return pending('closed_calculation_command_not_confirmed', target)
+    }
+    try {
+      const retained = await this.completedMaterials(record, !publish)
+      if (retained.receipt.exitCode !== command.exitCode) throw new Error('calculation_receipt_exit_mismatch')
+      const observation: CalculationDisposition = { state: 'stopped', reason: 'closed_native_terminal_workload_state_retained',
+        target, disposition: 'completed', receipt: retained.receipt, files: retained.files, nativeOutcome: null,
+        settlement: { source: 'original_closed_native_command', custodyId: closed.custodyId, descendantStatus: 'settled' } }
+      if (publish && !record.retainedTerminal) {
+        record.retainedTerminal = retained; record.observation = observation
+        await this.write(record)
+      }
+      return observation
+    } catch (error) {
+      return pending(error instanceof Error ? error.message : 'calculation_state_readback_failed', target)
+    }
   }
   /** Reconcile retained work only after Host has established that recovery never
    * bound a new Session and the exact original Session is physically closed.
@@ -906,6 +972,9 @@ export class ParticipantCalculations {
           // This is a complete held prelaunch interval, not an inference from
           // target absence or from a later Session's empty command inventory.
           outcome = { ...pending('closed_native_interval_without_launch'), state: 'not_launched' }
+        } else if (this.canReadClosedCompletion(record)) {
+          const original = closedCustodies.find(closed => closed.custodyId === record.launchScope.custodyId)
+          if (original) outcome = await this.closedCompletion(record, original)
         } else if (record.target && record.retainedTerminal && record.observation?.state === 'stopped'
             && record.observation.settlement?.descendantStatus === 'settled') {
           const native = record.observation.nativeOutcome

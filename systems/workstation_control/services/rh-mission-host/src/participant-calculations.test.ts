@@ -102,7 +102,7 @@ async function fixture(t: test.TestContext) {
   }
   const options = { directory: path.join(root, 'custody'), missionId: 'rh', owners }
   const store = new ParticipantCalculations(options)
-  async function receipt(disposition: 'saved' | 'completed' = 'saved', revision = 1) {
+  async function receipt(disposition: 'saved' | 'completed' = 'saved', revision = 1, hashed = false) {
     const filename = path.join(workspace, 'state.json')
     await fs.promises.writeFile(filename, '{"next":10,"sum":45}', { mode: 0o600 })
     const stat = await fs.promises.stat(filename)
@@ -110,7 +110,8 @@ async function fixture(t: test.TestContext) {
       schemaVersion: 'workstation_control.rh_calculation_state.v1', calculationId: plan.calculationId,
       runToken: plan.runToken, sourceIdentity: plan.source.identity, parameters: plan.parameters, inputs: plan.inputs,
       revision, disposition, exitCode: exitCode ?? 0, progress: { completed: 10, total: 100 },
-      files: [{ path: filename, size: stat.size, identity: 'saved-computation-one' }],
+      files: [{ path: filename, size: stat.size, identity: hashed
+        ? 'sha256:' + createHash('sha256').update(await fs.promises.readFile(filename)).digest('hex') : 'saved-computation-one' }],
       continuation: disposition === 'saved' ? 'Continue from next=10 and sum=45' : null,
       resumedFrom: plan.resumeFrom ?? null,
       resumedMaterials: plan.resumeMaterials ?? null,
@@ -252,6 +253,58 @@ test('unverified source/support remains attributed custody and never licenses a 
   assert.equal((await f.store.stop(caller.executionId, f.plan.calculationId, 'pause')).reason, 'calculation_source_or_stopping_support_unverified')
   assert.equal(f.stops(), 0)
   assert.equal((await f.store.protectedMaterials(caller.executionId)).length, 1)
+  f.finish()
+  f.nativeSession('other-session')
+  await assert.rejects(f.store.stop(caller.executionId, f.plan.calculationId, 'pause'), /native_outcome_binding_changed/)
+  f.nativeSession('native-session-one')
+  await f.receipt('saved', 1, true)
+  assert.equal((await f.store.stop(caller.executionId, f.plan.calculationId, 'pause')).reason, 'calculation_completion_receipt_required')
+  await f.receipt('completed', 1, true)
+  f.descendants('unestablished')
+  assert.equal((await f.store.stop(caller.executionId, f.plan.calculationId, 'pause')).reason, 'calculation_tree_unestablished')
+  f.descendants('settled')
+  assert.equal((await f.store.stop(caller.executionId, f.plan.calculationId, 'pause')).disposition, 'completed')
+  assert.ok(f.calls.every(action => action === 'poll'))
+})
+
+test('an exact closed command can establish prior completion without a new native poll or a stop demonstration', async t => {
+  const f = await fixture(t)
+  f.owners.readPlanSupport = async (_actor, plan) => ({ state: 'unverified', planDigest: calculationPlanDigest(plan), evidence: {} })
+  await f.store.register('register', caller, f.plan)
+  f.launch()
+  await f.store.stop(caller.executionId, f.plan.calculationId, 'initial-pause')
+  const calls = [...f.calls]
+  const command: ParticipantClosedNativeCustody['commands'][number] = { itemId: f.target.itemId, turnId: f.target.turnId,
+    processId: f.target.processId, status: 'completed', exitCode: 0, descendantStatus: 'settled' }
+  const c = closedStop(f, 1, [command])
+  await f.receipt('completed', 1, true)
+  const inspection = { directory: f.options.directory, missionId: f.options.missionId, executionId: caller.executionId,
+    participantId: caller.participantId, workspaceRoot: f.workspace, calculationId: f.plan.calculationId, closed: c.closed }
+  const before = await f.store.read(caller.executionId, f.plan.calculationId)
+  assert.equal((await ParticipantCalculations.inspectClosedCompletion(inspection)).disposition, 'completed')
+  assert.deepEqual(await f.store.read(caller.executionId, f.plan.calculationId), before, 'stopped inspection cannot publish or dispatch')
+  assert.equal((await ParticipantCalculations.inspectClosedCompletion({ ...inspection, workspaceRoot: f.root })).state, 'pending')
+  assert.equal((await ParticipantCalculations.inspectClosedCompletion({ ...inspection,
+    closed: { ...c.closed, custodyId: 'other-session' } })).state, 'pending')
+  const stop = () => c.stop(caller.executionId, 'current-pause', c.closed.custodyId)
+  for (const wrong of [{ ...command, turnId: 'other-turn' }, { ...command, processId: 'other-process' },
+    { ...command, descendantStatus: 'unestablished' as const }, { ...command, exitCode: 1 }]) {
+    c.closed.commands = [wrong]
+    assert.equal((await stop()).status, 'pending')
+  }
+  c.closed.commands = [command]
+  await fs.promises.writeFile(path.join(f.workspace, 'state.json'), '{"next":10,"sum":46}')
+  assert.equal((await stop()).status, 'pending', 'same-length substitution before first acceptance must fail')
+  await f.receipt('completed', 1, true)
+  assert.equal((await stop()).status, 'ready')
+  const recorded = await f.store.read(caller.executionId, f.plan.calculationId)
+  assert.equal(recorded?.stop, null)
+  assert.equal(recorded?.observation?.nativeOutcome, null)
+  assert.equal(recorded?.observation?.settlement?.custodyId, c.closed.custodyId)
+  assert.equal((await stop()).status, 'ready', 'a second check reads the originally pinned files')
+  await fs.promises.writeFile(path.join(f.workspace, 'state.json'), '{"next":10,"sum":46}')
+  assert.equal((await stop()).status, 'pending', 'same-size changed material invalidates replay')
+  assert.deepEqual(f.calls, calls)
 })
 
 test('an uncertain stop retains original action and restart reconciles without duplicate input', async t => {
@@ -566,6 +619,7 @@ function canonicalFixture(value: unknown): string {
 
 test('actual inline calculation binds qualified saved-work resumption and keeps its arithmetic through Host stopping', { skip: process.platform !== 'linux' }, async t => {
   const f = await fixture(t)
+  f.nativeSession('fixture-native-session')
   await fs.promises.writeFile(f.source, cooperativeSource, { mode: 0o400 })
   const sourceText = await fs.promises.readFile(f.source, 'utf8')
   const source = { reference: 'capture-artifact:fixture-program#0', identity: 'sha256:' + createHash('sha256').update(sourceText).digest('hex') }

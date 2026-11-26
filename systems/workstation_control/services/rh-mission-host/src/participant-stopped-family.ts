@@ -103,7 +103,7 @@ function withoutObservationTimes(readback: JsonObject): JsonObject {
   return value
 }
 
-function closure(execution: ParticipantExecutionRecord, member: JsonObject, custodyId: string,
+export function heldMemberClosure(execution: ParticipantExecutionRecord, member: JsonObject, custodyId: string,
   past: Record<string, ParticipantClosedNativeCustody>, closedAt: string, failed?: FailedCommandFamily): ParticipantClosedNativeCustody {
   const control = object(member.control), threadId = text(member.threadId)
   requireFact(member.executionId === execution.executionId && control.executionId === execution.executionId && control.custodyId === custodyId
@@ -207,7 +207,7 @@ function stoppedFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
   requireFact(native.lifecycle === (failed ? 'parking' : 'suspended') && root.helpersCoverage === 'current_family_incarnation' && natural(root.helperGeneration)
     && ['familyAdmittedTools','familyActiveInference','familyActiveOwnerOperations'].every(key => root[key] === 0)
     && natural(root.familyWaitingInference) && (parked || (root.familyWaitingInference === 0 && root.waitingInference === 0 && root.blockedTools === 0)), 'family_work_unresolved')
-  const closed = closure(execution,native,text(execution.nativeCustodyId),execution.closedNativeCustodies,closeTime,failed)
+  const closed = heldMemberClosure(execution,native,text(execution.nativeCustodyId),execution.closedNativeCustodies,closeTime,failed)
   const helpers: ParticipantClosedNativeCustody[] = [], members = rows(root.helperMembers), snapshots = rows(native.internalHelpers)
   const expectedFiles = new Set([closed.nativeThreadId]), retainedIds = new Set<string>(), currentMembers = new Set<string>()
   for (const member of members) {
@@ -217,7 +217,7 @@ function stoppedFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
     currentMembers.add(id)
     const actual = matching[0]!, control = object(actual.control), old = helper.closedNativeCustodies[helper.nativeCustodyId]
     requireFact(actual.mode === 'turn' && actual.goalStatus === null && time(actual.observedAt) <= pre, 'helper_snapshot_invalid')
-    const result = closure(execution,actual,helper.nativeCustodyId,helper.closedNativeCustodies,closeTime)
+    const result = heldMemberClosure(execution,actual,helper.nativeCustodyId,helper.closedNativeCustodies,closeTime)
     if (member.closed === true) {
       requireFact(old && actual.lifecycle === 'retired' && actual.activeTurnId === null && control.blockedTools === 0 && control.waitingInference === 0
         && text(member.retirementOperationId) && member.finalCommandSequence === result.finalCommandSequence
