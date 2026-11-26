@@ -2123,6 +2123,10 @@ const NORMAL_ROOT_ACTIVITY_METHODS = new Set([
   'thread/tokenUsage/updated',
 ])
 
+function nativeTurnFailedForQuota(turn: { status?: unknown; error?: { codexErrorInfo?: unknown } | null } | null | undefined): boolean {
+  return turn?.status === 'failed' && turn.error?.codexErrorInfo === 'usageLimitExceeded'
+}
+
 function safeCodexErrorInfo(value: unknown): Readonly<{
   subtype: GoalEpochDiagnosticErrorSubtype
   code: number | null
@@ -5782,7 +5786,8 @@ export class CodexAppServerBoundary
         state.activeTurnId = activeTurnId
         if (turns[0]) {
           if (typeof turns[0].id !== 'string' || typeof turns[0].status !== 'string') throw new Error('invalid latest managed turn metadata')
-          latestTurn = { id: turns[0].id, status: turns[0].status }
+          latestTurn = { id: turns[0].id, status: turns[0].status,
+            ...(nativeTurnFailedForQuota(turns[0]) ? { quotaFailure: true as const } : {}) }
         }
       }),
       read('goal', async () => {
@@ -5942,7 +5947,8 @@ export class CodexAppServerBoundary
             || control.custodyId !== after.custodyId) return result
         const page = extractResult(await this.request('thread/turns/list', { threadId, limit: 1, sortDirection: 'desc' }))
         const latest = page?.data?.[0]
-        if (latest?.id !== after.turnId || latest.status !== 'interrupted') return result
+        if (latest?.id !== after.turnId || (after.quotaFailure === true
+          ? !nativeTurnFailedForQuota(latest) : latest.status !== 'interrupted')) return result
       }
       if (active && (control.held || managed.internalHelperClosed || managed.custodyId !== active.custodyId
           || control.custodyId !== active.custodyId || binding?.descendant?.parentThreadId !== managed.internalHelperParentThreadId

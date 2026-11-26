@@ -378,16 +378,18 @@ test('live allowance selects the attached participant connection and never mater
 test('cold and in-place bounded resume start only the unfinished interrupted turn and reconcile uncertain delivery without replay', async t => {
   const h = await harness()
   t.after(() => h.cleanup())
-  const ids = ['cold', 'held', 'uncertain', 'partial', 'active', 'finished']
+  const ids = ['cold', 'held', 'uncertain', 'partial', 'active', 'finished', 'quota', 'other-failure', 'quota-busy']
   for (const id of ids) {
     await h.add(id, 'mission.role1', 'admission_reviewer', 'assignment-' + id)
     await h.store.update(state => {
       const execution = state.executions[id]!
       execution.request = { ...execution.request, mode: 'turn', initialInput: { deliveryId: 'initial-' + id, text: 'Review the exact claim.' } }
     })
-    const status = id === 'finished' ? 'completed' : id === 'active' ? 'inProgress' : 'interrupted'
+    const quotaFailure = id === 'quota' || id === 'quota-busy'
+    const status = quotaFailure || id === 'other-failure' ? 'failed' : id === 'finished' ? 'completed' : id === 'active' ? 'inProgress' : 'interrupted'
     h.live.set(id, { ...h.live.get(id)!, mode: 'turn', goal: null,
-      activeTurnId: status === 'inProgress' ? 'original-turn' : null, latestTurn: { id: 'original-turn', status } })
+      pendingOwnerOperations: id === 'quota-busy' ? 1 : 0,
+      activeTurnId: status === 'inProgress' ? 'original-turn' : null, latestTurn: { id: 'original-turn', status, ...(quotaFailure ? { quotaFailure: true } : {}) } })
   }
   const owner = h.host as unknown as {
     boundaryFactory: { create(workspace: string, callback: ParticipantBoundaryCallbacks): ParticipantNativeExecution }
@@ -419,6 +421,8 @@ test('cold and in-place bounded resume start only the unfinished interrupted tur
       const id = threadId.slice('thread-'.length)
       assert.equal(options?.afterInterruptedTurn?.turnId, 'original-turn')
       assert.equal(options?.afterInterruptedTurn?.custodyId, 'custody-' + id)
+      assert.equal(options?.afterInterruptedTurn?.quotaFailure, id === 'quota' ? true : undefined)
+      if (id === 'quota') assert.match(input.text, /original operation ID/)
       assert.notEqual(input.deliveryId, 'initial-' + id)
       assert.notEqual(input.text, 'Review the exact claim.')
       const result = { deliveryId: input.deliveryId, nativeTurnId: null, nativeInputId: null, reason: null }
@@ -450,11 +454,11 @@ test('cold and in-place bounded resume start only the unfinished interrupted tur
       }
     }
     const execution = h.host.lookupExecution(id)!
-    assert.equal(execution.phase, id === 'finished' ? 'completed' : id === 'uncertain' ? 'unknown' : 'running')
+    assert.equal(execution.phase, id === 'finished' ? 'completed' : ['uncertain', 'other-failure', 'quota-busy'].includes(id) ? 'unknown' : 'running')
     assert.equal(execution.nativeThreadId, 'thread-' + id)
     if (id === 'uncertain') assert.equal(execution.failure?.reason, 'native_turn_not_active_after_release')
   }
-  assert.deepEqual(starts, ['cold', 'held', 'uncertain', 'partial'])
+  assert.deepEqual(starts, ['cold', 'held', 'uncertain', 'partial', 'quota'])
   assert.deepEqual(reconciled, ['thread-uncertain', 'thread-uncertain'])
 })
 

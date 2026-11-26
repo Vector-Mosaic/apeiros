@@ -1598,8 +1598,8 @@ export class ParticipantMissionHost {
     return resuming
   }
 
-  /** Releasing a parked Session preserves a surviving turn. An interrupted
-   * bounded turn has no native scheduler to start its successor. */
+  /** A released bounded assignment has no native scheduler to continue a turn
+   * interrupted by its owner or terminated by an exhausted account. */
   private async recordTurnActivation(execution: ParticipantExecutionRecord, boundary: ParticipantNativeExecution,
     actual: ManagedParticipantState, resumed: boolean): Promise<void> {
     const binding = this.binding(execution)
@@ -1613,16 +1613,23 @@ export class ParticipantMissionHost {
         && this.disposition(now) === 'continue'
     }
     const previous = actual.latestTurn
+    const quotaFailure = previous?.status === 'failed' && previous.quotaFailure === true
+      && execution.assignmentId !== null && actual.pendingOwnerOperations === 0 && actual.control?.activeOwnerOperations === 0
     if (resumed && custodyId && actual.mode === 'turn' && actual.threadId === binding.nativeThreadId
         && actual.executionId === binding.executionId && actual.freshness === 'fresh' && actual.lifecycle === 'active'
         && actual.control?.custodyId === custodyId && !actual.control.held && !actual.control.unsupportedReason && !actual.uncertainInputs.length
-        && actual.activeTurnId === null && previous?.status === 'interrupted' && eligible()) {
-      const id = operationId(execution.executionId, 'continue_interrupted_turn:' + previous.id)
-      const request = { kind: 'continue_interrupted_turn', interrupted_turn_id: previous.id, assignment_id: execution.assignmentId }
+        && actual.activeTurnId === null && previous && (previous.status === 'interrupted' || quotaFailure) && eligible()) {
+      const kind = quotaFailure ? 'continue_quota_failed_turn' : 'continue_interrupted_turn'
+      const id = operationId(execution.executionId, kind + ':' + previous.id)
+      const request = quotaFailure
+        ? { kind, failed_turn_id: previous.id, assignment_id: execution.assignmentId }
+        : { kind, interrupted_turn_id: previous.id, assignment_id: execution.assignmentId }
       let pending = false
-      let outcome = await boundary.presentParticipantInput(binding.nativeThreadId, { deliveryId: id,
-        text: 'Your previous turn was interrupted. Continue the unfinished work of your current assignment from this thread. Check the original outcome of any pending submission. If the work is already complete, report its existing result and finish.' }, {
-        afterInterruptedTurn: { turnId: previous.id, custodyId, admit: async () => {
+      const continuation = quotaFailure
+        ? 'The account reached its usage limit during your previous turn. Continue your existing assignment on this thread. For any previous submission, look up the outcome by its original operation ID and reconcile any uncertain outcome before submitting further work. If the work is complete, report its existing result and finish.'
+        : 'Your previous turn was interrupted. Continue the unfinished work of your current assignment from this thread. Check the original outcome of any pending submission. If the work is already complete, report its existing result and finish.'
+      let outcome = await boundary.presentParticipantInput(binding.nativeThreadId, { deliveryId: id, text: continuation }, {
+        afterInterruptedTurn: { turnId: previous.id, custodyId, ...(quotaFailure ? { quotaFailure: true } : {}), admit: async () => {
           if (!eligible()) return false
           try {
             const admission = await this.requireControl().admit(() => eligible() ? this.operations.begin(id, binding, request) : Promise.resolve(null))

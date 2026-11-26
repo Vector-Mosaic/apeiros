@@ -40,9 +40,9 @@ export type ManagedParticipantInputOptions = Readonly<{
   requireHeld?: true
   /** The helper's parent has already opened this turn under the named native custody. */
   activeHelperTurn?: Readonly<{ turnId: string; custodyId: string }>
-  /** Claim a continuation only while its exact interrupted turn is still the latest
-   * on this idle root. The Host durably admits the one start at this boundary. */
-  afterInterruptedTurn?: Readonly<{ turnId: string; custodyId: string; admit: () => Promise<boolean> }>
+  /** Claim a continuation of the named interrupted turn, or with quotaFailure,
+   * the named native quota denial. The Host admits the start on this idle root. */
+  afterInterruptedTurn?: Readonly<{ turnId: string; custodyId: string; quotaFailure?: true; admit: () => Promise<boolean> }>
   /** Must return only after the actual delivery owner durably retains this locator. */
   onPrepared?: (locator: ManagedParticipantInputLocator) => Promise<void>
 }>
@@ -305,7 +305,7 @@ export type ManagedParticipantState = GoalEpochState & ManagedParticipantIdentit
   /** Current original owner plus acknowledged closed custody; never a general OS census. */
   commandCoverage: 'connection_lifetime' | 'closed_custody' | 'recovered_partial'
   /** Fresh bounded native turn metadata; null after a failed read, never inferred completion. */
-  latestTurn: Readonly<{ id: string; status: string }> | null
+  latestTurn: Readonly<{ id: string; status: string; quotaFailure?: true }> | null
   /** Fresh native action admission state; null means it could not be established. */
   control: ManagedParticipantControl | null
 }>
