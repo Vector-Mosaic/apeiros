@@ -21,11 +21,15 @@ export interface ParticipantRecoveryReference {
   evidence: { handle: string; operationId: string; payloadSha256: string; totalBytes: number }
 }
 
-export interface ParticipantCodeModeResolution {
+export type ParticipantCodeModeResolution = {
   kind: 'not_admitted_terminal_preserved'
   recovery: ParticipantRecoveryReference
   originalOperationId: string
   terminalResultSha256: string
+} | {
+  kind: 'interrupted_by_service_closure'
+  recovery: ParticipantRecoveryReference
+  originalYieldsSha256: string
 }
 
 export interface ParticipantClosedCustodyRecovery {
@@ -178,6 +182,13 @@ export function validateParticipantRecoveryReference(value: unknown): asserts va
 
 function validateCollectionResolution(head: ParticipantCodeModeCollection): void {
   const value: unknown = head.resolution
+  if (record(value) && value.kind === 'interrupted_by_service_closure') {
+    if (!exact(value, ['kind','recovery','originalYieldsSha256']) || head.collected || head.cellId === null
+        || head.ordinal < 1 || !head.lastRetainedOperationId || typeof value.originalYieldsSha256 !== 'string'
+        || !/^[a-f0-9]{64}$/.test(value.originalYieldsSha256)) throw new Error('Invalid interrupted native collection')
+    validateParticipantRecoveryReference(value.recovery)
+    return
+  }
   if (!record(value) || !exact(value, ['kind', 'recovery', 'originalOperationId', 'terminalResultSha256'])
       || value.kind !== 'not_admitted_terminal_preserved' || head.collected || head.cellId === null
       || typeof value.originalOperationId !== 'string' || value.originalOperationId !== head.pendingOperationId
@@ -188,7 +199,7 @@ function validateCollectionResolution(head: ParticipantCodeModeCollection): void
   required(value.originalOperationId, 'original rejected collection operation')
 }
 
-/** Stored resolution is published only after the cold owner validates and retains the exact terminal result. */
+/** Operational closure can preserve an interrupted program whose original has no terminal result. */
 export function isCollectionSettled(head: ParticipantCodeModeCollection): boolean {
   if (head.resolution !== undefined) { validateCollectionResolution(head); return true }
   return head.collected
@@ -836,7 +847,7 @@ export class ParticipantStateStore {
   }
 
   /** Persistence half of the cold output owner; evidence validation/retention precedes this call. */
-  async reconcileStoppedCollection(input: { executionId: string; collectionKey: string;
+  async reconcileStoppedCollection(input: { executionId: string; nativeThreadId?: string; collectionKey: string;
     expectedHead: ParticipantCodeModeCollection; resolution: ParticipantCodeModeResolution }): Promise<void> {
     input = structuredClone(input)
     const expected = structuredClone(input.expectedHead)
@@ -847,13 +858,17 @@ export class ParticipantStateStore {
     validateCodeModeCollections({ [key]: settled })
     await this.drain()
     const current = this.snapshot().executions[input.executionId]
-    if (current?.nativeCustodyId === expected.custodyId && isDeepStrictEqual(current.nativeCodeModeCollections[key], settled)) return
+    const member = (execution: ParticipantExecutionRecord | undefined) => input.nativeThreadId === undefined
+      ? execution : execution?.nativeHelpers?.[input.nativeThreadId]
+    const actual = member(current)
+    if (actual?.nativeCustodyId === expected.custodyId && isDeepStrictEqual(actual.nativeCodeModeCollections[key], settled)) return
     await this.update(state => {
       const execution = state.executions[input.executionId]
-      if (!execution || execution.nativeCustodyId !== expected.custodyId || !isDeepStrictEqual(execution.nativeCodeModeCollections[key], expected)) {
+      const owner = member(execution)
+      if (!execution || owner?.nativeCustodyId !== expected.custodyId || !isDeepStrictEqual(owner.nativeCodeModeCollections[key], expected)) {
         throw new Error('Cold collection original changed')
       }
-      execution.nativeCodeModeCollections[key] = settled
+      owner.nativeCodeModeCollections[key] = settled
       execution.updatedAt = new Date().toISOString()
     })
   }

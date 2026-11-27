@@ -11,6 +11,7 @@ import type {
 } from '../../../packages/codex-thread-core/dist/index.js'
 import type { JsonObject, ParticipantBinding } from './mission-bridge.js'
 import type { ParticipantNativeExecution } from './participant-host.js'
+import { participantDigest } from './participant-communications.js'
 import { ParticipantNativeOutputCustody } from './participant-native-output.js'
 import { ParticipantOperationCustody, ParticipantResultCustody } from './participant-results.js'
 import { ParticipantStateStore, type ParticipantExecutionRecord, type ParticipantRecoveryReference } from './participant-state.js'
@@ -248,6 +249,32 @@ test('collection waits for held and drained native admission before retaining a 
     assert.deepEqual(h.state.snapshot().executions[binding.executionId]!.nativeCodeModeCollections, {})
     assert.deepEqual(h.native.calls, [], 'no original poll is admitted from an unstable census')
   }
+})
+
+test('settled output history adds no execution rereads when a new cell needs collection', async context => {
+  const counts: number[] = []
+  for (const settledCount of [0, 64]) {
+    const h = await fixture(context)
+    await h.state.update(state => {
+      const heads = state.executions[binding.executionId]!.nativeCodeModeCollections
+      for (let i = 0; i < settledCount; i++) {
+        const identity = { custodyId, turnId: 'previous-turn', callId: `previous-call-${i}`, cellId: `previous-cell-${i}` }
+        const key = hash(JSON.stringify([custodyId, identity.turnId, identity.callId, identity.cellId]))
+        heads[key] = { ...identity, ordinal: 0, pendingOperationId: null, collected: true,
+          lastRetainedOperationId: hash(`${binding.executionId}\0host-code-mode:${key}:0`) }
+      }
+    })
+    const roster = context.mock.method(h.state, 'snapshot')
+    const scoped = context.mock.method(h.state, 'readExecution')
+    const outcome = await h.output.collect(binding.executionId)
+    assert.equal(outcome.status, 'ready')
+    assert.deepEqual(h.native.calls.map(call => [call.action, call.cellId]), [['poll', cell.cellId], ['acknowledge', cell.cellId]])
+    assert.equal(roster.mock.callCount(), 0)
+    assert.ok(scoped.mock.calls.every(call => call.arguments[0] === binding.executionId))
+    counts.push(scoped.mock.callCount())
+  }
+  assert.ok(counts[0]! > 0)
+  assert.equal(counts[1], counts[0])
 })
 
 test('ordinary terminal collection during admission drain leaves no stale Host collection or invented receipt', async context => {
@@ -564,4 +591,36 @@ test('stopped terminal preservation cannot overlap an active ordinary collector'
   release.release()
   assert.equal((await collecting).status, 'ready')
   assert.equal(h.state.snapshot().executions[binding.executionId]!.nativeCodeModeCollections[collectionKey]!.resolution, undefined)
+})
+
+test('closed helper retains yielded originals and an unanswered poll with an interrupted disposition', async context => {
+  const h = await helperFixture(context), caller = { ...binding, nativeThreadId:h.threadId }
+  await h.state.reconcileNativeHelpers({executionId:binding.executionId, rootNativeThreadId:binding.nativeThreadId,
+    rootCustodyId:custodyId, members:[{threadId:h.threadId,parentThreadId:binding.nativeThreadId,custodyId:h.helperCustody}]})
+  const key = hash(JSON.stringify([h.helperCustody,cell.turnId,cell.callId,cell.cellId]))
+  const polls = [0,1].map(ordinal=>hash(binding.executionId+'\0host-code-mode:'+key+':'+ordinal))
+  for (const [ordinal,id] of polls.entries()) {
+    const operation = {operationId:id,action:'poll' as const,custodyId:h.helperCustody,
+      turnId:cell.turnId,callId:cell.callId,cellId:cell.cellId!}
+    const request = {tool:'host_code_mode_collection',source:{kind:'host_native_execution_observation',
+      execution_id:binding.executionId,native_thread_id:h.threadId,custody_id:h.helperCustody,
+      root_native_thread_id:binding.nativeThreadId,parent_native_thread_id:binding.nativeThreadId},operation}
+    await h.operations.begin(id,caller,request)
+    if (ordinal === 0) await h.operations.complete(id,caller,request,{executionId:binding.executionId,custodyId:h.helperCustody,
+      operationId:id,state:'completed',reason:null,result:{...cell,source:'live',acknowledged:false,terminal:false,
+        runtimeResponse:{Yielded:{cell_id:cell.cellId,content_items:[{type:'text',text:'partial'}]}}}})
+  }
+  const expectedHead = {...cell,custodyId:h.helperCustody,ordinal:1,pendingOperationId:polls[1]!,lastRetainedOperationId:polls[0]!,collected:false}
+  await h.state.update(state=>{state.executions[binding.executionId]!.nativeHelpers![h.threadId]!.nativeCodeModeCollections[key] = expectedHead})
+  const original = await h.output.readInterruptedYields(h.state.snapshot().executions[binding.executionId]!,h.threadId,key)
+  assert.deepEqual(original.map(p=>p.state),['yielded','pending'])
+  const recovery = terminalRecovery(), request = {executionId:binding.executionId,nativeThreadId:h.threadId,collectionKey:key,
+    expectedHead,originalYieldsSha256:participantDigest(original),recovery}
+  await assert.rejects(h.output.reconcileInterruptedCollection({...request,originalYieldsSha256:'0'.repeat(64)}),/yields_changed/)
+  await h.output.reconcileInterruptedCollection(request)
+  await h.output.reconcileInterruptedCollection(request)
+  const result = h.state.snapshot().executions[binding.executionId]!.nativeHelpers![h.threadId]!.nativeCodeModeCollections[key]!
+  assert.deepEqual(result,{...expectedHead,resolution:{kind:'interrupted_by_service_closure',recovery,originalYieldsSha256:request.originalYieldsSha256}})
+  assert.equal((await h.operations.read(polls[1]!,caller)).state,'pending')
+  assert.deepEqual(h.calls,[])
 })

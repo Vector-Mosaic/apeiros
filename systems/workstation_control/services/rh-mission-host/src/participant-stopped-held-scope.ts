@@ -23,6 +23,29 @@ function rows(value: unknown): JsonObject[] {
 function positive(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
 }
+function codeModeOwner(proc: JsonObject, parent: JsonObject | undefined, native: string, uid: number,
+  mainPid: number, binding: Binding, pipes: Set<number>, seen: Set<number>) {
+  const declared = obj(proc.code_mode_parent)
+  check(parent && positive(parent.pid) && !seen.has(parent.pid) && parent.ppid === mainPid && parent.exe === native
+    && parent.uid === uid && parent.cwd === binding.runtime_dir && rows(parent.canonical_fds).length > 0
+    && parent.permission_profile_id === missionPermissionProfileId(binding.mission_id,binding.release_sha)
+    && typeof parent.workspace_root === 'string' && proc.exe === path.join(path.dirname(native),'codex-code-mode-host')
+    && proc.uid === uid && proc.cwd === binding.runtime_dir && rows(proc.canonical_fds).length === 0
+    && positive(proc.pid) && positive(proc.start_ticks) && positive(parent.start_ticks) && parent.start_ticks <= proc.start_ticks
+    && declared.pid === parent.pid && declared.start_ticks === parent.start_ticks && declared.workspace_root === parent.workspace_root,
+  'code_mode_parent_changed')
+  const links = rows(declared.stdio), fds = new Set<number>(), parentFds = new Set<number>()
+  check(links.length === 3, 'code_mode_pipes_changed')
+  for (const link of links) {
+    check(typeof link.fd === 'number' && [0,1,2].includes(link.fd) && !fds.has(link.fd)
+      && positive(link.parent_fd) && link.parent_fd > 2 && !parentFds.has(link.parent_fd)
+      && positive(link.inode) && !pipes.has(link.inode), 'code_mode_pipes_changed')
+    fds.add(link.fd); parentFds.add(link.parent_fd); pipes.add(link.inode)
+  }
+  seen.add(parent.pid)
+  return {pid:proc.pid,start_ticks:proc.start_ticks,native_pid:parent.pid,native_start_ticks:parent.start_ticks,
+    workspace_root:parent.workspace_root}
+}
 function absolute(value: unknown): value is string {
   return typeof value === 'string' && path.isAbsolute(value) && path.normalize(value) === value && !value.includes('\0')
 }
@@ -31,7 +54,7 @@ function absolute(value: unknown): value is string {
  * history files. The kernel proof separately establishes closure of its entire
  * service subtree. Historical custody never supplies a current process or FD. */
 export function verifyHeldRestartScope(before: JsonObject, after: JsonObject, scope: JsonObject, host: JsonObject,
-  executions: readonly ParticipantExecutionRecord[], currentFamilies: ReadonlyMap<string, readonly string[]>, binding: Binding): JsonObject {
+  executions: readonly ParticipantExecutionRecord[], currentFamilies: ReadonlyMap<string, readonly string[]>, binding: Binding, withCodeMode = false): JsonObject {
   const closed = verifyStoppedCommandScope(before, after, scope)
   const origin = obj(scope.before), end = obj(scope.after), pre = obj(before.unit), post = obj(after.unit)
   const physical = obj(before.physical_host), finalHost = obj(after.physical_host), originUnit = obj(origin.unit)
@@ -66,9 +89,14 @@ export function verifyHeldRestartScope(before: JsonObject, after: JsonObject, sc
     workspaceFamilies.set(execution.workspaceRoot,{ execution, threads })
   }
   const occupied = new Set<string>(), participantFiles: JsonObject[] = []
+  const codeModes: JsonObject[] = [], codeModeParents = new Set<number>(), pipeInodes = new Set<number>()
   let bridge = false
   for (const proc of processes) {
     if (proc.pid === mainPid || readerPids.has(Number(proc.pid))) continue
+    if (withCodeMode && Object.hasOwn(proc,'code_mode_parent')) {
+      codeModes.push(codeModeOwner(proc,byPid.get(proc.ppid),native,uid,mainPid,binding,pipeInodes,codeModeParents))
+      continue
+    }
     check(proc.uid === uid && proc.ppid === mainPid && positive(proc.pid) && proc.pid > 1, 'unbound_process')
     const files = rows(proc.canonical_fds)
     if (!Object.hasOwn(proc,'workspace_root')) {
@@ -99,6 +127,7 @@ export function verifyHeldRestartScope(before: JsonObject, after: JsonObject, sc
   }
   check(bridge && workspaceFamilies.size === 0 && participantFiles.length === currentFamilies.size, 'physical_owner_missing')
   return { ...closed, before_observed_at: before.observed_at, invocation_id: pre.InvocationID,
+    ...(withCodeMode ? {code_mode_children:codeModes.sort((a,b)=>Number(a.pid)-Number(b.pid))} : {}),
     participant_files: participantFiles.sort((a,b) => String(a.execution_id).localeCompare(String(b.execution_id))) }
 }
 

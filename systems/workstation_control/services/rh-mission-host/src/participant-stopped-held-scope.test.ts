@@ -42,7 +42,7 @@ function fixture() {
   const host = {retained_readers:[{owner:'capacity',failure:null}]}
   const execution = {executionId:'one',nativeThreadId:'thread-104',workspaceRoot:'/fixture/work/one'} as ParticipantExecutionRecord
   const families = new Map([['one',['thread-104']]])
-  return {before,after,scope,bridge,file,reader,participant,execution,host,families,run:()=>verifyHeldRestartScope(before,after,scope,host,[execution],families,binding)}
+  return {before,after,scope,bridge,file,reader,participant,execution,host,families,run:(withCodeMode = false)=>verifyHeldRestartScope(before,after,scope,host,[execution],families,binding,withCodeMode)}
 }
 
 test('the held restart joins every actual service member, reader and open native history to its original family', () => {
@@ -65,4 +65,17 @@ test('a protected snapshot of the wrong service, bridge, file, reader or family 
     const f = fixture(); change(f)
     assert.throws(f.run,/stopped_recovery_/)
   }
+})
+
+test('an original Code Mode companion is bound to the inventoried native family and all three parent pipes', () => {
+  const f = fixture(), node = f.scope.before.hierarchy.nodes[0]!
+  const links = [0,1,2].map(fd=>({fd,inode:900+fd,parent_fd:50+fd}))
+  const companion = {pid:111,ppid:104,start_ticks:2010,uid:999,exe:f.participant.exe.replace(/codex$/, 'codex-code-mode-host'),
+    cwd:f.participant.cwd,canonical_fds:[],code_mode_parent:{pid:104,start_ticks:2000,workspace_root:f.participant.workspace_root,stdio:links}}
+  f.before.processes.push(companion)
+  node.pids.push(111);node.members.push({...node.members[0]!,pid:111,start_ticks:2010});f.after.original_identities_checked++
+  assert.deepEqual(f.run(true).code_mode_children,[{pid:111,start_ticks:2010,native_pid:104,native_start_ticks:2000,workspace_root:'/fixture/work/one'}])
+  assert.throws(()=>f.run(),/unbound_process/)
+  companion.code_mode_parent.start_ticks--;assert.throws(()=>f.run(true),/code_mode_parent_changed/);companion.code_mode_parent.start_ticks++
+  links[1]!.inode=links[0]!.inode;assert.throws(()=>f.run(true),/code_mode_pipes_changed/)
 })

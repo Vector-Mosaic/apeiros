@@ -6,7 +6,7 @@ import path from 'node:path'
 import test from 'node:test'
 import type { JsonObject } from './mission-bridge.js'
 import { participantRequestBindingMetadata, type ParticipantExecutionRecord } from './participant-state.js'
-import { containedHelperCommandFamily, failedCommandFamily, heldMemberClosure, readContainedHelperCommandOriginal, readFailedCommandOriginal, unstartedPeerFamily, verifyPeerNativeFiles } from './participant-stopped-family.js'
+import { containedHelperCommandFamily, failedCommandFamily, heldMemberClosure, readContainedHelperCommandOriginal, readFailedCommandOriginal, stoppedOutputFamily, unstartedPeerFamily, verifyPeerNativeFiles } from './participant-stopped-family.js'
 
 const observedAt = '2026-11-23T20:30:00.000Z', stoppedAt = '2026-11-23T20:31:00.000Z'
 const command = { itemId: 'command', turnId: 'turn', processId: '197', status: 'completed', exitCode: 0, descendantStatus: 'settled' }
@@ -265,4 +265,43 @@ test('a parked usage-limited peer requires its independently verified original q
   assert.throws(() => unstartedPeerFamily(f.execution,f.row,f.before,f.after,'other-pause',true,false,true), /original_pause_incomplete/)
   const receipt = unstartedPeerFamily(f.execution,f.row,f.before,f.after,'pause',true,false,true)
   assert.equal(receipt.proof.basis,'parked_original_goal')
+})
+
+test('the held output family keeps nonzero command frontiers and binds exactly the helper cells still requiring their output owner', async t => {
+  const f = await fixture(t,true), cell = (id:string) => ({turnId:'turn',callId:'call-'+id,cellId:'cell-'+id})
+  const target = {nativeThreadId:'helper',custodyId:'helper-session',cells:[cell('a'),cell('b')]}
+  const child = f.native.internalHelpers[0]!, last = f.execution.lastNativeState as JsonObject
+  const head = (id:string) => ({custodyId:'helper-session',...cell(id),ordinal:3,collected:false,lastRetainedOperationId:'poll-'+id,pendingOperationId:null})
+  const helper = f.execution.nativeHelpers!.helper!
+  helper.nativeCodeModeCollections={a:head('a'),b:head('b')}
+  Object.assign(child,{threadStatus:{type:'systemError'},latestTurn:{id:'turn',status:'failed'}})
+  Object.assign(child.control,{unresolvedCodeModeExecutions:target.cells})
+  Object.assign(f.native,{lifecycle:'parking'})
+  const pending = ['a','b'].map(id=>({collection_key:id,operation_id:'poll-'+id,native_thread_id:'helper',reason:'native_cell_continues_after_retained_output'}))
+  Object.assign(last,{state:'retained_execution',nativeOutputs:{status:'pending',execution_id:'execution',pending,receipts:[]}})
+  f.execution.phase='suspending';f.row.phase='suspending'
+  f.row.native_helpers=[{nativeThreadId:'helper',nativeCustodyId:'helper-session',pending_native_output_collections:['a','b']}]
+  const receipt = {basis:'verified_service_cgroup_closure',observed_at:stoppedAt,evidence_sha256:'1'.repeat(64)}
+  const run = () => stoppedOutputFamily(f.execution,f.row,f.before,f.after,'pause',receipt,target)
+  assert.deepEqual(run().proof.open_native_threads,['helper','root'])
+  assert.equal(run().closed.finalCommandSequence,1)
+  assert.deepEqual(run().helpers[0]!.commands,[command])
+  assert.deepEqual(child.control.unresolvedCodeModeExecutions,target.cells)
+  child.control.commandSequence=0; assert.throws(run,/command_coverage_incomplete/); child.control.commandSequence=1
+  child.control.activeInference=1;assert.throws(run,/member_work_unresolved/);child.control.activeInference=0
+  Object.assign(child.control,{unresolvedCodeModeExecutions:[cell('a'),cell('other')]});assert.throws(run,/member_work_unresolved/)
+})
+
+test('a repeated operator stop preserves the previous parked cut and rejects any other unbound repetition', async t => {
+  const f = await fixture(t,true)
+  const prior = structuredClone(f.execution.lastNativeState!)
+  f.row.lastNativeState=prior
+  f.execution.lastNativeState!.pause_operation_id='operator'
+  const receipt = {basis:'verified_service_cgroup_closure',observed_at:stoppedAt,evidence_sha256:'1'.repeat(64)}
+  const run=(operator:string)=>stoppedOutputFamily(f.execution,f.row,f.before,f.after,'pause',receipt,undefined,operator)
+  const original=run('operator').proof
+  assert.equal(original.original_family_pause,'pause');assert.equal(original.repeated_operator_stop,'operator')
+  assert.throws(()=>run('different-original'),/original_binding_changed/)
+  f.native.control.activeInference=1
+  assert.throws(()=>run('operator'),/original_binding_changed/)
 })

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 
 import type { ManagedParticipantCodeModeOperation, ManagedParticipantCodeModeOutcome, ManagedParticipantState } from '../../../packages/codex-thread-core/dist/index.js'
+import { participantDigest } from './participant-communications.js'
 import type { JsonObject, ParticipantBinding } from './mission-bridge.js'
 import type { ParticipantNativeExecution } from './participant-host.js'
 import { ParticipantOperationCustody, type ParticipantOperationState } from './participant-results.js'
@@ -87,8 +88,61 @@ export class ParticipantNativeOutputCustody {
     return original
   }
 
+  /** Reopen each original poll under the helper's own binding. An in-flight tail
+   * may still be pending when its service exits. It keeps that actual state. */
+  async readInterruptedYields(execution: ParticipantExecutionRecord, nativeThreadId: string, key: string) {
+    const helper = execution.nativeHelpers?.[nativeThreadId], head = helper?.nativeCodeModeCollections[key]
+    if (!helper || !head || !execution.nativeThreadId || helper.nativeCustodyId !== head.custodyId
+        || head.collected || head.cellId === null || collectionKey(head) !== key || head.ordinal < 1) {
+      throw new Error('participant_interrupted_output_head_changed')
+    }
+    const member = { ...helper, participantId: execution.participantId, executionId: execution.executionId, rootThreadId: execution.nativeThreadId }
+    const caller = { participantId: execution.participantId, executionId: execution.executionId, nativeThreadId }
+    const polls = []
+    for (let ordinal = 0; ordinal <= head.ordinal; ordinal++) {
+      const id = operationId(execution.executionId, key, ordinal), tail = ordinal === head.ordinal
+      let original: ParticipantOperationState
+      try { original = await this.operations.read(id, caller) }
+      catch (error) {
+        if (tail && head.pendingOperationId === null && (error as NodeJS.ErrnoException).code === 'ENOENT') break
+        throw error
+      }
+      if (!sameJSON(original.request, this.request(member, head, id))
+          || (tail && head.pendingOperationId !== null && head.pendingOperationId !== id)) {
+        throw new Error('participant_interrupted_output_poll_changed')
+      }
+      if (original.state === 'pending' && tail) {
+        polls.push({ordinal, id, state:'pending', request_digest: original.requestDigest})
+        break
+      }
+      const outcome = original.response as unknown as ManagedParticipantCodeModeOutcome | undefined
+      const result = outcome?.result, yielded = result?.runtimeResponse?.Yielded
+      if (original.success !== true || original.state !== 'completed' || !outcome || outcome.state !== 'completed'
+          || !this.matches(outcome, member, head, id) || result?.source !== 'live' || result.terminal !== false
+          || !record(yielded) || yielded.cell_id !== head.cellId || !Array.isArray(yielded.content_items)
+          || !result.runtimeResponse || Object.keys(result.runtimeResponse).length !== 1) {
+        throw new Error('participant_interrupted_output_original_not_yielded')
+      }
+      polls.push({ordinal, id, state:'yielded', request_digest: original.requestDigest, response_digest: participantDigest(original.response)})
+    }
+    const last = polls.find(poll => poll.id === head.lastRetainedOperationId)
+    if (!last || last.state !== 'yielded' || (last.ordinal !== head.ordinal - 1 && last.ordinal !== head.ordinal)) {
+      throw new Error('participant_interrupted_output_last_result_changed')
+    }
+    return polls
+  }
+
+  async reconcileInterruptedCollection(input: { executionId: string; nativeThreadId: string; collectionKey: string;
+    expectedHead: ParticipantCodeModeCollection; originalYieldsSha256: string; recovery: ParticipantRecoveryReference }) {
+    if (this.active.has(input.executionId)) throw new Error('participant_native_output_collection_active')
+    const polls = await this.readInterruptedYields(this.execution(input.executionId), input.nativeThreadId, input.collectionKey)
+    if (participantDigest(polls) !== input.originalYieldsSha256) throw new Error('participant_interrupted_output_yields_changed')
+    await this.state.reconcileStoppedCollection({ ...input, resolution: { kind:'interrupted_by_service_closure',
+      recovery:input.recovery, originalYieldsSha256:input.originalYieldsSha256 } })
+  }
+
   private execution(executionId: string): ParticipantExecutionRecord {
-    const execution = this.state.snapshot().executions[executionId]
+    const execution = this.state.readExecution(executionId)
     if (!execution) throw new Error('participant_native_output_execution_unknown')
     return execution
   }
@@ -247,7 +301,12 @@ export class ParticipantNativeOutputCustody {
     const binding: ParticipantBinding = { participantId: execution.participantId, executionId, nativeThreadId: execution.nativeThreadId }
     // One pass per actual cell. A yielded response advances its head, but the
     // next poll belongs to a later ordinary wake, not a busy collection loop.
-    for (const key of Object.keys(this.member(executionId, memberThreadId).nativeCodeModeCollections)) {
+    const heads = this.member(executionId, memberThreadId).nativeCodeModeCollections
+    for (const [key, retainedHead] of Object.entries(heads)) {
+      if (isCollectionSettled(retainedHead)) {
+        if (collectionKey(retainedHead) !== key) throw new Error('participant_native_output_collection_binding_invalid')
+        continue
+      }
       let head = this.currentHead(executionId, key, memberThreadId)
       if (isCollectionSettled(head)) continue
       if (head.custodyId !== actual.control!.custodyId) {
