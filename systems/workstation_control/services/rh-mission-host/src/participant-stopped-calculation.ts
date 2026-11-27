@@ -1,8 +1,9 @@
 import path from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { calculationPlanDigest, type CalculationRecord } from './participant-calculations.js'
 import type { JsonObject } from './mission-bridge.js'
 import type { ParticipantOperationCustody, ParticipantResultCustody } from './participant-results.js'
-import type { ParticipantExecutionRecord, ParticipantRecoveryReference } from './participant-state.js'
+import type { ParticipantClosedNativeCustody, ParticipantExecutionRecord, ParticipantRecoveryReference } from './participant-state.js'
 import { readVerifiedCrashCalculationChecks } from './participant-stopped-recovery.js'
 
 export interface LostCalculationFile { path: string; bytes: number; sha256: string }
@@ -94,4 +95,22 @@ export async function readLostCalculationProof(execution: ParticipantExecutionRe
   check(provenance?.kind==='external_containment_reconciled')
   const verified = await readVerifiedCrashCalculationChecks(execution,provenance.recovery,operations,results,selectedRepoRoot)
   return matchLostCalculationProof(record,provenance.recovery,verified)
+}
+
+/** An unbound registration is outside the process frontier only when the
+ * original held counter equals its launch frontier in the same native Session. */
+export function verifyUnlaunchedCalculation(record: CalculationRecord, report: JsonObject, missionId: string,
+  execution: Pick<ParticipantExecutionRecord,'executionId'|'participantId'|'workspaceRoot'>,
+  closures: readonly ParticipantClosedNativeCustody[]): void {
+  const closed = closures.find(c=>c.custodyId === record.launchScope.custodyId && c.nativeThreadId === record.registeredBy.nativeThreadId)
+  if (record.missionId !== missionId || record.registeredBy.executionId !== execution.executionId
+      || record.registeredBy.participantId !== execution.participantId || record.workspaceRoot !== execution.workspaceRoot
+      || record.target !== null || record.stop !== null || record.retainedTerminal !== null
+      || !closed || closed.executionId !== execution.executionId || closed.finalCommandSequence === null
+      || closed.finalCommandSequence !== record.launchScope.afterCommandSequence
+      || report.state !== 'not_launched' || report.reason !== 'complete_held_interval_without_launch' || report.disposition !== 'unresolved'
+      || report.target !== null || report.nativeOutcome !== null || report.receipt !== null || report.settlement !== null
+      || !isDeepStrictEqual(report.files,[]) || !isDeepStrictEqual(report,{calculation_id:record.plan.calculationId,...record.observation})) {
+    throw new Error('stopped_recovery_unlaunched_calculation_original_changed')
+  }
 }

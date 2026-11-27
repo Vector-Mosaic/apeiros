@@ -3,7 +3,7 @@ import test from 'node:test'
 import { calculationPlanDigest, type CalculationRecord } from './participant-calculations.js'
 import type { JsonObject } from './mission-bridge.js'
 import type { ParticipantRecoveryReference } from './participant-state.js'
-import { matchLostCalculationProof } from './participant-stopped-calculation.js'
+import { matchLostCalculationProof, verifyUnlaunchedCalculation } from './participant-stopped-calculation.js'
 
 function example() {
   const pin = (file:string) => ({path:'/workspace/'+file,bytes:100,sha256:'8'.repeat(64)})
@@ -50,4 +50,21 @@ test('an interrupted workload gives file and progress pins with its original par
   assert.equal(proof?.completedUnits,3)
   assert.equal(proof?.outcome==='interrupted_with_partial_files' && proof.progress.sha256,'6'.repeat(64))
   f.check.files=[{path:'/workspace/sub/../../escape',bytes:3,sha256:'a'.repeat(64)}];assert.throws(f.match,/registration_changed/)
+})
+
+test('an unlaunched registration requires the exact closed original Session and matching held command frontier', () => {
+  const {registration} = example()
+  const observation = {state:'not_launched' as const,reason:'complete_held_interval_without_launch',disposition:'unresolved' as const,
+    target:null,nativeOutcome:null,settlement:null,receipt:null,files:[]}
+  const record = {...registration,observation,target:null,stop:null,retainedTerminal:null}
+  const report = {calculation_id:record.plan.calculationId,...observation}
+  const execution = {...record.registeredBy,workspaceRoot:record.workspaceRoot}
+  const closed = {executionId:execution.executionId,nativeThreadId:execution.nativeThreadId,custodyId:record.launchScope.custodyId,
+    closedAt:'2026-11-27T11:55:00Z',commands:[],finalCommandSequence:record.launchScope.afterCommandSequence}
+  verifyUnlaunchedCalculation(record,report,record.missionId,execution,[closed])
+  for (const wrong of [{...closed,finalCommandSequence:closed.finalCommandSequence+1},{...closed,custodyId:'other-session'},
+    {...closed,executionId:'another-execution'}]) {
+    assert.throws(()=>verifyUnlaunchedCalculation(record,report,record.missionId,execution,[wrong]),/unlaunched_calculation_original_changed/)
+  }
+  assert.throws(()=>verifyUnlaunchedCalculation({...record,observation:null},report,record.missionId,execution,[closed]),/unlaunched_calculation_original_changed/)
 })

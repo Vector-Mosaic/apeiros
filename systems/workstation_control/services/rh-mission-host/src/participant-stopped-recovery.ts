@@ -8,7 +8,7 @@ import { ParticipantCommunications, participantDigest, type ParticipantCommunica
 import { readStoppedParticipantControl } from './participant-control.js'
 import { ParticipantDirectionCustody } from './participant-directions.js'
 import { checkFailedScheduler } from './participant-stopped-directions.js'
-import { ParticipantCalculations } from './participant-calculations.js'
+import { ParticipantCalculations, type CalculationRecord } from './participant-calculations.js'
 import { heldFamilyAtReboot, verifyRebootWitness, verifyCurrentReboot } from './participant-stopped-reboot.js'
 import { verifyClosedRetiredPreflight } from './participant-stopped-former.js'
 import { containedHelperCommandFamily, failedCommandFamily, readContainedHelperCommandOriginal, readFailedCommandOriginal,
@@ -18,11 +18,12 @@ import { identifyStoppedAuxiliaryReaders } from './participant-stopped-readers.j
 import { verifyStoppedCrashScope, requireCurrentStoppedCrashScope } from './participant-stopped-crash.js'
 import { readCrashMaintenanceObservations } from './participant-stopped-crash-observations.js'
 import { lostSessionFamily } from './participant-stopped-lost-session.js'
-import { stoppedOutputFamily } from './participant-stopped-family.js'
+import { readStoppedStartupOriginal, verifyStoppedStartupOriginal } from './participant-stopped-startup.js'
+import { stoppedOutputFamily, stoppedStartupFamily } from './participant-stopped-family.js'
 import { verifyInterruptedOutputOriginal } from './participant-stopped-interrupted-output.js'
 import { heldRestartFamily } from './participant-stopped-held.js'
 import { verifyHeldRestartScope, verifyHeldRestartFiles } from './participant-stopped-held-scope.js'
-import { readLostCalculationProof } from './participant-stopped-calculation.js'
+import { readLostCalculationProof, verifyUnlaunchedCalculation } from './participant-stopped-calculation.js'
 import { participantInstructionSourceRoot, rebindParticipantInstructions } from './participant-instructions.js'
 import { ParticipantNativeOutputCustody } from './participant-native-output.js'
 import { ParticipantOperationCustody, ParticipantResultCustody } from './participant-results.js'
@@ -31,8 +32,8 @@ import { ParticipantStateStore, participantRequestBindingMetadata, isCollectionS
 import type { JsonObject, ParticipantBinding } from './mission-bridge.js'
 
 type Evidence = { path: string; sha256: string }
-type InterruptedOutput = { status: Evidence; processes_before: Evidence; processes_after: Evidence; service_scope: Evidence;
-  guard: Evidence; rollout: Evidence; drafts: Array<Evidence & {call_id: string}> }
+type HeldServiceEvidence = { status: Evidence; processes_before: Evidence; processes_after: Evidence; service_scope: Evidence }
+type InterruptedOutput = HeldServiceEvidence & { guard: Evidence; rollout: Evidence; drafts: Array<Evidence & {call_id: string}> }
 type InterruptedCollection = { nativeThreadId: string; collectionKey: string; expectedHead: ParticipantCodeModeCollection; originalYieldsSha256: string }
 type Rejection = { requestSequence: number; responseSequence: number; error: Evidence }
 export interface StoppedParticipantRecoveryRequest {
@@ -59,6 +60,7 @@ export interface StoppedParticipantRecoveryRequest {
   /** A held restart after a completed lost-Session reconciliation. */
   held_restart?: { hold_release_sha: string; status: Evidence; processes_before: Evidence; processes_after: Evidence; service_scope: Evidence }
   interrupted_output?: InterruptedOutput
+  contained_startup_failure?: HeldServiceEvidence & { command: FailedCommandFamily }
   crashed_service?: { physical_scope: Evidence; calculation_custody: Evidence; maintenance_incarnation: string;
     maintenance_manifest_sha256: string; source_release_root: string }
   original_pause: { operation_id: string; revision: number; state_sha256: string; operation_sha256: string }
@@ -106,7 +108,19 @@ function parseRequest(value: unknown): StoppedParticipantRecoveryRequest {
   const pause = obj(request.original_pause)
   str(pause.operation_id); sha(pause.state_sha256); sha(pause.operation_sha256)
   if (!Number.isSafeInteger(pause.revision) || (pause.revision as number) < 0) throw new Error('stopped_recovery_revision_invalid')
-  if (request.interrupted_output !== undefined) {
+  if (request.contained_startup_failure !== undefined) {
+    const refs = obj(request.contained_startup_failure), command = obj(refs.command), item = obj(command.canonical_item)
+    if (['evidence','interrupted_output','held_restart','rebooted_parked','crashed_service','failed_command_family','contained_helper_command','unstarted_turn','closed_retired_preflights','held_rebind'].some(k=>request[k] !== undefined)
+        || !same(Object.keys(refs).sort(),['command','processes_after','processes_before','service_scope','status'])
+        || !same(Object.keys(command).sort(),['canonical_item','custody_id','execution_id','item_id','native_thread_id','turn_id'])
+        || !same(Object.keys(item).sort(),['end_byte','path','sha256','start_byte'])
+        || command.execution_id !== request.anchor_execution_id || !path.isAbsolute(str(item.path)) || !Number.isSafeInteger(item.start_byte)
+        || Number(item.start_byte) < 0 || !Number.isSafeInteger(item.end_byte) || Number(item.end_byte) <= Number(item.start_byte)
+        || list(request.input_reconciliations).length || list(request.collection_reconciliations).length) throw new Error('stopped_recovery_contained_startup_request_invalid')
+    for (const key of ['status','processes_before','processes_after','service_scope']) evidenceRef(refs[key])
+    for (const key of ['native_thread_id','custody_id','turn_id','item_id']) str(command[key])
+    sha(item.sha256)
+  } else if (request.interrupted_output !== undefined) {
     const supplied = obj(request.interrupted_output)
     if (['evidence','held_restart','rebooted_parked','crashed_service','failed_command_family','contained_helper_command','unstarted_turn','closed_retired_preflights','held_rebind'].some(k => request[k] !== undefined)
         || !same(Object.keys(supplied).sort(), ['drafts','guard','processes_after','processes_before','rollout','service_scope','status'])
@@ -575,7 +589,7 @@ function protectedExecution(execution: ParticipantExecutionRecord): JsonObject {
 }
 
 function familyRecovery(request: StoppedParticipantRecoveryRequest): boolean {
-  return Boolean(request.unstarted_turn || request.closed_retired_preflights || request.failed_command_family || request.contained_helper_command || request.rebooted_parked || request.crashed_service || request.held_restart || request.interrupted_output)
+  return Boolean(request.unstarted_turn || request.closed_retired_preflights || request.failed_command_family || request.contained_helper_command || request.rebooted_parked || request.crashed_service || request.held_restart || request.interrupted_output || request.contained_startup_failure)
 }
 
 function isClosedRecoveryPeer(request: StoppedParticipantRecoveryRequest, execution: ParticipantExecutionRecord): boolean {
@@ -611,7 +625,7 @@ type Plan = { execution: ParticipantExecutionRecord; closed: ParticipantClosedNa
  * Authenticate the original reason against the stopped control state, and retain it for replay. */
 function containedFamilyPause(request: StoppedParticipantRecoveryRequest, row: JsonObject, active: unknown[]) {
   const operator = request.original_pause.operation_id
-  if (!request.contained_helper_command && !request.interrupted_output) return { id: operator, quota: null }
+  if (!request.contained_helper_command && !request.interrupted_output && !request.contained_startup_failure) return { id: operator, quota: null }
   const last = obj(row.lastNativeState)
   if (last.state !== 'parked' && last.state !== 'retained_execution') return { id: operator, quota: null }
   const id = str(last.pause_operation_id), native = obj(last.participant)
@@ -928,12 +942,15 @@ async function interruptedMaterial(request: StoppedParticipantRecoveryRequest, o
   return {allowed:{nativeThreadId:thread,custodyId:helper.nativeCustodyId,cells},facts,interruptions}
 }
 
-async function interruptedCalculations(context: Context, execution: ParticipantExecutionRecord) {
+async function heldServiceCalculations(context: Context, execution: ParticipantExecutionRecord, closures: readonly ParticipantClosedNativeCustody[],
+  startup?: FailedCommandFamily) {
   const directory = path.join(context.request.runtime_dir,'participant-calculations')
   const records = await ParticipantCalculations.listStoppedForExecution(directory,context.request.mission_id,execution.executionId)
   const status = obj(execution.lastNativeState), calculationStatus = status.calculations === undefined ? null : obj(status.calculations)
   const reports = calculationStatus ? list(calculationStatus.calculations).map(v=>obj(v)) : []
-  if ((calculationStatus && (calculationStatus.status !== 'ready' || !same(calculationStatus.unregistered_pending_commands,[])
+  const unknown = startup ? [{nativeThreadId:startup.native_thread_id,turnId:startup.turn_id,itemId:startup.item_id,
+    processId:null,status:'failed',exitCode:-1,descendantStatus:'unestablished'}] : []
+  if ((calculationStatus && (calculationStatus.status !== (startup ? 'pending' : 'ready') || !same(calculationStatus.unregistered_pending_commands,unknown)
       || !same(calculationStatus.unresolved_native_helpers,[])))
       || !same(reports.map(r=>r.calculation_id).sort(),records.map(r=>r.plan.calculationId).sort())) {
     throw new Error('stopped_recovery_interrupted_calculation_inventory_changed')
@@ -944,7 +961,10 @@ async function interruptedCalculations(context: Context, execution: ParticipantE
     if (record.registeredBy.participantId !== execution.participantId || record.workspaceRoot !== execution.workspaceRoot) {
       throw new Error('stopped_recovery_interrupted_calculation_binding_changed')
     }
-    if (report.state === 'physically_closed') {
+    const unlaunched = context.request.contained_startup_failure && report.state === 'not_launched'
+    if (unlaunched) {
+      verifyUnlaunchedCalculation(record,report,context.request.mission_id,execution,closures)
+    } else if (report.state === 'physically_closed') {
       const original = await ParticipantCalculations.inspectLostServiceCalculation({directory,missionId:context.request.mission_id,
         executionId:execution.executionId,participantId:execution.participantId,workspaceRoot:execution.workspaceRoot,calculationId:id,
         readLostCalculationProof:r=>readLostCalculationProof(execution,r,context.owned.operations,context.owned.results,
@@ -955,15 +975,16 @@ async function interruptedCalculations(context: Context, execution: ParticipantE
         || report.disposition !== record.retainedTerminal.receipt.disposition || obj(report.settlement).descendantStatus !== 'settled') {
       throw new Error('stopped_recovery_interrupted_calculation_unsettled')
     }
-    checks.push({calculation_id:id,registration_sha256:participantDigest(record),report_sha256:participantDigest(report)})
+    checks.push({calculation_id:id,registration_sha256:participantDigest(record),report_sha256:participantDigest(report),
+      ...(unlaunched ? {unlaunched_registration:record} : {})})
   }
   return checks
 }
 
-async function interruptedEffects(context: Context, baselines: ParticipantExecutionRecord[]) {
-  const {request,owned,stopped} = context, refs = request.interrupted_output!
+async function heldServiceEffects(context: Context, baselines: ParticipantExecutionRecord[]) {
+  const {request,owned,stopped} = context, refs = request.contained_startup_failure ?? request.interrupted_output!
   const [status,before,after,scope,archive] = await Promise.all([evidence(refs.status),evidence(refs.processes_before),
-    evidence(refs.processes_after),evidence(refs.service_scope),interruptedArchive(refs)])
+    evidence(refs.processes_after),evidence(refs.service_scope),request.interrupted_output ? interruptedArchive(request.interrupted_output) : undefined])
   const observed = obj(status.result), host = obj(observed.host), participants = obj(host.participants)
   const expected = {mission_id:request.mission_id,release_sha:request.release_sha,workspace_root:request.workspace_root}
   const control = await readStoppedParticipantControl(path.join(request.runtime_dir,'participant-control'),expected,request.original_pause.operation_id)
@@ -984,13 +1005,18 @@ async function interruptedEffects(context: Context, baselines: ParticipantExecut
       continue
     }
     const row = reported.find(r=>r.executionId === execution.executionId)!, pause = containedFamilyPause(request,row,heldPauses)
-    const material = request.anchor_execution_id === execution.executionId
-      ? await interruptedMaterial(request,owned.output,execution,before,after,archive) : undefined
-    const family = stoppedOutputFamily(execution,row,before,after,pause.id,physical,material?.allowed,request.original_pause.operation_id)
-    const calculations = await interruptedCalculations(context,execution)
+    const anchor = request.anchor_execution_id === execution.executionId
+    const material = anchor && archive ? await interruptedMaterial(request,owned.output,execution,before,after,archive) : undefined
+    const startup = anchor ? request.contained_startup_failure?.command : undefined
+    const original = startup ? await readStoppedStartupOriginal(startup,execution,before) : undefined
+    const family = request.contained_startup_failure
+      ? stoppedStartupFamily(execution,row,before,after,pause.id,physical,request.original_pause.operation_id,startup)
+      : stoppedOutputFamily(execution,row,before,after,pause.id,physical,material?.allowed,request.original_pause.operation_id)
+    const calculations = await heldServiceCalculations(context,execution,[family.closed,...family.helpers],startup)
     currentFamilies.set(execution.executionId,list(family.proof.open_native_threads).map(v=>str(v)))
     plans.push({execution,closed:family.closed,helperClosures:family.helpers,inputs:[],collections:[],interruptions:material?.interruptions,originals:[{
-      kind:'held_family_after_output_interruption',closed:family.closed,helpers:family.helpers,proof:family.proof,
+      kind:request.contained_startup_failure ? 'held_family_after_startup_failure' : 'held_family_after_output_interruption',
+      ...(original ? {original_command:original} : {}),closed:family.closed,helpers:family.helpers,proof:family.proof,
       held_status_execution:row,family_quota:pause.quota,calculations,before,after,scope,
       ...(material ? {archive,interrupted_originals:material.facts} : {})}]})
   }
@@ -1004,15 +1030,21 @@ async function interruptedEffects(context: Context, baselines: ParticipantExecut
   return {plans,heldRebind:null,directionNoncommits:[]}
 }
 
-async function replayInterruptedSource(request: StoppedParticipantRecoveryRequest, baseline: ParticipantExecutionRecord,
+async function replayHeldServiceSource(request: StoppedParticipantRecoveryRequest, baseline: ParticipantExecutionRecord,
   execution: ParticipantExecutionRecord, source: JsonObject, receipt: JsonObject, reference: ParticipantRecoveryReference,
   operations: ParticipantOperationCustody) {
   const before = obj(source.before), after = obj(source.after), scope = obj(source.scope), row = obj(source.held_status_execution)
-  const original = request.anchor_execution_id === execution.executionId
+  const anchor = request.anchor_execution_id === execution.executionId
+  const startup = anchor ? request.contained_startup_failure?.command : undefined
+  if (startup) verifyStoppedStartupOriginal(startup,baseline,before,obj(source.original_command))
+  const original = anchor && request.interrupted_output
     ? await interruptedMaterial(request,new ParticipantNativeOutputCustody(owners(request).state,operations,()=>undefined),
       baseline,before,after,obj(source.archive) as unknown as InterruptedArchive) : undefined
   const pause = containedFamilyPause(request,row,source.family_quota ? [source.family_quota] : [])
-  const family = stoppedOutputFamily(baseline,row,before,after,pause.id,verifyStoppedCommandScope(before,after,scope),original?.allowed,request.original_pause.operation_id)
+  const physical = verifyStoppedCommandScope(before,after,scope)
+  const family = request.contained_startup_failure
+    ? stoppedStartupFamily(baseline,row,before,after,pause.id,physical,request.original_pause.operation_id,startup)
+    : stoppedOutputFamily(baseline,row,before,after,pause.id,physical,original?.allowed,request.original_pause.operation_id)
   const calculations = list(source.calculations).map(v=>obj(v)), previous = obj(baseline.lastNativeState)
   const reports = previous.calculations === undefined ? [] : list(obj(previous.calculations).calculations).map(v=>obj(v))
   if (!same(family.closed,source.closed) || !same(family.proof,source.proof) || !same(family.helpers,source.helpers)
@@ -1023,6 +1055,14 @@ async function replayInterruptedSource(request: StoppedParticipantRecoveryReques
       || calculations.length !== reports.length || calculations.some(fact=>
         !reports.some(r=>r.calculation_id === fact.calculation_id && participantDigest(r) === fact.report_sha256))) {
     throw new Error('stopped_recovery_interrupted_family_receipt_changed')
+  }
+  for (const report of reports.filter(r=>r.state === 'not_launched')) {
+    const archived = calculations.find(f=>f.calculation_id === report.calculation_id)
+    const record = obj(archived?.unlaunched_registration) as unknown as CalculationRecord
+    if (!request.contained_startup_failure || participantDigest(record) !== archived?.registration_sha256) {
+      throw new Error('stopped_recovery_unlaunched_calculation_original_changed')
+    }
+    verifyUnlaunchedCalculation(record,report,request.mission_id,baseline,[family.closed,...family.helpers])
   }
   for (const cell of original?.interruptions ?? []) {
     const stored = execution.nativeHelpers?.[cell.nativeThreadId]?.nativeCodeModeCollections[cell.collectionKey]
@@ -1053,7 +1093,7 @@ async function validateEffects(context: Context) {
   }
   const baselines = executions.map(value => originalsById.get(value.executionId) ?? value)
   const closedFormer = request.closed_retired_preflights
-  if (request.interrupted_output) return interruptedEffects(context, baselines)
+  if (request.interrupted_output || request.contained_startup_failure) return heldServiceEffects(context, baselines)
   if (request.held_restart) return heldRestartEffects(context, baselines)
   if (request.crashed_service) return crashEffects(context, baselines)
   if (request.rebooted_parked) {
@@ -1670,7 +1710,7 @@ async function validateRecoveryReferences(execution: ParticipantExecutionRecord,
         || proof.master_operation_id !== masterRequest.operation_id || proof.master_request_digest !== master.requestDigest
         || proof.execution_id !== execution.executionId || !same(proof.original_pause, masterReceipt.original_pause)) throw new Error('stopped_recovery_evidence_binding_changed')
     const originals = list(proof.originals).map(value => obj(value))
-    const closureProof = originals.filter(value => value.kind === (masterRequest.interrupted_output ? 'held_family_after_output_interruption' : masterRequest.held_restart ? 'held_restart_after_lost_session'
+    const closureProof = originals.filter(value => value.kind === (masterRequest.contained_startup_failure ? 'held_family_after_startup_failure' : masterRequest.interrupted_output ? 'held_family_after_output_interruption' : masterRequest.held_restart ? 'held_restart_after_lost_session'
       : masterRequest.crashed_service ? 'lost_native_family_after_host_crash'
       : masterRequest.rebooted_parked ? 'held_native_family_after_guest_reboot' : familyRecovery(masterRequest)
       ? (masterRequest.unstarted_turn?.execution_id === execution.executionId ? 'closed_before_first_turn'
@@ -1705,8 +1745,8 @@ async function validateRecoveryReferences(execution: ParticipantExecutionRecord,
           || originals.length !== 1 || !same(receipt.collection_keys, []) || !same(receipt.input_delivery_ids, [])) {
         throw new Error('stopped_recovery_bound_family_receipt_changed')
       }
-      if (masterRequest.interrupted_output) {
-        await replayInterruptedSource(masterRequest,snapshotBaseline,execution,source,receipt,reference,operations)
+      if (masterRequest.interrupted_output || masterRequest.contained_startup_failure) {
+        await replayHeldServiceSource(masterRequest,snapshotBaseline,execution,source,receipt,reference,operations)
       } else if (masterRequest.held_restart) {
         const before = obj(source.before), after = obj(source.after), scope = obj(source.scope)
         const physical = verifyStoppedCommandScope(before,after,scope), family = heldRestartFamily(snapshotBaseline,before,after,physical)

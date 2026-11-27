@@ -6,7 +6,7 @@ import path from 'node:path'
 import test from 'node:test'
 import type { JsonObject } from './mission-bridge.js'
 import { participantRequestBindingMetadata, type ParticipantExecutionRecord } from './participant-state.js'
-import { containedHelperCommandFamily, failedCommandFamily, heldMemberClosure, readContainedHelperCommandOriginal, readFailedCommandOriginal, stoppedOutputFamily, unstartedPeerFamily, verifyPeerNativeFiles } from './participant-stopped-family.js'
+import { containedHelperCommandFamily, failedCommandFamily, heldMemberClosure, readContainedHelperCommandOriginal, readFailedCommandOriginal, stoppedOutputFamily, stoppedStartupFamily, unstartedPeerFamily, verifyPeerNativeFiles } from './participant-stopped-family.js'
 
 const observedAt = '2026-11-23T20:30:00.000Z', stoppedAt = '2026-11-23T20:31:00.000Z'
 const command = { itemId: 'command', turnId: 'turn', processId: '197', status: 'completed', exitCode: 0, descendantStatus: 'settled' }
@@ -304,4 +304,47 @@ test('a repeated operator stop preserves the previous parked cut and rejects any
   assert.throws(()=>run('different-original'),/original_binding_changed/)
   f.native.control.activeInference=1
   assert.throws(()=>run('operator'),/original_binding_changed/)
+})
+
+test('a failed Goal startup has its own original terminal and later cgroup closure while blocked tools stay unadmitted', async t => {
+  const f=await fixture(t,true), last=f.execution.lastNativeState as JsonObject, calculations=last.calculations as JsonObject
+  const failed={itemId:'startup',turnId:'quota-turn',processId:null,status:'failed',exitCode:-1,descendantStatus:'unestablished'}
+  const target={execution_id:'execution',native_thread_id:'root',custody_id:'root-session',turn_id:failed.turnId,item_id:failed.itemId,
+    canonical_item:{path:f.files[0]!.path,start_byte:0,end_byte:20,sha256:'c'.repeat(64)}}
+  const receipt={basis:'verified_service_cgroup_closure',observed_at:stoppedAt,evidence_sha256:'2'.repeat(64)}
+  f.execution.phase='suspending'; f.row.phase='suspending'
+  Object.assign(last,{state:'retained_execution'})
+  Object.assign(f.native,{lifecycle:'parking',goalStatus:'usageLimited',threadStatus:{type:'systemError'},activeTurnId:null,
+    latestTurn:{status:'failed',id:failed.turnId,quotaFailure:true},commands:[command,failed]})
+  for(const member of [f.native,...f.native.internalHelpers]) Object.assign(member.control,{familyWaitingInference:0,waitingInference:0})
+  f.native.control.blockedTools=3
+  Object.assign(calculations,{status:'pending',command_coverage:f.native.commandCoverage,
+    calculations:[{calculation_id:'saved',state:'stopped',disposition:'saved',settlement:{descendantStatus:'settled'},
+      target:{executionId:'execution'},receipt:{disposition:'saved'}},{calculation_id:'unlaunched',state:'not_launched',disposition:'unresolved',
+      reason:'complete_held_interval_without_launch',target:null,nativeOutcome:null,receipt:null,settlement:null}],
+    unregistered_pending_commands:[{nativeThreadId:'root',...failed}]})
+  const run=()=>stoppedStartupFamily(f.execution,f.row,f.before,f.after,'pause',receipt,'operator',target)
+  const result=run()
+  assert.equal(result.closed.finalCommandSequence,1)
+  assert.deepEqual(result.closed.commands,[command,{...failed,descendantStatus:'settled'}])
+  assert.deepEqual(result.proof.original_command,failed)
+  assert.equal(result.proof.held_blocked_tool_count,3)
+  assert.equal(result.proof.basis,'failed_startup_with_later_service_closure')
+  assert.deepEqual(result.proof.open_native_threads,['helper','root'])
+  assert.equal(failed.descendantStatus,'unestablished')
+  f.native.control.admittedTools=1;assert.throws(run,/member_work_unresolved/);f.native.control.admittedTools=0
+  f.native.control.commandSequence=2;assert.throws(run,/registered_coverage/);f.native.control.commandSequence=1
+  const reports=calculations.calculations as JsonObject[]
+  reports[1]!.target={};assert.throws(run,/pending_set_changed/);reports[1]!.target=null
+  assert.throws(()=>stoppedStartupFamily(f.execution,f.row,f.before,f.after,'pause',{...receipt,basis:'exit'},'operator',target),/physical_scope_missing/)
+})
+
+test('an already completed Goal can retain a blocked attempt while its current executable work is drained', async t => {
+  const f=await fixture(t,false)
+  Object.assign(f.native,{mode:'goal',goalStatus:'complete'}); f.native.control.blockedTools=1
+  Object.assign(f.execution.request,{mode:'goal'}); f.row.requestBindingMetadata=participantRequestBindingMetadata(f.execution.request)
+  const closure={basis:'verified_service_cgroup_closure',observed_at:stoppedAt,evidence_sha256:'2'.repeat(64)}
+  const run=()=>stoppedStartupFamily(f.execution,f.row,f.before,f.after,'pause',closure,'operator')
+  assert.equal(run().proof.held_blocked_tool_count,1)
+  f.native.control.waitingInference=1;assert.throws(run,/family_work_unresolved/)
 })

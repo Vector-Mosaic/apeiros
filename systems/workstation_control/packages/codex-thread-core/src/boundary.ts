@@ -17,7 +17,8 @@ import {
   hasQualifiedCanonicalStartupFailure,
   isManagedParticipantLostSession,
   isNativeArgumentListStartupRefusal,
-  NATIVE_ARGUMENT_LIST_REFUSAL_EXECUTABLE_SHA256,
+  isNativeMissingPathStartupRefusal,
+  NATIVE_STARTUP_REFUSAL_EXECUTABLE_SHA256,
   projectManagedCapacity,
   type CodexManagedParticipantBoundary,
   type ManagedCapacityObservation,
@@ -5041,8 +5042,8 @@ export class CodexAppServerBoundary
     // completion from this bound producer (which runs under never-approval)
     // establishes the pre-exec refusal here.
     const refusedBeforeExec = origin === 'nativeCompletion' && record.custodyId !== null && process.platform === 'linux' &&
-      this.options.goalPolicy?.nativeExecutableSha256 === NATIVE_ARGUMENT_LIST_REFUSAL_EXECUTABLE_SHA256 &&
-      isNativeArgumentListStartupRefusal(item)
+      this.options.goalPolicy?.nativeExecutableSha256 === NATIVE_STARTUP_REFUSAL_EXECUTABLE_SHA256 &&
+      (isNativeArgumentListStartupRefusal(item) || isNativeMissingPathStartupRefusal(item))
     const previouslyFailedWithoutProcess = prior?.processId === null && prior.status === 'failed' && prior.descendantStatus === 'settled'
     const differentProcess = prior && typeof item.processId === 'string' &&
       ((prior.processId !== null && prior.processId !== item.processId) || previouslyFailedWithoutProcess)
