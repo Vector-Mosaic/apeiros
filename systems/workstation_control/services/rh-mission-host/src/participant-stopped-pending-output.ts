@@ -29,7 +29,7 @@ function exact(value: JsonObject, names: string[]) {
 function validText(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.trim() === value && !value.includes('\0')
 }
-export function parsePendingOutputCells(input: unknown, anchor: string): PendingOutputCell[] {
+export function parsePendingOutputCells(input: unknown, anchor: string, anchoredCalculation = false): PendingOutputCell[] {
   const cells = rows(input).map(row => {
     const ids = ['execution_id','native_thread_id','custody_id','turn_id','call_id','cell_id']
     const ranges = ['canonical_call','canonical_yield','canonical_tail']
@@ -48,7 +48,7 @@ export function parsePendingOutputCells(input: unknown, anchor: string): Pending
       && call.end_byte <= yielded.start_byte && yielded.end_byte <= tail.end_byte,'range_order_invalid')
     return cell
   })
-  requireFact(cells.length && cells.some(c=>c.execution_id === anchor)
+  requireFact((anchoredCalculation || cells.some(c=>c.execution_id === anchor))
     && new Set(cells.map(c=>JSON.stringify([c.native_thread_id,c.call_id]))).size === cells.length
     && new Set(cells.map(c=>JSON.stringify([c.native_thread_id,c.custody_id,c.cell_id]))).size === cells.length, 'inventory_invalid')
   return cells

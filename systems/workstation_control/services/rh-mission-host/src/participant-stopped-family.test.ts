@@ -402,3 +402,54 @@ test('each held root or helper output binds its own failed quota turn, custody, 
   assert.equal(solo.proof.original_family_pause,'pause');assert.equal(solo.proof.repeated_operator_stop,'operator')
   assert.throws(()=>run([]),/binding_changed|completed_assignment/)
 })
+
+test('a parked researcher keeps its waiting turn and original commands across a stopped historical calculation', async t => {
+  const f = await fixture(t, true)
+  f.execution.phase = 'suspending'
+  f.execution.role = 'researcher'
+  f.row.phase = f.execution.phase
+  f.row.role = f.execution.role
+  f.row.native_helpers = [{nativeThreadId:'helper',nativeCustodyId:'helper-session',pending_native_output_collections:[]}]
+  const previous = f.execution.lastNativeState as JsonObject
+  const calculationStatus = previous.calculations as JsonObject
+  const observed = {operationId:'feedface-6c06-47ce-8362-e4aa43c5bea4',state:'completed',result:{
+    snapshotMode:'current',controlApplied:false,error:null,sourceCommandMatches:true,exited:true,descendantStatus:'settled',exitCode:0}}
+  const reports = [{calculation_id:'first',state:'pending',nativeOutcome:observed}, {calculation_id:'second',state:'pending'},
+    {calculation_id:'done',state:'stopped'}]
+  Object.assign(calculationStatus, {status:'pending',command_coverage:f.native.commandCoverage,calculations:reports})
+  f.native.control.blockedTools = 1
+  const receipt = {basis:'verified_service_cgroup_closure',observed_at:stoppedAt,evidence_sha256:'5'.repeat(64)}
+  const run = (ids:string[]) => stoppedPendingOutputFamily(f.execution,f.row,f.before,f.after,'pause',receipt,'pause',[],ids)
+  const original = structuredClone(f.execution.lastNativeState)
+  const result = run(['second','first'])
+  assert.deepEqual(result.closed.commands,[command])
+  assert.deepEqual(result.helpers[0]?.commands,[command])
+  assert.deepEqual(f.execution.lastNativeState,original)
+  const repolled = structuredClone(previous)
+  const latest = ((repolled.calculations as JsonObject).calculations as JsonObject[])[0]!.nativeOutcome as typeof observed
+  latest.operationId = 'feedface-9a30-47a6-b0a4-735f7b424b6b'
+  f.row.lastNativeState = repolled
+  assert.deepEqual(run(['first','second']).closed, result.closed)
+  latest.result.exitCode = 75
+  assert.throws(()=>run(['first','second']),/original_binding_changed/)
+  latest.result.exitCode = 0
+  latest.result.controlApplied = true
+  assert.throws(()=>run(['first','second']),/original_binding_changed/)
+  const operatorReadback = structuredClone(previous)
+  operatorReadback.pause_operation_id = 'operator-stop'
+  f.row.lastNativeState = operatorReadback
+  const repeated = (other?:string) => stoppedPendingOutputFamily(f.execution,f.row,f.before,f.after,
+    'operator-stop',receipt,'operator-stop',[],['first','second'],other)
+  assert.throws(()=>repeated(),/original_binding_changed/)
+  assert.throws(()=>repeated('foreign-pause'),/original_binding_changed/)
+  assert.deepEqual(repeated('pause').closed,result.closed)
+  f.row.lastNativeState = previous
+  for (const mismatch of [[],['first'],['first','first'],['first','second','other']]) {
+    assert.throws(()=>run(mismatch),/calculation_obligation|original_pause_incomplete/)
+  }
+  calculationStatus.unregistered_pending_commands = [{itemId:'another-command'}]
+  assert.throws(()=>run(['first','second']),/original_pause_incomplete/)
+  calculationStatus.unregistered_pending_commands = []
+  f.native.control.familyActiveOwnerOperations = 1
+  assert.throws(()=>run(['first','second']),/family_work_unresolved/)
+})

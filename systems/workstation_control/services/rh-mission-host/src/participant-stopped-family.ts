@@ -145,11 +145,31 @@ function verifyFailedCommand(target: CommandTarget, execution: ParticipantExecut
   }
 }
 
-function withoutObservationTimes(readback: JsonObject, checkedOutput = false): JsonObject {
+/** A read-only poll gets a fresh operation ID even when a settled process has no new state. */
+export function withoutTerminalPollId(report: JsonObject): JsonObject {
+  const value = structuredClone(report)
+  if (value.nativeOutcome) {
+    const native = object(value.nativeOutcome), result = native.result ? object(native.result) : null
+    const pollId = text(native.operationId)
+    if (/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(pollId)
+        && native.state === 'completed' && result && result.snapshotMode === 'current' && result.controlApplied === false
+        && result.error === null && result.sourceCommandMatches === true && result.exited === true && result.descendantStatus === 'settled') {
+      native.operationId = {readOnlyTerminalPoll:true}
+    }
+  }
+  return value
+}
+
+function withoutObservationTimes(readback: JsonObject, checkedOutput = false, unavailable: string[] = []): JsonObject {
   const value = structuredClone(readback), member = object(value.participant ?? value)
   delete member.observedAt
   for (const helper of rows(member.internalHelpers)) delete helper.observedAt
-  if (value.calculations) delete object(value.calculations).observed_at
+  if (value.calculations) {
+    const calculations = object(value.calculations)
+    delete calculations.observed_at
+    if (unavailable.length) calculations.calculations = rows(calculations.calculations).map(r=>
+      unavailable.includes(text(r.calculation_id)) ? withoutTerminalPollId(r) : r)
+  }
   if (checkedOutput) delete value.nativeOutputs
   return value
 }
@@ -306,7 +326,8 @@ export function stoppedOutputFamily(execution: ParticipantExecutionRecord, row: 
 /** A held family may have outstanding cells in its root and any current helper.
  * Their original output and effects remain independently owned by the collection verifier. */
 export function stoppedPendingOutputFamily(execution: ParticipantExecutionRecord, row: JsonObject, before: JsonObject, after: JsonObject,
-  pauseId: string, physicalClosure: JsonObject, operatorStopId: string, outputs: StoppedOutputHelper[]) {
+  pauseId: string, physicalClosure: JsonObject, operatorStopId: string, outputs: StoppedOutputHelper[], unavailableCalculations: string[] = [],
+  alternatePauseId?: string) {
   requireFact(physicalClosure.basis === 'verified_service_cgroup_closure' && time(physicalClosure.observed_at) >= time(after.observed_at)
     && /^[a-f0-9]{64}$/.test(text(physicalClosure.evidence_sha256)) && text(operatorStopId), 'output_physical_scope_missing')
   if (outputs.length) checkOutputMembers(execution,row,outputs)
@@ -316,7 +337,7 @@ export function stoppedPendingOutputFamily(execution: ParticipantExecutionRecord
     && helpers.every(helper=>selected.has(text(helper.nativeThreadId)) || empty(helper.pending_native_output_collections)),
   'output_helper_inventory_changed')
   return stoppedFamily(execution,row,before,after,pauseId,true,false,undefined,undefined,true,
-    {physicalClosure,outputs,operatorStopId,quotaOutput:true})
+    {physicalClosure,outputs,operatorStopId,quotaOutput:true,unavailableCalculations,alternatePauseId})
 }
 
 /** The canonical startup owner authenticates the original failed terminal separately.
@@ -334,23 +355,27 @@ export function stoppedStartupFamily(execution: ParticipantExecutionRecord, row:
 function stoppedFamily(execution: ParticipantExecutionRecord, row: JsonObject, before: JsonObject, after: JsonObject,
   pauseId: string, roleGeneral: boolean, failedScheduler: boolean, failed?: FailedCommandFamily,
   contained?: {target: ContainedHelperCommand; physicalClosure: JsonObject}, allowUsageLimited = false,
-  serviceStop?: {physicalClosure:JsonObject; outputs?:StoppedOutputHelper[]; operatorStopId?:string; startupClosure?:boolean; quotaOutput?:boolean}) {
+  serviceStop?: {physicalClosure:JsonObject; outputs?:StoppedOutputHelper[]; operatorStopId?:string; startupClosure?:boolean; quotaOutput?:boolean; unavailableCalculations?:string[]; alternatePauseId?:string}) {
   const last = object(row.lastNativeState), native = object(last.participant ?? last)
   const physicalStartup = failed !== undefined && serviceStop?.startupClosure === true
   const outputsByThread = new Map(serviceStop?.outputs?.map(output=>[output.nativeThreadId,output]))
   const rootOutput = outputsByThread.get(text(execution.nativeThreadId))
   const hasOutput = outputsByThread.size > 0
+  const unavailable = serviceStop?.unavailableCalculations ?? []
+  const hasUnavailable = unavailable.length > 0
   const parked = hasOutput || contained !== undefined || failed !== undefined || (roleGeneral ? last.state === 'parked' : execution.role === 'role1')
   const persisted = object(execution.lastNativeState), root = object(native.control), closeTime = text(serviceStop?.physicalClosure.observed_at ?? contained?.physicalClosure.observed_at ?? after.observed_at)
   for (const key of ['nativeThreadId','nativeCustodyId','participantId','executionId','workspaceRoot','role','assignmentId','responsibilityId',
     'disposition','launchId','dispatchId','dispatchRequest','formalGrant','originalOperationId'] as const) {
     requireFact(same(row[key],execution[key]), 'execution_binding_changed')
   }
-  const originalCut = withoutObservationTimes(last,hasOutput), retainedCut = withoutObservationTimes(persisted,hasOutput)
+  const originalCut = withoutObservationTimes(last,hasOutput,unavailable), retainedCut = withoutObservationTimes(persisted,hasOutput,unavailable)
   // A later pass of this same operator stop can record a family already parked
   // by quota. Bind both original identities and compare all other custody facts.
   const repeatedStop = serviceStop?.operatorStopId && (last.state === 'parked' || ((physicalStartup || (serviceStop.quotaOutput && hasOutput)) && last.state === 'retained_execution')) && persisted.state === last.state
-    && last.pause_operation_id === pauseId && pauseId !== serviceStop.operatorStopId && persisted.pause_operation_id === serviceStop.operatorStopId
+    && last.pause_operation_id === pauseId && persisted.pause_operation_id !== pauseId
+    && (persisted.pause_operation_id === serviceStop.operatorStopId ||
+      (pauseId === serviceStop.operatorStopId && !!serviceStop.alternatePauseId && persisted.pause_operation_id === serviceStop.alternatePauseId))
   if (repeatedStop) retainedCut.pause_operation_id = originalCut.pause_operation_id
   requireFact(same(row.requestBindingMetadata,participantRequestBindingMetadata(execution.request)) && (rootOutput || empty(row.pending_native_output_collections))
     && same(originalCut,retainedCut) && native.threadId === execution.nativeThreadId
@@ -368,7 +393,8 @@ function stoppedFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
       const reports = rows(calculations.calculations)
       requireFact(calculations.command_coverage === native.commandCoverage
         && new Set(reports.map(report=>text(report.calculation_id))).size === reports.length
-        && reports.every(report=>['stopped','physically_closed','not_launched'].includes(String(report.state))),
+        && same(reports.filter(report=>report.state === 'pending').map(report=>text(report.calculation_id)).sort(),[...unavailable].sort())
+        && reports.every(report=>report.state === 'pending' || ['stopped','physically_closed','not_launched'].includes(String(report.state))),
       'original_calculation_obligation_changed')
     }
     if (contained) {
@@ -409,7 +435,7 @@ function stoppedFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
         && same(calculations.unregistered_pending_commands, [{ nativeThreadId: failed.native_thread_id, turnId: failed.turn_id,
           itemId: failed.item_id, processId: null, status: 'failed', exitCode: -1, descendantStatus: 'unestablished' }]),
       'failed_command_pending_set_changed')
-    } else requireFact(last.state === (hasOutput ? 'retained_execution' : 'parked') && calculations.status === 'ready'
+    } else requireFact(last.state === (hasOutput ? 'retained_execution' : 'parked') && calculations.status === (hasUnavailable ? 'pending' : 'ready')
       && empty(calculations.unregistered_pending_commands), 'original_pause_incomplete')
     requireFact(['suspended','suspending'].includes(execution.phase) && ['suspended','suspending'].includes(String(row.phase))
       && native.mode === execution.request.mode && (native.mode === 'goal' ? (native.goalStatus === 'paused' || ((contained || allowUsageLimited) && native.goalStatus === 'usageLimited') || (failedScheduler && completedGoal))
@@ -498,7 +524,8 @@ function stoppedFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
     ...(serviceStop ? {open_native_threads:[...expectedFiles].sort(),physical_closure:serviceStop.physicalClosure,
       ...(hasOutput && serviceStop.quotaOutput ? {pending_output_members:serviceStop.outputs} : {}),
       ...(hasOutput && !serviceStop.quotaOutput ? {pending_output_helper:serviceStop.outputs![0]} : {}),
-      ...(repeatedStop ? {original_family_pause:pauseId,repeated_operator_stop:serviceStop.operatorStopId} : {})} : {}),
+      ...(repeatedStop ? {original_family_pause:pauseId,repeated_operator_stop:serviceStop.operatorStopId,
+        ...(serviceStop.alternatePauseId ? {persisted_family_pause:persisted.pause_operation_id} : {})} : {})} : {}),
     ...((serviceStop?.startupClosure || serviceStop?.quotaOutput) ? {held_blocked_tool_count:root.blockedTools} : {}),
     ...(physicalStartup && failed ? {original_command:rows(native.commands).find(c=>c.turnId===failed.turn_id && c.itemId===failed.item_id)} : {}),
     ...(contained ? {original_command: containedOriginal, physical_closure: contained.physicalClosure} : {}),

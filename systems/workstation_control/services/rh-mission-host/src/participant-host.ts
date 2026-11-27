@@ -35,7 +35,7 @@ import { ParticipantDirectionCustody, type ParticipantDirectionRecord } from './
 import { ParticipantOperationCustody, ParticipantResultCustody, type ParticipantOperationState } from './participant-results.js'
 import { ParticipantNativeOutputCustody } from './participant-native-output.js'
 import { ParticipantHelperRetirement } from './participant-helper-retirement.js'
-import { role1GoalCorrection, validateParticipantRecoveryReferences } from './participant-stopped-recovery.js'
+import { readVerifiedMaterialRetirement, role1GoalCorrection, validateParticipantRecoveryReferences } from './participant-stopped-recovery.js'
 import { researchPageImages } from './research-page-images.js'
 import {
   ParticipantStateStore, participantRequestBindingMetadata, isCollectionSettled, role1ResponsibilityId, type ParticipantExecutionRecord, type ParticipantRole, type ParticipantClosedNativeCustody,
@@ -660,6 +660,11 @@ export class ParticipantMissionHost {
   async lostCalculationProof(record: CalculationRecord) {
     const execution = this.lookupExecution(record.registeredBy.executionId)
     return execution ? readLostCalculationProof(execution, record, this.operations, this.pages, this.config.repoRoot) : null
+  }
+
+  async historicalCalculationMaterial(record: CalculationRecord) {
+    const execution = this.lookupExecution(record.registeredBy.executionId)
+    return execution ? readVerifiedMaterialRetirement(execution, record, this.operations, this.pages, this.config.repoRoot) : null
   }
 
   executions(): ParticipantExecutionRecord[] { return Object.values(this.state.snapshot().executions) }

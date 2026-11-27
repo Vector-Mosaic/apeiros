@@ -68,6 +68,7 @@ export interface CalculationOriginal {
 export interface CalculationOwners {
   /** Existing stopped-recovery evidence for this exact registration, when present. */
   readLostCalculationProof?(record: CalculationRecord): Promise<LostCalculationProof | null>
+  readHistoricalMaterial?(record: CalculationRecord): Promise<CalculationDisposition | null>
   /** Core checks current attributed control authority; Host closes admission
    * around registration. Supplied authority is never copied to a successor. */
   authorizeRegistration(caller: ParticipantBinding, action: CalculationPlan['stop']['action']): Promise<void>
@@ -122,8 +123,9 @@ function compactOutcome(outcome: ManagedParticipantCommandOutcome): CalculationN
   return { ...outcome, result: { ...facts, outputOwner: 'original_native_operation' } }
 }
 export interface CalculationDisposition {
-  state: 'pending' | 'continuing' | 'stopping' | 'stopped' | 'not_launched' | 'physically_closed'
+  state: 'pending' | 'continuing' | 'stopping' | 'stopped' | 'historical_terminal' | 'not_launched' | 'physically_closed'
   reason: string
+  materialIssue?: string
   disposition: 'unresolved' | 'saved' | 'completed'
   target: CalculationTarget | null
   receipt: CalculationStateReceipt | null
@@ -513,12 +515,19 @@ function pending(reason: string, actual: CalculationTarget | null = null): Calcu
   return { state: 'pending', reason, disposition: 'unresolved', target: actual, receipt: null, files: [], settlement: null, nativeOutcome: null }
 }
 
-/** The original computation has ended, although its result still cannot be relied on. */
-export function hasUnverifiedLocalExit(record: CalculationRecord, outcome: CalculationDisposition): boolean {
+function materialIssue(error: unknown): string {
+  if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return 'calculation_workload_receipt_or_material_missing'
+  return error instanceof Error ? error.message : 'calculation_state_readback_failed'
+}
+
+function isUnavailableMaterial(issue: string): boolean {
+  return typeof issue === 'string' && (issue.startsWith('ENOENT:') || ['calculation_workload_receipt_or_material_missing',
+    'calculation_saved_file_unavailable', 'calculation_saved_material_changed'].includes(issue))
+}
+
+function hasSettledOriginal(record: CalculationRecord, outcome: CalculationDisposition): boolean {
   const target = outcome.target, native = outcome.nativeOutcome, result = native?.result
-  return record.plan.quotaPolicy === 'finish_local' && record.admission.state === 'supported' && record.stop === null
-    && outcome.state === 'pending' && outcome.disposition === 'unresolved' && outcome.receipt === null
-    && outcome.settlement?.source === 'original_native_command_owner' && outcome.settlement.descendantStatus === 'settled'
+  return outcome.settlement?.source === 'original_native_command_owner' && outcome.settlement.descendantStatus === 'settled'
     && target !== null && record.target !== null && sameBinding(target, record.registeredBy)
     && canonical(target) === canonical(record.target)
     && native?.state === 'completed' && native.executionId === target.executionId && native.custodyId === record.launchScope.custodyId
@@ -527,6 +536,42 @@ export function hasUnverifiedLocalExit(record: CalculationRecord, outcome: Calcu
     && result.exited === true && Number.isSafeInteger(result.exitCode) && result.descendantStatus === 'settled'
 }
 
+/** The original computation has ended, although its result still cannot be relied on. */
+export function hasUnverifiedLocalExit(record: CalculationRecord, outcome: CalculationDisposition): boolean {
+  return record.plan.quotaPolicy === 'finish_local' && record.admission.state === 'supported' && record.stop === null
+    && outcome.state === 'pending' && outcome.disposition === 'unresolved' && outcome.receipt === null
+    && hasSettledOriginal(record, outcome)
+}
+
+/** Current material availability is separate from a previously verified terminal.
+ * A checkpoint requested by this pause still has to deliver its own usable state. */
+export function isPriorTerminalMaterialUnavailable(record: CalculationRecord, outcome: CalculationDisposition, currentPauseId: string): boolean {
+  const retained = record.retainedTerminal, issue = outcome.materialIssue ?? outcome.reason
+  if (!retained || !currentPauseId || record.stop?.pauseOperationIds.includes(currentPauseId)
+      || (outcome.state !== 'pending' && outcome.state !== 'historical_terminal') || outcome.disposition !== 'unresolved'
+      || outcome.receipt !== null || outcome.files.length !== 0 || !hasSettledOriginal(record, outcome)) return false
+  const receipt = retained.receipt
+  return isUnavailableMaterial(issue)
+    && receipt.calculationId === record.plan.calculationId && receipt.runToken === record.plan.runToken
+    && receipt.sourceIdentity === record.plan.source.identity && receipt.exitCode === outcome.nativeOutcome!.result!.exitCode
+    && retained.files.length > 0 && receipt.files.length === retained.files.length
+    && receipt.files.every((file,i) => file.path === retained.files[i]!.path && file.size === retained.files[i]!.size
+      && file.identity === retained.files[i]!.identity)
+}
+
+function unavailableTerminal(record: CalculationRecord, prior: CalculationDisposition, error: unknown, pauseId?: string): CalculationDisposition {
+  const issue = materialIssue(error)
+  const outcome = { ...pending(issue, record.target), nativeOutcome: prior.nativeOutcome, settlement: prior.settlement }
+  return pauseId && isPriorTerminalMaterialUnavailable(record, outcome, pauseId)
+    ? { ...outcome, state: 'historical_terminal', reason: 'historical_terminal_material_unavailable', materialIssue: issue }
+    : outcome
+}
+
+function availableTerminal(prior: CalculationDisposition, actual: NonNullable<CalculationRecord['retainedTerminal']>,
+  reason = 'terminal_workload_state_retained'): CalculationDisposition {
+  const { materialIssue: _previousIssue, ...original } = prior
+  return { ...original, state: 'stopped', reason, disposition: actual.receipt.disposition, receipt: actual.receipt, files: actual.files }
+}
 /** Compact per-calculation custody under the existing exclusive Host lock.
  * No scientific Store copies, background service, arbitrary scripts or hidden
  * cancellation fallback. A plan is single-use and never mutates into a retry. */
@@ -769,6 +814,22 @@ export class ParticipantCalculations {
       disposition: proof.outcome === 'completed_by_receipt' ? 'completed' : 'unresolved',
       settlement: { source: 'authenticated_stopped_service_recovery', workload: proof } }
   }
+  private async separatelyRetiredMaterial(record: CalculationRecord): Promise<CalculationDisposition | null> {
+    const observed = record.observation
+    if (record.retainedTerminal || record.stop || !observed || observed.state !== 'pending'
+        || !isUnavailableMaterial(observed.reason) || !hasSettledOriginal(record, observed)) return null
+    const retired = await this.options.owners.readHistoricalMaterial?.(record)
+    if (!retired) return null
+    try {
+      const actual = await this.completedMaterials(record)
+      if (actual.receipt.exitCode !== observed.nativeOutcome!.result!.exitCode) throw new Error('calculation_receipt_exit_mismatch')
+      return availableTerminal(observed, actual, 'original_terminal_material_verified')
+    } catch (error) {
+      const issue = materialIssue(error)
+      if (isUnavailableMaterial(issue)) return retired
+      return { ...observed, reason: issue }
+    }
+  }
   private async receipt(record: Pick<CalculationRecord, 'workspaceRoot' | 'retainedTerminal'> & {
     plan: Pick<CalculationPlan, 'calculationId' | 'runToken' | 'quotaPolicy' | 'source' | 'parameters' | 'inputs' | 'resumeFrom' | 'resumeMaterials' | 'stateReceiptPath'>
   }): Promise<{ receipt: CalculationStateReceipt; files: CalculationDisposition['files'] }> {
@@ -850,17 +911,17 @@ export class ParticipantCalculations {
         const closed = await this.stoppedByServiceExit(record)
         if (closed) return closed
       }
+      const retired = await this.separatelyRetiredMaterial(record)
+      if (retired) return retired
       if (closedOriginal && this.canReadClosedCompletion(record)) return this.closedCompletion(record, closedOriginal)
       if (record.retainedTerminal && record.observation?.settlement?.descendantStatus === 'settled') {
         const prior = record.observation
         try {
           const actual = await this.receipt(record)
           if (prior.state === 'stopped') return prior
-          record.observation = { ...prior, state: 'stopped', reason: 'terminal_workload_state_retained',
-            disposition: actual.receipt.disposition, receipt: actual.receipt, files: actual.files }
+          record.observation = availableTerminal(prior, actual)
         } catch (error) {
-          record.observation = { ...pending(error instanceof Error ? error.message : 'calculation_state_readback_failed', record.target),
-            nativeOutcome: prior.nativeOutcome, settlement: prior.settlement }
+          record.observation = unavailableTerminal(record, prior, error, pauseOperationId)
         }
         await this.write(record); return record.observation
       }
@@ -927,7 +988,21 @@ export class ParticipantCalculations {
   async readCurrent(executionId: string, calculationId: string): Promise<CalculationRecord | null> {
     return this.locked(executionId, async () => {
       const record = await this.read(executionId, calculationId)
-      if (!record || record.plan.quotaPolicy !== 'finish_local' || record.admission.state !== 'supported'
+      if (!record) return null
+      const retired = await this.separatelyRetiredMaterial(record)
+      if (retired) return { ...record, observation: retired }
+      if (record.observation?.state === 'historical_terminal' && record.retainedTerminal) {
+        try {
+          const actual = await this.receipt(record)
+          return { ...record, observation: availableTerminal(record.observation, actual) }
+        } catch (error) {
+          const issue = materialIssue(error)
+          if (isUnavailableMaterial(issue)) return { ...record, observation: { ...record.observation, materialIssue: issue } }
+          return { ...record, observation: { ...pending(issue, record.target), nativeOutcome: record.observation.nativeOutcome,
+            settlement: record.observation.settlement } }
+        }
+      }
+      if (record.plan.quotaPolicy !== 'finish_local' || record.admission.state !== 'supported'
           || record.stop || record.retainedTerminal) return record
       if (record.observation?.nativeOutcome && hasUnverifiedLocalExit(record, record.observation)) {
         await this.recordObservation(record, record.observation.nativeOutcome)
@@ -954,8 +1029,7 @@ export class ParticipantCalculations {
         try {
           const retained = record.admission.state === 'supported' ? await this.receipt(record) : await this.completedMaterials(record)
           if (retained.receipt.exitCode !== current.result.exitCode) throw new Error('calculation_receipt_exit_mismatch')
-          observation = { ...observation, state: 'stopped', reason: 'terminal_workload_state_retained',
-            disposition: retained.receipt.disposition, receipt: retained.receipt, files: retained.files }
+          observation = availableTerminal(observation, retained)
           record.retainedTerminal = retained
         } catch (error) {
           if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') observation.reason = 'calculation_workload_receipt_or_material_missing'
@@ -1055,7 +1129,7 @@ export class ParticipantCalculations {
    * bound a new Session and the exact original Session is physically closed.
    * No native hold/control, new command binding or resumed computation follows. */
   async reconcileClosedCustody(caller: ParticipantBinding, current: ParticipantClosedNativeCustody,
-    closedCustodies: readonly ParticipantClosedNativeCustody[]): Promise<JsonObject> {
+    closedCustodies: readonly ParticipantClosedNativeCustody[], pauseOperationId?: string): Promise<JsonObject> {
     return this.locked(caller.executionId, async () => {
       if (current.executionId !== caller.executionId || current.nativeThreadId !== caller.nativeThreadId
           || !closedCustodies.includes(current)
@@ -1070,6 +1144,8 @@ export class ParticipantCalculations {
         // A parent-owned family retains distinct original native Sessions.
         // Its stop adapter checks every member; one member cannot attest another.
         if (!sameBinding(record.registeredBy, caller)) continue
+        const retired = await this.separatelyRetiredMaterial(record)
+        if (retired) { outcomes.push({ calculation_id: record.plan.calculationId, ...retired }); continue }
         if (closedCustodies.some(closed => closed.custodyId === record.launchScope.custodyId && closed.lostSession)) {
           const physical = await this.stoppedByServiceExit(record)
           if (physical) { outcomes.push({ calculation_id: record.plan.calculationId, ...physical }); continue }
@@ -1083,7 +1159,7 @@ export class ParticipantCalculations {
         } else if (this.canReadClosedCompletion(record)) {
           const original = closedCustodies.find(closed => closed.custodyId === record.launchScope.custodyId)
           if (original) outcome = await this.closedCompletion(record, original)
-        } else if (record.target && record.retainedTerminal && record.observation?.state === 'stopped'
+        } else if (record.target && record.retainedTerminal && record.observation
             && record.observation.settlement?.descendantStatus === 'settled') {
           const native = record.observation.nativeOutcome
           const original = closedCustodies.find(closed => closed.custodyId === native?.custodyId)
@@ -1098,17 +1174,15 @@ export class ParticipantCalculations {
               && command.exitCode === record.retainedTerminal.receipt.exitCode) {
             try {
               const retained = await this.receipt(record)
-              outcome = { ...record.observation, reason: 'closed_native_terminal_workload_state_retained',
-                disposition: retained.receipt.disposition, receipt: retained.receipt, files: retained.files }
+              outcome = availableTerminal(record.observation, retained, 'closed_native_terminal_workload_state_retained')
             } catch (error) {
-              outcome = { ...pending(error instanceof Error ? error.message : 'calculation_state_readback_failed', record.target),
-                nativeOutcome: native, settlement: record.observation.settlement }
+              outcome = unavailableTerminal(record, record.observation, error, pauseOperationId)
             }
           }
         }
         outcomes.push({ calculation_id: record.plan.calculationId, ...outcome })
       }
-      return { status: unknown.length === 0 && outcomes.every(outcome => ['stopped', 'physically_closed', 'not_launched'].includes(String(outcome.state))) ? 'ready' : 'pending',
+      return { status: unknown.length === 0 && outcomes.every(outcome => ['stopped', 'physically_closed', 'historical_terminal', 'not_launched'].includes(String(outcome.state))) ? 'ready' : 'pending',
         calculations: outcomes, unregistered_pending_commands: unknown, command_coverage: 'closed_native_custody',
         custody_id: current.custodyId, observed_at: current.closedAt }
     })
@@ -1118,6 +1192,11 @@ export class ParticipantCalculations {
   async continuation(executionId: string, calculationId: string): Promise<JsonObject> {
     const record = await this.readCurrent(executionId, calculationId)
     if (!record) return { state: 'unavailable', reason: 'calculation_not_registered' }
+    if (record.observation?.state === 'historical_terminal') {
+      return { state: 'historical_material_unavailable', reason: record.observation.materialIssue, executionId, calculationId,
+        archivedDisposition: record.retainedTerminal?.receipt.disposition ?? null, exitCode: record.observation.nativeOutcome?.result?.exitCode,
+        originalTarget: record.target, nativeOutcome: record.observation.nativeOutcome, resume: null }
+    }
     if (record.observation && hasUnverifiedLocalExit(record, record.observation)) {
       const observed = record.observation
       return { state: 'exited_without_verified_result', reason: observed.reason, disposition: observed.disposition,
@@ -1575,7 +1654,7 @@ export function participantCalculationCustodyUsage(): JsonObject {
     },
     read: { required: CALCULATION_READ_FIELDS, meaning: 'Read a registered calculation using its owning execution_id and plan.calculationId. Use list with that execution_id to discover its registrations.' },
     list: { required: LIST_FIELDS, optional: ['native_thread_id', ...COMMAND_FILTERS], meaning: LIST_GUIDANCE },
-    continuation: { required: ['action', 'execution_id', 'calculation_id'], meaning: 'Read verified saved or completed material. For a finish_local command that exited with settled descendants and an unverifiable workload result, exited_without_verified_result gives the original target, exit code and diagnostic. Resume instructions are returned only for a verified saved checkpoint.' },
+    continuation: { required: ['action', 'execution_id', 'calculation_id'], meaning: 'Read verified saved or completed material. historical_material_unavailable preserves a prior terminal outcome whose files are no longer available. For a finish_local command that exited with settled descendants and an unverifiable workload result, exited_without_verified_result gives the original target, exit code and diagnostic. Resume instructions are returned only for a verified saved checkpoint.' },
     delivery_prepare: { required: ['action', 'source_execution_id', 'calculation_id'], meaning: 'Selects the exact retained saved outcome and reports size before copying all its needed files into the authorized current execution workspace. Same-filesystem publication only.' },
     delivery_read: { required: ['action', 'delivery_id'], meaning: 'Fresh progress and completed local mapping; unfinished mappings are never offered as resume inputs.' },
     delivery_advance: { required: ['action', 'delivery_id', 'expected_revision'], meaning: 'Original tool operation owns a bounded advance. At most 64 MiB per call with durable 8 MiB copy/readback chunks. Code-mode may continue from returned revisions; uncertain steps reconcile original IDs before new work.' },
