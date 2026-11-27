@@ -7,7 +7,7 @@ import path from 'node:path'
 import test from 'node:test'
 
 import type { ManagedParticipantCommandOutcome } from '../../../packages/codex-thread-core/dist/index.js'
-import { CalculationRegistrationAttempt, ParticipantCalculations, calculationPlanDigest, calculationInlineCommand, calculationSavedBasis, verifyCalculationPlanSupport,
+import { CalculationRegistrationAttempt, ParticipantCalculations, calculationPlanDigest, calculationInlineCommand, calculationSavedBasis, hasUnverifiedLocalExit, verifyCalculationPlanSupport,
   type CalculationOwners, type CalculationPlan, type CalculationOriginal, type CalculationTarget, type CalculationDemonstrationWitness } from './participant-calculations.js'
 import { ParticipantOperationCustody } from './participant-results.js'
 import { createParticipantCalculationStop } from './participant-runtime.js'
@@ -400,6 +400,146 @@ test('registration preserves confirmed publication when later owner handling fai
   assert.equal(attempt.effect, 'registered')
   assert.equal(attempt.failure('exact-registration', Error('private detail')).status, 'registered_with_error')
   assert.equal((await f.store.read(caller.executionId, f.plan.calculationId))?.registrationOperationId, 'exact-registration')
+})
+
+test('an opted-in finite calculation keeps its original target on quota and returns its natural result after quota clears', async t => {
+  const f = await fixture(t)
+  f.plan.quotaPolicy = 'finish_local'
+  await f.store.register('register-one', caller, f.plan)
+  const pause = () => f.store.stop(caller.executionId, f.plan.calculationId, 'usage-limit', undefined, true)
+  assert.equal((await pause()).state, 'not_launched')
+  f.launch()
+  const held = await pause()
+  assert.equal(held.state, 'continuing')
+  assert.deepEqual(held.target, f.target)
+  assert.equal(held.receipt, null)
+  assert.equal(held.nativeOutcome?.result?.exited, false)
+
+  // A fresh owner recovers the same admitted policy and target from disk.
+  f.hold(false)
+  const reader = new ParticipantCalculations(f.options)
+  assert.equal((await reader.readCurrent(caller.executionId, f.plan.calculationId))?.observation?.state, 'continuing')
+  f.finish()
+  await f.receipt('completed')
+  f.descendants('unestablished')
+  assert.equal((await reader.continuation(caller.executionId, f.plan.calculationId)).reason, 'calculation_tree_unestablished')
+  f.descendants('settled')
+  const result = await reader.continuation(caller.executionId, f.plan.calculationId)
+  assert.equal(result.state, 'completed')
+  assert.deepEqual(result.originalTarget, f.target)
+  assert.equal(result.originalStop, null)
+  assert.equal(result.resume, null)
+  assert.deepEqual(f.calls, ['poll', 'poll', 'poll', 'poll'])
+  assert.equal((await reader.read(caller.executionId, f.plan.calculationId))?.retainedTerminal?.receipt.exitCode, 0)
+})
+
+test('operator stop supersedes an opted-in quota continuation and repeated quota polls preserve the original stop', async t => {
+  const f = await fixture(t)
+  f.plan.quotaPolicy = 'finish_local'
+  await f.store.register('register-one', caller, f.plan)
+  f.launch()
+  const stop = (id: string, quotaOnly: boolean) => f.store.stop(caller.executionId, f.plan.calculationId, id, undefined, quotaOnly)
+  assert.equal((await stop('usage-limit', true)).state, 'continuing')
+  assert.equal((await stop('operator', false)).state, 'stopping')
+  assert.equal((await stop('usage-limit', true)).state, 'stopping')
+  f.finish(75)
+  await f.receipt('saved')
+  assert.equal((await stop('operator', false)).disposition, 'saved')
+  assert.equal(f.stops(), 1)
+})
+
+test('result read finds an opted-in command that finished before the quota stop ever bound its target', async t => {
+  const f = await fixture(t)
+  f.plan.quotaPolicy = 'finish_local'
+  await f.store.register('register-one', caller, f.plan)
+  f.hold(false)
+  const beforeLaunch = await f.store.readCurrent(caller.executionId, f.plan.calculationId)
+  assert.equal(beforeLaunch?.target, null)
+  assert.deepEqual(f.calls, [])
+  f.launch()
+  f.finish()
+  await f.receipt('completed')
+  const answer = await f.store.continuation(caller.executionId, f.plan.calculationId)
+  assert.equal(answer.state, 'completed')
+  assert.deepEqual(answer.originalTarget, f.target)
+  assert.equal(answer.originalStop, null)
+  assert.deepEqual(f.calls, ['poll'])
+})
+
+test('the settled original exit and the workload verification failure stay available after quota clears', async t => {
+  const f = await fixture(t)
+  f.plan.quotaPolicy = 'finish_local'
+  await f.store.register('local', caller, f.plan)
+  f.launch()
+  f.finish(2)
+  const poll = () => f.store.stop(caller.executionId, f.plan.calculationId, 'quota', undefined, true)
+  f.descendants('unestablished')
+  const unresolvedTree = await poll()
+  const record = (await f.store.read(caller.executionId, f.plan.calculationId))!
+  assert.equal(hasUnverifiedLocalExit(record, unresolvedTree), false)
+
+  f.descendants('settled')
+  const settled = await poll()
+  assert.equal(hasUnverifiedLocalExit(record, settled), true)
+  assert.equal(settled.reason, 'calculation_workload_receipt_or_material_missing')
+  assert.equal(settled.state, 'pending')
+  assert.equal(settled.receipt, null)
+  assert.equal(hasUnverifiedLocalExit(record, { ...settled, target: { ...f.target, itemId: 'other-item' } }), false)
+
+  // This reader has the verified original terminal observation. A new physical
+  // session cannot replace it or make a bad mathematical result into a success.
+  f.hold(false)
+  f.nativeSession('later-session')
+  const reader = new ParticipantCalculations(f.options)
+  const result = () => reader.continuation(caller.executionId, f.plan.calculationId)
+  let read = await result()
+  assert.equal(read.state, 'exited_without_verified_result')
+  assert.equal(read.exitCode, 2)
+  assert.deepEqual(read.originalTarget, f.target)
+  assert.equal(read.resume, null)
+  await fs.promises.writeFile(f.plan.stateReceiptPath, '{broken')
+  assert.equal((await result()).reason, 'calculation_workload_receipt_invalid_json')
+  await f.receipt('completed')
+  read = await result()
+  assert.equal(read.state, 'exited_without_verified_result')
+  assert.equal(read.reason, 'calculation_nonzero_completion_exit')
+  assert.equal((await reader.read(caller.executionId, f.plan.calculationId))?.retainedTerminal, null)
+  assert.deepEqual(f.calls, ['poll', 'poll'])
+})
+
+test('a zero exit without the output named by the receipt does not return completed work', async t => {
+  const f = await fixture(t)
+  f.plan.quotaPolicy = 'finish_local'
+  await f.store.register('local', caller, f.plan)
+  f.launch()
+  f.finish(0)
+  await f.receipt('completed')
+  await fs.promises.unlink(path.join(f.workspace, 'state.json'))
+  const result = await f.store.continuation(caller.executionId, f.plan.calculationId)
+  assert.equal(result.state, 'exited_without_verified_result')
+  assert.equal(result.reason, 'calculation_workload_receipt_or_material_missing')
+  assert.equal(result.exitCode, 0)
+  assert.equal(result.resume, null)
+  assert.deepEqual(f.calls, ['poll'])
+})
+
+test('quota continuation requires exact supported opt-in and preserves the original default registration', async t => {
+  const f = await fixture(t)
+  await assert.rejects(f.store.register('bad-policy', caller, { ...f.plan, quotaPolicy: 'anything' }), /calculation_quota_policy_invalid/)
+  const registered = await f.store.register('register-one', caller, f.plan)
+  assert.equal(Object.hasOwn(registered.plan, 'quotaPolicy'), false)
+  f.launch()
+  assert.equal((await f.store.stop(caller.executionId, f.plan.calculationId, 'quota', undefined, true)).state, 'stopping')
+  assert.equal(f.stops(), 1)
+
+  const unsupported = await fixture(t)
+  unsupported.plan.quotaPolicy = 'finish_local'
+  unsupported.owners.readPlanSupport = async (_caller, plan) => ({ state: 'unverified', planDigest: calculationPlanDigest(plan), evidence: {} })
+  await unsupported.store.register('unverified', caller, unsupported.plan)
+  unsupported.launch()
+  assert.equal((await unsupported.store.stop(caller.executionId, unsupported.plan.calculationId, 'quota', undefined, true)).reason,
+    'calculation_source_or_stopping_support_unverified')
+  assert.equal(unsupported.stops(), 0)
 })
 
 test('leader exit alone cannot resolve the pause; final completion is preserved instead of resumed', async t => {

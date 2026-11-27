@@ -216,6 +216,8 @@ demonstrations with a reasoned compatibility judgment; a fresh invocation token
 does not by itself require a new demonstration. A declared signal or a saved-file
 name does not establish that interruption preserves the computation.
 
+[Private operational or separate-project material omitted.]
+
 For an interruption trial, find the original command with `rh_mission_calculation`
 using `action: "list"`, `execution_id`, and the launching member's
 `native_thread_id`. To select one process, pass its native session ID as a

@@ -117,16 +117,20 @@ export function deliverCurrentMissionPurpose(input: HeldRecipient, mission: Pick
   return deliverHeldInput(input, 'mission_purpose', text)
 }
 
+export function deliverHeldCalculationUpdate(input: HeldRecipient, text: string): Promise<void> {
+  return deliverHeldInput(input, 'calculation_update', text)
+}
+
 /**
  * Reuse the original-operation owner for PREPARE's actual locator response.
  * APPEND occurs only after that response is durable. Canonical history remains
  * the receipt owner for delivery and current-context application; no notice ledger.
  */
-async function deliverHeldInput(input: HeldRecipient, kind: 'runtime_policy' | 'mission_purpose', text: string): Promise<void> {
+async function deliverHeldInput(input: HeldRecipient, kind: 'runtime_policy' | 'mission_purpose' | 'calculation_update', text: string): Promise<void> {
   const policy = kind === 'runtime_policy'
   const inputKind = policy ? { inputKind: 'runtime_policy' as const } : {}
-  const prefix = policy ? 'rh-runtime-policy' : 'rh-mission-purpose'
-  const label = policy ? 'runtime policy' : 'Mission purpose'
+  const prefix = policy ? 'rh-runtime-policy' : kind === 'mission_purpose' ? 'rh-mission-purpose' : 'rh-calculation-update'
+  const label = policy ? 'runtime policy' : kind === 'mission_purpose' ? 'Mission purpose' : 'calculation update'
   const deliveryId = `${prefix}.${createHash('sha256').update(text).digest('hex')}`
   const request = { operation: `prepare_${kind}_input`, ...inputKind, deliveryId, text }
   const original = await input.operations.begin(deliveryId, input.binding, request)

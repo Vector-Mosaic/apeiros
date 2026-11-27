@@ -9,6 +9,7 @@ import type {
   CodexExecutionObservation, DynamicToolCall, DynamicToolCallResult, DynamicToolSpec,
   GoalEpochDiagnosticEvent, GoalEpochMaterializedIdentity, GoalEpochNativeMaterialObservation,
   GoalEpochNativeMaterialCustodyOutcome, GoalEpochOperationContext, GoalEpochStopContext, ManagedToolParkEvent,
+  ManagedParticipantContinuingCommand,
   ManagedHelperTurn, ManagedParticipantRequest, ManagedParticipantState, ManagedParticipantIdentity, ManagedParticipantMaterializedIdentity, ManagedParticipantActivationContent, CodexManagedParticipantBoundary,
 } from '../../../packages/codex-thread-core/dist/index.js'
 import type { RhObservationPosition } from '../../../packages/codex-remote-core/dist/rh-observation.js'
@@ -28,7 +29,7 @@ import { ParticipantA1Archive, a1ArchiveIntent, type A1ArchiveInputs, type A1Sci
 import { role1ProofNotices, type Role1ProofNotice } from './participant-proof-attention.js'
 import { ParticipantInstructionBindingError, effectiveParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
 import { effectiveParticipantModelRequest } from './participant-model-policy.js'
-import { deliverCurrentMissionPurpose, deliverParticipantRuntimePolicy } from './participant-runtime-policy.js'
+import { deliverCurrentMissionPurpose, deliverParticipantRuntimePolicy, deliverHeldCalculationUpdate } from './participant-runtime-policy.js'
 import type { ParticipantNotifications } from './participant-notifications.js'
 import { ParticipantDirectionCustody, type ParticipantDirectionRecord } from './participant-directions.js'
 import { ParticipantOperationCustody, ParticipantResultCustody, type ParticipantOperationState } from './participant-results.js'
@@ -75,6 +76,7 @@ export interface ParticipantOperationalControl {
   admit<T>(admission: () => Promise<T>, order?: 'ordered' | 'scientific_material'): Promise<T>
   settle<T>(settlement: () => Promise<T>, order?: 'ordered' | 'scientific_material' | 'materialization'): Promise<T>
   blocked(): boolean
+  quotaOnlyBlocked?(): boolean
   quotaSuspended(evidence: JsonObject): Promise<void>
   refreshCapacity?(): Promise<void>
   pauseOperationIdentity(): Promise<string | null>
@@ -97,7 +99,7 @@ export interface ParticipantToolOwners {
   calculation(request: unknown, caller: ParticipantBinding, operationId: string): Promise<JsonObject>
   /** Closed custody is supplied only after failed recovery is proved unbound and
    * physically closed; an absent boundary is not itself that authorization. */
-  stopCalculations(executionId: string, pauseOperationId: string, closedCustodyId?: string): Promise<JsonObject>
+  stopCalculations(executionId: string, pauseOperationId: string, closedCustodyId?: string, quotaOnly?: boolean): Promise<JsonObject>
   calculationMaterials(executionId: string): Promise<JsonObject[]>
   /** Existing exact independent-review and formal owners, with participant authority. */
   formal(tool: string, request: unknown, caller: ParticipantBinding, signal: AbortSignal, operationId: string): Promise<JsonObject>
@@ -669,7 +671,7 @@ export class ParticipantMissionHost {
     for (const [id, boundary] of this.boundaries) {
       const execution = executions[id]
       if (!this.starts.has(id) && execution?.nativeThreadId
-          && ['materialized', 'running', 'suspended'].includes(execution.phase)) return boundary
+          && (['materialized', 'running', 'suspended'].includes(execution.phase) || this.heldForQuota(execution))) return boundary
     }
     return null
   }
@@ -1387,6 +1389,7 @@ export class ParticipantMissionHost {
       if (recipient.freshness !== 'fresh' || !recipient.control?.held) throw new Error('Runtime policy helper admission is not held')
       await deliverParticipantRuntimePolicy({ boundary, operations: this.operations,
         binding: { ...this.binding(execution), nativeThreadId: recipient.threadId }, policy })
+      await this.deliverQuotaCalculationUpdates(execution, recipient.threadId, boundary)
       try { await this.requireTools().deliverStoppedScientificCalls({ ...this.binding(execution), nativeThreadId: recipient.threadId }) }
       catch {
         // A notice remains in its owner's custody for another held opportunity. Research may resume.
@@ -1515,7 +1518,7 @@ export class ParticipantMissionHost {
         return
       }
       if (actual.lifecycle === 'parking' || actual.lifecycle === 'suspended' || this.requireControl().blocked()) {
-        await this.parkExecution(current, boundary, 'operator_stop', await this.executionStopIdentity(current))
+        await this.parkExecution(current, boundary, this.automaticParkReason(current), await this.executionStopIdentity(current))
         return
       }
       if (current.request.mode === 'turn') {
@@ -2511,6 +2514,51 @@ export class ParticipantMissionHost {
       participant: [participant.record_id, participant.revision, participant.payload_digest] }))
   }
 
+  private automaticParkReason(execution: ParticipantExecutionRecord): 'usage_limited' | 'operator_stop' {
+    return !this.stopping && !this.closing && this.requireControl().quotaOnlyBlocked?.()
+      && !['stop', 'suspend'].includes(this.disposition(execution)) ? 'usage_limited' : 'operator_stop'
+  }
+
+  /** At release, refresh only the original author’s calculations retained through this
+   * quota hold. A receipt issue belongs to that author and cannot delay another worker. */
+  private async deliverQuotaCalculationUpdates(execution: ParticipantExecutionRecord, nativeThreadId: string, boundary: ParticipantNativeExecution): Promise<void> {
+    const held = execution.lastNativeState
+    if (!held || !['inference_held_with_local_compute', 'inference_held_with_unverified_result'].includes(String(held.state))) return
+    const calculations = object(held.calculations, 'held calculations')
+    const unverified = new Set((Array.isArray(calculations.unverified_terminals) ? calculations.unverified_terminals : [])
+      .map(entry => object(entry, 'terminal calculation').calculationId))
+    const binding = { ...this.binding(execution), nativeThreadId }
+    for (const entry of Array.isArray(calculations.calculations) ? calculations.calculations : []) {
+      const row = object(entry, 'quota calculation')
+      if (!row.target || object(row.target, 'original calculation target').nativeThreadId !== nativeThreadId
+          || (row.state !== 'continuing' && !unverified.has(row.calculation_id))) continue
+      const id = text(row.calculation_id, 'calculation ID')
+      const read = { action: 'continuation', execution_id: execution.executionId, calculation_id: id }
+      let status = unverified.has(id) ? 'The original command exited without a verified result.' : 'Current result requires an exact read.'
+      try {
+        const result = await this.requireTools().calculation(read, binding, operationId(execution.executionId, 'quota_calculation_read:' + id))
+        if (result.state === 'completed' || result.state === 'saved') status = 'Verified workload receipt: ' + result.state + '.'
+        else if (result.state === 'exited_without_verified_result') status = 'The original command exited without a verified result.'
+        else if (result.state === 'pending' && (result.reason === 'registered_local_calculation_running'
+          || result.reason === 'registered_local_calculation_continues_during_quota')) status = 'The original command was still running at the latest read.'
+      } catch { /* The exact original read remains available to its author. */ }
+      try {
+        await deliverHeldCalculationUpdate({ boundary, operations: this.operations, binding },
+          'Provider quota hold update for your registered calculation. ' + status + ' Read its current outcome and available files with rh_mission_calculation ' + JSON.stringify(read))
+      } catch { this.unconfirmedAuthorNotice(execution.executionId, nativeThreadId) }
+    }
+  }
+
+  private heldForQuota(execution: ParticipantExecutionRecord): boolean {
+    const outcome = execution.lastNativeState
+    if (!outcome || execution.phase !== 'suspending' || !this.boundaries.has(execution.executionId)
+        || !['inference_held_with_local_compute', 'inference_held_with_unverified_result'].includes(String(outcome.state))) return false
+    const participant = object(outcome.participant, 'held participant')
+    const control = object(participant.control, 'held native control')
+    return participant.threadId === execution.nativeThreadId && participant.executionId === execution.executionId
+      && participant.freshness === 'fresh' && control.custodyId === execution.nativeCustodyId && control.held === true
+  }
+
   private async parkExecution(execution: ParticipantExecutionRecord, boundary: ParticipantNativeExecution,
     reason: 'usage_limited' | 'operator_stop', pauseId: string): Promise<JsonObject> {
     let site = 'start_parking'
@@ -2522,7 +2570,8 @@ export class ParticipantMissionHost {
       site = 'reconcile_input'
       await this.requireTools().reconcileInput(execution.executionId)
       site = 'stop_calculations'
-      const calculations = await this.requireTools().stopCalculations(execution.executionId, pauseId)
+      const quotaOnly = reason === 'usage_limited' && this.automaticParkReason(execution) === 'usage_limited'
+      const calculations = await this.requireTools().stopCalculations(execution.executionId, pauseId, undefined, quotaOnly)
       site = 'collect_native_outputs'
       const nativeOutputs = await this.nativeOutputs.collect(execution.executionId)
       site = 'read_held_participant'
@@ -2530,16 +2579,31 @@ export class ParticipantMissionHost {
       const completedBeforePark = held.control?.held === true && drainedNativeCompletion(this.lookupExecution(execution.executionId)!, held)
       site = 'park_native'
       const planned = reason === 'operator_stop' && this.requireControl().isPlannedPause(pauseId)
-      const parked = await boundary.parkManagedParticipant(threadId, reason, planned ? pauseId : undefined)
+      const continuing: ManagedParticipantContinuingCommand[] = []
+      if (quotaOnly && calculations.status === 'continuing_local' && Array.isArray(calculations.continuing_targets)) {
+        for (const item of calculations.continuing_targets) {
+          const target = object(item, 'continuing calculation target')
+          continuing.push({ executionId: text(target.executionId, 'execution'), nativeThreadId: text(target.nativeThreadId, 'thread'),
+            custodyId: text(target.custodyId, 'custody'), turnId: text(target.turnId, 'turn'),
+            itemId: text(target.itemId, 'command'), processId: text(target.processId, 'process') })
+        }
+      }
+      const parked = await boundary.parkManagedParticipant(threadId, reason, planned ? pauseId : undefined, continuing)
       const outcome: JsonObject = { state: parked.state, participant: operationalNativeReadback(parked.participant), calculations, nativeOutputs, pause_operation_id: pauseId }
       const settled = parked.state === 'parked' && calculations.status === 'ready' && nativeOutputs.status === 'ready'
+      const liveQuota = quotaOnly && nativeOutputs.status === 'ready' && this.automaticParkReason(execution) === 'usage_limited'
+      const inferenceHeld = liveQuota && ((parked.state === 'inference_held_with_local_compute' && continuing.length > 0)
+        || (parked.state === 'parked' && calculations.status === 'local_terminal_unverified'))
+      if (inferenceHeld && parked.state === 'parked') outcome.state = 'inference_held_with_unverified_result'
+      if (!inferenceHeld && parked.state === 'inference_held_with_local_compute') outcome.state = 'retained_execution'
       // The pause still settles every independent owner. A verified terminal
       // family has no cognitive work to suspend or later resume.
       site = 'confirm_parked_completion'
       if (settled && completedBeforePark && await this.recordNativeCompletion(this.lookupExecution(execution.executionId)!, parked.participant)) return outcome
-      await this.updateExecution(execution.executionId, { phase: settled ? 'suspended' : 'suspending', lastNativeState: outcome })
+      const phase = settled ? 'suspended' : 'suspending'
+      await this.updateExecution(execution.executionId, { phase, lastNativeState: outcome })
       site = 'report_suspended'
-      if (settled) await this.reportExecution(execution, 'suspended')
+      if (settled || inferenceHeld) await this.reportExecution(execution, 'suspended')
       return outcome
     } catch (error) {
       this.recordFailureSite(error, this.lookupExecution(execution.executionId) ?? execution, site)
@@ -2602,7 +2666,8 @@ export class ParticipantMissionHost {
       if (starting) {
         try { await starting } catch { /* Retained failure is evaluated by the final phase check. */ }
         const current = this.lookupExecution(execution.executionId)!
-        if (['starting', 'materialized', 'running', 'suspending', 'unknown'].includes(current.phase)) {
+        if (['starting', 'materialized', 'running', 'suspending', 'unknown'].includes(current.phase)
+            && !(reason === 'usage_limited' && this.heldForQuota(current))) {
           // A late startup callback/readback may supersede the phase written by
           // park. Reconcile once through the same owner and original pause;
           // never promote the earlier outcome over a changed execution binding.
@@ -2622,7 +2687,12 @@ export class ParticipantMissionHost {
       }
     }))
     await this.state.drain()
-    return { status: outcomes.every(item => !('status' in item && item.status === 'pending') && ['suspended', 'retired', 'failed', 'completed', 'dispatch_prepared', 'dispatch_authorized'].includes(this.lookupExecution(String(item.execution_id))?.phase ?? 'unknown')) ? 'stopped' : 'pending', participants: outcomes }
+    const continuing = outcomes.filter(item => ['inference_held_with_local_compute', 'inference_held_with_unverified_result'].includes(String(item.state))
+      && this.heldForQuota(this.lookupExecution(String(item.execution_id))!))
+    const settled = outcomes.every(item => (reason === 'usage_limited' && continuing.includes(item))
+      || (item.status !== 'pending' && ['suspended', 'retired', 'failed', 'completed', 'dispatch_prepared', 'dispatch_authorized']
+        .includes(this.lookupExecution(String(item.execution_id))?.phase ?? 'unknown')))
+    return { status: !settled ? 'pending' : continuing.length ? 'inference_held' : 'stopped', participants: outcomes }
   }
 
   private async pauseFailedRecovery(execution: ParticipantExecutionRecord, pauseId: string): Promise<JsonObject> {
@@ -2656,7 +2726,9 @@ export class ParticipantMissionHost {
     // Refresh relevant current authority after pauses; a retained request is not
     // authority to resurrect a withdrawn assignment or former holder.
     await this.reloadOrganization()
-    const unresolved = this.executions().filter(e => ['starting', 'unknown', 'suspending'].includes(e.phase) || this.recoveryPreflightFailures.has(e.executionId))
+    const unresolved = this.executions().filter(e => this.recoveryPreflightFailures.has(e.executionId)
+      || (['starting', 'unknown', 'suspending'].includes(e.phase)
+        && !(this.heldForQuota(e) && this.automaticParkReason(e) === 'usage_limited')))
     return { status: unresolved.length === 0 ? 'ready' : 'pending', unresolved_execution_ids: unresolved.map(e => e.executionId) }
   }
 
@@ -2816,7 +2888,11 @@ export class ParticipantMissionHost {
       if (boundary && execution.nativeThreadId !== null && execution.phase !== 'suspended'
           && parkedThisPass?.get(boundary) !== execution.nativeCustodyId
           && !(execution.phase === 'completed' && execution.lastNativeState?.lifecycle === 'suspended')) {
-        await this.parkExecution(execution, boundary, 'operator_stop', await this.executionStopIdentity(execution))
+        const reason = this.automaticParkReason(execution)
+        // The original workload persists its receipt. A release reads that command,
+        // and an independent stronger pause always takes the full physical stop.
+        if (this.heldForQuota(execution) && reason === 'usage_limited') return
+        await this.parkExecution(execution, boundary, reason, await this.executionStopIdentity(execution))
       }
       return
     }

@@ -83,7 +83,8 @@ function nativeState(id: string, request: ManagedParticipantRequest): ManagedPar
 
 async function harness(admit: ParticipantOperationalControl['admit'] = async callback => callback(),
   settle: ParticipantOperationalControl['settle'] = async callback => callback(), blocked: () => boolean = () => false,
-  calculationStop?: (host: ParticipantMissionHost, directory: string) => ParticipantToolOwners['stopCalculations']) {
+  calculationStop?: (host: ParticipantMissionHost, directory: string) => ParticipantToolOwners['stopCalculations'],
+  quotaOnlyBlocked: () => boolean = () => false) {
   const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-participant-coordinator-'))
   const config = { runtimeDir: directory, statePath: path.join(directory, 'legacy.json'), goalsRoot: path.join(directory, 'goals'),
     repoRoot: path.join(directory, 'release'), projectId: 'project.riemann_hypothesis', missionId: 'mission', pollIntervalMs: 10,
@@ -261,11 +262,11 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
       hasPendingStoppedScientificCalls: async () => false,
       deliverStoppedScientificCalls: async author => { heldAuthors.push(author) },
       inputOpportunity: async () => undefined, reconcileInput: async executionId => { calls.push({ operation: 'reconcile-input', execution: executionId }) }, responsibilityChanged, organizationChanged: async () => [...directionDeliveries.values()], calculation: async () => ({}),
-      stopCalculations: async (executionId, pauseId, closedCustodyId) => {
+      stopCalculations: async (executionId, pauseId, closedCustodyId, quotaOnly) => {
         calls.push({ operation: 'stop-calculations', execution: executionId })
-        return stopCalculations ? stopCalculations(executionId, pauseId, closedCustodyId) : { status: 'ready' }
+        return stopCalculations ? stopCalculations(executionId, pauseId, closedCustodyId, quotaOnly) : { status: 'ready' }
       }, calculationMaterials: async () => [] },
-    { admit, settle, blocked, pauseOperationIdentity: async () => 'fixture-original-pause', isPlannedPause: id => plannedPauses.has(id),
+    { admit, settle, blocked, quotaOnlyBlocked, pauseOperationIdentity: async () => 'fixture-original-pause', isPlannedPause: id => plannedPauses.has(id),
       quotaSuspended: async () => undefined, changed: () => undefined })
     return host
   }
@@ -359,6 +360,113 @@ test('only the addressed successor receives its one-time note in the native open
     assert.equal(h.rows.get(`responsibility:${target}`)!.document.mandate, mandate)
     assert.equal(execution.request.initialContextText, ordinary.initialContextText)
   }
+})
+
+test('a quota-held researcher keeps its local process through reset and checkpoints it for independent maintenance', async t => {
+  let restriction: 'none' | 'quota' | 'maintenance' = 'none'
+  const target = { executionId: 'root', nativeThreadId: 'thread-root', custodyId: 'custody-root',
+    turnId: 'original-turn', itemId: 'original-command', processId: '75' }
+  let liveProcess = true
+  let checkpoints = 0
+  const h = await harness(undefined, undefined, () => restriction !== 'none', () => async (_execution, _pause, _closed, quotaOnly) => {
+    if (liveProcess && quotaOnly) return { status: 'continuing_local', continuing_targets: [target],
+      calculations: [{ calculation_id: 'finite-example', state: 'continuing', target }] }
+    if (liveProcess) { checkpoints++; liveProcess = false }
+    return { status: 'ready' }
+  }, () => restriction === 'quota')
+  t.after(() => h.cleanup())
+  await h.add('root', 'mission.role1', 'role1')
+  await h.host.initialize()
+  const owner = h.host as unknown as {
+    startExecution(execution: ParticipantExecutionRecord, recovery: boolean): Promise<void>
+    reconcileExecution(execution: ParticipantExecutionRecord): Promise<void>
+    deliverQuotaCalculationUpdates(execution: ParticipantExecutionRecord, thread: string, boundary: ParticipantNativeExecution): Promise<void>
+    toolOwners: ParticipantToolOwners
+  }
+  const original = () => h.host.lookupExecution('root')!
+  await owner.startExecution(original(), true)
+  const boundary = h.host.boundaryForExecution('root')!
+  const park = boundary.parkManagedParticipant.bind(boundary)
+  boundary.parkManagedParticipant = async (id, reason, pause, commands) => {
+    if (commands?.length) {
+      assert.equal(reason, 'usage_limited')
+      assert.deepEqual(commands, [target])
+      return { state: 'inference_held_with_local_compute', participant: { ...h.live.get('root')!, lifecycle: 'parking' } }
+    }
+    return park(id, reason, pause)
+  }
+  restriction = 'quota'
+  assert.equal((await h.host.pause('usage_limited', 'quota')).status, 'inference_held')
+  assert.equal(original().phase, 'suspending')
+  assert.equal(original().lastNativeState?.state, 'inference_held_with_local_compute')
+  await owner.reconcileExecution(original())
+  assert.equal(liveProcess, true)
+  assert.equal((await h.host.prepareResume()).status, 'ready')
+  owner.toolOwners.calculation = async () => ({ state: 'pending', reason: 'registered_local_calculation_running' })
+  let update: string | undefined
+  boundary.presentParticipantInput = async (threadId, input, options) => {
+    update = input.text
+    await options!.onPrepared!({ version: 1, threadId, executionId: 'root', custodyId: 'custody-root',
+      deliveryId: input.deliveryId, nativeItemId: 'ongoing-calculation', sourceName: 'fixture.jsonl', byteOffset: 1, nextOrdinal: 1 })
+    return { state: 'accepted', deliveryId: input.deliveryId, nativeTurnId: null, nativeInputId: 'ongoing-calculation', reason: null }
+  }
+  await owner.deliverQuotaCalculationUpdates(original(), target.nativeThreadId, boundary)
+  assert.match(update!, /still running at the latest read/)
+  restriction = 'none'
+  await owner.reconcileExecution(original())
+  assert.equal(original().phase, 'running')
+  assert.equal(h.host.boundaryForExecution('root'), boundary)
+  assert.equal(liveProcess, true)
+  restriction = 'quota'
+  assert.equal((await h.host.pause('usage_limited', 'later-quota')).status, 'inference_held')
+  restriction = 'maintenance'
+  assert.equal((await h.host.pause('operator_stop', 'backup')).status, 'stopped')
+  assert.equal(original().phase, 'suspended')
+  assert.equal(checkpoints, 1)
+})
+
+test('a command that exited without verified output permits quota recovery and identifies the original result to its author', async t => {
+  let quota = false
+  const target = { executionId: 'root', nativeThreadId: 'thread-root', custodyId: 'custody-root',
+    turnId: 'original-turn', itemId: 'original-command', processId: '75' }
+  const h = await harness(undefined, undefined, () => true, () => async (_execution, _pause, _closed, quotaOnly) =>
+    quotaOnly ? { status: 'local_terminal_unverified', unverified_terminals: [{ calculationId: 'example', ...target }],
+      calculations: [{ calculation_id: 'example', target, state: 'pending' }] } : { status: 'pending' }, () => quota)
+  t.after(() => h.cleanup())
+  await h.add('root', 'mission.role1', 'role1')
+  await h.host.initialize()
+  const original = () => h.host.lookupExecution('root')!
+  const owner = h.host as unknown as {
+    startExecution(execution: ParticipantExecutionRecord, recovery: boolean, inert: boolean): Promise<void>
+    deliverQuotaCalculationUpdates(execution: ParticipantExecutionRecord, thread: string, boundary: ParticipantNativeExecution): Promise<void>
+    toolOwners: ParticipantToolOwners
+  }
+  await owner.startExecution(original(), true, true)
+  quota = true
+  assert.equal((await h.host.pause('usage_limited', 'quota')).status, 'inference_held')
+  assert.equal(original().phase, 'suspending')
+  assert.equal(original().lastNativeState?.state, 'inference_held_with_unverified_result')
+  assert.equal((await h.host.prepareResume()).status, 'ready')
+  const boundary = h.host.boundaryForExecution('root')!
+  const messages: string[] = []
+  owner.toolOwners.calculation = async () => ({ state: 'exited_without_verified_result' })
+  boundary.presentParticipantInput = async (threadId, input, options) => {
+    messages.push(input.text)
+    await options!.onPrepared!({ version: 1, threadId, executionId: 'root', custodyId: 'custody-root',
+      deliveryId: input.deliveryId, nativeItemId: 'quota-notice', sourceName: 'fixture.jsonl', byteOffset: 1, nextOrdinal: 1 })
+    return { state: 'accepted', deliveryId: input.deliveryId, nativeTurnId: 'original-turn', nativeInputId: 'quota-notice', reason: null }
+  }
+  boundary.reconcileParticipantInput = async (_thread, id) => ({ nextCursor: null,
+    result: { state: 'accepted', deliveryId: id, nativeTurnId: 'original-turn', nativeInputId: 'quota-notice', reason: null } })
+  await owner.deliverQuotaCalculationUpdates(original(), 'unrelated-thread', boundary)
+  await owner.deliverQuotaCalculationUpdates(original(), target.nativeThreadId, boundary)
+  await owner.deliverQuotaCalculationUpdates(original(), target.nativeThreadId, boundary)
+  assert.equal(messages.length, 1)
+  assert.match(messages[0]!, /exited without a verified result/)
+  assert.match(messages[0]!, /"calculation_id":"example"/)
+  quota = false
+  assert.equal((await h.host.pause('operator_stop', 'maintenance')).status, 'pending')
+  assert.equal((await h.host.prepareResume()).status, 'pending')
 })
 
 test('live allowance selects the attached participant connection and never materializes a parked family', async t => {

@@ -363,8 +363,17 @@ export type ManagedParticipantRetirement = Readonly<{
   participant: ManagedParticipantState
   stopResult: GoalEpochStopResult | null
 }>
+/** One already admitted local command whose original owner permits it to finish during a provider quota hold. */
+export type ManagedParticipantContinuingCommand = Readonly<{
+  executionId: string
+  nativeThreadId: string
+  custodyId: string
+  turnId: string
+  itemId: string
+  processId: string
+}>
 export type ManagedParticipantParking = Readonly<{
-  state: 'parked' | 'retained_execution'
+  state: 'parked' | 'retained_execution' | 'inference_held_with_local_compute'
   participant: ManagedParticipantState
 }>
 export type ManagedCapacityWindow = Readonly<{
@@ -416,7 +425,8 @@ export interface CodexManagedParticipantBoundary {
   listManagedCommands(threadId: string, request: ManagedParticipantCommandPageRequest, signal?: AbortSignal): Promise<ManagedParticipantCommandPage>
   controlManagedCommand(threadId: string, operation: ManagedParticipantCommandOperation): Promise<ManagedParticipantCommandOutcome>
   controlManagedCodeMode(threadId: string, operation: ManagedParticipantCodeModeOperation): Promise<ManagedParticipantCodeModeOutcome>
-  parkManagedParticipant(threadId: string, reason: 'operator_stop' | 'usage_limited', plannedPauseId?: string): Promise<ManagedParticipantParking>
+  parkManagedParticipant(threadId: string, reason: 'operator_stop' | 'usage_limited', plannedPauseId?: string,
+    continuingLocalCommands?: readonly ManagedParticipantContinuingCommand[]): Promise<ManagedParticipantParking>
   suspendManagedParticipant(threadId: string, reason: 'operator_stop' | 'usage_limited'): Promise<GoalEpochStopResult>
   retireManagedParticipant(threadId: string, options?: Readonly<{ interrupt?: boolean }>): Promise<ManagedParticipantRetirement>
 }

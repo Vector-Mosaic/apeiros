@@ -23,6 +23,7 @@ import {
   type CodexManagedParticipantBoundary,
   type ManagedCapacityObservation,
   type ManagedParticipantCommand,
+  type ManagedParticipantContinuingCommand,
   type ManagedParticipantClosedCustody,
   type ManagedParticipantCommandScope,
   type ManagedParticipantCommandPage,
@@ -6164,15 +6165,18 @@ export class CodexAppServerBoundary
     })
   }
 
-  private managedExecutionRemains(state: ManagedParticipantState): boolean {
+  private managedExecutionRemains(state: ManagedParticipantState,
+    permitsCommand?: (member: ManagedParticipantState, command: ManagedParticipantCommand) => boolean): boolean {
     // A held RegularTask can retain its unfinished turn while waiting at native
     // admission. Actual admitted work and original output/process custody decide
     // whether it is safe to park; the turn identifier is not a completion claim.
     return state.freshness !== 'fresh' || !state.control?.held || state.control.admittedTools !== 0 || state.control.unresolvedCodeModeExecutions.length !== 0 || state.control.activeInference !== 0 || state.control.activeOwnerOperations !== 0 ||
       (state.control.familyAdmittedTools ?? 0) !== 0 || (state.control.familyActiveInference ?? 0) !== 0 || (state.control.familyActiveOwnerOperations ?? 0) !== 0 ||
-      (state.internalHelpers?.some(helper => this.managedExecutionRemains(helper)) ?? false) ||
+      (permitsCommand !== undefined && !!state.control.unsupportedReason) ||
+      (state.internalHelpers?.some(helper => this.managedExecutionRemains(helper, permitsCommand)) ?? false) ||
       state.commands.some((command) => !(command.status === 'declined' && command.processId === null) &&
-        (!['completed', 'failed'].includes(command.status) || command.descendantStatus !== 'settled')) ||
+        (!['completed', 'failed'].includes(command.status) || command.descendantStatus !== 'settled') &&
+        !permitsCommand?.(state, command)) ||
       state.commandCoverage === 'recovered_partial' || state.pendingOwnerOperations > 0 || state.uncertainInputs.length > 0
   }
 
@@ -6185,7 +6189,8 @@ export class CodexAppServerBoundary
     throw cause
   }
 
-  async parkManagedParticipant(threadId: string, reason: 'operator_stop' | 'usage_limited', plannedPauseId?: string): Promise<ManagedParticipantParking> {
+  async parkManagedParticipant(threadId: string, reason: 'operator_stop' | 'usage_limited', plannedPauseId?: string,
+    continuingLocalCommands: readonly ManagedParticipantContinuingCommand[] = []): Promise<ManagedParticipantParking> {
     const managed = this.managedParticipant(threadId)
     if (managed.lifecycle === 'retired' || managed.lifecycle === 'retiring') throw new Error('retiring execution cannot be silently converted to a resumable park')
     const runtime = this.activeGoals.get(threadId)
@@ -6204,7 +6209,23 @@ export class CodexAppServerBoundary
     if (runtime) runtime.acceptingTools = false
     await this.holdManagedContinuation(threadId, reason === 'usage_limited' ? 'usageLimited' : 'paused')
     const participant = await this.readManagedParticipantState(threadId)
-    if (this.managedExecutionRemains(participant)) return { state: 'retained_execution', participant }
+    if (this.managedExecutionRemains(participant)) {
+      if (reason === 'usage_limited' && continuingLocalCommands.length > 0
+          && participant.control?.helpersCoverage === 'current_family_incarnation' && participant.internalHelpers) {
+        const matched = new Set<ManagedParticipantContinuingCommand>()
+        const otherWork = this.managedExecutionRemains(participant, (member, command) => {
+          const permit = continuingLocalCommands.find(target => member.executionId === target.executionId &&
+            member.threadId === target.nativeThreadId && member.control?.custodyId === target.custodyId &&
+            command.turnId === target.turnId && command.itemId === target.itemId && command.processId === target.processId)
+          if (!permit || command.status !== 'inProgress' || command.exitCode !== null) return false
+          matched.add(permit)
+          return true
+        })
+        if (!otherWork && matched.size === continuingLocalCommands.length)
+          return { state: 'inference_held_with_local_compute', participant }
+      }
+      return { state: 'retained_execution', participant }
+    }
     // This held execution retains its original live runtime, Session, turn and
     // observation/custody binding. Detached suspended snapshots must not shadow
     // that current owner after an in-place resume or during failed activation.
