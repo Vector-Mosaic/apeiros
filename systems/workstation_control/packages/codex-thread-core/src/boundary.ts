@@ -15,6 +15,7 @@ import type {
 import { createLogger } from './logger.js'
 import {
   hasQualifiedCanonicalStartupFailure,
+  isManagedParticipantLostSession,
   isNativeArgumentListStartupRefusal,
   NATIVE_ARGUMENT_LIST_REFUSAL_EXECUTABLE_SHA256,
   projectManagedCapacity,
@@ -766,6 +767,10 @@ type ManagedParticipantRecord = {
   commands: Map<string, ManagedParticipantCommand>
   commandSequence: number
   closedCommands: Map<string, { custodyId: string; command: ManagedParticipantCommand }>
+  /** Histories of these physically terminated Sessions cannot establish old command registrations. */
+  lostSessions?: Map<string, string>
+  /** Also fences original helpers rediscovered from the root's graph after the Host's last census. */
+  currentSessionHistoryOnly?: boolean
   pendingOwnerCalls: Set<string>
   /** Shared by ordered calls admitted under this root turn before its next park. */
   queuedRootToolTurn?: { turnId: string; plannedPauseId?: string; completed?: true }
@@ -2207,6 +2212,9 @@ export class CodexAppServerBoundary
   private child: ReturnType<typeof spawn> | null = null
   // Retain the origin of a projected failure if its page arrived before cold custody restoration.
   private readonly projectedStartupFailures = new WeakSet<ManagedParticipantCommand>()
+  // A page can be read before cold recovery binds the prior custody. Retain the
+  // last actual owner observation, if any, independently of the projected row.
+  private readonly beforeHistoryPage = new WeakMap<ManagedParticipantCommand, ManagedParticipantCommand | null>()
   private childClosed = true
   private nativeUltraPolicy: unknown = null
   private nativeReasoningPolicy: unknown = null
@@ -5028,6 +5036,7 @@ export class CodexAppServerBoundary
   private observeManagedCommand(record: ManagedParticipantRecord, turnId: unknown, item: any, origin?: 'nativeCompletion' | 'historyPage'): void {
     if (item?.type !== 'commandExecution' || typeof item.id !== 'string' || typeof turnId !== 'string') return
     const prior = record.commands.get(item.id)
+    if (origin === 'historyPage' && record.currentSessionHistoryOnly && !record.closedCommands.has(item.id)) return
     // Projected history can cross Session and release boundaries. Only a native
     // completion from this bound producer (which runs under never-approval)
     // establishes the pre-exec refusal here.
@@ -5059,6 +5068,8 @@ export class CodexAppServerBoundary
       exitCode: typeof item.exitCode === 'number' ? item.exitCode : null,
       descendantStatus: refusedBeforeExec ? 'settled' : prior?.descendantStatus ?? 'unestablished',
     }
+    if (origin === 'historyPage') this.beforeHistoryPage.set(command,
+      prior && this.beforeHistoryPage.has(prior) ? this.beforeHistoryPage.get(prior)! : prior ?? null)
     if (projectedStartup) this.projectedStartupFailures.add(command)
     record.commands.set(item.id, command)
   }
@@ -5067,13 +5078,23 @@ export class CodexAppServerBoundary
     const managed = this.managedParticipant(threadId)
     if (managed.custodyId === null) throw new Error('closed command custody restoration requires the new bound Session')
     if (priorCustodyId != null && (typeof priorCustodyId !== 'string' || !priorCustodyId || priorCustodyId === managed.custodyId ||
-        !proofs.some(proof => proof.custodyId === priorCustodyId && proof.finalCommandSequence !== null))) {
+        !proofs.some(proof => proof.custodyId === priorCustodyId && (proof.finalCommandSequence !== null || isManagedParticipantLostSession(proof))))) {
       throw new Error('complete historical custody requires the immediately preceding closed Session and its actual final cut')
     }
     const previous = proofs.find(proof => proof.custodyId === priorCustodyId)
     const restoreInitial = previous !== undefined && !managed.acknowledgedClosedCustodies?.has(previous.custodyId)
     const additions = new Map<string, { custodyId: string; command: ManagedParticipantCommand }>()
+    const losses = new Map<string, string>()
     for (const proof of proofs) {
+      if (Object.hasOwn(proof, 'lostSession')) {
+        if (!isManagedParticipantLostSession(proof) || proof.custodyId === managed.custodyId
+          || proofs.some(other => other !== proof && other.custodyId === proof.custodyId)
+          || (managed.lostSessions?.has(proof.custodyId) && managed.lostSessions.get(proof.custodyId) !== proof.lostSession!.evidenceSha256)
+          || (managed.acknowledgedClosedCustodies?.has(proof.custodyId) && !managed.lostSessions?.has(proof.custodyId))) {
+          throw new Error('Physical Session exit conflicts with its original closed custody')
+        }
+        losses.set(proof.custodyId, proof.lostSession!.evidenceSha256)
+      } else if (managed.lostSessions?.has(proof.custodyId)) throw new Error('Physical Session exit cannot establish a historical command frontier')
       if (proof.executionId !== managed.identity.executionId || proof.nativeThreadId !== threadId ||
           typeof proof.custodyId !== 'string' || !proof.custodyId || (proof.custodyId === managed.custodyId && !managed.internalHelperClosed) ||
           typeof proof.closedAt !== 'string' || !Number.isFinite(Date.parse(proof.closedAt)) || !Array.isArray(proof.commands) ||
@@ -5109,7 +5130,6 @@ export class CodexAppServerBoundary
         }
         additions.set(command.itemId, { custodyId: proof.custodyId, command: structuredClone(command) })
       }
-      ;(managed.acknowledgedClosedCustodies ??= new Set()).add(proof.custodyId)
       if (proof.custodyId === managed.custodyId && proof.finalCommandSequence !== null) {
         if (managed.helperFinalCommandSequence !== undefined && proof.finalCommandSequence !== managed.helperFinalCommandSequence) {
           throw new Error('Retired helper original commands differ from the native final cut')
@@ -5118,12 +5138,26 @@ export class CodexAppServerBoundary
         managed.commandCoverage = 'closed_custody'
       }
     }
+    const acknowledged = managed.acknowledgedClosedCustodies ??= new Set<string>()
+    for (const proof of proofs) acknowledged.add(proof.custodyId)
+    if (losses.size) {
+      for (const [id, digest] of losses) (managed.lostSessions ??= new Map()).set(id, digest)
+      for (const member of this.managedParticipants.values()) {
+        if (member !== managed && (managed.internalHelperParentThreadId || member.identity.executionId !== managed.identity.executionId)) continue
+        member.currentSessionHistoryOnly = true
+        for (const [id, command] of member.commands) {
+          const previousOwner = this.beforeHistoryPage.get(command)
+          if (previousOwner === null) member.commands.delete(id)
+          else if (previousOwner) member.commands.set(id, previousOwner)
+        }
+      }
+    }
     for (const [id, value] of additions) {
       managed.closedCommands.set(id, value)
       managed.commands.set(id, value.command)
     }
     if (restoreInitial && previous.unsubmittedInitialTurnSha256) managed.unsubmittedInitialTurnSha256 = previous.unsubmittedInitialTurnSha256
-    if (priorCustodyId != null) managed.commandCoverage = 'closed_custody'
+    if (priorCustodyId != null) managed.commandCoverage = managed.currentSessionHistoryOnly ? 'connection_lifetime' : 'closed_custody'
   }
 
   async listManagedParticipantItems(threadId: string, input: ManagedParticipantItemPageRequest = {}, signal?: AbortSignal): Promise<ManagedParticipantItemPage> {
@@ -5356,7 +5390,7 @@ export class CodexAppServerBoundary
           }
           retained.custodyId = member.custodyId
           retained.commandSequence = 0
-          retained.commandCoverage = 'closed_custody'
+          retained.commandCoverage = retained.currentSessionHistoryOnly ? 'connection_lifetime' : 'closed_custody'
           retained.inputs.clear()
           retained.retainedClosedState = undefined
           retained.helperRetirementOperationId = undefined
@@ -5364,6 +5398,7 @@ export class CodexAppServerBoundary
         }
         if (!retained) this.managedParticipants.set(threadId, {
           internalHelperParentThreadId: member.parentThreadId, policyDigest: root.policyDigest,
+          currentSessionHistoryOnly: root.currentSessionHistoryOnly,
           custodyId: member.custodyId, initialBindingPending: false, helperRecoveryPending: false,
           identity: { threadId, executionId: root.identity.executionId, mode: 'turn' },
           objective: '', lifecycle: member.closed ? 'retired' : root.lifecycle,
@@ -5562,6 +5597,13 @@ export class CodexAppServerBoundary
     const managed = this.managedParticipant(threadId)
     for (const [name, value] of Object.entries({ operationId: operation.operationId, itemId: operation.itemId, processId: operation.processId })) requireNonEmpty(value, name)
     if (managed.closedCommands.has(operation.itemId)) throw new Error('closed historical command custody does not grant native Session control or source lookup')
+    if (managed.currentSessionHistoryOnly) {
+      if (operation.custodyId != null && operation.custodyId !== managed.custodyId) throw new Error('historical Session control is unavailable after physical exit')
+      if (managed.commands.get(operation.itemId)?.processId !== operation.processId) {
+        await this.readManagedCommandMetadata(managed)
+        if (managed.commands.get(operation.itemId)?.processId !== operation.processId) throw new Error('command has no registration in the current Session after physical exit')
+      }
+    }
     if (!['poll', 'write', 'interrupt', 'terminate', 'readOperation'].includes(operation.action)) throw new Error('invalid managed command action')
     if (operation.action === 'write' && (typeof operation.chars !== 'string' || operation.chars === '')) throw new Error('managed command write requires explicit nonempty chars')
     if (operation.action !== 'write' && operation.chars !== undefined) throw new Error('chars are only valid for managed command write')

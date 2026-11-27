@@ -162,7 +162,23 @@ export type ManagedParticipantCommandPage = Readonly<{
   commands: readonly ManagedParticipantRegisteredCommand[]
 }>
 /** Trusted Host custody published only after its actual successful native stop. */
+export type ManagedParticipantLostSession = Readonly<{ basis: 'physical_process_exit'; evidenceSha256: string }>
+
+/** A stopped owner verified that the original Session exited before its registration frontier could be captured. */
+export function isManagedParticipantLostSession(proof: {
+  lostSession?: unknown; commands?: unknown; finalCommandSequence?: unknown; unsubmittedInitialTurnSha256?: unknown
+}): boolean {
+  const marker = proof.lostSession
+  if (!marker || typeof marker !== 'object' || Array.isArray(marker)) return false
+  const fields = marker as Record<string, unknown>
+  return fields.basis === 'physical_process_exit' && typeof fields.evidenceSha256 === 'string'
+    && /^[a-f0-9]{64}$/.test(fields.evidenceSha256) && Object.keys(fields).length === 2
+    && proof.finalCommandSequence === null && Array.isArray(proof.commands) && proof.commands.length === 0
+    && !Object.hasOwn(proof, 'unsubmittedInitialTurnSha256')
+}
+
 export type ManagedParticipantClosedCustody = Readonly<{
+  lostSession?: ManagedParticipantLostSession
   /** Original prepared turn which this Session closed before submitting to native. */
   unsubmittedInitialTurnSha256?: string
   custodyId: string
@@ -312,7 +328,7 @@ export type ManagedParticipantState = GoalEpochState & ManagedParticipantIdentit
   pendingOwnerOperations: number
   uncertainInputs: readonly string[]
   commands: readonly ManagedParticipantCommand[]
-  /** Current original owner plus acknowledged closed custody; never a general OS census. */
+  /** Current Session coverage, acknowledged historical custody, or a partially recovered owner. */
   commandCoverage: 'connection_lifetime' | 'closed_custody' | 'recovered_partial'
   /** Fresh bounded native turn metadata; null after a failed read, never inferred completion. */
   latestTurn: Readonly<{ id: string; status: string; quotaFailure?: true }> | null

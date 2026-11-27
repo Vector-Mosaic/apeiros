@@ -1,0 +1,140 @@
+import { createHash } from 'node:crypto'
+import type { JsonObject } from './mission-bridge.js'
+import { participantDigest } from './participant-communications.js'
+import { requireCurrentStoppedCommandScope, verifyStoppedCommandScope } from './participant-stopped-physical-closure.js'
+
+const UNIT = 'vector-mosaic-rh-mission.service'
+const MAIN_EXIT = '98e322203f7a4ed290d09fe03c09fe15'
+const FAILED = 'd9b373ed55a64feb8242e02dbe79a49c'
+const STARTING = '7d4958e842da4a758f6c1cdc7b36dcc5'
+const STARTED = '39f53479d3a045ac8e11786248231fbf'
+const STOPPING = 'de5b426a63be47a7b6ac3eaac82e2f6f'
+const STOPPED = '9d1aaa27d60140bd96365438aad20286'
+// This older read predates the kernel capture format. Only these two inspected,
+// read-only commands justify parsing the corresponding desktop results. The
+// second tests absence of the unit cgroup directory, including its subtree.
+const STATUS_COMMAND = '5303720f0ca6fa07f0a91d869190864adcfe1c86271ee84a416b6c91ee13c016'
+const CGROUP_COMMAND = 'fe228c35b177e7e92177bfc2f71384c62b10e06728e8825a528635816ad2ab43'
+function requireCrash(value: unknown): asserts value {
+  if (!value) throw new Error('stopped_recovery_crash_service_scope_unestablished')
+}
+function obj(value: unknown): JsonObject {
+  requireCrash(value && typeof value === 'object' && !Array.isArray(value))
+  return value as JsonObject
+}
+function text(value: unknown): string {
+  requireCrash(typeof value === 'string' && value.length && !value.includes('\0'))
+  return value
+}
+function uint(value: unknown): number {
+  const n = Number(value)
+  requireCrash((typeof value === 'number' || (typeof value === 'string' && /^\d+$/.test(value))) && Number.isSafeInteger(n) && n > 0)
+  return n
+}
+function records(value: unknown): JsonObject[] {
+  requireCrash(Array.isArray(value)); return value.map(obj)
+}
+function millis(value: unknown): number {
+  const ms = Date.parse(text(value))
+  requireCrash(Number.isFinite(ms))
+  return ms
+}
+function retainedGap(evidence: JsonObject) {
+  const gap = obj(evidence.source_gap)
+  if (gap.schema === 'workstation_control.crash_original_kernel_gap.v1') {
+    const snapshot = obj(gap.scope), owner = obj(snapshot.unit), maintenance = obj(evidence.maintenance_before)
+    const release = /^\/opt\/vector-mosaic\/(?:rh-mission|bsd-live-staging)\/releases\/([a-f0-9]{40})$/.exec(text(gap.release_working_directory))
+    requireCrash(release && snapshot.phase === 'after' && snapshot.hierarchy === null && owner.Id === UNIT
+      && (owner.InvocationID === '' || owner.InvocationID === evidence.original_invocation)
+      && owner.ActiveState === 'failed' && owner.MainPID === '0' && owner.Delegate === 'no'
+      && snapshot.cgroup_path === '/system.slice/' + UNIT && (owner.ControlGroup === '' || owner.ControlGroup === snapshot.cgroup_path)
+      && snapshot.boot_id === maintenance.boot_id && snapshot.machine_id === maintenance.machine_id
+      && owner.User === obj(maintenance.unit).User && snapshot.principal_uid === maintenance.principal_uid)
+    const time = millis(snapshot.observed_at)
+    return { first: time, last: time, release: release[1]!, turn: 'systemd_and_cgroup_v2', monotonic: uint(snapshot.monotonic_usec) }
+  }
+  const rows = records(gap.observations)
+  requireCrash(gap.schema === 'workstation_control.operator_command_observations.v1'
+    && gap.source === 'Codex desktop read_thread commandExecution readback' && rows.length === 2)
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+  requireCrash(uuid.test(text(gap.thread_id)) && uuid.test(text(gap.turn_id)))
+  const [status, absent] = rows as [JsonObject, JsonObject]
+  for (const [row, hash] of [[status,STATUS_COMMAND],[absent,CGROUP_COMMAND]] as const) {
+    requireCrash(/^exec-[a-f0-9-]{36}$/.test(text(row.id)) && row.exit_code === 0 && row.truncated === false
+      && createHash('sha256').update(text(row.command)).digest('hex') === hash)
+  }
+  const lines = text(status.output).trimEnd().split('\n'), stamp = millis(lines[0])
+  const release = /^\/opt\/vector-mosaic\/rh-mission\/releases\/([0-9a-f]{40})$/.exec(lines[4] ?? '')
+  requireCrash(status.id !== absent.id && lines.length === 5 && lines[1] === 'MainPID=0'
+    && lines[2] === 'ActiveState=failed' && lines[3] === 'SubState=failed' && release
+    && text(absent.output).trimEnd().split('\n').at(-1) === 'cgroup exists False pids None')
+  const first = millis(gap.turn_start), last = millis(gap.turn_end)
+  requireCrash(first <= stamp && stamp <= last)
+  return { first, last, release: release[1]!, turn: text(gap.turn_id), monotonic: undefined }
+}
+function maintenanceScope(evidence: JsonObject) {
+  return { schema: 'workstation_control.command_scope_closure.v1',
+    before: obj(evidence.maintenance_before), after: obj(evidence.maintenance_after) }
+}
+
+export function verifyStoppedCrashScope(evidence: JsonObject): JsonObject {
+  requireCrash(evidence.schema === 'workstation_control.rh_stopped_crash_scope.v1' && evidence.unit === UNIT)
+  const scope = maintenanceScope(evidence), before = scope.before, after = scope.after, unit = obj(before.unit)
+  const machine = text(evidence.machine_id), boot = text(evidence.boot_id), original = text(evidence.original_invocation)
+  const maintenance = text(unit.InvocationID)
+  requireCrash(/^[a-f0-9]{32}$/.test(original) && !/^0+$/.test(original) && maintenance !== original
+    && /^[a-f0-9]{32}$/.test(boot) && machine === before.machine_id && text(before.boot_id).replaceAll('-','') === boot
+    && unit.Id === UNIT && Array.isArray(evidence.journal_invocations) && evidence.journal_invocations.length === 2
+    && evidence.journal_invocations.includes(original) && evidence.journal_invocations.includes(maintenance))
+  const gap = retainedGap(evidence), events = records(evidence.manager_events)
+  const expected = [MAIN_EXIT, FAILED, STARTING, STARTED, STOPPING, MAIN_EXIT, FAILED, STOPPED]
+  requireCrash(events.length === expected.length)
+  let previous = 0
+  for (let i = 0; i < events.length; i++) {
+    const event = events[i]!, stamp = uint(event.__MONOTONIC_TIMESTAMP)
+    requireCrash(stamp >= previous && event.MESSAGE_ID === expected[i] && event.INVOCATION_ID === (i < 2 ? original : maintenance)
+      && event._PID === '1' && event.UNIT === UNIT && event._MACHINE_ID === machine && event._BOOT_ID === boot)
+    uint(event.__REALTIME_TIMESTAMP)
+    previous = stamp
+  }
+  const [crash, failed, starting, started, stopping, exited, final, stopped] = events as [JsonObject,JsonObject,JsonObject,JsonObject,JsonObject,JsonObject,JsonObject,JsonObject]
+  requireCrash(crash.COMMAND === 'ExecStart' && crash.EXIT_CODE === 'dumped' && crash.EXIT_STATUS === '6' && failed.UNIT_RESULT === 'core-dump'
+    && starting.JOB_TYPE === 'start' && started.JOB_TYPE === 'start' && started.JOB_RESULT === 'done'
+    && stopping.JOB_TYPE === 'stop' && stopped.JOB_TYPE === 'stop' && stopped.JOB_RESULT === 'done'
+    && exited.COMMAND === 'ExecStart' && exited.EXIT_CODE === 'killed' && exited.EXIT_STATUS === '9' && final.UNIT_RESULT === 'signal')
+  requireCrash(uint(failed.__REALTIME_TIMESTAMP) / 1000 < gap.first && gap.last < uint(starting.__REALTIME_TIMESTAMP) / 1000
+    && (gap.monotonic === undefined || (uint(failed.__MONOTONIC_TIMESTAMP) < gap.monotonic && gap.monotonic < uint(starting.__MONOTONIC_TIMESTAMP)))
+    && uint(failed.__MONOTONIC_TIMESTAMP) < uint(unit.ExecMainStartTimestampMonotonic)
+    && (gap.monotonic === undefined || gap.monotonic < uint(unit.ExecMainStartTimestampMonotonic))
+    && uint(unit.ExecMainStartTimestampMonotonic) <= uint(started.__MONOTONIC_TIMESTAMP)
+    && uint(stopping.__MONOTONIC_TIMESTAMP) <= uint(before.monotonic_usec)
+    && uint(before.monotonic_usec) < uint(exited.__MONOTONIC_TIMESTAMP)
+    && uint(stopped.__MONOTONIC_TIMESTAMP) < uint(after.monotonic_usec)
+    && uint(after.monotonic_usec) <= uint(evidence.journal_observed_monotonic_usec))
+  const members = records(obj(before.hierarchy).nodes).flatMap(node => records(node.members))
+  const ticks = uint(evidence.clock_ticks_per_second)
+  const main = members.find(member => member.pid === Number(unit.MainPID))
+  requireCrash(main)
+  // The kernel creates the child before PID1 records ExecMainStart; journal
+  // reception of the "starting" message can also follow the actual fork.
+  // The manager still owns the same MainPID at the frozen census. Bound the
+  // birth by the actual previous closure and by the successful startup.
+  const firstTick = uint(main.start_ticks)
+  const lowerTick = Math.floor((gap.monotonic ?? uint(failed.__MONOTONIC_TIMESTAMP)) * ticks / 1_000_000)
+  const upperTick = Math.floor(uint(started.__MONOTONIC_TIMESTAMP) * ticks / 1_000_000)
+  requireCrash(firstTick >= lowerTick && firstTick <= upperTick && members.every(member => uint(member.start_ticks) >= firstTick))
+  // This capture's /proc PID/start pairs and kernel populated bit are collected
+  // together. The ordinary closure verifier verifies the whole group and both
+  // original systemd bindings; no missing individual command fact is promoted.
+  verifyStoppedCommandScope({ observed_at: before.observed_at, unit: before.unit, processes: members },
+    { observed_at: after.observed_at, unit: after.unit, processes: [] },scope)
+  return { basis: 'original_service_crash_and_maintenance_scope_closed', original_invocation: original,
+    maintenance_invocation: maintenance, source_gap_observed_by: gap.turn, original_closed_by: new Date(gap.last).toISOString(),
+    observed_at: after.observed_at, boot_id: before.boot_id, release_sha: gap.release, evidence_sha256: participantDigest(evidence) }
+}
+
+/** The caller holds the stopped lease. Retained historical replay uses the
+ * verifier above instead, so it never queries a subsequently running service. */
+export async function requireCurrentStoppedCrashScope(evidence: JsonObject): Promise<void> {
+  await requireCurrentStoppedCommandScope(maintenanceScope(evidence))
+}

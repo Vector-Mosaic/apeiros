@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 
-import { hasQualifiedCanonicalStartupFailure, type ManagedParticipantCommand, type ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
+import { hasQualifiedCanonicalStartupFailure, isManagedParticipantLostSession, type ManagedParticipantLostSession, type ManagedParticipantCommand, type ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
 import type { JsonObject } from './mission-bridge.js'
 
 export type ParticipantRole = 'role1' | 'executive' | 'researcher' | 'helper' | 'advisory' | 'candidate_a1_reviewer' | 'admission_reviewer' | 'admitter' | 'closeout'
@@ -49,6 +49,7 @@ export interface ParticipantCodeModeCollection {
 
 /** Actual commands retained when the Host closes their original native session. */
 export interface ParticipantClosedNativeCustody {
+  lostSession?: ManagedParticipantLostSession
   unsubmittedInitialTurnSha256?: string
   custodyId: string
   executionId: string
@@ -343,6 +344,7 @@ const comparableClosedCommandFields = [...closedNativeCommandFields, 'canonicalS
 function sameClosedNativeCustody(left: ParticipantClosedNativeCustody, right: ParticipantClosedNativeCustody): boolean {
   return left.custodyId === right.custodyId && left.executionId === right.executionId && left.nativeThreadId === right.nativeThreadId
     && left.unsubmittedInitialTurnSha256 === right.unsubmittedInitialTurnSha256
+    && left.lostSession?.evidenceSha256 === right.lostSession?.evidenceSha256 && left.lostSession?.basis === right.lostSession?.basis
     && left.closedAt === right.closedAt && left.finalCommandSequence === right.finalCommandSequence && left.commands.length === right.commands.length
     && left.commands.every((command, index) => comparableClosedCommandFields.every(field => command[field] === right.commands[index]![field]))
 }
@@ -353,9 +355,10 @@ function validateClosedNativeCustodies(value: unknown, executionId: string, nati
   const fields = ['custodyId', 'executionId', 'nativeThreadId', 'closedAt', 'finalCommandSequence', 'commands']
   for (const [key, closed] of Object.entries(value)) {
     if (!record(closed) || fields.some(field => !Object.hasOwn(closed, field)) ||
-        Object.keys(closed).some(field => !fields.includes(field) && field !== 'unsubmittedInitialTurnSha256')) {
+        Object.keys(closed).some(field => !fields.includes(field) && field !== 'unsubmittedInitialTurnSha256' && field !== 'lostSession')) {
       throw new Error('Invalid closed native custody record')
     }
+    if (Object.hasOwn(closed, 'lostSession') && !isManagedParticipantLostSession(closed)) throw new Error('Invalid physical Session loss receipt')
     for (const field of ['custodyId', 'executionId', 'nativeThreadId', 'closedAt']) required(closed[field], `closed native custody ${field}`)
     if (key !== closed.custodyId || closed.executionId !== executionId || closed.nativeThreadId !== nativeThreadId || !Array.isArray(closed.commands)) {
       throw new Error('Invalid closed native custody binding')

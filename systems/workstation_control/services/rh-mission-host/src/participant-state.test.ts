@@ -855,6 +855,27 @@ test('external custody closure preserves command originals with separate immutab
   assert.equal(await fs.promises.readFile(filename, 'utf8'), published)
 })
 
+test('split participant state retains an externally evidenced missing Session frontier across restart', async context => {
+  const { filename, store } = await fixture(context)
+  const closed: ParticipantClosedNativeCustody = { custodyId: 'crashed-custody', executionId: 'one', nativeThreadId: 'original-thread',
+    closedAt: '2026-11-26T23:40:39Z', finalCommandSequence: null, commands: [],
+    lostSession: { basis: 'physical_process_exit', evidenceSha256: hash('stopped original scope') } }
+  const recovery = stoppedRecoveryReference()
+  await store.update(state => {
+    state.executions.one = { ...execution('one'), nativeThreadId: closed.nativeThreadId, nativeCustodyId: closed.custodyId, phase: 'suspending' }
+  })
+  await store.reconcileStoppedNativeCustody({ executionId: 'one', nativeThreadId: closed.nativeThreadId,
+    custodyId: closed.custodyId, closed, recovery })
+  const restarted = new ParticipantStateStore(filename, 'mission-rh')
+  const retained = (await restarted.readStoppedRecoverySnapshot()).executions[0]!
+  assert.deepEqual(retained.closedNativeCustody, closed)
+  assert.deepEqual(retained.closedNativeCustodyRecovery?.recovery, recovery)
+  await restarted.load()
+  await assert.rejects(restarted.update(state => {
+    state.executions.one!.closedNativeCustodies[closed.custodyId] = { ...closed, lostSession: undefined }
+  }))
+})
+
 test('external custody closure cannot substitute another session or unsettled command history', async context => {
   const { filename, store } = await fixture(context)
   const closed: ParticipantClosedNativeCustody = { custodyId: 'stopped-custody', executionId: 'one', nativeThreadId: 'original-thread',

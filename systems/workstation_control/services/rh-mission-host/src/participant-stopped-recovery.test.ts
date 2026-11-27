@@ -11,6 +11,8 @@ import { fileURLToPath } from 'node:url'
 import type { ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
 import type { JsonObject, ParticipantBinding } from './mission-bridge.js'
 import { verifyClosedRetiredPreflight } from './participant-stopped-former.js'
+import { verifyStoppedCrashScope } from './participant-stopped-crash.js'
+import { writeCrashMaintenanceFixture } from './participant-stopped-crash-observations.fixture.js'
 import { ParticipantCommunications, participantDigest, participantEffectiveInputOutcome,
   type ParticipantCommunication, type ParticipantCommunicationOwners } from './participant-communications.js'
 import { ParticipantControl, readStoppedParticipantControl } from './participant-control.js'
@@ -1366,4 +1368,73 @@ test('contained helper command preserves both native outcomes and admits only in
   assert.deepEqual(await readStoppedParticipantRecovery(request), applied)
   assert.deepEqual(await applyStoppedParticipantRecovery(request), applied)
   assert.deepEqual(await readStoppedParticipantControl(controlDir, bound, pauseId), pause)
+})
+
+test('stopped Host crash recovery preserves original dispatch and unknown cut through apply and cold replay', {
+  skip: rootLane.skip || !process.env.RH_STAGING_LOCAL_CRASH_SCOPE || !process.env.RH_STAGING_CRASH_DONOR,
+}, async t => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-crash-owner-'))
+  t.after(() => fs.promises.rm(root,{recursive:true,force:true}))
+  const runtime = path.join(root,'runtime'), donor = process.env.RH_STAGING_CRASH_DONOR!
+  const physicalSource = JSON.parse(await fs.promises.readFile(process.env.RH_STAGING_LOCAL_CRASH_SCOPE!,'utf8')) as JsonObject
+  const physical = verifyStoppedCrashScope(physicalSource)
+  const bound = {mission_id:'mission.example.bsd.fixture1',workspace_root:path.join(root,'workspace'),release_sha:path.basename(donor)}
+  assert.equal(physical.release_sha,bound.release_sha)
+  const ex = execution(root,randomUUID(),randomUUID(),randomUUID())
+  const observedAt = String(asObject(physicalSource.maintenance_before).observed_at), quota = 'native-denial:'+hash('stage loss')
+  ex.nativeHelpers = {}
+  ex.failure = {outcome:'unresolved',execution_id:ex.executionId,phase:'suspending',site:'recover_native_participant',error_class:'Error',
+    source_locations:[{module:'codex-thread-core/boundary',line:3866,column:19},{module:'participant-host',line:1168,column:47},
+      {module:'participant-host',line:1426,column:33}]}
+  ex.lastNativeState = { state:'retained_execution',pause_operation_id:quota,
+    participant:{executionId:ex.executionId, threadId:ex.nativeThreadId, mode:'goal',freshness:'fresh',lifecycle:'parking',observedAt,
+      threadStatus:{type:'idle'},latestTurn:{id:randomUUID(),status:'interrupted'},activeTurnId:null,pendingOwnerOperations:0,
+      uncertainInputs:[],readErrors:[],commands:[],commandCoverage:'recovered_partial',internalHelpers:[],goalStatus:'usageLimited',
+      control:{executionId:ex.executionId,custodyId:randomUUID(),helpersCoverage:'current_family_incarnation',helperMembers:[],helperGeneration:0,
+        held:true,admittedToolCalls:[],unresolvedCodeModeExecutions:[],admittedTools:0,activeInference:0,activeOwnerOperations:0,
+        waitingInference:0,blockedTools:0,familyAdmittedTools:0,familyActiveInference:0,familyActiveOwnerOperations:0,familyWaitingInference:0,commandSequence:0}},
+    calculations:{status:'pending',command_coverage:'recovered_partial',observed_at:observedAt,
+      unregistered_pending_commands:[],unresolved_native_helpers:[],calculations:[]},
+    nativeOutputs:{status:'pending',execution_id:ex.executionId,receipts:[],pending:[{reason:'native_execution_read_not_current'}]}}
+  const controlDir = path.join(runtime,'participant-control')
+  const forbidden = async (): Promise<never> => { throw new Error('staging recovery cannot run a worker') }
+  const control = new ParticipantControl({directory:controlDir,binding:bound,accountBinding:'fixture',owners:{
+    stop:async()=>({state:'pending',result:{participant_quiescence:null}}),prepareResume:forbidden,prepareRecoverySource:forbidden,
+    reconcileOperation:forbidden,readCapacity:forbidden,readAllowance:forbidden}})
+  t.after(()=>control.close())
+  await control.recordQuotaSuspension({operation_id:quota,detail:'fixture hold',evidence:{account_binding:'fixture',
+    observation_id:randomUUID(),observed_at:observedAt,fresh:true,availability:'unavailable',reset_at:null}})
+  await control.execute({operation:'pause',operation_id:pauseId,binding:bound,input:{reason:'operator',detail:'fixture shutdown'}})
+  const pause = await readStoppedParticipantControl(controlDir,bound,pauseId)
+  const store = new ParticipantStateStore(path.join(runtime,'participants.json'),bound.mission_id)
+  await store.load()
+  await store.update(state=>{state.executions={[ex.executionId]:ex}})
+  await fs.promises.mkdir(path.join(runtime,'participant-communications'),{mode:0o700})
+  const { ParticipantDirectionCustody } = await import('./participant-directions.js')
+  await new ParticipantDirectionCustody(path.join(runtime,'participant-directions'),bound.mission_id).pending()
+  const initial = await store.readStoppedRecoveryState()
+  const manifest = await writeCrashMaintenanceFixture(runtime,bound,{boot_id:String(physical.boot_id),
+    maintenance_invocation:String(physical.maintenance_invocation)},[{epoch_id:ex.executionId,thread_id:ex.nativeThreadId!}])
+  const request = {schema_version:'workstation_control.rh_stopped_participant_recovery_request.v1',...bound,
+    runtime_dir:runtime,operation_id:randomUUID(),participant_index_sha256:initial.participantIndexSha256,anchor_execution_id:ex.executionId,
+    original_pause:{operation_id:pauseId,revision:pause.state.revision,state_sha256:pause.stateSha256,operation_sha256:pause.operationSha256},
+    crashed_service:{...manifest,source_release_root:donor,physical_scope:await seal(root,'scope.json',physicalSource),
+      calculation_custody:await seal(root,'calculations.json',{schema_version:'workstation_control.rh_stopped_calculation_evidence.v1',
+        mission_id:bound.mission_id,release_sha:bound.release_sha,checks:[]})},input_reconciliations:[],collection_reconciliations:[]}
+  const inspected = await inspectStoppedParticipantRecovery(request)
+  assert.equal(inspected.status,'ready')
+  assert.equal((await store.readStoppedRecoveryState()).participantIndexSha256,initial.participantIndexSha256)
+  const after = await applyStoppedParticipantRecovery(request)
+  assert.equal(after.status,'completed')
+  assert.deepEqual(await readStoppedParticipantRecovery(request),after)
+  assert.deepEqual(await applyStoppedParticipantRecovery(request),after)
+  const retained = (await store.readStoppedRecoveryState()).state.executions[ex.executionId]!
+  const results = new ParticipantResultCustody(path.join(runtime,'participant-results'))
+  await validateParticipantRecoveryReferences(retained,new ParticipantOperationCustody(path.join(runtime,'participant-operations'),results),results)
+  assert.deepEqual(retained.request,ex.request)
+  assert.deepEqual(retained.lastNativeState,ex.lastNativeState)
+  assert.equal(retained.nativeThreadId,ex.nativeThreadId)
+  assert.equal(retained.closedNativeCustodies[ex.nativeCustodyId!]!.finalCommandSequence,null)
+  assert.equal(retained.closedNativeCustodies[ex.nativeCustodyId!]!.lostSession?.evidenceSha256,physical.evidence_sha256)
+  assert.equal((await readStoppedParticipantControl(controlDir,bound,pauseId)).stateSha256,pause.stateSha256)
 })

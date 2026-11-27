@@ -15,6 +15,9 @@ import { containedHelperCommandFamily, failedCommandFamily, readContainedHelperC
   type ContainedHelperCommand, type FailedCommandFamily, unstartedPeerFamily, verifyPeerNativeFiles } from './participant-stopped-family.js'
 import { requireCurrentStoppedCommandScope, verifyStoppedCommandScope } from './participant-stopped-physical-closure.js'
 import { identifyStoppedAuxiliaryReaders } from './participant-stopped-readers.js'
+import { verifyStoppedCrashScope, requireCurrentStoppedCrashScope } from './participant-stopped-crash.js'
+import { readCrashMaintenanceObservations } from './participant-stopped-crash-observations.js'
+import { lostSessionFamily } from './participant-stopped-lost-session.js'
 import { participantInstructionSourceRoot, rebindParticipantInstructions } from './participant-instructions.js'
 import { ParticipantNativeOutputCustody } from './participant-native-output.js'
 import { ParticipantOperationCustody, ParticipantResultCustody } from './participant-results.js'
@@ -45,6 +48,8 @@ export interface StoppedParticipantRecoveryRequest {
   /** Former executives whose failed preflight never opened their already-closed original Session. */
   closed_retired_preflights?: { execution_ids: string[]; organization: Evidence; failed_scheduler?: Evidence }
   rebooted_parked?: { shutdown: Evidence; kernel: Evidence }
+  crashed_service?: { physical_scope: Evidence; calculation_custody: Evidence; maintenance_incarnation: string;
+    maintenance_manifest_sha256: string; source_release_root: string }
   original_pause: { operation_id: string; revision: number; state_sha256: string; operation_sha256: string }
   evidence: { status: Evidence; processes_before: Evidence; processes_after: Evidence; observations: Evidence; service_scope?: Evidence }
   input_reconciliations: Array<{ executionId: string; messageId: string; deliveryId: string; attemptIndex: number;
@@ -54,7 +59,7 @@ export interface StoppedParticipantRecoveryRequest {
 }
 // Reboot evidence is disjoint from before/after process-FD inventories.
 export type RebootedParkedRecoveryRequest = Omit<StoppedParticipantRecoveryRequest,
-  'evidence' | 'rebooted_parked' | 'failed_command_family' | 'contained_helper_command' | 'held_rebind' | 'closed_retired_preflights' | 'unstarted_turn'> & {
+  'evidence' | 'crashed_service' | 'rebooted_parked' | 'failed_command_family' | 'contained_helper_command' | 'held_rebind' | 'closed_retired_preflights' | 'unstarted_turn'> & {
     rebooted_parked: { shutdown: Evidence; kernel: Evidence }
   }
 const hash = (value: string | Buffer): string => createHash('sha256').update(value).digest('hex')
@@ -90,7 +95,17 @@ function parseRequest(value: unknown): StoppedParticipantRecoveryRequest {
   const pause = obj(request.original_pause)
   str(pause.operation_id); sha(pause.state_sha256); sha(pause.operation_sha256)
   if (!Number.isSafeInteger(pause.revision) || (pause.revision as number) < 0) throw new Error('stopped_recovery_revision_invalid')
-  if (request.rebooted_parked !== undefined) {
+  if (request.crashed_service !== undefined) {
+    const crash = obj(request.crashed_service)
+    if (['evidence', 'rebooted_parked', 'failed_command_family', 'contained_helper_command', 'unstarted_turn', 'closed_retired_preflights', 'held_rebind'].some(k => request[k] !== undefined)
+        || list(request.input_reconciliations).length || list(request.collection_reconciliations).length
+        || !same(Object.keys(crash).sort(), ['calculation_custody','maintenance_incarnation','maintenance_manifest_sha256','physical_scope','source_release_root'])
+        || !/^[a-f0-9-]{36}$/.test(str(crash.maintenance_incarnation))
+        || !path.isAbsolute(str(crash.source_release_root)) || path.basename(str(crash.source_release_root)) !== request.release_sha) {
+      throw new Error('stopped_recovery_crash_request_invalid')
+    }
+    evidenceRef(crash.physical_scope); evidenceRef(crash.calculation_custody); sha(crash.maintenance_manifest_sha256)
+  } else if (request.rebooted_parked !== undefined) {
     const reboot = obj(request.rebooted_parked)
     if (['evidence','failed_command_family','contained_helper_command','unstarted_turn','closed_retired_preflights','held_rebind'].some(k => request[k] !== undefined)
         || list(request.input_reconciliations).length || list(request.collection_reconciliations).length
@@ -529,7 +544,7 @@ function protectedExecution(execution: ParticipantExecutionRecord): JsonObject {
 }
 
 function familyRecovery(request: StoppedParticipantRecoveryRequest): boolean {
-  return Boolean(request.unstarted_turn || request.closed_retired_preflights || request.failed_command_family || request.contained_helper_command || request.rebooted_parked)
+  return Boolean(request.unstarted_turn || request.closed_retired_preflights || request.failed_command_family || request.contained_helper_command || request.rebooted_parked || request.crashed_service)
 }
 
 function isClosedRecoveryPeer(request: StoppedParticipantRecoveryRequest, execution: ParticipantExecutionRecord): boolean {
@@ -675,6 +690,83 @@ async function heldRebindProof(context: Context, execution: ParticipantExecution
     externally_closed_uncommitted_custody_id: bind.resumed_custody_id, native_helper_members: members, native_resume: { sent, answer },
     closed_at: physical.closedAt, predecessor_pause_id: predecessor.operation_id, goal_correction_request_digest: receipt.requestDigest }
 }
+async function readCrashGuardLocations(releaseRoot: string) {
+  const modules = new Map<string,string[]>()
+  const files = [
+    ['codex-thread-core/boundary','systems/workstation_control/packages/codex-thread-core/dist/boundary.js'],
+    ['participant-host','systems/workstation_control/services/rh-mission-host/dist/participant-host.js'],
+  ] as const
+  for (const [module, relative] of files) {
+    const filename = path.join(releaseRoot, relative)
+    if (await fs.promises.realpath(filename) !== filename) throw new Error('stopped_recovery_crash_source_path_changed')
+    const handle = await fs.promises.open(filename, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
+    try {
+      const st = await handle.stat()
+      if (!st.isFile() || st.uid !== 0 || (st.mode & 0o022) !== 0 || st.size > 32 * 1024 * 1024) throw new Error('stopped_recovery_crash_source_unprotected')
+      modules.set(module,(await handle.readFile('utf8')).split('\n'))
+    } finally { await handle.close() }
+  }
+  return (failure: unknown) => {
+    const stack = list(obj(failure).source_locations).map(v=>obj(v))
+    const expected = [
+      ['codex-thread-core/boundary', "throw new Error('complete historical custody requires the immediately preceding closed Session and its actual final cut')"],
+      ['participant-host','restoreClosedManagedCustody(threadId, Object.values(execution.closedNativeCustodies)'],
+      ['participant-host','await callbacks.onManagedParticipantIdentityMaterialized(identity)'],
+    ]
+    if (stack.length !== expected.length || !expected.every(([module, code], i) => {
+      const loc = stack[i]!
+      return loc.module === module && Number.isSafeInteger(loc.line) && Number(loc.line) > 0
+        && modules.get(module!)?.[Number(loc.line)-1]?.includes(code!) === true
+    })) throw new Error('stopped_recovery_crash_original_guard_changed')
+  }
+}
+
+async function crashEffects(context: Context, baselines: ParticipantExecutionRecord[]) {
+  const {request,owned,stopped} = context, crash = request.crashed_service!
+  const scope = await evidence(crash.physical_scope), physical = verifyStoppedCrashScope(scope)
+  await requireCurrentStoppedCrashScope(scope)
+  if (physical.release_sha !== request.release_sha) throw new Error('stopped_recovery_crash_release_changed')
+  const checks = await evidence(crash.calculation_custody)
+  if (checks.schema_version !== 'workstation_control.rh_stopped_calculation_evidence.v1'
+      || checks.mission_id !== request.mission_id || checks.release_sha !== request.release_sha) throw new Error('stopped_recovery_crash_calculation_source_changed')
+  const calculationRows = list(checks.checks).map(v=>obj(v))
+  const control = await readStoppedParticipantControl(path.join(request.runtime_dir,'participant-control'), {
+    mission_id: request.mission_id, release_sha: request.release_sha, workspace_root: request.workspace_root }, request.original_pause.operation_id)
+  const pauses = control.state.pauses
+  if (control.operation.request.input.reason !== 'operator'
+      || !pauses.some(v => v.operation_id === request.original_pause.operation_id && v.reason === 'operator')
+      || stopped.state.materialCustodyFailures.length || (await owned.directions.readStoppedPendingIds()).length) {
+    throw new Error('stopped_recovery_crash_direction_or_material_unsettled')
+  }
+  const quotaIds = pauses.filter(p=>p.reason==='quota').map(p=>p.operation_id)
+  const observations = await readCrashMaintenanceObservations(request.runtime_dir, crash, request, physical)
+  const checkStack = await readCrashGuardLocations(crash.source_release_root)
+  const seen = new Set<string>(), plans: Plan[] = []
+  for (const execution of baselines) {
+    const row = observations.get(execution.executionId)
+    if (!row) {
+      if (!['completed','retired','failed'].includes(execution.phase) || execution.pendingStoppedRecovery) {
+        throw new Error('stopped_recovery_crash_unaccounted_execution')
+      }
+      continue
+    }
+    if (row.epoch_id !== execution.executionId || row.thread_id !== execution.nativeThreadId) throw new Error('stopped_recovery_crash_resume_binding_changed')
+    checkStack(execution.failure)
+    const selected = calculationRows.filter(c=>c.execution_id === execution.executionId)
+    const family = lostSessionFamily(execution,physical,quotaIds,selected)
+    seen.add(execution.executionId)
+    plans.push({execution,closed:family.closed,helperClosures:family.helpers,inputs:[],collections:[],originals:[{
+      kind:'lost_native_family_after_host_crash', closed:family.closed, helpers:family.helpers, proof:family.proof,
+      scope, maintenance_resume:row, quota_ids:quotaIds, calculation_checks:selected }]})
+  }
+  if (observations.size !== seen.size || !seen.has(request.anchor_execution_id) || calculationRows.some(c=>!seen.has(str(c.execution_id)))) {
+    throw new Error('stopped_recovery_crash_inventory_changed')
+  }
+  const attempts = await owned.communications.readStoppedPreparationsFor(seen)
+  if (attempts.some(item=>item.attempt.outcome.state==='uncertain' && !item.attempt.reconciliation)) throw new Error('stopped_recovery_crash_uncertain_presentation')
+  return {plans,heldRebind:null,directionNoncommits:[]}
+}
+
 async function validateEffects(context: Context) {
   const { request, owned, stopped } = context
   const executions = Object.values(stopped.state.executions)
@@ -697,6 +789,7 @@ async function validateEffects(context: Context) {
   }
   const baselines = executions.map(value => originalsById.get(value.executionId) ?? value)
   const closedFormer = request.closed_retired_preflights
+  if (request.crashed_service) return crashEffects(context, baselines)
   if (request.rebooted_parked) {
     const boot = await evidence(request.rebooted_parked.kernel), shutdown = await evidence(request.rebooted_parked.shutdown)
     await verifyCurrentReboot(boot)
@@ -1272,7 +1365,8 @@ export async function validateParticipantRecoveryReferences(execution: Participa
         || proof.master_operation_id !== masterRequest.operation_id || proof.master_request_digest !== master.requestDigest
         || proof.execution_id !== execution.executionId || !same(proof.original_pause, masterReceipt.original_pause)) throw new Error('stopped_recovery_evidence_binding_changed')
     const originals = list(proof.originals).map(value => obj(value))
-    const closureProof = originals.filter(value => value.kind === (masterRequest.rebooted_parked ? 'held_native_family_after_guest_reboot' : familyRecovery(masterRequest)
+    const closureProof = originals.filter(value => value.kind === (masterRequest.crashed_service ? 'lost_native_family_after_host_crash'
+      : masterRequest.rebooted_parked ? 'held_native_family_after_guest_reboot' : familyRecovery(masterRequest)
       ? (masterRequest.unstarted_turn?.execution_id === execution.executionId ? 'closed_before_first_turn'
         : masterRequest.failed_command_family?.execution_id === execution.executionId ? 'failed_command_family'
         : masterRequest.contained_helper_command?.execution_id === execution.executionId ? 'contained_helper_command' : 'bound_peer_family')
@@ -1300,7 +1394,19 @@ export async function validateParticipantRecoveryReferences(execution: Participa
           || originals.length !== 1 || !same(receipt.collection_keys, []) || !same(receipt.input_delivery_ids, [])) {
         throw new Error('stopped_recovery_bound_family_receipt_changed')
       }
-      if (masterRequest.rebooted_parked) {
+      if (masterRequest.crashed_service) {
+        const physical = verifyStoppedCrashScope(obj(source.scope)), resume = obj(source.maintenance_resume)
+        const family = lostSessionFamily(snapshotBaseline,physical,list(source.quota_ids).map(v=>str(v)),list(source.calculation_checks).map(v=>obj(v)))
+        if (physical.release_sha !== masterRequest.release_sha || resume.epoch_id !== execution.executionId || resume.thread_id !== execution.nativeThreadId
+            || resume.maintenance_incarnation !== masterRequest.crashed_service.maintenance_incarnation
+            || resume.maintenance_manifest_sha256 !== masterRequest.crashed_service.maintenance_manifest_sha256
+            || resume.maintenance_invocation !== physical.maintenance_invocation || resume.original_invocation !== physical.original_invocation
+            || !same(family.closed,source.closed) || !same(family.proof,source.proof) || !same(family.helpers,source.helpers)
+            || !same(family.helpers,receipt.helper_closures)
+            || family.helpers.some(closed=>!same(execution.nativeHelpers?.[closed.nativeThreadId]?.closedNativeCustodies[closed.custodyId],closed))) {
+          throw new Error('stopped_recovery_crash_receipt_changed')
+        }
+      } else if (masterRequest.rebooted_parked) {
         const boot = obj(source.boot), shutdown = obj(source.shutdown)
         verifyRebootWitness(boot,shutdown,masterRequest,masterRequest.original_pause.operation_id,str(source.stop_updated_at))
         const family = heldFamilyAtReboot(snapshotBaseline,obj(source.parked),masterRequest.original_pause.operation_id,shutdown,boot)

@@ -252,14 +252,39 @@ async function readSegment(directory: string, segment: RhObservationStoreSegment
 }
 
 /** Reads only the declared committed cut. It does not initialize or repair storage. */
-export async function readRhObservationManifest(runtimeDir: string, incarnation: string): Promise<RhObservationStoreManifest> {
+export async function readRhObservationManifest(runtimeDir: string, incarnation: string, expectedSha256?: string): Promise<RhObservationStoreManifest> {
   const directory = await requireStoreDirectory(path.resolve(runtimeDir), incarnation)
-  const value = JSON.parse((await readPrivateFile(directory, 'manifest.json', 8 * 1024 * 1024)).toString('utf8')) as RhObservationStoreManifest
+  const bytes = await readPrivateFile(directory, 'manifest.json', 8 * 1024 * 1024)
+  if (expectedSha256 !== undefined && sha256(bytes) !== expectedSha256) throw new ObservationStoreError('write_failed')
+  const value = JSON.parse(bytes.toString('utf8')) as RhObservationStoreManifest
   if (value.schema_version !== RH_OBSERVATION_SCHEMA_VERSION || value.selection?.incarnation !== incarnation ||
     value.watermark?.incarnation !== incarnation || !Array.isArray(value.segments) || value.segments.length > 8192 ||
     !Number.isSafeInteger(value.first_available_sequence) || !Number.isSafeInteger(value.watermark.sequence) ||
     !Array.isArray(value.coverage)) throw new ObservationStoreError('write_failed')
   return value
+}
+
+/** Visit a stopped, externally pinned observation cut once. Caller holds service exclusion. */
+export async function visitSealedRhObservationCut(runtimeDir: string, incarnation: string, manifestSha256: string,
+  visit: (observation: RhObservation) => void): Promise<RhObservationStoreManifest> {
+  const directory = await requireStoreDirectory(path.resolve(runtimeDir), incarnation)
+  const manifest = await readRhObservationManifest(runtimeDir, incarnation, manifestSha256)
+  if (manifest.first_available_sequence !== 1 || manifest.coverage.some(gap =>
+    gap.kind !== 'uncertain_tail' || gap.reason !== 'prior_process_uncommitted_tail'
+    || gap.from_sequence !== manifest.watermark.sequence + 1 || gap.to_sequence !== null)) throw new ObservationStoreError('write_failed')
+  let next = 1
+  for (const segment of manifest.segments) {
+    if (segment.first_sequence !== next || !Number.isSafeInteger(segment.last_sequence) || segment.last_sequence < next
+      || segment.file !== `segment.${next}.${segment.last_sequence}.jsonl`
+      || !Number.isSafeInteger(segment.bytes) || segment.bytes < 1 || !CONTENT_ID.test(segment.sha256)) throw new ObservationStoreError('write_failed')
+    for (const row of await readSegment(directory, segment)) {
+      if (row.sequence !== next++ || row.incarnation !== incarnation) throw new ObservationStoreError('write_failed')
+      visit(row)
+    }
+  }
+  if (manifest.watermark.sequence !== next - 1) throw new ObservationStoreError('write_failed')
+  await readRhObservationManifest(runtimeDir, incarnation, manifestSha256)
+  return manifest
 }
 
 async function withCommittedManifest<T>(runtimeDir: string, incarnation: string, read: (manifest: RhObservationStoreManifest) => Promise<T>): Promise<T> {
