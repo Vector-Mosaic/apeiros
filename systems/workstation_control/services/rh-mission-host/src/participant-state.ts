@@ -47,7 +47,7 @@ export interface ParticipantCodeModeCollection {
   pendingOperationId: string | null
   lastRetainedOperationId: string | null
   collected: boolean
-  /** Separate canonical terminal preservation; it does not change collected/acknowledged history. */
+  /** Stopped recovery disposition. Original collection and acknowledgement history stays in this head. */
   resolution?: ParticipantCodeModeResolution
 }
 
@@ -858,8 +858,9 @@ export class ParticipantStateStore {
     validateCodeModeCollections({ [key]: settled })
     await this.drain()
     const current = this.snapshot().executions[input.executionId]
-    const member = (execution: ParticipantExecutionRecord | undefined) => input.nativeThreadId === undefined
-      ? execution : execution?.nativeHelpers?.[input.nativeThreadId]
+    const member = (execution: ParticipantExecutionRecord | undefined) =>
+      input.nativeThreadId === undefined || input.nativeThreadId === execution?.nativeThreadId
+        ? execution : execution?.nativeHelpers?.[input.nativeThreadId]
     const actual = member(current)
     if (actual?.nativeCustodyId === expected.custodyId && isDeepStrictEqual(actual.nativeCodeModeCollections[key], settled)) return
     await this.update(state => {

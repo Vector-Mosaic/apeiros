@@ -653,6 +653,17 @@ export class ParticipantOperationCustody {
       ...(value.nativeSource === undefined ? {} : { nativeSource: nativeOperationSource(value.nativeSource) }) }
   }
 
+  private async admissionIfPresent(operationId: string, owner: ParticipantBinding): Promise<OperationRecord | null> {
+    try { return await this.admitted(operationId, owner) }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+    try { await fs.promises.lstat(await this.recordPath(owner, operationId, 'response', false)) }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+      throw error
+    }
+    throw new Error('Original response exists without its admission; reconcile instead of executing again')
+  }
+
   private async completion(admitted: OperationRecord): Promise<CompletionRecord | null> {
     let value: unknown
     try {
@@ -695,17 +706,8 @@ export class ParticipantOperationCustody {
     const requestJSON = canonicalJSON(request)
     const requestDigest = sha256(requestJSON)
     return this.serialized(`${bindingKey(owner)}\0${operationId}`, async () => {
-      let admitted: OperationRecord
-      try {
-        admitted = await this.admitted(operationId, owner)
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-        try {
-          await fs.promises.lstat(await this.recordPath(owner, operationId, 'response', false))
-          throw new Error('Original response exists without its admission; reconcile instead of executing again')
-        } catch (responseError) {
-          if ((responseError as NodeJS.ErrnoException).code !== 'ENOENT') throw responseError
-        }
+      let admitted = await this.admissionIfPresent(operationId, owner)
+      if (admitted === null) {
         admitted = {
           schemaVersion: OPERATION_SCHEMA, operationId, binding: owner,
           requestDigest, request: JSON.parse(requestJSON) as unknown,
@@ -756,6 +758,16 @@ export class ParticipantOperationCustody {
     const owner = binding(caller)
     const operationId = text(operationIdValue, 'operationId')
     return this.serialized(`${bindingKey(owner)}\0${operationId}`, async () => this.state(await this.admitted(operationId, owner)))
+  }
+
+  /** A missing admission is distinct from a completed operation whose response bytes cannot be read. */
+  async readIfAdmitted(operationIdValue: string, caller: ParticipantBinding): Promise<ParticipantOperationState | null> {
+    const owner = binding(caller)
+    const operationId = text(operationIdValue, 'operationId')
+    return this.serialized(`${bindingKey(owner)}\0${operationId}`, async () => {
+      const admitted = await this.admissionIfPresent(operationId, owner)
+      return admitted === null ? null : this.state(admitted)
+    })
   }
 
   /**

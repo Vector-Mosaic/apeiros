@@ -624,3 +624,88 @@ test('closed helper retains yielded originals and an unanswered poll with an int
   assert.equal((await h.operations.read(polls[1]!,caller)).state,'pending')
   assert.deepEqual(h.calls,[])
 })
+
+function nativeYield(operation: ManagedParticipantCodeModeOperation): ManagedParticipantCodeModeOutcome {
+  const outcome = nativeOutcome(operation, false)
+  return { ...outcome, result: { ...outcome.result!, runtimeResponse: {
+    Yielded: { cell_id: operation.cellId, content_items: [{ type: 'text', text: operation.operationId }] },
+  } } }
+}
+
+test('closed root preserves each original yield and pending tail without dispatch or acknowledgement', async context => {
+  const h = await fixture(context)
+  h.native.onPoll = async operation => nativeYield(operation)
+  for (let ordinal = 0; ordinal < 2; ordinal++) assertPending(await h.output.collect(binding.executionId))
+  const beforeTail = h.state.snapshot().executions[binding.executionId]!
+  const prefix = await h.output.readInterruptedYields(beforeTail, binding.nativeThreadId, collectionKey)
+  assert.deepEqual(prefix.map(poll => poll.id), [operationId(0), operationId(1)])
+  h.native.onPoll = async () => { throw new Error('Poll response unavailable') }
+  assertPending(await h.output.collect(binding.executionId))
+  const execution = h.state.snapshot().executions[binding.executionId]!
+  const expectedHead = execution.nativeCodeModeCollections[collectionKey]!
+  const originals = await Promise.all([0, 1, 2].map(ordinal => h.operations.read(operationId(ordinal), binding)))
+  const polls = await h.output.readInterruptedYields(execution, binding.nativeThreadId, collectionKey)
+  assert.deepEqual(polls, originals.map((original, ordinal) => ({
+    ordinal, id: operationId(ordinal), state: ordinal < 2 ? 'yielded' : 'pending', request_digest: original.requestDigest,
+    ...(ordinal < 2 ? { response_digest: participantDigest(original.response) } : {}),
+  })))
+  assert.deepEqual(await h.output.readInterruptedYields(beforeTail, binding.nativeThreadId, collectionKey), polls,
+    'an admitted tail is visible even if its head update has not been published')
+  assert.equal(expectedHead.collected, false)
+  assert.equal(expectedHead.pendingOperationId, operationId(2))
+  const originalYieldsSha256 = participantDigest(polls), recovery = terminalRecovery()
+  const request = { executionId: binding.executionId, nativeThreadId: binding.nativeThreadId, collectionKey,
+    expectedHead, originalYieldsSha256, recovery }
+  const nativeCalls = structuredClone(h.native.calls)
+  await assert.rejects(h.output.reconcileInterruptedCollection({ ...request, nativeThreadId: 'other-thread' }), /head_changed/)
+  await h.output.reconcileInterruptedCollection(request)
+  const restarted = await h.restart()
+  await restarted.output.reconcileInterruptedCollection(request)
+  const stored = restarted.state.snapshot().executions[binding.executionId]!.nativeCodeModeCollections[collectionKey]
+  assert.deepEqual(stored, { ...expectedHead, resolution: { kind: 'interrupted_by_service_closure', originalYieldsSha256, recovery } })
+  assert.deepEqual(await Promise.all([0, 1, 2].map(ordinal => restarted.operations.read(operationId(ordinal), binding))), originals)
+  assert.deepEqual(h.native.calls, nativeCalls)
+})
+
+for (const variant of ['terminal', 'different cell', 'missing completed payload'] as const) {
+  test(`interrupted root rejects a retained ${variant} at the tail`, async context => {
+    const h = await fixture(context)
+    h.native.onPoll = async operation => nativeYield(operation)
+    assertPending(await h.output.collect(binding.executionId))
+    const beforeTail = h.state.snapshot().executions[binding.executionId]!
+    h.native.onPoll = async operation => {
+      if (variant === 'different cell') return nativeYield({ ...operation, cellId: 'changed' })
+      if (variant === 'terminal') {
+        const outcome = nativeOutcome(operation, true)
+        return { ...outcome, result: { ...outcome.result!, runtimeResponse: { Result: { cell_id: cell.cellId, content_items: [] } } } }
+      }
+      return nativeYield(operation)
+    }
+    h.native.beforeAcknowledge = async () => { throw new Error('Original acknowledgement unavailable') }
+    assertPending(await h.output.collect(binding.executionId))
+    if (variant === 'missing completed payload') {
+      const owner = hash(JSON.stringify([binding.participantId, binding.executionId, binding.nativeThreadId]))
+      const directory = path.dirname(h.filename)
+      const receiptPath = path.join(directory, 'operations', owner, `${hash(operationId(1))}.response.json`)
+      const receipt = JSON.parse(await fs.promises.readFile(receiptPath, 'utf8'))
+      await fs.promises.unlink(path.join(directory, 'results', owner, `${receipt.response.handle}.json-page`))
+    }
+    await assert.rejects(h.output.readInterruptedYields(beforeTail, binding.nativeThreadId, collectionKey),
+      variant === 'missing completed payload' ? /ENOENT/ : /original_not_yielded/)
+    const head = h.state.snapshot().executions[binding.executionId]!.nativeCodeModeCollections[collectionKey]!
+    assert.equal(head.collected, false)
+    assert.equal(head.resolution, undefined)
+  })
+}
+
+test('interrupted root rejects a poll admitted with helper provenance', async context => {
+  const h = await fixture(context)
+  h.native.onPoll = async operation => nativeYield(operation)
+  assertPending(await h.output.collect(binding.executionId))
+  const first = await h.operations.read(operationId(0), binding)
+  const request = object(first.request)
+  await h.operations.begin(operationId(1), binding, { ...request, operation: { ...object(request.operation), operationId: operationId(1) },
+    source: { ...object(request.source), root_native_thread_id: binding.nativeThreadId, parent_native_thread_id: 'other-thread' } })
+  await assert.rejects(h.output.readInterruptedYields(h.state.snapshot().executions[binding.executionId]!,
+    binding.nativeThreadId, collectionKey), /poll_changed/)
+})

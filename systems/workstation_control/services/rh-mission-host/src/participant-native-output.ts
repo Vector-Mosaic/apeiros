@@ -26,6 +26,13 @@ const sameJSON = (left: unknown, right: unknown): boolean => {
 type NativeOutputMember = Pick<ParticipantExecutionRecord, 'participantId' | 'executionId' | 'nativeThreadId'
   | 'nativeCustodyId' | 'nativeCodeModeCollections'> & { rootThreadId: string | null; parentThreadId: string | null }
 
+function outputMember(execution: ParticipantExecutionRecord, nativeThreadId: string | null): NativeOutputMember | undefined {
+  if (nativeThreadId === execution.nativeThreadId) return { ...execution, rootThreadId: execution.nativeThreadId, parentThreadId: null }
+  const helper = nativeThreadId === null ? undefined : execution.nativeHelpers?.[nativeThreadId]
+  if (!helper || helper.nativeThreadId !== nativeThreadId) return undefined
+  return { ...helper, participantId: execution.participantId, executionId: execution.executionId, rootThreadId: execution.nativeThreadId }
+}
+
 /** Retains native output through the existing operation owner before release.
  * A Goal's completion is neither output collection nor scientific completion. */
 export class ParticipantNativeOutputCustody {
@@ -88,26 +95,24 @@ export class ParticipantNativeOutputCustody {
     return original
   }
 
-  /** Reopen each original poll under the helper's own binding. An in-flight tail
-   * may still be pending when its service exits. It keeps that actual state. */
+  /** Reopen every original poll under the selected root or helper's own binding.
+   * A durably admitted tail can still be pending when its service exits. */
   async readInterruptedYields(execution: ParticipantExecutionRecord, nativeThreadId: string, key: string) {
-    const helper = execution.nativeHelpers?.[nativeThreadId], head = helper?.nativeCodeModeCollections[key]
-    if (!helper || !head || !execution.nativeThreadId || helper.nativeCustodyId !== head.custodyId
-        || head.collected || head.cellId === null || collectionKey(head) !== key || head.ordinal < 1) {
+    const member = outputMember(execution, nativeThreadId)
+    const head = member?.nativeCodeModeCollections[key]
+    if (!member || !head || !execution.nativeThreadId || member.nativeCustodyId !== head.custodyId
+        || head.collected || head.cellId === null || collectionKey(head) !== key
+        || !Number.isSafeInteger(head.ordinal) || head.ordinal < 1) {
       throw new Error('participant_interrupted_output_head_changed')
     }
-    const member = { ...helper, participantId: execution.participantId, executionId: execution.executionId, rootThreadId: execution.nativeThreadId }
     const caller = { participantId: execution.participantId, executionId: execution.executionId, nativeThreadId }
     const polls = []
     for (let ordinal = 0; ordinal <= head.ordinal; ordinal++) {
       const id = operationId(execution.executionId, key, ordinal), tail = ordinal === head.ordinal
-      let original: ParticipantOperationState
-      try { original = await this.operations.read(id, caller) }
-      catch (error) {
-        if (tail && head.pendingOperationId === null && (error as NodeJS.ErrnoException).code === 'ENOENT') break
-        throw error
-      }
-      if (!sameJSON(original.request, this.request(member, head, id))
+      const original = tail && head.pendingOperationId === null
+        ? await this.operations.readIfAdmitted(id, caller) : await this.operations.read(id, caller)
+      if (original === null) break
+      if (original.nativeSource !== undefined || !sameJSON(original.request, this.request(member, head, id))
           || (tail && head.pendingOperationId !== null && head.pendingOperationId !== id)) {
         throw new Error('participant_interrupted_output_poll_changed')
       }
@@ -117,9 +122,9 @@ export class ParticipantNativeOutputCustody {
       }
       const outcome = original.response as unknown as ManagedParticipantCodeModeOutcome | undefined
       const result = outcome?.result, yielded = result?.runtimeResponse?.Yielded
-      if (original.success !== true || original.state !== 'completed' || !outcome || outcome.state !== 'completed'
+      if (original.success !== true || original.state !== 'completed' || !outcome || outcome.state !== 'completed' || outcome.reason !== null
           || !this.matches(outcome, member, head, id) || result?.source !== 'live' || result.terminal !== false
-          || !record(yielded) || yielded.cell_id !== head.cellId || !Array.isArray(yielded.content_items)
+          || typeof result.acknowledged !== 'boolean' || !record(yielded) || yielded.cell_id !== head.cellId || !Array.isArray(yielded.content_items)
           || !result.runtimeResponse || Object.keys(result.runtimeResponse).length !== 1) {
         throw new Error('participant_interrupted_output_original_not_yielded')
       }
@@ -134,7 +139,9 @@ export class ParticipantNativeOutputCustody {
 
   async reconcileInterruptedCollection(input: { executionId: string; nativeThreadId: string; collectionKey: string;
     expectedHead: ParticipantCodeModeCollection; originalYieldsSha256: string; recovery: ParticipantRecoveryReference }) {
+    input = structuredClone(input)
     if (this.active.has(input.executionId)) throw new Error('participant_native_output_collection_active')
+    validateParticipantRecoveryReference(input.recovery)
     const polls = await this.readInterruptedYields(this.execution(input.executionId), input.nativeThreadId, input.collectionKey)
     if (participantDigest(polls) !== input.originalYieldsSha256) throw new Error('participant_interrupted_output_yields_changed')
     await this.state.reconcileStoppedCollection({ ...input, resolution: { kind:'interrupted_by_service_closure',
@@ -149,10 +156,9 @@ export class ParticipantNativeOutputCustody {
 
   private member(executionId: string, memberThreadId?: string): NativeOutputMember {
     const execution = this.execution(executionId)
-    if (memberThreadId === undefined) return { ...execution, rootThreadId: execution.nativeThreadId, parentThreadId: null }
-    const helper = execution.nativeHelpers?.[memberThreadId]
-    if (!helper) throw new Error('participant_native_output_helper_unknown')
-    return { participantId: execution.participantId, executionId, ...helper, rootThreadId: execution.nativeThreadId }
+    const member = outputMember(execution, memberThreadId ?? execution.nativeThreadId)
+    if (!member) throw new Error('participant_native_output_helper_unknown')
+    return member
   }
 
   private currentHead(executionId: string, key: string, memberThreadId?: string): ParticipantCodeModeCollection {

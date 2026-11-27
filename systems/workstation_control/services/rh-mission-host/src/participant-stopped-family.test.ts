@@ -6,7 +6,7 @@ import path from 'node:path'
 import test from 'node:test'
 import type { JsonObject } from './mission-bridge.js'
 import { participantRequestBindingMetadata, type ParticipantExecutionRecord } from './participant-state.js'
-import { containedHelperCommandFamily, failedCommandFamily, heldMemberClosure, readContainedHelperCommandOriginal, readFailedCommandOriginal, stoppedOutputFamily, stoppedStartupFamily, unstartedPeerFamily, verifyPeerNativeFiles } from './participant-stopped-family.js'
+import { containedHelperCommandFamily, failedCommandFamily, heldMemberClosure, readContainedHelperCommandOriginal, readFailedCommandOriginal, stoppedOutputFamily, stoppedPendingOutputFamily, stoppedStartupFamily, unstartedPeerFamily, verifyPeerNativeFiles } from './participant-stopped-family.js'
 
 const observedAt = '2026-11-23T20:30:00.000Z', stoppedAt = '2026-11-23T20:31:00.000Z'
 const command = { itemId: 'command', turnId: 'turn', processId: '197', status: 'completed', exitCode: 0, descendantStatus: 'settled' }
@@ -347,4 +347,58 @@ test('an already completed Goal can retain a blocked attempt while its current e
   const run=()=>stoppedStartupFamily(f.execution,f.row,f.before,f.after,'pause',closure,'operator')
   assert.equal(run().proof.held_blocked_tool_count,1)
   f.native.control.waitingInference=1;assert.throws(run,/family_work_unresolved/)
+})
+
+
+test('each held root or helper output binds its own failed quota turn, custody, reports and complete command frontier', async t => {
+  const f = await fixture(t,true), child=f.native.internalHelpers[0]!, last=f.execution.lastNativeState as JsonObject
+  const cells = (thread:string, ids:string[]) => ids.map(id=>({turnId:thread+'-turn',callId:thread+'-call-'+id,cellId:id}))
+  const root = {nativeThreadId:'root',custodyId:'root-session',cells:cells('root',['1'])}
+  const helper = {nativeThreadId:'helper',custodyId:'helper-session',cells:cells('helper',['1','2','3'])}
+  const pending:JsonObject[] = []
+  for (const [target,native,stored] of [[root,f.native,f.execution],[helper,child,f.execution.nativeHelpers!.helper!]] as const) {
+    Object.assign(native,{lifecycle:'parking',threadStatus:{type:'systemError'},activeTurnId:null,
+      latestTurn:{id:target.cells[0]!.turnId,status:'failed',quotaFailure:true}})
+    Object.assign(native.control,{unresolvedCodeModeExecutions:target.cells,familyWaitingInference:0,waitingInference:0,blockedTools:2})
+    for (const cell of target.cells) {
+      const key = cell.callId
+      stored.nativeCodeModeCollections[key]={...cell,custodyId:target.custodyId,ordinal:4,pendingOperationId:null,
+        lastRetainedOperationId:'poll-'+key,collected:false}
+      pending.push({collection_key:key,operation_id:'poll-'+key,reason:'native_cell_continues_after_retained_output',
+        ...(target===root ? {} : {native_thread_id:'helper'})})
+    }
+  }
+  f.native.goalStatus='usageLimited'
+  f.row.pending_native_output_collections=root.cells.map(c=>c.callId)
+  f.row.native_helpers=[{nativeThreadId:'helper',nativeCustodyId:'helper-session',pending_native_output_collections:helper.cells.map(c=>c.callId)}]
+  f.execution.phase='suspending';f.row.phase='suspending'
+  Object.assign(last,{state:'retained_execution',nativeOutputs:{status:'pending',execution_id:'execution',pending}})
+  Object.assign(last.calculations as JsonObject,{command_coverage:f.native.commandCoverage})
+  const receipt = {basis:'verified_service_cgroup_closure',observed_at:stoppedAt,evidence_sha256:'3'.repeat(64)}
+  const targets = [root,helper]
+  const run = (outputs=targets) => stoppedPendingOutputFamily(f.execution,f.row,f.before,f.after,'pause',receipt,'operator',outputs)
+  const result=run()
+  assert.deepEqual(result.proof.pending_output_members,targets)
+  assert.deepEqual(result.proof.open_native_threads,['helper','root'])
+  assert.equal(result.proof.basis,'held_member_outputs_at_service_closure')
+  assert.deepEqual(result.closed.commands,[command]); assert.deepEqual(result.helpers[0]!.commands,[command])
+  assert.throws(()=>run([root]),/output_park_obligation_changed/)
+  assert.throws(()=>run([root,helper,root]),/output_target_invalid/)
+  assert.throws(()=>run([root,{...helper,cells:helper.cells.slice(0,1)}]),/output_head_binding_changed/)
+  Object.assign(child.latestTurn,{quotaFailure:false});assert.throws(()=>run(),/output_helper_not_held/);Object.assign(child.latestTurn,{quotaFailure:true})
+  f.native.latestTurn.id='other';assert.throws(()=>run(),/output_root_not_held/);f.native.latestTurn.id=root.cells[0]!.turnId
+  f.native.control.admittedTools=1;assert.throws(()=>run(),/member_work_unresolved/);f.native.control.admittedTools=0
+  const calculations = last.calculations as JsonObject
+  calculations.calculations=[{calculation_id:'pending',state:'pending'}];assert.throws(()=>run(),/calculation_obligation/);calculations.calculations=[]
+  f.execution.nativeHelpers!.helper!.nativeCodeModeCollections={}
+  Object.assign(child.control,{unresolvedCodeModeExecutions:[]});pending.splice(1)
+  f.row.native_helpers=[{nativeThreadId:'helper',nativeCustodyId:'helper-session',pending_native_output_collections:[]}]
+  const earlier=structuredClone(last)
+  f.row.lastNativeState=earlier; last.pause_operation_id='operator'
+  const solo=run([root]);assert.deepEqual(solo.proof.pending_output_members,[root])
+  const helperReadback=(f.row.native_helpers as JsonObject[])[0]!
+  helperReadback.pending_native_output_collections=['unselected']
+  assert.throws(()=>run([root]),/output_helper_inventory_changed/); helperReadback.pending_native_output_collections=[]
+  assert.equal(solo.proof.original_family_pause,'pause');assert.equal(solo.proof.repeated_operator_stop,'operator')
+  assert.throws(()=>run([]),/binding_changed|completed_assignment/)
 })

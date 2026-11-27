@@ -246,26 +246,47 @@ function sameCells(value: unknown, cells: StoppedOutputHelper['cells']): boolean
   return Array.isArray(value) && same(ids(rows(value)),ids(cells))
 }
 
-function checkedOutput(execution: ParticipantExecutionRecord, row: JsonObject, output: StoppedOutputHelper) {
-  const helper = execution.nativeHelpers?.[output.nativeThreadId]
-  requireFact(helper && helper.nativeCustodyId === output.custodyId && output.cells.length === 2
-    && new Set(output.cells.map(cell=>cell.callId)).size === 2 && new Set(output.cells.map(cell=>cell.cellId)).size === 2
-    && output.cells.every(cell=>text(cell.cellId) && text(cell.callId) && text(cell.turnId)), 'output_target_invalid')
-  const heads = Object.entries(helper.nativeCodeModeCollections).filter(([,head])=>!isCollectionSettled(head))
-  requireFact(heads.every(([,head])=>head.custodyId === helper.nativeCustodyId)
-    && sameCells(heads.map(([,head])=>({...head})),output.cells), 'output_head_binding_changed')
-  const keys = heads.map(([k])=>k).sort()
-  const matched = rows(row.native_helpers).filter(member=>member.nativeThreadId===output.nativeThreadId)
-  requireFact(matched.length===1 && matched[0]!.nativeCustodyId===helper.nativeCustodyId
-    && Array.isArray(matched[0]!.pending_native_output_collections)
-    && same([...matched[0]!.pending_native_output_collections].sort(),keys), 'output_head_binding_changed')
+function checkOutputMembers(execution: ParticipantExecutionRecord, row: JsonObject, outputs: StoppedOutputHelper[]) {
+  const pendingOwners = new Map<string,string>()
+  const members = new Set<string>()
+  for (const output of outputs) {
+    const root = output.nativeThreadId === execution.nativeThreadId
+    const member = root ? execution : execution.nativeHelpers?.[output.nativeThreadId]
+    requireFact(member && member.nativeCustodyId === output.custodyId && !members.has(output.nativeThreadId) && output.cells.length > 0
+      && new Set(output.cells.map(cell=>cell.callId)).size === output.cells.length
+      && new Set(output.cells.map(cell=>cell.cellId)).size === output.cells.length
+      && output.cells.every(cell=>text(cell.cellId) && text(cell.callId) && text(cell.turnId)), 'output_target_invalid')
+    members.add(output.nativeThreadId)
+    const heads = Object.entries(member.nativeCodeModeCollections).filter(([,head])=>!isCollectionSettled(head))
+    requireFact(heads.every(([,head])=>head.custodyId === member.nativeCustodyId)
+      && sameCells(heads.map(([,head])=>({...head})),output.cells), 'output_head_binding_changed')
+    const keys = heads.map(([key])=>key).sort()
+    const matched = root ? [row] : rows(row.native_helpers).filter(helper=>helper.nativeThreadId===output.nativeThreadId)
+    requireFact(matched.length===1 && matched[0]!.nativeCustodyId===member.nativeCustodyId
+      && Array.isArray(matched[0]!.pending_native_output_collections)
+      && same([...matched[0]!.pending_native_output_collections].sort(),keys), 'output_head_binding_changed')
+    for (const key of keys) {
+      requireFact(!pendingOwners.has(key), 'output_head_binding_changed')
+      pendingOwners.set(key,output.nativeThreadId)
+    }
+  }
   for (const last of [object(row.lastNativeState),object(execution.lastNativeState)]) {
     const result = object(last.nativeOutputs), pending = rows(result.pending)
     requireFact(result.execution_id===execution.executionId && result.status==='pending'
-      && same(pending.map(p=>p.collection_key).sort(),keys)
-      && pending.every(p=>p.native_thread_id===output.nativeThreadId && p.reason==='native_cell_continues_after_retained_output'
-        && text(p.operation_id)), 'output_park_obligation_changed')
+      && same(pending.map(p=>p.collection_key).sort(),[...pendingOwners.keys()].sort())
+      && pending.every(p=>{
+        const owner = pendingOwners.get(text(p.collection_key))
+        return (owner === execution.nativeThreadId ? !Object.hasOwn(p,'native_thread_id') : p.native_thread_id === owner)
+          && p.reason==='native_cell_continues_after_retained_output' && text(p.operation_id)
+      }), 'output_park_obligation_changed')
   }
+}
+
+function failedOutputTurn(member: JsonObject, output: StoppedOutputHelper, quota: boolean) {
+  const turn = object(member.latestTurn), control = object(member.control)
+  return member.activeTurnId === null && object(member.threadStatus).type === 'systemError' && turn.status === 'failed'
+    && (!quota || turn.quotaFailure === true) && output.cells.every(cell=>cell.turnId===turn.id)
+    && control.waitingInference === 0 && (quota ? natural(control.blockedTools) : control.blockedTools === 0)
 }
 
 /** Physical closure of the original family. A helper's two assigned cells remain
@@ -274,8 +295,28 @@ export function stoppedOutputFamily(execution: ParticipantExecutionRecord, row: 
   pauseId: string, physicalClosure: JsonObject, allowed?: StoppedOutputHelper, operatorStopId?: string) {
   requireFact(physicalClosure.basis === 'verified_service_cgroup_closure' && time(physicalClosure.observed_at) >= time(after.observed_at)
     && /^[a-f0-9]{64}$/.test(text(physicalClosure.evidence_sha256)), 'output_physical_scope_missing')
-  if (allowed) checkedOutput(execution,row,allowed)
-  return stoppedFamily(execution,row,before,after,pauseId,true,false,undefined,undefined,true,{physicalClosure,allowed,operatorStopId})
+  if (allowed) {
+    requireFact(allowed.nativeThreadId !== execution.nativeThreadId && allowed.cells.length === 2, 'output_target_invalid')
+    checkOutputMembers(execution,row,[allowed])
+  }
+  return stoppedFamily(execution,row,before,after,pauseId,true,false,undefined,undefined,true,
+    {physicalClosure,outputs:allowed ? [allowed] : [],operatorStopId})
+}
+
+/** A held family may have outstanding cells in its root and any current helper.
+ * Their original output and effects remain independently owned by the collection verifier. */
+export function stoppedPendingOutputFamily(execution: ParticipantExecutionRecord, row: JsonObject, before: JsonObject, after: JsonObject,
+  pauseId: string, physicalClosure: JsonObject, operatorStopId: string, outputs: StoppedOutputHelper[]) {
+  requireFact(physicalClosure.basis === 'verified_service_cgroup_closure' && time(physicalClosure.observed_at) >= time(after.observed_at)
+    && /^[a-f0-9]{64}$/.test(text(physicalClosure.evidence_sha256)) && text(operatorStopId), 'output_physical_scope_missing')
+  if (outputs.length) checkOutputMembers(execution,row,outputs)
+  const selected = new Set(outputs.map(output=>output.nativeThreadId))
+  const helpers = rows(row.native_helpers)
+  requireFact(same(helpers.map(helper=>text(helper.nativeThreadId)).sort(),Object.keys(execution.nativeHelpers ?? {}).sort())
+    && helpers.every(helper=>selected.has(text(helper.nativeThreadId)) || empty(helper.pending_native_output_collections)),
+  'output_helper_inventory_changed')
+  return stoppedFamily(execution,row,before,after,pauseId,true,false,undefined,undefined,true,
+    {physicalClosure,outputs,operatorStopId,quotaOutput:true})
 }
 
 /** The canonical startup owner authenticates the original failed terminal separately.
@@ -293,25 +334,28 @@ export function stoppedStartupFamily(execution: ParticipantExecutionRecord, row:
 function stoppedFamily(execution: ParticipantExecutionRecord, row: JsonObject, before: JsonObject, after: JsonObject,
   pauseId: string, roleGeneral: boolean, failedScheduler: boolean, failed?: FailedCommandFamily,
   contained?: {target: ContainedHelperCommand; physicalClosure: JsonObject}, allowUsageLimited = false,
-  serviceStop?: {physicalClosure:JsonObject; allowed?:StoppedOutputHelper; operatorStopId?:string; startupClosure?:boolean}) {
+  serviceStop?: {physicalClosure:JsonObject; outputs?:StoppedOutputHelper[]; operatorStopId?:string; startupClosure?:boolean; quotaOutput?:boolean}) {
   const last = object(row.lastNativeState), native = object(last.participant ?? last)
   const physicalStartup = failed !== undefined && serviceStop?.startupClosure === true
-  const parked = serviceStop?.allowed !== undefined || contained !== undefined || failed !== undefined || (roleGeneral ? last.state === 'parked' : execution.role === 'role1')
+  const outputsByThread = new Map(serviceStop?.outputs?.map(output=>[output.nativeThreadId,output]))
+  const rootOutput = outputsByThread.get(text(execution.nativeThreadId))
+  const hasOutput = outputsByThread.size > 0
+  const parked = hasOutput || contained !== undefined || failed !== undefined || (roleGeneral ? last.state === 'parked' : execution.role === 'role1')
   const persisted = object(execution.lastNativeState), root = object(native.control), closeTime = text(serviceStop?.physicalClosure.observed_at ?? contained?.physicalClosure.observed_at ?? after.observed_at)
   for (const key of ['nativeThreadId','nativeCustodyId','participantId','executionId','workspaceRoot','role','assignmentId','responsibilityId',
     'disposition','launchId','dispatchId','dispatchRequest','formalGrant','originalOperationId'] as const) {
     requireFact(same(row[key],execution[key]), 'execution_binding_changed')
   }
-  const originalCut = withoutObservationTimes(last,!!serviceStop?.allowed), retainedCut = withoutObservationTimes(persisted,!!serviceStop?.allowed)
+  const originalCut = withoutObservationTimes(last,hasOutput), retainedCut = withoutObservationTimes(persisted,hasOutput)
   // A later pass of this same operator stop can record a family already parked
   // by quota. Bind both original identities and compare all other custody facts.
-  const repeatedStop = serviceStop?.operatorStopId && (last.state === 'parked' || (physicalStartup && last.state === 'retained_execution')) && persisted.state === last.state
+  const repeatedStop = serviceStop?.operatorStopId && (last.state === 'parked' || ((physicalStartup || (serviceStop.quotaOutput && hasOutput)) && last.state === 'retained_execution')) && persisted.state === last.state
     && last.pause_operation_id === pauseId && pauseId !== serviceStop.operatorStopId && persisted.pause_operation_id === serviceStop.operatorStopId
   if (repeatedStop) retainedCut.pause_operation_id = originalCut.pause_operation_id
-  requireFact(same(row.requestBindingMetadata,participantRequestBindingMetadata(execution.request)) && empty(row.pending_native_output_collections)
+  requireFact(same(row.requestBindingMetadata,participantRequestBindingMetadata(execution.request)) && (rootOutput || empty(row.pending_native_output_collections))
     && same(originalCut,retainedCut) && native.threadId === execution.nativeThreadId
     && !execution.closedNativeCustodies[text(execution.nativeCustodyId)] && execution.nativeHelpers !== undefined
-    && Object.values(execution.nativeCodeModeCollections).every(isCollectionSettled), 'original_binding_changed')
+    && (rootOutput || Object.values(execution.nativeCodeModeCollections).every(isCollectionSettled)), 'original_binding_changed')
   const pre = time(before.observed_at), post = time(after.observed_at), persistedTime = time(object(persisted.participant ?? persisted).observedAt)
   requireFact(time(native.observedAt) <= pre && time(native.observedAt) <= persistedTime && persistedTime <= post
     && pre <= post && empty(after.processes), 'observation_time_invalid')
@@ -320,6 +364,13 @@ function stoppedFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
     && root.waitingInference === 0 && root.blockedTools === 0 && root.familyWaitingInference === 0
   if (parked) {
     const calculations = object(last.calculations), outputs = object(last.nativeOutputs)
+    if (serviceStop?.quotaOutput) {
+      const reports = rows(calculations.calculations)
+      requireFact(calculations.command_coverage === native.commandCoverage
+        && new Set(reports.map(report=>text(report.calculation_id))).size === reports.length
+        && reports.every(report=>['stopped','physically_closed','not_launched'].includes(String(report.state))),
+      'original_calculation_obligation_changed')
+    }
     if (contained) {
       const target = contained.target
       requireFact(execution.phase === 'suspending' && row.phase === 'suspending' && last.state === 'retained_execution'
@@ -358,14 +409,14 @@ function stoppedFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
         && same(calculations.unregistered_pending_commands, [{ nativeThreadId: failed.native_thread_id, turnId: failed.turn_id,
           itemId: failed.item_id, processId: null, status: 'failed', exitCode: -1, descendantStatus: 'unestablished' }]),
       'failed_command_pending_set_changed')
-    } else requireFact(last.state === (serviceStop?.allowed ? 'retained_execution' : 'parked') && calculations.status === 'ready'
+    } else requireFact(last.state === (hasOutput ? 'retained_execution' : 'parked') && calculations.status === 'ready'
       && empty(calculations.unregistered_pending_commands), 'original_pause_incomplete')
     requireFact(['suspended','suspending'].includes(execution.phase) && ['suspended','suspending'].includes(String(row.phase))
       && native.mode === execution.request.mode && (native.mode === 'goal' ? (native.goalStatus === 'paused' || ((contained || allowUsageLimited) && native.goalStatus === 'usageLimited') || (failedScheduler && completedGoal))
         : roleGeneral && native.mode === 'turn' && native.goalStatus === null && native.latestTurn !== null && native.latestTurn !== undefined)
       && last.pause_operation_id === pauseId
       && empty(calculations.unresolved_native_helpers) && outputs.execution_id === execution.executionId
-      && (serviceStop?.allowed ? outputs.status === 'pending' : outputs.status === 'ready' && empty(outputs.pending)), 'original_pause_incomplete')
+      && (hasOutput ? outputs.status === 'pending' : outputs.status === 'ready' && empty(outputs.pending)), 'original_pause_incomplete')
   } else {
     const terminal = execution.request.mode === 'turn' ? execution.assignmentId && native.goalStatus === null && object(native.latestTurn).status === 'completed'
       : roleGeneral && execution.request.mode === 'goal' && native.goalStatus === 'complete'
@@ -375,11 +426,12 @@ function stoppedFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
   }
   // The native producer increments blockedTools only on rejecting a call under
   // hold, before admission. This cumulative count can survive a completed Goal.
-  const terminalTools = root.blockedTools === 0 || (serviceStop?.startupClosure && natural(root.blockedTools))
-  requireFact(native.lifecycle === (failed || contained || serviceStop?.allowed ? 'parking' : 'suspended') && root.helpersCoverage === 'current_family_incarnation' && natural(root.helperGeneration)
+  const terminalTools = root.blockedTools === 0 || ((serviceStop?.startupClosure || serviceStop?.quotaOutput) && natural(root.blockedTools))
+  requireFact(native.lifecycle === (failed || contained || hasOutput ? 'parking' : 'suspended') && root.helpersCoverage === 'current_family_incarnation' && natural(root.helperGeneration)
     && ['familyAdmittedTools','familyActiveInference','familyActiveOwnerOperations'].every(key => root[key] === 0)
     && natural(root.familyWaitingInference) && (parked || (root.familyWaitingInference === 0 && root.waitingInference === 0 && terminalTools)), 'family_work_unresolved')
-  const closed = heldMemberClosure(execution,native,text(execution.nativeCustodyId),execution.closedNativeCustodies,closeTime,failed)
+  if (rootOutput) requireFact(failedOutputTurn(native,rootOutput,true), 'output_root_not_held')
+  const closed = closeHeldMember(execution,native,text(execution.nativeCustodyId),execution.closedNativeCustodies,closeTime,failed,rootOutput)
   let containedOriginal: JsonObject | undefined
   const helpers: ParticipantClosedNativeCustody[] = [], members = rows(root.helperMembers), snapshots = rows(native.internalHelpers)
   const expectedFiles = new Set([closed.nativeThreadId]), retainedIds = new Set<string>(), currentMembers = new Set<string>()
@@ -399,10 +451,8 @@ function stoppedFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
       requireFact(original.length === 1, 'helper_command_original_missing')
       containedOriginal = structuredClone(original[0]!)
     }
-    const cells = serviceStop?.allowed?.nativeThreadId === id ? serviceStop.allowed : undefined
-    if (cells) requireFact(member.closed === false && !old && actual.threadId === id
-      && actual.activeTurnId === null && object(actual.threadStatus).type === 'systemError' && object(actual.latestTurn).status === 'failed'
-      && cells.cells.every(cell=>cell.turnId===object(actual.latestTurn).id) && control.waitingInference === 0 && control.blockedTools === 0,
+    const cells = outputsByThread.get(id)
+    if (cells) requireFact(member.closed === false && !old && actual.threadId === id && failedOutputTurn(actual,cells,!!serviceStop?.quotaOutput),
       'output_helper_not_held')
     const result = closeHeldMember(execution,actual,helper.nativeCustodyId,helper.closedNativeCustodies,closeTime,target,cells)
     if (member.closed === true) {
@@ -419,11 +469,13 @@ function stoppedFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
     }
   }
   if (contained) requireFact(containedOriginal, 'helper_command_owner_missing')
-  if (serviceStop?.allowed) requireFact(currentMembers.has(serviceStop.allowed.nativeThreadId), 'output_helper_missing')
+  for (const id of outputsByThread.keys()) {
+    requireFact(id === execution.nativeThreadId || currentMembers.has(id), 'output_helper_missing')
+  }
   requireFact(snapshots.length === members.length, 'helper_inventory_changed')
   for (const id of Object.keys(execution.nativeHelpers)) {
     const helper = execution.nativeHelpers[id]!
-    requireFact((serviceStop?.allowed?.nativeThreadId === id || Object.values(helper.nativeCodeModeCollections).every(isCollectionSettled)) && (currentMembers.has(id)
+    requireFact((outputsByThread.has(id) || Object.values(helper.nativeCodeModeCollections).every(isCollectionSettled)) && (currentMembers.has(id)
       || helper.closedNativeCustodies[helper.nativeCustodyId] !== undefined), 'historical_helper_custody_unresolved')
     retainedIds.add(id)
   }
@@ -444,12 +496,13 @@ function stoppedFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
   }
   return { closed, helpers, proof: { execution_id: execution.executionId, native_thread_id: closed.nativeThreadId, custody_id: closed.custodyId,
     ...(serviceStop ? {open_native_threads:[...expectedFiles].sort(),physical_closure:serviceStop.physicalClosure,
-      ...(serviceStop.allowed ? {pending_output_helper:serviceStop.allowed} : {}),
+      ...(hasOutput && serviceStop.quotaOutput ? {pending_output_members:serviceStop.outputs} : {}),
+      ...(hasOutput && !serviceStop.quotaOutput ? {pending_output_helper:serviceStop.outputs![0]} : {}),
       ...(repeatedStop ? {original_family_pause:pauseId,repeated_operator_stop:serviceStop.operatorStopId} : {})} : {}),
-    ...(serviceStop?.startupClosure ? {held_blocked_tool_count:root.blockedTools} : {}),
+    ...((serviceStop?.startupClosure || serviceStop?.quotaOutput) ? {held_blocked_tool_count:root.blockedTools} : {}),
     ...(physicalStartup && failed ? {original_command:rows(native.commands).find(c=>c.turnId===failed.turn_id && c.itemId===failed.item_id)} : {}),
     ...(contained ? {original_command: containedOriginal, physical_closure: contained.physicalClosure} : {}),
-    basis: physicalStartup ? 'failed_startup_with_later_service_closure' : serviceStop?.allowed ? 'held_helper_outputs_at_service_closure' : contained ? 'held_failed_helper_command_with_later_physical_closure' : failed ? 'held_failed_native_command_startup'
+    basis: physicalStartup ? 'failed_startup_with_later_service_closure' : hasOutput ? (serviceStop?.quotaOutput ? 'held_member_outputs_at_service_closure' : 'held_helper_outputs_at_service_closure') : contained ? 'held_failed_helper_command_with_later_physical_closure' : failed ? 'held_failed_native_command_startup'
       : parked ? (native.mode === 'goal' ? 'parked_original_goal' : 'parked_original_turn')
       : (native.mode === 'goal' ? 'completed_original_goal' : 'completed_scientific_turn'), process_id: owner.pid, start_ticks: owner.start_ticks,
     original_canonical_files: files, helper_generation: root.helperGeneration, closed_helper_threads: helpers.map(h => h.nativeThreadId) } }

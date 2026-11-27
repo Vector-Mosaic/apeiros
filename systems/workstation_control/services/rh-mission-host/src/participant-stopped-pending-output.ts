@@ -1,0 +1,144 @@
+import { createHash } from 'node:crypto'
+import { constants, promises as fs } from 'node:fs'
+import path from 'node:path'
+import { TextDecoder } from 'node:util'
+import { gunzipSync, gzipSync } from 'node:zlib'
+
+import type { JsonObject } from './mission-bridge.js'
+import type { ParticipantExecutionRecord } from './participant-state.js'
+
+type Range = {path:string; start_byte:number; end_byte:number; sha256:string}
+export type PendingOutputCell = {execution_id:string; native_thread_id:string; custody_id:string; turn_id:string; call_id:string;
+  cell_id:string; canonical_call:Range; canonical_yield:Range; canonical_tail:Range}
+
+const digest = (value: Buffer) => createHash('sha256').update(value).digest('hex')
+function requireFact(value: unknown, name: string): asserts value {
+  if (!value) throw new Error('stopped_recovery_pending_output_' + name)
+}
+function object(value: unknown): JsonObject {
+  requireFact(value && typeof value === 'object' && !Array.isArray(value),'record_invalid')
+  return value as JsonObject
+}
+function rows(value: unknown): JsonObject[] {
+  requireFact(Array.isArray(value),'list_invalid')
+  return value.map(object)
+}
+function exact(value: JsonObject, names: string[]) {
+  return Object.keys(value).sort().join('\0') === names.sort().join('\0')
+}
+function validText(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.trim() === value && !value.includes('\0')
+}
+export function parsePendingOutputCells(input: unknown, anchor: string): PendingOutputCell[] {
+  const cells = rows(input).map(row => {
+    const ids = ['execution_id','native_thread_id','custody_id','turn_id','call_id','cell_id']
+    const ranges = ['canonical_call','canonical_yield','canonical_tail']
+    requireFact(exact(row,[...ids,...ranges]) && ids.every(k=>validText(row[k])), 'cell_invalid')
+    for (const key of ranges) {
+      const r = object(row[key])
+      requireFact(exact(r,['path','start_byte','end_byte','sha256']) && validText(r.path) && path.isAbsolute(r.path)
+        && path.normalize(r.path) === r.path && path.basename(r.path).startsWith('rollout-')
+        && r.path.endsWith('-' + row.native_thread_id + '.jsonl') && Number.isSafeInteger(r.start_byte)
+        && Number(r.start_byte) >= 0 && Number.isSafeInteger(r.end_byte) && Number(r.end_byte) > Number(r.start_byte)
+        && typeof r.sha256 === 'string' && /^[0-9a-f]{64}$/.test(r.sha256), 'range_invalid')
+    }
+    const cell = row as unknown as PendingOutputCell
+    const {canonical_call:call,canonical_yield:yielded,canonical_tail:tail} = cell
+    requireFact(call.path === tail.path && yielded.path === tail.path && call.start_byte === tail.start_byte
+      && call.end_byte <= yielded.start_byte && yielded.end_byte <= tail.end_byte,'range_order_invalid')
+    return cell
+  })
+  requireFact(cells.length && cells.some(c=>c.execution_id === anchor)
+    && new Set(cells.map(c=>JSON.stringify([c.native_thread_id,c.call_id]))).size === cells.length
+    && new Set(cells.map(c=>JSON.stringify([c.native_thread_id,c.custody_id,c.cell_id]))).size === cells.length, 'inventory_invalid')
+  return cells
+}
+
+function originalOwner(cell: PendingOutputCell, execution: ParticipantExecutionRecord, before: JsonObject) {
+  const member = cell.native_thread_id === execution.nativeThreadId ? execution : execution.nativeHelpers?.[cell.native_thread_id]
+  const holders = rows(before.processes).filter(proc=>proc.workspace_root === execution.workspaceRoot)
+  requireFact(cell.execution_id === execution.executionId && member && member.nativeCustodyId === cell.custody_id
+    && member.nativeThreadId === cell.native_thread_id && holders.length === 1, 'owner_changed')
+  const files = rows(holders[0]!.canonical_fds).filter(fd=>fd.path === cell.canonical_tail.path)
+  requireFact(files.length === 1 && Number.isSafeInteger(files[0]!.bytes) && cell.canonical_yield.end_byte <= Number(files[0]!.bytes)
+    && Number(files[0]!.bytes) <= cell.canonical_tail.end_byte, 'fd_changed')
+  return files[0]!
+}
+
+/** Only a stopped service may select an EOF. The private original stays replayable when its live rollout later grows. */
+export async function readPendingOutputTail(cell: PendingOutputCell, execution: ParticipantExecutionRecord, before: JsonObject) {
+  const fd = originalOwner(cell,execution,before), tail = cell.canonical_tail
+  requireFact(await fs.realpath(tail.path) === tail.path, 'path_changed')
+  const file = await fs.open(tail.path,constants.O_RDONLY | constants.O_NOFOLLOW)
+  try {
+    const stat = await file.stat(), begin = Math.max(0,tail.start_byte-1)
+    requireFact(stat.isFile() && stat.nlink === 1 && stat.dev === fd.device && stat.ino === fd.inode && stat.size === tail.end_byte,'inode_or_eof_changed')
+    const data = Buffer.alloc(stat.size-begin)
+    for (let n=0;n<data.length;) {
+      const {bytesRead} = await file.read(data,n,data.length-n,begin+n)
+      requireFact(bytesRead>0,'tail_truncated')
+      n+=bytesRead
+    }
+    const ended = await file.stat()
+    requireFact(stat.size === ended.size && stat.mtimeMs === ended.mtimeMs && stat.ctimeMs === ended.ctimeMs
+      && (begin === tail.start_byte || data[0] === 10), 'tail_changed')
+    const raw = data.subarray(tail.start_byte-begin)
+    requireFact(digest(raw) === tail.sha256,'tail_digest_changed')
+    return gzipSync(raw).toString('base64')
+  } finally { await file.close() }
+}
+
+function yieldedCell(output: unknown): string | undefined {
+  const first = Array.isArray(output) ? output[0] : undefined
+  const text = Array.isArray(output) ? (first?.type === 'input_text' ? first.text : undefined) : output
+  return typeof text === 'string' ? /^Script running with cell ID (\S+)\nWall time \d+(?:\.\d+)? seconds\nOutput:\n/.exec(text)?.[1] : undefined
+}
+
+/** Only the reader is resolved. Preserve lower operations in their original raw transcript and under their own owners. */
+export function verifyPendingOutputTail(cell: PendingOutputCell, execution: ParticipantExecutionRecord, before: JsonObject, encoded: string): JsonObject {
+  const fd = originalOwner(cell,execution,before)
+  const {canonical_tail:tail,canonical_call:call,canonical_yield:yielded} = cell
+  const raw = gunzipSync(Buffer.from(encoded,'base64'),{maxOutputLength:tail.end_byte-tail.start_byte})
+  requireFact(raw.length === tail.end_byte-tail.start_byte && digest(raw) === tail.sha256 && raw.at(-1) === 10,'tail_digest_changed')
+  const utf8 = new TextDecoder('utf-8',{fatal:true}), waits = new Map<string,{turn:unknown; response?:string}>()
+  let opened = false, yieldedOnce = false
+  for (let start=0;start<raw.length;) {
+    const end = raw.indexOf(10,start)+1
+    requireFact(end>start,'line_truncated')
+    const line = raw.subarray(start,end), event = object(JSON.parse(utf8.decode(line))), v = object(event.payload)
+    if (event.type === 'response_item') {
+      const turn = (v.internal_chat_message_metadata_passthrough as JsonObject | undefined)?.turn_id
+      const at = start + tail.start_byte, ident = v.call_id
+      if (ident === cell.call_id) {
+        const origin = v.type === 'custom_tool_call', ref = origin ? call : yielded
+        requireFact(at === ref.start_byte && end + tail.start_byte === ref.end_byte && digest(line) === ref.sha256
+          && turn === cell.turn_id, 'original_changed')
+        if (origin) {
+          requireFact(!opened && !yieldedOnce && v.name === 'exec' && typeof v.input === 'string' && v.input.length,'call_changed')
+          opened = true
+        } else {
+          requireFact(opened && !yieldedOnce && v.type === 'custom_tool_call_output' && yieldedCell(v.output) === cell.cell_id,'yield_changed')
+          yieldedOnce = true
+        }
+      } else if (v.type === 'custom_tool_call_output' && yieldedCell(v.output) === cell.cell_id) {
+        throw new Error('stopped_recovery_pending_output_cell_reused')
+      } else if (v.type === 'function_call' && v.name === 'wait') {
+        const args = object(JSON.parse(String(v.arguments)))
+        if (args.cell_id === cell.cell_id) {
+          requireFact(yieldedOnce && validText(ident) && validText(turn) && !waits.has(ident), 'wait_changed')
+          waits.set(ident,{turn})
+        }
+      } else if (v.type === 'function_call_output' && typeof ident === 'string' && waits.has(ident)) {
+        const wait = waits.get(ident)!
+        requireFact(!wait.response && turn === wait.turn && yieldedCell(v.output) === cell.cell_id, 'wait_not_yielded')
+        wait.response = digest(line)
+      }
+    }
+    start=end
+  }
+  requireFact(opened && yieldedOnce,'original_missing')
+  return {basis:'physically_interrupted_native_collection',native_terminal_result:null,execution_outcome:'unknown_after_last_yield',
+    lower_operation_outcomes:'retained_under_original_owners',native_thread_id:cell.native_thread_id,turn_id:cell.turn_id,call_id:cell.call_id,
+    cell_id:cell.cell_id,original_call_sha256:call.sha256,original_yield_sha256:yielded.sha256,stopped_tail_sha256:tail.sha256,
+    device:fd.device,inode:fd.inode,waits:[...waits].map(([id,w])=>({call_id:id,turn_id:w.turn,response_sha256:w.response ?? null}))}
+}
