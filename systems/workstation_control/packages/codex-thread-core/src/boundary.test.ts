@@ -4225,6 +4225,7 @@ test('operator stop aborts active native-material custody before waiting for the
 test('changed replay identity contains the unknown effect without executing it twice', async () => {
   const calls: string[] = []
   const stopContexts: GoalEpochStopContext[] = []
+  let originalError: unknown
   const boundary = new FakeGoalBoundary({
     dynamicToolHandler: async (call) => {
       calls.push(String(paramsOf(call.arguments).value))
@@ -4233,8 +4234,9 @@ test('changed replay identity contains the unknown effect without executing it t
         contentItems: [{ type: 'inputText', text: 'preserved' }],
       }
     },
-    onMissionFence: async (context) => {
+    onMissionFence: async (context, error) => {
       stopContexts.push(context)
+      originalError = error
     },
   })
   await boundary.startBoundedGoalEpoch(request({ dynamicTools: [DYNAMIC_TOOL] }))
@@ -4248,6 +4250,8 @@ test('changed replay identity contains the unknown effect without executing it t
   assert.match(boundary.responses[1]?.result.contentItems[0]?.text ?? '', /changed on replay/)
   assert.equal(stopContexts[0]?.reason, 'unknown_effect')
   assert.equal(stopContexts[0]?.containmentScope, 'mission_fence')
+  assert.ok(originalError instanceof Error)
+  assert.match(originalError.message, /call id changed after an effect may have occurred/)
   assert.match(boundary.getReadyReason() ?? '', /contained a fatal condition/)
 })
 

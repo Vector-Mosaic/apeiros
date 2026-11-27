@@ -621,7 +621,7 @@ export type CodexAppServerBoundaryOptions = {
     context: GoalEpochOperationContext,
   ) => Promise<DynamicToolCallResult | null>
   onGoalTermination?: (context: GoalEpochStopContext) => Promise<void>
-  onMissionFence?: (context: GoalEpochStopContext) => Promise<void>
+  onMissionFence?: (context: GoalEpochStopContext, originalError?: unknown) => Promise<void>
   onNativeMaterialObserved?: (
     observation: GoalEpochNativeMaterialObservation,
     context: GoalEpochOperationContext,
@@ -2230,7 +2230,7 @@ export class CodexAppServerBoundary
   private stopped = false
   private intentionalTerminationReason: string | null = null
   private fatalBoundaryError: string | null = null
-  private fatalContainmentStarted = false
+  private fatalContainment: { reason: GoalEpochStopReason; error: unknown } | null = null
   // Background containment can settle before its owner starts waiting. Keep the
   // completion barrier fulfilled and deliver retained failures through the API.
   private fatalFencePromise: Promise<void> = Promise.resolve()
@@ -4432,10 +4432,10 @@ export class CodexAppServerBoundary
   }
 
   private triggerFatalContainment(reason: GoalEpochStopReason, error: unknown, observation: RuntimeObservationContext | null = null): void {
-    if (this.fatalBoundaryError || this.fatalContainmentStarted) {
+    if (this.fatalBoundaryError || this.fatalContainment) {
       return
     }
-    this.fatalContainmentStarted = true
+    this.fatalContainment = { reason, error }
     const message = error instanceof Error ? error.message : String(error)
     const goals = [...this.activeGoals.keys()]
     // Admission closes synchronously for every affected Goal. Remote cleanup
@@ -4511,7 +4511,9 @@ export class CodexAppServerBoundary
     if (!callback) {
       throw new Error('bounded Goal stop callback is unavailable')
     }
-    await callback(context)
+    const original = context.containmentScope === 'mission_fence' && this.fatalContainment?.reason === context.reason
+      ? this.fatalContainment.error : undefined
+    await callback(context, original)
   }
 
   private validateBoundedGoalEpochRequest(

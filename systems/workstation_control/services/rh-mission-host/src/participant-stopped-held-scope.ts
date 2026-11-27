@@ -5,9 +5,10 @@ import type { JsonObject } from './mission-bridge.js'
 import type { ParticipantExecutionRecord } from './participant-state.js'
 import { verifyPeerNativeFiles } from './participant-stopped-family.js'
 import { verifyStoppedCommandScope } from './participant-stopped-physical-closure.js'
-import { identifyStoppedAuxiliaryReaders } from './participant-stopped-readers.js'
+import { identifyStoppedAuxiliaryReaders, verifyStoppedNativeStdio } from './participant-stopped-readers.js'
 
 type Binding = {mission_id: string; release_sha: string; workspace_root: string; runtime_dir: string}
+export type UnloadedNativeSelector = {execution_id:string; native_pid:number; start_ticks:number}
 
 function check(value: unknown, reason: string): asserts value {
   if (!value) throw new Error('stopped_recovery_held_scope_' + reason)
@@ -24,10 +25,10 @@ function positive(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
 }
 function codeModeOwner(proc: JsonObject, parent: JsonObject | undefined, native: string, uid: number,
-  mainPid: number, binding: Binding, pipes: Set<number>, seen: Set<number>) {
+  mainPid: number, binding: Binding, pipes: Set<number>, seen: Set<number>, unloadedNativePid?: number) {
   const declared = obj(proc.code_mode_parent)
   check(parent && positive(parent.pid) && !seen.has(parent.pid) && parent.ppid === mainPid && parent.exe === native
-    && parent.uid === uid && parent.cwd === binding.runtime_dir && rows(parent.canonical_fds).length > 0
+    && parent.uid === uid && parent.cwd === binding.runtime_dir && (parent.pid === unloadedNativePid || rows(parent.canonical_fds).length > 0)
     && parent.permission_profile_id === missionPermissionProfileId(binding.mission_id,binding.release_sha)
     && typeof parent.workspace_root === 'string' && proc.exe === path.join(path.dirname(native),'codex-code-mode-host')
     && proc.uid === uid && proc.cwd === binding.runtime_dir && rows(proc.canonical_fds).length === 0
@@ -46,6 +47,37 @@ function codeModeOwner(proc: JsonObject, parent: JsonObject | undefined, native:
   return {pid:proc.pid,start_ticks:proc.start_ticks,native_pid:parent.pid,native_start_ticks:parent.start_ticks,
     workspace_root:parent.workspace_root}
 }
+
+/** The native process can outlive its managed thread. Attribute this retained process
+ * by its original start, permission workspace and both authenticated transports. The
+ * separate native, canonical and kernel proofs establish why the thread was lost. */
+export function verifyUnloadedNativeProcess(before: JsonObject, execution: ParticipantExecutionRecord, binding: Binding, unloaded: UnloadedNativeSelector) {
+  const processes = rows(before.processes), unit = obj(before.unit), mainPid = Number(unit.MainPID)
+  const main = processes.find(proc=>proc.pid === mainPid)
+  check(positive(mainPid) && main && main.ppid === 1 && positive(main.uid) && absolute(main.exe) && path.basename(main.exe) === 'node'
+    && absolute(main.cwd) && /^[a-f0-9]{40}$/.test(binding.release_sha) && main.cwd.endsWith('/releases/'+binding.release_sha)
+    && unit.Id === 'vector-mosaic-rh-mission.service' && typeof unit.InvocationID === 'string' && /^[a-f0-9]{32}$/.test(unit.InvocationID),
+  'unloaded_host_changed')
+  const native = path.join(main.cwd, RELEASE_CODEX_CLI_RELATIVE_PATH)
+  const owners = processes.filter(proc=>proc.workspace_root === execution.workspaceRoot)
+  const owner = owners[0]
+  check(unloaded.execution_id === execution.executionId && execution.nativeThreadId && execution.nativeCustodyId
+    && absolute(execution.workspaceRoot) && execution.workspaceRoot !== binding.workspace_root
+    && positive(unloaded.native_pid) && positive(unloaded.start_ticks) && owners.length === 1 && owner && owner.pid === unloaded.native_pid
+    && owner.start_ticks === unloaded.start_ticks && owner.ppid === mainPid && owner.uid === main.uid && owner.exe === native
+    && owner.cwd === binding.runtime_dir && owner.permission_profile_id === missionPermissionProfileId(binding.mission_id,binding.release_sha)
+    && rows(owner.canonical_fds).length === 0 && owner.capacity_reader_workspace_root === undefined, 'unloaded_native_owner_changed')
+  const threads = [execution.nativeThreadId,...Object.keys(execution.nativeHelpers ?? {})]
+  check(processes.every(proc=>rows(proc.canonical_fds).every(file=>absolute(file.path)
+    && !threads.some(thread=>(file.path as string).endsWith('-'+thread+'.jsonl')))), 'unloaded_family_file_open')
+  const children = processes.filter(proc=>proc.ppid === owner.pid), child = children[0]
+  check(children.length === 1 && child && !processes.some(proc=>proc.ppid === child.pid), 'unloaded_native_descendants_changed')
+  const transport = verifyStoppedNativeStdio(owner,mainPid,new Set(),new Set())
+  const companion = codeModeOwner(child,owner,native,main.uid,mainPid,binding,new Set(),new Set(),unloaded.native_pid)
+  return {execution_id:execution.executionId,native_thread_id:execution.nativeThreadId,custody_id:execution.nativeCustodyId,
+    invocation_id:unit.InvocationID,workspace_root:execution.workspaceRoot,native_pid:owner.pid,start_ticks:owner.start_ticks,
+    host_pid:mainPid,transport,companion,companion_pipes:obj(child.code_mode_parent).stdio}
+}
 function absolute(value: unknown): value is string {
   return typeof value === 'string' && path.isAbsolute(value) && path.normalize(value) === value && !value.includes('\0')
 }
@@ -54,7 +86,8 @@ function absolute(value: unknown): value is string {
  * history files. The kernel proof separately establishes closure of its entire
  * service subtree. Historical custody never supplies a current process or FD. */
 export function verifyHeldRestartScope(before: JsonObject, after: JsonObject, scope: JsonObject, host: JsonObject,
-  executions: readonly ParticipantExecutionRecord[], currentFamilies: ReadonlyMap<string, readonly string[]>, binding: Binding, withCodeMode = false): JsonObject {
+  executions: readonly ParticipantExecutionRecord[], currentFamilies: ReadonlyMap<string, readonly string[]>, binding: Binding, withCodeMode = false,
+  unloaded?: UnloadedNativeSelector): JsonObject {
   const closed = verifyStoppedCommandScope(before, after, scope)
   const origin = obj(scope.before), end = obj(scope.after), pre = obj(before.unit), post = obj(after.unit)
   const physical = obj(before.physical_host), finalHost = obj(after.physical_host), originUnit = obj(origin.unit)
@@ -72,12 +105,16 @@ export function verifyHeldRestartScope(before: JsonObject, after: JsonObject, sc
     && rows(main.canonical_fds).length === 0 && absolute(main.cwd) && /^[a-f0-9]{40}$/.test(binding.release_sha)
     && main.cwd.endsWith('/releases/' + binding.release_sha), 'host_binding_changed')
   const native = path.join(main.cwd, RELEASE_CODEX_CLI_RELATIVE_PATH), profile = missionPermissionProfileId(binding.mission_id, binding.release_sha)
-  const readerPids = identifyStoppedAuxiliaryReaders(before, host, executions, { workspace_root: binding.workspace_root,
-    release_sha: binding.release_sha, native_executable: native, permission_profile_id: profile, service_uid: uid })
   const executionById = new Map(executions.map(execution => [execution.executionId,execution]))
+  const unloadedExecution = unloaded && executionById.get(unloaded.execution_id)
+  check(!unloaded || (withCodeMode && unloadedExecution && !currentFamilies.has(unloaded.execution_id)
+    && executions.filter(record=>record.workspaceRoot === unloadedExecution.workspaceRoot).length === 1), 'unloaded_family_binding_changed')
+  const unloadedProcess = unloadedExecution && unloaded && verifyUnloadedNativeProcess(before,unloadedExecution,binding,unloaded)
+  const readerPids = identifyStoppedAuxiliaryReaders(before, host, executions, { workspace_root: binding.workspace_root,
+    release_sha: binding.release_sha, native_executable: native, permission_profile_id: profile, service_uid: uid },unloaded?.native_pid)
   const workspaceFamilies = new Map<string, { execution: ParticipantExecutionRecord; threads: readonly string[] }>()
   const expectedThreads = new Set<string>()
-  check(currentFamilies.size > 0, 'empty_families')
+  check(currentFamilies.size > 0 || unloadedProcess, 'empty_families')
   for (const [id, threads] of currentFamilies) {
     const execution = executionById.get(id)
     check(execution && execution.nativeThreadId && threads.includes(execution.nativeThreadId) && !workspaceFamilies.has(execution.workspaceRoot)
@@ -92,9 +129,9 @@ export function verifyHeldRestartScope(before: JsonObject, after: JsonObject, sc
   const codeModes: JsonObject[] = [], codeModeParents = new Set<number>(), pipeInodes = new Set<number>()
   let bridge = false
   for (const proc of processes) {
-    if (proc.pid === mainPid || readerPids.has(Number(proc.pid))) continue
+    if (proc.pid === mainPid || readerPids.has(Number(proc.pid)) || (unloaded && proc.pid === unloaded.native_pid)) continue
     if (withCodeMode && Object.hasOwn(proc,'code_mode_parent')) {
-      codeModes.push(codeModeOwner(proc,byPid.get(proc.ppid),native,uid,mainPid,binding,pipeInodes,codeModeParents))
+      codeModes.push(codeModeOwner(proc,byPid.get(proc.ppid),native,uid,mainPid,binding,pipeInodes,codeModeParents,unloaded?.native_pid))
       continue
     }
     check(proc.uid === uid && proc.ppid === mainPid && positive(proc.pid) && proc.pid > 1, 'unbound_process')
@@ -127,6 +164,7 @@ export function verifyHeldRestartScope(before: JsonObject, after: JsonObject, sc
   }
   check(bridge && workspaceFamilies.size === 0 && participantFiles.length === currentFamilies.size, 'physical_owner_missing')
   return { ...closed, before_observed_at: before.observed_at, invocation_id: pre.InvocationID,
+    ...(unloadedProcess ? {unloaded_process:unloadedProcess} : {}),
     ...(withCodeMode ? {code_mode_children:codeModes.sort((a,b)=>Number(a.pid)-Number(b.pid))} : {}),
     participant_files: participantFiles.sort((a,b) => String(a.execution_id).localeCompare(String(b.execution_id))) }
 }

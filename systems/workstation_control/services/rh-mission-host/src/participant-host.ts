@@ -59,7 +59,7 @@ export interface ParticipantBoundaryCallbacks {
   onManagedToolParkedBeforeDispatch?(call: DynamicToolCall, context: GoalEpochOperationContext, event: ManagedToolParkEvent): Promise<DynamicToolCallResult | null>
   onNativeMaterialObserved(observation: GoalEpochNativeMaterialObservation, context: GoalEpochOperationContext): Promise<GoalEpochNativeMaterialCustodyOutcome | void>
   onGoalTermination(context: GoalEpochStopContext): Promise<void>
-  onMissionFence(context: GoalEpochStopContext): Promise<void>
+  onMissionFence(context: GoalEpochStopContext, originalError?: unknown): Promise<void>
   onManagedParticipantIdentityMaterialized(identity: ManagedParticipantMaterializedIdentity): Promise<ManagedParticipantActivationContent | void>
   onManagedParticipantBeforeRelease(identity: ManagedParticipantIdentity & { custodyId: string }): Promise<void>
   mayReleaseManagedParticipant?(): boolean
@@ -460,6 +460,11 @@ function participantMissionProjection(source: MissionHostConfig['missionModelPro
 
 function isIndependentParticipantRead(call: DynamicToolCall): boolean {
   if (['rh_mission_research_read', 'rh_mission_page', 'rh_mission_research_read_page', 'rh_mission_inspect'].includes(call.tool)) return true
+  if (call.tool === 'rh_mission_calculation') {
+    const args = call.arguments
+    return args !== null && typeof args === 'object' && !Array.isArray(args)
+      && Object.keys(args).length === 1 && (args as JsonObject).action === 'usage'
+  }
   if (call.tool !== 'rh_mission' && call.tool !== 'rh_mission_organization') return false
   // These guides authenticate against current participant authority but need
   // no earlier write to finish. Both guides accept the same targeted form.
@@ -1285,7 +1290,11 @@ export class ParticipantMissionHost {
       onManagedToolParkedBeforeDispatch: (call, context, event) => this.parkedSubmission(executionId, call, context, event),
       onNativeMaterialObserved: (observation, context) => this.capture(executionId, observation, context),
       onGoalTermination: context => this.terminated(executionId, context),
-      onMissionFence: async context => { await this.updateExecution(executionId, { phase: 'unknown', failure: { reason: context.reason } }); this.fail(new Error('Participant boundary reported a shared Mission fence')) },
+      onMissionFence: async (context, originalError) => {
+        const origin = originalError === undefined ? {} : { original_failure: this.describeFailure(originalError) }
+        await this.updateExecution(executionId, { phase: 'unknown', failure: { reason: context.reason, ...origin } })
+        this.fail(originalError instanceof Error ? originalError : new Error('Participant boundary reported a shared Mission fence'))
+      },
       onManagedParticipantIdentityMaterialized: identity => this.materialized(executionId, identity),
       onManagedParticipantBeforeRelease: identity => this.deliverCurrentRuntimePolicy(executionId, identity),
       mayReleaseManagedParticipant: () => !this.stopping && !this.closing && !this.requireControl().blocked(),

@@ -394,7 +394,7 @@ function stoppedFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
       requireFact(calculations.command_coverage === native.commandCoverage
         && new Set(reports.map(report=>text(report.calculation_id))).size === reports.length
         && same(reports.filter(report=>report.state === 'pending').map(report=>text(report.calculation_id)).sort(),[...unavailable].sort())
-        && reports.every(report=>report.state === 'pending' || ['stopped','physically_closed','not_launched'].includes(String(report.state))),
+        && reports.every(report=>report.state === 'pending' || ['stopped','historical_terminal','physically_closed','not_launched'].includes(String(report.state))),
       'original_calculation_obligation_changed')
     }
     if (contained) {

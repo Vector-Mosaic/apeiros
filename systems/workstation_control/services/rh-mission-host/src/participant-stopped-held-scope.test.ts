@@ -42,7 +42,7 @@ function fixture() {
   const host = {retained_readers:[{owner:'capacity',failure:null}]}
   const execution = {executionId:'one',nativeThreadId:'thread-104',workspaceRoot:'/fixture/work/one'} as ParticipantExecutionRecord
   const families = new Map([['one',['thread-104']]])
-  return {before,after,scope,bridge,file,reader,participant,execution,host,families,run:(withCodeMode = false)=>verifyHeldRestartScope(before,after,scope,host,[execution],families,binding,withCodeMode)}
+  return {before,after,scope,bridge,file,reader,participant,execution,host,families,binding,run:(withCodeMode = false)=>verifyHeldRestartScope(before,after,scope,host,[execution],families,binding,withCodeMode)}
 }
 
 test('the held restart joins every actual service member, reader and open native history to its original family', () => {
@@ -78,4 +78,34 @@ test('an original Code Mode companion is bound to the inventoried native family 
   assert.throws(()=>f.run(),/unbound_process/)
   companion.code_mode_parent.start_ticks--;assert.throws(()=>f.run(true),/code_mode_parent_changed/);companion.code_mode_parent.start_ticks++
   links[1]!.inode=links[0]!.inode;assert.throws(()=>f.run(true),/code_mode_pipes_changed/)
+})
+
+test('a lost native thread retains its exclusive original process and transport alongside unrelated open families', () => {
+  const f = fixture(), kernel = f.scope.before.hierarchy.nodes[0]!
+  const lost = {...f.execution,executionId:'lost',nativeThreadId:'thread-lost',nativeCustodyId:'lost-custody',
+    workspaceRoot:'/fixture/work/lost',nativeHelpers:{'thread-helper':{}}} as unknown as ParticipantExecutionRecord
+  const socket = [0,1,2].map(fd=>({fd,inode:500+fd,host_pid:101,host_fd:50+fd,host_inode:600+fd}))
+  const owner = {...f.participant,pid:105,start_ticks:2100,canonical_fds:[],workspace_root:lost.workspaceRoot,native_control_stdio:socket}
+  const pipe = [0,1,2].map(fd=>({fd,inode:700+fd,parent_fd:60+fd}))
+  const child = {pid:106,start_ticks:2200,ppid:105,uid:owner.uid,cwd:owner.cwd,exe:owner.exe.replace(/codex$/,'codex-code-mode-host'),
+    canonical_fds:[],code_mode_parent:{pid:105,start_ticks:2100,workspace_root:owner.workspace_root,stdio:pipe}}
+  f.before.processes.push(owner,child)
+  for (const p of [owner,child]) {
+    kernel.pids.push(p.pid); kernel.members.push({...kernel.members[0]!,pid:p.pid,start_ticks:p.start_ticks}); f.after.original_identities_checked++
+  }
+  const target = {execution_id:'lost',native_pid:105,start_ticks:2100}
+  const run = () => verifyHeldRestartScope(f.before,f.after,f.scope,f.host,[f.execution,lost],f.families,f.binding,true,target)
+  const proof = run()
+  assert.equal((proof.unloaded_process as JsonObject).native_thread_id,'thread-lost')
+  assert.deepEqual((proof.unloaded_process as JsonObject).transport,socket)
+  assert.deepEqual(proof.participant_files,[{execution_id:'one',pid:104,start_ticks:2000,files:[f.file]}])
+  assert.throws(()=>f.run(true),/unbound_native_process/)
+  target.start_ticks++; assert.throws(run,/unloaded_native_owner/); target.start_ticks--
+  socket[1]!.host_fd=f.reader.native_control_stdio[0]!.host_fd; assert.throws(run,/stdio_binding/); socket[1]!.host_fd=51
+  pipe[1]!.parent_fd=pipe[0]!.parent_fd; assert.throws(run,/pipes_changed/); pipe[1]!.parent_fd=61
+  f.file.path='/private/rollout-day-thread-helper.jsonl'; assert.throws(run,/unloaded_family_file_open/); f.file.path='/private/sessions/rollout-day-thread-104.jsonl'
+  child.ppid=104; assert.throws(run,/unloaded_native_descendants_changed/); child.ppid=105
+  f.before.processes.push({...child,pid:107,ppid:106,start_ticks:2300})
+  kernel.pids.push(107); kernel.members.push({...kernel.members[0]!,pid:107,start_ticks:2300}); f.after.original_identities_checked++
+  assert.throws(run,/unloaded_native_descendants_changed/)
 })

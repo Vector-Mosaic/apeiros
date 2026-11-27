@@ -5468,6 +5468,37 @@ test('a helper gets the missing calculation execution selector while a scientifi
   assert.equal(JSON.parse(denied.contentItems[0]!.text).status, 'read_failed')
   assert.deepEqual(called, ['participant-root', 'participant-other'])
   assert.equal(calculationCalls, 2)
+  const guide = lookup('helper-guide', { action: 'usage' })
+  assert.equal(callbacks.isIndependentDynamicToolRead(guide, context), true)
+  for (const args of [{ action: 'register' }, { action: 'continuation' }, { action: 'read' }, { action: 'usage', extra: true }]) {
+    assert.equal(callbacks.isIndependentDynamicToolRead(lookup('not-an-independent-guide', args), context), false)
+  }
+  const guideResult = await callbacks.onDynamicToolCall(guide, context)
+  assert.equal(guideResult.success, true)
+  const guideId = createHash('sha256').update([principal.executionId, helper, guide.callId].join('\0')).digest('hex')
+  const originalGuide = await operations.read(guideId, principal)
+  assert.equal(originalGuide.success, true)
+  assert.deepEqual(await callbacks.onDynamicToolCall(guide, context), guideResult)
+  assert.equal(calculationCalls, 3)
+})
+
+test('a shared Mission fence preserves the throwing module in durable participant state', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  await h.add('root', 'mission.role1', 'role1')
+  await h.host.initialize()
+  const callback = (h.host as unknown as { callbacks(execution: ParticipantExecutionRecord): ParticipantBoundaryCallbacks })
+    .callbacks(h.host.lookupExecution('root')!)
+  let cause: unknown
+  try { h.host.nativeCodeModeCollections('missing-execution') } catch (error) { cause = error }
+  assert.ok(cause instanceof Error)
+  await callback.onMissionFence({ threadId: 'thread-root', turnId: 'turn', reason: 'unknown_effect', containmentScope: 'mission_fence' }, cause)
+  const failure = h.host.lookupExecution('root')!.failure!
+  assert.equal(failure.reason, 'unknown_effect')
+  assert.deepEqual(failure.original_failure, h.host.describeFailure(cause))
+  assert.equal(((failure.original_failure as JsonObject).source_locations as JsonObject[])[0]!.module, 'participant-host')
+  assert.ok(!JSON.stringify(failure).includes(cause.message))
+  await assert.rejects(h.host.close(), /Host still owns unresolved or retained participant execution/)
 })
 
 test('a normal held pause and prepareResume preserve all three crash calculation outcomes and fence a new unknown registration', async t => {

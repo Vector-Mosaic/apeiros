@@ -24,6 +24,20 @@ function rows(value: unknown): JsonObject[] {
 }
 const positive = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value)>0
 
+/** Socket peers are captured from both the native process and the original Host. */
+export function verifyStoppedNativeStdio(proc: JsonObject, mainPid: number, endpoints: Set<number>, hostFds: Set<number>) {
+  const transport = rows(proc.native_control_stdio), fds = new Set<number>()
+  requireReader(transport.length === 3, 'stdio_binding_changed')
+  for (const link of transport) {
+    requireReader(typeof link.fd === 'number' && [0,1,2].includes(link.fd) && !fds.has(link.fd)
+      && link.host_pid === mainPid && positive(link.host_fd) && link.host_fd > 2 && !hostFds.has(link.host_fd)
+      && positive(link.inode) && positive(link.host_inode) && link.inode!==link.host_inode
+      && !endpoints.has(link.inode) && !endpoints.has(link.host_inode), 'stdio_binding_changed')
+    fds.add(link.fd); hostFds.add(link.host_fd); endpoints.add(link.inode); endpoints.add(link.host_inode)
+  }
+  return transport
+}
+
 function historyOwner(owner: string, executions: ReadonlyMap<string, ParticipantExecutionRecord>): ParticipantExecutionRecord {
   const [prefix, id, sourceThread, ...extra] = owner.split(':')
   const execution = executions.get(id ?? '')
@@ -49,7 +63,7 @@ function historyOwner(owner: string, executions: ReadonlyMap<string, Participant
  * workspace. Their stdio links prove separate physical children of this Host.
  * Nothing here ascribes either interchangeable key to a particular child PID. */
 export function identifyStoppedAuxiliaryReaders(before: JsonObject, host: JsonObject,
-  executions: readonly ParticipantExecutionRecord[], binding: ReaderBinding): Set<number> {
+  executions: readonly ParticipantExecutionRecord[], binding: ReaderBinding, unloadedNativePid?: number): Set<number> {
   const mainPid = Number(object(before.unit).MainPID), processes = rows(before.processes)
   requireReader(positive(mainPid) && positive(binding.service_uid) && /^[a-f0-9]{40}$/.test(binding.release_sha)
     && path.isAbsolute(binding.workspace_root) && path.normalize(binding.workspace_root) === binding.workspace_root
@@ -72,6 +86,12 @@ export function identifyStoppedAuxiliaryReaders(before: JsonObject, host: JsonOb
   }
   const seen = new Set<number>(), endpoints = new Set<number>(), hostFds = new Set<number>()
   for (const proc of processes) {
+    if (proc.pid === unloadedNativePid && unloadedNativePid !== undefined) {
+      // The stopped-family owner checks this scientific process and its Code Mode companion.
+      // Its transport cannot simultaneously satisfy any reader's connection.
+      verifyStoppedNativeStdio(proc,mainPid,endpoints,hostFds)
+      continue
+    }
     const capacity = Object.hasOwn(proc,'capacity_reader_workspace_root')
     const stdio = Object.hasOwn(proc,'native_control_stdio')
     const workspace = capacity ? proc.capacity_reader_workspace_root : proc.workspace_root
@@ -85,16 +105,7 @@ export function identifyStoppedAuxiliaryReaders(before: JsonObject, host: JsonOb
       && proc.uid === binding.service_uid && proc.ppid === mainPid && positive(proc.pid) && proc.pid!==mainPid
       && positive(proc.start_ticks) && !seen.has(proc.pid) && !processes.some(other=>other.ppid===proc.pid),
     'unbound_native_process')
-    const transport = rows(proc.native_control_stdio)
-    requireReader(transport.length === 3, 'stdio_binding_changed')
-    const fds = new Set<number>()
-    for (const link of transport) {
-      requireReader(typeof link.fd === 'number' && [0,1,2].includes(link.fd) && !fds.has(link.fd)
-        && link.host_pid === mainPid && positive(link.host_fd) && link.host_fd > 2 && !hostFds.has(link.host_fd)
-        && positive(link.inode) && positive(link.host_inode) && link.inode!==link.host_inode
-        && !endpoints.has(link.inode) && !endpoints.has(link.host_inode), 'stdio_binding_changed')
-      fds.add(link.fd); hostFds.add(link.host_fd); endpoints.add(link.inode); endpoints.add(link.host_inode)
-    }
+    verifyStoppedNativeStdio(proc,mainPid,endpoints,hostFds)
     seen.add(proc.pid)
     groups.set(workspace,(groups.get(workspace) ?? 0)-1)
   }
