@@ -1217,8 +1217,24 @@ export async function applyStoppedParticipantRecovery(value: unknown): Promise<J
     const actualEvidence = { schema_version: 'workstation_control.rh_stopped_participant_recovery_evidence.v1',
       master_operation_id: request.operation_id, master_request_digest: requestDigest, execution_id: plan.execution.executionId,
       original_pause: context.originalPause, originals: plan.originals }
-    const retained = await owned.results.retain(actualEvidence, child.caller, child.id + ':evidence')
-    const recovery: ParticipantRecoveryReference = { operationId: child.id, requestDigest: participantDigest(child.childRequest), evidence: retained }
+    const evidenceId = child.id + ':evidence', childDigest = participantDigest(child.childRequest)
+    const current = context.stopped.state.executions[plan.execution.executionId]!
+    const previous = current.pendingStoppedRecovery ?? current.closedNativeCustodyRecovery?.[plan.closed.custodyId]?.recovery
+    let payload: JsonObject = actualEvidence
+    if (previous?.operationId === child.id) {
+      if (previous.requestDigest !== childDigest || previous.evidence.operationId !== evidenceId) {
+        throw new Error('stopped_recovery_evidence_binding_changed')
+      }
+      // The operation owner canonicalizes object keys in an admitted request. Its
+      // reconstructed proof may therefore serialize differently on retry. Read
+      // the exact first result under its original caller, check the entire proof,
+      // and keep the bytes and provenance that its published fence authenticated.
+      payload = await owned.results.readComplete(previous.evidence.handle, child.caller, previous.evidence.payloadSha256)
+      if (!same(payload, actualEvidence)) throw new Error('stopped_recovery_evidence_binding_changed')
+    }
+    const retained = await owned.results.retain(payload, child.caller, evidenceId)
+    if (previous?.operationId === child.id && !same(previous.evidence, retained)) throw new Error('stopped_recovery_evidence_binding_changed')
+    const recovery: ParticipantRecoveryReference = { operationId: child.id, requestDigest: childDigest, evidence: retained }
     executableBaseline(owned.state.snapshot().executions[plan.execution.executionId]!, obj(child.childRequest).baseline as ParticipantExecutionRecord, recovery)
     prepared.push({ plan, child, recovery })
   }

@@ -1396,6 +1396,14 @@ test('stopped Host crash recovery preserves original dispatch and unknown cut th
     calculations:{status:'pending',command_coverage:'recovered_partial',observed_at:observedAt,
       unregistered_pending_commands:[],unresolved_native_helpers:[],calculations:[]},
     nativeOutputs:{status:'pending',execution_id:ex.executionId,receipts:[],pending:[{reason:'native_execution_read_not_current'}]}}
+  const helperId = randomUUID(), member = {threadId:helperId,parentThreadId:ex.nativeThreadId!,custodyId:randomUUID(),closed:false}
+  ex.nativeHelpers[helperId] = {nativeThreadId:helperId,parentThreadId:ex.nativeThreadId!,nativeCustodyId:randomUUID(),closedNativeCustodies:{},nativeCodeModeCollections:{}}
+  const rootNative = asObject(ex.lastNativeState.participant), rootControl = asObject(rootNative.control)
+  Object.assign(rootControl,{helperGeneration:1,helperMembers:[member]})
+  rootNative.internalHelpers = [{...rootNative,threadId:helperId,mode:'turn',goalStatus:null,commandCoverage:'connection_lifetime',
+    internalHelperParentThreadId:ex.nativeThreadId,control:{...rootControl,custodyId:member.custodyId}}]
+  asObject(ex.lastNativeState.calculations).unresolved_native_helpers = [helperId]
+  asObject(ex.lastNativeState.nativeOutputs).pending = [{reason:'native_execution_read_not_current'}, {reason:'native_execution_read_not_current',native_thread_id:helperId}]
   const controlDir = path.join(runtime,'participant-control')
   const forbidden = async (): Promise<never> => { throw new Error('staging recovery cannot run a worker') }
   const control = new ParticipantControl({directory:controlDir,binding:bound,accountBinding:'fixture',owners:{
@@ -1424,11 +1432,17 @@ test('stopped Host crash recovery preserves original dispatch and unknown cut th
   const inspected = await inspectStoppedParticipantRecovery(request)
   assert.equal(inspected.status,'ready')
   assert.equal((await store.readStoppedRecoveryState()).participantIndexSha256,initial.participantIndexSha256)
+  const interrupt = t.mock.method(ParticipantStateStore.prototype,'reconcileStoppedNativeCustody',async () => {throw new Error('fixture after all pending fences')})
+  await assert.rejects(applyStoppedParticipantRecovery(request),/fixture after all pending fences/)
+  interrupt.mock.restore()
+  assert.equal((await readStoppedParticipantRecovery(request)).status,'pending')
+  const pending = (await store.readStoppedRecoveryState()).state.executions[ex.executionId]!.pendingStoppedRecovery!
   const after = await applyStoppedParticipantRecovery(request)
   assert.equal(after.status,'completed')
   assert.deepEqual(await readStoppedParticipantRecovery(request),after)
   assert.deepEqual(await applyStoppedParticipantRecovery(request),after)
   const retained = (await store.readStoppedRecoveryState()).state.executions[ex.executionId]!
+  assert.deepEqual(retained.closedNativeCustodyRecovery![ex.nativeCustodyId!]!.recovery,pending)
   const results = new ParticipantResultCustody(path.join(runtime,'participant-results'))
   await validateParticipantRecoveryReferences(retained,new ParticipantOperationCustody(path.join(runtime,'participant-operations'),results),results)
   assert.deepEqual(retained.request,ex.request)
