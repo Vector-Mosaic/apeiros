@@ -1,0 +1,97 @@
+import path from 'node:path'
+import { calculationPlanDigest, type CalculationRecord } from './participant-calculations.js'
+import type { JsonObject } from './mission-bridge.js'
+import type { ParticipantOperationCustody, ParticipantResultCustody } from './participant-results.js'
+import type { ParticipantExecutionRecord, ParticipantRecoveryReference } from './participant-state.js'
+import { readVerifiedCrashCalculationChecks } from './participant-stopped-recovery.js'
+
+export interface LostCalculationFile { path: string; bytes: number; sha256: string }
+interface OriginalCalculation {
+  calculationId: string
+  custodyId: string
+  registrationSha256: string
+  recoveryEvidenceSha256: string
+  operationId: string
+  files: LostCalculationFile[]
+  completedUnits: number
+  totalUnits: number
+}
+export type LostCalculationProof = OriginalCalculation & (
+  {outcome:'completed_by_receipt'; receipt:LostCalculationFile} |
+  {outcome:'interrupted_with_partial_files'; progress:LostCalculationFile}
+)
+
+function check(value: unknown): asserts value {
+  if (!value) throw new Error('stopped_recovery_calculation_registration_changed')
+}
+function object(value: unknown): JsonObject {
+  check(value && typeof value==='object' && !Array.isArray(value)); return value as JsonObject
+}
+function sha(value: unknown): string {
+  check(typeof value==='string' && /^[a-f0-9]{64}$/.test(value)); return value
+}
+
+function pin(value: unknown, workspace: string): LostCalculationFile {
+  const file = object(value)
+  check(typeof file.path==='string' && path.isAbsolute(file.path) && path.normalize(file.path)===file.path)
+  const relative = path.relative(workspace,file.path)
+  check(relative.length>0 && relative!=='..' && !relative.startsWith('..'+path.sep) && !path.isAbsolute(relative)
+    && typeof file.bytes==='number' && Number.isSafeInteger(file.bytes) && file.bytes>=0)
+  return {path:file.path,bytes:file.bytes,sha256:sha(file.sha256)}
+}
+
+/** Extract a calculation from its already authenticated child receipt by its complete immutable registration. */
+export function matchLostCalculationProof(record: CalculationRecord, ref: ParticipantRecoveryReference,
+  verified: {missionId:string;checks:JsonObject[]}): LostCalculationProof|null {
+  const { plan,registeredBy,launchScope } = record
+  check(verified.missionId===record.missionId)
+  const matches = verified.checks.filter(row=>row.calculation_id===plan.calculationId)
+  if (!matches.length) return null
+  check(matches.length===1)
+  const row = matches[0]!, scope = object(row.launch_scope)
+  check(row.execution_id===registeredBy.executionId && row.participant_id===registeredBy.participantId
+    && row.native_thread_id===registeredBy.nativeThreadId && row.workspace_root===record.workspaceRoot
+    && row.registration_operation_id===record.registrationOperationId && row.registered_at===record.createdAt
+    && row.source_identity===plan.source.identity && row.source_reference===plan.source.reference
+    && row.receipt_path===plan.stateReceiptPath && record.admission.state==='supported'
+    && row.plan_sha256===record.admission.planDigest && calculationPlanDigest(plan)===record.admission.planDigest
+    && scope.custodyId===launchScope.custodyId && scope.afterCommandSequence===launchScope.afterCommandSequence
+    && row.original_managed_terminal===null && row.original_native_target===null && row.original_native_observation===null
+    && row.registration_sha256===object(row.registration).sha256 && Array.isArray(row.files) && row.files.length>0
+    && Number.isSafeInteger(row.completed_units) && Number.isSafeInteger(row.total_units)
+    && Number(row.completed_units)>=0 && Number(row.total_units)>=Number(row.completed_units) && Number(row.total_units)>0)
+  const files = row.files.map(value=>pin(value,record.workspaceRoot))
+  check(new Set(files.map(file=>file.path)).size===files.length)
+  const result = {calculationId:plan.calculationId,custodyId:launchScope.custodyId,registrationSha256:sha(row.registration_sha256),
+    recoveryEvidenceSha256:sha(ref.evidence.payloadSha256),operationId:ref.operationId,files,
+    completedUnits:Number(row.completed_units),totalUnits:Number(row.total_units)}
+  if (row.outcome==='completed_by_receipt') {
+    const receipt = pin(row.receipt,record.workspaceRoot)
+    check(receipt.path===plan.stateReceiptPath && receipt.sha256===row.receipt_sha256 && row.receipt_exit_code===0
+      && row.completed_units===row.total_units)
+    return {...result,outcome:row.outcome,receipt}
+  }
+  check(row.outcome==='interrupted_with_partial_files' && row.receipt_sha256==null && Number(row.completed_units)<Number(row.total_units))
+  const progress = pin(row.progress,record.workspaceRoot)
+  check(progress.path===plan.progress.reference && progress.sha256===row.progress_sha256)
+  return {...result,outcome:row.outcome,progress}
+}
+
+/** A later live Session may own the same thread. Resolve against the registered historical custody. */
+export async function readLostCalculationProof(execution: ParticipantExecutionRecord, record: CalculationRecord,
+  operations: ParticipantOperationCustody, results: ParticipantResultCustody, selectedRepoRoot?:string): Promise<LostCalculationProof|null> {
+  const { registeredBy,launchScope } = record
+  if (execution.executionId!==registeredBy.executionId || execution.participantId!==registeredBy.participantId
+    || execution.workspaceRoot!==record.workspaceRoot) return null
+  const member = registeredBy.nativeThreadId===execution.nativeThreadId ? execution : execution.nativeHelpers?.[registeredBy.nativeThreadId]
+  const closed = member?.closedNativeCustodies[launchScope.custodyId]
+  if (!closed?.lostSession) return null
+  check(closed.lostSession.basis==='physical_process_exit' && closed.finalCommandSequence===null
+    && closed.nativeThreadId===registeredBy.nativeThreadId && closed.executionId===execution.executionId && closed.custodyId===launchScope.custodyId)
+  const effects = Object.values(execution.closedNativeCustodies).filter(root=>root.lostSession?.evidenceSha256===closed.lostSession!.evidenceSha256)
+  check(effects.length===1)
+  const provenance = execution.closedNativeCustodyRecovery?.[effects[0]!.custodyId]
+  check(provenance?.kind==='external_containment_reconciled')
+  const verified = await readVerifiedCrashCalculationChecks(execution,provenance.recovery,operations,results,selectedRepoRoot)
+  return matchLostCalculationProof(record,provenance.recovery,verified)
+}

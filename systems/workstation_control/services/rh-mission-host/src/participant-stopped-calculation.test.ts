@@ -1,0 +1,53 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { calculationPlanDigest, type CalculationRecord } from './participant-calculations.js'
+import type { JsonObject } from './mission-bridge.js'
+import type { ParticipantRecoveryReference } from './participant-state.js'
+import { matchLostCalculationProof } from './participant-stopped-calculation.js'
+
+function example() {
+  const pin = (file:string) => ({path:'/workspace/'+file,bytes:100,sha256:'8'.repeat(64)})
+  const plan = {calculationId:'F4',stateReceiptPath:'/workspace/end',progress:{reference:'/workspace/progress'},
+    runToken:'original-run',source:{identity:'source-digest',reference:'source-ref'}} as CalculationRecord['plan']
+  const registration = {registeredBy:{executionId:'execution',nativeThreadId:'original-thread',participantId:'participant'},
+    missionId:'bsd',launchScope:{custodyId:'original-session',afterCommandSequence:19},
+    workspaceRoot:'/workspace',registrationOperationId:'register',createdAt:'then',plan,
+    admission:{state:'supported',planDigest:calculationPlanDigest(plan),evidence:{}}} as CalculationRecord
+  const check:JsonObject = {calculation_id:'F4',execution_id:'execution',participant_id:'participant',
+    native_thread_id:'original-thread',workspace_root:'/workspace',registration_operation_id:'register',registered_at:'then',
+    source_identity:'source-digest',source_reference:'source-ref',receipt_path:plan.stateReceiptPath,plan_sha256:registration.admission.planDigest,
+    launch_scope:{...registration.launchScope},registration_sha256:'7'.repeat(64),registration:{sha256:'7'.repeat(64)},
+    original_managed_terminal:null,original_native_target:null,original_native_observation:null,
+    outcome:'completed_by_receipt',files:[pin('data')],receipt:pin('end'),receipt_sha256:'8'.repeat(64),receipt_exit_code:0,
+    completed_units:12,total_units:12}
+  const receipt = {operationId:'original-child',evidence:{payloadSha256:'9'.repeat(64)}} as ParticipantRecoveryReference
+  const verified = {missionId:'bsd',checks:[check]}
+  return {check,registration,verified,match:()=>matchLostCalculationProof(registration,receipt,verified)}
+}
+
+test('saved workload evidence is scoped to the original calculation, registration, plan and native custody',()=>{
+  const f=example(), matched=f.match()
+  assert.equal(matched?.outcome,'completed_by_receipt')
+  assert.equal(matched?.registrationSha256,'7'.repeat(64))
+  assert.equal(matched?.recoveryEvidenceSha256,'9'.repeat(64))
+  f.verified.checks=[]; assert.equal(f.match(),null)
+  f.verified.checks=[f.check,f.check]; assert.throws(f.match,/registration_changed/)
+  for (const [key,value] of Object.entries({execution_id:'different',native_thread_id:'different',registered_at:'different',
+    plan_sha256:'0'.repeat(64),source_identity:'other',receipt_path:'/workspace/wrong',original_native_target:{},
+    launch_scope:{custodyId:'maintenance-session',afterCommandSequence:19},
+    receipt:{path:'/different/root',sha256:'8'.repeat(64),bytes:1}})) {
+    f.verified.checks=[{...f.check,[key]:value}]; assert.throws(f.match,/registration_changed/)
+  }
+})
+
+test('an interrupted workload gives file and progress pins with its original partial count',()=>{
+  const f=example()
+  Object.assign(f.check,{outcome:'interrupted_with_partial_files',progress:{path:'/workspace/progress',bytes:20,sha256:'6'.repeat(64)},
+    progress_sha256:'6'.repeat(64),completed_units:3,total_units:12})
+  delete f.check.receipt_sha256;delete f.check.receipt
+  const proof=f.match()
+  assert.equal(proof?.outcome,'interrupted_with_partial_files')
+  assert.equal(proof?.completedUnits,3)
+  assert.equal(proof?.outcome==='interrupted_with_partial_files' && proof.progress.sha256,'6'.repeat(64))
+  f.check.files=[{path:'/workspace/sub/../../escape',bytes:3,sha256:'a'.repeat(64)}];assert.throws(f.match,/registration_changed/)
+})

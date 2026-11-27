@@ -5361,3 +5361,15 @@ test('a helper gets the missing calculation execution selector while a scientifi
   assert.deepEqual(called, ['participant-root', 'participant-other'])
   assert.equal(calculationCalls, 2)
 })
+
+test('a normal held pause and prepareResume preserve all three crash calculation outcomes and fence a new unknown registration', async t => {
+  const { interruptedCalculationsFixture } = await import('./participant-interrupted-calculations.test.js')
+  const fixture = interruptedCalculationsFixture()
+  const h = await harness(undefined, undefined, undefined, fixture.install)
+  t.after(h.cleanup)
+  await h.add('root', 'mission.role1', 'role1')
+  await h.host.initialize()
+  await (h.host as unknown as { startExecution(e: ParticipantExecutionRecord, recovery: boolean): Promise<void> })
+    .startExecution(h.host.lookupExecution('root')!, true)
+  await fixture.exercise(h.host, h.store)
+})

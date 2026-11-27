@@ -1,0 +1,68 @@
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import test from 'node:test'
+import { missionPermissionProfileId, RELEASE_CODEX_CLI_RELATIVE_PATH } from './config.js'
+import type { JsonObject } from './mission-bridge.js'
+import type { ParticipantExecutionRecord } from './participant-state.js'
+import { verifyHeldRestartScope } from './participant-stopped-held-scope.js'
+
+function fixture() {
+  const release = 'b'.repeat(40), directory = '/opt/fixture/releases/' + release, boot = 'feedface-d552-a188-174f-a4717b310084'
+  const binding = {mission_id:'mission.fixture',release_sha:release,workspace_root:'/fixture/project',runtime_dir:'/fixture/runtime'}
+  const unitId = 'vector-mosaic-rh-mission.service', group = '/system.slice/' + unitId, machine = 'a'.repeat(32), invocation = 'd'.repeat(32)
+  const unit = {Id:unitId,InvocationID:invocation,ActiveState:'deactivating',MainPID:'101',ExecMainPID:'101',ControlGroup:group,Delegate:'no',User:'fixture'}
+  const stoppedUnit = {...unit,MainPID:'0',ActiveState:'inactive',ControlGroup:'',InvocationID:''}
+  const paths = (list: string[]) => list.map(name => ({path:name, directory:{uid:0,mode:0o755}, procs:{uid:0,mode:0o644}, threads:{uid:0,mode:0o644}}))
+  const file = {fd:8,path:'/private/sessions/rollout-day-thread-104.jsonl',device:45,inode:55,bytes:200}
+  const native = directory + '/' + RELEASE_CODEX_CLI_RELATIVE_PATH
+  const profile = missionPermissionProfileId(binding.mission_id,release)
+  const base = {uid:999,start_ticks:2000,ppid:101,canonical_fds:[] as JsonObject[]}
+  const bridge = {script:directory+'/scripts/tools/rh_mission.py',operation:'host-bridge-worker',parent_pid:101,
+    mission_id:binding.mission_id,workspace_root:binding.workspace_root,runtime_dir:binding.runtime_dir,project_id:'project.example'}
+  const reader = {...base,pid:103,exe:native,cwd:binding.runtime_dir,capacity_reader_workspace_root:binding.workspace_root,permission_profile_id:profile,
+    native_control_stdio:[0,1,2].map(fd => ({fd,inode:300+fd,host_fd:12+fd,host_inode:400+fd,host_pid:101}))}
+  const participant = {...base,pid:104,exe:native,cwd:binding.runtime_dir,workspace_root:'/fixture/work/one',permission_profile_id:profile,canonical_fds:[file]}
+  const processes = [
+    {...base,pid:101,ppid:1,exe:'/tools/node',cwd:directory},
+    {...base,pid:102,exe:'/usr/bin/python3.12',cwd:directory,bridge_binding:bridge}, reader, participant,
+  ]
+  const original = '2026-11-26T00:00:00Z', closed = '2026-11-26T00:01:00Z'
+  const physical = {machine_id_sha256:createHash('sha256').update(machine).digest('hex'),nodename:'fixture',boot_id:boot}
+  const before = {unit,observed_at:original,processes,physical_host:physical}
+  const after = {unit:stoppedUnit,observed_at:closed,processes:[],physical_host:{...physical},
+    original_invocation_id:invocation,original_control_group:group,original_identities_checked:4}
+  const zero = '0'.repeat(16)
+  const members = processes.map(proc => ({pid:proc.pid,start_ticks:proc.start_ticks,cgroup:group,uid:[999,999,999,999],
+    effective_caps:zero,permitted_caps:zero,ambient_caps:zero}))
+  const kernel = {machine_id:machine,boot_id:boot,cgroup_path:group,principal_uid:999}
+  const scope = {schema:'workstation_control.command_scope_closure.v1',
+    before:{...kernel,phase:'before',unit,monotonic_usec:1000,observed_at:original,migration_permissions:paths(['/','/system.slice',group]),
+      hierarchy:{device:4,inode:8,populated:1,nodes:[{path:group,pids:members.map(m=>m.pid),members}]}},
+    after:{...kernel,phase:'after',unit:stoppedUnit,monotonic_usec:2000,observed_at:closed,migration_permissions:paths(['/','/system.slice']),hierarchy:null}}
+  const host = {retained_readers:[{owner:'capacity',failure:null}]}
+  const execution = {executionId:'one',nativeThreadId:'thread-104',workspaceRoot:'/fixture/work/one'} as ParticipantExecutionRecord
+  const families = new Map([['one',['thread-104']]])
+  return {before,after,scope,bridge,file,reader,participant,execution,host,families,run:()=>verifyHeldRestartScope(before,after,scope,host,[execution],families,binding)}
+}
+
+test('the held restart joins every actual service member, reader and open native history to its original family', () => {
+  const f = fixture(), proof = f.run()
+  assert.equal(proof.basis,'verified_service_cgroup_closure')
+  assert.deepEqual(proof.participant_files,[{execution_id:'one',pid:104,start_ticks:2000,files:[f.file]}])
+})
+
+test('a protected snapshot of the wrong service, bridge, file, reader or family cannot establish this held restart', () => {
+  const changes: ((f:ReturnType<typeof fixture>)=>void)[] = [
+    f => { f.scope.before.hierarchy.nodes[0]!.pids.push(900)
+      f.scope.before.hierarchy.nodes[0]!.members.push({...f.scope.before.hierarchy.nodes[0]!.members[0]!,pid:900}) },
+    f => { f.bridge.parent_pid++ }, f => { f.bridge.operation='other' }, f => { f.bridge.workspace_root='/alternate' },
+    f => { f.after.physical_host.boot_id='feedface-e736-a94e-adc5-509e0da36366' }, f => { f.after.original_invocation_id='e'.repeat(32) },
+    f => { f.file.path='/wrong/rollout-day-other.jsonl' }, f => { f.families.get('one')!.push('missing-helper') },
+    f => { f.participant.workspace_root='/unknown' }, f => { f.participant.ppid=102 },
+    f => { f.reader.native_control_stdio[0]!.host_pid=102 }, f => { f.after.original_identities_checked-- },
+  ]
+  for (const change of changes) {
+    const f = fixture(); change(f)
+    assert.throws(f.run,/stopped_recovery_/)
+  }
+})

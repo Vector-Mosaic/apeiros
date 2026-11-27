@@ -22,7 +22,8 @@ import { intermediateCaseKindRefusal, missionLaunchContract, modelMissionCall, m
 import { openingMissionHandle, planOpeningDelivery } from './opening-delivery.js'
 import { ParticipantSendRequestError, participantMessageId, type ParticipantCommunications, type ParticipantInputOpportunity } from './participant-communications.js'
 import { ParticipantAdmissionDeniedError } from './participant-control.js'
-import { CalculationReadFieldError, calculationReadFieldError } from './participant-calculations.js'
+import { CalculationReadFieldError, calculationReadFieldError, type CalculationRecord } from './participant-calculations.js'
+import { readLostCalculationProof } from './participant-stopped-calculation.js'
 import { ParticipantA1Archive, a1ArchiveIntent, type A1ArchiveInputs, type A1ScientificSource } from './participant-a1-archive.js'
 import { role1ProofNotices, type Role1ProofNotice } from './participant-proof-attention.js'
 import { ParticipantInstructionBindingError, effectiveParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
@@ -652,6 +653,11 @@ export class ParticipantMissionHost {
 
   lookupExecution(executionId: string): ParticipantExecutionRecord | null {
     return this.state.readExecution(executionId)
+  }
+
+  async lostCalculationProof(record: CalculationRecord) {
+    const execution = this.lookupExecution(record.registeredBy.executionId)
+    return execution ? readLostCalculationProof(execution, record, this.operations, this.pages, this.config.repoRoot) : null
   }
 
   executions(): ParticipantExecutionRecord[] { return Object.values(this.state.snapshot().executions) }

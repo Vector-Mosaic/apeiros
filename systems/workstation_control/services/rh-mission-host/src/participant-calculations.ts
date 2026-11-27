@@ -6,6 +6,7 @@ import { TextDecoder } from 'node:util'
 import type { ManagedParticipantCommandOperation, ManagedParticipantCommandOutcome } from '../../../packages/codex-thread-core/dist/index.js'
 import { MissionBridgeError, type JsonObject, type ParticipantBinding } from './mission-bridge.js'
 import { ParticipantOperationCustody, type ParticipantOperationState } from './participant-results.js'
+import type { LostCalculationProof } from './participant-stopped-calculation.js'
 import type { ParticipantClosedNativeCustody } from './participant-state.js'
 
 /** References preserve the actual owner and identity; registration does not
@@ -63,6 +64,8 @@ export interface CalculationOriginal {
   cwd: string
 }
 export interface CalculationOwners {
+  /** Existing stopped-recovery evidence for this exact registration, when present. */
+  readLostCalculationProof?(record: CalculationRecord): Promise<LostCalculationProof | null>
   /** Core checks current attributed control authority; Host closes admission
    * around registration. Supplied authority is never copied to a successor. */
   authorizeRegistration(caller: ParticipantBinding, action: CalculationPlan['stop']['action']): Promise<void>
@@ -117,7 +120,7 @@ function compactOutcome(outcome: ManagedParticipantCommandOutcome): CalculationN
   return { ...outcome, result: { ...facts, outputOwner: 'original_native_operation' } }
 }
 export interface CalculationDisposition {
-  state: 'pending' | 'stopping' | 'stopped' | 'not_launched'
+  state: 'pending' | 'stopping' | 'stopped' | 'not_launched' | 'physically_closed'
   reason: string
   disposition: 'unresolved' | 'saved' | 'completed'
   target: CalculationTarget | null
@@ -676,17 +679,22 @@ export class ParticipantCalculations {
       return record
     })
   }
-  async listForExecution(executionId: string): Promise<CalculationRecord[]> {
-    await this.directory()
+  async listForExecution(executionId: string, createDirectory = true): Promise<CalculationRecord[]> {
+    await this.directory(createDirectory)
     const directory = path.join(this.options.directory, digest(string(executionId)))
     const records: CalculationRecord[] = []
     let names: string[]
-    try { names = await fs.promises.readdir(directory) }
+    try {
+      const stat = await fs.promises.lstat(directory)
+      if (!stat.isDirectory() || stat.isSymbolicLink() || (process.platform !== 'win32' && ((stat.mode & 0o077) !== 0
+          || (process.geteuid && stat.uid !== process.geteuid())))) throw new Error('calculation_execution_directory_invalid')
+      names = await fs.promises.readdir(directory)
+    }
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error }
     for (const filename of names) {
       if (!/^[0-9a-f]{64}\.json$/.test(filename)) continue
-      const raw = object(await this.readJson(path.join(directory, filename), RECORD_LIMIT, true)) as unknown as CalculationRecord
-      const record = await this.read(executionId, string(raw.plan?.calculationId))
+      const raw = object(await this.readJson(path.join(directory, filename), RECORD_LIMIT, true, createDirectory ? undefined : directory)) as unknown as CalculationRecord
+      const record = await this.readRegistered(executionId, string(raw.plan?.calculationId), createDirectory)
       if (!record || this.filename(executionId, record.plan.calculationId) !== path.join(directory, filename)) throw new Error('calculation_index_binding_invalid')
       records.push(record)
     }
@@ -724,6 +732,22 @@ export class ParticipantCalculations {
         (record.stop?.operation.custodyId && outcome.custodyId !== record.stop.operation.custodyId) ||
         (outcome.result && (outcome.result.itemId !== record.target?.itemId || outcome.result.processId !== record.target?.processId ||
           outcome.result.turnId !== record.target?.turnId || outcome.result.sourceCommandMatches !== true))) throw new Error('calculation_native_outcome_binding_changed')
+  }
+  private async stoppedByServiceExit(record: CalculationRecord,
+    readProof = this.options.owners.readLostCalculationProof): Promise<CalculationDisposition | null> {
+    if (record.target || record.stop || record.observation || record.retainedTerminal || !readProof) return null
+    const proof = await readProof(record)
+    if (!proof) return null
+    // The private calculation writer stores canonical JSON followed by one newline.
+    // The externally closed Session and the materials its owner saw at the time
+    // are separate facts. Neither one supplies the missing native command handle.
+    const registrationSha256 = createHash('sha256').update(canonical(record) + '\n').digest('hex')
+    if (proof.calculationId !== record.plan.calculationId || registrationSha256 !== proof.registrationSha256) {
+      return pending('physical_closure_registration_changed')
+    }
+    return { ...pending('original_process_scope_closed_after_host_crash'), state: 'physically_closed',
+      disposition: proof.outcome === 'completed_by_receipt' ? 'completed' : 'unresolved',
+      settlement: { source: 'authenticated_stopped_service_recovery', workload: proof } }
   }
   private async receipt(record: Pick<CalculationRecord, 'workspaceRoot' | 'retainedTerminal'> & {
     plan: Pick<CalculationPlan, 'calculationId' | 'runToken' | 'source' | 'parameters' | 'inputs' | 'resumeFrom' | 'resumeMaterials' | 'stateReceiptPath'>
@@ -798,6 +822,11 @@ export class ParticipantCalculations {
       const record = await this.read(executionId, calculationId)
       if (!record) return pending('calculation_not_registered')
       if (!(await this.options.owners.admissionHeld(record.registeredBy))) return pending('native_admission_not_held', record.target)
+      if (closedOriginal?.lostSession && closedOriginal.executionId === executionId && closedOriginal.nativeThreadId === record.registeredBy.nativeThreadId
+          && closedOriginal.custodyId === record.launchScope.custodyId) {
+        const closed = await this.stoppedByServiceExit(record)
+        if (closed) return closed
+      }
       if (closedOriginal && this.canReadClosedCompletion(record)) return this.closedCompletion(record, closedOriginal)
       if (record.retainedTerminal && record.observation?.settlement?.descendantStatus === 'settled') {
         const prior = record.observation
@@ -922,6 +951,24 @@ export class ParticipantCalculations {
         || !reader.canReadClosedCompletion(record)) return pending('closed_calculation_registration_not_confirmed')
     return reader.closedCompletion(record, input.closed, false)
   }
+  /** Inventory registrations without creating custody directories or obtaining native controls. */
+  static async listStoppedForExecution(directory: string, missionId: string, executionId: string): Promise<CalculationRecord[]> {
+    const reader = new ParticipantCalculations({ directory, missionId,
+      get owners(): CalculationOwners { throw new Error('stopped_calculation_native_owner_unavailable') } })
+    return reader.listForExecution(executionId, false)
+  }
+
+  /** Check a single sealed registration against its authenticated historical evidence. */
+  static async inspectLostServiceCalculation(input: {
+    directory: string; missionId: string; executionId: string; participantId: string; workspaceRoot: string;
+    calculationId: string; readLostCalculationProof: NonNullable<CalculationOwners['readLostCalculationProof']>
+  }): Promise<CalculationDisposition | null> {
+    const reader = new ParticipantCalculations({ directory: input.directory, missionId: input.missionId,
+      get owners(): CalculationOwners { throw new Error('stopped_calculation_native_owner_unavailable') } })
+    const record = await reader.readRegistered(input.executionId, input.calculationId, false)
+    if (!record || record.registeredBy.participantId !== input.participantId || record.workspaceRoot !== input.workspaceRoot) return null
+    return reader.stoppedByServiceExit(record, input.readLostCalculationProof)
+  }
   private async closedCompletion(record: CalculationRecord, closed: ParticipantClosedNativeCustody, publish = true): Promise<CalculationDisposition> {
     const target = record.target!
     const commands = closed.commands.filter(command => command.itemId === target.itemId)
@@ -966,6 +1013,10 @@ export class ParticipantCalculations {
         // A parent-owned family retains distinct original native Sessions.
         // Its stop adapter checks every member; one member cannot attest another.
         if (!sameBinding(record.registeredBy, caller)) continue
+        if (closedCustodies.some(closed => closed.custodyId === record.launchScope.custodyId && closed.lostSession)) {
+          const physical = await this.stoppedByServiceExit(record)
+          if (physical) { outcomes.push({ calculation_id: record.plan.calculationId, ...physical }); continue }
+        }
         let outcome = pending('closed_calculation_material_not_reconciled', record.target)
         if (record.target === null && record.stop === null && record.launchScope.custodyId === current.custodyId
             && current.finalCommandSequence !== null && current.finalCommandSequence === record.launchScope.afterCommandSequence) {
@@ -1000,7 +1051,7 @@ export class ParticipantCalculations {
         }
         outcomes.push({ calculation_id: record.plan.calculationId, ...outcome })
       }
-      return { status: unknown.length === 0 && outcomes.every(outcome => ['stopped', 'not_launched'].includes(String(outcome.state))) ? 'ready' : 'pending',
+      return { status: unknown.length === 0 && outcomes.every(outcome => ['stopped', 'physically_closed', 'not_launched'].includes(String(outcome.state))) ? 'ready' : 'pending',
         calculations: outcomes, unregistered_pending_commands: unknown, command_coverage: 'closed_native_custody',
         custody_id: current.custodyId, observed_at: current.closedAt }
     })
@@ -1010,6 +1061,12 @@ export class ParticipantCalculations {
   async continuation(executionId: string, calculationId: string): Promise<JsonObject> {
     const record = await this.read(executionId, calculationId)
     if (!record) return { state: 'unavailable', reason: 'calculation_not_registered' }
+    if (record.observation === null) {
+      const physical = await this.stoppedByServiceExit(record)
+      if (physical?.state === 'physically_closed') return { state: physical.disposition === 'completed' ? 'completed' : 'interrupted',
+        executionId, calculationId, originalTarget: null, nativeOutcome: null, resume: null,
+        historical_evidence: physical.settlement, interpretation: 'Workload evidence observed at service recovery. Current file availability and resumption require a separate check.' }
+    }
     if (record.observation?.state !== 'stopped') return { state: 'pending', reason: record.observation?.reason ?? 'stopping_not_reconciled' }
     // Re-read stable metadata, without hashing/copying bulk checkpoint payloads.
     const actual = await this.receipt(record)
