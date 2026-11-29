@@ -102,7 +102,7 @@ After a Candidate or synthesis filing returns `not_confirmed`, follow its `owner
 
 ### Collect a running call before ending its turn
 
-Await each original owner call and collect its returned result. If `functions.exec` reports `Script running with cell ID ...`, keep that exact cell ID and use `functions.wait` to collect the same execution until it completes. A yield is neither cancellation nor completion, and a still-running call is not a lost acknowledgement. Do not submit the operation again merely because it has yielded or takes time. Useful independent work can proceed while it is pending.
+Await each original owner call and collect its returned result. If `functions.exec` reports `Script running with cell ID ...`, keep that exact cell ID. If its result is your next dependency, call `functions.wait` with just the cell ID and collect new output or the final result when it arrives. A new message can also wake that wait. Set `yield_time_ms` when returning early lets you advance independent work or act at a specific deadline. A yield is neither cancellation nor completion, and a still-running call is not a lost acknowledgement. Do not submit the operation again merely because it has yielded or takes time. Useful independent work can proceed while it is pending.
 
 Keep the current turn open while required in-flight publication or other owner work awaits its result. Use commentary for progress updates, not a final answer saying that the next turn will collect it. Native dynamic calls are turn-bound: ending the turn can cancel their reply delivery even when the Goal remains active and automatically continues. Genuine interruption, succession or an authorized stop still preserves and reconciles the original operation through its owner.
 

@@ -990,6 +990,58 @@ test('concurrent formal issuers preserve one personal grant and revalidate the r
   assert.equal(runtime.host.lookupExecution(role1.executionId)!.formalGrant, null)
 })
 
+test('each formal opening supplies an executable grant call before the assigned tool usage', async t => {
+  for (const role of ['admission_reviewer', 'admitter', 'candidate_a1_reviewer'] as const) await t.test(role, async t => {
+    const h = await harness()
+    let runtime: Awaited<ReturnType<typeof createParticipantRuntime>> | undefined
+    t.after(async () => { try { await runtime?.close() } finally { await h.cleanup() } })
+    await h.add('worker', 'mission.role1', role, 'case-assignment')
+    const assignment = h.rows.get('assignment:case-assignment')!
+    assignment.revision = 7
+    const principal = { participantId: 'participant-worker', executionId: 'worker', nativeThreadId: 'thread-worker' }
+    const grant = { participant_binding: { participant_id: principal.participantId, execution_id: principal.executionId,
+      native_thread_id: principal.nativeThreadId }, assignment: { revision: assignment.revision } }
+    const calls: string[] = []
+    h.bridge.issueParticipantFormalGrant = async (args, caller) => {
+      assert.deepEqual(args, { participant_id: principal.participantId, assignment_revision: 7 })
+      assert.deepEqual(caller, principal)
+      calls.push('grant')
+      return grant
+    }
+    h.bridge.executeParticipantFormal = async (request, actualGrant, caller) => {
+      assert.deepEqual(request, { mode: 'usage' })
+      assert.deepEqual(actualGrant, grant)
+      assert.deepEqual(caller, principal)
+      calls.push('usage')
+      return { status: 'ok' }
+    }
+    const config = { ...h.config, pythonPath: 'python3', codexHome: h.directory, missionWorkspaceRoot: h.directory, releaseSha: 'a'.repeat(40) }
+    runtime = await createParticipantRuntime(config, h.bridge, { create: () => { throw new Error('No native launch needed') } })
+    const owner = runtime.host as unknown as {
+      applyOrganizationRows(rows: Row[]): void
+      constructRequest(launch: Row, id: string, root: string): Promise<{ request: ManagedParticipantRequest }>
+      tool(id: string, call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult>
+    }
+    owner.applyOrganizationRows([...h.rows.values()])
+    const { request } = await owner.constructRequest(h.rows.get('launch:launch-worker')!, principal.executionId, h.directory)
+    const opening = JSON.parse(request.initialContextText!)
+    assert.deepEqual(opening.assignment, assignment.document)
+    const tool = role === 'candidate_a1_reviewer' ? 'rh_mission_a1_review' : 'rh_mission_admission'
+    assert.match(request.dynamicTools!.find(spec => spec.name === tool)!.description, /rh_mission_formal_grant.*mode=usage/)
+    const first = opening.first_formal_call
+    assert.equal(first.tool, 'rh_mission_formal_grant')
+    const context = { rootThreadId: principal.nativeThreadId, callerThreadId: principal.nativeThreadId, parentThreadId: null, depth: 0,
+      turnId: 'turn', signal: new AbortController().signal, assignmentId: assignment.record_id,
+      executionId: principal.executionId, mode: 'turn', status: 'active' } as GoalEpochOperationContext
+    for (const [name, args] of [[first.tool, first.arguments], [tool, { mode: 'usage' }]] as const) {
+      const result = await owner.tool(principal.executionId, { threadId: principal.nativeThreadId, turnId: 'turn',
+        callId: name, namespace: null, tool: name, arguments: args }, context)
+      assert.equal(result.success, true, result.contentItems[0]?.text)
+    }
+    assert.deepEqual(calls, ['grant', 'usage'])
+  })
+})
+
 test('formal submission before its personal grant is recoverable; a lost reply after dispatch stays uncertain', async t => {
   const h = await harness()
   let runtime: Awaited<ReturnType<typeof createParticipantRuntime>> | undefined
@@ -5051,6 +5103,7 @@ test('end-stage Host exposes final Strategy and refuses ordinary tools while old
       participant_id: 'participant-final', target_kind: 'assignment', target_id: assignment.record_id, purpose: 'initial',
     }), 'fresh-closeout', h.store.snapshot().executions.final!.workspaceRoot)
     assert.equal(fresh.request.allowInternalHelpers, true)
+    assert.deepEqual(JSON.parse(fresh.request.initialContextText!).assignment, assignment.document)
     assert.ok(fresh.request.developerInstructions.includes(JSON.stringify({ instructions: assignment.document.instructions })))
     assert.match(fresh.request.developerInstructions, /No independently assigned work, continuing research, Epoch checkpoint, successor or public disclosure is authorized/)
     const callback = h.callbacks.get('final')!
@@ -5327,6 +5380,9 @@ test('installed BSD release delivers a fresh Role1 and its independent research 
         assert.match(request.initialContextText ?? '', scenario.opening)
       } else {
         assert.ok(request.objective.includes(scenario.assignment))
+        const opening = JSON.parse(request.initialContextText!)
+        assert.equal(opening.assignment.instructions, scenario.assignment)
+        assert.equal(opening.participant_continuity.assignment_id, assignment.assignment_id)
       }
       assert.ok(request.developerInstructions.includes(scenario.claim))
       assert.match(request.developerInstructions, /"model":"gpt-6\.2-astra","reasoning_effort":"ultra","helper_reasoning_effort":"ultra"/)

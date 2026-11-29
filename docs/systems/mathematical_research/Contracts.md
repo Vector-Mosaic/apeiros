@@ -1474,7 +1474,11 @@ Case, Review and Decision are durable across changes of responsible agent.
 The participant path binds formal actors through their exact current assignments
 and actual executions, with independent role/target checks; it does not invent
 direct-child ancestry or transfer personal formal authority to a successor.
-Role1 and the assigned participant can both request a personal grant. The Host
+Role1 and the assigned participant can both request a personal grant. The formal
+participant’s opening supplies the grant call with its own participant ID and
+the revision of its assignment. The participant resolves that grant from its
+root thread before using the assigned formal tool, including its usage and
+retrieval modes. The Host
 retains the first grant for that execution, including when their requests
 overlap. A later request for the same open assignment can return that original
 grant after unrelated scientific commits. Core rechecks the requester, current
@@ -1845,7 +1849,7 @@ message payload without appending it again; a conflicting or duplicate identity
 rejects. Unconfirmed application holds admission. This introduces no separate
 policy ledger or history rewrite. Explicit full-instruction delivery closes the
 retained-context delta gap before release rather than waiting for compaction.
-Native rebuilding still receives the effective developer configuration. Delivery
+Native rebuilding still receives the effective developer configuration. When a request already supplies the exact current instruction body at developer authority, its held-policy message may refer to that earlier body. Every request still carries the complete applicable mathematics and role instructions. The Host retains the complete original receipt. Delivery
 and rebuilding establish supplied context, not understanding or adherence.
 Effective configuration, canonical delivery and the native model announcement supply no research-resume authority
 or overrides an independent pause. Existing formal Attempt intents/results keep

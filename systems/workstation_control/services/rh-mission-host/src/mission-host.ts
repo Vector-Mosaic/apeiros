@@ -3432,7 +3432,7 @@ export function constructMissionGoalRequest(
         + 'Use targeted usage with input.for_operation for one exact schema and examples. '
         + 'Usage has no effect; other operations perform real work, not previews, and may wait for earlier owner work. '
         + 'Await the original call and its owner result. If functions.exec yields a running cell, use functions.wait '
-        + 'with that exact cell ID until completion; yield is neither cancellation nor completion. '
+        + 'with just that exact cell ID when blocked, or set yield_time_ms if another task or deadline needs your attention. '
         + 'Keep the turn open for required in-flight work, using commentary rather than a final answer: '
         + 'an active Goal does not preserve turn-bound replies after the turn ends. After genuine cancellation, '
         + 'reconcile the exact publication identity before retrying; search absence is not terminal failure. The current '

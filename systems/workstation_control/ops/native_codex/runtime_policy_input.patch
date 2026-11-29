@@ -22,10 +22,10 @@ index 13f7dbe72bb96d4e6ac405b22f89a91ffa3d0727..0bcc371bd56532720ba122a049361966
      if !can_accept_direct_input(
 diff --git a/codex-rs/core/src/managed_input.rs b/codex-rs/core/src/managed_input.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..200b382f9c3460376e5145f28bae2549108e41ef
+index 0000000000000000000000000000000000000000..39aa6e7b5e98a7215549779af782fd2c9bdcc54e
 --- /dev/null
 +++ b/codex-rs/core/src/managed_input.rs
-@@ -0,0 +1,736 @@
+@@ -0,0 +1,757 @@
 +//! Attributed owner input recorded at an original canonical-history boundary.
 +//!
 +//! The Host retains the prepared locator before dispatching append. Reconciliation never
@@ -151,7 +151,10 @@ index 0000000000000000000000000000000000000000..200b382f9c3460376e5145f28bae2549
 +/// ledger never starts a turn and never outlives its owning turn's authority.
 +/// All transitions, rollouts scans and application share managed_input_serial.
 +#[derive(Default)]
-+struct ActiveAuthorNotices(std::sync::Mutex<Vec<AuthorNotice>>);
++struct ActiveAuthorNotices {
++    entries: std::sync::Mutex<Vec<AuthorNotice>>,
++    queued: tokio::sync::Notify,
++}
 +
 +#[derive(Clone)]
 +struct AuthorNotice {
@@ -165,24 +168,42 @@ index 0000000000000000000000000000000000000000..200b382f9c3460376e5145f28bae2549
 +
 +impl ActiveAuthorNotices {
 +    fn get(&self, delivery: &str) -> Option<AuthorNotice> {
-+        self.0.lock().expect("author notices poisoned").iter()
++        self.entries.lock().expect("author notices poisoned").iter()
 +            .find(|notice| notice.locator.delivery_id == delivery).cloned()
 +    }
 +
 +    fn insert(&self, notice: AuthorNotice) {
-+        self.0.lock().expect("author notices poisoned").push(notice);
++        self.entries.lock().expect("author notices poisoned").push(notice);
 +    }
 +
 +    fn set(&self, locator: &InputLocator, state: NoticeState) {
-+        let mut notices = self.0.lock().expect("author notices poisoned");
++        let mut notices = self.entries.lock().expect("author notices poisoned");
 +        let notice = notices.iter_mut().find(|n| n.locator == *locator)
 +            .expect("original author notice preparation");
 +        notice.state = state;
++        drop(notices);
++        if state == NoticeState::Queued {
++            self.queued.notify_waiters();
++        }
 +    }
 +
 +    fn pending(&self) -> Vec<AuthorNotice> {
-+        self.0.lock().expect("author notices poisoned").iter()
++        self.entries.lock().expect("author notices poisoned").iter()
 +            .filter(|n| n.state == NoticeState::Queued).cloned().collect()
++    }
++}
++
++/// A stopped-call notice has its own authenticated, turn-local ledger. Wake
++/// waiting tools without consuming the notice or creating a new input item.
++pub(crate) async fn wait_for_active_author_notice(turn: &TurnContext) {
++    let notices = turn.extension_data.get_or_init(ActiveAuthorNotices::default);
++    let queued = notices.queued.notified();
++    tokio::pin!(queued);
++    queued.as_mut().enable();
++    let pending = notices.entries.lock().expect("author notices poisoned")
++        .iter().any(|notice| notice.state == NoticeState::Queued);
++    if !pending {
++        queued.await;
 +    }
 +}
 +
@@ -1228,3 +1249,121 @@ index 2e6adcbc9ef67f715c6cf9b314355b6284874a18..9a6a20c73c2983d556ae4ad903a25cd8
      pub execution_id: String,
      pub custody_id: String,
      pub delivery_id: String,
+diff --git a/codex-rs/core/src/context_manager/history.rs b/codex-rs/core/src/context_manager/history.rs
+--- a/codex-rs/core/src/context_manager/history.rs
++++ b/codex-rs/core/src/context_manager/history.rs
+@@ -58,6 +58,7 @@
+ use codex_protocol::models::AudioReference;
+ use codex_protocol::models::BaseInstructions;
+ use codex_protocol::models::ContentItem;
++use codex_protocol::models::ContentItemMetadata;
+ use codex_protocol::models::FunctionCallOutputBody;
+ use codex_protocol::models::FunctionCallOutputContentItem;
+ use codex_protocol::models::ImageDetail;
+@@ -103,3 +104,93 @@
++/// The Host preserves complete policy receipts. In a request, refer back to the
++/// exact configuration already present at developer authority. Changed policy,
++/// truncated history and missing provenance must keep the complete text.
++fn project_managed_developer_configuration(items: &mut [ResponseItemEnvelope]) {
++    let native_source = ContentItemMetadata::developer_instructions(false);
++    let mut current: Option<&str> = None;
++    let mut repeats = Vec::new();
++    for (index, envelope) in items.iter().enumerate() {
++        let ResponseItem::Message {
++            role,
++            content,
++            internal_chat_message_metadata_passthrough,
++            ..
++        } = &envelope.item
++        else {
++            continue;
++        };
++        if role != "developer" {
++            continue;
++        }
++        let runtime_policy = envelope
++            .metadata
++            .as_ref()
++            .and_then(|metadata| metadata.managed_input.as_ref())
++            .is_some_and(|input| input.input_kind.as_deref() == Some("runtime_policy"));
++        if runtime_policy {
++            let [ContentItem::InputText { text }] = content.as_slice() else {
++                current = None;
++                continue;
++            };
++            if let Some((start, body)) = managed_developer_configuration(text) {
++                if !body.is_empty() && current == Some(body) {
++                    repeats.push((index, start..start + body.len()));
++                }
++                current = Some(body);
++            } else {
++                // Unknown layouts can supersede earlier instructions. Keep them intact.
++                current = None;
++            }
++        } else if let Some(sources) = internal_chat_message_metadata_passthrough
++            .as_ref()
++            .and_then(|meta| meta.content_item_metadata.as_ref())
++        {
++            for (part, source) in content.iter().zip(sources) {
++                if source == &native_source
++                    && let ContentItem::InputText { text } = part
++                {
++                    current = Some(text);
++                }
++            }
++        }
++    }
++    // Apply to the request-owned copy only. Keep the original placement, outer
++    // developer policy and every other field for replay, authorization and caching.
++    for (index, span) in repeats {
++        if let ResponseItem::Message { content, .. } = &mut items[index].item
++            && let [ContentItem::InputText { text }] = content.as_mut_slice()
++        {
++            text.replace_range(
++                span,
++                "Use the identical developer instructions already supplied above.",
++            );
++        }
++    }
++}
++
++/// Read the complete configuration field in the Host's existing policy wire
++/// format, including retained threads. Both attribution lines stay visible.
++fn managed_developer_configuration(policy: &str) -> Option<(usize, &str)> {
++    if !policy.starts_with("<rh_current_runtime_policy>\n")
++        || !policy.ends_with("\n</rh_current_runtime_policy>")
++    {
++        return None;
++    }
++    let (_, section) = policy.split_once("\n<rh_current_participant_instructions>\n")?;
++    let (source, section) = section.split_once('\n')?;
++    let (scope, section) = section.split_once('\n')?;
++    if !source.starts_with("Source: ")
++        || !source
++            .contains(" Mission Host, supplying the complete effective developer instructions ")
++        || !scope.starts_with(
++            "For an organic helper, the role instructions below govern its responsible parent.",
++        )
++    {
++        return None;
++    }
++    let (body, _) = section.rsplit_once("\n</rh_current_participant_instructions>\n")?;
++    Some((policy.len() - section.len(), body))
++}
++
+ /// Transcript of thread history
+ #[derive(Clone)]
+ pub(crate) struct ContextManager {
+@@ -713,9 +804,9 @@
+         input_modalities: &[InputModality],
+         image_store: &dyn AttachmentStore,
+     ) -> Vec<ResponseItem> {
+-        self.for_prompt_annotated(input_modalities, image_store)
+-            .await
+-            .into_iter()
++        let mut items = self.for_prompt_annotated(input_modalities, image_store).await;
++        project_managed_developer_configuration(&mut items);
++        items.into_iter()
+             .map(ResponseItemEnvelope::into_item)
+             .collect()
+     }

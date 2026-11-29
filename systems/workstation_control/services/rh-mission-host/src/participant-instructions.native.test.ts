@@ -904,6 +904,7 @@ test('first native requests after held recovery carry complete current Role1 ins
   let rootId = ''
   let childId = ''
   let currentPolicyText = ''
+  let currentDeveloperInstructions = ''
   const revisedMission = { handle: 'mission:fixture@2', purpose: { objective: 'Preserve usable scientific understanding.',
     proof_standard: 'A rigorous computation may supply an independently checkable counterexample.',
     non_goals: ['Treating a finite positive prefix as a universal proof.'],
@@ -911,6 +912,7 @@ test('first native requests after held recovery carry complete current Role1 ins
   const calls: FamilyProviderCall[] = []
   const counts = new Map<string, number>()
   const firstUpdated = new Set<string>()
+  const originalPolicyIds = new Set<string>()
   const sockets = new Set<Duplex>()
   const histories = new Map<string, ManagedParticipantItemPage['data']>()
   const originalRollouts = new Map<string, Buffer>()
@@ -1006,6 +1008,10 @@ test('first native requests after held recovery carry complete current Role1 ins
     }, { ...runtimeSelection, expectedModel: seedRuntime.model }, originalAssignment)
     const originalRequestBytes = JSON.stringify(originalRequest)
     const originalDeveloperInstructions = resolveGoalEpochInstructions(originalRequest, [releaseA]).developerInstructions
+    const operations = new ParticipantOperationCustody(path.join(root, 'policy-operations'))
+    const originalPolicy = { ...runtimeSelection, expectedModel: seedRuntime.model, assignmentInstructions: originalAssignment,
+      policyRevision: 'fixture-mission@1:unchanged-mission-selection', allowInternalHelpers: true,
+      developerInstructions: originalDeveloperInstructions } as const
     server = http.createServer((request, response) => {
       void (async () => {
         assert.equal(request.method, 'POST')
@@ -1036,7 +1042,16 @@ test('first native requests after held recovery carry complete current Role1 ins
         if (phase === 'seed_original_family') {
           const developerText = body.input.filter((item: Record<string, any>) => item.type === 'message' && item.role === 'developer')
             .map((item: Record<string, any>) => item.content.map((part: Record<string, any>) => part.text ?? '').join('\n')).join('\n')
-          assert.ok(developerText.includes(originalDeveloperInstructions), 'original family did not receive the complete original instruction hierarchy')
+          assert.equal(developerText.split(originalDeveloperInstructions).length - 1, 1,
+            'first root and fork-none requests must each contain one complete copy of the configured instructions')
+          if (threadId === rootId && seedRuntime === selectedRuntime) {
+            assert.ok(developerText.includes(originalPolicy.policyRevision), 'fresh root must also receive the checked runtime policy')
+            const seedPolicy = body.input.filter((item: Record<string, any>) => item.type === 'message' && item.role === 'developer'
+              && item.content.some((part: Record<string, any>) => part.text?.startsWith('<rh_current_runtime_policy>')))
+            assert.equal(seedPolicy.length, 1)
+            assert.equal(typeof seedPolicy[0].id, 'string')
+            originalPolicyIds.add(seedPolicy[0].id)
+          }
           if (threadId === rootId) {
             assert.ok(sequence <= 2)
             if (sequence === 1) answerFamily(call, familyTool(call, 'spawn_agent', {
@@ -1059,15 +1074,24 @@ test('first native requests after held recovery carry complete current Role1 ins
           .map((item: Record<string, any>) => item.content.map((part: Record<string, any>) => part.text ?? '').join('\n'))
         assert.ok(developerMessages.some((text: string) => text.includes(currentModelBase)),
           'retained request omitted the complete selected catalog model instructions at developer authority')
-        assert.equal(developerMessages.filter((text: string) => text === currentPolicyText).length, 1,
-          'first retained request must carry the complete exact current policy once at developer authority')
+        assert.equal(developerMessages.join('\n').split(currentDeveloperInstructions).length - 1, 1,
+          'first recovered root/helper request must contain one full copy of the exact changed configuration')
+        const equivalentPolicy = currentPolicyText.replace(currentDeveloperInstructions,
+          'Use the identical developer instructions already supplied above.')
+        // The previous receipt remains in history. If only the role body changed,
+        // a reference to the former body can share the same surrounding text.
+        const policyMessages = body.input.filter((item: Record<string, any>) => item.type === 'message' && item.role === 'developer'
+          && !originalPolicyIds.has(item.id) && item.content.some((part: Record<string, any>) =>
+            part.text === currentPolicyText || part.text === equivalentPolicy))
+        assert.equal(policyMessages.length, 1, 'first retained request must carry one new current policy at developer authority')
         const purposeBody = JSON.stringify({ mission: revisedMission.handle, purpose: revisedMission.purpose })
         const purposeInputs = body.input.filter((item: Record<string, any>) => item.type === 'message' &&
           item.content.some((part: Record<string, any>) => part.text?.includes(purposeBody)))
         assert.deepEqual(purposeInputs.map((item: Record<string, any>) => item.role), threadId === rootId ? ['user'] : [],
           'changed Mission purpose must reach only the original executive, once as owner data')
-        const policyIndex = developerMessages.indexOf(currentPolicyText)
-        assert.equal(developerMessages.slice(policyIndex + 1).some((text: string) => text.startsWith('<rh_current_runtime_policy>')), false)
+        const policyIndex = body.input.indexOf(policyMessages[0])
+        assert.equal(body.input.slice(policyIndex + 1).some((item: Record<string, any>) => item.type === 'message' && item.role === 'developer'
+          && item.content.some((part: Record<string, any>) => part.text?.startsWith('<rh_current_runtime_policy>'))), false)
         const retainedSeed = threadId === rootId ? rootContext : childAssignment
         assert.equal(JSON.stringify(body).split(retainedSeed).length - 1, 1, 'original scientific context was lost or replayed')
         firstUpdated.add(threadId as string)
@@ -1117,6 +1141,13 @@ test('first native requests after held recovery carry complete current Role1 ins
             assert.deepEqual(state.internalHelpers?.map(member => member.threadId), [childId])
             for (const [threadId, proof] of closedProofs) boundary!.restoreClosedManagedCustody(threadId, [proof], proof.custodyId)
           }
+        }
+      },
+      onManagedParticipantBeforeRelease: async ({ threadId }) => {
+        if (phase === 'seed_original_family' && seedRuntime === selectedRuntime) {
+          await deliverParticipantRuntimePolicy({ boundary: boundary!, operations,
+            binding: { participantId: 'fixture-role1', executionId: originalRequest.executionId, nativeThreadId: threadId },
+            policy: originalPolicy })
         }
       },
       onExecutionObservation: event => { if (event.source_method === 'core/native_process/close') physicallyClosed++ },
@@ -1170,13 +1201,13 @@ test('first native requests after held recovery carry complete current Role1 ins
     const policy = { ...runtimeSelection, assignmentInstructions: revisedAssignment,
       policyRevision: seedRuntime === selectedRuntime ? 'fixture-mission@1:unchanged-mission-selection' : 'fixture-mission@2:updated-mission-selection', allowInternalHelpers: true,
       developerInstructions: rendered.developerInstructions } as const
+    currentDeveloperInstructions = rendered.developerInstructions
     currentPolicyText = participantRuntimePolicyText(policy)
     assert.ok(currentPolicyText.includes(rendered.developerInstructions))
     assert.equal(currentPolicyText.split(participantRuntimeHelperAuthorityText(true)).length - 1, 1)
     assert.equal(currentPolicyText.split('<rh_current_assignment>').length - 1, 1)
     assert.ok(currentPolicyText.includes(JSON.stringify({ instructions: revisedAssignment })))
     assert.ok(!currentPolicyText.includes(originalAssignment))
-    const operations = new ParticipantOperationCustody(path.join(root, 'policy-operations'))
     const requestsBeforeRecovery = calls.length
     boundary = make(releaseB, selectedRuntime)
     const recovered = await boundary.recoverManagedParticipant(rootId, effective, t.signal)
@@ -1220,7 +1251,8 @@ test('first native requests after held recovery carry complete current Role1 ins
     passed = true
     t.diagnostic(JSON.stringify({ scope: 'Credentialless scripted native first-request instruction delivery; no model understanding or production claim.',
       original_model: seedRuntime.model, original_native: seedRuntime.version, recovered_model: MODEL, recovered_native: CLI_VERSION,
-      retained_root_and_organic_helper: true, exact_current_full_developer_instructions: true, original_history_preserved: true,
+      retained_root_and_organic_helper: true, current_instructions_once_per_request: true, fresh_held_root_checked: seedRuntime === selectedRuntime,
+      original_history_preserved: true,
       public_reasoning_summary_on_both_recovered_requests: 'auto',
       changed_purpose_once_at_owner_data_authority_on_executive: true,
       original_model_base_sha256: createHash('sha256').update(originalModelBase).digest('hex'),

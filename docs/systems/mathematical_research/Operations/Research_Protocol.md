@@ -632,6 +632,15 @@ value. The reviewer reconstructs that argument and checks its hypotheses.
 A distinct admitter evaluates the claim and the exact review. An authorized
 publication takes effect at its Store cut while unrelated investigations proceed.
 
+An independent check can survive a correction to another part of the
+argument, including one that led to rejection of the earlier submission.
+The [reviewer and admitter](../Instructions/Restricted_Review.md#reusing-a-checked-step-in-intermediate-admission)
+may reuse a particular derivation or computational certificate after comparing
+what it established, its exact inputs and hypotheses, and its use in the
+revised argument. Record the grounds for that reuse and examine the changed
+inferences and any remaining objections. Each officer retains responsibility
+for the current claim and discretion to replay or challenge an earlier check.
+
 Read an intermediate claim at the cut needed for the question. When using it
 in a new argument, inspect the current claim and pin the exact premises on
 which the inference depends. When reconstructing an earlier result, retain

@@ -1510,10 +1510,10 @@ index 0000000000000000000000000000000000000000..106fdce07abc53a53aa24ebb91489f19
 +}
 diff --git a/codex-rs/core/src/managed_participant.rs b/codex-rs/core/src/managed_participant.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..1e83425523686e1b7e0989738b87b4ad41e7c6ad
+index 0000000000000000000000000000000000000000..deecbf7a2a61a28a56308dbbc510101fa8644c0d
 --- /dev/null
 +++ b/codex-rs/core/src/managed_participant.rs
-@@ -0,0 +1,1966 @@
+@@ -0,0 +1,1979 @@
 +//! Opt-in, process-local admission control for a Host-managed participant.
 +//!
 +//! Holding admission does not cancel an active response, tool, or process. The
@@ -2411,7 +2411,7 @@ index 0000000000000000000000000000000000000000..1e83425523686e1b7e0989738b87b4ad
 +            unsupported_reason: state.unsupported_reason.clone(),
 +        };
 +        drop(family);
-+        if action == "release" {
++        if matches!(action, "hold" | "release") {
 +            self.inner.changed.notify_waiters();
 +        }
 +        Ok(snapshot)
@@ -2426,6 +2426,19 @@ index 0000000000000000000000000000000000000000..1e83425523686e1b7e0989738b87b4ad
 +            .state
 +            .execution_id
 +            .is_some()
++    }
++
++    /// Let an active observation yield its original cell when the family is held.
++    pub(crate) async fn wait_for_hold(&self) {
++        loop {
++            let changed = self.inner.changed.notified();
++            tokio::pin!(changed);
++            changed.as_mut().enable();
++            if self.ensure_unheld().is_err() {
++                return;
++            }
++            changed.await;
++        }
 +    }
 +
 +    /// A capability violation holds future admission without cancelling
@@ -3862,22 +3875,150 @@ index 756c8057d88d5f8bcd91d9cd02be07612c283bfa..7707016477e00d4d316168455ca4fd9d
          matches!(payload, ToolPayload::Custom { .. })
      }
 diff --git a/codex-rs/core/src/tools/code_mode/wait_handler.rs b/codex-rs/core/src/tools/code_mode/wait_handler.rs
-index 1d3bc5643fda40e07863269b32c6654def871609..7fdff00b5d44cc1a070ce9bd80ea8d36f0c61849 100644
+index 1d3bc5643fda40e07863269b32c6654def871609..4ab2e528f15b15da17f370e326537a4a2b4fc4f2 100644
 --- a/codex-rs/core/src/tools/code_mode/wait_handler.rs
 +++ b/codex-rs/core/src/tools/code_mode/wait_handler.rs
-@@ -182,6 +182,9 @@ impl CodeModeWaitHandler {
-                                 runtime_cell_id.as_str(),
+@@ -10,9 +10,12 @@
+ use crate::tools::registry::PreToolUsePayload;
+ use crate::tools::registry::ToolExecutor;
+ use codex_code_mode::RuntimeResponse;
++use codex_code_mode::WaitOutcome;
++use codex_code_mode::WaitRequest;
+ use codex_extension_api::CodeModeCellTiming;
+ use codex_tools::ToolName;
+ use codex_tools::ToolSpec;
++use tokio_util::sync::CancellationToken;
+
+ use super::DEFAULT_WAIT_YIELD_TIME_MS;
+ use super::ExecContext;
+@@ -29,16 +32,54 @@
+ #[derive(Debug, Deserialize)]
+ struct ExecWaitArgs {
+     cell_id: String,
+-    #[serde(default = "default_wait_yield_time_ms")]
+-    yield_time_ms: u64,
++    yield_time_ms: Option<u64>,
+     #[serde(default)]
+     max_tokens: Option<usize>,
+     #[serde(default)]
+     terminate: bool,
+ }
+
+-fn default_wait_yield_time_ms() -> u64 {
+-    DEFAULT_WAIT_YIELD_TIME_MS
++// A bounded observation belongs to the Code Mode transport. An empty timer result
++// can renew that observation without asking the model to issue the same wait.
++async fn wait_for_managed_cell(
++    exec: &ExecContext,
++    request: WaitRequest,
++    step_preempt: Option<&CancellationToken>,
++) -> Result<WaitOutcome, String> {
++    let wake = step_preempt
++        .map(CancellationToken::child_token)
++        .unwrap_or_default();
++    let (activity, pending) =
++        crate::thread_input::subscribe_input_activity(&exec.session, &exec.turn.sub_id).await;
++    let observe = async {
++        loop {
++            let result = exec
++                .session
++                .services
++                .code_mode_service
++                .wait(request.clone(), Some(wake.clone()))
++                .await?;
++            if wake.is_cancelled()
++                || !matches!(&result, WaitOutcome::LiveCell(RuntimeResponse::Yielded {
++                    content_items, ..
++                }) if content_items.is_empty())
++            {
++                return Ok(result);
++            }
++        }
++    };
++    tokio::pin!(observe);
++    tokio::select! {
++        result = &mut observe => return result,
++        _ = crate::thread_input::wait_for_activity(activity, pending) => {}
++        _ = exec.session.managed_participant.wait_for_hold() => {}
++        _ = crate::managed_input::wait_for_active_author_notice(&exec.turn),
++            if !exec.session.managed_participant.is_root_member() => {}
++    }
++    // Yield the observation through the original transport; dropping the
++    // observer here could lose a concurrently arriving result or its custody.
++    wake.cancel();
++    observe.await
+ }
+
+ fn parse_arguments<T>(arguments: &str) -> Result<T, FunctionCallError>
+@@ -126,6 +167,9 @@
+                 let started_at = std::time::Instant::now();
+                 telemetry.cell_id = Some(args.cell_id.clone());
+                 let cell_id = codex_code_mode::CellId::new(args.cell_id);
++                let wait_for_event = !args.terminate
++                    && args.yield_time_ms.is_none()
++                    && exec.session.managed_participant.is_bound();
+                 let wait_response = if args.terminate {
+                     exec.session
+                         .services
+@@ -136,18 +180,20 @@
+                         })
+                         .await
+                 } else {
+-                    exec.session
+-                        .services
+-                        .code_mode_service
+-                        .wait(
+-                            codex_code_mode::WaitRequest {
+-                                cell_id: cell_id.clone(),
+-                                yield_time_ms: args.yield_time_ms,
+-                                max_output_tokens: args.max_tokens,
+-                            },
+-                            step_context.preempt.clone(),
+-                        )
+-                        .await
++                    let request = WaitRequest {
++                        cell_id: cell_id.clone(),
++                        yield_time_ms: args.yield_time_ms.unwrap_or(DEFAULT_WAIT_YIELD_TIME_MS),
++                        max_output_tokens: args.max_tokens,
++                    };
++                    if wait_for_event {
++                        wait_for_managed_cell(&exec, request, step_context.preempt.as_ref()).await
++                    } else {
++                        exec.session
++                            .services
++                            .code_mode_service
++                            .wait(request, step_context.preempt.clone())
++                            .await
++                    }
+                 }
+                 .map_err(|error| {
+                     telemetry.finish(/*success*/ false);
+@@ -183,6 +229,9 @@
                              )
                              .record_ended(response);
-+                        exec.session
+                         exec.session
 +                            .managed_participant
 +                            .finish_code_mode_execution(runtime_cell_id.as_str());
-                         exec.session
++                        exec.session
                              .services
                              .code_mode_service
-@@ -230,6 +233,21 @@ impl CodeModeWaitHandler {
+                             .finish_cell_dispatch(runtime_cell_id);
+@@ -203,9 +252,10 @@
+                 if let Some(code_mode_host_duration) = wait_response.code_mode_host_duration() {
+                     telemetry.record_code_mode_host_duration(code_mode_host_duration);
+                 }
++                let event_wait_time = wait_for_event.then(|| started_at.elapsed());
+                 exec.session.services.elicitations.wait_until_clear().await;
+-                let wall_time = wait_response
+-                    .code_mode_host_duration()
++                let wall_time = event_wait_time
++                    .or_else(|| wait_response.code_mode_host_duration())
+                     .unwrap_or_else(|| started_at.elapsed());
+                 Ok(boxed_tool_output(handle_runtime_response(
+                     &step_context.settings.model_info,
+@@ -230,6 +280,21 @@
  }
- 
+
  impl CoreToolRuntime for CodeModeWaitHandler {
 +    fn managed_tool_details(
 +        &self,
@@ -5934,3 +6075,38 @@ diff --git a/codex-rs/response-debug-context/src/lib.rs b/codex-rs/response-debu
          ApiError::ContentFilter => {
              "Incomplete response returned, reason: content_filter".to_string()
          }
+diff --git a/codex-rs/core/src/tools/code_mode/wait_spec.rs b/codex-rs/core/src/tools/code_mode/wait_spec.rs
+index b1ec01f1779e4fbe65a34bbb578216b3ce47c01a..60d769f547ac57d62f7da34b68106fc63fc38a9f 100644
+--- a/codex-rs/core/src/tools/code_mode/wait_spec.rs
++++ b/codex-rs/core/src/tools/code_mode/wait_spec.rs
+@@ -15,7 +15,7 @@
+         (
+             "yield_time_ms".to_string(),
+             JsonSchema::number(Some(
+-                "Wait before yielding more output. Defaults to 10000 ms.".to_string(),
++                "Set a timed yield to do other work. Omit to wait for an event in a managed Mission, or for 10000 ms otherwise.".to_string(),
+             )),
+         ),
+         (
+@@ -111,7 +111,7 @@
+                         (
+                             "yield_time_ms".to_string(),
+                             JsonSchema::number(Some(
+-                                "Wait before yielding more output. Defaults to 10000 ms."
++                                "Set a timed yield to do other work. Omit to wait for an event in a managed Mission, or for 10000 ms otherwise."
+                                     .to_string(),
+                             )),
+                         ),
+diff --git a/codex-rs/code-mode-protocol/src/description.rs b/codex-rs/code-mode-protocol/src/description.rs
+index 4e485889c0f6dd4252c2e1c2f4d57031aa8ec0f5..2821bfddad37be923c21cdd792d0aaed1e01f2ce 100644
+--- a/codex-rs/code-mode-protocol/src/description.rs
++++ b/codex-rs/code-mode-protocol/src/description.rs
+@@ -48,7 +48,7 @@
+ - `yield_control()`: yields the accumulated output to the model immediately while the script keeps running."#;
+ const WAIT_DESCRIPTION_TEMPLATE: &str = r#"- Use `wait` only after `exec` returns `Script running with cell ID ...`.
+ - `cell_id` identifies the running `exec` cell to resume.
+-- `yield_time_ms` controls how long to wait for more output before yielding again. Defaults to 10000 ms.
++- `yield_time_ms` sets a timed yield when you have other useful work. In a managed Mission, omit it to wait for output, completion, failure, or new input. Other sessions default to 10000 ms.
+ - `max_tokens` limits how much new output this wait call returns. Defaults to 10000 tokens.
+ - `terminate: true` stops the running cell; false or omitted waits for output.
+ - `wait` returns only the new output since the last yield, or the final completion or termination result for that cell.
