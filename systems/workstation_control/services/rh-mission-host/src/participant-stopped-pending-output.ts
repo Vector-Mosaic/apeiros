@@ -101,6 +101,7 @@ export function verifyPendingOutputTail(cell: PendingOutputCell, execution: Part
   const raw = gunzipSync(Buffer.from(encoded,'base64'),{maxOutputLength:tail.end_byte-tail.start_byte})
   requireFact(raw.length === tail.end_byte-tail.start_byte && digest(raw) === tail.sha256 && raw.at(-1) === 10,'tail_digest_changed')
   const utf8 = new TextDecoder('utf-8',{fatal:true}), waits = new Map<string,{turn:unknown; response?:string}>()
+  const outputIds = new Set<string>()
   let opened = false, yieldedOnce = false
   for (let start=0;start<raw.length;) {
     const end = raw.indexOf(10,start)+1
@@ -109,7 +110,12 @@ export function verifyPendingOutputTail(cell: PendingOutputCell, execution: Part
     if (event.type === 'response_item') {
       const turn = (v.internal_chat_message_metadata_passthrough as JsonObject | undefined)?.turn_id
       const at = start + tail.start_byte, ident = v.call_id
-      if (ident === cell.call_id) {
+      if (ident === cell.call_id && v.type === 'custom_tool_call_output' && v.name === 'exec') {
+        // Code Mode injects notify(text) as a named output. Its primary tool result is unnamed.
+        requireFact(opened && turn === cell.turn_id && validText(v.id) && !outputIds.has(v.id)
+          && typeof v.output === 'string' && v.output.trim().length > 0, 'notification_invalid')
+        outputIds.add(v.id)
+      } else if (ident === cell.call_id) {
         const origin = v.type === 'custom_tool_call', ref = origin ? call : yielded
         requireFact(at === ref.start_byte && end + tail.start_byte === ref.end_byte && digest(line) === ref.sha256
           && turn === cell.turn_id, 'original_changed')
@@ -117,7 +123,9 @@ export function verifyPendingOutputTail(cell: PendingOutputCell, execution: Part
           requireFact(!opened && !yieldedOnce && v.name === 'exec' && typeof v.input === 'string' && v.input.length,'call_changed')
           opened = true
         } else {
-          requireFact(opened && !yieldedOnce && v.type === 'custom_tool_call_output' && yieldedCell(v.output) === cell.cell_id,'yield_changed')
+          requireFact(opened && !yieldedOnce && v.type === 'custom_tool_call_output' && v.name == null
+            && yieldedCell(v.output) === cell.cell_id && (v.id == null || (validText(v.id) && !outputIds.has(v.id))), 'yield_changed')
+          if (typeof v.id === 'string') outputIds.add(v.id)
           yieldedOnce = true
         }
       } else if (v.type === 'custom_tool_call_output' && yieldedCell(v.output) === cell.cell_id) {
