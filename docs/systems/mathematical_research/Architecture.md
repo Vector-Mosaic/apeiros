@@ -1497,8 +1497,9 @@ become canonical merely because it is archived.
 
 ### Canonical promotion, disagreement, and correction
 
-Only a final admission decision may authorize an exact, atomic, independently
-reviewed, evidence-traceable canonical transition. A conflict with an admitted
+The applicable Admission authority authorizes one exact, atomic, independently
+reviewed, evidence-traceable canonical transition. A terminal verdict requires
+a separate final Admission Decision. A conflict with an admitted
 claim freezes affected propagation and receives priority audit. Majority vote
 and silent deletion are forbidden. Corrections, narrowing, demotion,
 supersession, or refutation preserve the prior record. Automation may validate
@@ -1516,12 +1517,16 @@ Candidate and A1 process, even when expressed through an equivalent criterion.
 
 Role1 opens a case on the exact attributed Candidate, the proposed claim, its
 current predecessor and the particular mathematical premises used. A reviewer
-independent of its authors examines the argument. A separately authorized
-admitter decides whether that exact change is warranted. The Store validates
-the identities, current grants and premise versions when it commits an
-authorized publication. Readers can recover the decision, the prior claim and
-the exact mathematics available at an earlier cut. Two decisions about the
-same predecessor cannot both replace it.
+independent of its authors examines the argument. In BSD, that review can
+authorize ordinary publication. Role1 or the reviewer can reserve a pivotal
+case for a separate admitter by identifying the mathematical issue before
+publication. For example, a correction might invalidate a premise shared by
+several ongoing investigations. The second judgment then considers the named
+issue and the exact claim. RH intermediate cases require a separate admitter.
+A material objection blocks publication. The Store checks authority, current
+premises and the predecessor in the publishing transaction. Readers can recover
+the exact review, qualifications, any separate decision and the mathematics
+available at an earlier cut. Only one successor can replace a given predecessor.
 
 [Private operational or separate-project material omitted.]
 

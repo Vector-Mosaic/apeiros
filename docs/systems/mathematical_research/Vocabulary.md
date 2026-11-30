@@ -270,19 +270,21 @@ Protocol](Operations/Research_Protocol.md) own the executive practice.
 **Purpose.** Provide the sole membrane through which reviewed research may
 authorize a change to canonical mathematics.
 
-**Definition and scope.** Admission is the ordered system process:
-`exact frozen Candidate and actually relied mathematical basis -> role-separated
-independent review -> author-disjoint Admission Decision -> exact atomic
-canonical commit -> Strategy reaction`. An **Admission Case** binds one exact
+**Definition and scope.** Admission freezes the Candidate and the mathematical
+basis on which it relies, obtains independent mathematical judgment, and
+can authorize an exact atomic canonical change to which Strategy may react.
+An **Admission Case** binds one exact
 Candidate identity, revision, and digest to only the transitive owner revisions
 on which that claim actually relies. Additional related workspace material does
 not enlarge the case or create a readiness obligation. Review preserves its
 exact findings, objections, non-inferences, cited basis, and reviewer identity.
-An **Admission Decision** is the independently grounded final disposition that
-may authorize the exact canonical delta. These records are proof-neutral
-decision inputs rather than a second canonical verdict store. A Candidate
-author cannot admit that Candidate, and the independent reviewer cannot admit
-the same Candidate it reviewed.
+An ordinary intermediate BSD claim can be published on the favorable Review
+of a participant independent of its authors. Role1 or that reviewer can
+request a separate judgment on a specific pivotal issue. An **Admission
+Decision** is the distinct admitter's disposition when a second judgment is
+required, including every complete-target Admission. The admitter is
+independent of both the authors and the reviewer. The Store retains the
+exact basis of each publication.
 
 An objection to a complete-target Case can itself be mistaken. A corrected
 Review preserves the original objection, the independently established resolution
@@ -290,7 +292,7 @@ for the unchanged Case, and its exact sources. The admitter remains separate
 from everyone who authored either Review.
 
 **Truth and non-claim boundary.** Only the final independently grounded
-Admission Decision may authorize canonical change, and the canonical
+Admission Decision may authorize a complete-target verdict, and the canonical
 transaction must still succeed. Case preparation, simulation, shadow replay,
 review evidence, worker votes, Mission authorization, green tests, qualification,
 or post-commit rebind cannot decide mathematical truth. A rejected case changes
@@ -315,7 +317,7 @@ output Evidence, or output closure appears only when the underlying
 mathematics or custody actually requires it; none is mandatory Admission
 ancestry. Repository source implements the separate role-scoped Admission plane
 and exclusive atomic canonical writer.
-That writer remains a mechanical consumer of one exact persisted authorizing
+The terminal writer remains a mechanical consumer of one exact persisted authorizing
 Decision; Mission, Strategy, Candidate, review, checkpoint, and operator
 confidence cannot substitute for that Decision or decide mathematical truth.
 
@@ -335,9 +337,9 @@ actual participant, execution, assignment revision, exact Case and Context.
 The formal interface provides its target packet and captures its submission.
 Every role also has full shared research reads. The packet fixes the reviewed
 claim while allowing the reviewer to consult additional sources.
-For an intermediate claim, publication can accompany its independently
-authorized Decision in one Store transaction. The published claim has its
-own identity and version. The Case, Review and Decision remain inspectable
+For an intermediate claim, publication accompanies its authorizing Review or
+Decision in one Store transaction. The published claim has its own identity
+and version. The Case, Review and any separate Decision remain inspectable
 as the basis for that publication. For a complete-target claim, the
 controller-owned canonical writer can apply only the exact symmetric
 `proved` or `disproved` project delta authorized by a persisted Decision, after

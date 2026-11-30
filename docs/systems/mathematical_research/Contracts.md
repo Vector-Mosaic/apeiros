@@ -299,14 +299,23 @@ The live intermediate claim interface adds effective versions to this
 release-bound state. Role1 selects an exact non-complete-target Candidate
 and a scoped claim identity. A new claim requires absence of a predecessor.
 A correction names the exact prior version. The case also binds its
-dependencies and the reason for the change. An independent reviewer and a
-separate admitter use their assigned personal grants. On authorization,
-the Store commits the Decision and exact publication together after
-checking the current predecessor and premises. A rejection changes no claim.
-While a Case awaits its Decision, an independent reviewer can answer an
+dependencies and the reason for the change. Each officer uses a personal
+grant. In BSD the Store publishes an ordinary claim in the transaction that
+accepts its favorable independent Review, including its reasoning and
+qualifications. Role1 can request a second judgment when opening the Case
+or while it is still open, and the reviewer can request one with the Review.
+The request names a specific mathematical issue. In these cases and in RH,
+publication accompanies the separate admitter's authorizing Decision. Both
+paths check the current predecessor and premises. A material objection or a
+rejection leaves the published claim intact.
+Historical publications keep their original authority. A BSD case opened
+before this rule takes effect uses the new rule on its first Review. A Review
+already submitted under the two-officer rule retains its requirement for a
+separate Decision, including if that Review is subsequently corrected.
+On a Case still open to correction, an independent reviewer can answer an
 earlier material objection on the frozen argument, citing the exact sources
 for each resolution. A researcher can link a repaired Candidate to its
-predecessor with `repair_of`, identify the earlier Decision in the mathematical
+predecessor with `repair_of`, identify the earlier Review or Decision in the mathematical
 account, and seek a new Case. Its supporting sources establish the repair.
 The complete-target process below retains A1 and the inactive project writer.
 Each Mission protects its own target identity from intermediate publication.

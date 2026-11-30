@@ -51,7 +51,8 @@ class IntermediateComponentReuseTests(unittest.TestCase):
                      "materiality_basis": "The domain includes zero."}
         prior = self.interface.execute_participant_formal({"mode": "submit", "disposition": "material_objection",
             "review_finding": negative_branch + " At x = 0 the proposed strict inequality fails.",
-            "cited_basis": [candidate_ref], "objections": [objection]},
+            "cited_basis": [candidate_ref], "objections": [objection],
+            "second_judgment_reason": "Check whether the zero counterexample defeats the full statement."},
             grant=grant, binding=reviewer, operation_id="old-square-review")
         admitter, grant = assign(target, "admitter", "original-square-admitter")
         self.interface.execute_participant_formal({"mode": "submit", "disposition": "reject",
@@ -70,7 +71,8 @@ class IntermediateComponentReuseTests(unittest.TestCase):
         self.assertIn(negative_branch, self.read_item(handle, binding=reviewer)["subject"]["review_finding"])
         finding = {"mode": "submit", "disposition": "no_material_objection",
             "review_finding": "The cited calculation covers the same negative reals. Positive times positive "
-                              "covers the other branch. The corrected domain now excludes zero.", "cited_basis": [source]}
+                              "covers the other branch. The corrected domain now excludes zero.", "cited_basis": [source],
+            "second_judgment_reason": "Check that the negative branch and the positive branch exhaust the new domain."}
         with self.assertRaises(MissionInterfaceError) as stale:
             self.interface.execute_participant_formal({**finding, "cited_basis": [{**source, "payload_sha256": "f" * 64}]},
                 grant=grant, binding=reviewer, operation_id="wrong-old-check")

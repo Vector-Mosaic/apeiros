@@ -1213,7 +1213,19 @@ test('Role1 receives exact launch-pending and signed Decision grant refusals whi
   assert.equal(attempts, 2)
   const own = await call('own-pending', 'rh_mission_formal_grant', { ...args, participant_id: 'participant-root' })
   assert.equal(own.body.status, 'not_confirmed')
+  const reviewHandle = 'evidence:evidence:intermediate-admission-review:' + 'b'.repeat(64) + '@1'
+  const noAdmitter = { code: 'participant_formal_second_judgment_unneeded', outcome: 'grant_not_issued' }
+  for (const review_handle of [undefined, reviewHandle]) {
+    failure = new MissionBridgeError('private diagnostic', 1, [{ ...noAdmitter, review_handle }], null, undefined, command)
+    const id = review_handle ? 'published' : 'not-escalated'
+    const result = await call(id)
+    assert.equal(result.body.status, 'rejected')
+    assert.deepEqual(result.body.error, noAdmitter)
+    assert.deepEqual(result.body.review_read?.arguments.selection.ids, review_handle ? [review_handle] : undefined)
+    assert.deepEqual(await call(id), result)
+  }
   for (const [name, error] of [
+    ['malformed-review-handle', new MissionBridgeError('private', 1, [{ ...noAdmitter, review_handle: handle }], null, undefined, command)],
     ['interrupted-before-binding', new MissionBridgeError('private', 1, [pendingIssue], 'SIGTERM', undefined, command)],
     ['incomplete-pending', new MissionBridgeError('private', 1, [{ code: pendingIssue.code }], null, undefined, command)],
     ['generic', new MissionBridgeError('private', 2, [{ code: 'invalid_invocation' }], null, undefined, command)],
@@ -2787,7 +2799,10 @@ test('retained Role1 opens an intermediate Case through the same formal owner wi
   const legacy = { type: 'object', properties: { candidate_ref: { type: 'object' } },
     required: ['candidate_ref'], additionalProperties: false }
   h.config.admissionCaseInputSchema = legacy
-  h.config.participantAdmissionCaseInputSchema = { ...legacy, properties: { ...legacy.properties, intermediate: { type: 'object' } } }
+  h.config.participantAdmissionCaseInputSchema = { oneOf: [
+    { ...legacy, properties: { ...legacy.properties, intermediate: { type: 'object' } } },
+    { ...legacy, properties: { case_ref: { type: 'object' }, second_judgment_reason: { type: 'string' } }, required: ['case_ref', 'second_judgment_reason'] },
+  ] }
   await h.store.update(state => {
     const record = state.executions.root!
     record.request = { ...record.request, dynamicTools: [{ name: 'rh_mission_admission_open', type: 'function',
@@ -2831,6 +2846,69 @@ test('retained Role1 opens an intermediate Case through the same formal owner wi
   } finally { controller.abort(); await running; await host.close() }
 })
 
+test('retained BSD Role1 and reviewer can send an exact pivotal request through their own formal tools', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  h.config.projectId = 'project.birch_swinnerton_dyer'
+  const oldOpen = { type: 'object', properties: { candidate_ref: {}, intermediate: {} }, required: ['candidate_ref'] }
+  const escalation = { type: 'object', properties: { case_ref: {}, second_judgment_reason: {} }, required: ['case_ref', 'second_judgment_reason'] }
+  h.config.participantAdmissionCaseInputSchema = { oneOf: [oldOpen, escalation] }
+  const oldReview = { properties: { mode: { const: 'submit' }, review_finding: {} }, required: ['mode', 'review_finding'] }
+  const currentReview = { ...oldReview, properties: { ...oldReview.properties, second_judgment_reason: { type: 'string' } } }
+  h.config.admissionRequestSchema = { oneOf: [currentReview] }
+  await h.add('root', 'mission.role1', 'role1')
+  await h.add('review', 'mission.role1', 'admission_reviewer', 'assignment.review')
+  await h.store.update(state => {
+    const root = state.executions.root!
+    const review = state.executions.review!
+    root.request = { ...root.request, dynamicTools: [{ type: 'function', name: 'rh_mission_admission_open', description: '', inputSchema: oldOpen }] }
+    review.request = { ...review.request, dynamicTools: [{ type: 'function', name: 'rh_mission_admission', description: '', inputSchema: { oneOf: [oldReview] } }] }
+  })
+  const seen: Array<Parameters<ParticipantToolOwners['formal']>> = []
+  const host = h.createHost(undefined, async (...args) => {
+    seen.push(args)
+    return { canonical_effect: 'none', operation_id: args[4] }
+  })
+  const owner = host as unknown as { tool(id: string, call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult> }
+  async function call(id: string, callId: string, operation: string, input: JsonObject) {
+    const threadId = 'thread-' + id
+    const context = { signal: AbortSignal.timeout(5000), rootThreadId: threadId, callerThreadId: threadId, parentThreadId: null,
+      depth: 0, turnId: 'turn', status: 'root', grantId: null, assignmentId: null, executionId: id, mode: 'goal' } as GoalEpochOperationContext
+    const result = await owner.tool(id, { threadId, turnId: 'turn', callId, namespace: null,
+      tool: 'rh_mission_organization', arguments: { operation, input } }, context)
+    return JSON.parse(result.contentItems[0]!.text)
+  }
+  const role1Op = 'open_intermediate_admission_case', reviewOp = 'submit_intermediate_review'
+  const issue = 'Determine whether the exact normalization remains valid after taking the quotient.'
+  const openInput = { case_ref: { id: 'evidence:intermediate-admission-case:' + 'a'.repeat(64), revision: 1, payload_sha256: 'b'.repeat(64) }, second_judgment_reason: issue }
+  const reviewInput = { mode: 'submit', disposition: 'no_material_objection', review_finding: 'The exact lemma follows under its hypotheses.', second_judgment_reason: issue }
+  assert.deepEqual((await call('root', 'usage', 'usage', { for_operation: role1Op })).input_schema.oneOf[1], escalation)
+  assert.deepEqual((await call('review', 'usage', 'usage', { for_operation: reviewOp })).input_schema.required, ['mode', 'review_finding', 'second_judgment_reason'])
+  const root = await call('root', 'request', role1Op, openInput)
+  const review = await call('review', 'request', reviewOp, reviewInput)
+  assert.equal(root.canonical_effect, 'none')
+  assert.equal(review.canonical_effect, 'none')
+  assert.deepEqual(await call('review', 'request', reviewOp, reviewInput), review)
+  assert.equal((await call('review', 'wrong', role1Op, openInput)).error.code, 'mission_operation_not_allowed')
+  assert.equal((await call('root', 'wrong', reviewOp, reviewInput)).error.code, 'mission_operation_not_allowed')
+  assert.deepEqual(seen.map(([tool, input, caller, , operationId]) => [tool, input, caller.executionId, operationId]), [
+    ['rh_mission_admission_open', openInput, 'root', root.operation_id], ['rh_mission_admission', reviewInput, 'review', review.operation_id],
+  ])
+  const reviewHandle = 'evidence:evidence:intermediate-admission-review:' + 'a'.repeat(64) + '@1'
+  const originalRead = h.bridge.readOrganization.bind(h.bridge)
+  h.bridge.readOrganization = async (request, binding, signal) => {
+    if (request.mode !== 'prepare_operation') return originalRead(request, binding, signal)
+    return { mission_id: 'mission', state: 'not_prepared', operation: request.request!.operation, operation_id: request.request!.operation_id,
+      error: { code: 'participant_formal_second_judgment_unneeded', outcome: 'not_executed', review_handle: reviewHandle } }
+  }
+  const assignment = { assignment_id: 'ordinary-admitter', role: 'admitter' }
+  const declined = await call('root', 'ordinary', 'assign_work', assignment)
+  assert.deepEqual(declined.error, { code: 'participant_formal_second_judgment_unneeded', outcome: 'not_executed' })
+  assert.deepEqual(declined.review_read.arguments.selection.ids, [reviewHandle])
+  assert.deepEqual(await call('root', 'ordinary', 'assign_work', assignment), declined)
+  assert.equal(h.calls.some(entry => entry.operation === 'assign_work'), false)
+})
+
 test('intermediate Admission reports a confirmed Candidate kind refusal on the direct and retained Role1 openers', async t => {
   for (const retained of [false, true]) await t.test(retained ? 'retained organization opener' : 'native direct opener', async t => {
     const h = await harness()
@@ -2839,7 +2917,10 @@ test('intermediate Admission reports a confirmed Candidate kind refusal on the d
     await h.add('root', 'mission.role1', 'role1')
     const legacy = { type: 'object', properties: { candidate_ref: { type: 'object' } },
       required: ['candidate_ref'], additionalProperties: false }
-    const modern = { ...legacy, properties: { ...legacy.properties, intermediate: { type: 'object' } } }
+    const modern = { oneOf: [
+      { ...legacy, properties: { ...legacy.properties, intermediate: { type: 'object' } } },
+      { ...legacy, properties: { case_ref: { type: 'object' }, second_judgment_reason: { type: 'string' } }, required: ['case_ref', 'second_judgment_reason'] },
+    ] }
     await h.store.update(state => {
       const record = state.executions.root!
       record.request = { ...record.request, dynamicTools: [{ type: 'function', name: 'rh_mission_admission_open',

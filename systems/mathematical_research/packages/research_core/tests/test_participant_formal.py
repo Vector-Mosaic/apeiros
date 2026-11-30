@@ -225,9 +225,9 @@ class _FormalSources:
             raise ValueError("wrong exact Case")
         return self.case
 
-    def read_admission_case_reviews(self, case_ref):
+    def read_complete_case_judgments(self, case_ref):
         self.read_complete_claim_admission_case(case_ref)
-        return (self.review,) if self.review is not None else ()
+        return ((self.review,) if self.review is not None else ()), None
 
     def read_complete_claim_admission_review(self, reference):
         expected = AdmissionEvidenceRef(self.review.evidence.evidence_id, 1, self.review.payload_digest)
@@ -302,7 +302,8 @@ class _FormalService:
         if kind == "assignment" and identity == self.identity["assignment_id"]:
             return self.assignment
         if kind == "participant" and identity == self.identity["participant_id"]:
-            return {"document": {"execution_id": self.identity["execution_id"], "native_thread_id": self.identity["native_thread_id"]}}
+            return {"document": {"record_id": identity, "role": self.role, "status": "active",
+                                 "execution_id": self.identity["execution_id"], "native_thread_id": self.identity["native_thread_id"]}}
         raise ValueError("fixture has no such exact owner")
 
     @staticmethod

@@ -8,11 +8,13 @@ import re
 
 from . import workspace_store as ws
 from .complete_claim_admission import (
-    ADMISSION_DECISION_AUTHORIZE, ADMISSION_REVIEW_MATERIAL_OBJECTION, AdmissionEvidenceRef,
+    ADMISSION_DECISION_AUTHORIZE, ADMISSION_REVIEW_MATERIAL_OBJECTION,
+    ADMISSION_REVIEW_NO_MATERIAL_OBJECTION, AdmissionEvidenceRef,
 )
 from .intermediate_admission import (
-    IntermediateCase, IntermediateDecision, IntermediateReview, PublishedClaim,
-    intermediate_review_id, published_claim_id, published_claim_prefix,
+    IntermediateCase, IntermediateDecision, IntermediateReview, IntermediateSecondJudgmentRequest,
+    PublishedClaim, intermediate_review_id, intermediate_second_judgment_request_id,
+    published_claim_id, published_claim_prefix, requires_separate_decision,
 )
 from .owner_content_access import _index
 from .owner_content_index import inventory_directory_key
@@ -65,25 +67,32 @@ def _typed_record(connection, ref, record_type, *, metadata, origin, cas):
         raise ws.WorkspaceIntegrityError("Intermediate admission Evidence differs from its typed record") from exc
     if record.ref != ref or getattr(record, "project_id", metadata["project_id"]) != metadata["project_id"]:
         raise ws.WorkspaceIntegrityError("Intermediate admission Evidence differs from its scoped reference")
+    journal = ws._validated_commit_envelope(connection, project_id=metadata["project_id"], commit_no=origin)
+    if journal is None:
+        raise ws.WorkspaceIntegrityError("Intermediate record lacks its creating commit")
     command = {
         IntermediateCase: "commit_intermediate_case", IntermediateReview: "commit_intermediate_review",
         IntermediateDecision: "commit_intermediate_decision", PublishedClaim: "publish_intermediate_claim",
+        IntermediateSecondJudgmentRequest: "request_intermediate_second_judgment",
     }[record_type]
     if record_type is IntermediateDecision and record.disposition == ADMISSION_DECISION_AUTHORIZE:
         command = "publish_intermediate_claim"
-    journal = ws._validated_commit_envelope(connection, project_id=metadata["project_id"], commit_no=origin)
-    if journal is None or journal.row["command_kind"] != command:
+    if (record_type is IntermediateReview and journal.row["command_kind"] == "publish_intermediate_claim"
+            and record.review_policy == "single_review" and not record.second_judgment_reason
+            and record.disposition == ADMISSION_REVIEW_NO_MATERIAL_OBJECTION):
+        command = "publish_intermediate_claim"
+    if journal.row["command_kind"] != command:
         raise ws.WorkspaceIntegrityError("Intermediate record lacks its dedicated originating command")
     _require_advance(journal, ref)
     if record_type is PublishedClaim:
-        _require_advance(journal, record.decision_ref)
+        _require_advance(journal, record.decision_ref or record.review_ref)
     _check_basis(connection, record, metadata, cas=cas)
     return record
 
 
 def find_record(connection, evidence_id, record_type, *, cas, mission_id=None):
-    """Read an immutable Case, Review or Decision by its deterministic identity."""
-    if record_type not in (IntermediateCase, IntermediateReview, IntermediateDecision):
+    """Read an immutable intermediate formal record by its deterministic identity."""
+    if record_type not in (IntermediateCase, IntermediateReview, IntermediateDecision, IntermediateSecondJudgmentRequest):
         raise TypeError("Intermediate formal read requires an immutable record type")
     row = connection.execute(
         "SELECT payload_digest,project_commit_no FROM evidence_item_revision WHERE evidence_id=? AND revision=1",
@@ -135,6 +144,37 @@ def read_case_reviews(connection, case, *, cas):
     except ValueError as exc:
         raise ws.WorkspaceIntegrityError("Intermediate Review lost its objection-resolution basis") from exc
     return original, successor
+
+
+def read_second_judgment_request(connection, case, *, cas):
+    request = find_record(connection, intermediate_second_judgment_request_id(case.ref),
+                          IntermediateSecondJudgmentRequest, cas=cas, mission_id=case.mission_id)
+    if request is not None and (request.case_ref != case.ref or request.candidate_ref != case.candidate_ref):
+        raise ws.WorkspaceIntegrityError("Second judgment request differs from its exact intermediate Case")
+    return request
+
+
+def require_admitter_assignment(connection, project_id, mission_id, request, target, *, cas):
+    from .intermediate_admission import INTERMEDIATE_CASE_PREFIX
+    from .mission_organization import OrganizationError
+
+    if request["operation"] == "revise_assignment":
+        previous = ws._organization_record_from_connection(connection, project_id=project_id, mission_id=mission_id,
+            record_kind="assignment", record_id=request["input"]["assignment_id"])
+        if previous is not None and previous["document"]["formal_scope"]["target"] == target:
+            return
+    if not target["identity"].startswith(INTERMEDIATE_CASE_PREFIX):
+        raise OrganizationError("participant_formal_case_mismatch",
+            "Select the exact intermediate Case as the admitter's formal target.")
+    ref = AdmissionEvidenceRef(target["identity"], target["revision"], target["payload_sha256"])
+    case = read_record(connection, ref, IntermediateCase, cas=cas)
+    if case.mission_id != mission_id or case.project_id != project_id:
+        raise OrganizationError("participant_formal_case_mismatch", "The intermediate Case belongs to another Mission.")
+    reviews = read_case_reviews(connection, case, cas=cas)
+    escalation = read_second_judgment_request(connection, case, cas=cas)
+    if not requires_separate_decision(case, reviews, escalation):
+        from .mission_interface import IntermediateSecondJudgmentUnneeded
+        raise IntermediateSecondJudgmentUnneeded(reviews[-1].ref if reviews else None)
 
 
 def _intermediate_inventory(connection, *, project_commit):
@@ -216,7 +256,10 @@ def _published_at(connection, inventory, mission_id, posting, *, cas):
     if review.prior_review_ref is not None:
         prior = read_record(connection, review.prior_review_ref, IntermediateReview, cas=cas)
         review.check_prior_review(prior)
-    decision = read_record(connection, claim.decision_ref, IntermediateDecision, cas=cas)
+        if claim.decision_ref is None and requires_separate_decision(case, (prior, review)):
+            raise ws.WorkspaceIntegrityError("Corrected Review requires a separately authorized publication")
+    decision = (read_record(connection, claim.decision_ref, IntermediateDecision, cas=cas)
+                if claim.decision_ref is not None else None)
     if PublishedClaim.from_authorization(case, review, decision) != claim:
         raise ws.WorkspaceIntegrityError("Intermediate publication differs from its authorized mathematical content")
     return claim, origin

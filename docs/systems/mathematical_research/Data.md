@@ -952,9 +952,12 @@ admission succeeds. A claim introduced during research begins with its first
 publication. Its dependencies identify exact records. A historical read
 preserves those selections even after a premise changes.
 
-The publication and its authorizing Decision belong to one atomic Store
-operation. Review and Decision evidence remain available separately from the
-published mathematical item. Two publications about the same claim must
+The publication and the finding authorizing it belong to one atomic Store
+operation. For an ordinary BSD case the authority is the exact Review.
+Where a separate admitter is required, the authorizing Decision binds the
+Review. Readers can retrieve the actual evidence for either path, including
+the reasoning and qualifications, separately from the published item.
+Two publications about the same claim must
 respect the current predecessor. A superseding publication does not rewrite
 old Cases, Evidence, or the release file. The Store cut identifies which
 publication a reader may use. A discovery index can lag that cut, so its

@@ -99,12 +99,39 @@ class IntermediateAdmissionDomainTests(unittest.TestCase):
             decision = replace(self.decision, case_ref=case.ref, review_ref=review.ref, target_selector=BSD.selector)
             publication = PublishedClaim.from_authorization(case, review, decision)
             self.assertEqual(publication.revision, revision)
+            if revision == 1:
+                # Existing Case, Review, Decision and publication digests are
+                # referenced by other research records. Capture their wire form
+                # from the sealed pre-single-review BSD release.
+                self.assertEqual([record.payload_digest for record in (case, review, decision, publication)], [
+                    "2d253fbcef9f27a885a13fd9a93c4f944645f3b0ce3940c950d6400a1420812b",
+                    "700f23cc93ab184d34f2a8ffd5ec6057390ffd47ed5376592de2fd234de980a2",
+                    "6e15a4ffb2156bfd53d6c8d100c4d4727def593c3be787d7f07ba08654ca50e7",
+                    "85b88ecbe2f56e4e7ace05dbe9962cf4b17c053b528990b62bd3889b5cb6ecbc",
+                ])
             for record in (case, review, decision, publication):
                 self.assertEqual(record, intermediate_from_evidence(record.evidence))
                 self.assertNotIn("RH", " ".join(record.evidence.non_inferences))
-            with self.assertRaisesRegex(ValueError, "authorizing chain"):
+            with self.assertRaisesRegex(ValueError, "favorable Review on the same frozen Candidate"):
                 PublishedClaim.from_authorization(case, legacy_review, replace(decision, review_ref=legacy_review.ref))
             case = replace(case, expected_head=publication.claim_ref)
+
+    def test_bsd_single_review_publication_identifies_its_exact_scientific_basis(self):
+        case = replace(self.case, project_id=BSD.project_id)
+        review = replace(self.review, case_ref=case.ref, target_selector=BSD.selector,
+                         review_policy="single_review", non_inferences=("No global estimate follows.",))
+        publication = PublishedClaim.from_authorization(case, review, None)
+        self.assertEqual(publication.candidate_ref, case.candidate_ref)
+        self.assertEqual(publication.case_ref, case.ref)
+        self.assertEqual(publication.review_ref, review.ref)
+        self.assertIsNone(publication.decision_ref)
+        self.assertEqual(publication.claim, case.claim)
+        self.assertEqual(publication.review_limitations, review.limitations)
+        self.assertEqual(publication.review_non_inferences, review.non_inferences)
+        self.assertEqual(publication.decision_limitations, ())
+        self.assertEqual(publication.decision_non_inferences, ())
+        for record in (review, publication):
+            self.assertEqual(intermediate_from_evidence(record.evidence), record)
 
     def test_proof_criterion_retains_the_reviewed_subjects_and_legacy_bytes(self):
         # Before scoped criteria, this ordinary claim ID was syntactically valid.

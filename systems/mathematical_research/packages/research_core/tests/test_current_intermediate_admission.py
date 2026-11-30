@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import sys
 import unittest
-from contextvars import copy_context
+from contextvars import Context, copy_context
 from unittest.mock import patch
 
 for path in (Path(__file__).resolve().parents[1], Path(__file__).resolve().parent):
@@ -16,6 +16,8 @@ for path in (Path(__file__).resolve().parents[1], Path(__file__).resolve().paren
 from current_participant_admission_fixture import (
     _assign_formal, _evidence_ref, current_participant_admission_case_fixture, open_complete_case,
 )
+import test_bsd_mission_genesis_cli as bsd_genesis
+from test_bsd_opening_science import BSDOpeningScienceTests
 from test_complete_claim_admission import FINITE_SUM_RECONSTRUCTION
 from research_core.mission_interface import MissionInterface, MissionInterfaceError
 from research_core.complete_claim_admission import AdmissionEvidenceRef
@@ -700,6 +702,259 @@ class CurrentIntermediateAdmissionTests(IntermediateAdmissionHarness):
 
 class BSDIntermediateAdmissionTests(IntermediateAdmissionHarness):
     project = BSD
+    run_genesis = bsd_genesis.BSDMissionGenesisCliTests.run_genesis
+
+    def setUp(self):
+        from research_core.canonical_snapshot import load_canonical_snapshot
+
+        bsd_genesis.BSDMissionGenesisCliTests.setUp(self)
+        self.interface, self.h = bsd_genesis.BSDMissionGenesisCliTests.open_organization(self)
+        BSDOpeningScienceTests.initialize(self)
+        self.interface.admit_participant_runtime()
+        self.h.lease = self.interface._writer_lease()
+        self.h.role1 = self.h.bootstrap()
+        self.h.investigation(self.h.role1, identity="investigation.admission-fixture")
+        context = self.h.store.read_context_revision("context.bsd.scientific")
+        context_ref = {"id": "context:context.bsd.scientific", "revision": context["revision"],
+                       "payload_sha256": context["payload_digest"]}
+        self.existing = open_complete_case(self, self.h, self.interface, context_ref, label="unrelated-bsd-a1")
+        snapshot = load_canonical_snapshot(bsd_genesis.REPO_ROOT, project_id=BSD.project_id, source_commit=self.release)
+        self.assertTrue(snapshot.ok, snapshot.failure)
+        self.h.fixture.canonical_snapshot = snapshot.value
+        self.author = self.h.assignment(self.h.role1, responsibility_id="investigation.admission-fixture",
+            identity="assignment.intermediate-author", role="researcher")
+        self.reader = self.h.assignment(self.h.role1, responsibility_id="investigation.admission-fixture",
+            identity="assignment.intermediate-reader", role="researcher")
+
+    def open_lemma(self, label, candidate, *, claim_id, expected_head=None, dependencies=(), change_basis,
+                  **options):
+        opened = self.interface.open_participant_admission_case({"candidate_ref": candidate, "intermediate": {
+            "claim_id": claim_id, "expected_head": expected_head, "dependencies": list(dependencies),
+            "change_basis": change_basis, **options}}, binding=self.h.role1, operation_id=label + ".open")
+        self.assertEqual(opened["canonical_effect"], "none")
+        return opened
+
+    def assign_case(self, opened, role, name):
+        case = _evidence_ref(opened["case_ref"])
+        target = {"kind": "evidence", "identity": case.evidence_id, "revision": case.revision,
+                  "payload_sha256": case.payload_sha256}
+        return _assign_formal(self.h, self.interface, self.existing.context_ref, role, target, name=name)
+
+    def publish(self, label, candidate_ref, *, claim_id, expected_head, dependencies, change_basis):
+        opened = self.open_lemma(label, candidate_ref, claim_id=claim_id, expected_head=expected_head,
+                                dependencies=dependencies, change_basis=change_basis)
+        actor, grant = self.assign_case(opened, "admission_reviewer", label + "-reviewer")
+        request = {"mode": "submit", "disposition": "no_material_objection",
+                   "review_finding": "Checked the claimed identity on the specified domain."}
+        published = self.interface.execute_participant_formal(request, grant=grant, binding=actor,
+                                                               operation_id=label + ".review")
+        self.assertEqual(published["canonical_effect"], "published_intermediate_claim")
+        self.assertEqual(published["candidate_a1_effect"], "none")
+        self.assertEqual(published["public_effect"], "none")
+        exact = self.read_item("canonical:claims/" + claim_id)
+        self.assertEqual(deep_thaw(published["published_claim"]), exact["current_ref"])
+        self.assertEqual(exact["review_ref"], _evidence_ref(published["record_ref"]).to_payload())
+        self.assertIsNone(exact["decision_ref"])
+        return published
+
+    def test_ordinary_objection_then_source_backed_correction_publishes_qualified_claim_once(self):
+        candidate = self.candidate("interval-square", "For every real x with x ≥ 1, x² ≥ x.",
+            "Multiply the nonnegative x by x−1.", limitations=["Only the stated interval is covered."])
+        claim_id = "claim.interval-square"
+        opened = self.open_lemma("interval-square", candidate, claim_id=claim_id, change_basis="Admit the inequality.")
+        reviewer, grant = self.assign_case(opened, "admission_reviewer", "interval-objection")
+        objection = {"exact_objection": "The sign of x−1 is not specified.",
+                     "affected_scope": "The inequality forcing x²−x ≥ 0.",
+                     "materiality_basis": "Multiplication would allow a negative answer."}
+        first = self.interface.execute_participant_formal({"mode": "submit", "disposition": "material_objection",
+            "review_finding": "I could not find the lower bound on x.", "objections": [objection]},
+            binding=reviewer, grant=grant, operation_id="interval.objection")
+        self.assertEqual(first["canonical_effect"], "none")
+        self.assertIsNone(self.h.store.read_intermediate_publication(self.h.mission_id, claim_id))
+        cut_before_assignment = self.h.store.read_metadata()["current_project_commit"]
+        with self.assertRaises(MissionInterfaceError) as unnecessary:
+            self.assign_case(opened, "admitter", "interval-unrequested-admitter")
+        self.assertEqual(unnecessary.exception.code, "participant_formal_second_judgment_unneeded")
+        self.assertEqual(self.h.store.read_metadata()["current_project_commit"], cut_before_assignment)
+        case_ref = _evidence_ref(opened["case_ref"])
+        proposed_scope = {"role": "admitter", "target": {"kind": "evidence", "identity": case_ref.evidence_id,
+            "revision": case_ref.revision, "payload_sha256": case_ref.payload_sha256}, "context": self.existing.context_ref}
+        needless = {"assignment_id": "assignment.needless", "parent_assignment_id": None,
+                    "responsibility_id": "investigation.admission-fixture", "role": "admitter",
+                    "instructions": "Review the square.", "formal_scope": proposed_scope,
+                    "participant_id": "p.needless", "launch_id": "l.needless", "routine_succession": True}
+        def preflight(operation, payload):
+            answer = self.interface.read_organization({"mode": "prepare_operation", "request": {
+                "operation": operation, "operation_id": "preflight." + operation, "input": payload}}, binding=self.h.role1)
+            self.assertEqual(answer["state"], "not_prepared")
+            self.assertEqual(answer["error"]["code"], "participant_formal_second_judgment_unneeded")
+            self.assertEqual(answer["error"]["outcome"], "not_executed")
+        preflight("assign_work", needless)
+        self.assertIsNone(self.h.store.read_mission_organization_record(self.h.mission_id, "launch", "l.needless"))
+        # Previously reserved for the unrelated complete-target Case. Retargeting
+        # it must not be a back door to launch an ordinary intermediate admitter.
+        old_target = self.existing.case_ref
+        existing = self.h.assignment(self.h.role1, responsibility_id="investigation.admission-fixture",
+            identity="assignment.retarget-admitter", role="admitter", materialize=False,
+            formal_scope={**proposed_scope, "target": {"kind": "evidence", "identity": old_target.evidence_id,
+                "revision": old_target.revision, "payload_sha256": old_target.payload_sha256}})
+        assignment_id = existing["assignment_id"]
+        prior_revision = self.h.expected("assignment", assignment_id)
+        retarget = {"assignment_id": assignment_id, **prior_revision, "formal_scope": proposed_scope,
+                    "instructions": "Independently check the remaining bound.",
+                    "reason": "Test whether the same Case eligibility applies on reassignment."}
+        preflight("revise_assignment", retarget)
+        with self.assertRaises(MissionInterfaceError) as retargeted:
+            self.h.apply("revise_assignment", retarget, self.h.role1)
+        self.assertEqual(retargeted.exception.code, "participant_formal_second_judgment_unneeded")
+        self.assertEqual(self.h.expected("assignment", assignment_id), prior_revision)
+        new_reviewer, new_grant = self.assign_case(opened, "admission_reviewer", "interval-reconsideration")
+        self.assertEqual(_evidence_ref(first["record_ref"]).to_payload(), new_grant["review_ref"])
+        citation = {"kind": "candidate", "identity": candidate["id"].removeprefix("candidate:"),
+                    "revision": candidate["revision"], "payload_sha256": candidate["payload_sha256"]}
+        finding = "The hypothesis gives x ≥ 1, hence x(x−1) ≥ 0."
+        resolution = {"objection_index": 0, "resolution": "The first clause gives x ≥ 1.", "cited_basis": [citation]}
+        submitted = {"mode": "submit", "disposition": "no_material_objection", "review_finding": finding,
+            "cited_basis": [citation], "objection_resolutions": [resolution],
+            "limitations": ["Reals on the specified interval only."], "non_inferences": ["No strict inequality at one."]}
+        for actor in (self.author, self.h.role1):
+            with self.assertRaises(MissionInterfaceError):
+                self.interface.execute_participant_formal(submitted, binding=actor, grant=new_grant,
+                    operation_id="interval-wrong-actor-" + actor["participant_id"])
+        store = self.interface._store
+        commit = store.commit_intermediate_review
+        original_command = []
+
+        def capture(**kwargs):
+            invocation = copy_context()
+            outcome = commit(**kwargs)
+            original_command.append((invocation, kwargs, outcome))
+            return outcome
+
+        with patch.object(store, "commit_intermediate_review", side_effect=capture):
+            committed = self.interface.execute_participant_formal(submitted, binding=new_reviewer, grant=new_grant,
+                operation_id="interval.corrected-review")
+        self.assertEqual(committed["canonical_effect"], "published_intermediate_claim")
+        canonical = self.read_item("canonical:claims/" + claim_id + "@1")
+        self.assertEqual(canonical["document"]["exact_statement"], "For every real x with x ≥ 1, x² ≥ x.")
+        self.assertEqual(canonical["review_limitations"], submitted["limitations"])
+        self.assertEqual(canonical["review_non_inferences"], submitted["non_inferences"])
+        self.assertIsNone(canonical["decision_ref"])
+        self.assertEqual(canonical["review_ref"], _evidence_ref(committed["record_ref"]).to_payload())
+        review = self.read_item(committed["retrieval_handle"])["subject"]
+        self.assertEqual(review["review_policy"], "single_review")
+        self.assertEqual(review["review_finding"], finding)
+        self.assertEqual(review["objection_resolutions"][0]["cited_basis"], [citation])
+        self.assertEqual(self.read_item(first["retrieval_handle"])["subject"]["objections"][0], objection)
+        self.assertIsNone(store.read_intermediate_adjudication(_evidence_ref(opened["case_ref"]))[2])
+        with self.assertRaises(MissionInterfaceError):
+            self.assign_case(opened, "admitter", "interval-after-publication")
+        with self.assertRaises((MissionInterfaceError, WorkspaceStoreError)):
+            self.interface.open_participant_admission_case({"case_ref": opened["case_ref"],
+                "second_judgment_reason": "A later question about the already published interval."},
+                binding=self.h.role1, operation_id="interval.too-late")
+        invocation, same_kwargs, original = original_command[0]
+        cut = store.read_metadata()["current_project_commit"]
+        replay = invocation.run(commit, **same_kwargs)
+        self.assertTrue(replay.replayed)
+        self.assertEqual((replay.project_commit, replay.result), (original.project_commit, original.result))
+        self.assertEqual(cut, store.read_metadata()["current_project_commit"])
+
+    def test_role1_pivotal_request_before_or_after_open_requires_an_independent_decision(self):
+        for stage in ("at-open", "after-reviewer-grant", "during-publication"):
+            with self.subTest(stage=stage):
+                label = "pivotal-" + stage
+                claim_id = "claim." + label
+                why = "Several bounds rely on this sign. Check the endpoint x=1."
+                candidate = self.candidate(label, "For real x ≥ 1, x² ≥ x.", "Use x(x−1) ≥ 0.")
+                opened = self.open_lemma(label, candidate, claim_id=claim_id, change_basis="Admit the bound.",
+                    **({"second_judgment_reason": why} if stage == "at-open" else {}))
+                reviewer, grant = self.assign_case(opened, "admission_reviewer", label + "-reviewer")
+                if stage == "after-reviewer-grant":
+                    escalation = {"case_ref": opened["case_ref"], "second_judgment_reason": why}
+                    with self.assertRaises(MissionInterfaceError):
+                        self.interface.open_participant_admission_case(escalation, binding=self.reader,
+                            operation_id=label + ".unauthorized-escalation")
+                    requested = self.interface.open_participant_admission_case(escalation, binding=self.h.role1,
+                        operation_id=label + ".escalate")
+                    request_ref = _evidence_ref(requested["request_ref"])
+                    request_handle = f"evidence:{request_ref.evidence_id}@{request_ref.revision}"
+                    self.assertEqual(self.read_item(request_handle)["subject"]["second_judgment_reason"], why)
+                def submit_review():
+                    return self.interface.execute_participant_formal({"mode": "submit",
+                        "disposition": "no_material_objection", "review_finding": "Both factors are nonnegative."},
+                        binding=reviewer, grant=grant, operation_id=label + ".review")
+
+                if stage == "during-publication":
+                    store = self.interface._store
+                    apply_command = store._apply_successor_storage_command
+                    intercepted = []
+
+                    def escalate_before_review_write(**kwargs):
+                        if kwargs["command_kind"] == "publish_intermediate_claim" and not intercepted:
+                            intercepted.append(True)
+                            Context().run(self.interface.open_participant_admission_case,
+                                {"case_ref": opened["case_ref"], "second_judgment_reason": why},
+                                binding=self.h.role1, operation_id=label + ".escalate")
+                        return apply_command(**kwargs)
+
+                    with patch.object(store, "_apply_successor_storage_command", side_effect=escalate_before_review_write):
+                        outcome = submit_review()
+                    self.assertEqual(intercepted, [True])
+                    receipt = self.interface.original_participant_operation(label + ".review", binding=reviewer)
+                    kinds = [effect["participant_operation"]["command_kind"] for effect in receipt["effects"]]
+                    self.assertEqual(kinds.count("commit_raw_capture"), 1)
+                    self.assertEqual(kinds.count("commit_intermediate_review"), 1)
+                    self.assertNotIn("publish_intermediate_claim", kinds)
+                else:
+                    outcome = submit_review()
+                self.assertEqual(outcome["canonical_effect"], "none")
+                self.assertIsNone(self.h.store.read_intermediate_publication(self.h.mission_id, claim_id))
+                admitter, decision_grant = self.assign_case(opened, "admitter", label + "-admitter")
+                packet = self.interface.execute_participant_formal({"mode": "retrieve"}, binding=admitter,
+                                                                    grant=decision_grant)
+                self.assertIn(why, json.dumps(deep_thaw(packet), ensure_ascii=False))
+                decision = {"mode": "submit", "disposition": "authorize_exact_delta",
+                            "decision_basis": "At x=1 the difference is zero. Else it is positive."}
+                with self.assertRaises(MissionInterfaceError):
+                    self.interface.execute_participant_formal(decision, binding=reviewer, grant=decision_grant,
+                                                               operation_id=label + ".own-review")
+                accepted = self.interface.execute_participant_formal(decision, binding=admitter, grant=decision_grant,
+                                                                     operation_id=label + ".decision")
+                self.assertEqual(accepted["canonical_effect"], "published_intermediate_claim")
+                canonical = self.read_item("canonical:claims/" + claim_id)
+                self.assertEqual(canonical["review_ref"], _evidence_ref(outcome["record_ref"]).to_payload())
+                self.assertEqual(canonical["decision_ref"], _evidence_ref(accepted["record_ref"]).to_payload())
+
+    def test_ordinary_review_cannot_publish_over_changed_head_or_superseded_premise(self):
+        base = self.candidate("square-base", "At x=1, x²=1.", "Multiply one by itself.")
+        initial = self.publish("square-base", base, claim_id="claim.square-base", expected_head=None,
+                               dependencies=[], change_basis="Retain the computed square.")
+        pin = deep_thaw(initial["published_claim"])
+        awaiting = []
+        for label, claim_id, head, dependencies in (
+            ("racing-head", "claim.square-base", pin, []),
+            ("racing-premise", "claim.uses-square", None, [pin]),
+        ):
+            candidate = self.candidate(label, "At x=1 the square is positive.", "Its square is one.")
+            opened = self.open_lemma(label, candidate, claim_id=claim_id, expected_head=head, dependencies=dependencies,
+                                     change_basis="Retain positivity at one.")
+            actor, grant = self.assign_case(opened, "admission_reviewer", label + "-reviewer")
+            awaiting.append((label, opened, actor, grant))
+        new_base = self.candidate("square-new-base", "For x=±1, x²=1.", "Use 1·1 = (−1)(−1) = 1.")
+        self.publish("square-new-base", new_base, claim_id="claim.square-base", expected_head=pin,
+                     dependencies=[], change_basis="Both signs have the same square.")
+        for label, opened, actor, grant in awaiting:
+            with self.subTest(label=label), self.assertRaises((StaleCommandError, MissionInterfaceError)):
+                self.interface.execute_participant_formal({"mode": "submit", "disposition": "no_material_objection",
+                    "review_finding": "The examined premise states that the square is one."},
+                    binding=actor, grant=grant, operation_id=label + ".stale-review")
+            _, reviews, decision = self.h.store.read_intermediate_adjudication(_evidence_ref(opened["case_ref"]))
+            self.assertFalse(reviews)
+            self.assertIsNone(decision)
+        self.assertEqual(self.read_item("canonical:claims/claim.square-base")["revision"], 2)
+        self.assertEqual(self.read_item("canonical:claims/claim.square-base@1")["current_ref"]["revision"], 2)
+        self.assertIsNone(self.h.store.read_intermediate_publication(self.h.mission_id, "claim.uses-square"))
 
     def bridge_request(self, directory, label, action, payload):
         from test_rh_mission_participant_bridge_cli import TOOL
@@ -837,6 +1092,7 @@ class BSDIntermediateAdmissionTests(IntermediateAdmissionHarness):
             self.assertEqual(resolve("retained-personal-grant", worker, issuer=binding, retained_grant=grant)[1]["data"], grant)
 
             review = self.interface.execute_participant_formal({"mode": "submit", "disposition": "no_material_objection",
+                "reconstruction": FINITE_SUM_RECONSTRUCTION,
                 "review_finding": "The fixed engineering submission has no unresolved objection in this exercise."},
                 grant=grant, binding=binding, operation_id="pending.qualified-review")
             assert_pending("admitter-with-review", missing_review)
@@ -883,7 +1139,9 @@ class BSDIntermediateAdmissionTests(IntermediateAdmissionHarness):
         corrected_reviewer, grant = assign("admission_reviewer", "square-correction")
         self.assertEqual(grant["review_ref"], _evidence_ref(initial["record_ref"]).to_payload())
         correction = self.interface.execute_participant_formal({"mode": "submit", "disposition": "no_material_objection",
-            "review_finding": "The argument does specify the real domain.", "objection_resolutions": [{
+            "review_finding": "The argument does specify the real domain.",
+            "second_judgment_reason": "The domain includes zero. Check whether strict positivity survives.",
+            "objection_resolutions": [{
                 "objection_index": 0, "resolution": "The first four words quantify over all real x.",
                 "cited_basis": [citation]}]}, grant=grant, binding=corrected_reviewer, operation_id="square-reconsider")
         admitter, grant = assign("admitter", "square-admitter")

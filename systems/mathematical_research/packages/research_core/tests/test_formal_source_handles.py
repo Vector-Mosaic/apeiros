@@ -52,7 +52,8 @@ class FormalSourceHandleTests(unittest.TestCase):
                                  "ids": [usage["target_retrieval_handle"]]})
         self.assertEqual(json.loads(case_item["readable_content"])["subject"]["claim_id"], "claim.nonnegative-square")
         review = self.interface.execute_participant_formal({"mode": "submit", "disposition": "no_material_objection",
-            "review_finding": "The square is zero or positive by the order axioms."},
+            "review_finding": "The square is zero or positive by the order axioms.",
+            "second_judgment_reason": "Check the dependence on the real ordering before reusing this inequality."},
             grant=grant, binding=reviewer, operation_id="review-handle-case")
         admitter, grant = _assign_formal(self.h, self.interface, context_ref, "admitter", target, name="handle-admitter")
         usage = self.interface.execute_participant_formal({"mode": "usage"}, grant=grant, binding=admitter)

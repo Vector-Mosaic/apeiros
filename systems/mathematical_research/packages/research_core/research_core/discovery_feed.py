@@ -244,6 +244,7 @@ def _published_claim_source(service: Any, selector: Mapping[str, Any], evidence:
     handle = item["handle"]
     claim = deep_thaw(item["document"])
     original_digest = _digest(canonical_json_bytes(claim))
+    authorization_key = "review_ref" if item["decision_ref"] is None else "decision_ref"
     work_handle = canonical_handle(authority_digest, selected["family"], selected["identity"])
     return ({
         "source_id": source_identity(index_binding, handle), "work_id": source_identity(index_binding, work_handle, work=True),
@@ -254,7 +255,7 @@ def _published_claim_source(service: Any, selector: Mapping[str, Any], evidence:
         "metadata": {"project_id": service.project_id, "root_identity": index_binding["root_identity"],
                      "source_handle": handle, "source_family": "canonical.claims", "source_binding": binding,
                      "canonical_record": {**selected, "revision": revision, "authority_digest": authority_digest,
-                                          "decision_ref": deep_thaw(item["decision_ref"])},
+                                          authorization_key: deep_thaw(item[authorization_key])},
                      "source_commit_meaning": "canonical_item_publication", "qualifications": [],
                      "discovery_extraction": {"recipe": RECIPE, "complete": True,
                                               "source_projection_sha256": original_digest}},

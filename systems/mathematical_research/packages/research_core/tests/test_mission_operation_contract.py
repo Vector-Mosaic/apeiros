@@ -844,6 +844,23 @@ class MissionOperationContractTests(unittest.TestCase):
             self.assertEqual(deep_thaw(validate_participant_admission_case_request(request)), request)
             with self.assertRaises(MissionOperationContractError):
                 validate_admission_case_request(request)
+        reason = "A second judgment should determine whether the descent covers the exceptional fiber."
+        case_ref = {"id": "evidence:evidence:intermediate-admission-case:" + "5" * 64,
+                    "revision": 1, "payload_sha256": "4" * 64}
+        for request in (
+            {"candidate_ref": candidate, "intermediate": {**change, "second_judgment_reason": reason}},
+            {"case_ref": case_ref, "second_judgment_reason": reason},
+        ):
+            self.assertEqual(deep_thaw(validate_participant_admission_case_request(request)), request)
+            with self.assertRaises(MissionOperationContractError):
+                validate_admission_case_request(request)
+        for invalid_request in (
+            {"candidate_ref": candidate, "second_judgment_reason": reason},
+            {"case_ref": case_ref, "candidate_ref": candidate, "second_judgment_reason": reason},
+            {"case_ref": case_ref, "second_judgment_reason": "   "},
+        ):
+            with self.assertRaises(MissionOperationContractError):
+                validate_participant_admission_case_request(invalid_request)
         for invalid in (
             {**change, "expected_head": {}},
             {**change, "claim_id": "project.riemann_hypothesis"},

@@ -6,7 +6,7 @@ this module intentionally exposes no public raw-SQL mutation hook.
 
 from __future__ import annotations
 
-from .scientific_target import for_project
+from .scientific_target import BSD, for_project
 
 import base64
 import ctypes
@@ -1089,7 +1089,7 @@ _ADMISSION_COMMAND_KINDS = frozenset(
 )
 _INTERMEDIATE_COMMAND_KINDS = frozenset({
     "commit_intermediate_case", "commit_intermediate_review",
-    "commit_intermediate_decision", "publish_intermediate_claim",
+    "commit_intermediate_decision", "publish_intermediate_claim", "request_intermediate_second_judgment",
 })
 _EVIDENCE_REVISION_COMMAND_KINDS = frozenset(
     {
@@ -6751,9 +6751,20 @@ def _derive_organization_change(connection, *, project_id, mission_id, request, 
     return OrganizationChange(tuple(updated), change.result)
 
 
+def _intermediate_admitter_assignment_target(project_id, request):
+    """Select a validated new or retargeted BSD intermediate admitter assignment."""
+    if project_id != BSD.project_id or request["operation"] not in ("assign_work", "revise_assignment"):
+        return None
+    scope = request["input"].get("formal_scope")
+    if scope is None or scope["role"] != "admitter":
+        return None
+    target = scope["target"]
+    return target if target["identity"].startswith("evidence:intermediate-") else None
+
+
 def _validate_organization_transaction(
     connection: sqlite3.Connection, *, project_id: str, source: _SuccessorStorageCommandSource,
-    prepared_auxiliary: Sequence[_PreparedAuxiliary], commit_no: int,
+    prepared_auxiliary: Sequence[_PreparedAuxiliary], commit_no: int, cas: EvidenceCAS | None,
 ) -> None:
     semantic = source.semantic_payload
     if set(semantic) != {"mission_id", "request", "binding", "host_action", "actor", "result"}:
@@ -6763,6 +6774,10 @@ def _validate_organization_transaction(
     mission_id = _require_text(semantic["mission_id"], "mission_id")
     change = _derive_organization_change(connection, project_id=project_id, mission_id=mission_id,
         request=semantic["request"], binding=semantic["binding"], host_action=semantic["host_action"])
+    target = _intermediate_admitter_assignment_target(project_id, semantic["request"])
+    if target is not None:
+        from .intermediate_admission_store_read import require_admitter_assignment
+        require_admitter_assignment(connection, project_id, mission_id, semantic["request"], target, cas=cas)
     expected = _organization_auxiliary(change, mission_id=mission_id, actor=semantic["actor"])
     if canonical_payload(change.result).sha256 != canonical_payload(semantic["result"]).sha256:
         raise StaleCommandError("organization result changed before commit")
@@ -7109,7 +7124,7 @@ def _validate_successor_epoch_transaction(
 
     if source.command_kind == "commit_mission_organization_operation":
         _validate_organization_transaction(connection, project_id=project_id, source=source,
-                                           prepared_auxiliary=prepared_auxiliary, commit_no=commit_no)
+                                           prepared_auxiliary=prepared_auxiliary, commit_no=commit_no, cas=cas)
         return
 
     if source.participant_authority is not None:
@@ -18966,7 +18981,7 @@ def _validate_intermediate_publication_result(
     connection: sqlite3.Connection, *, journal: _ValidatedTransitionJournalRow,
     result: Mapping[str, Any], previous_authority: str, committed_authority: str,
 ) -> None:
-    """Bind an intermediate receipt to exactly one claim and its atomic Decision."""
+    """Bind a publication receipt to the exact Review or Decision that authorized it."""
     from .intermediate_admission import ClaimRevisionRef, published_claim_id
     from .intermediate_admission_store import publication_from_payload
 
@@ -18981,7 +18996,7 @@ def _validate_intermediate_publication_result(
         if row is None:
             raise WorkspaceIntegrityError("intermediate publication lacks its exact claim revision")
         published = publication_from_payload(_validated_evidence_payload_from_row(connection, row, journal=journal))
-        decision = published.decision_ref
+        authorization = published.decision_ref or published.review_ref
         prior = published.expected_head
         # Revision zero is the release-bound seed. Its first live successor
         # creates this Mission's protected Evidence head.
@@ -18993,9 +19008,9 @@ def _validate_intermediate_publication_result(
                 "expected_payload_digest": None if prior_publication is None else prior_publication.payload_sha256,
                 "target_revision": ref.revision, "target_payload_digest": ref.payload_sha256,
             },
-            decision.evidence_id: {
-                "evidence_id": decision.evidence_id, "expected_revision": None, "expected_payload_digest": None,
-                "target_revision": decision.revision, "target_payload_digest": decision.payload_sha256,
+            authorization.evidence_id: {
+                "evidence_id": authorization.evidence_id, "expected_revision": None, "expected_payload_digest": None,
+                "target_revision": authorization.revision, "target_payload_digest": authorization.payload_sha256,
             },
         }
         if (
@@ -19011,13 +19026,13 @@ def _validate_intermediate_publication_result(
             or any(result.get(key) != "none" for key in ("mission_effect", "strategy_effect", "public_effect"))
         ):
             raise WorkspaceIntegrityError("intermediate publication result differs from its exact claim delta")
-        decision_row = connection.execute(
+        authorization_row = connection.execute(
             "SELECT * FROM evidence_item_revision WHERE evidence_id = ? AND revision = ?",
-            (decision.evidence_id, decision.revision),
+            (authorization.evidence_id, authorization.revision),
         ).fetchone()
-        if decision_row is None or decision_row["payload_digest"] != decision.payload_sha256:
-            raise WorkspaceIntegrityError("intermediate publication lacks its exact authorizing Decision")
-        _require_auxiliary_reference(journal, AuxiliaryTable.EVIDENCE_ITEM_REVISION, decision_row)
+        if authorization_row is None or authorization_row["payload_digest"] != authorization.payload_sha256:
+            raise WorkspaceIntegrityError("intermediate publication lacks its exact authorizing record")
+        _require_auxiliary_reference(journal, AuxiliaryTable.EVIDENCE_ITEM_REVISION, authorization_row)
     except (TypeError, ValueError, KeyError, IndexError) as exc:
         raise WorkspaceIntegrityError("invalid intermediate publication receipt") from exc
 
@@ -37509,6 +37524,13 @@ class WorkspaceStore:
         return commit_intermediate(self, IntermediateReview, record, source, participant_authority,
             lease, actor, command_id, expected_canonical_authority_digest, baseline_snapshot)
 
+    def request_intermediate_second_judgment(self, *, record, participant_authority, lease, actor,
+                                             command_id, expected_canonical_authority_digest, baseline_snapshot):
+        from .intermediate_admission import IntermediateSecondJudgmentRequest
+        from .intermediate_admission_store import commit_intermediate
+        return commit_intermediate(self, IntermediateSecondJudgmentRequest, record, None, participant_authority,
+            lease, actor, command_id, expected_canonical_authority_digest, baseline_snapshot)
+
     def commit_intermediate_decision(self, *, record, source, participant_authority, lease, actor,
                                      command_id, expected_canonical_authority_digest, baseline_snapshot):
         from .intermediate_admission import IntermediateDecision
@@ -38535,6 +38557,21 @@ class WorkspaceStore:
         with self._intermediate_read_snapshot() as (connection, cas):
             case = read_record(connection, case_ref, IntermediateCase, cas=cas)
             return read_case_reviews(connection, case, cas=cas)
+
+    def read_intermediate_second_judgment_request(self, case_ref: AdmissionEvidenceRef):
+        from .intermediate_admission_store_read import IntermediateCase, read_record, read_second_judgment_request
+
+        with self._intermediate_read_snapshot() as (connection, cas):
+            case = read_record(connection, case_ref, IntermediateCase, cas=cas)
+            return read_second_judgment_request(connection, case, cas=cas)
+
+    def check_intermediate_admitter_assignment(self, mission_id, request):
+        """Preflight a validated organization request before the Host holds or launches workers."""
+        target = _intermediate_admitter_assignment_target(self.project_id, request)
+        if target is not None:
+            from .intermediate_admission_store_read import require_admitter_assignment
+            with self._intermediate_read_snapshot() as (connection, cas):
+                require_admitter_assignment(connection, self.project_id, mission_id, request, target, cas=cas)
 
     def read_intermediate_adjudication(self, case_ref: AdmissionEvidenceRef):
         from .intermediate_admission import IntermediateCase, IntermediateDecision, intermediate_decision_id
@@ -41846,7 +41883,7 @@ class WorkspaceStore:
                 )
                 _validate_scientific_publication_transaction(self, connection, successor_source)
                 if successor_semantic_noop and command_kind == "publish_intermediate_claim":
-                    raise StaleCommandError("intermediate publication requires its exact Decision and a new claim revision")
+                    raise StaleCommandError("intermediate publication requires its exact authorization and a new claim revision")
                 if successor_semantic_noop and command_kind not in {"commit_scientific_context_publication", "commit_mission_organization_operation"}:
                     self._validate_current_successor_candidate_a1(
                         connection,
@@ -42887,9 +42924,12 @@ class WorkspaceStore:
                     ):
                         closureless_derived_evidence.add(identity)
                     if successor_source is not None and successor_source.command_kind in _INTERMEDIATE_COMMAND_KINDS:
-                        from .intermediate_admission import INTERMEDIATE_CASE_SUBTYPE, INTERMEDIATE_PUBLICATION_SUBTYPE
+                        from .intermediate_admission import (
+                            INTERMEDIATE_CASE_SUBTYPE, INTERMEDIATE_PUBLICATION_SUBTYPE, IntermediateSecondJudgmentRequest,
+                        )
                         if (successor_source.command_kind, item.values["subtype"]) in {
                             ("commit_intermediate_case", INTERMEDIATE_CASE_SUBTYPE),
+                            ("request_intermediate_second_judgment", IntermediateSecondJudgmentRequest.subtype),
                             ("publish_intermediate_claim", INTERMEDIATE_PUBLICATION_SUBTYPE),
                         }:
                             closureless_derived_evidence.add(identity)

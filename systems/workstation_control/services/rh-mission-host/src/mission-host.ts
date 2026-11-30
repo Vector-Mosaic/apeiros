@@ -1740,14 +1740,26 @@ export function participantShapeRejectedBeforeDispatch(error: unknown): boolean 
   return isRecord(issue) && issue.code === 'mission_operation_request_invalid' && issue.dispatch_state === 'not_started'
 }
 
+export function intermediateSecondJudgmentUnneeded(issue: unknown, outcome: 'grant_not_issued' | 'not_executed'):
+  { code: 'participant_formal_second_judgment_unneeded'; reviewHandle: string | null } | null {
+  if (!isRecord(issue) || issue.code !== 'participant_formal_second_judgment_unneeded' || issue.outcome !== outcome) return null
+  const handle = issue.review_handle
+  if (handle == null) return { code: issue.code, reviewHandle: null }
+  return typeof handle === 'string' && handle.trim() === handle
+    && /^evidence:evidence:intermediate-admission-review:[a-f0-9]{64}@[1-9][0-9]{0,15}$/.test(handle)
+    ? { code: issue.code, reviewHandle: handle } : null
+}
+
 export function participantFormalGrantRefusal(error: unknown):
-  { code: 'participant_formal_grant_launch_pending' } | { code: 'participant_formal_case_decided'; decisionHandle: string } | null {
+  { code: 'participant_formal_grant_launch_pending' } | { code: 'participant_formal_case_decided'; decisionHandle: string }
+  | { code: 'participant_formal_second_judgment_unneeded'; reviewHandle: string | null } | null {
   if (!(error instanceof MissionBridgeError) || error.exitCode !== 1 || error.terminationSignal !== null ||
       error.processDiagnostic.responseError !== null || error.commandDiagnostic?.action !== 'issue_participant_formal_grant' ||
       error.ownerErrors.length !== 1) return null
   const [issue] = error.ownerErrors
   if (!isRecord(issue)) return null
   if (issue.code === 'participant_formal_grant_launch_pending' && issue.outcome === 'grant_not_issued') return { code: issue.code }
+  if (issue.code === 'participant_formal_second_judgment_unneeded') return intermediateSecondJudgmentUnneeded(issue, 'grant_not_issued')
   if (issue.code !== 'participant_formal_case_decided' || typeof issue.decision_handle !== 'string') return null
   const handle = issue.decision_handle
   return /^evidence:evidence:(?:intermediate|complete-claim)-admission-decision:[a-f0-9]{64}@[1-9][0-9]{0,15}$/.test(handle)

@@ -108,7 +108,8 @@ def canonical_source_document(service: Any, source: Mapping[str, Any], *, cut: i
         if (item["handle"] != metadata.get("source_handle")
             or item["origin_project_commit"] != availability_cut
             or digest(canonical_json_bytes(item["document"])) != source["original"]["sha256"]
-            or deep_thaw(item["decision_ref"]) != selected.get("decision_ref")):
+            or deep_thaw(item["decision_ref"]) != selected.get("decision_ref")
+            or (item["decision_ref"] is None and deep_thaw(item["review_ref"]) != selected.get("review_ref"))):
             raise WorkspaceIntegrityError("canonical discovery projection differs from its published item")
         return item["document"]
     # We expose only what the authenticated canonical reader can actually read.

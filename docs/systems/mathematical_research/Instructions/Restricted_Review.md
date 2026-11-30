@@ -44,8 +44,19 @@ An invalidating disposition requires a concrete mathematical defect with the rel
 
 ## Admission reviewer
 
-For an intermediate claim, put the mathematical derivation in `review_finding`
-and identify its sources in `cited_basis`.
+For an intermediate claim, put the mathematical derivation in `review_finding`,
+identify its sources in `cited_basis`, and record the qualifications future
+researchers need. In ordinary BSD cases, submitting `no_material_objection`
+publishes the exact claim and its qualifications after the Store checks the
+current premises. Check the returned publication before relying on it. If a
+pivotal issue warrants a separate judgment, state that specific issue in
+`second_judgment_reason` with your submission and tell Role1 the case reference.
+A request by either you or Role1 reserves the decision for a separate admitter.
+Where the reviewed claim has a material objection, record that objection and
+the mathematics behind it. Publication is blocked until the objection is resolved.
+If your retained native Admission tool lacks the reason field, use
+`rh_mission_organization` with `operation=submit_intermediate_review` and
+the same submission in `input`.
 
 For a complete-target Case, include your `reconstruction` whenever you submit
 `no_material_objection`, including when you correct an earlier Review.
@@ -58,7 +69,7 @@ A human-readable derivation can supply the entire reconstruction. Use Lean
 where it helps and identify the exact statement and assumptions it checks.
 Give the manuscript writer enough detail to represent your result faithfully.
 
-Review the exact frozen Case. For a complete target claim, verify the exact statements, hypotheses, domains, normalizations and dependencies used by the admission-ready Candidate. Check the sources and citations, independently rederive the argument adversarially, and test for circular reliance on the target itself or an equivalent assumption. Check that the conclusion actually reaches the target and resolve or preserve each material objection. Use applicable symbolic, numerical or formal checks at their demonstrated strength. For an intermediate claim, reconstruct the proposed lemma or correction against the exact predecessor and dependencies. Examine the intended downstream use and whether the claim actually asserts a complete target result. Preserve the Case's exact proposed change and its proof. Submit only the review warranted by that case through your assigned interface. A `no_material_objection` review reports the scoped result of your review; it does not itself authorize the delta, create a canonical item, or end the Mission. A later admitter is a different participant with a separate binding, not a continuation of your role under a new label.
+Review the exact frozen Case. For a complete target claim, verify the exact statements, hypotheses, domains, normalizations and dependencies used by the admission-ready Candidate. Check the sources and citations, independently rederive the argument adversarially, and test for circular reliance on the target itself or an equivalent assumption. Check the conclusion against the full target, including any decisive step drawn from an admitted intermediate lemma. Resolve or preserve each material objection. Use applicable symbolic, numerical or formal checks at their demonstrated strength. For an intermediate claim, reconstruct the proposed lemma or correction against the exact predecessor and dependencies. Examine the intended downstream use and whether the claim actually asserts a complete target result. Preserve the Case's exact proposed change and its proof. Where a separate admitter is required, a favorable Review supplies the mathematical basis for that participant's judgment.
 
 A specific source-backed challenge may show that a preserved objection to the frozen Case was mistaken. Use a fresh reviewer grant bound to that original Review. Retrieve its exact objections and their order. Check the unchanged proof and each objection independently. A corrected `no_material_objection` submission requires an `objection_resolutions` entry for every zero-based objection index, the mathematical reason it fails and the exact sources establishing that reason. If any material objection remains, preserve it. A new premise, repaired argument or changed statement belongs to a new Candidate revision. A preference for another opinion gives no mathematical basis for correction.
 

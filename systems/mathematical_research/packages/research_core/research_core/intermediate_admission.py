@@ -1,8 +1,8 @@
 """Frozen intermediate mathematical Admission records.
 
 An Evidence row retains the exact scientific input and attribution. Only the
-separately identified publication, committed by the Store with the positive
-Decision and its verified chain, is an effective intermediate claim revision.
+separately identified publication, committed by the Store with its authorizing
+Review or Decision and verified chain, is an effective intermediate claim revision.
 The release baseline, historical revisions and terminal verdict are distinct.
 """
 from __future__ import annotations
@@ -27,21 +27,24 @@ from .json_support import canonical_json_bytes
 from .participant_authority import validated_participant_binding
 from .proof_criteria import validate_criterion_scope
 from .research_model import deep_freeze, deep_thaw
-from .scientific_target import RH, for_project, for_selector
+from .scientific_target import BSD, RH, for_project, for_selector
 
 
 INTERMEDIATE_CASE_PREFIX = "evidence:intermediate-admission-case:"
 INTERMEDIATE_REVIEW_PREFIX = "evidence:intermediate-admission-review:"
+INTERMEDIATE_SECOND_JUDGMENT_PREFIX = "evidence:intermediate-second-judgment-request:"
 INTERMEDIATE_DECISION_PREFIX = "evidence:intermediate-admission-decision:"
 INTERMEDIATE_PUBLICATION_PREFIX = "ip:"
 INTERMEDIATE_CASE_SUBTYPE = "intermediate_admission_case"
 INTERMEDIATE_REVIEW_SUBTYPE = "intermediate_admission_review"
+INTERMEDIATE_SECOND_JUDGMENT_SUBTYPE = "intermediate_second_judgment_request"
 INTERMEDIATE_DECISION_SUBTYPE = "intermediate_admission_decision"
 INTERMEDIATE_PUBLICATION_SUBTYPE = "intermediate_canonical_claim"
 INTERMEDIATE_RESERVED_PREFIXES = (INTERMEDIATE_CASE_PREFIX, INTERMEDIATE_REVIEW_PREFIX,
-                                  INTERMEDIATE_DECISION_PREFIX)
+                                  INTERMEDIATE_DECISION_PREFIX, INTERMEDIATE_SECOND_JUDGMENT_PREFIX)
 INTERMEDIATE_RESERVED_SUBTYPES = frozenset({INTERMEDIATE_CASE_SUBTYPE, INTERMEDIATE_REVIEW_SUBTYPE,
-                                           INTERMEDIATE_DECISION_SUBTYPE, INTERMEDIATE_PUBLICATION_SUBTYPE})
+                                           INTERMEDIATE_DECISION_SUBTYPE, INTERMEDIATE_PUBLICATION_SUBTYPE,
+                                           INTERMEDIATE_SECOND_JUDGMENT_SUBTYPE})
 INTERMEDIATE_CLAIM_KINDS = ("lemma", "mathematical_statement")
 
 
@@ -131,6 +134,10 @@ def intermediate_review_id(case_ref: AdmissionEvidenceRef,
 
 def intermediate_decision_id(case_ref: AdmissionEvidenceRef) -> str:
     return INTERMEDIATE_DECISION_PREFIX + _digest(case_ref.to_payload())
+
+
+def intermediate_second_judgment_request_id(case_ref: AdmissionEvidenceRef) -> str:
+    return INTERMEDIATE_SECOND_JUDGMENT_PREFIX + _digest(case_ref.to_payload())
 
 
 # Every mathematical qualifier of the Candidate travels with the statement.
@@ -243,6 +250,9 @@ class _IntermediateRecord:
             del subject["proof_criterion_subjects"]
         if subject.get("target_selector") == RH.selector:
             del subject["target_selector"]
+        for name in ("second_judgment_reason", "review_policy"):
+            if subject.get(name) is None:
+                subject.pop(name, None)
         return {"mission_id": self.mission_id, **subject}
 
     @property
@@ -287,6 +297,10 @@ class _IntermediateRecord:
         else:
             # Original RH Reviews and Decisions predate project-specific targets.
             subject.setdefault("target_selector", RH.selector)
+        if cls in (IntermediateCase, IntermediateReview):
+            subject.setdefault("second_judgment_reason", None)
+        if cls is IntermediateReview:
+            subject.setdefault("review_policy", None)
         if set(subject) != {"mission_id", *(field.name for field in fields(cls))}:
             raise ValueError("invalid intermediate Evidence subject fields")
         mission = subject.pop("mission_id")
@@ -317,9 +331,14 @@ class IntermediateCase(_IntermediateRecord):
     source_closure: tuple[AdmissionOwnerRevisionRef, ...]
     contributors: tuple[Mapping[str, Any], ...]
     proof_criterion_subjects: tuple[str, ...] = ()
+    second_judgment_reason: str | None = None
 
     def __post_init__(self) -> None:
         _check_claim_change(self)
+        if self.second_judgment_reason is not None:
+            if for_project(self.project_id) != BSD:
+                raise ValueError("Optional second judgment is a BSD intermediate admission policy")
+            _text(self.second_judgment_reason, "second_judgment_reason")
         object.__setattr__(self, "opened_by", validated_participant_binding(self.opened_by))
         object.__setattr__(self, "source_closure", _typed_rows(self.source_closure, AdmissionOwnerRevisionRef, "source_closure"))
         contributors = _array(self.contributors, "contributors")
@@ -352,6 +371,28 @@ class IntermediateCase(_IntermediateRecord):
 
 
 @dataclass(frozen=True, slots=True)
+class IntermediateSecondJudgmentRequest(_IntermediateRecord):
+    """Role1's reason to reserve an already-open Case for independent admission."""
+    subtype: ClassVar[str] = INTERMEDIATE_SECOND_JUDGMENT_SUBTYPE
+    candidate_ref: CandidateA1Ref
+    case_ref: AdmissionEvidenceRef
+    requested_by: Mapping[str, str]
+    second_judgment_reason: str
+    target_selector: str
+
+    def __post_init__(self) -> None:
+        if for_selector(self.target_selector) != BSD or type(self.candidate_ref) is not CandidateA1Ref:
+            raise ValueError("A second judgment request requires a BSD intermediate Candidate")
+        _check_evidence_ref(self.case_ref, INTERMEDIATE_CASE_PREFIX)
+        _text(self.second_judgment_reason, "second_judgment_reason")
+        object.__setattr__(self, "requested_by", validated_participant_binding(self.requested_by))
+
+    @property
+    def evidence_id(self) -> str:
+        return intermediate_second_judgment_request_id(self.case_ref)
+
+
+@dataclass(frozen=True, slots=True)
 class IntermediateReview(_IntermediateRecord):
     subtype: ClassVar[str] = INTERMEDIATE_REVIEW_SUBTYPE
     candidate_ref: CandidateA1Ref
@@ -366,9 +407,17 @@ class IntermediateReview(_IntermediateRecord):
     prior_review_ref: AdmissionEvidenceRef | None = None
     objection_resolutions: tuple[AdmissionObjectionResolution, ...] = ()
     target_selector: str = RH.selector
+    review_policy: str | None = None
+    second_judgment_reason: str | None = None
 
     def __post_init__(self) -> None:
-        for_selector(self.target_selector)
+        target = for_selector(self.target_selector)
+        if self.review_policy is not None and (target != BSD or self.review_policy != "single_review"):
+            raise ValueError("Unknown intermediate Review policy for this project")
+        if self.second_judgment_reason is not None:
+            if self.review_policy != "single_review":
+                raise ValueError("Only a BSD single-review policy can request a second judgment")
+            _text(self.second_judgment_reason, "second_judgment_reason")
         if type(self.candidate_ref) is not CandidateA1Ref:
             raise ValueError("Review requires its exact Candidate")
         _check_evidence_ref(self.case_ref, INTERMEDIATE_CASE_PREFIX)
@@ -404,6 +453,21 @@ class IntermediateReview(_IntermediateRecord):
         indices = sorted(answer.objection_index for answer in self.objection_resolutions)
         if indices != list(range(len(prior.objections))):
             raise ValueError("the succeeding Review must address every prior objection exactly once")
+
+
+def second_judgment_reason(case: IntermediateCase, reviews, request=None) -> str | None:
+    if request is not None:
+        return request.second_judgment_reason
+    return case.second_judgment_reason or next(
+        (r.second_judgment_reason for r in reversed(reviews) if r.second_judgment_reason), None)
+
+
+def requires_separate_decision(case: IntermediateCase, reviews, request=None) -> bool:
+    # Older Reviews were commissioned under the two-officer process. This
+    # preserves that commitment even if a successor resolves an objection.
+    return (for_project(case.project_id) != BSD
+            or any(review.review_policy is None for review in reviews)
+            or second_judgment_reason(case, reviews, request) is not None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -452,7 +516,7 @@ class PublishedClaim(_IntermediateRecord):
     candidate_ref: CandidateA1Ref
     case_ref: AdmissionEvidenceRef
     review_ref: AdmissionEvidenceRef
-    decision_ref: AdmissionEvidenceRef
+    decision_ref: AdmissionEvidenceRef | None
     baseline_authority_digest: str
     claim_id: str
     expected_head: ClaimRevisionRef | None
@@ -469,9 +533,13 @@ class PublishedClaim(_IntermediateRecord):
         _check_claim_change(self)
         _check_evidence_ref(self.case_ref, INTERMEDIATE_CASE_PREFIX)
         _check_evidence_ref(self.review_ref, INTERMEDIATE_REVIEW_PREFIX)
-        _check_evidence_ref(self.decision_ref, INTERMEDIATE_DECISION_PREFIX)
-        if self.decision_ref.evidence_id != intermediate_decision_id(self.case_ref):
-            raise ValueError("published claim does not identify the Decision for the frozen Case")
+        if self.decision_ref is None:
+            if for_project(self.project_id) != BSD or self.decision_limitations or self.decision_non_inferences:
+                raise ValueError("a direct reviewed publication can contain only the BSD reviewer's qualifications")
+        else:
+            _check_evidence_ref(self.decision_ref, INTERMEDIATE_DECISION_PREFIX)
+            if self.decision_ref.evidence_id != intermediate_decision_id(self.case_ref):
+                raise ValueError("published claim does not identify the Decision for the frozen Case")
         for field in ("review_limitations", "review_non_inferences", "decision_limitations", "decision_non_inferences"):
             object.__setattr__(self, field, _texts(getattr(self, field), field))
 
@@ -489,28 +557,35 @@ class PublishedClaim(_IntermediateRecord):
 
     @classmethod
     def from_authorization(cls, case: IntermediateCase, review: IntermediateReview,
-                           decision: IntermediateDecision) -> PublishedClaim:
-        if (type(case), type(review), type(decision)) != (IntermediateCase, IntermediateReview, IntermediateDecision):
-            raise ValueError("intermediate publication needs an exact Case, Review and Decision")
+                           decision: IntermediateDecision | None) -> PublishedClaim:
+        if type(case) is not IntermediateCase or type(review) is not IntermediateReview:
+            raise ValueError("intermediate publication needs an exact Case and Review")
         case_ref = case.ref
         review_ref = review.ref
-        if (decision.disposition != ADMISSION_DECISION_AUTHORIZE or review.disposition != ADMISSION_REVIEW_NO_MATERIAL_OBJECTION
-                or review.target_selector != for_project(case.project_id).selector or decision.target_selector != review.target_selector
-                or review.case_ref != case_ref or decision.case_ref != case_ref or decision.review_ref != review_ref
-                or review.candidate_ref != case.candidate_ref or decision.candidate_ref != case.candidate_ref):
-            raise ValueError("intermediate publication requires an authorizing chain on the same frozen Candidate")
+        if (review.disposition != ADMISSION_REVIEW_NO_MATERIAL_OBJECTION
+                or review.target_selector != for_project(case.project_id).selector
+                or review.case_ref != case_ref or review.candidate_ref != case.candidate_ref):
+            raise ValueError("intermediate publication requires a favorable Review on the same frozen Candidate")
         case.check_independent_actor(review.reviewer)
-        case.check_independent_actor(decision.admitter)
-        if (review.reviewer.thread_id == decision.admitter.thread_id or
-                review.reviewer.participant_binding["participant_id"] == decision.admitter.participant_binding["participant_id"]):
-            raise ValueError("an intermediate admitter cannot admit its own Review")
+        if decision is None:
+            if requires_separate_decision(case, (review,)):
+                raise ValueError("this intermediate publication requires a separate Decision")
+        else:
+            if (type(decision) is not IntermediateDecision or decision.disposition != ADMISSION_DECISION_AUTHORIZE
+                    or decision.target_selector != review.target_selector or decision.case_ref != case_ref
+                    or decision.review_ref != review_ref or decision.candidate_ref != case.candidate_ref):
+                raise ValueError("intermediate publication requires an authorizing chain on the same frozen Candidate")
+            case.check_independent_actor(decision.admitter)
+            if (review.reviewer.thread_id == decision.admitter.thread_id or
+                    review.reviewer.participant_binding["participant_id"] == decision.admitter.participant_binding["participant_id"]):
+                raise ValueError("an intermediate admitter cannot admit its own Review")
         return cls(project_id=case.project_id, candidate_ref=case.candidate_ref, case_ref=case_ref,
-                   review_ref=review_ref, decision_ref=decision.ref,
+                   review_ref=review_ref, decision_ref=decision.ref if decision else None,
                    baseline_authority_digest=case.baseline_authority_digest, claim_id=case.claim_id,
                    expected_head=case.expected_head, dependencies=case.dependencies,
                    change_basis=case.change_basis, claim=case.claim, review_limitations=review.limitations,
-                   review_non_inferences=review.non_inferences, decision_limitations=decision.limitations,
-                   decision_non_inferences=decision.non_inferences, proof_criterion_subjects=case.proof_criterion_subjects)
+                   review_non_inferences=review.non_inferences, decision_limitations=decision.limitations if decision else (),
+                   decision_non_inferences=decision.non_inferences if decision else (), proof_criterion_subjects=case.proof_criterion_subjects)
 
 
 def _resolution(value: object) -> AdmissionObjectionResolution:
@@ -532,7 +607,8 @@ _ROW_FIELDS = {
     "cited_basis": AdmissionOwnerRevisionRef.from_payload, "objections": AdmissionMaterialObjection.from_payload,
     "objection_resolutions": _resolution,
 }
-_RECORDS = {kind.subtype: kind for kind in (IntermediateCase, IntermediateReview, IntermediateDecision, PublishedClaim)}
+_RECORDS = {kind.subtype: kind for kind in (IntermediateCase, IntermediateReview, IntermediateDecision,
+                                           IntermediateSecondJudgmentRequest, PublishedClaim)}
 
 
 def intermediate_from_evidence(evidence: EvidenceItemRevision) -> _IntermediateRecord:

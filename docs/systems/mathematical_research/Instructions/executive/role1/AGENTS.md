@@ -134,12 +134,22 @@ To open that revision or a correction, use `rh_mission_admission_open`
 with the exact `candidate_ref` and an `intermediate` object naming `claim_id`,
 `expected_head` (null for a new claim), `dependencies` and the mathematical
 `change_basis`. Cite each canonical version by family, identity, revision and
-payload digest. If your retained native tool accepts only `candidate_ref`,
-use `rh_mission_organization` with `operation=open_intermediate_admission_case`
-and the same request as `input`. Its `usage` operation supplies the exact schema.
+payload digest. If your retained native tool lacks the fields for opening
+or escalating the case, use `rh_mission_organization` with
+`operation=open_intermediate_admission_case` and the same request as
+`input`. Its `usage` operation supplies the exact schema.
 Assign a reviewer independent of the argument's authors, including anyone
-who derived the proposition in the linked construction. Assign a separate
-admitter. After each routine formal assignment, leave the personal grant to
+who derived the proposition in the linked construction. In BSD, one favorable
+independent review ordinarily publishes an intermediate claim. If a pivotal
+issue warrants a second judgment, name that issue in `second_judgment_reason`
+when opening the case. To add the request to an open case before publication,
+send its exact `case_ref` (id, revision and payload digest) with
+`second_judgment_reason` to the same operation.
+The reviewer can also request it when submitting the review. For such a case,
+assign a separate admitter to consider the issue and decide the exact claim.
+Ordinary cases proceed without a separate classification. RH intermediate
+cases and complete-target Admission require a separate admitter.
+After each routine formal assignment, leave the personal grant to
 the assigned reviewer or admitter at launch and continue directing the Mission. If the
 worker reports an access problem or you have concrete evidence that missing
 access is blocking its work, investigate and use your executive grant authority

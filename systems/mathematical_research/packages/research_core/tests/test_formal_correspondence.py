@@ -114,7 +114,8 @@ class FormalCorrespondenceTests(unittest.TestCase):
         stamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
         review_scope = self.send(reviewer)["formal_correspondence"]
         review = self.committed(reviewer, review_scope, {"disposition": "no_material_objection",
-            "review_finding": "No objection raised in this fixture review."}, "r")
+            "review_finding": "No objection raised in this fixture review.",
+            "second_judgment_reason": "Determine whether the strict sign also holds at the boundary."}, "r")
         admitter = self.assignment("admitter", case, "d")
         scope = self.send(admitter)["formal_correspondence"]
         stamp_d = datetime.now(timezone.utc).isoformat(timespec="milliseconds")

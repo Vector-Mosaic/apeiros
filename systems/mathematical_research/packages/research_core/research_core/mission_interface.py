@@ -7,7 +7,7 @@ authority issuance. Unsupported semantic operations are rejected directly.
 
 from __future__ import annotations
 
-from .scientific_target import for_project
+from .scientific_target import BSD, for_project
 
 import base64
 import hashlib
@@ -710,6 +710,15 @@ class FormalCaseDecided(MissionInterfaceError):
                          f"The frozen Case already has a Decision ({disposition}). "
                          f"Read {decision_handle} for the exact judgment.")
         self.decision_handle = decision_handle
+
+
+class IntermediateSecondJudgmentUnneeded(MissionInterfaceError):
+    def __init__(self, review_ref: AdmissionEvidenceRef | None) -> None:
+        self.review_handle = review_ref.retrieval_handle if review_ref is not None else None
+        message = "This BSD intermediate Case uses a single independent Review. No separate admitter was requested."
+        if self.review_handle is not None:
+            message += f" Read {self.review_handle} for the exact Review."
+        super().__init__("participant_formal_second_judgment_unneeded", message)
 
 
 class FormalGrantLaunchPending(MissionInterfaceError):
@@ -2413,12 +2422,15 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
         from .intermediate_admission import INTERMEDIATE_CASE_PREFIX
         case_ref = AdmissionEvidenceRef.from_payload(grant["case_ref"])
         intermediate = case_ref.evidence_id.startswith(INTERMEDIATE_CASE_PREFIX)
+        second_judgment_request = None
         if intermediate:
             from .participant_formal import read_intermediate_candidate
             if "participant_binding" not in grant:
                 raise MissionInterfaceError("admission_grant_invalid", "Intermediate Admission requires a participant grant.")
             case = self._store.read_intermediate_case(case_ref)
             candidate = read_intermediate_candidate(self, case.candidate_ref)
+            if for_project(case.project_id) == BSD:
+                second_judgment_request = self._store.read_intermediate_second_judgment_request(case_ref)
         else:
             case = self._store.read_complete_claim_admission_case(case_ref)
             candidate = self._candidate_a1_review_candidate(
@@ -2548,6 +2560,11 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
                 "mode": "retrieve",
                 "role": grant["role"],
                 "case_ref": self._admission_outward_ref(case_ref),
+                **({"second_judgment_request": {
+                    "reference": self._admission_outward_ref(second_judgment_request.ref),
+                    "retrieval_handle": second_judgment_request.ref.retrieval_handle,
+                    "reason": second_judgment_request.second_judgment_reason,
+                }} if second_judgment_request is not None else {}),
                 "items": selected,
                 "next_cursor": None if next_position >= len(items) else self._admission_cursor(str(grant["grant_id"]), page_size, next_position),
                 "canonical_effect": "none", "public_effect": "none",
@@ -2617,6 +2634,9 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
             parsed = validator(request)
         except MissionOperationContractError as exc:
             raise MissionInterfaceError(exc.code, exc.message) from exc
+        if "second_judgment_reason" in parsed:
+            raise MissionInterfaceError("admission_second_judgment_ineligible",
+                "A complete-target Review always proceeds through separate Admission.")
         mode = str(parsed["mode"])
         if mode == "usage":
             return deep_freeze(

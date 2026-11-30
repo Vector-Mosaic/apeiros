@@ -27,7 +27,7 @@ from .complete_claim_admission import (
 )
 from .intermediate_admission import (
     INTERMEDIATE_CASE_PREFIX, ClaimRevisionRef, IneligibleIntermediateClaimKind, IntermediateCase, IntermediateDecision,
-    IntermediateReview, PublishedClaim, candidate_claim,
+    IntermediateReview, IntermediateSecondJudgmentRequest, candidate_claim, requires_separate_decision,
 )
 from .context_revision import read_context_revision
 from .json_support import canonical_json_bytes
@@ -38,7 +38,7 @@ from .mission_operation_contract import (
 )
 from .participant_authority import authority_actor, validated_participant_binding
 from .research_model import deep_freeze, deep_thaw
-from .scientific_target import RH, for_project
+from .scientific_target import BSD, RH, for_project
 
 
 FORMAL_ROLES = frozenset({"candidate_a1_reviewer", "admission_reviewer", "admitter"})
@@ -178,7 +178,7 @@ def validate_formal_commit(state: Any, authority: Mapping[str, Any], command: st
     facts = authorize_participant(state, authority["binding"])
     if not facts["current_holder"] or facts["preparing"] or facts["work_disposition"] != "continue":
         raise ValueError("formal effect requires its current active holder")
-    if command in {"commit_complete_claim_admission_case", "commit_intermediate_case"}:
+    if command in {"commit_complete_claim_admission_case", "commit_intermediate_case", "request_intermediate_second_judgment"}:
         if facts["role"] != "role1":
             raise ValueError("only Role1 may open a formal Admission Case")
         return
@@ -279,6 +279,11 @@ def _target_content(service: Any, scope: Mapping[str, Any], *, permit_triaged: b
     _require_undecided_case_or_original_grant(decision, reviews, grant_id)
     review_ref = None
     if scope["role"] == "admitter":
+        if isinstance(case, IntermediateCase) and for_project(case.project_id) == BSD:
+            request = service._store.read_intermediate_second_judgment_request(case_ref)
+            if not requires_separate_decision(case, reviews, request):
+                from .mission_interface import IntermediateSecondJudgmentUnneeded
+                raise IntermediateSecondJudgmentUnneeded(reviews[-1].ref if reviews else None)
         if not reviews:
             _fail("participant_formal_review_missing", "The exact Case has no independent Admission Review.")
         review_ref = reviews[-1].ref
@@ -446,7 +451,10 @@ def execute_participant_formal(service: Any, request: Mapping[str, Any], *, gran
                             **({"terminal_reconstruction": TERMINAL_RECONSTRUCTION_GUIDANCE}
                                if role != "candidate_a1_reviewer" and not intermediate else {}),
                             **({"submission_fields": INTERMEDIATE_REVIEW_GUIDANCE if role == "admission_reviewer" else INTERMEDIATE_DECISION_GUIDANCE,
-                                "submission_effect": "An author-disjoint approve Decision after a separate favorable review atomically publishes only this intermediate claim revision. The complete-target process owns the terminal verdict."}
+                                "submission_effect": (
+                                    "One favorable independent review ordinarily publishes the exact BSD intermediate claim with its reasoning and qualifications. Role1 or the reviewer can request a separate admitter by naming a pivotal issue in second_judgment_reason before publication. A material objection blocks publication. A previously recorded two-stage Review retains its required Decision."
+                                    if for_project(service.project_id) == BSD else
+                                    "An author-disjoint approve Decision after a separate favorable review atomically publishes only this intermediate claim revision. The complete-target process owns the terminal verdict.")}
                                if intermediate else {}),
                             "target": deep_thaw(grant["candidate_ref"] if role == "candidate_a1_reviewer" else grant["case_ref"]),
                             "target_retrieval_handle": (
@@ -513,10 +521,12 @@ def _submit_admission(service: Any, parsed: Mapping[str, Any], grant: Mapping[st
         if "reconstruction" in parsed or "verified_reconstruction" in parsed:
             _fail("intermediate_admission_terminal_field",
                   INTERMEDIATE_REVIEW_GUIDANCE if reviewing else INTERMEDIATE_DECISION_GUIDANCE)
-        case = service._store.read_intermediate_case(case_ref)
+        case, previous_reviews, _ = service._store.read_intermediate_adjudication(case_ref)
         baseline = _intermediate_baseline(service)
     else:
         case = service._store.read_complete_claim_admission_case(case_ref)
+    if "second_judgment_reason" in parsed and (not intermediate or for_project(case.project_id) != BSD):
+        _fail("admission_second_judgment_ineligible", "Only a BSD intermediate Review accepts a pivotal issue for a second judgment.")
     actor = AdmissionActorProvenance(role=ADMISSION_REVIEWER_ROLE if reviewing else ADMISSION_ADMITTER_ROLE,
         identity=authority_actor(authority), thread_id=authority.native_thread_id, **_actor_values(grant))
     def resolve_citation(value: Mapping[str, Any]) -> AdmissionOwnerRevisionRef:
@@ -541,7 +551,10 @@ def _submit_admission(service: Any, parsed: Mapping[str, Any], grant: Mapping[st
                    "prior_review_ref": prior, "objection_resolutions": parse_objection_resolutions(
                        parsed.get("objection_resolutions", ()), resolve_citation)}
         if intermediate:
-            record = IntermediateReview(**details)
+            original = next((r for r in previous_reviews if r.reviewer.grant_id == actor.grant_id), None)
+            policy = "single_review" if for_project(case.project_id) == BSD else None
+            record = IntermediateReview(**details, review_policy=original.review_policy if original else policy,
+                                        second_judgment_reason=parsed.get("second_judgment_reason"))
             if prior is not None:
                 record.check_prior_review(service._store.read_intermediate_review(prior))
             commit = service._store.commit_intermediate_review
@@ -573,16 +586,16 @@ def _submit_admission(service: Any, parsed: Mapping[str, Any], grant: Mapping[st
         participant_authority=authority.to_mapping(), record=record,
         source={"capture_id": capture_id, "artifact_ordinal": 0, "exact_scope": scope}, lease=service._writer_lease(),
         command_id=command, actor=actor.identity, expected_canonical_authority_digest=authority.canonical_authority_digest)
-    published = intermediate and not reviewing and record.disposition == ADMISSION_DECISION_AUTHORIZE
+    published_claim = outcome.result["result"].get("published_claim") if intermediate else None
     ref = AdmissionEvidenceRef(record.evidence.evidence_id, 1, record.payload_digest)
     return deep_freeze({"schema_version": f"mathematical_research.{domain}_submission.v1",
         "mode": "submit", "status": "completed", "role": actor.role, "disposition": record.disposition,
         "record_ref": service._admission_outward_ref(ref), "retrieval_handle": ref.retrieval_handle,
-        **({"published_claim": PublishedClaim.from_authorization(case, review, record).claim_ref.to_payload()} if published else {}),
+        **({"published_claim": published_claim} if published_claim is not None else {}),
         "canonical_result_binding": deep_thaw(getattr(record, "canonical_result_binding", None)),
         "candidate_a1_effect": "resolve_exact_a1_as_independently_invalidated" if not intermediate and not reviewing and record.disposition == ADMISSION_DECISION_REJECT else "none",
-        "replayed": outcome.replayed, "canonical_effect": "published_intermediate_claim" if published else "none",
-        "mathematical_effect": "admitted_intermediate_claim" if published else "none",
+        "replayed": outcome.replayed, "canonical_effect": "published_intermediate_claim" if published_claim is not None else "none",
+        "mathematical_effect": "admitted_intermediate_claim" if published_claim is not None else "none",
         "mission_effect": "none", "strategy_effect": "none", "public_effect": "none"})
 
 
@@ -600,7 +613,7 @@ def _open_intermediate_case(service: Any, proposal: Mapping[str, Any], ref: Cand
         baseline_authority_digest=authority.canonical_authority_digest, claim_id=proposal["claim_id"],
         expected_head=None if proposal["expected_head"] is None else ClaimRevisionRef.from_payload(proposal["expected_head"]),
         dependencies=tuple(ClaimRevisionRef.from_payload(item) for item in proposal["dependencies"]),
-        change_basis=proposal["change_basis"], claim=claim,
+        change_basis=proposal["change_basis"], claim=claim, second_judgment_reason=proposal.get("second_judgment_reason"),
         proof_criterion_subjects=(THETA_CRITERION_SUBJECTS
             if for_project(service.project_id) == RH and proposal["claim_id"] == THETA_CRITERION_ID else ()),
         source_closure=tuple(AdmissionOwnerRevisionRef.from_payload(item) for item in
@@ -623,6 +636,25 @@ def open_participant_admission_case(service: Any, request: Mapping[str, Any], *,
     facts = authority.material["authorization"]
     if authority.role != "role1" or not facts["current_holder"] or facts["preparing"] or facts["work_disposition"] != "continue":
         _fail("participant_formal_permission_denied", "Opening a formal Case requires the current Role1 holder.")
+    if "case_ref" in parsed:
+        case_ref = service._admission_ref_from_selector(parsed["case_ref"])
+        if for_project(service.project_id) != BSD or not case_ref.evidence_id.startswith(INTERMEDIATE_CASE_PREFIX):
+            _fail("admission_second_judgment_ineligible", "A second judgment request names an exact BSD intermediate Case.")
+        case = service._store.read_intermediate_case(case_ref)
+        if case.mission_id != service._mission_id or case.project_id != service.project_id:
+            _fail("participant_formal_case_mismatch", "The selected Case belongs to another Mission.")
+        record = IntermediateSecondJudgmentRequest(candidate_ref=case.candidate_ref, case_ref=case_ref,
+            requested_by=authority.binding, second_judgment_reason=parsed["second_judgment_reason"], target_selector=BSD.selector)
+        outcome = service._store.request_intermediate_second_judgment(record=record,
+            baseline_snapshot=_intermediate_baseline(service), participant_authority=authority.to_mapping(),
+            lease=service._writer_lease(), actor=authority_actor(authority),
+            command_id="intermediate-second-judgment:" + record.evidence_id,
+            expected_canonical_authority_digest=authority.canonical_authority_digest)
+        return deep_freeze({"schema_version": "mathematical_research.intermediate_second_judgment_request_result.v1",
+            "status": "second_judgment_requested", "case_ref": service._admission_outward_ref(case_ref),
+            "request_ref": service._admission_outward_ref(record.ref), "retrieval_handle": record.ref.retrieval_handle,
+            "replayed": outcome.replayed, "canonical_effect": "none", "mathematical_effect": "none",
+            "mission_effect": "none", "strategy_effect": "none", "public_effect": "none"})
     selector = parsed["candidate_ref"]
     kind, candidate_id = service._parse_record_id(selector["id"])
     if kind != "candidate":

@@ -186,11 +186,19 @@ class ParticipantMissionInterfaceMixin:
         if mode == "prepare_operation":
             if set(request) != {"mode", "request"} or binding is None:
                 raise ValueError("operation preflight requires the original request and actual participant binding")
+            from .mission_interface import IntermediateSecondJudgmentUnneeded
             from .mission_organization import derive_organization_operation
             with self._store.direct_recovery_read_scope():
                 self._participant_authority_in_snapshot(binding)
                 proposed = derive_organization_operation(self._organization_state(), request["request"], binding=binding,
                     admitted_result=self._store.read_admitted_result(self._mission_id))
+                try:
+                    self._store.check_intermediate_admitter_assignment(self._mission_id, request["request"])
+                except IntermediateSecondJudgmentUnneeded as exc:
+                    return {"mission_id": self._mission_id, "state": "not_prepared",
+                            "operation_id": request["request"]["operation_id"], "operation": request["request"]["operation"],
+                            "error": {"code": exc.code, "outcome": "not_executed",
+                                      **({"review_handle": exc.review_handle} if exc.review_handle is not None else {})}}
                 return {"mission_id": self._mission_id, "state": "proposed_only",
                         "operation_id": request["request"]["operation_id"],
                         "operation": request["request"]["operation"],

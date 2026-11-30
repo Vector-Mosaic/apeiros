@@ -4,12 +4,17 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 from . import workspace_store as ws
-from .complete_claim_admission import ADMISSION_DECISION_AUTHORIZE
+from .complete_claim_admission import ADMISSION_DECISION_AUTHORIZE, ADMISSION_REVIEW_NO_MATERIAL_OBJECTION
 from .intermediate_admission import (
-    IntermediateCase, IntermediateDecision, IntermediateReview, PublishedClaim, intermediate_from_evidence,
+    IntermediateCase, IntermediateDecision, IntermediateReview, IntermediateSecondJudgmentRequest,
+    PublishedClaim, intermediate_from_evidence, requires_separate_decision,
 )
 from .participant_authority import validated_participant_binding
 from .research_model import deep_thaw
+
+
+class SecondJudgmentRequestedDuringReview(ws.StaleCommandError):
+    """The writer observed a Role1 request after the review projection was prepared."""
 
 
 def publication_from_payload(payload: Mapping[str, Any]) -> PublishedClaim:
@@ -21,11 +26,13 @@ def publication_from_payload(payload: Mapping[str, Any]) -> PublishedClaim:
     return PublishedClaim.from_evidence(ws._evidence_from_semantic_record(document, revision=revision))
 
 
-def _command_for(record) -> str:
+def _command_for(record, *, publish_review=False) -> str:
     if type(record) is IntermediateCase:
         return "commit_intermediate_case"
+    if type(record) is IntermediateSecondJudgmentRequest:
+        return "request_intermediate_second_judgment"
     if type(record) is IntermediateReview:
-        return "commit_intermediate_review"
+        return "publish_intermediate_claim" if publish_review else "commit_intermediate_review"
     if type(record) is IntermediateDecision:
         if record.disposition == ADMISSION_DECISION_AUTHORIZE:
             return "publish_intermediate_claim"
@@ -34,9 +41,9 @@ def _command_for(record) -> str:
 
 
 def _submission_rows(record, source) -> tuple[Mapping[str, Any], ...]:
-    if type(record) is IntermediateCase:
+    if type(record) in (IntermediateCase, IntermediateSecondJudgmentRequest):
         if source is not None:
-            raise ValueError("an intermediate Case derives from its frozen Candidate")
+            raise ValueError("a Role1 Case operation carries its authenticated execution and frozen scientific subject")
         return ()
     if (not isinstance(source, Mapping) or set(source) != {"capture_id", "artifact_ordinal", "exact_scope"}
         or not isinstance(source["capture_id"], str) or not source["capture_id"].strip()
@@ -68,12 +75,17 @@ def _projection(record, source, published):
     primary = record.evidence
     semantic, rows, advance = ws._evidence_revision_projection(primary, primary.subject, sources, (), None, None)
     advances = (advance,)
-    if _command_for(record) != "publish_intermediate_claim":
+    if _command_for(record, publish_review=published is not None) != "publish_intermediate_claim":
         if published is not None:
-            raise ValueError("an intermediate claim publication requires a positive Decision")
+            raise ValueError("an intermediate claim publication requires a favorable formal judgment")
         return semantic, rows, advances
-    if type(published) is not PublishedClaim or published.decision_ref != record.ref:
-        raise ValueError("positive Decision requires its exact corresponding publication")
+    if type(published) is not PublishedClaim:
+        raise ValueError("a favorable judgment must include its exact publication")
+    if type(record) is IntermediateReview:
+        if published.decision_ref is not None or published.review_ref != record.ref:
+            raise ValueError("a direct publication must identify its authorizing Review")
+    elif published.decision_ref != record.ref:
+        raise ValueError("an admitter publication must identify its authorizing Decision")
     prior = published.expected_head
     previous_revision = prior.revision if prior is not None and prior.revision > 0 else None
     previous_digest = prior.payload_sha256 if previous_revision is not None else None
@@ -88,7 +100,7 @@ def _projection_from_source(source):
     """Independently reconstruct the physical effect from the exact typed input."""
     semantic = source.semantic_payload
     primary = intermediate_from_evidence(ws._evidence_from_semantic_record(semantic.get("record"), revision=1))
-    if (source.command_kind != _command_for(primary) or source.target_head_key != "evidence:" + primary.evidence_id
+    if (source.command_kind != _command_for(primary, publish_review="publication" in semantic) or source.target_head_key != "evidence:" + primary.evidence_id
         or source.expected_target_revision is not None or source.dependency_heads):
         raise ValueError("intermediate command differs from its exact formal record")
     captures = semantic.get("sources")
@@ -123,21 +135,39 @@ def commit_intermediate(store, expected_type, record, source, participant_author
     if type(record) is not expected_type:
         raise TypeError("intermediate Admission requires the exact record for this command")
     record.verify_prepared()
-    command = _command_for(record)
     published = None
-    if command == "publish_intermediate_claim":
+    if (type(record) is IntermediateReview and record.review_policy is not None
+            and record.disposition == ADMISSION_REVIEW_NO_MATERIAL_OBJECTION):
+        with store.direct_recovery_read_scope():
+            case, reviews, _ = store.read_intermediate_adjudication(record.case_ref)
+            request = store.read_intermediate_second_judgment_request(record.case_ref)
+        if not requires_separate_decision(case, (*reviews, record), request):
+            published = PublishedClaim.from_authorization(case, record, None)
+    elif type(record) is IntermediateDecision and record.disposition == ADMISSION_DECISION_AUTHORIZE:
         with store.direct_recovery_read_scope():
             case = store.read_intermediate_case(record.case_ref)
             review = store.read_intermediate_review(record.review_ref)
         published = PublishedClaim.from_authorization(case, review, record)
-    semantic, rows, advances = _projection(record, source, published)
-    return store._apply_successor_storage_command(
-        family=ws.RevisionCommandFamily.EVIDENCE, command_kind=command, command_id=command_id,
-        lease=lease, actor=actor, executive_epoch_id=None, participant_authority=participant_authority,
-        baseline_snapshot=baseline_snapshot, expected_canonical_authority_digest=expected_canonical_authority_digest,
-        request={"evidence_id": record.evidence_id, "semantic_payload_digest": ws.canonical_payload(semantic).sha256},
-        semantic_payload=semantic, auxiliary_writes=rows, evidence_head_advances=advances,
-        target_head_key="evidence:" + record.evidence_id)
+
+    def persist(publication):
+        command = _command_for(record, publish_review=publication is not None)
+        semantic, rows, advances = _projection(record, source, publication)
+        return store._apply_successor_storage_command(
+            family=ws.RevisionCommandFamily.EVIDENCE, command_kind=command, command_id=command_id,
+            lease=lease, actor=actor, executive_epoch_id=None, participant_authority=participant_authority,
+            baseline_snapshot=baseline_snapshot, expected_canonical_authority_digest=expected_canonical_authority_digest,
+            request={"evidence_id": record.evidence_id, "semantic_payload_digest": ws.canonical_payload(semantic).sha256},
+            semantic_payload=semantic, auxiliary_writes=rows, evidence_head_advances=advances,
+            target_head_key="evidence:" + record.evidence_id)
+
+    try:
+        return persist(published)
+    except SecondJudgmentRequestedDuringReview:
+        # No scientific effect committed. Preserve the existing Capture and
+        # grant while recording its Review under the newly requested route.
+        from .participant_operations import discard_uncommitted_participant_effect
+        discard_uncommitted_participant_effect(command_id, "publish_intermediate_claim")
+        return persist(None)
 
 
 def verify_intermediate_replay(store, connection, source, project_commit: int) -> None:

@@ -2935,8 +2935,9 @@ def participant_admission_case_request_schema() -> Mapping[str, Any]:
         "expected_head": _nullable(claim_ref),
         "dependencies": _array(claim_ref),
         "change_basis": _TEXT,
-    })
-    return deep_freeze(_closed({
+        "second_judgment_reason": _SECOND_JUDGMENT_REASON,
+    }, required=("claim_id", "expected_head", "dependencies", "change_basis"))
+    opening = _closed({
         **admission_case_request_schema()["properties"],
         "intermediate": {**intermediate, "description": (
             "Open intermediate review of the frozen Candidate's exact lemma or mathematical_statement. "
@@ -2944,7 +2945,12 @@ def participant_admission_case_request_schema() -> Mapping[str, Any]:
             "file the proposition under a new linked Candidate ID and select its exact revision here. "
             "Complete claims about the Mission target require their admission-ready A1."
         )},
-    }, required=["candidate_ref"]))
+    }, required=["candidate_ref"])
+    request_second_judgment = _closed({
+        "case_ref": _exact_evidence_ref_schema(),
+        "second_judgment_reason": _SECOND_JUDGMENT_REASON,
+    })
+    return deep_freeze({"oneOf": [opening, request_second_judgment]})
 
 
 def _validate_admission_contract_request(
@@ -3034,6 +3040,10 @@ INTERMEDIATE_REVIEW_GUIDANCE = (
     "For an intermediate claim, put your mathematical derivation in review_finding and its sources in cited_basis. "
     "Reserve the reconstruction field for a favorable complete-target Review."
 )
+_SECOND_JUDGMENT_REASON = {
+    "type": "string", "minLength": 1, "pattern": r"\S",
+    "description": "For a BSD intermediate case, name the pivotal mathematical issue that warrants a separate admitter.",
+}
 INTERMEDIATE_DECISION_GUIDANCE = (
     "For an intermediate claim, explain the decisive inference in decision_basis. "
     "Reserve verified_reconstruction for a complete-target authorization."
@@ -3058,6 +3068,7 @@ def admission_review_request_schema() -> Mapping[str, Any]:
                         "mode": {"const": "submit"},
                         "disposition": _enum(*ADMISSION_REVIEW_DISPOSITIONS),
                         "review_finding": {**_TEXT, "description": INTERMEDIATE_REVIEW_GUIDANCE},
+                        "second_judgment_reason": _SECOND_JUDGMENT_REASON,
                         "reconstruction": _closed({
                             "hypotheses": {**_TEXT, "description": "State the assumptions and domains actually checked."},
                             "derivation": {**_TEXT, "description": "For a favorable complete-target Review only. Give your independent decisive inference and cite exact sources in cited_basis."},

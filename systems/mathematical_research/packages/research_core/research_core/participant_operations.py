@@ -171,6 +171,18 @@ def bind_participant_effect(*, command_id: str, command_kind: str,
     return scope.effect(command_id, command_kind, participant_authority)
 
 
+def discard_uncommitted_participant_effect(command_id: str, command_kind: str) -> None:
+    """Release the most recent in-memory binding after its transaction rolled back."""
+    scope = _ACTIVE.get()
+    if scope is None:
+        return
+    identity = scope.command_id(command_id)
+    if (not scope._effects or next(reversed(scope._effects)) != identity
+            or scope._effects[identity]["command_kind"] != command_kind):
+        raise ValueError("only the current uncommitted owner effect can be rebound")
+    del scope._effects[identity]
+
+
 def participant_effect_owner_references(*, writes: Sequence[Any], auxiliary_writes: Sequence[Any],
                                         evidence_head_advances: Sequence[Any]) -> tuple[Mapping[str, Any], ...]:
     """Expose exact owner locators from the already-issued Store projection.

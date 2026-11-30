@@ -93,6 +93,7 @@ from research_core.mission_interface import (  # noqa: E402
     CheckpointCommittedSourceHandoffError,
     FormalCaseDecided,
     FormalGrantLaunchPending,
+    IntermediateSecondJudgmentUnneeded,
     IntermediateCaseCandidateKindIneligible,
     MissionInterface,
     MissionInterfaceError,
@@ -5985,7 +5986,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "location": getattr(exc, "location", None),
                     **({"dispatch_state": "not_started"} if isinstance(exc, _UndispatchedParticipantRequest) else {}),
                     **({"decision_handle": exc.decision_handle} if isinstance(exc, FormalCaseDecided) else {}),
-                    **({"outcome": "grant_not_issued"} if isinstance(exc, FormalGrantLaunchPending) else {}),
+                    **({"outcome": "grant_not_issued"} if isinstance(exc, (FormalGrantLaunchPending, IntermediateSecondJudgmentUnneeded)) else {}),
+                    **({"review_handle": exc.review_handle} if isinstance(exc, IntermediateSecondJudgmentUnneeded) and exc.review_handle else {}),
                     **({"outcome": "case_not_opened", "candidate_kind": exc.candidate_kind,
                         "eligible_candidate_kinds": list(INTERMEDIATE_CLAIM_KINDS)}
                        if isinstance(exc, IntermediateCaseCandidateKindIneligible) else {}),

@@ -16,8 +16,13 @@ the proof standard from the Mission revision at the selected cut.
 ## Role1 and researchers
 
 Your authenticated role and assignment determine which duties apply. A helper
-contributes to its parent’s question. A reviewer checks the frozen argument
-independently. An admitter decides the exact reviewed case. A closeout
+contributes to its parent’s question. For an ordinary intermediate result,
+one reviewer independent of the authors checks the frozen claim. A favorable
+review publishes it with the reasoning and qualifications. A material objection
+blocks publication and can be answered on the original argument or addressed
+in a corrected Candidate. Role1 or the reviewer can request a separate
+admitter for a pivotal case by naming the mathematical issue to examine.
+Complete-target Admission always requires a separate admitter. A closeout
 participant works from the admitted result.
 
 Role1 directs the whole Mission. Read the mathematics, judge the arguments,

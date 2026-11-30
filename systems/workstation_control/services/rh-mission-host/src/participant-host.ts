@@ -1,4 +1,4 @@
-import { RH_PROJECT_ID, scientificProject } from './scientific-project.js'
+import { BSD_PROJECT_ID, RH_PROJECT_ID, scientificProject } from './scientific-project.js'
 import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -19,7 +19,7 @@ import type { MissionHostConfig } from './config.js'
 import type { MissionExecutionObserver } from './execution-observer.js'
 import type { JsonObject, ParticipantBinding, ParticipantMissionOwnerBridge } from './mission-bridge.js'
 import { MissionBridgeError } from './mission-bridge.js'
-import { exactOwnerRetrievalHandle, intermediateCaseKindRefusal, missionLaunchContract, modelMissionCall, modelMissionUsage, participantFormalGrantRefusal, participantRequestCorrection, participantResearchReadCorrection, participantShapeRejectedBeforeDispatch, requireMissionHostSnapshot } from './mission-host.js'
+import { exactOwnerRetrievalHandle, intermediateCaseKindRefusal, intermediateSecondJudgmentUnneeded, missionLaunchContract, modelMissionCall, modelMissionUsage, participantFormalGrantRefusal, participantRequestCorrection, participantResearchReadCorrection, participantShapeRejectedBeforeDispatch, requireMissionHostSnapshot } from './mission-host.js'
 import { openingMissionHandle, planOpeningDelivery } from './opening-delivery.js'
 import { ParticipantSendRequestError, participantMessageId, type ParticipantCommunications, type ParticipantInputOpportunity } from './participant-communications.js'
 import { ParticipantAdmissionDeniedError } from './participant-control.js'
@@ -206,6 +206,13 @@ export function originalOperationRead(originalId: string): JsonObject {
   return { tool: 'rh_mission_organization', arguments: { operation: 'original_operation', input: { operation_id: originalId } } }
 }
 
+function unnecessaryAdmitterReceipt(operationId: string, outcome: 'not_executed' | 'grant_not_issued', reviewHandle: string | null): JsonObject {
+  return { status: 'rejected', operation_id: operationId, error: { code: 'participant_formal_second_judgment_unneeded', outcome },
+    ...(reviewHandle ? { review_read: { tool: 'rh_mission_research_read', arguments: { mode: 'retrieve', selection: {
+      mode: 'read', purpose: 'Read the independent Review on this exact intermediate Case.', ids: [reviewHandle] } } } } : {}),
+    meaning: 'This intermediate Case has no pending second judgment. Its independent reviewer handles ordinary publication.' }
+}
+
 function ownUnconfirmedScientificSubmission(original: ParticipantOperationState | null, recipient: ParticipantBinding): JsonObject | null {
   if (!original || original.state !== 'completed' || original.success !== false || original.response?.status !== 'not_confirmed'
     || original.response.operation_id !== original.operationId || (original.request as JsonObject | null)?.tool !== 'rh_mission') return null
@@ -225,18 +232,20 @@ function retainedAdmissionDenial(original: ParticipantOperationState): boolean {
   if (original.success !== false || original.response?.status !== 'rejected') return false
   const request = original.request as JsonObject | null
   const tool = request?.tool
+  const retainedReview = tool === 'rh_mission_organization'
+    && (request?.arguments as JsonObject | null)?.operation === 'submit_intermediate_review'
   if (error?.code === 'intermediate_admission_candidate_kind_ineligible' && error.outcome === 'case_not_opened') {
     return tool === 'rh_mission_admission_open' || (tool === 'rh_mission_organization'
       && (request?.arguments as JsonObject | null)?.operation === 'open_intermediate_admission_case')
   }
-  if (tool === 'rh_mission_formal_grant' && (error?.code === 'participant_formal_case_decided'
+  if (tool === 'rh_mission_formal_grant' && (error?.code === 'participant_formal_case_decided' || error?.code === 'participant_formal_second_judgment_unneeded'
     || error?.code === 'participant_formal_grant_launch_pending')) return error.outcome === 'grant_not_issued'
   if (error?.outcome !== 'not_executed') return false
-  if (tool === 'rh_mission_organization' && error.code === 'participant_organization_input_invalid') return true
-  if (tool === 'rh_mission_admission' && error.code === 'intermediate_admission_terminal_field') return true
+  if (tool === 'rh_mission_organization' && (error.code === 'participant_organization_input_invalid' || error.code === 'participant_formal_second_judgment_unneeded')) return true
+  if ((tool === 'rh_mission_admission' || retainedReview) && error.code === 'intermediate_admission_terminal_field') return true
   if (tool === 'rh_mission' && error.code === 'mission_operation_request_invalid') return true
   if (tool === 'rh_mission_message' && error.code === 'participant_message_send_invalid') return true
-  if (tool === 'rh_mission_a1_review' || tool === 'rh_mission_admission') return error.code === 'participant_runtime_formal_grant_required'
+  if (tool === 'rh_mission_a1_review' || tool === 'rh_mission_admission' || retainedReview) return error.code === 'participant_runtime_formal_grant_required'
   return (tool === 'rh_mission' || tool === 'rh_mission_formal_grant')
     && (error.code === 'participant_execution_paused' || error.code === 'participant_control_admission_closed')
 }
@@ -490,6 +499,7 @@ function stoppedSubmission(call: DynamicToolCall, execution: ParticipantExecutio
     }
     if (call.threadId !== execution.nativeThreadId || execution.role === 'closeout') return null
     return participantOrganizationWrites.has(operation) || (operation === 'open_intermediate_admission_case' && execution.role === 'role1')
+      || (operation === 'submit_intermediate_review' && execution.role === 'admission_reviewer')
       ? operation : null
   }
   if (call.threadId !== execution.nativeThreadId || !call.arguments || typeof call.arguments !== 'object') return null
@@ -622,13 +632,46 @@ export class ParticipantMissionHost {
     })
   }
 
-  private async organizationUsage(input: JsonObject, binding: ParticipantBinding, signal: AbortSignal, needsIntermediateOpener: boolean): Promise<JsonObject> {
+  // A resumed native thread retains the dynamic tool schema it was created with.
+  // Its organization envelope can carry missing arguments to the same formal owner.
+  private retainedAdmissionGuide(execution: ParticipantExecutionRecord): JsonObject | null {
+    const bsd = this.config.projectId === BSD_PROJECT_ID
+    if (execution.role === 'role1') {
+      const opener = execution.request.dynamicTools.find(tool => tool.name === 'rh_mission_admission_open')
+      const current = this.config.participantAdmissionCaseInputSchema
+      if (!opener || isDeepStrictEqual(opener.inputSchema, current)) return null
+      if (!bsd && !isDeepStrictEqual(opener.inputSchema, this.config.admissionCaseInputSchema)) return null
+      const branches = current.oneOf as JsonObject[]
+      const candidate = { ...branches[0], required: ['candidate_ref', 'intermediate'] }
+      return { tool: 'rh_mission_organization', operation: 'open_intermediate_admission_case',
+        input_schema: bsd ? { oneOf: [candidate, branches[1]] } : candidate,
+        meaning: 'Open intermediate review of an exact lemma or mathematical_statement Candidate with its predecessor claim, dependencies and reason. If a construction yields a proposition worth reviewing, first preserve it as a linked Candidate with its proof, scope, sources and qualifications.'
+          + (bsd ? ' To request a second independent judgment before publication, supply second_judgment_reason at opening, or send the exact open case_ref and second_judgment_reason.' : '') }
+    }
+    if (bsd && execution.role === 'admission_reviewer') {
+      const tool = execution.request.dynamicTools.find(tool => tool.name === 'rh_mission_admission')
+      if (!tool) return null
+      const reviewBranch = (schema: unknown) => {
+        const alternatives = (schema as { oneOf?: JsonObject[] } | null)?.oneOf
+        return alternatives?.find(branch => branch.properties && Object.hasOwn(branch.properties, 'review_finding'))
+      }
+      const retained = reviewBranch(tool.inputSchema)
+      if (!retained || Object.hasOwn(retained.properties as JsonObject, 'second_judgment_reason')) return null
+      const current = reviewBranch(this.config.admissionRequestSchema)!
+      return { tool: 'rh_mission_organization', operation: 'submit_intermediate_review',
+        input_schema: { ...current, required: [...(current.required as string[]), 'second_judgment_reason'] },
+        meaning: 'Submit your intermediate Review with a specific mathematical issue for a separate admitter. This uses your existing formal grant and holds publication for that judgment.' }
+    }
+    return null
+  }
+
+  private async organizationUsage(input: JsonObject, binding: ParticipantBinding, signal: AbortSignal, guide: JsonObject | null): Promise<JsonObject> {
     const target = input.for_operation
     const full = Object.keys(input).length === 0
     const targeted = Object.keys(input).length === 1 && typeof target === 'string'
     const original = target === 'original_operation'
-    const opener = needsIntermediateOpener && target === 'open_intermediate_admission_case'
-    if (targeted && !original && !opener) {
+    const selected = guide !== null && target === guide.operation
+    if (targeted && !original && !selected) {
       return this.bridge.readOrganization({ mode: 'usage', for_operation: target }, binding, signal)
     }
     // The Host-only entries and syntax corrections require the same current
@@ -643,12 +686,9 @@ export class ParticipantMissionHost {
       meaning: 'Recover the original scientific, organization or Host tool outcome without reissuing it. This is not the calculation readOperation action, which addresses an exact native command operation.' }
     if (original) return originalGuide
     const guides: JsonObject = { ...index, original_operation_read: originalGuide }
-    if (needsIntermediateOpener) {
-      const guide = { tool: 'rh_mission_organization', operation: 'open_intermediate_admission_case',
-        input_schema: { ...this.config.participantAdmissionCaseInputSchema, required: ['candidate_ref', 'intermediate'] },
-        meaning: 'Open intermediate review of an exact lemma or mathematical_statement Candidate with its predecessor claim, dependencies and reason. If a construction yields a proposition worth reviewing, first preserve it as a linked Candidate with its proof, scope, sources and qualifications.' }
-      if (opener) return guide
-      guides.intermediate_admission_case = guide
+    if (guide) {
+      if (selected) return guide
+      guides[guide.operation === 'open_intermediate_admission_case' ? 'intermediate_admission_case' : 'intermediate_review_submission'] = guide
     }
     return guides
   }
@@ -1898,24 +1938,22 @@ export class ParticipantMissionHost {
         const request = object(call.arguments, 'organization request')
         const operation = text(request.operation, 'organization operation')
         const input = object(request.input, 'organization operation input')
-        // Native resume retains the original dynamic tool schema. A Role1 with
-        // the candidate-only opener can use its retained organization envelope
-        // to reach the same formal owner until this execution ends.
-        const retainedOpener = execution.request.dynamicTools.find(tool => tool.name === 'rh_mission_admission_open')
-        const needsIntermediateOpener = execution.role === 'role1' && !helper && retainedOpener !== undefined
-          && isDeepStrictEqual(retainedOpener.inputSchema, this.config.admissionCaseInputSchema)
         if (operation === 'usage') {
-          output = await this.organizationUsage(input, binding, context.signal, needsIntermediateOpener)
+          output = await this.organizationUsage(input, binding, context.signal, helper ? null : this.retainedAdmissionGuide(execution))
         } else if (operation === 'read' || operation === 'list') {
           output = await this.bridge.readOrganization({ ...input, mode: operation }, binding, context.signal)
-        } else if (operation === 'open_intermediate_admission_case') {
-          output = needsIntermediateOpener && input.intermediate != null
+        } else if (operation === 'open_intermediate_admission_case' || operation === 'submit_intermediate_review') {
+          const open = operation === 'open_intermediate_admission_case'
+          const eligibleInput = open
+            ? input.intermediate != null || (this.config.projectId === BSD_PROJECT_ID && input.case_ref != null && typeof input.second_judgment_reason === 'string')
+            : input.mode === 'submit' && typeof input.second_judgment_reason === 'string'
+          output = eligibleInput && this.retainedAdmissionGuide(execution)?.operation === operation
             ? await this.requireControl().admit(() => {
               ownerDispatchStarted = true
-              return this.requireTools().formal('rh_mission_admission_open', input, binding, context.signal, originalId)
+              return this.requireTools().formal(open ? 'rh_mission_admission_open' : 'rh_mission_admission', input, binding, context.signal, originalId)
             })
             : { status: 'error', error: { code: 'mission_operation_not_allowed',
-              message: 'This operation requires an intermediate proposal from Role1 with the retained Candidate-only opener. Use the formal tool delivered to your role.' } }
+              message: 'Use the formal tool delivered to your role. A retained participant whose schema lacks the needed intermediate fields can use the corresponding operation in its organization usage index.' } }
         } else if (operation === 'original_operation') {
           const requestedId = text(input.operation_id, 'original operation identity')
           let own: Awaited<ReturnType<ParticipantOperationCustody['read']>> | null = null
@@ -2011,8 +2049,11 @@ export class ParticipantMissionHost {
           ? argumentsObject.input as JsonObject | null : null
       const kindRefusal = intermediateRequest?.intermediate != null && admittedRequestDigest !== null && ownerDispatchStarted && !responseRecorded
         ? intermediateCaseKindRefusal(error) : null
-      const submissionCorrection = call.tool === 'rh_mission_admission' && admittedRequestDigest !== null && ownerDispatchStarted && !responseRecorded
-        ? intermediateSubmissionCorrection(error, argumentsObject) : null
+      const reviewRequest = call.tool === 'rh_mission_admission' ? argumentsObject
+        : call.tool === 'rh_mission_organization' && argumentsObject.operation === 'submit_intermediate_review'
+          ? argumentsObject.input as JsonObject | null : null
+      const submissionCorrection = reviewRequest && admittedRequestDigest !== null && ownerDispatchStarted && !responseRecorded
+        ? intermediateSubmissionCorrection(error, reviewRequest) : null
       if (readOnly) {
         response = { status: 'read_failed', operation_id: originalId, error: wireError(error),
           meaning: 'This read returned no usable result. Its operation_id identifies this call; it is not a mutating operation receipt. Use the tool usage contract to correct an invalid request; unresolved owner failures require diagnosis.' }
@@ -2049,6 +2090,8 @@ export class ParticipantMissionHost {
           && typeof argumentsObject.participant_id === 'string' && argumentsObject.participant_id !== binding.participantId) {
         response = { status: 'rejected', operation_id: originalId, error: { code: grantRefusal.code, outcome: 'grant_not_issued' },
           meaning: 'When Core checked this assignment, the formal worker was awaiting its native launch. The worker can resolve its own personal grant at startup. Role1 can continue directing the Mission without retrying or recovering this call.' }
+      } else if (grantRefusal?.code === 'participant_formal_second_judgment_unneeded') {
+        response = unnecessaryAdmitterReceipt(originalId, 'grant_not_issued', grantRefusal.reviewHandle)
       } else if (grantRefusal?.code === 'participant_formal_case_decided') {
         response = { status: 'rejected', operation_id: originalId, error: { code: grantRefusal.code, outcome: 'grant_not_issued' },
           decision_read: { tool: 'rh_mission_research_read', arguments: { mode: 'retrieve', selection: {
@@ -2184,6 +2227,14 @@ export class ParticipantMissionHost {
     // This is a no-effect owner derivation with current authority and exact
     // revisions. Inspection permission alone never licenses a native hold.
     const proposed = await this.bridge.readOrganization({ mode: 'prepare_operation', request }, binding, signal)
+    if (proposed.state === 'not_prepared') {
+      const refusal = intermediateSecondJudgmentUnneeded(proposed.error, 'not_executed')
+      if (!refusal || proposed.operation_id !== request.operation_id || proposed.operation !== request.operation
+          || proposed.mission_id !== this.config.missionId || !['assign_work', 'revise_assignment'].includes(request.operation)) {
+        throw new Error('Organization owner returned a mismatched assignment refusal')
+      }
+      return unnecessaryAdmitterReceipt(request.operation_id, 'not_executed', refusal.reviewHandle)
+    }
     const targets: JsonObject[] = []
     for (const value of (Array.isArray(proposed.proposed_changes) ? proposed.proposed_changes : [])) {
       const change = object(value, 'proposed organization change')

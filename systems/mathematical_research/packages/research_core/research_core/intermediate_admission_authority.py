@@ -7,13 +7,13 @@ from typing import Any
 
 from .candidate_revision import candidate_requires_a1
 from .complete_claim_admission import (
-    ADMISSION_DECISION_AUTHORIZE,
+    ADMISSION_DECISION_AUTHORIZE, ADMISSION_REVIEW_NO_MATERIAL_OBJECTION,
     AdmissionEvidenceRef, AdmissionMaterialObjection, AdmissionOwnerRevisionRef,
     parse_objection_resolutions,
 )
 from .json_support import canonical_json_bytes, loads_strict_json_object
 from .research_model import deep_thaw
-from .scientific_target import RH, for_project
+from .scientific_target import BSD, RH, for_project
 
 
 def _pin(value: Any) -> dict[str, Any]:
@@ -64,11 +64,18 @@ def premise_conflicts(
 def validate_intermediate_formal_actor(
     state: Any, authority: Mapping[str, Any], command: str, record: Any,
 ) -> None:
+    from .intermediate_admission import IntermediateReview
     from .participant_formal import validate_formal_commit
 
+    formal_command = command
     if command == "commit_intermediate_case" and record.opened_by != authority["binding"]:
         raise ValueError("Intermediate Case opener differs from actual Role1")
-    formal_command = "commit_intermediate_decision" if command == "publish_intermediate_claim" else command
+    if command == "request_intermediate_second_judgment":
+        if record.requested_by != authority["binding"]:
+            raise ValueError("Second judgment requester differs from actual Role1")
+        formal_command = "commit_intermediate_case"
+    if command == "publish_intermediate_claim":
+        formal_command = "commit_intermediate_review" if isinstance(record, IntermediateReview) else "commit_intermediate_decision"
     validate_formal_commit(state, authority, formal_command, record)
 
 
@@ -293,6 +300,7 @@ def _authenticate_submission(connection, source, prepared_auxiliary, *, case, re
     }
     if reviewing:
         submitted = IntermediateReview(**common, reviewer=actor, review_finding=request["review_finding"],
+            review_policy=record.review_policy, second_judgment_reason=request.get("second_judgment_reason"),
             prior_review_ref=record.prior_review_ref, objection_resolutions=parse_objection_resolutions(
                 request.get("objection_resolutions", ()), AdmissionOwnerRevisionRef.from_payload))
     else:
@@ -330,24 +338,29 @@ def validate_intermediate_inputs(store, connection, source, prepared_auxiliary, 
     """Bind a closed, actor-authorized formal effect to its exact scientific inputs."""
     from . import workspace_store as ws
     from .intermediate_admission import (
-        IntermediateCase, IntermediateDecision, IntermediateReview, PublishedClaim,
-        intermediate_decision_id, intermediate_from_evidence,
+        IntermediateCase, IntermediateDecision, IntermediateReview, IntermediateSecondJudgmentRequest, PublishedClaim,
+        intermediate_decision_id, intermediate_from_evidence, requires_separate_decision,
     )
-    from .intermediate_admission_store_read import find_record, read_case_reviews, read_record
+    from .intermediate_admission_store_read import find_record, read_case_reviews, read_record, read_second_judgment_request
     from .participant_formal import validate_formal_actor_source
     from .proof_criteria import THETA_CRITERION_ID
 
     command = source.command_kind
-    primary = {"commit_intermediate_case": IntermediateCase, "commit_intermediate_review": IntermediateReview,
-               "commit_intermediate_decision": IntermediateDecision, "publish_intermediate_claim": IntermediateDecision}
+    primary = {"commit_intermediate_case": (IntermediateCase,), "commit_intermediate_review": (IntermediateReview,),
+               "request_intermediate_second_judgment": (IntermediateSecondJudgmentRequest,),
+               "commit_intermediate_decision": (IntermediateDecision,),
+               "publish_intermediate_claim": (IntermediateDecision, IntermediateReview)}
     evidence = ws._evidence_from_semantic_record(source.semantic_payload.get("record"), revision=1)
     record = intermediate_from_evidence(evidence)
-    if type(record) is not primary[command] or source.target_head_key != f"evidence:{evidence.evidence_id}":
+    if type(record) not in primary[command] or source.target_head_key != f"evidence:{evidence.evidence_id}":
         raise ws.WorkspaceIntegrityError("Intermediate scientific record differs from its command or target")
     opening = isinstance(record, IntermediateCase)
+    requesting = isinstance(record, IntermediateSecondJudgmentRequest)
     reviewing = isinstance(record, IntermediateReview)
-    authorized = isinstance(record, IntermediateDecision) and record.disposition == ADMISSION_DECISION_AUTHORIZE
-    if authorized != (command == "publish_intermediate_claim") or authorized != ("publication" in source.semantic_payload):
+    authorized = command == "publish_intermediate_claim"
+    if authorized != ("publication" in source.semantic_payload):
+        raise ws.WorkspaceIntegrityError("An intermediate publication requires its same-commit favorable judgment")
+    if isinstance(record, IntermediateDecision) and authorized != (record.disposition == ADMISSION_DECISION_AUTHORIZE):
         raise ws.WorkspaceIntegrityError("An authorizing intermediate Decision requires its same-commit publication")
     case = record if opening else read_record(connection, record.case_ref, IntermediateCase, cas=cas)
     authority = source.participant_authority
@@ -356,12 +369,12 @@ def validate_intermediate_inputs(store, connection, source, prepared_auxiliary, 
             or (not opening and record.target_selector != for_project(case.project_id).selector)
             or authority["canonical_authority_digest"] != case.baseline_authority_digest):
         raise ws.StaleCommandError("Intermediate adjudication requires its original Mission, Project, Candidate and baseline")
-    actor = None if opening else record.reviewer if reviewing else record.admitter
+    actor = None if opening or requesting else record.reviewer if reviewing else record.admitter
     try:
         if opening:
             if case.opened_by != authority["binding"]:
                 raise ValueError("Case opener differs from its original execution")
-        else:
+        elif not requesting:
             validate_formal_actor_source(actor, authority)
             case.check_independent_actor(actor)
         if replay:
@@ -393,21 +406,47 @@ def validate_intermediate_inputs(store, connection, source, prepared_auxiliary, 
         _require_pinned_sources(connection, case=case, snapshot=source.baseline_snapshot, cas=cas)
     if opening:
         return
+    reviews = read_case_reviews(connection, case, cas=cas)
+    request = (read_second_judgment_request(connection, case, cas=cas)
+               if for_project(case.project_id) == BSD else None)
+    if requesting:
+        if not replay:
+            decided = find_record(connection, intermediate_decision_id(case.ref), IntermediateDecision,
+                                  cas=cas, mission_id=case.mission_id)
+            if decided is not None or (reviews and reviews[-1].disposition == ADMISSION_REVIEW_NO_MATERIAL_OBJECTION
+                                      and not requires_separate_decision(case, reviews, request)):
+                raise ws.StaleCommandError("A second judgment must be requested before the Case is decided")
+        return
     _authenticate_submission(connection, source, prepared_auxiliary, case=case, record=record, actor=actor, cas=cas)
     for citation in _citations(record):
         ws._require_review_cited_owner_from_connection(connection, reference=citation, mission_id=case.mission_id, cas=cas)
-    reviews = read_case_reviews(connection, case, cas=cas)
     if reviewing:
         if not replay:
+            if for_project(case.project_id) == BSD and record.review_policy != "single_review":
+                raise ws.StaleCommandError("New BSD intermediate Reviews require the current admission policy")
             decided = find_record(connection, intermediate_decision_id(case.ref), IntermediateDecision,
                                   cas=cas, mission_id=case.mission_id)
             expected_prior = reviews[-1].ref if reviews else None
             if decided is not None or record.prior_review_ref != expected_prior:
                 raise ws.StaleCommandError("Intermediate Review requires the latest unresolved Case")
+        chain = (record,)
         if record.prior_review_ref is not None:
             prior = read_record(connection, record.prior_review_ref, IntermediateReview, cas=cas)
             record.check_prior_review(prior)
+            chain = (prior, record)
+        should_publish = (record.disposition == ADMISSION_REVIEW_NO_MATERIAL_OBJECTION
+                          and not requires_separate_decision(case, chain, request))
+        if authorized and not should_publish and request is not None and not replay:
+            from .intermediate_admission_store import SecondJudgmentRequestedDuringReview
+            raise SecondJudgmentRequestedDuringReview("Role1 requested a second judgment before publication")
+        if authorized != should_publish:
+            raise ws.StaleCommandError("The required Review or separate Decision changed before publication")
+        if authorized and PublishedClaim.from_authorization(case, record, None).evidence.to_payload() != deep_thaw(
+                source.semantic_payload["publication"]):
+            raise ws.WorkspaceIntegrityError("Published mathematics differs from the exact reviewed Case")
         return
+    if not requires_separate_decision(case, reviews, request):
+        raise ws.StaleCommandError("A separate Decision requires a requested second judgment on this Case")
     if not reviews or record.review_ref != reviews[-1].ref:
         raise ws.StaleCommandError("Intermediate Decision requires the latest authenticated Review")
     for review in reviews:

@@ -629,7 +629,9 @@ the statement that changes from conclusions that still follow. A researcher
 can contribute the Candidate in the ordinary way. Role1 can open an
 intermediate Admission case when independent adjudication has scientific
 value. The reviewer reconstructs that argument and checks its hypotheses.
-A distinct admitter evaluates the claim and the exact review. An authorized
+An ordinary favorable BSD review suffices for publication. Role1 or the
+reviewer can ask a separate admitter to examine a specific pivotal issue.
+RH intermediate Admission requires a separate admitter. An authorized
 publication takes effect at its Store cut while unrelated investigations proceed.
 
 An independent check can survive a correction to another part of the

@@ -71,7 +71,7 @@ def _publication_item(record: Any, origin: int) -> dict[str, Any]:
         "predecessor": None if record.expected_head is None else record.expected_head.to_payload(),
         "change_basis": record.change_basis, "candidate_ref": record.candidate_ref.to_payload(),
         "case_ref": record.case_ref.to_payload(), "review_ref": record.review_ref.to_payload(),
-        "decision_ref": record.decision_ref.to_payload(),
+        "decision_ref": record.decision_ref.to_payload() if record.decision_ref is not None else None,
         "publication_ref": record.ref.to_payload(), "baseline_authority_digest": record.baseline_authority_digest,
         "review_limitations": record.review_limitations, "review_non_inferences": record.review_non_inferences,
         "decision_limitations": record.decision_limitations, "decision_non_inferences": record.decision_non_inferences,
