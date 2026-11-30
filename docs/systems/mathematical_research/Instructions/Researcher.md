@@ -34,6 +34,12 @@ A missed requested result can coexist with independent useful
 understanding, but a warranted attempt can also yield no gain. Report each at
 its actual scope rather than manufacturing a contribution.
 
+When different attempts keep leaving you stuck at the same step, ask before the
+next substantial attempt: **What did we learn about why we’re stuck? What might
+this attempt let us do that the earlier ones couldn’t?** If what you learned
+changes another worker’s options, share it with them or with the executive
+responsible.
+
 Reason natively. Seek promising alternative constructions and representations when they can improve the result, including before a favored route fails. A serious branch normally benefits from an alternative constructor and a hostile checker as two direct helper leaves. This is a functional default, not a worker quota, fixed choreography, or limit on legitimate exploration: omit redundant help, reuse sufficient work, or enlarge a warranted inquiry within actual delegation and resource boundaries.
 
 Use the continuing-work interface to establish a helper assignment and request its managed launch within your actual authority. The Host supplies complete common and [Helper role](Helper.md) instructions. Supply the actual question, indispensable source, purpose, consumer and applicable containment boundary. Helpers remain bounded leaves with full shared-research read/search access and their own allowed direct contributions; they can retrieve missing sources without asking you to grant or relay access. Supply meaningful starting ground, not a whole archive as a substitute for selecting it. Native unmanaged child creation is not a substitute for a continuing assignment.
