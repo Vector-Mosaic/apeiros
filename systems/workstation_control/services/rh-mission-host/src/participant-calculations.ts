@@ -80,6 +80,9 @@ export interface CalculationOwners {
   }>
   workspaceRoot(caller: ParticipantBinding): string
   captureLaunchScope(caller: ParticipantBinding): Promise<CalculationLaunchScope>
+  /** Sole admitted launch call in the original family; the previous call has
+   * drained and the original native command sequence has never advanced. */
+  canRetryUnlaunched?(caller: ParticipantBinding, operationId: string, issued: CalculationLaunchScope): Promise<boolean>
   /** Complete means complete for this exact retained execution/run token,
    * not merely that an arbitrary page ended. Never use stdout as identity. */
   findOriginal(caller: ParticipantBinding, plan: CalculationPlan, scope: CalculationLaunchScope): Promise<{
@@ -158,6 +161,8 @@ export interface CalculationRecord {
   schemaVersion: 'workstation_control.rh_calculation_custody.v1'
   missionId: string
   registrationOperationId: string
+  /** Last grant is recorded before returning its private instruction to native. */
+  automaticLaunch?: { operationId: string; scope: CalculationLaunchScope }
   registeredBy: ParticipantBinding
   workspaceRoot: string
   plan: CalculationPlan
@@ -469,6 +474,7 @@ export function parseCalculationPlan(value: unknown): CalculationPlan {
 // Only stable owner codes cross the participant boundary. An exception may otherwise contain
 // command text, a private path, provider output or implementation details.
 const registrationCodes = new Set([
+  'calculation_launch_support_required', 'calculation_launch_workspace_invalid',
   'participant_calculation_fields_invalid', 'calculation_object_required', 'calculation_string_required',
   'calculation_fields_invalid', 'calculation_materials_required', 'calculation_saved_basis_invalid',
   'calculation_saved_basis_file_invalid', 'calculation_resume_materials_invalid', 'calculation_stop_action_invalid',
@@ -491,6 +497,7 @@ export class CalculationRegistrationAttempt {
     | 'authorization' | 'plan_support' | 'resume_materials' | 'launch_scope' | 'publication_admission'
     | 'publication' | 'native_hold_release' = 'request'
   effect: 'none' | 'unconfirmed' | 'registered' = 'none'
+  supportIssue?: string
 
   failure(operationId: string, error: unknown): JsonObject {
     let code = 'calculation_registration_check_failed'
@@ -500,6 +507,8 @@ export class CalculationRegistrationAttempt {
     return {
       status: { none: 'rejected', registered: 'registered_with_error', unconfirmed: 'not_confirmed' }[this.effect], operation_id: operationId,
       stage: this.stage, registration_effect: this.effect, error: { code },
+      ...(code === 'calculation_launch_support_required' ? { support_issue: this.supportIssue,
+        guidance: 'Supply the exact source, inputs and applicable stop/resume demonstration for this workload, then retry.' } : {}),
       ...(code === 'calculation_launch_token_required' ? {
         guidance: 'Use a runToken of at least 16 characters without whitespace. An explicit command must contain that exact token. Omit command to have the Host derive it from bound inline source.',
       } : {}),
@@ -681,10 +690,47 @@ export class ParticipantCalculations {
     if (!path.isAbsolute(record.workspaceRoot)) throw new Error('calculation_workspace_invalid')
     if (record.target !== null && !sameBinding(target(record.target), record.registeredBy)) throw new Error('calculation_original_execution_changed')
     if (record.admission.planDigest !== digest(record.plan)) throw new Error('calculation_admitted_plan_changed')
+    if (record.automaticLaunch !== undefined) {
+      string(record.automaticLaunch.operationId)
+      launchScope(record.automaticLaunch.scope)
+    }
     return record
   }
   async register(operationId: string, caller: ParticipantBinding, value: unknown,
     attempt = new CalculationRegistrationAttempt()): Promise<CalculationRecord> {
+    return (await this.prepareRegistration(operationId, caller, value, attempt, false)).record
+  }
+
+  async requestLaunch(operationId: string, caller: ParticipantBinding, value: unknown,
+    attempt = new CalculationRegistrationAttempt()): Promise<JsonObject> {
+    const { record, created } = await this.prepareRegistration(operationId, caller, value, attempt, true)
+    const { calculationId, runToken, command, cwd } = record.plan
+    const identity = { calculation_id: calculationId, run_token: runToken, execution_id: caller.executionId,
+      registration_operation_id: record.registrationOperationId }
+    const dispatch = { ...identity, status: 'launch_requested',
+      managed_calculation_launch: { command, cwd, calculation_id: calculationId, run_token: runToken } }
+    if (created) return dispatch
+    // A new native call can retry after losing the first reply. Recover the
+    // original process even when it completed before either caller saw it.
+    return this.locked(caller.executionId, async () => {
+      const current = await this.read(caller.executionId, calculationId)
+      if (!current?.automaticLaunch) throw new Error('calculation_custody_binding_changed')
+      const issue = current.target ? null : await this.bind(current)
+      if (issue === 'original_launch_not_observed' && !current.stop && !current.retainedTerminal
+          && current.automaticLaunch.operationId !== operationId
+          && await this.options.owners.canRetryUnlaunched?.(caller, operationId, current.automaticLaunch.scope)) {
+        current.automaticLaunch.operationId = operationId
+        await this.options.owners.publishRegistration(caller, current.plan.stop.action, () => this.write(current))
+        return dispatch
+      }
+      if (issue) return { ...identity, status: 'launch_unconfirmed', reason: issue,
+        guidance: 'Read this calculation again to collect its original launch. Repeating this request preserves the same run.' }
+      return { ...identity, status: 'existing_launch', target: current.target }
+    })
+  }
+
+  private async prepareRegistration(operationId: string, caller: ParticipantBinding, value: unknown,
+    attempt: CalculationRegistrationAttempt, automatic: boolean): Promise<{ record: CalculationRecord; created: boolean }> {
     attempt.stage = 'plan_validation'
     string(operationId)
     binding(caller)
@@ -696,14 +742,16 @@ export class ParticipantCalculations {
       // admission digest on replay; resolve the new default before qualifying a new plan.
       if (!previous || previous.plan.quotaPolicy !== undefined) plan.quotaPolicy ??= 'finish_local'
       if (previous) {
-        if (previous.registrationOperationId !== operationId || !sameBinding(previous.registeredBy, caller) ||
+        if (automatic !== (previous.automaticLaunch !== undefined) || (!automatic && previous.registrationOperationId !== operationId)
+            || !sameBinding(previous.registeredBy, caller) ||
             canonical(previous.plan) !== canonical(plan)) throw new Error('calculation_registration_reused')
         attempt.effect = 'registered'
-        return previous
+        return { record: previous, created: false }
       }
       attempt.stage = 'authorization'
       const workspaceRoot = this.options.owners.workspaceRoot(caller)
       if (!path.isAbsolute(workspaceRoot) || !inside(workspaceRoot, plan.stateReceiptPath)) throw new Error('calculation_receipt_outside_workspace')
+      if (automatic && plan.cwd !== workspaceRoot && !inside(workspaceRoot, plan.cwd)) throw new Error('calculation_launch_workspace_invalid')
       await this.options.owners.authorizeRegistration(caller, plan.stop.action)
       if (!(await this.options.owners.admissionHeld(caller))) throw new Error('calculation_registration_requires_native_hold')
       attempt.stage = 'plan_support'
@@ -726,6 +774,12 @@ export class ParticipantCalculations {
           await this.receipt(prior)
         }
       }
+      if (automatic && admission.state !== 'supported') {
+        attempt.stage = 'plan_support'
+        const issue = admission.evidence.continuationLimit ?? admission.evidence.reason
+        if (typeof issue === 'string' && /^[a-z][a-z0-9_]{0,100}$/.test(issue)) attempt.supportIssue = issue
+        throw new Error('calculation_launch_support_required')
+      }
       attempt.stage = 'launch_scope'
       const scope = launchScope(await this.options.owners.captureLaunchScope(caller))
       const launched = await this.options.owners.findOriginal(caller, plan, scope)
@@ -736,7 +790,8 @@ export class ParticipantCalculations {
         if (existing.plan.runToken === plan.runToken || existing.plan.stateReceiptPath === plan.stateReceiptPath) throw new Error('calculation_launch_binding_reused')
       }
       const record: CalculationRecord = { schemaVersion: SCHEMA, missionId: this.options.missionId,
-        registrationOperationId: operationId, registeredBy: structuredClone(caller), workspaceRoot, plan, launchScope: scope, scopeTransitions: [],
+        registrationOperationId: operationId, ...(automatic ? { automaticLaunch: { operationId, scope } } : {}),
+        registeredBy: structuredClone(caller), workspaceRoot, plan, launchScope: scope, scopeTransitions: [],
         target: null, createdAt: new Date().toISOString(), admission: structuredClone(admission),
         stop: null, observation: null, retainedTerminal: null }
       attempt.stage = 'publication_admission'
@@ -744,7 +799,7 @@ export class ParticipantCalculations {
         attempt.stage = 'publication'
         await this.write(record, attempt)
       })
-      return record
+      return { record, created: true }
     })
   }
   async listForExecution(executionId: string, createDirectory = true): Promise<CalculationRecord[]> {
@@ -1636,7 +1691,11 @@ export class ParticipantCalculations {
 }
 export function participantCalculationCustodyUsage(): JsonObject {
   return {
-    actions: ['register', 'read', 'list', 'continuation', 'delivery_prepare', 'delivery_read', 'delivery_advance', 'delivery_run'],
+    actions: ['launch', 'register', 'read', 'list', 'continuation', 'delivery_prepare', 'delivery_read', 'delivery_advance', 'delivery_run'],
+    launch: { required: ['action', 'plan'], fields: 'Use the registration plan below. Supply a stable calculationId and the applicable evidence for stopping and resuming. For bound inline source, the Host can fill command, runToken and cwd.',
+      meaning: 'Launch the supported calculation in your current workspace with one call. The Host records the plan before the native command starts. finish_local is the default. If a reply is lost, repeat the same launch with the same calculationId and inputs.',
+      result: 'Use execution_id and calculation_id to read the original run and its result. A confirmed existing launch returns its native target. An uncertain original stays unresolved until its state can be established.',
+      retained_schema: 'If your action enum predates launch, use action=register with launch:true inside plan. That is the same single launch action.' },
     register: { required: ['action', 'plan'], plan_fields: ['calculationId', 'runToken', 'purpose', 'cwd',
       'source', 'parameters', 'inputs', 'progress', 'stop', 'qualification', 'stateReceiptPath', 'resume'],
       optional_plan_fields: ['command', 'resumeFrom', 'resumeMaterials', 'quotaPolicy'],
@@ -1651,7 +1710,7 @@ export function participantCalculationCustodyUsage(): JsonObject {
       meaning: 'Prepare one single-use plan before native launch. Exact command includes a unique runToken. Native history binds actual item/process separately; ambiguous or unavailable binding remains unresolved.' },
     inline_source_route: {
       source: 'capture-artifact:<capture id>#<artifact ordinal>, identity sha256:<actual blob digest>; reusable inline program, distinct from its invocation',
-      command: 'The Host may derive command from exact retained program bytes via calculationInlineCommand; it does not execute the command.',
+      command: 'The Host can derive the exact command from retained program bytes. With action=launch the researcher’s native session runs it. Plain register prepares the plan for a separate native launch.',
       metadata: 'The inline program receives RH_CALCULATION_STATE JSON with calculationId, runToken, sourceIdentity, parameters, inputs, progress, stateReceiptPath, resumeFrom and resumeMaterials (both null for fresh work). Source bytes, including whitespace, are preserved exactly.',
       scope: 'Exact inline bytes and invocation metadata are bound. Transitive mutable dependencies and semantic safety are not certified. Other calculation owners require their actual supported bindings.',
     },

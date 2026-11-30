@@ -591,6 +591,70 @@ test('a retained registration that omitted its quota policy replays unchanged an
   assert.equal(after?.admission.planDigest, record.admission.planDigest)
 })
 
+test('concurrent managed launch requests and retries after a lost reply issue one permit for one submitted plan', async t => {
+  const f = await fixture(t)
+  const request = (store: ParticipantCalculations, operationId: string, plan = f.plan) =>
+    store.requestLaunch(operationId, caller, plan, new CalculationRegistrationAttempt())
+
+  const replies = await Promise.all([request(f.store, 'launch-first'), request(f.store, 'launch-concurrent')])
+  const permits = replies.filter(reply => reply.managed_calculation_launch !== undefined)
+  assert.equal(permits.length, 1)
+  assert.equal(permits[0]!.status, 'launch_requested')
+  const pending = replies.find(reply => reply !== permits[0])!
+  assert.equal(pending.status, 'launch_unconfirmed')
+  const reopened = new ParticipantCalculations(f.options)
+  const unknown = await request(reopened, 'replay-lost-launch')
+  assert.equal(unknown.status, 'launch_unconfirmed', 'a lost reply cannot prove that no child was started')
+  assert.equal(unknown.managed_calculation_launch, undefined)
+
+  f.launch()
+  const original = await request(reopened, 'replay-running-launch')
+  assert.equal(original.status, 'existing_launch')
+  assert.equal(original.managed_calculation_launch, undefined)
+  assert.deepEqual(original.target, f.target)
+  await assert.rejects(request(reopened, 'changed-launch', { ...f.plan, parameters: { total: 101 } }), /calculation_registration_reused/)
+  assert.equal((await reopened.read(caller.executionId, f.plan.calculationId))?.plan.parameters.total, 100)
+  assert.equal(f.stops(), 0)
+})
+
+test('managed launch refuses unverified support and preserves a manual registration as prepare-only', async t => {
+  const f = await fixture(t)
+  f.owners.readPlanSupport = async (_caller, plan) => ({ state: 'unverified', planDigest: calculationPlanDigest(plan), evidence: {} })
+  await assert.rejects(f.store.requestLaunch('unsupported', caller, f.plan), /calculation_launch_support_required/)
+  assert.equal(await f.store.read(caller.executionId, f.plan.calculationId), null)
+  const manual = await f.store.register('manual', caller, f.plan)
+  assert.equal(manual.automaticLaunch, undefined)
+  await assert.rejects(f.store.requestLaunch('attempt-to-redeploy', caller, f.plan), /calculation_registration_reused/)
+  assert.deepEqual(await f.store.read(caller.executionId, f.plan.calculationId), manual)
+})
+
+test('managed launch can replace a missing dispatch only after an exclusive original native interval proves no command started', async t => {
+  const f = await fixture(t)
+  const first = await f.store.requestLaunch('first-launch', caller, f.plan)
+  assert.equal(first.status, 'launch_requested')
+  let proof = true
+  const consulted: string[] = []
+  f.owners.canRetryUnlaunched = async (actual, operation, scope) => {
+    assert.deepEqual(actual, caller)
+    assert.deepEqual(scope, { custodyId: 'native-session-one', afterCommandSequence: 0 })
+    consulted.push(operation)
+    return proof
+  }
+  const reopened = new ParticipantCalculations(f.options)
+  const retried = await reopened.requestLaunch('recovered-original-call', caller, f.plan)
+  assert.equal(retried.status, 'launch_requested')
+  assert.deepEqual(retried.managed_calculation_launch, first.managed_calculation_launch)
+  proof = false
+  const stillUncertain = await reopened.requestLaunch('another-call', caller, f.plan)
+  assert.equal(stillUncertain.status, 'launch_unconfirmed')
+  assert.equal(stillUncertain.managed_calculation_launch, undefined)
+  f.launch()
+  const found = await reopened.requestLaunch('already-ran', caller, f.plan)
+  assert.equal(found.status, 'existing_launch')
+  assert.deepEqual(found.target, f.target)
+  assert.deepEqual(consulted, ['recovered-original-call', 'another-call'])
+})
+
 test('leader exit alone cannot resolve the pause; final completion is preserved instead of resumed', async t => {
   const f = await fixture(t)
   await f.store.register('register-one', caller, f.plan)

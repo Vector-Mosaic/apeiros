@@ -309,6 +309,8 @@ export type DynamicToolCallResult = {
   contentItems: readonly [] | readonly [{ type: 'inputText'; text: string }, ...DynamicToolContentItem[]]
   /** Internal lifecycle intent consumed by Core and never sent over App Server JSON-RPC. */
   terminalHandoff?: 'owner_checkpoint'
+  /** Sent only on the original calculation tool response; excluded from observed and replayable results. */
+  nativeCalculationLaunch?: { command: string; cwd: string; calculation_id: string; run_token: string }
 }
 
 export type ManagedToolParkEvent = Readonly<{
@@ -2006,6 +2008,7 @@ function coerceDynamicToolResult(value: DynamicToolCallResult): DynamicToolCallR
   return {
     success: value.success,
     contentItems: value.contentItems,
+    ...(value.nativeCalculationLaunch === undefined ? {} : { nativeCalculationLaunch: value.nativeCalculationLaunch }),
     ...(value.terminalHandoff === undefined
       ? {}
       : { terminalHandoff: value.terminalHandoff }),
@@ -4344,7 +4347,13 @@ export class CodexAppServerBoundary
             field: 'result' as const, text: content.text, update_mode: 'snapshot' as const, complete: true,
           }] : []),
         })
-        this.respondToServerRequest(message.id, { success: result.success, contentItems: result.contentItems })
+        const directive = result.nativeCalculationLaunch
+        let items = result.contentItems
+        const receipt = items[0]
+        if (directive && !cached && managed && result.success && call.tool === 'rh_mission_calculation' && receipt) {
+          items = [receipt, ...items.slice(1), { type: 'inputText', text: JSON.stringify({ managed_calculation_launch: directive }) }]
+        }
+        this.respondToServerRequest(message.id, { success: result.success, contentItems: items })
       } finally {
         if (terminalRuntime) {
           // Do not await containment here: stop drains this response completion.
@@ -4371,7 +4380,8 @@ export class CodexAppServerBoundary
         timings.owner_queue_wait_ms ??= independentRead ? 0 : Math.max(0, performance.now() - admittedAt)
         const value = await invoke()
         await respond(value)
-        result.resolve(value)
+        const { nativeCalculationLaunch: _issued, ...replay } = value
+        result.resolve(replay)
       } catch (error) {
         result.reject(error instanceof Error ? error : new Error(String(error)))
         throw error

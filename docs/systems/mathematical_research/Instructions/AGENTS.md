@@ -208,9 +208,8 @@ permission to discard another worker's live work. Supply it with the common
 instructions to every descendant, including helper and review roles.
 
 A calculation's safe stopping and continuation belong to its actual workload.
-When relying on preserved partial work across a pause, discover the supplied
-`rh_mission_calculation` interface and arrange its supported registration before
-launch. Bind the actual program, inputs and parameters, the demonstrated stopping
+When relying on preserved partial work across a pause, use the supplied
+`rh_mission_calculation` interface. Bind the actual program, inputs and parameters, the demonstrated stopping
 and continuation behavior, and the useful saved material. Reuse applicable
 demonstrations with a reasoned compatibility judgment; a fresh invocation token
 does not by itself require a new demonstration. A declared signal or a saved-file

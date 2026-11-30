@@ -48,6 +48,7 @@ const HISTORICAL_MODEL_POLICY = 'Your current account, model and actual availabl
 const CLI_VERSION = '0.169.0'
 const CATALOG = 'systems/workstation_control/services/rh-mission-host/assets/codex-model-catalog.0.169.0.json'
 const PROBE_TOOL = 'managed_fixture_probe'
+const CALCULATION_TOOL = 'rh_mission_calculation'
 const COMMAND_SOURCE = '/bin/sh ./command-probe.sh'
 const CELL_CALL = 'helper-background-runtime'
 const CELL_STARTED = 'MANAGED_NATIVE_CELL_STARTED'
@@ -544,15 +545,22 @@ sys.stdout.buffer.write(json.dumps(catalog, ensure_ascii=False, allow_nan=False,
         }
         if (participant.label === 'calculation' || participant.label === 'successor') {
           const plan = calculationPlans.get(participant.label)
-          assert.ok(plan, 'calculation source was not registered before native launch')
+          assert.ok(plan, 'the fixture must select its exact source before requesting the managed launch')
           if (sequence === 1) {
+            const input = participant.label === 'successor'
+              ? { action: 'register', plan: { ...plan, launch: true } } : { action: 'launch', plan }
+            const request = `const request = ${JSON.stringify(input)}; `
+            const invoke = `await tools.${CALCULATION_TOOL}(request)`
             writeResponse(response, custom(`${participant.label}-saved-work`,
-              `text(await tools.exec_command(${JSON.stringify({ cmd: plan.command, workdir: participant.workspace,
-                shell: '/bin/sh', login: false, yield_time_ms: 1000, max_output_tokens: 1000 })}));`), `${participant.label}-${sequence}`)
+              request + `const first = ${invoke}; const bytes = JSON.stringify(first); `
+              + `if (!bytes.includes("native_launch") || bytes.includes("managed_calculation_launch")) throw Error("missing or unfiltered native receipt"); `
+              + `text(${invoke});`), `${participant.label}-${sequence}`)
             return
           }
           assert.equal(sequence, 2, 'bounded saved-work participant unexpectedly requested more inference')
-          assert.ok(outputFor(body, `${participant.label}-saved-work`, 'custom_tool_call_output').length > 0)
+          const result = outputFor(body, `${participant.label}-saved-work`, 'custom_tool_call_output')
+          assert.match(result, /existing_launch/, 'after discarding the first reply, retry returns the bound original')
+          assert.doesNotMatch(result, /managed_calculation_launch/)
           writeResponse(response, message(`${participant.label}-saved-work-final`), `${participant.label}-${sequence}`)
           return
         }
@@ -774,6 +782,26 @@ sys.stdout.buffer.write(json.dumps(catalog, ensure_ascii=False, allow_nan=False,
           participant.boundary.bindingFinished = true
         },
         async dynamicToolHandler(call, context: GoalEpochOperationContext) {
+          if (call.tool === CALCULATION_TOOL) {
+            assert.ok(label === 'calculation' || label === 'successor')
+            assert.equal(call.threadId, participant.identity!.threadId)
+            assert.equal(call.turnId, context.turnId)
+            const input = object(call.arguments)
+            assert.equal(input.action, label === 'successor' ? 'register' : 'launch')
+            const { launch, ...plan } = object(input.plan)
+            assert.equal(launch, label === 'successor' ? true : undefined)
+            assert.deepEqual(plan, calculationPlans.get(label))
+            const held = await participant.boundary.holdManagedParticipant(call.threadId)
+            try {
+              assert.equal(managedRegistrationAdmissionReady(held, { turnId: call.turnId, callId: call.callId }), true)
+              const { managed_calculation_launch, ...response } = await calculationStore.requestLaunch(call.callId, binding(participant), plan,
+                new calculationModule.CalculationRegistrationAttempt())
+              return { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify(response) }],
+                ...(managed_calculation_launch ? { nativeCalculationLaunch: managed_calculation_launch } : {}) }
+            } finally {
+              await participant.boundary.releaseManagedParticipant(call.threadId)
+            }
+          }
           assert.equal(call.tool, PROBE_TOOL)
           assert.equal(object(call.arguments).participant, label)
           assert.equal(context.executionId, `native-fixture-${label}`)
@@ -916,6 +944,11 @@ sys.stdout.buffer.write(json.dumps(catalog, ensure_ascii=False, allow_nan=False,
         ...(boundedParticipant(label) ? { initialInput: { deliveryId: `managed-native-${label}-input`,
           text: `${marker}: perform the bounded fixture probe and return its result.` } } : {}),
       }
+      if (label === 'calculation' || label === 'successor') participant.request = { ...participant.request,
+        dynamicTools: [...participant.request.dynamicTools!, { type: 'function', name: CALCULATION_TOOL,
+          description: 'Launch the registered local arithmetic calculation.',
+          inputSchema: { type: 'object', properties: { action: { type: 'string', enum: [label === 'successor' ? 'register' : 'launch'] }, plan: { type: 'object' } },
+            required: ['action', 'plan'], additionalProperties: false } }] }
       participants.push(participant)
       return participant
     }
@@ -1543,6 +1576,8 @@ sys.stdout.buffer.write(json.dumps(catalog, ensure_ascii=False, allow_nan=False,
     const program = `exec /usr/bin/python3 - <<'RH_NATIVE_SAVED_WORK'
 import hashlib,json,os,pathlib,signal,time
 p=json.loads(os.environ['RH_CALCULATION_STATE'])
+with (pathlib.Path.cwd()/'calculation-starts.jsonl').open('a') as starts:
+    starts.write(json.dumps({'calculationId':p['calculationId'],'pid':os.getpid()})+'\\n')
 n=0
 accumulator=0
 stopping=False
@@ -1721,8 +1756,6 @@ RH_NATIVE_SAVED_WORK
         await coreFixture.reportExecution(binding(originalCalculation), 'stopped')
       }
       const plan = await prepare()
-      const registered = await calculationStore.register(`register-${participant.label}`, binding(participant), plan)
-      assert.equal(registered.admission.state, 'supported')
       calculationPlans.set(participant.label, plan)
       participant.bindingRelease.release()
       await started
@@ -1740,6 +1773,19 @@ RH_NATIVE_SAVED_WORK
     }
     const originalPlan = await startCalculation(originalCalculation, async () => calculationPlan(originalCalculation))
     await until(() => fs.existsSync(originalPlan.progress.reference) && fs.statSync(originalPlan.progress.reference).size > 0)
+    const originalId = originalCalculation.identity!
+    const continuing = await calculationStore.stop(originalId.executionId, originalPlan.calculationId, 'native-quota', undefined, true)
+    assert.equal(continuing.state, 'continuing')
+    assert.equal(continuing.target.nativeThreadId, originalId.threadId)
+    const { turnId, itemId, processId } = continuing.target
+    const quotaPark = await originalCalculation.boundary.parkManagedParticipant(originalId.threadId, 'usage_limited', undefined,
+      [{ executionId: originalId.executionId, nativeThreadId: originalId.threadId, custodyId: originalId.custodyId, turnId, itemId, processId }])
+    assert.equal(quotaPark.state, 'inference_held_with_local_compute')
+    const requestCount = originalCalculation.requests
+    const progressAtHold = fs.statSync(originalPlan.progress.reference).size
+    await until(() => fs.statSync(originalPlan.progress.reference).size > progressAtHold)
+    assert.equal(originalCalculation.requests, requestCount, 'the bound local process advances while inference is held')
+    assert.equal((await state(originalCalculation)).control!.activeInference, 0)
     let stoppedCalculation = await observeCalculationStop(originalCalculation.identity!.executionId, originalPlan.calculationId, 'native-fixture-pause')
     await until(async () => {
       if (stoppedCalculation.state === 'stopped') return true
@@ -1787,6 +1833,12 @@ RH_NATIVE_SAVED_WORK
     const arithmetic = JSON.parse(fs.readFileSync(finishedCalculation.files[0].path, 'utf8'))
     assert.equal(arithmetic.n, 500)
     assert.equal(arithmetic.sum, 500 * 499 / 2)
+    for (const [participant, plan] of [[originalCalculation, originalPlan], [successor, resumedPlan]] as const) {
+      const starts = fs.readFileSync(path.join(participant.workspace, 'calculation-starts.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+      assert.equal(starts.length, 1, 'one native program started despite the discarded first result and retry')
+      assert.equal(starts[0].calculationId, plan.calculationId)
+      assert.ok(Number.isInteger(starts[0].pid) && starts[0].pid > 0)
+    }
     assert.deepEqual(fs.readFileSync(savedBasis.files[0].path), originalSavedBytes)
     assert.equal((await calculationStore.continuation(successor.identity!.executionId, resumedPlan.calculationId)).resume, null)
     assert.equal((await successor.boundary.retireManagedParticipant(successor.identity!.threadId)).state, 'retired')

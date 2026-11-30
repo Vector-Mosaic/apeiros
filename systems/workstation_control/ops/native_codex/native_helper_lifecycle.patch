@@ -722,10 +722,69 @@ index b7d841c3990960f706b6a004910c495a7f6d84e9..d8423e8a7beb28b9918675f0e4959f68
              initial_history,
              session_source: Some(session_source),
 diff --git a/codex-rs/core/src/tools/handlers/dynamic.rs b/codex-rs/core/src/tools/handlers/dynamic.rs
-index 0eac846e05187ab469d9ecc33f295b75e06f7a48..1489893f2895e0aea4e66b3db7142b710d0f3170 100644
+index 0eac846e05187ab469d9ecc33f295b75e06f7a48..10cce51817845a2914bf49505ca38c3826312c22 100644
 --- a/codex-rs/core/src/tools/handlers/dynamic.rs
 +++ b/codex-rs/core/src/tools/handlers/dynamic.rs
-@@ -181,6 +181,16 @@ impl CoreToolRuntime for DynamicToolHandler {
+@@ -9,7 +9,9 @@
+ use crate::tools::registry::CoreToolRuntime;
+ use crate::tools::registry::ToolExecutor;
+ use crate::tools::registry::ToolExposure;
++use crate::tools::router::ToolCall;
+ use codex_async_utils::OrCancelExt;
++use codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem;
+ use codex_protocol::dynamic_tools::DynamicToolFunctionSpec;
+ use codex_protocol::dynamic_tools::DynamicToolNamespaceSpec;
+ use codex_protocol::dynamic_tools::DynamicToolResponse;
+@@ -25,7 +27,9 @@
+ use codex_tools::ToolSpec;
+ use codex_tools::default_namespace_description;
+ use codex_tools::dynamic_tool_to_responses_api_tool;
++use serde::Deserialize;
+ use serde_json::Value;
++use serde_json::json;
+ use std::time::Instant;
+ use tokio::sync::oneshot;
+ use tokio_util::sync::CancellationToken;
+@@ -124,16 +128,7 @@
+         &self,
+         invocation: ToolInvocation,
+     ) -> Result<Box<dyn crate::tools::context::ToolOutput>, FunctionCallError> {
+-        let ToolInvocation {
+-            session,
+-            turn,
+-            call_id,
+-            payload,
+-            cancellation_token,
+-            ..
+-        } = invocation;
+-
+-        let arguments = match payload {
++        let arguments = match &invocation.payload {
+             ToolPayload::Function { arguments } => arguments,
+             _ => {
+                 return Err(FunctionCallError::RespondToModel(
+@@ -142,14 +137,15 @@
+             }
+         };
+
+-        let args: Value = parse_arguments(&arguments)?;
++        let args: Value = parse_arguments(arguments)?;
+         let response = request_dynamic_tool(
+-            &session,
+-            turn.as_ref(),
+-            call_id,
++            &invocation.session,
++            &invocation.turn,
++            invocation.call_id.clone(),
+             self.tool_name.clone(),
+             args,
+-            cancellation_token,
++            invocation.cancellation_token.clone(),
++            Some(&invocation),
+         )
+         .await
+         .ok_or_else(|| {
+@@ -181,6 +177,16 @@
      fn is_third_party_tool(&self) -> bool {
          true
      }
@@ -740,5 +799,173 @@ index 0eac846e05187ab469d9ecc33f295b75e06f7a48..1489893f2895e0aea4e66b3db7142b71
 +        }
 +    }
  }
- 
+
  #[expect(
+@@ -194,6 +200,7 @@
+     tool_name: ToolName,
+     arguments: Value,
+     cancellation_token: CancellationToken,
++    invocation: Option<&ToolInvocation>,
+ ) -> Option<DynamicToolResponse> {
+     if cancellation_token.is_cancelled() {
+         return None;
+@@ -236,12 +243,22 @@
+             }),
+         )
+         .await;
+-    let response = rx_response
++    let mut response = rx_response
+         .or_cancel(&cancellation_token)
+         .await
+         .ok()
+         .and_then(Result::ok);
+
++    if let (Some(invocation), Some(response)) = (invocation, response.as_mut())
++        && tool == "rh_mission_calculation"
++        && invocation.tool_name.is_default_namespace()
++        && invocation.session.managed_participant.is_bound()
++        && (arguments["action"] == "launch"
++            || (arguments["action"] == "register" && arguments["plan"]["launch"] == true))
++    {
++        dispatch_registered_calculation(invocation, &arguments["plan"], response).await;
++    }
++
+     let item = match &response {
+         Some(response) => DynamicToolCallItem {
+             id: call_id,
+@@ -277,6 +294,123 @@
+     response
+ }
+
++/// The Mission Host can issue one launch on its first successful admission. This
++/// private trailer is consumed before publishing the dynamic tool's result. A
++/// reply to an ordinary tool or an earlier calculation cannot initiate a command.
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct CalculationLaunch {
++    calculation_id: String,
++    run_token: String,
++    command: String,
++    cwd: String,
++}
++
++async fn dispatch_registered_calculation(
++    invocation: &ToolInvocation,
++    plan: &Value,
++    response: &mut DynamicToolResponse,
++) {
++    let Some(DynamicToolCallOutputContentItem::InputText { text }) = response.content_items.last()
++    else {
++        return;
++    };
++    if response.content_items.len() < 2 {
++        return;
++    }
++    let Ok(envelope) = serde_json::from_str::<Value>(text) else {
++        return;
++    };
++    let Some(directive) = envelope.get("managed_calculation_launch") else {
++        return;
++    };
++    response.content_items.pop();
++    let emit = |response: &mut DynamicToolResponse, status: Value| {
++        response
++            .content_items
++            .push(DynamicToolCallOutputContentItem::InputText {
++                text: json!({"native_launch": status}).to_string(),
++            });
++    };
++    let Ok(launch) = serde_json::from_value::<CalculationLaunch>(directive.clone()) else {
++        response.success = false;
++        emit(
++            response,
++            json!({"status":"refused","reason":"invalid_calculation_directive"}),
++        );
++        return;
++    };
++    let matches = |field: &str, expected: &str| {
++        plan.get(field)
++            .is_none_or(|value| value.as_str() == Some(expected))
++    };
++    let exec = ToolName::plain("exec_command");
++    let router = &invocation.step_context.tool_router;
++    if !response.success
++        || envelope.as_object().is_none_or(|fields| fields.len() != 1)
++        || plan["calculationId"].as_str() != Some(&launch.calculation_id)
++        || launch.calculation_id.is_empty()
++        || launch.run_token.is_empty()
++        || launch.command.is_empty()
++        || !std::path::Path::new(&launch.cwd).is_absolute()
++        || !matches("runToken", &launch.run_token)
++        || !matches("cwd", &launch.cwd)
++        || !matches("command", &launch.command)
++        || !router.exposes_tool(&exec)
++        || invocation.cancellation_token.is_cancelled()
++    {
++        response.success = false;
++        emit(
++            response,
++            json!({"status":"refused","reason":"calculation_launch_binding_or_admission_changed"}),
++        );
++        return;
++    }
++
++    // Dispatch through the originating turn's own tool plan so a quota hold,
++    // execution hook, sandbox restriction or disabled command still governs.
++    // The native command ID is distinct from the dynamic tool operation ID.
++    let command_id = format!("{}:calculation", invocation.call_id);
++    let call = ToolCall {
++        tool_name: exec,
++        call_id: command_id.clone(),
++        payload: ToolPayload::Function {
++            arguments: json!({
++                "cmd": launch.command, "workdir": launch.cwd, "tty":true,
++                "yield_time_ms":250, "max_output_tokens":256,
++            })
++            .to_string(),
++        },
++        encrypted_function_args: None,
++        native_call: None,
++    };
++    let mut status = json!({
++        "status":"unconfirmed", "calculation_id":launch.calculation_id,
++        "run_token":launch.run_token, "command_item_id":command_id,
++    });
++    if let Ok(result) = router
++        .dispatch_tool_call_with_code_mode_result(
++            invocation.session.clone(),
++            invocation.step_context.clone(),
++            invocation.cancellation_token.clone(),
++            invocation.tracker.clone(),
++            call,
++            invocation.source.clone(),
++        )
++        .await
++    {
++        let result = result.code_mode_result();
++        if let Some(process_id) = result.get("session_id").and_then(Value::as_i64) {
++            status["status"] = json!("running");
++            status["process_id"] = json!(process_id.to_string());
++        } else if let Some(exit_code) = result.get("exit_code").and_then(Value::as_i64) {
++            status["status"] = json!("exited");
++            status["exit_code"] = json!(exit_code);
++        }
++    }
++    emit(response, status);
++}
++
+ #[cfg(test)]
+ #[path = "dynamic_tests.rs"]
+ mod tests;
+diff --git a/codex-rs/core/src/tools/handlers/dynamic_tests.rs b/codex-rs/core/src/tools/handlers/dynamic_tests.rs
+index 2d926b321d0347ebc051c5604244e21dee390cb3..ee5630c5b24c305badefea37a55863a79a57c538 100644
+--- a/codex-rs/core/src/tools/handlers/dynamic_tests.rs
++++ b/codex-rs/core/src/tools/handlers/dynamic_tests.rs
+@@ -42,6 +42,7 @@
+                 ToolName::plain("gate"),
+                 json!({}),
+                 cancellation,
++                None,
+             )
+             .await
+         }

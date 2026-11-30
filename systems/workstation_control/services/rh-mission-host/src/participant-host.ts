@@ -850,6 +850,13 @@ export class ParticipantMissionHost {
       && !this.directionBlocks(execution) && ['continue', 'prepare'].includes(this.disposition(execution))
   }
 
+  calculationLaunchCallHeld(caller: ParticipantBinding, operationId: string): boolean {
+    const call = this.activeToolCalls.get(operationId)
+    return call?.nativeThreadId === caller.nativeThreadId && call.executionId === caller.executionId
+      && this.calculationRegistrationHolds.get(caller.executionId)?.has(operationId) === true
+      && this.calculationRegistrationCurrent(caller)
+  }
+
   /** A delivery is ordinary bounded I/O inside its already admitted tool call.
    * It must observe restriction intent without waiting for that call to drain. */
   calculationDeliveryMayProceed(caller: ParticipantBinding): boolean {
@@ -1902,6 +1909,7 @@ export class ParticipantMissionHost {
       && ['usage', 'read', 'list', 'continuation', 'delivery_read', 'code_mode_list', 'code_mode_receipt', 'readOperation'].includes(String(argumentsObject.action))
     let calculationReadReturned = false
     let output: JsonObject
+    let launchDirective: DynamicToolCallResult['nativeCalculationLaunch']
     let admittedRequestDigest: string | null = null
     let responseRecorded = false
     let ownerDispatchStarted = false
@@ -1958,6 +1966,17 @@ export class ParticipantMissionHost {
           const needsWriter = ['write', 'interrupt', 'terminate'].includes(String(action))
             && (argumentsObject.execution_id !== executionId || this.requireControl().blocked())
           output = needsWriter ? await this.requireControl().admit(dispatch) : await dispatch()
+          if (output.managed_calculation_launch !== undefined) {
+            if (output.status !== 'launch_requested' || (action !== 'launch' &&
+                !(action === 'register' && object(argumentsObject.plan, 'calculation plan').launch === true))) {
+              throw new Error('unexpected_calculation_launch_directive')
+            }
+            const { managed_calculation_launch, ...publicResult } = output
+            const directive = object(managed_calculation_launch, 'native calculation launch')
+            launchDirective = { command: text(directive.command, 'command'), cwd: text(directive.cwd, 'cwd'),
+              calculation_id: text(directive.calculation_id, 'calculation_id'), run_token: text(directive.run_token, 'run_token') }
+            output = publicResult
+          }
           calculationReadReturned = true
         } finally { this.activeToolCalls.delete(originalId) }
       } else if (call.tool === 'rh_mission_organization') {
@@ -2065,7 +2084,9 @@ export class ParticipantMissionHost {
       if (call.tool === 'rh_mission') this.notifications?.observeSemanticResult(output)
       const delivery = call.tool === 'rh_mission_research_read' || (call.tool === 'rh_mission' && argumentsObject.operation === 'retrieve')
         ? researchPageImages(output) : { metadata: output, images: [] }
-      return { success, contentItems: [{ type: 'inputText', text: JSON.stringify(await this.pages.begin(delivery.metadata, recipient, originalId)) }, ...delivery.images] }
+      return { success, contentItems: [{ type: 'inputText',
+        text: JSON.stringify(await this.pages.begin(delivery.metadata, recipient, originalId)) }, ...delivery.images],
+        ...(success && launchDirective ? { nativeCalculationLaunch: launchDirective } : {}) }
     } catch (error) {
       let response: JsonObject
       const grantRefusal = call.tool === 'rh_mission_formal_grant' && admittedRequestDigest !== null && ownerDispatchStarted && !responseRecorded

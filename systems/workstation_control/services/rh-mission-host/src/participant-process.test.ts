@@ -77,7 +77,7 @@ class ControlledParticipants implements ParticipantBoundaryFactory {
     const context = { signal: new AbortController().signal, rootThreadId: entry.threadId, callerThreadId: entry.threadId,
       parentThreadId: null, depth: 0, turnId, status: 'root', grantId: null, assignmentId: null,
       executionId, mode: entry.request.mode } as GoalEpochOperationContext
-    const registering = tool === 'rh_mission_calculation' && input.action === 'register'
+    const registering = tool === 'rh_mission_calculation' && (input.action === 'register' || input.action === 'launch')
     if (registering) {
       assert.equal(this.admittedRegistrations.has(executionId), false)
       this.admittedRegistrations.set(executionId, { turnId, callId, toolName: tool, handler: 'dynamic' })
@@ -86,7 +86,8 @@ class ControlledParticipants implements ParticipantBoundaryFactory {
       const output = await this.callbacks.get(executionId)!.onDynamicToolCall({ threadId: entry.threadId, turnId,
         callId, tool, namespace: null, arguments: input }, context)
       assert.equal(output.contentItems.length, 1)
-      return { success: output.success, body: object(JSON.parse(output.contentItems[0]!.text)) }
+      const body = object(JSON.parse(output.contentItems[0]!.text))
+      return output.nativeCalculationLaunch ? { success: output.success, body, directive: output.nativeCalculationLaunch } : { success: output.success, body }
     } finally {
       if (registering) this.admittedRegistrations.delete(executionId)
     }
@@ -292,21 +293,22 @@ function initializeWorkspace(python: string, workspace: string, projectId: strin
     ' owner=MissionInterface.open(workspace,store.project_id,harness.mission_id,canonical_snapshot=harness.fixture.canonical_snapshot)',
     ' owner.admit_participant_runtime()',
     'else:',
-    ' loaded=load_canonical_snapshot(repo,source_commit=sys.argv[5])',
+    ' loaded=load_canonical_snapshot(repo,project_id=sys.argv[3],source_commit=sys.argv[5])',
     ' assert loaded.ok and loaded.value is not None, loaded.failure',
-    ' seed=_direct_genesis_fixture(project_id=sys.argv[3],mission_id=sys.argv[4])',
+    ' seed=json.loads((repo/"systems/mathematical_research/contracts/bsd_autonomous_mission_seed.v1.json").read_text()) if sys.argv[3]=="project.birch_swinnerton_dyer" else _direct_genesis_fixture(project_id=sys.argv[3],mission_id=sys.argv[4])',
     ' owner=MissionInterface.initialize_from_owner(workspace,project_id=sys.argv[3],mission_id=sys.argv[4],canonical_snapshot=loaded.value,genesis_seed=seed,owner_command_id="participant-process.fixture.bootstrap")',
     ' store=WorkspaceStore.open(WorkspacePaths.from_root(owner.workspace_root),expected_project_id=owner.project_id)',
     'metadata=store.read_metadata()',
     'store.release_writer(store.reissue_writer_lease(attest_current_principal()),expected_project_commit=metadata["current_project_commit"],expected_root_digest=metadata["current_root_digest"],expected_canonical_authority_digest=metadata["canonical_authority_digest"])',
-    // The current Host policy is a genuine owner transition on either fixture.
     'metadata=store.read_metadata()',
     'cut={key:metadata[key] for key in ("current_root_digest","transition_head_digest","canonical_authority_digest")}',
     'cut["project_commit"]=metadata["current_project_commit"]',
     'mission=store.get_head(TypedWorkspaceId(IdentityKind.MISSION,owner.mission_id))',
     'selection=json.loads(sys.argv[6])',
-    'transition=owner.transition_model_policy_from_owner(expected_mission_revision=mission.reference.revision,expected_mission_payload_sha256=mission.payload_digest,expected_canonical_authority_digest=cut["canonical_authority_digest"],expected_store_cut=cut,target_selection=selection)',
-    'assert transition["target_selection"]==selection and transition["writer_lifecycle"]=="quiesced",transition',
+    'policy=mission.payload["execution_policy"]',
+    'if any(policy.get(key,policy["reasoning_effort"])!=value for key,value in selection.items()):',
+    ' transition=owner.transition_model_policy_from_owner(expected_mission_revision=mission.reference.revision,expected_mission_payload_sha256=mission.payload_digest,expected_canonical_authority_digest=cut["canonical_authority_digest"],expected_store_cut=cut,target_selection=selection)',
+    ' assert transition["target_selection"]==selection and transition["writer_lifecycle"]=="quiesced",transition',
     'projection=Path(sys.argv[7])',
     'projection.write_text(json.dumps(deep_thaw(project_mission_host_model_projection())),encoding="utf-8")',
     'projection.chmod(0o600)',
@@ -339,7 +341,7 @@ async function waitFor(check: () => boolean | Promise<boolean>, description: str
   }
 }
 
-async function fixture(context: test.TestContext, blockInitialization = false, installedRecoveryRelease?: string) {
+async function fixture(context: test.TestContext, blockInitialization = false, installedRecoveryRelease?: string, bsd = false) {
   // These Linux process cases exercise a real pathname socket. The staging
   // recipe's long TMPDIR would exceed sun_path before the socket filename.
   const root = await fs.promises.mkdtemp(path.join(process.platform === 'linux' ? '/tmp' : os.tmpdir(), 'rh-participant-process-'))
@@ -357,7 +359,8 @@ async function fixture(context: test.TestContext, blockInitialization = false, i
   const releaseSha = installedRecoveryRelease ?? 'a'.repeat(40)
   const missionWorkspaceRoot = nativeRecovery ? path.join(root, 'recovery', 'workspace') : path.join(root, 'mission')
   if (nativeRecovery) await fs.promises.mkdir(path.dirname(missionWorkspaceRoot), { mode: 0o700 })
-  const projectId = 'project.rh.participant_process', missionId = nativeRecovery ? 'mission.1' : `mission.process.${randomUUID()}`
+  const projectId = bsd ? 'project.birch_swinnerton_dyer' : 'project.riemann_hypothesis'
+  const missionId = bsd ? 'mission.example.bsd.fixture1' : (nativeRecovery ? 'mission.1' : `mission.process.${randomUUID()}`)
   const projectionPath = path.join(root, 'model-projection.json')
   const ownerProjection = initializeWorkspace(python, missionWorkspaceRoot, projectId, missionId, releaseSha, projectionPath, nativeRecovery)
   const probe = path.join(root, 'native-probe')
@@ -899,6 +902,47 @@ test('calculation registration explains a missing command token and recovers the
   const listed = await h.native.invokeTool(executionId, 'rh_mission_calculation', { action: 'list', execution_id: executionId })
   assert.equal(listed.success, true)
   assert.deepEqual(listed.body.calculations, [])
+  h.signalStop()
+  await h.finish(running)
+})
+
+test('the Host routes new and retained tool schemas to one managed launch and keeps the native permit out of replay', processOptions, async context => {
+  const h = await fixture(context, false, undefined, true)
+  const running = h.start()
+  const live = await h.awaitStatus(running, value => executions(value).some(item => item.phase === 'running'))
+  const execution = executions(live)[0]!
+  const executionId = String(execution.executionId)
+  const runToken = randomUUID()
+  const plan = { calculationId: 'native-launch', command: 'echo ' + runToken, cwd: execution.workspaceRoot, runToken }
+  const directive = { command: plan.command, cwd: plan.cwd, calculation_id: plan.calculationId, run_token: runToken }
+  const inputs: unknown[] = []
+  context.mock.method(ParticipantCalculations.prototype, 'requestLaunch',
+    async (_operationId: string, _caller: unknown, input: unknown) => {
+      inputs.push(input)
+      return inputs.length === 1
+        ? { status: 'launch_requested', calculation_id: plan.calculationId, run_token: runToken, managed_calculation_launch: directive }
+        : { status: 'existing_launch', calculation_id: plan.calculationId, run_token: runToken }
+    })
+  const callId = randomUUID()
+  const launch = { action: 'launch', plan }
+  const first = await h.native.invokeTool(executionId, 'rh_mission_calculation', launch, callId)
+  assert.equal(first.success, true, JSON.stringify(first.body))
+  assert.equal(first.body.status, 'launch_requested')
+  assert.deepEqual(first.directive, directive)
+  assert.equal(JSON.stringify(first.body).includes(plan.command), false)
+  const replay = await h.native.invokeTool(executionId, 'rh_mission_calculation', launch, callId)
+  assert.equal(replay.directive, undefined)
+  assert.equal(JSON.stringify(replay.body).includes(plan.command), false)
+  const id = createHash('sha256').update(`${executionId}\0${callId}`).digest('hex')
+  const original = await h.native.invokeTool(executionId, 'rh_mission_organization', { operation: 'original_operation', input: { operation_id: id } })
+  assert.equal(original.success, true)
+  assert.doesNotMatch(JSON.stringify(original.body), /managed_calculation_launch/)
+  assert.equal(JSON.stringify(original.body).includes(plan.command), false)
+  const retained = await h.native.invokeTool(executionId, 'rh_mission_calculation', { action: 'register', plan: { ...plan, launch: true } })
+  assert.equal(retained.success, true, JSON.stringify(retained.body))
+  assert.equal(retained.body.status, 'existing_launch')
+  assert.equal(retained.directive, undefined)
+  assert.deepEqual(inputs, [plan, plan])
   h.signalStop()
   await h.finish(running)
 })
