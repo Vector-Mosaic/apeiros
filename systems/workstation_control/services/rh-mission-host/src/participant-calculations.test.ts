@@ -896,9 +896,19 @@ test('actual inline calculation binds qualified saved-work resumption and keeps 
   assert.equal(path.dirname(localMaterials.files[0]!.path), f.owners.workspaceRoot(successor))
   assert.notEqual(localMaterials.files[0]!.path, basis.files[0]!.path)
   const actualResume = makePlan('actual-resumed', 900, basis, successor, localMaterials)
+  actualResume.quotaPolicy = 'finish_local'
   assert.equal((await f.store.register('actual-resumption-registration', successor, actualResume)).admission.state, 'supported')
   const final = launch(actualResume, successor)
+  await progress(actualResume)
+  const firstQuota = await f.store.stop(successor.executionId, actualResume.calculationId, 'first-quota-notice', undefined, true)
+  assert.equal(firstQuota.state, 'continuing')
+  assert.equal(firstQuota.target?.processId, String(final.child.pid))
+  const bytesAtPause = (await fs.promises.stat(actualResume.progress.reference)).size
+  const laterQuota = await f.store.stop(successor.executionId, actualResume.calculationId, 'later-quota-notice', undefined, true)
+  assert.equal(laterQuota.target?.processId, firstQuota.target?.processId)
   assert.equal(await final.done, 0, final.errors)
+  assert.ok((await fs.promises.stat(actualResume.progress.reference)).size > bytesAtPause,
+    'the same local child advanced after the quota pause')
   const completed = await f.store.stop(successor.executionId, actualResume.calculationId, 'observe-natural-completion')
   assert.equal(completed.disposition, 'completed')
   const result = JSON.parse(await fs.promises.readFile(completed.files[0]!.path, 'utf8'))

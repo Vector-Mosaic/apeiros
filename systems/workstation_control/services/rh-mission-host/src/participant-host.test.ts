@@ -396,7 +396,10 @@ test('a quota-held researcher keeps its local process through reset and checkpoi
     return park(id, reason, pause)
   }
   restriction = 'quota'
+  h.host.setQuotaParkingActive(true)
   assert.equal((await h.host.pause('usage_limited', 'quota')).status, 'inference_held')
+  assert.equal((await h.host.pause('usage_limited', 'same-outage-second-notice')).status, 'inference_held')
+  assert.equal(checkpoints, 0)
   assert.equal(original().phase, 'suspending')
   assert.equal(original().lastNativeState?.state, 'inference_held_with_local_compute')
   await owner.reconcileExecution(original())
@@ -413,16 +416,108 @@ test('a quota-held researcher keeps its local process through reset and checkpoi
   await owner.deliverQuotaCalculationUpdates(original(), target.nativeThreadId, boundary)
   assert.match(update!, /still running at the latest read/)
   restriction = 'none'
+  h.host.setQuotaParkingActive(false)
   await owner.reconcileExecution(original())
   assert.equal(original().phase, 'running')
   assert.equal(h.host.boundaryForExecution('root'), boundary)
   assert.equal(liveProcess, true)
   restriction = 'quota'
+  h.host.setQuotaParkingActive(true)
   assert.equal((await h.host.pause('usage_limited', 'later-quota')).status, 'inference_held')
   restriction = 'maintenance'
+  h.host.setQuotaParkingActive(false)
   assert.equal((await h.host.pause('operator_stop', 'backup')).status, 'stopped')
   assert.equal(original().phase, 'suspended')
   assert.equal(checkpoints, 1)
+})
+
+test('quota passes reuse closed workers only within one outage and recheck changed or unresolved originals', async t => {
+  let quota = true
+  let unresolved = true
+  const h = await harness(undefined, undefined, () => true, (host, directory) => {
+    const readClosed = createParticipantCalculationStop(host, new ParticipantCalculations({
+      missionId: 'mission', directory: path.join(directory, 'calculations'),
+      owners: new Proxy({} as CalculationOwners, { get: () => () => assert.fail('a closed execution has no live command owner') }),
+    }))
+    return async (...args) => {
+      if (args[0] === 'unresolved' && args[1] === 'first denial') throw new Error('calculation owner unavailable')
+      if (unresolved && args[0] === 'unresolved') return { status: 'pending', reason: 'closed_original_execution_custody_unavailable' }
+      return readClosed(...args)
+    }
+  }, () => quota)
+  t.after(() => h.cleanup())
+  const ids = ['unchanged', 'changed', 'unresolved']
+  for (const id of ids) await retainClosedSuspendedExecution(h, id)
+  await h.store.update(state => {
+    for (const id of ids) state.executions[id]!.phase = 'completed'
+  })
+  await h.host.initialize()
+  h.host.setQuotaParkingActive(true)
+  async function pass(label: string, reason: 'usage_limited' | 'operator_stop', expected: string[]) {
+    const before = h.calls.length
+    const result = await h.host.pause(reason, label)
+    const visited = h.calls.slice(before).filter(call => call.operation === 'stop-calculations').map(call => call.execution)
+    assert.deepEqual(visited.sort(), [...expected].sort(), label)
+    return result
+  }
+  const first = await pass('first denial', 'usage_limited', ids)
+  assert.equal(first.status, 'pending')
+  assert.ok((first.participants as JsonObject[]).find(row => row.execution_id === 'unresolved')?.failure)
+  await h.store.update(state => {
+    const worker = state.executions.changed!
+    const original = worker.closedNativeCustodies[worker.nativeCustodyId!]!
+    worker.nativeCustodyId = 'next-closed-custody'
+    worker.closedNativeCustodies = { ...worker.closedNativeCustodies, [worker.nativeCustodyId]: {
+      ...original, custodyId: worker.nativeCustodyId, closedAt: '2026-10-29T00:02:00Z',
+    } }
+  })
+  const second = await pass('later denial', 'usage_limited', ['changed', 'unresolved'])
+  assert.equal(second.status, 'pending')
+  assert.equal((second.participants as JsonObject[]).find(row => row.execution_id === 'unchanged')!.verified_by_pause_operation_id, 'first denial')
+  assert.deepEqual((second.participants as JsonObject[]).filter(row => row.status === 'pending').map(row => row.execution_id).sort(),
+    ['unresolved'])
+  unresolved = false
+  assert.equal((await pass('late settlement', 'usage_limited', ['unresolved'])).status, 'stopped')
+  h.host.setQuotaParkingActive(false)
+  h.host.setQuotaParkingActive(true)
+  assert.equal((await pass('distinct outage', 'usage_limited', ids)).status, 'stopped')
+  quota = false
+  h.host.setQuotaParkingActive(false)
+  assert.equal((await pass('maintenance', 'operator_stop', ids)).status, 'stopped')
+})
+
+test('quota passes reuse a held native worker after a fresh read and detect an intervening command', async t => {
+  let quota = false
+  let pending = false
+  const h = await harness(undefined, undefined, () => quota, () => async () => ({
+    status: pending ? 'pending' : 'ready', calculations: [], unregistered_pending_commands: pending ? ['local-work'] : [],
+  }), () => quota)
+  t.after(() => h.cleanup())
+  await h.add('root', 'mission.role1', 'role1')
+  await h.host.initialize()
+  const owner = h.host as unknown as { startExecution(record: ParticipantExecutionRecord, recovery: boolean): Promise<void> }
+  await owner.startExecution(h.host.lookupExecution('root')!, true)
+  const boundary = h.host.boundaryForExecution('root')!
+  const read = boundary.readManagedParticipantState.bind(boundary)
+  let observations = 0
+  boundary.readManagedParticipantState = async (...args) => { observations++; return read(...args) }
+  const fullStops = () => h.calls.filter(call => call.operation === 'stop-calculations').length
+  quota = true
+  const denied = h.live.get('root')!
+  h.live.set('root', { ...denied, goal: { ...denied.goal!, status: 'usageLimited' } })
+  h.host.setQuotaParkingActive(true)
+  assert.equal((await h.host.pause('usage_limited', 'first')).status, 'stopped')
+  const stops = fullStops()
+  const reads = observations
+  h.live.set('root', { ...h.live.get('root')!, observedAt: '2026-10-29T00:00:01Z' })
+  assert.equal((await h.host.pause('usage_limited', 'second')).status, 'stopped')
+  assert.equal(fullStops(), stops)
+  assert.ok(observations > reads, 'the live native session was freshly inspected')
+  pending = true
+  h.live.set('root', { ...h.live.get('root')!, commands: [{ itemId: 'local-work', turnId: 'prior',
+    processId: '123', status: 'inProgress', exitCode: null, descendantStatus: 'unestablished' }] })
+  assert.equal((await h.host.pause('usage_limited', 'after-command')).status, 'pending')
+  assert.equal(fullStops(), stops + 1)
 })
 
 test('a command that exited without verified output permits quota recovery and identifies the original result to its author', async t => {

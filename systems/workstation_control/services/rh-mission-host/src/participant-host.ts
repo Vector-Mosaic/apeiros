@@ -397,7 +397,26 @@ function operationalNativeReadback(value: ManagedParticipantState): JsonObject {
     pendingOwnerOperations: value.pendingOwnerOperations, uncertainInputs: value.uncertainInputs,
     commands: value.commands, commandCoverage: value.commandCoverage, control: value.control,
     ...(value.internalHelperParentThreadId ? { internalHelperParentThreadId: value.internalHelperParentThreadId } : {}),
+    ...(value.internalHelperClosed !== undefined ? { internalHelperClosed: value.internalHelperClosed } : {}),
     ...(value.internalHelpers ? { internalHelpers: value.internalHelpers.map(operationalNativeReadback) } : {}) }
+}
+
+function withoutNativeReadTime(snapshot: JsonObject): JsonObject {
+  const { observedAt, internalHelpers, ...fields } = snapshot
+  return internalHelpers === undefined ? fields : { ...fields, internalHelpers:
+    (internalHelpers as JsonObject[]).map(withoutNativeReadTime) }
+}
+
+type QuotaParkReceipt = {
+  revision: string
+  boundary: ParticipantNativeExecution | null
+  operationId: string
+  outcome: JsonObject
+}
+
+function noCalculationWork(result: JsonObject): boolean {
+  return result.status === 'ready' && Array.isArray(result.calculations) && result.calculations.length === 0
+    && Array.isArray(result.unregistered_pending_commands) && result.unregistered_pending_commands.length === 0
 }
 
 function hasPartialActiveRead(execution: ParticipantExecutionRecord): boolean {
@@ -555,6 +574,7 @@ export class ParticipantMissionHost {
   private readonly inertRecoveries = new Set<string>()
   private readonly starts = new Map<string, Promise<void>>()
   private readonly completedReleases = new Map<string, Promise<void>>()
+  private quotaParkReceipts: Map<string, QuotaParkReceipt> | null = null
   // Current native binding, not a historical thread/custody ID. A pause may
   // park a bound startup before its first turn, but must not address an unbound
   // fresh recovery. Reserve this signal before the first startup await.
@@ -624,6 +644,12 @@ export class ParticipantMissionHost {
   }
 
   wake(): void { this.wakeResolve?.(); this.wakeResolve = null }
+
+  /** Only the same uninterrupted, exclusively quota-held Host may share these observations. */
+  setQuotaParkingActive(active: boolean): void {
+    if (!active) this.quotaParkReceipts = null
+    else this.quotaParkReceipts ??= new Map()
+  }
 
   private waitForNextPoll(): Promise<void> {
     return new Promise(resolve => {
@@ -2695,27 +2721,51 @@ export class ParticipantMissionHost {
         mission_continuation: this.missionTerminal.mission_continuation,
       })))
     if (pauseId === null) return { status: 'pending', reason: 'original_pause_identity_unavailable' }
-    const pauseOne = async (execution: ParticipantExecutionRecord): Promise<JsonObject> => {
-      // Wait for actual binding or the original startup failure, not for a
-      // first-turn promise that parking itself may need to release. In-place
-      // resume already owns its native binding and has no fresh materialization.
-      const starting = this.starts.get(execution.executionId)
-      const materialized = this.materializations.get(execution.executionId)
+    const receipts = reason === 'usage_limited' && this.requireControl().quotaOnlyBlocked?.()
+      ? this.quotaParkReceipts : null
+    const reused = new Map<string, QuotaParkReceipt>()
+    const sameReceipt = (id: string, prior: QuotaParkReceipt) => receipts === this.quotaParkReceipts
+      && this.requireControl().quotaOnlyBlocked?.() === true && prior.revision === this.state.executionRevision(id)
+      && (this.boundaries.get(id) ?? null) === prior.boundary && !this.starts.has(id)
+      && !this.completedReleases.has(id) && !this.recoveryPreflightFailures.has(id)
+    const pauseOne = async (id: string): Promise<JsonObject> => {
+      const prior = receipts?.get(id)
+      if (prior && sameReceipt(id, prior)) {
+        // Input receipts have their own owner and can settle independently.
+        await this.requireTools().reconcileInput(id)
+        let participant: JsonObject | undefined
+        if (prior.boundary && sameReceipt(id, prior)) {
+          const previous = object(prior.outcome.participant, 'parked participant')
+          const fresh = await prior.boundary.readManagedParticipantState(text(previous.threadId, 'parked participant'))
+          participant = operationalNativeReadback(fresh)
+        }
+        if (sameReceipt(id, prior) && (!prior.boundary || (participant && isDeepStrictEqual(
+          withoutNativeReadTime(participant), withoutNativeReadTime(object(prior.outcome.participant, 'parked participant')))))) {
+          reused.set(id, prior)
+          return { ...prior.outcome, ...(participant ? { participant } : {}), verified_by_pause_operation_id: prior.operationId }
+        }
+      }
+      receipts?.delete(id)
+      // A materialization or a previous launch may have changed during readback.
+      const starting = this.starts.get(id)
+      const materialized = this.materializations.get(id)
       if (starting && materialized) {
         try { await Promise.race([starting, materialized]) }
         catch { /* The exact failure remains in execution custody. */ }
       }
-      execution = this.lookupExecution(execution.executionId)!
-      if (this.recoveryPreflightFailures.has(execution.executionId)) {
-        return this.pauseFailedRecovery(execution, pauseId)
-      }
-      await this.completedReleases.get(execution.executionId)
-      execution = this.lookupExecution(execution.executionId)!
-      let boundary = this.boundaries.get(execution.executionId)
+      if (this.recoveryPreflightFailures.has(id)) return this.pauseFailedRecovery(this.lookupExecution(id)!, pauseId)
+      await this.completedReleases.get(id)
+      let execution = this.lookupExecution(id)!
+      let boundary = this.boundaries.get(id)
       if (!boundary && closedCompletedCustody(execution)) {
+        const revision = this.state.executionRevision(id)
         await this.requireTools().reconcileInput(execution.executionId)
         const calculations = await this.requireTools().stopCalculations(execution.executionId, pauseId, execution.nativeCustodyId!)
-        return { execution_id: execution.executionId, status: calculations.status === 'ready' ? 'closed_completed' : 'pending', calculations }
+        const outcome = { execution_id: id, status: calculations.status === 'ready' ? 'closed_completed' : 'pending', calculations }
+        if (receipts && revision && revision === this.state.executionRevision(id) && noCalculationWork(calculations)) {
+          receipts.set(id, { revision, boundary: null, operationId: pauseId, outcome })
+        }
+        return outcome
       }
       if (!boundary && this.closing && execution.phase === 'suspended') {
         return { execution_id: execution.executionId, status: 'already_closed_native_owner' }
@@ -2751,22 +2801,54 @@ export class ParticipantMissionHost {
         }
       }
       if (execution.nativeCustodyId !== null) parkedThisPass?.set(boundary, execution.nativeCustodyId)
-      return { execution_id: execution.executionId, ...outcome }
+      const row: JsonObject = { execution_id: id, ...outcome }
+      if (receipts && outcome.state === 'parked' && noCalculationWork(object(outcome.calculations, 'calculations'))
+          && object(outcome.nativeOutputs, 'native outputs').status === 'ready') {
+        const current = this.lookupExecution(id)!
+        const revision = this.state.executionRevision(id)
+        if (revision && current.phase === 'suspended' && current.nativeCustodyId === execution.nativeCustodyId
+            && current.nativeThreadId === execution.nativeThreadId && this.boundaries.get(id) === boundary
+            && !current.pendingStoppedRecovery && nativeOutputCollections(current).every(isCollectionSettled)) {
+          receipts.set(id, { revision, boundary, operationId: pauseId, outcome: row })
+        }
+      }
+      return row
     }
-    const outcomes = await Promise.all(this.executions().filter(e => !['retired', 'failed'].includes(e.phase)).map(async execution => {
-      try { return await pauseOne(execution) }
+    const active = [...this.state.executionPhases()].filter(([, phase]) => phase !== 'retired' && phase !== 'failed')
+    const outcomes = await Promise.all(active.map(async ([id]) => {
+      try { return await pauseOne(id) }
       catch (error) {
-        this.recordFailureSite(error, this.lookupExecution(execution.executionId) ?? execution, 'pause_execution')
+        this.recordFailureSite(error, this.lookupExecution(id)!, 'pause_execution')
+        if (receipts) {
+          // Let the other owners finish before the next denial starts another pass.
+          receipts.delete(id)
+          return { execution_id: id, status: 'pending', failure: this.describeFailure(error) } as JsonObject
+        }
         throw error
       }
     }))
     await this.state.drain()
-    const continuing = outcomes.filter(item => ['inference_held_with_local_compute', 'inference_held_with_unverified_result'].includes(String(item.state))
+    const continuing = outcomes.filter(item => reason === 'usage_limited'
+      && ['inference_held_with_local_compute', 'inference_held_with_unverified_result'].includes(String(item.state))
       && this.heldForQuota(this.lookupExecution(String(item.execution_id))!))
-    const settled = outcomes.every(item => (reason === 'usage_limited' && continuing.includes(item))
-      || (item.status !== 'pending' && ['suspended', 'retired', 'failed', 'completed', 'dispatch_prepared', 'dispatch_authorized']
-        .includes(this.lookupExecution(String(item.execution_id))?.phase ?? 'unknown')))
-    return { status: !settled ? 'pending' : continuing.length ? 'inference_held' : 'stopped', participants: outcomes }
+    // A late startup or owner update can arrive while a different worker is parking.
+    for (const row of outcomes) {
+      const id = String(row.execution_id)
+      const prior = reused.get(id)
+      if (prior && !sameReceipt(id, prior)) {
+        receipts?.delete(id)
+        reused.delete(id)
+        row.status = 'pending'
+        row.reason = 'quota_parking_evidence_changed'
+        delete row.verified_by_pause_operation_id
+      }
+    }
+    const phases = this.state.executionPhases()
+    const unresolved = outcomes.filter(item => !continuing.includes(item)
+      && (item.status === 'pending' || !['suspended', 'retired', 'failed', 'completed', 'dispatch_prepared', 'dispatch_authorized']
+        .includes(phases.get(String(item.execution_id)) ?? 'unknown')))
+    return { status: unresolved.length ? 'pending' : continuing.length ? 'inference_held' : 'stopped', participants: outcomes,
+      ...(receipts ? { reused_quota_parking_results: reused.size, unresolved_execution_ids: unresolved.map(row => row.execution_id) } : {}) }
   }
 
   private async pauseFailedRecovery(execution: ParticipantExecutionRecord, pauseId: string): Promise<JsonObject> {

@@ -665,6 +665,16 @@ export class ParticipantStateStore {
     return Object.hasOwn(executions, executionId) ? this.copyExecution(executions[executionId]!) : null
   }
 
+  executionPhases(): Map<string, ParticipantExecutionPhase> {
+    return new Map(Object.entries(this.currentState().executions).map(([id, execution]) => [id, execution.phase]))
+  }
+
+  /** Published control content, including its referenced immutable execution payload. */
+  executionRevision(executionId: string): string | null {
+    this.currentState()
+    return this.controls.get(executionId)?.sha256 ?? null
+  }
+
   readQueryCursorKey(): string {
     return this.currentState().queryCursorKey
   }
