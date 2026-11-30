@@ -8,7 +8,7 @@ import test from 'node:test'
 
 import type { ManagedParticipantCommandOutcome } from '../../../packages/codex-thread-core/dist/index.js'
 import { CalculationRegistrationAttempt, ParticipantCalculations, calculationPlanDigest, calculationInlineCommand, calculationSavedBasis, hasUnverifiedLocalExit, verifyCalculationPlanSupport,
-  type CalculationOwners, type CalculationPlan, type CalculationOriginal, type CalculationTarget, type CalculationDemonstrationWitness } from './participant-calculations.js'
+  type CalculationOwners, type CalculationPlan, type CalculationOriginal, type CalculationTarget, type CalculationDemonstrationWitness, type CalculationDisposition } from './participant-calculations.js'
 import { ParticipantOperationCustody } from './participant-results.js'
 import { createParticipantCalculationStop } from './participant-runtime.js'
 import type { ParticipantClosedNativeCustody, ParticipantExecutionRecord } from './participant-state.js'
@@ -209,7 +209,16 @@ test('actual runtime preserves saved closed-custody work and rejects changed mat
   assert.equal((await c.stop(caller.executionId, 'current-pause', later.custodyId)).status, 'pending')
   c.closed.commands = [command]
   await fs.promises.appendFile(path.join(f.workspace, 'state.json'), 'changed')
-  assert.equal((await c.stop(caller.executionId, 'current-pause', later.custodyId)).status, 'pending', 'closed native custody cannot substitute for usable saved material')
+  const historical = await c.stop(caller.executionId, 'current-pause', later.custodyId)
+  assert.equal(historical.status, 'ready', 'the previously settled process does not block an unrelated pause')
+  const [unavailable] = historical.calculations as unknown as CalculationDisposition[]
+  assert.ok(unavailable)
+  assert.equal(unavailable.state, 'historical_terminal')
+  assert.equal(unavailable.disposition, 'unresolved')
+  assert.equal(unavailable.reason, 'historical_terminal_material_unavailable')
+  assert.equal(unavailable.materialIssue, 'calculation_saved_file_unavailable')
+  assert.equal(unavailable.receipt, null)
+  assert.deepEqual(unavailable.files, [], 'changed files cannot be returned as usable saved work')
   assert.deepEqual(f.calls, calls, 'reconciliation never polls, interrupts or resurrects a closed Session')
   assert.equal(f.stops(), 0)
 })
@@ -523,23 +532,63 @@ test('a zero exit without the output named by the receipt does not return comple
   assert.deepEqual(f.calls, ['poll'])
 })
 
-test('quota continuation requires exact supported opt-in and preserves the original default registration', async t => {
+test('new registrations default to finish_local, retain explicit checkpoint, and require matching support', async t => {
   const f = await fixture(t)
   await assert.rejects(f.store.register('bad-policy', caller, { ...f.plan, quotaPolicy: 'anything' }), /calculation_quota_policy_invalid/)
   const registered = await f.store.register('register-one', caller, f.plan)
-  assert.equal(Object.hasOwn(registered.plan, 'quotaPolicy'), false)
+  assert.equal(registered.plan.quotaPolicy, 'finish_local')
+  assert.equal(registered.admission.planDigest, calculationPlanDigest(registered.plan))
   f.launch()
-  assert.equal((await f.store.stop(caller.executionId, f.plan.calculationId, 'quota', undefined, true)).state, 'stopping')
-  assert.equal(f.stops(), 1)
+  assert.deepEqual(await new ParticipantCalculations(f.options).register('register-one', caller, f.plan), registered)
+  await assert.rejects(f.store.register('register-one', caller, { ...f.plan, quotaPolicy: 'checkpoint' }), /calculation_registration_reused/)
+  assert.equal((await f.store.stop(caller.executionId, f.plan.calculationId, 'quota', undefined, true)).state, 'continuing')
+  assert.equal(f.stops(), 0)
+
+  const checkpoint = await fixture(t)
+  const checkpointPlan = { ...checkpoint.plan, quotaPolicy: 'checkpoint' as const }
+  assert.equal((await checkpoint.store.register('checkpoint', caller, checkpointPlan)).plan.quotaPolicy, 'checkpoint')
+  await assert.rejects(checkpoint.store.register('checkpoint', caller, { ...checkpointPlan, quotaPolicy: 'finish_local' }),
+    /calculation_registration_reused/)
+  checkpoint.launch()
+  assert.equal((await checkpoint.store.stop(caller.executionId, checkpointPlan.calculationId, 'quota', undefined, true)).state, 'stopping')
+  assert.equal(checkpoint.stops(), 1)
 
   const unsupported = await fixture(t)
-  unsupported.plan.quotaPolicy = 'finish_local'
+  unsupported.owners.readPlanSupport = async (_caller, plan) => {
+    const stalePlan = { ...plan }
+    delete stalePlan.quotaPolicy
+    return { state: 'supported', planDigest: calculationPlanDigest(stalePlan), evidence: {} }
+  }
+  await assert.rejects(unsupported.store.register('stale-admission', caller, unsupported.plan), /calculation_source_support_binding_changed/)
+  assert.equal(await unsupported.store.read(caller.executionId, unsupported.plan.calculationId), null)
   unsupported.owners.readPlanSupport = async (_caller, plan) => ({ state: 'unverified', planDigest: calculationPlanDigest(plan), evidence: {} })
   await unsupported.store.register('unverified', caller, unsupported.plan)
   unsupported.launch()
   assert.equal((await unsupported.store.stop(caller.executionId, unsupported.plan.calculationId, 'quota', undefined, true)).reason,
     'calculation_source_or_stopping_support_unverified')
   assert.equal(unsupported.stops(), 0)
+})
+
+test('a retained registration that omitted its quota policy replays unchanged and still checkpoints after restart', async t => {
+  const f = await fixture(t)
+  const record = await f.store.register('original', caller, f.plan)
+  // Recreate the previously admitted on-disk plan, including its historical digest.
+  delete record.plan.quotaPolicy
+  record.admission.planDigest = calculationPlanDigest(record.plan)
+  const key = (value: string) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+  const file = path.join(f.options.directory, key(caller.executionId), key(f.plan.calculationId) + '.json')
+  const before = JSON.stringify(record)
+  await fs.promises.writeFile(file, before)
+  f.launch()
+  const reopened = new ParticipantCalculations(f.options)
+  assert.deepEqual(await reopened.register('original', caller, f.plan), record)
+  await assert.rejects(reopened.register('original', caller, { ...f.plan, quotaPolicy: 'finish_local' }), /calculation_registration_reused/)
+  assert.equal(await fs.promises.readFile(file, 'utf8'), before)
+  assert.equal((await reopened.stop(caller.executionId, f.plan.calculationId, 'quota', undefined, true)).state, 'stopping')
+  assert.equal(f.stops(), 1)
+  const after = await reopened.read(caller.executionId, f.plan.calculationId)
+  assert.deepEqual(after?.plan, record.plan)
+  assert.equal(after?.admission.planDigest, record.admission.planDigest)
 })
 
 test('leader exit alone cannot resolve the pause; final completion is preserved instead of resumed', async t => {
@@ -829,9 +878,9 @@ test('actual inline calculation binds qualified saved-work resumption and keeps 
     effects.set(operation.operationId, outcome)
     return outcome
   }
-  async function progress(plan: CalculationPlan) {
+  async function progress(plan: CalculationPlan, afterBytes = 0) {
     for (let attempt = 0; attempt < 1000; attempt++) {
-      try { if ((await fs.promises.stat(plan.progress.reference)).size > 0) return } catch { /* actual child has not published yet */ }
+      try { if ((await fs.promises.stat(plan.progress.reference)).size > afterBytes) return } catch { /* actual child has not published yet */ }
       await new Promise(resolve => setTimeout(resolve, 5))
     }
     assert.fail('actual cooperative fixture did not publish progress')
@@ -874,12 +923,19 @@ test('actual inline calculation binds qualified saved-work resumption and keeps 
   const freshWitness = await witness(fresh, 'poll', 'unrelated-fresh-terminal')
   const unrelatedPlan = { ...plan, qualification: { ...plan.qualification, evidence: [witnesses[0]!.reference, witnesses[1]!.reference, freshWitness.reference] } }
   assert.equal(verifyCalculationPlanSupport('rh', unrelatedPlan, materialReadback, [witnesses[0]!, witnesses[1]!, freshWitness]).state, 'unverified')
-  assert.equal((await f.store.register('actual-registration', caller, plan)).admission.state, 'supported')
+  const registered = await f.store.register('actual-registration', caller, plan)
+  assert.equal(registered.admission.state, 'supported')
+  assert.equal(registered.plan.quotaPolicy, 'finish_local')
   const actual = launch(plan)
   await progress(plan)
-  await f.store.stop(caller.executionId, plan.calculationId, 'quota-stop')
+  const running = await f.store.stop(caller.executionId, plan.calculationId, 'quota', undefined, true)
+  assert.equal(running.state, 'continuing')
+  assert.equal(running.target?.processId, String(actual.child.pid))
+  await progress(plan, (await fs.promises.stat(plan.progress.reference)).size)
+  assert.equal(interrupts, 1, 'the only interrupt so far was the qualification demonstration')
+  await f.store.stop(caller.executionId, plan.calculationId, 'account-switch')
   assert.equal(await actual.done, 75, actual.errors)
-  const saved = await f.store.stop(caller.executionId, plan.calculationId, 'quota-stop')
+  const saved = await f.store.stop(caller.executionId, plan.calculationId, 'account-switch')
   assert.equal(saved.disposition, 'saved')
   assert.ok(Number(saved.receipt!.progress.completed) > 0 && Number(saved.receipt!.progress.completed) < 900)
   assert.equal((await f.store.continuation(caller.executionId, plan.calculationId)).state, 'saved')
@@ -896,8 +952,9 @@ test('actual inline calculation binds qualified saved-work resumption and keeps 
   assert.equal(path.dirname(localMaterials.files[0]!.path), f.owners.workspaceRoot(successor))
   assert.notEqual(localMaterials.files[0]!.path, basis.files[0]!.path)
   const actualResume = makePlan('actual-resumed', 900, basis, successor, localMaterials)
-  actualResume.quotaPolicy = 'finish_local'
-  assert.equal((await f.store.register('actual-resumption-registration', successor, actualResume)).admission.state, 'supported')
+  const resumedRegistration = await f.store.register('actual-resumption-registration', successor, actualResume)
+  assert.equal(resumedRegistration.admission.state, 'supported')
+  assert.equal(resumedRegistration.plan.quotaPolicy, 'finish_local')
   const final = launch(actualResume, successor)
   await progress(actualResume)
   const firstQuota = await f.store.stop(successor.executionId, actualResume.calculationId, 'first-quota-notice', undefined, true)

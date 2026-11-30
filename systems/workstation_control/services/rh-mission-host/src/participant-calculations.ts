@@ -692,6 +692,9 @@ export class ParticipantCalculations {
     return this.locked(caller.executionId, async () => {
       attempt.stage = 'existing_registration'
       const previous = await this.read(caller.executionId, plan.calculationId)
+      // Stored plans without this field used checkpoint. Preserve their original
+      // admission digest on replay; resolve the new default before qualifying a new plan.
+      if (!previous || previous.plan.quotaPolicy !== undefined) plan.quotaPolicy ??= 'finish_local'
       if (previous) {
         if (previous.registrationOperationId !== operationId || !sameBinding(previous.registeredBy, caller) ||
             canonical(previous.plan) !== canonical(plan)) throw new Error('calculation_registration_reused')
@@ -850,13 +853,13 @@ export class ParticipantCalculations {
         Number(value.revision) < 1 || !['saved', 'completed'].includes(String(value.disposition)) ||
         !Number.isSafeInteger(value.exitCode) || !Array.isArray(value.files) || value.files.length === 0) throw new Error('calculation_state_receipt_binding_invalid')
     object(value.progress)
-    if (record.plan.quotaPolicy === 'finish_local' && value.disposition === 'completed' && value.exitCode !== 0) {
-      throw new Error('calculation_nonzero_completion_exit')
-    }
     if (value.disposition === 'saved') string(value.continuation)
     else if (value.continuation !== null) throw new Error('completed_calculation_cannot_request_resume')
     const previous = record.retainedTerminal?.receipt
     if (previous && canonical(value) !== canonical(previous)) throw new Error('calculation_terminal_receipt_changed')
+    if (record.plan.quotaPolicy === 'finish_local' && value.disposition === 'completed' && value.exitCode !== 0) {
+      throw new Error('calculation_nonzero_completion_exit')
+    }
     const files: CalculationDisposition['files'] = []
     for (const raw of value.files) {
       const entry = object(raw)
@@ -1637,7 +1640,7 @@ export function participantCalculationCustodyUsage(): JsonObject {
     register: { required: ['action', 'plan'], plan_fields: ['calculationId', 'runToken', 'purpose', 'cwd',
       'source', 'parameters', 'inputs', 'progress', 'stop', 'qualification', 'stateReceiptPath', 'resume'],
       optional_plan_fields: ['command', 'resumeFrom', 'resumeMaterials', 'quotaPolicy'],
-      quotaPolicy: 'The default, checkpoint, uses the qualified stop on any pause. Choose finish_local for a finite local command whose inputs, steps and stopping point are already decided and which needs no inference. During a quota-only hold the supported, already-running command may finish. If multiple stages should proceed in that time, include those predetermined stages in the single registered invocation. Operator and maintenance stops still checkpoint it. Read or use continuation to recover the result.',
+      quotaPolicy: 'New registrations default to finish_local. A supported finite local command already running can finish during a quota-only hold. Put steps with known inputs and a predetermined endpoint in the same invocation. Set quotaPolicy to checkpoint if the job should save and stop when inference pauses. Operator and maintenance stops, including account switches, still checkpoint running jobs. Read the original calculation or use continuation to recover the result. Older registrations with no stored policy use checkpoint.',
       failure: 'A rejected registration reports its stage and safe owner code. registration_effect=none means this call did not publish a registration. With an unconfirmed publication, recover the original operation and read the exact record before acting.',
       source_and_input: { reference: 'exact source/owner reference', identity: 'immutable source/input identity' },
       stop: { action: 'write with explicit chars, or interrupt; no automatic terminate fallback' },

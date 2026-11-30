@@ -153,7 +153,12 @@ test('a naturally exited command without a previously verified result stays pend
     assert.equal(observation.receipt, null)
   }
   assert.equal((await job.read())?.retainedTerminal, null)
-  assert.equal((await job.continuation()).state, 'pending')
+  const readback = await job.continuation()
+  assert.equal(readback.state, 'exited_without_verified_result')
+  assert.equal(readback.disposition, 'unresolved')
+  assert.equal(readback.exitCode, 0)
+  assert.equal(readback.reason, 'calculation_workload_receipt_or_material_missing')
+  assert.equal(readback.resume, null)
   assert.equal(job.interrupts(), 0)
 })
 
@@ -215,7 +220,11 @@ test('a separately attested retirement preserves the exact failed read while all
   const mismatch = await job.stop('later-maintenance')
   assert.equal(mismatch.state, 'pending')
   assert.equal(mismatch.reason, 'calculation_state_receipt_binding_invalid')
-  assert.equal((await job.continuation()).state, 'pending')
+  const unverified = await job.continuation()
+  assert.equal(unverified.state, 'exited_without_verified_result')
+  assert.equal(unverified.disposition, 'unresolved')
+  assert.equal(unverified.reason, mismatch.reason)
+  assert.equal(unverified.resume, null)
 
   await fs.writeFile(job.plan.stateReceiptPath, JSON.stringify(receipt))
   const restored = await job.stop('later-maintenance')
