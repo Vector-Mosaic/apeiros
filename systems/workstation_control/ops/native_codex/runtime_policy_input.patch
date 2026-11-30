@@ -1,3 +1,18 @@
+diff --git a/codex-rs/app-server-protocol/src/protocol/v2/thread.rs b/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
+index 23367466069abf9a99060fd86babf2a72c3120ab..acf955ba754b476a4a7c70e9fdfa83c01038b8d5 100644
+--- a/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
++++ b/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
+@@ -1404,6 +1404,10 @@ impl ThreadManagedInputKind {
+ #[ts(export_to = "v2/")]
+ pub struct ThreadManagedInputParams {
+     pub thread_id: String,
++    /// Queue this user notice for a currently running managed helper's exact regular turn.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    #[ts(optional = nullable)]
++    pub expected_turn_id: Option<String>,
+     pub execution_id: String,
+     pub custody_id: String,
+     pub delivery_id: String,
 diff --git a/codex-rs/app-server/src/request_processors/thread_input.rs b/codex-rs/app-server/src/request_processors/thread_input.rs
 index 13f7dbe72bb96d4e6ac405b22f89a91ffa3d0727..0bcc371bd56532720ba122a04936196690ae0f1b 100644
 --- a/codex-rs/app-server/src/request_processors/thread_input.rs
@@ -20,12 +35,168 @@ index 13f7dbe72bb96d4e6ac405b22f89a91ffa3d0727..0bcc371bd56532720ba122a049361966
  ) -> Result<(), JSONRPCErrorError> {
      let config_snapshot = thread.config_snapshot().await;
      if !can_accept_direct_input(
+diff --git a/codex-rs/app-server/src/request_processors/thread_processor.rs b/codex-rs/app-server/src/request_processors/thread_processor.rs
+index d01062a781b0143de3750475518d40a8a59ff774..90554cdb3150d0362447e0d3f4d87df828adff47 100644
+--- a/codex-rs/app-server/src/request_processors/thread_processor.rs
++++ b/codex-rs/app-server/src/request_processors/thread_processor.rs
+@@ -943,7 +943,7 @@ impl ThreadRequestProcessor {
+         let value = thread.managed_participant_input(
+             &params.execution_id, &params.custody_id, &params.delivery_id,
+             &params.action, &params.text, params.input_kind.as_ref().map(|kind| kind.as_str()),
+-            params.locator, params.cursor, params.limit,
++            params.locator, params.cursor, params.limit, params.expected_turn_id.as_deref(),
+         ).await.map_err(invalid_request)?;
+         let response: ThreadManagedInputResponse = serde_json::from_value(value)
+             .map_err(|err| internal_error(format!("managed input response: {err}")))?;
+diff --git a/codex-rs/core/src/codex_thread.rs b/codex-rs/core/src/codex_thread.rs
+index 3de3510d32e5a18b1c160b22b52755e5104ad71e..cad758620ef856d5cb21d608b5479376ad5fe07b 100644
+--- a/codex-rs/core/src/codex_thread.rs
++++ b/codex-rs/core/src/codex_thread.rs
+@@ -885,8 +885,15 @@ impl CodexThread {
+     pub async fn managed_participant_input(
+         &self, execution_id: &str, custody_id: &str, delivery_id: &str,
+         action: &str, text: &str, input_kind: Option<&str>, locator: Option<serde_json::Value>,
+-        cursor: Option<serde_json::Value>, limit: Option<usize>,
++        cursor: Option<serde_json::Value>, limit: Option<usize>, expected_turn_id: Option<&str>,
+     ) -> Result<serde_json::Value, String> {
++        if let Some(turn_id) = expected_turn_id {
++            if input_kind.is_some() {
++                return Err("active helper author notices require user-level input".to_string());
++            }
++            return self.session.active_managed_input(execution_id, custody_id, delivery_id, turn_id,
++                action, text, locator, cursor, limit.unwrap_or(64)).await;
++        }
+         match action {
+             "prepare" if locator.is_none() && cursor.is_none() => {
+                 self.session.prepare_managed_input(execution_id, custody_id, delivery_id, text, input_kind).await
+diff --git a/codex-rs/core/src/context_manager/history.rs b/codex-rs/core/src/context_manager/history.rs
+index e6e8a0e27a52c4e288fab35725607afcd4ea4318..6864322e65b6aa8d30de9196f866376e4efb5429 100644
+--- a/codex-rs/core/src/context_manager/history.rs
++++ b/codex-rs/core/src/context_manager/history.rs
+@@ -58,6 +58,7 @@ use codex_protocol::models::AgentMessageInputContent;
+ use codex_protocol::models::AudioReference;
+ use codex_protocol::models::BaseInstructions;
+ use codex_protocol::models::ContentItem;
++use codex_protocol::models::ContentItemMetadata;
+ use codex_protocol::models::FunctionCallOutputBody;
+ use codex_protocol::models::FunctionCallOutputContentItem;
+ use codex_protocol::models::ImageDetail;
+@@ -100,6 +101,96 @@ fn next_guardian_review_context_revision() -> u64 {
+     GUARDIAN_REVIEW_CONTEXT_REVISION.fetch_add(/*val*/ 1, Ordering::Relaxed)
+ }
+ 
++/// The Host preserves complete policy receipts. In a request, refer back to the
++/// exact configuration already present at developer authority. Changed policy,
++/// truncated history and missing provenance must keep the complete text.
++fn project_managed_developer_configuration(items: &mut [ResponseItemEnvelope]) {
++    let native_source = ContentItemMetadata::developer_instructions(false);
++    let mut current: Option<&str> = None;
++    let mut repeats = Vec::new();
++    for (index, envelope) in items.iter().enumerate() {
++        let ResponseItem::Message {
++            role,
++            content,
++            internal_chat_message_metadata_passthrough,
++            ..
++        } = &envelope.item
++        else {
++            continue;
++        };
++        if role != "developer" {
++            continue;
++        }
++        let runtime_policy = envelope
++            .metadata
++            .as_ref()
++            .and_then(|metadata| metadata.managed_input.as_ref())
++            .is_some_and(|input| input.input_kind.as_deref() == Some("runtime_policy"));
++        if runtime_policy {
++            let [ContentItem::InputText { text }] = content.as_slice() else {
++                current = None;
++                continue;
++            };
++            if let Some((start, body)) = managed_developer_configuration(text) {
++                if !body.is_empty() && current == Some(body) {
++                    repeats.push((index, start..start + body.len()));
++                }
++                current = Some(body);
++            } else {
++                // Unknown layouts can supersede earlier instructions. Keep them intact.
++                current = None;
++            }
++        } else if let Some(sources) = internal_chat_message_metadata_passthrough
++            .as_ref()
++            .and_then(|meta| meta.content_item_metadata.as_ref())
++        {
++            for (part, source) in content.iter().zip(sources) {
++                if source == &native_source
++                    && let ContentItem::InputText { text } = part
++                {
++                    current = Some(text);
++                }
++            }
++        }
++    }
++    // Apply to the request-owned copy only. Keep the original placement, outer
++    // developer policy and every other field for replay, authorization and caching.
++    for (index, span) in repeats {
++        if let ResponseItem::Message { content, .. } = &mut items[index].item
++            && let [ContentItem::InputText { text }] = content.as_mut_slice()
++        {
++            text.replace_range(
++                span,
++                "Use the identical developer instructions already supplied above.",
++            );
++        }
++    }
++}
++
++/// Read the complete configuration field in the Host's existing policy wire
++/// format, including retained threads. Both attribution lines stay visible.
++fn managed_developer_configuration(policy: &str) -> Option<(usize, &str)> {
++    if !policy.starts_with("<rh_current_runtime_policy>\n")
++        || !policy.ends_with("\n</rh_current_runtime_policy>")
++    {
++        return None;
++    }
++    let (_, section) = policy.split_once("\n<rh_current_participant_instructions>\n")?;
++    let (source, section) = section.split_once('\n')?;
++    let (scope, section) = section.split_once('\n')?;
++    if !source.starts_with("Source: ")
++        || !source
++            .contains(" Mission Host, supplying the complete effective developer instructions ")
++        || !scope.starts_with(
++            "For an organic helper, the role instructions below govern its responsible parent.",
++        )
++    {
++        return None;
++    }
++    let (body, _) = section.rsplit_once("\n</rh_current_participant_instructions>\n")?;
++    Some((policy.len() - section.len(), body))
++}
++
+ /// Transcript of thread history
+ #[derive(Clone)]
+ pub(crate) struct ContextManager {
+@@ -713,9 +804,9 @@ impl ContextManager {
+         input_modalities: &[InputModality],
+         image_store: &dyn AttachmentStore,
+     ) -> Vec<ResponseItem> {
+-        self.for_prompt_annotated(input_modalities, image_store)
+-            .await
+-            .into_iter()
++        let mut items = self.for_prompt_annotated(input_modalities, image_store).await;
++        project_managed_developer_configuration(&mut items);
++        items.into_iter()
+             .map(ResponseItemEnvelope::into_item)
+             .collect()
+     }
 diff --git a/codex-rs/core/src/managed_input.rs b/codex-rs/core/src/managed_input.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..39aa6e7b5e98a7215549779af782fd2c9bdcc54e
+index 0000000000000000000000000000000000000000..897b498f21c922681a6ac43bf29ddfaf8ec18b1a
 --- /dev/null
 +++ b/codex-rs/core/src/managed_input.rs
-@@ -0,0 +1,757 @@
+@@ -0,0 +1,831 @@
 +//! Attributed owner input recorded at an original canonical-history boundary.
 +//!
 +//! The Host retains the prepared locator before dispatching append. Reconciliation never
@@ -64,12 +235,14 @@ index 0000000000000000000000000000000000000000..39aa6e7b5e98a7215549779af782fd2c
 +#[serde(rename_all = "snake_case")]
 +enum InputKind {
 +    RuntimePolicy,
++    HeldHelperReport,
 +}
 +
 +impl InputKind {
 +    fn as_str(self) -> &'static str {
 +        match self {
 +            Self::RuntimePolicy => "runtime_policy",
++            Self::HeldHelperReport => "held_helper_report",
 +        }
 +    }
 +}
@@ -342,7 +515,7 @@ index 0000000000000000000000000000000000000000..39aa6e7b5e98a7215549779af782fd2c
 +    async fn prepare_managed_locator(&self, execution_id: &str, custody_id: &str, delivery_id: &str,
 +        text: &str, input_kind: Option<InputKind>, turn_id: Option<&str>) -> Result<Value, String> {
 +        let (path, position) = self.managed_input_source().await?;
-+        let native_item_id = if input_kind == Some(InputKind::RuntimePolicy) {
++        let native_item_id = if input_kind.is_some() {
 +            uuid::Uuid::new_v4().to_string()
 +        } else {
 +            UserMessageItem::new(&[UserInput::Text {
@@ -531,7 +704,7 @@ index 0000000000000000000000000000000000000000..39aa6e7b5e98a7215549779af782fd2c
 +                result => return Ok(scan_response(locator, result)),
 +            }
 +        }
-+        let envelope = self.managed_input_envelope(locator, text);
++        let envelope = self.managed_input_envelope(locator, text)?;
 +        if let Err(err) = self.persist_managed_input_for_model(envelope).await {
 +            return Ok(scan_response(locator, InputScan::Unknown(err)));
 +        }
@@ -557,8 +730,10 @@ index 0000000000000000000000000000000000000000..39aa6e7b5e98a7215549779af782fd2c
 +        }
 +    }
 +
-+    fn managed_input_envelope(&self, locator: &InputLocator, text: &str) -> ResponseItemEnvelope {
-+        let mut item = if locator.input_kind == Some(InputKind::RuntimePolicy) {
++    fn managed_input_envelope(&self, locator: &InputLocator, text: &str) -> Result<ResponseItemEnvelope,String> {
++        let mut item = if locator.input_kind == Some(InputKind::HeldHelperReport) {
++            held_report_item(text)?
++        } else if locator.input_kind == Some(InputKind::RuntimePolicy) {
 +            ResponseItem::Message {
 +                encrypted_content: None,
 +                status: None,
@@ -574,8 +749,9 @@ index 0000000000000000000000000000000000000000..39aa6e7b5e98a7215549779af782fd2c
 +                text_elements: Vec::new(),
 +            }])
 +        };
-+        item.set_id(Some(ResponseItemId::with_suffix("msg", &locator.native_item_id)));
-+        ResponseItemEnvelope {
++        let prefix = if locator.input_kind == Some(InputKind::HeldHelperReport) { "amsg" } else { "msg" };
++        item.set_id(Some(ResponseItemId::with_suffix(prefix, &locator.native_item_id)));
++        Ok(ResponseItemEnvelope {
 +            item,
 +            metadata: Some(CodexHarnessMetadata {
 +                client_authored: locator.input_kind == Some(InputKind::RuntimePolicy),
@@ -589,8 +765,71 @@ index 0000000000000000000000000000000000000000..39aa6e7b5e98a7215549779af782fd2c
 +                }),
 +                ..Default::default()
 +            }),
-+        }
++        })
 +    }
++
++    pub(crate) async fn apply_held_helper_reports(&self, ephemeral: bool) -> Result<(), String> {
++        let Some((execution, custody)) = self.managed_participant.take_held_report_check() else {
++            return Ok(());
++        };
++        // These sessions have no native local queue by design. A missing DB for
++        // a persistent local session, on the other hand, can hide retained mail.
++        if ephemeral || !self.services.thread_store.as_any().is::<codex_thread_store::LocalThreadStore>() {
++            return Ok(());
++        }
++        let result = self.apply_parent_reports_inner(&execution, &custody).await;
++        if result.is_err() {
++            self.managed_participant.retry_held_report_check();
++        }
++        result
++    }
++
++    async fn apply_parent_reports_inner(&self, execution: &str, custody: &str) -> Result<(),String> {
++        let _serial = self.managed_input_serial.lock().await;
++        let db = self.state_db().ok_or_else(|| "native parent report store unavailable".to_string())?;
++        let queue = db.thread_queue();
++        while let Some((delivery, payload, stored_locator)) = queue.next_managed_helper_report(execution, self.thread_id)
++            .await.map_err(|e| e.to_string())? {
++            let encoded = match stored_locator {
++                Some(prepared) => prepared,
++                None => {
++                    let prep = self.prepare_managed_locator(execution, custody, &delivery, &payload, Some(InputKind::HeldHelperReport), None).await?;
++                    let prepared = serde_json::to_string(&prep["locator"]).map_err(|e| e.to_string())?;
++                    queue.locate_managed_helper_report(&delivery, &prepared).await.map_err(|e| e.to_string())?;
++                    prepared
++                }
++            };
++            let locator:InputLocator = serde_json::from_str(&encoded).map_err(|e| e.to_string())?;
++            if locator.input_kind != Some(InputKind::HeldHelperReport) || locator.thread_id != self.thread_id.to_string()
++                || locator.execution_id != execution || locator.delivery_id != delivery {
++                return Err("native parent report locator no longer matches its original recipient".into());
++            }
++            let result = self.append_managed_input_inner(&locator, &payload).await?;
++            if result["state"] != "accepted" || result["contextApplied"] != true {
++                return Err("native parent report canonical append needs reconciliation".into());
++            }
++            queue.finish_managed_helper_report(&delivery, &encoded).await.map_err(|e|e.to_string())?;
++        }
++        Ok(())
++    }
++}
++
++/// Native turn attribution may be assigned later. Identity and the original payload are invariant.
++pub(crate) fn same_report_input(a: &ResponseItem, b: &ResponseItem) -> bool {
++    matches!((a, b), (
++        ResponseItem::AgentMessage { id: Some(aid), author: aa, recipient: ar, content: ac, .. },
++        ResponseItem::AgentMessage { id: Some(bid), author: ba, recipient: br, content: bc, .. },
++    ) if aid == bid && aa == ba && ar == br && ac == bc)
++}
++
++fn held_report_item(text: &str) -> Result<ResponseItem,String> {
++    let mail: codex_protocol::protocol::InterAgentCommunication = serde_json::from_str(text)
++        .map_err(|_| "invalid native parent report payload".to_string())?;
++    if mail.trigger_turn || !mail.recipient.is_root() || mail.author.as_str().rsplit_once('/').map(|(p,_)| p) != Some(codex_protocol::AgentPath::ROOT)
++        || !mail.other_recipients.is_empty() || mail.id.is_some() || mail.internal_chat_message_metadata_passthrough.is_some() {
++        return Err("invalid native parent report routing".into());
++    }
++    Ok(mail.to_model_input_item())
 +}
 +
 +fn validate_nonempty(value: &str, name: &str) -> Result<(), String> {
@@ -715,10 +954,16 @@ index 0000000000000000000000000000000000000000..39aa6e7b5e98a7215549779af782fd2c
 +                && binding.native_item_id == locator.native_item_id
 +                && binding.expected_turn_id == locator.expected_turn_id
 +                && binding.input_kind.as_deref() == locator.input_kind.map(InputKind::as_str);
-+            let exact_text = matches!(&envelope.item, ResponseItem::Message { id: Some(id), role, content, .. }
-+                if id == &ResponseItemId::with_suffix("msg", &locator.native_item_id)
-+                    && role == (if locator.input_kind.is_some() { "developer" } else { "user" })
-+                    && matches!(content.as_slice(), [ContentItem::InputText { text: actual }] if actual == text));
++            let exact_text = if locator.input_kind == Some(InputKind::HeldHelperReport) {
++                let mut expected = held_report_item(text)?;
++                expected.set_id(Some(ResponseItemId::with_suffix("amsg", &locator.native_item_id)));
++                same_report_input(&expected, &envelope.item)
++            } else {
++                matches!(&envelope.item, ResponseItem::Message { id: Some(id), role, content, .. }
++                    if id == &ResponseItemId::with_suffix("msg", &locator.native_item_id)
++                        && role == (if locator.input_kind.is_some() { "developer" } else { "user" })
++                        && matches!(content.as_slice(), [ContentItem::InputText { text: actual }] if actual == text))
++            };
 +            if !exact_identity || !exact_text {
 +                return Ok(InputScan::Unknown("canonical delivery identity or text conflicts with the request".to_string()));
 +            }
@@ -783,6 +1028,156 @@ index 0000000000000000000000000000000000000000..39aa6e7b5e98a7215549779af782fd2c
 +        }
 +    }
 +}
+diff --git a/codex-rs/core/src/managed_participant.rs b/codex-rs/core/src/managed_participant.rs
+index d90d9ca5d2dca85de4a9d108e84f9128ac113ae0..a473496e4aa2f374133c8e5f427d00e7b8e358a7 100644
+--- a/codex-rs/core/src/managed_participant.rs
++++ b/codex-rs/core/src/managed_participant.rs
+@@ -120,6 +120,7 @@ struct State {
+     execution_id: Option<String>,
+     custody_id: Option<String>,
+     held: bool,
++    check_held_reports: bool,
+     admitted_tools: u64,
+     admitted_tool_calls: BTreeMap<(String, String), ManagedAdmittedToolCall>,
+     unresolved_code_mode_executions: BTreeMap<(String, String), ManagedCodeModeExecution>,
+@@ -132,6 +133,12 @@ struct State {
+     unsupported_reason: Option<String>,
+ }
+ 
++pub(crate) struct HeldHelperReportOrigin {
++    pub execution: String,
++    pub parent: String,
++    pub custody: String,
++}
++
+ struct Member {
+     incarnation: u64,
+     parent_thread_id: Option<String>,
+@@ -765,6 +772,21 @@ impl ManagedParticipantControl {
+         Ok(())
+     }
+ 
++    /// Observe the original helper's current native custody without changing family admission.
++    /// A recorded physical closure, even after a reopen, fences all writers of that incarnation.
++    pub(crate) fn author_notice_custody(&self, execution_id: &str, custody_id: &str, original: &str) -> Result<(bool, bool), String> {
++        let family = self.inner.state.lock().expect("managed participant lock poisoned");
++        self.ensure_member_live(&family)?;
++        let member = family.member(&self.thread_id, self.incarnation);
++        if member.parent_thread_id.is_none() || member.state.execution_id.as_deref() != Some(execution_id)
++            || member.state.custody_id.as_deref() != Some(custody_id) {
++            return Err("managed author notice requires its original helper execution".to_string());
++        }
++        let original_closed = family.helper_retirements.values().any(|receipt| receipt.closed
++            && receipt.thread_id == self.thread_id && receipt.custody_id == original);
++        Ok((member.state.held, original_closed))
++    }
++
+     pub fn native_thread_id(&self) -> &str {
+         &self.thread_id
+     }
+@@ -870,6 +892,9 @@ impl ManagedParticipantControl {
+                 {
+                     return Err("original helper retirement is still pending".to_string());
+                 }
++                // A new process has its own custody. The durable execution and root thread
++                // identify previously captured mail when that same parent is reauthorized.
++                family.member_mut(&self.thread_id, self.incarnation).state.check_held_reports = true;
+                 for member in family.members.values_mut() {
+                     if !member.closed {
+                         member.state.held = false;
+@@ -998,16 +1023,60 @@ impl ManagedParticipantControl {
+         Ok(())
+     }
+ 
+-    pub(crate) fn try_admit_tool(
++    #[cfg(test)]
++    pub(crate) fn try_admit_tool(&self, call: ManagedAdmittedToolCall) -> Result<ManagedActionGuard, String> {
++        self.admit_tool_or_capture_held_report(call, false).map(|(guard, _)| guard)
++    }
++
++    /// On the common path, never query durable mail between owner releases.
++    pub(crate) fn take_held_report_check(&self) -> Option<(String, String)> {
++        let mut family = self.inner.state.lock().expect("managed participant lock poisoned");
++        if family.root_thread_id.as_deref() != Some(self.thread_id.as_str()) { return None; }
++        let state = &mut family.member_mut(&self.thread_id, self.incarnation).state;
++        if state.held || !std::mem::take(&mut state.check_held_reports) { return None; }
++        Some((state.execution_id.clone()?, state.custody_id.clone()?))
++    }
++
++    pub(crate) fn retry_held_report_check(&self) {
++        let mut family = self.inner.state.lock().expect("managed participant lock poisoned");
++        family.member_mut(&self.thread_id, self.incarnation).state.check_held_reports = true;
++    }
++
++    pub(crate) fn report_sender_execution(&self) -> Option<String> {
++        let family = self.inner.state.lock().expect("managed participant lock poisoned");
++        let member = family.member(&self.thread_id, self.incarnation);
++        if member.parent_thread_id.is_none() { return None; }
++        member.state.execution_id.clone()
++    }
++
++    pub(crate) fn admit_tool_or_capture_held_report(
+         &self,
+         call: ManagedAdmittedToolCall,
+-    ) -> Result<ManagedActionGuard, String> {
++        parent_report_handler: bool,
++    ) -> Result<(ManagedActionGuard, Option<HeldHelperReportOrigin>), String> {
+         let mut family = self
+             .inner
+             .state
+             .lock()
+             .expect("managed participant lock poisoned");
+         self.ensure_member_live(&family)?;
++        let member = family.member(&self.thread_id, self.incarnation);
++        if parent_report_handler && member.state.held && member.state.unsupported_reason.is_none()
++            && let (Some(execution), Some(custody), Some(parent)) = (
++                member.state.execution_id.as_ref(), member.state.custody_id.as_ref(), member.parent_thread_id.as_ref()
++            )
++            && family.root_thread_id.as_ref() == Some(parent)
++        {
++            let origin = HeldHelperReportOrigin {
++                execution: execution.clone(), parent: parent.clone(), custody: custody.clone(),
++            };
++            // Only a durable handoff may run under this guard. Release waits until this
++            // owner operation is complete. No tool handler, hook or inference is admitted.
++            let state = &mut family.member_mut(&self.thread_id, self.incarnation).state;
++            state.active_owner_operations = state.active_owner_operations.checked_add(1)
++                .expect("managed report owner count overflow");
++            return Ok((self.guard(Admission::Owner, true), Some(origin)));
++        }
+         let state = &mut family.member_mut(&self.thread_id, self.incarnation).state;
+         let managed = state.execution_id.is_some();
+         if managed && state.held {
+@@ -1026,15 +1095,15 @@ impl ManagedParticipantControl {
+                 .checked_add(1)
+                 .expect("managed tool count overflow");
+             state.admitted_tool_calls.insert(key.clone(), call);
+-            return Ok(ManagedActionGuard {
++            return Ok((ManagedActionGuard {
+                 inner: Some(Arc::clone(&self.inner)),
+                 thread_id: self.thread_id.clone(),
+                 incarnation: self.incarnation,
+                 admission: Admission::Tool,
+                 tool_key: Some(key),
+-            });
++            }, None));
+         }
+-        Ok(self.guard(Admission::Tool, managed))
++        Ok((self.guard(Admission::Tool, managed), None))
+     }
+ 
+     /// Retain start uncertainty even if the backend fails after receiving work
+@@ -1630,6 +1699,10 @@ mod family_tests {
+             .member("leaf".to_string(), Some("child".to_string()))
+             .unwrap();
+         let child_custody = child.control("execution", "read").unwrap().custody_id;
++        assert!(root.author_notice_custody("execution", &child_custody, &child_custody).is_err());
++        assert!(child.author_notice_custody("other-execution", &child_custody, &child_custody).is_err());
++        assert!(child.author_notice_custody("execution", "wrong-live-custody", &child_custody).is_err());
++        assert_eq!(child.author_notice_custody("execution", &child_custody, &child_custody), Ok((true, false)));
+         let leaf_custody = leaf.control("execution", "read").unwrap().custody_id;
+         let generation = root.control("execution", "read").unwrap().helper_generation;
+         assert!(
 diff --git a/codex-rs/core/src/session/inject.rs b/codex-rs/core/src/session/inject.rs
 index 0d2fed11db745623319b9bf5edc0faab3170ce6c..4ee57f657e9f6836780d8fb6639afcac7746454d 100644
 --- a/codex-rs/core/src/session/inject.rs
@@ -885,11 +1280,264 @@ index 0d2fed11db745623319b9bf5edc0faab3170ce6c..4ee57f657e9f6836780d8fb6639afcac
      pub(crate) fn annotate_client_response_item(
          &self,
          mut envelope: ResponseItemEnvelope,
+diff --git a/codex-rs/core/src/session/mod.rs b/codex-rs/core/src/session/mod.rs
+index 27c1f063d7e724fdd34fabd0a233052638f42060..eebc8c55d4ec9133acb67c429853255afa902e49 100644
+--- a/codex-rs/core/src/session/mod.rs
++++ b/codex-rs/core/src/session/mod.rs
+@@ -4129,6 +4129,16 @@ impl Session {
+         history: &[ResponseItemEnvelope],
+         envelope: &ResponseItemEnvelope,
+     ) -> Result<bool, String> {
++        if let ResponseItem::AgentMessage { id: Some(id), .. } = &envelope.item {
++            let mut found = false;
++            for recorded in history.iter().filter(|e| e.item.id() == Some(id)) {
++                if found || !crate::managed_input::same_report_input(&recorded.item, &envelope.item) {
++                    return Err("native helper report identity conflicts with canonical context".into());
++                }
++                found = true;
++            }
++            return Ok(found);
++        }
+         let ResponseItem::Message { id: Some(expected_id), role: expected_role,
+             content: expected_content, phase: expected_phase, .. } = &envelope.item else {
+             return Err("managed input has no original message identity".to_string());
+diff --git a/codex-rs/core/src/session/turn.rs b/codex-rs/core/src/session/turn.rs
+index 610b4d0c7775b5dab226b71f8957110138482abd..7cf0c2d9df698145b59921fb9473c30eb095182b 100644
+--- a/codex-rs/core/src/session/turn.rs
++++ b/codex-rs/core/src/session/turn.rs
+@@ -1940,6 +1940,13 @@ async fn run_sampling_request(
+                     CodexErr::Fatal(reason)
+                 }
+             })?;
++        // Input to an already-running helper belongs to this sampling boundary.
++        // Previous inference and compaction are finished; the new prompt is still unbuilt.
++        // Only after this parent's existing inference has been admitted. Never start a turn to collect mail.
++        sess.apply_held_helper_reports(turn_context.config.ephemeral)
++            .await
++            .map_err(CodexErr::Fatal)?;
++        sess.apply_active_author_notices(&turn_context).await;
+         let history = sess.clone_history().await;
+         let input_item_count = history.raw_items().len();
+         let sampling_step_context = Arc::new(StepContext {
+diff --git a/codex-rs/core/src/tools/handlers/multi_agents_v2.rs b/codex-rs/core/src/tools/handlers/multi_agents_v2.rs
+index 8333a10d6f0f5604f3994e6a8b984bb1af1596e6..99296a0d28a6f354a3a33511b4c62072b56232ec 100644
+--- a/codex-rs/core/src/tools/handlers/multi_agents_v2.rs
++++ b/codex-rs/core/src/tools/handlers/multi_agents_v2.rs
+@@ -37,6 +37,7 @@ mod followup_task;
+ mod interrupt_agent;
+ mod list_agents;
+ mod message_tool;
++pub(crate) use message_tool::retain_held_report;
+ mod send_message;
+ mod spawn;
+ pub(crate) mod wait;
+diff --git a/codex-rs/core/src/tools/handlers/multi_agents_v2/message_tool.rs b/codex-rs/core/src/tools/handlers/multi_agents_v2/message_tool.rs
+index 8392960121ce91a4f24ec539898934bf8a3d58f4..9025eb79c8be80c53230535d963f2c09f7bf611b 100644
+--- a/codex-rs/core/src/tools/handlers/multi_agents_v2/message_tool.rs
++++ b/codex-rs/core/src/tools/handlers/multi_agents_v2/message_tool.rs
+@@ -38,6 +38,81 @@ pub(super) fn message_content(message: String) -> Result<String, FunctionCallErr
+     Ok(message)
+ }
+ 
++/// Holding a family cannot grant new target authority. The native member binding
++/// has already identified this child and the exact original root; resolve the actual
++/// requested path and preserve only traffic to that same parent. No send/wake here.
++pub(crate) async fn retain_held_report(
++    invocation: &ToolInvocation,
++    origin: crate::managed_participant::HeldHelperReportOrigin,
++) -> Result<FunctionToolOutput, FunctionCallError> {
++    use codex_protocol::AgentPath;
++    let args: SendMessageArgs = parse_arguments(&function_arguments(invocation.payload.clone())?)?;
++    let message = message_content(args.message)?;
++    let author = invocation
++        .turn
++        .session_source
++        .get_agent_path()
++        .ok_or_else(|| {
++            FunctionCallError::RespondToModel(
++                "held report requires an original native helper path".into(),
++            )
++        })?;
++    let parent = invocation
++        .turn
++        .session_source
++        .parent_thread_id()
++        .filter(|id| id.to_string() == origin.parent)
++        .ok_or_else(|| {
++            FunctionCallError::RespondToModel(
++                "held report requires its original direct parent".into(),
++            )
++        })?;
++    let target = if args.target == origin.parent {
++        AgentPath::root()
++    } else {
++        author
++            .resolve(&args.target)
++            .map_err(FunctionCallError::RespondToModel)?
++    };
++    if !target.is_root()
++        || author.is_root()
++        || author.as_str().rsplit_once('/').map(|(p, _)| p) != Some(AgentPath::ROOT)
++    {
++        return Err(FunctionCallError::RespondToModel(
++            "managed participant admission is held; tool was not executed".into(),
++        ));
++    }
++    let mail = agent_message_from_tool(message, &invocation.source).into_communication(
++        author,
++        target,
++        MessageDeliveryMode::QueueOnly,
++    );
++    let payload = serde_json::to_string(&mail).map_err(|_| {
++        FunctionCallError::RespondToModel("could not encode native parent report".into())
++    })?;
++    let db = invocation.session.state_db().ok_or_else(|| {
++        FunctionCallError::RespondToModel("native report store unavailable".into())
++    })?;
++    db.thread_queue()
++        .retain_managed_helper_report(
++            &origin.execution,
++            invocation.session.thread_id,
++            &origin.custody,
++            parent,
++            &invocation.turn.sub_id,
++            &invocation.call_id,
++            &payload,
++        )
++        .await
++        .map_err(|e| {
++            FunctionCallError::RespondToModel(format!("could not retain native parent report: {e}"))
++        })?;
++    Ok(FunctionToolOutput::from_text(
++        "Report retained for your original parent on authorized resumption.".into(),
++        Some(true),
++    ))
++}
++
+ /// Handles the shared MultiAgentV2 message flow for both `send_message` and `followup_task`.
+ pub(super) async fn handle_message_string_tool(
+     invocation: ToolInvocation,
+@@ -54,6 +129,24 @@ pub(super) async fn handle_message_string_tool(
+         source,
+         ..
+     } = invocation;
++    if mode == MessageDeliveryMode::QueueOnly
++        && let Some(execution) = session.managed_participant.report_sender_execution()
++        && let Some(db) = session.state_db()
++        && db
++            .thread_queue()
++            .has_managed_helper_report(&execution, session.thread_id, &turn.sub_id, &call_id)
++            .await
++            .map_err(|e| {
++                FunctionCallError::RespondToModel(format!(
++                    "could not reconcile native parent report: {e}"
++                ))
++            })?
++    {
++        return Ok(FunctionToolOutput::from_text(
++            "Original report already retained; no additional message was sent.".into(),
++            Some(true),
++        ));
++    }
+     let receiver_thread_id = resolve_agent_target(&session, &turn, &target).await?;
+     analytics.set_receiver(receiver_thread_id);
+     let resume_config =
+diff --git a/codex-rs/core/src/tools/handlers/multi_agents_v2/send_message.rs b/codex-rs/core/src/tools/handlers/multi_agents_v2/send_message.rs
+index 7713f01103d877217f532e87bd75effce8072f77..5e9c9a32338b1750259d263cdc690cb36d7126b3 100644
+--- a/codex-rs/core/src/tools/handlers/multi_agents_v2/send_message.rs
++++ b/codex-rs/core/src/tools/handlers/multi_agents_v2/send_message.rs
+@@ -51,6 +51,10 @@ impl Handler {
+ }
+ 
+ impl CoreToolRuntime for Handler {
++    fn can_capture_held_parent_report(&self) -> bool {
++        true
++    }
++
+     fn matches_kind(&self, payload: &ToolPayload) -> bool {
+         matches!(payload, ToolPayload::Function { .. })
+     }
+diff --git a/codex-rs/core/src/tools/multi_agent_tool.rs b/codex-rs/core/src/tools/multi_agent_tool.rs
+index 6eac80992df675b47fb8e2b57cbe83350e57dbc5..a8d1d1578d092a29f5c51f8b6829b57b3d7eaa7b 100644
+--- a/codex-rs/core/src/tools/multi_agent_tool.rs
++++ b/codex-rs/core/src/tools/multi_agent_tool.rs
+@@ -118,6 +118,10 @@ impl ToolExecutor<ToolInvocation> for MultiAgentV2ToolOverrides {
+ }
+ 
+ impl CoreToolRuntime for MultiAgentV2ToolOverrides {
++    fn can_capture_held_parent_report(&self) -> bool {
++        self.handler.can_capture_held_parent_report()
++    }
++
+     fn wait_until_ready<'a>(&'a self, session: &'a Arc<Session>) -> Option<BoxFuture<'a, ()>> {
+         self.handler.wait_until_ready(session)
+     }
+diff --git a/codex-rs/core/src/tools/registry.rs b/codex-rs/core/src/tools/registry.rs
+index 98e5091514efddff1c7286797c92d7ac62bfa021..2395e0fe6149f4b41e4035c1c5e5c9a41c204fde 100644
+--- a/codex-rs/core/src/tools/registry.rs
++++ b/codex-rs/core/src/tools/registry.rs
+@@ -76,6 +76,9 @@ pub(crate) trait CoreToolRuntime: ToolExecutor<ToolInvocation> {
+         crate::managed_participant::ManagedToolDetails::default()
+     }
+ 
++    /// Only native V2's queue-only report tool may capture an authored report at a hold.
++    fn can_capture_held_parent_report(&self) -> bool { false }
++
+     /// Whether this built-in control tool needs a structured tool-call event.
+     fn is_builtin_control_tool(&self) -> bool {
+         false
+@@ -754,10 +757,10 @@ impl ToolRegistry {
+         // Admission is atomic with the Host's hold operation. Calls already
+         // admitted may finish; newly queued and code-mode nested calls cannot
+         // start hooks or handlers after the hold becomes effective.
+-        let _managed_tool_admission = invocation
++        let (_managed_tool_admission, held_report) = invocation
+             .session
+             .managed_participant
+-            .try_admit_tool(crate::managed_participant::ManagedAdmittedToolCall {
++            .admit_tool_or_capture_held_report(crate::managed_participant::ManagedAdmittedToolCall {
+                 turn_id: invocation.turn.sub_id.clone(),
+                 call_id: invocation.call_id.clone(),
+                 tool_name: invocation.tool_name.to_string(),
+@@ -766,8 +769,32 @@ impl ToolRegistry {
+                 source_runtime_tool_call_id,
+                 cell_id: details.cell_id,
+                 terminates_cell: details.terminates_cell,
+-            })
++            }, registered_tool.is_some_and(|tool| {
++                // A synchronous approval rule still governs this send. A hold must
++                // neither run its reviewer nor turn the deferred receipt into approval.
++                tool.native_review == NativeReview::Disabled
++                    && tool.runtime.can_capture_held_parent_report()
++            }))
+             .map_err(FunctionCallError::RespondToModel)?;
++        if let Some(origin) = held_report {
++            // If cancellation drops the tool future after admission, the original capture
++            // still finishes under its owner guard. The caller only receives a receipt after commit.
++            let call_id = invocation.call_id.clone();
++            let payload = invocation.payload.clone();
++            let capture = tokio::spawn(async move {
++                let _guard = _managed_tool_admission;
++                crate::tools::handlers::multi_agents_v2::retain_held_report(&invocation, origin).await
++            });
++            let output = capture.await.map_err(|_| FunctionCallError::RespondToModel(
++                "native report capture interrupted before confirmation".into()
++            ))??;
++            return Ok(AnyToolResult {
++                call_id,
++                payload,
++                result: crate::tools::context::boxed_tool_output(output),
++                post_tool_use_payload: None,
++            });
++        }
+         // Standalone dispatch has no outer task to reserve the ID for it.
+         let standalone;
+         let reservation = if let Some(state) = &call_state {
 diff --git a/codex-rs/history/src/lib.rs b/codex-rs/history/src/lib.rs
 index 28ad371cde7737e9b5a924d4b2da4dfdde9e10e9..614238a10b3b31010aba8a626b5b47529b6912e2 100644
 --- a/codex-rs/history/src/lib.rs
 +++ b/codex-rs/history/src/lib.rs
-@@ -158,6 +158,23 @@
+@@ -158,6 +158,23 @@ pub struct CodexHarnessMetadata {
      /// Sender context captured by the host when this task message was accepted.
      #[serde(default, skip_serializing_if = "Option::is_none")]
      pub sender_user_messages: Option<Box<SenderUserMessages>>,
@@ -1023,6 +1671,143 @@ index abee7efcfad67ce23d37a7478433db69b89e893c..5548a5c4f4b7f0fd6f5f4e7cb52d2c64
              RolloutCmd::Discard { ack } => {
                  let _ = ack.send(());
                  break;
+diff --git a/codex-rs/state/queue_migrations/0003_managed_helper_reports.sql b/codex-rs/state/queue_migrations/0003_managed_helper_reports.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..3b308960c38fddc007428918ff07860640c0d654
+--- /dev/null
++++ b/codex-rs/state/queue_migrations/0003_managed_helper_reports.sql
+@@ -0,0 +1,16 @@
++-- Native helper reports awaiting an authorized return of their original parent.
++-- Separate from user submissions: these must never start a turn or enter a UI queue.
++CREATE TABLE managed_helper_reports (
++    delivery_id TEXT NOT NULL UNIQUE,
++    execution_id TEXT NOT NULL,
++    parent_thread TEXT NOT NULL,
++    sender_thread TEXT NOT NULL,
++    sender_custody TEXT NOT NULL,
++    sender_turn TEXT NOT NULL,
++    native_call TEXT NOT NULL,
++    payload TEXT,
++    locator TEXT,
++    PRIMARY KEY (execution_id, sender_thread, sender_turn, native_call)
++);
++CREATE INDEX managed_helper_reports_pending
++    ON managed_helper_reports (execution_id, parent_thread) WHERE payload IS NOT NULL;
+diff --git a/codex-rs/state/src/runtime/managed_helper_reports.rs b/codex-rs/state/src/runtime/managed_helper_reports.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e75acf57dc792fa0932429e56550e8753c7a77ce
+--- /dev/null
++++ b/codex-rs/state/src/runtime/managed_helper_reports.rs
+@@ -0,0 +1,95 @@
++//! Durable custody for a finished helper report caught by a managed family hold.
++//! No user-queue change notification, dequeue trigger or model activation is emitted.
++use super::SqliteQueueStore;
++use crate::sqlite::SqliteWriteQueryExt;
++use codex_protocol::ThreadId;
++use uuid::Uuid;
++
++impl SqliteQueueStore {
++    pub async fn retain_managed_helper_report(
++        &self,
++        execution: &str,
++        sender: ThreadId,
++        custody: &str,
++        parent: ThreadId,
++        turn: &str,
++        call: &str,
++        payload: &str,
++    ) -> anyhow::Result<()> {
++        let changed = sqlx::query(
++            "INSERT INTO managed_helper_reports
++             (delivery_id, execution_id, parent_thread, sender_thread, sender_custody, sender_turn, native_call, payload)
++             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
++             ON CONFLICT(execution_id, sender_thread, sender_turn, native_call)
++             DO UPDATE SET native_call = excluded.native_call
++             WHERE parent_thread = excluded.parent_thread AND
++                   (payload IS NULL OR payload = excluded.payload)"
++        )
++        .bind(Uuid::now_v7().to_string()).bind(execution).bind(parent.to_string()).bind(sender.to_string())
++        .bind(custody).bind(turn).bind(call).bind(payload)
++        .execute_with_busy_retry(self.pool.as_ref()).await?;
++        anyhow::ensure!(
++            changed.rows_affected() == 1,
++            "held native report conflicts with original submission"
++        );
++        Ok(())
++    }
++
++    pub async fn has_managed_helper_report(
++        &self,
++        execution: &str,
++        sender: ThreadId,
++        turn: &str,
++        call: &str,
++    ) -> anyhow::Result<bool> {
++        Ok(sqlx::query_scalar::<_,bool>(
++            "SELECT EXISTS(SELECT 1 FROM managed_helper_reports WHERE execution_id=? AND sender_thread=? AND sender_turn=? AND native_call=?)"
++        ).bind(execution).bind(sender.to_string()).bind(turn).bind(call).fetch_one(self.pool.as_ref()).await?)
++    }
++
++    pub async fn next_managed_helper_report(
++        &self,
++        execution: &str,
++        recipient: ThreadId,
++    ) -> anyhow::Result<Option<(String, String, Option<String>)>> {
++        Ok(sqlx::query_as(
++            "SELECT delivery_id, payload, locator FROM managed_helper_reports
++             WHERE execution_id=? AND parent_thread=? AND payload IS NOT NULL ORDER BY rowid LIMIT 1"
++        ).bind(execution).bind(recipient.to_string()).fetch_optional(self.pool.as_ref()).await?)
++    }
++
++    pub async fn locate_managed_helper_report(
++        &self,
++        delivery: &str,
++        locator: &str,
++    ) -> anyhow::Result<()> {
++        let written=sqlx::query(
++            "UPDATE managed_helper_reports SET locator=? WHERE delivery_id=? AND payload IS NOT NULL AND (locator IS NULL OR locator=?)"
++        ).bind(locator).bind(delivery).bind(locator).execute_with_busy_retry(self.pool.as_ref()).await?;
++        anyhow::ensure!(
++            written.rows_affected() == 1,
++            "native report canonical locator changed"
++        );
++        Ok(())
++    }
++
++    pub async fn finish_managed_helper_report(
++        &self,
++        delivery: &str,
++        locator: &str,
++    ) -> anyhow::Result<()> {
++        // Its complete content now lives in the parent's canonical history. Retain only the receipt.
++        let written = sqlx::query(
++            "UPDATE managed_helper_reports SET payload=NULL WHERE delivery_id=? AND locator=?",
++        )
++        .bind(delivery)
++        .bind(locator)
++        .execute_with_busy_retry(self.pool.as_ref())
++        .await?;
++        anyhow::ensure!(
++            written.rows_affected() == 1,
++            "native report original receipt missing"
++        );
++        Ok(())
++    }
++}
+diff --git a/codex-rs/state/src/runtime/queued_items.rs b/codex-rs/state/src/runtime/queued_items.rs
+index 9a6b387522a3b33806525282beb271dd4016a609..15a03a4edace6a475ac9dd27d5cf8a1bc1a76263 100644
+--- a/codex-rs/state/src/runtime/queued_items.rs
++++ b/codex-rs/state/src/runtime/queued_items.rs
+@@ -212,6 +212,9 @@ impl SqliteQueueStore {
+     }
+ }
+ 
++#[path = "managed_helper_reports.rs"]
++mod managed_helper_reports;
++
+ #[cfg(test)]
+ #[path = "queued_items_tests.rs"]
+ mod tests;
 diff --git a/codex-rs/thread-store/src/live_thread.rs b/codex-rs/thread-store/src/live_thread.rs
 index a104a15ab5e82ab1035467f2a4a09c5101fff378..bcda587358701ba8ed3d3e665a055fe77a5de24f 100644
 --- a/codex-rs/thread-store/src/live_thread.rs
@@ -1149,221 +1934,3 @@ index ac0089b1661d70506c8393d0728e81df924dd073..dfea05b219a0137aea00d0be2117a0b8
      /// Flushes pending items and closes the live thread writer.
      /// Stores with opt-in disposable preparations may discard an unactivated preparation.
      fn shutdown_thread(&self, thread_id: ThreadId) -> ThreadStoreFuture<'_, ()>;
-diff --git a/codex-rs/core/src/managed_participant.rs b/codex-rs/core/src/managed_participant.rs
-index 1e83425523686e1b7e0989738b87b4ad41e7c6ad..bfe8d120803ee67b8bd91c41f5b982d6cc4a91b5 100644
---- a/codex-rs/core/src/managed_participant.rs
-+++ b/codex-rs/core/src/managed_participant.rs
-@@ -735,6 +735,21 @@
-             return Err("original native helper Session custody is closed or retiring".to_string());
-         }
-         Ok(())
-+    }
-+
-+    /// Observe the original helper's current native custody without changing family admission.
-+    /// A recorded physical closure, even after a reopen, fences all writers of that incarnation.
-+    pub(crate) fn author_notice_custody(&self, execution_id: &str, custody_id: &str, original: &str) -> Result<(bool, bool), String> {
-+        let family = self.inner.state.lock().expect("managed participant lock poisoned");
-+        self.ensure_member_live(&family)?;
-+        let member = family.member(&self.thread_id, self.incarnation);
-+        if member.parent_thread_id.is_none() || member.state.execution_id.as_deref() != Some(execution_id)
-+            || member.state.custody_id.as_deref() != Some(custody_id) {
-+            return Err("managed author notice requires its original helper execution".to_string());
-+        }
-+        let original_closed = family.helper_retirements.values().any(|receipt| receipt.closed
-+            && receipt.thread_id == self.thread_id && receipt.custody_id == original);
-+        Ok((member.state.held, original_closed))
-     }
- 
-     pub fn native_thread_id(&self) -> &str {
-@@ -1587,6 +1602,10 @@
-             .member("leaf".to_string(), Some("child".to_string()))
-             .unwrap();
-         let child_custody = child.control("execution", "read").unwrap().custody_id;
-+        assert!(root.author_notice_custody("execution", &child_custody, &child_custody).is_err());
-+        assert!(child.author_notice_custody("other-execution", &child_custody, &child_custody).is_err());
-+        assert!(child.author_notice_custody("execution", "wrong-live-custody", &child_custody).is_err());
-+        assert_eq!(child.author_notice_custody("execution", &child_custody, &child_custody), Ok((true, false)));
-         let leaf_custody = leaf.control("execution", "read").unwrap().custody_id;
-         let generation = root.control("execution", "read").unwrap().helper_generation;
-         assert!(
-diff --git a/codex-rs/core/src/codex_thread.rs b/codex-rs/core/src/codex_thread.rs
-index 8505ab91c01ec8dbde00e2091823f2fa84c9e621..d7c73341344289157b16737a5f58d264b5d3e29f 100644
---- a/codex-rs/core/src/codex_thread.rs
-+++ b/codex-rs/core/src/codex_thread.rs
-@@ -876,8 +876,15 @@
-     pub async fn managed_participant_input(
-         &self, execution_id: &str, custody_id: &str, delivery_id: &str,
-         action: &str, text: &str, input_kind: Option<&str>, locator: Option<serde_json::Value>,
--        cursor: Option<serde_json::Value>, limit: Option<usize>,
-+        cursor: Option<serde_json::Value>, limit: Option<usize>, expected_turn_id: Option<&str>,
-     ) -> Result<serde_json::Value, String> {
-+        if let Some(turn_id) = expected_turn_id {
-+            if input_kind.is_some() {
-+                return Err("active helper author notices require user-level input".to_string());
-+            }
-+            return self.session.active_managed_input(execution_id, custody_id, delivery_id, turn_id,
-+                action, text, locator, cursor, limit.unwrap_or(64)).await;
-+        }
-         match action {
-             "prepare" if locator.is_none() && cursor.is_none() => {
-                 self.session.prepare_managed_input(execution_id, custody_id, delivery_id, text, input_kind).await
-diff --git a/codex-rs/core/src/session/turn.rs b/codex-rs/core/src/session/turn.rs
-index be2b9ed9f793ab38c24e2f43139c5789953665a7..f78ff48648942b8c8ed982b153fedfbcb4abb725 100644
---- a/codex-rs/core/src/session/turn.rs
-+++ b/codex-rs/core/src/session/turn.rs
-@@ -1939,6 +1939,9 @@
-                     CodexErr::Fatal(reason)
-                 }
-             })?;
-+        // Input to an already-running helper belongs to this sampling boundary.
-+        // Previous inference and compaction are finished; the new prompt is still unbuilt.
-+        sess.apply_active_author_notices(&turn_context).await;
-         let history = sess.clone_history().await;
-         let input_item_count = history.raw_items().len();
-         let sampling_step_context = Arc::new(StepContext {
-diff --git a/codex-rs/app-server/src/request_processors/thread_processor.rs b/codex-rs/app-server/src/request_processors/thread_processor.rs
-index d01062a781b0143de3750475518d40a8a59ff774..90554cdb3150d0362447e0d3f4d87df828adff47 100644
---- a/codex-rs/app-server/src/request_processors/thread_processor.rs
-+++ b/codex-rs/app-server/src/request_processors/thread_processor.rs
-@@ -943,7 +943,7 @@
-         let value = thread.managed_participant_input(
-             &params.execution_id, &params.custody_id, &params.delivery_id,
-             &params.action, &params.text, params.input_kind.as_ref().map(|kind| kind.as_str()),
--            params.locator, params.cursor, params.limit,
-+            params.locator, params.cursor, params.limit, params.expected_turn_id.as_deref(),
-         ).await.map_err(invalid_request)?;
-         let response: ThreadManagedInputResponse = serde_json::from_value(value)
-             .map_err(|err| internal_error(format!("managed input response: {err}")))?;
-diff --git a/codex-rs/app-server-protocol/src/protocol/v2/thread.rs b/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
-index 2e6adcbc9ef67f715c6cf9b314355b6284874a18..9a6a20c73c2983d556ae4ad903a25cd826ce01e1 100644
---- a/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
-+++ b/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
-@@ -1398,6 +1398,10 @@
- #[ts(export_to = "v2/")]
- pub struct ThreadManagedInputParams {
-     pub thread_id: String,
-+    /// Queue this user notice for a currently running managed helper's exact regular turn.
-+    #[serde(default, skip_serializing_if = "Option::is_none")]
-+    #[ts(optional = nullable)]
-+    pub expected_turn_id: Option<String>,
-     pub execution_id: String,
-     pub custody_id: String,
-     pub delivery_id: String,
-diff --git a/codex-rs/core/src/context_manager/history.rs b/codex-rs/core/src/context_manager/history.rs
---- a/codex-rs/core/src/context_manager/history.rs
-+++ b/codex-rs/core/src/context_manager/history.rs
-@@ -58,6 +58,7 @@
- use codex_protocol::models::AudioReference;
- use codex_protocol::models::BaseInstructions;
- use codex_protocol::models::ContentItem;
-+use codex_protocol::models::ContentItemMetadata;
- use codex_protocol::models::FunctionCallOutputBody;
- use codex_protocol::models::FunctionCallOutputContentItem;
- use codex_protocol::models::ImageDetail;
-@@ -103,3 +104,93 @@
-+/// The Host preserves complete policy receipts. In a request, refer back to the
-+/// exact configuration already present at developer authority. Changed policy,
-+/// truncated history and missing provenance must keep the complete text.
-+fn project_managed_developer_configuration(items: &mut [ResponseItemEnvelope]) {
-+    let native_source = ContentItemMetadata::developer_instructions(false);
-+    let mut current: Option<&str> = None;
-+    let mut repeats = Vec::new();
-+    for (index, envelope) in items.iter().enumerate() {
-+        let ResponseItem::Message {
-+            role,
-+            content,
-+            internal_chat_message_metadata_passthrough,
-+            ..
-+        } = &envelope.item
-+        else {
-+            continue;
-+        };
-+        if role != "developer" {
-+            continue;
-+        }
-+        let runtime_policy = envelope
-+            .metadata
-+            .as_ref()
-+            .and_then(|metadata| metadata.managed_input.as_ref())
-+            .is_some_and(|input| input.input_kind.as_deref() == Some("runtime_policy"));
-+        if runtime_policy {
-+            let [ContentItem::InputText { text }] = content.as_slice() else {
-+                current = None;
-+                continue;
-+            };
-+            if let Some((start, body)) = managed_developer_configuration(text) {
-+                if !body.is_empty() && current == Some(body) {
-+                    repeats.push((index, start..start + body.len()));
-+                }
-+                current = Some(body);
-+            } else {
-+                // Unknown layouts can supersede earlier instructions. Keep them intact.
-+                current = None;
-+            }
-+        } else if let Some(sources) = internal_chat_message_metadata_passthrough
-+            .as_ref()
-+            .and_then(|meta| meta.content_item_metadata.as_ref())
-+        {
-+            for (part, source) in content.iter().zip(sources) {
-+                if source == &native_source
-+                    && let ContentItem::InputText { text } = part
-+                {
-+                    current = Some(text);
-+                }
-+            }
-+        }
-+    }
-+    // Apply to the request-owned copy only. Keep the original placement, outer
-+    // developer policy and every other field for replay, authorization and caching.
-+    for (index, span) in repeats {
-+        if let ResponseItem::Message { content, .. } = &mut items[index].item
-+            && let [ContentItem::InputText { text }] = content.as_mut_slice()
-+        {
-+            text.replace_range(
-+                span,
-+                "Use the identical developer instructions already supplied above.",
-+            );
-+        }
-+    }
-+}
-+
-+/// Read the complete configuration field in the Host's existing policy wire
-+/// format, including retained threads. Both attribution lines stay visible.
-+fn managed_developer_configuration(policy: &str) -> Option<(usize, &str)> {
-+    if !policy.starts_with("<rh_current_runtime_policy>\n")
-+        || !policy.ends_with("\n</rh_current_runtime_policy>")
-+    {
-+        return None;
-+    }
-+    let (_, section) = policy.split_once("\n<rh_current_participant_instructions>\n")?;
-+    let (source, section) = section.split_once('\n')?;
-+    let (scope, section) = section.split_once('\n')?;
-+    if !source.starts_with("Source: ")
-+        || !source
-+            .contains(" Mission Host, supplying the complete effective developer instructions ")
-+        || !scope.starts_with(
-+            "For an organic helper, the role instructions below govern its responsible parent.",
-+        )
-+    {
-+        return None;
-+    }
-+    let (body, _) = section.rsplit_once("\n</rh_current_participant_instructions>\n")?;
-+    Some((policy.len() - section.len(), body))
-+}
-+
- /// Transcript of thread history
- #[derive(Clone)]
- pub(crate) struct ContextManager {
-@@ -713,9 +804,9 @@
-         input_modalities: &[InputModality],
-         image_store: &dyn AttachmentStore,
-     ) -> Vec<ResponseItem> {
--        self.for_prompt_annotated(input_modalities, image_store)
--            .await
--            .into_iter()
-+        let mut items = self.for_prompt_annotated(input_modalities, image_store).await;
-+        project_managed_developer_configuration(&mut items);
-+        items.into_iter()
-             .map(ResponseItemEnvelope::into_item)
-             .collect()
-     }

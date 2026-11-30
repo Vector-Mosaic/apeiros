@@ -2113,7 +2113,7 @@ function requireOwnerReference(value: unknown, label: string): JsonObject {
   return value
 }
 
-function exactOwnerRetrievalHandle(reference: JsonObject): string {
+export function exactOwnerRetrievalHandle(reference: JsonObject): string {
   return `${String(reference.kind)}:${String(reference.identity)}@${String(reference.revision)}`
 }
 

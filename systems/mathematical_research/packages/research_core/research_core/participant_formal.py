@@ -449,6 +449,12 @@ def execute_participant_formal(service: Any, request: Mapping[str, Any], *, gran
                                 "submission_effect": "An author-disjoint approve Decision after a separate favorable review atomically publishes only this intermediate claim revision. The complete-target process owns the terminal verdict."}
                                if intermediate else {}),
                             "target": deep_thaw(grant["candidate_ref"] if role == "candidate_a1_reviewer" else grant["case_ref"]),
+                            "target_retrieval_handle": (
+                                f"candidate:{grant['candidate_ref']['candidate_id']}@{grant['candidate_ref']['revision']}"
+                                if target is None else AdmissionEvidenceRef.from_payload(target).retrieval_handle
+                            ),
+                            **({"review_retrieval_handle": AdmissionEvidenceRef.from_payload(grant["review_ref"]).retrieval_handle}
+                               if grant["review_ref"] is not None else {}),
                             "canonical_effect": "none", "public_effect": "none"})
     if parsed["mode"] == "retrieve":
         return (service._candidate_a1_review_retrieve(parsed, grant) if role == "candidate_a1_reviewer"
@@ -476,10 +482,11 @@ def _submit_triage(service: Any, parsed: Mapping[str, Any], grant: Mapping[str, 
             "candidate_revision": candidate_ref.revision, "candidate_digest": candidate_ref.digest_sha256, "grant_id": reviewer.grant_id}},
         lease=service._writer_lease(), command_id="candidate-a1-triage:" + reviewer.grant_id,
         actor=reviewer.reviewer_identity, expected_canonical_authority_digest=authority.canonical_authority_digest)
+    evidence_ref = AdmissionEvidenceRef(record.evidence.evidence_id, record.evidence.revision, record.payload_digest)
     return deep_freeze({"schema_version": "mathematical_research.candidate_a1_review_submission.v1",
         "mode": "submit", "status": "completed", "disposition": record.disposition,
-        "candidate_ref": candidate_ref.to_payload(), "triage_evidence_ref": {
-            "evidence_id": record.evidence.evidence_id, "revision": 1, "payload_sha256": record.payload_digest},
+        "candidate_ref": candidate_ref.to_payload(), "triage_evidence_ref": evidence_ref.to_payload(),
+        "retrieval_handle": evidence_ref.retrieval_handle,
         "replayed": outcome.replayed, "canonical_effect": "none", "public_effect": "none"})
 
 
@@ -570,7 +577,7 @@ def _submit_admission(service: Any, parsed: Mapping[str, Any], grant: Mapping[st
     ref = AdmissionEvidenceRef(record.evidence.evidence_id, 1, record.payload_digest)
     return deep_freeze({"schema_version": f"mathematical_research.{domain}_submission.v1",
         "mode": "submit", "status": "completed", "role": actor.role, "disposition": record.disposition,
-        "record_ref": service._admission_outward_ref(ref),
+        "record_ref": service._admission_outward_ref(ref), "retrieval_handle": ref.retrieval_handle,
         **({"published_claim": PublishedClaim.from_authorization(case, review, record).claim_ref.to_payload()} if published else {}),
         "canonical_result_binding": deep_thaw(getattr(record, "canonical_result_binding", None)),
         "candidate_a1_effect": "resolve_exact_a1_as_independently_invalidated" if not intermediate and not reviewing and record.disposition == ADMISSION_DECISION_REJECT else "none",
@@ -599,11 +606,13 @@ def _open_intermediate_case(service: Any, proposal: Mapping[str, Any], ref: Cand
         source_closure=tuple(AdmissionOwnerRevisionRef.from_payload(item) for item in
                              service._candidate_a1_review_source_closure(candidate, require_a1=False)),
         contributors=tuple({key: row[key] for key in ("native_thread_id", "participant_id")} for row in authors["contributors"]))
+    case_ref = case.ref
     outcome = service._store.commit_intermediate_case(record=case, baseline_snapshot=_intermediate_baseline(service),
         participant_authority=authority.to_mapping(), lease=service._writer_lease(), actor=authority_actor(authority),
-        command_id="intermediate-admission-case:" + case.ref.evidence_id, expected_canonical_authority_digest=authority.canonical_authority_digest)
+        command_id="intermediate-admission-case:" + case_ref.evidence_id, expected_canonical_authority_digest=authority.canonical_authority_digest)
     return deep_freeze({"schema_version": "mathematical_research.intermediate_admission_case_result.v1", "status": "opened",
-        "case_ref": service._admission_outward_ref(case.ref), "candidate_ref": ref.to_payload(), "replayed": outcome.replayed,
+        "case_ref": service._admission_outward_ref(case_ref), "retrieval_handle": case_ref.retrieval_handle,
+        "candidate_ref": ref.to_payload(), "replayed": outcome.replayed,
         "canonical_effect": "none", "mathematical_effect": "none", "mission_effect": "none", "strategy_effect": "none", "public_effect": "none"})
 
 
@@ -653,7 +662,8 @@ def open_participant_admission_case(service: Any, request: Mapping[str, Any], *,
             command_id="complete-claim-admission-case:" + record.evidence.evidence_id,
             actor=authority_actor(authority), expected_canonical_authority_digest=authority.canonical_authority_digest)
         replayed = outcome.replayed
+    case_ref = AdmissionEvidenceRef(record.evidence.evidence_id, record.evidence.revision, record.payload_digest)
     return deep_freeze({"schema_version": "mathematical_research.complete_claim_admission_case_result.v1",
-        "status": "opened", "case_ref": service._admission_outward_ref(AdmissionEvidenceRef(record.evidence.evidence_id, 1, record.payload_digest)),
+        "status": "opened", "case_ref": service._admission_outward_ref(case_ref), "retrieval_handle": case_ref.retrieval_handle,
         "candidate_ref": ref.to_payload(), "replayed": replayed, "canonical_effect": "none",
         "mathematical_effect": "none", "mission_effect": "none", "strategy_effect": "none", "public_effect": "none"})

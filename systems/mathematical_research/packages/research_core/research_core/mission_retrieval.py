@@ -360,9 +360,8 @@ def _exact_read(
             item = None if retained is None else service._direct_readable_item(requested)
             if item is not None:
                 item = {**deep_thaw(item), "completeness": "complete" if kind == "capture-artifact" else "structured_view", "trust_class": "untrusted_raw_material" if kind == "capture-artifact" else "custody_descriptor"}
-        if item is None:
-            return {"requested_id": requested, "status": "not_found", "reason": "not_found_in_mission", "correction": "Select an exact handle from this Mission's bounded discovery."}
-        return {"requested_id": requested, "status": "readable", **item}
+        if item is not None:
+            return {"requested_id": requested, "status": "readable", **item}
     except RawCaptureArtifactUnavailableError as exc:
         return {"requested_id": requested, "status": "unavailable", "reason": str(exc.disposition), "correction": "This exact artifact is unavailable; keep its dependent decision unresolved and select other available material deliberately."}
     except _RetainedStrategyFormatUnavailable:
@@ -374,7 +373,23 @@ def _exact_read(
         if requested.startswith("canonical:") and isinstance(exc, StaleCommandError):
             return {"requested_id": requested, "status": "unavailable", "reason": "canonical_basis_unavailable",
                     "correction": "The selected publication could not establish its required Evidence at this cut."}
-        return {"requested_id": requested, "status": "not_found", "reason": "not_found_in_mission", "correction": "Select an exact handle from this Mission's bounded discovery."}
+
+    from .candidate_a1_triage import CANDIDATE_A1_TRIAGE_EVIDENCE_ID_PREFIX
+    from .complete_claim_admission import ADMISSION_RESERVED_PREFIXES
+    from .intermediate_admission import INTERMEDIATE_RESERVED_PREFIXES
+
+    correction = "Select an exact handle from this Mission's bounded discovery."
+    if requested.startswith((*ADMISSION_RESERVED_PREFIXES, *INTERMEDIATE_RESERVED_PREFIXES,
+                             CANDIDATE_A1_TRIAGE_EVIDENCE_ID_PREFIX)):
+        # Formal Evidence identities themselves begin with "evidence:". Only
+        # suggest their typed handle if its exact record is readable at this
+        # cut. A legitimate original selector always retains its own result.
+        alternative = _exact_read(service, _handle("evidence", requested),
+                                  source_project_commit=source_project_commit, canonical_cut=canonical_cut,
+                                  include_publication_standing=include_publication_standing)
+        if alternative["status"] == "readable":
+            correction = f"This value names a formal Evidence identity. Its exact scientific read handle is {alternative['id']}"
+    return {"requested_id": requested, "status": "not_found", "reason": "not_found_in_mission", "correction": correction}
 
 
 def change_descriptors_in_snapshot(service: Any, facts: Mapping[str, Any] | None = None, *, cut: int | None = None, baseline: int | None = None) -> list[dict[str, Any]]:

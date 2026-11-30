@@ -865,6 +865,8 @@ class BSDIntermediateAdmissionTests(IntermediateAdmissionHarness):
 
         reviewer, grant = assign("admission_reviewer", "square-objection")
         usage = self.interface.execute_participant_formal({"mode": "usage"}, grant=grant, binding=reviewer)
+        self.assertEqual(usage["target_retrieval_handle"], opened["retrieval_handle"])
+        self.assertEqual(self.read_item(usage["target_retrieval_handle"], binding=reviewer)["subject"]["claim_id"], claim_id)
         self.assertIn("review_finding", usage["submission_fields"])
         self.assertNotIn("terminal_reconstruction", usage)
         with self.assertRaises(MissionInterfaceError) as refused:
@@ -880,12 +882,13 @@ class BSDIntermediateAdmissionTests(IntermediateAdmissionHarness):
             grant=grant, binding=reviewer, operation_id="square-review")
         corrected_reviewer, grant = assign("admission_reviewer", "square-correction")
         self.assertEqual(grant["review_ref"], _evidence_ref(initial["record_ref"]).to_payload())
-        self.interface.execute_participant_formal({"mode": "submit", "disposition": "no_material_objection",
+        correction = self.interface.execute_participant_formal({"mode": "submit", "disposition": "no_material_objection",
             "review_finding": "The argument does specify the real domain.", "objection_resolutions": [{
                 "objection_index": 0, "resolution": "The first four words quantify over all real x.",
                 "cited_basis": [citation]}]}, grant=grant, binding=corrected_reviewer, operation_id="square-reconsider")
         admitter, grant = assign("admitter", "square-admitter")
         usage = self.interface.execute_participant_formal({"mode": "usage"}, grant=grant, binding=admitter)
+        self.assertEqual(usage["review_retrieval_handle"], correction["retrieval_handle"])
         self.assertIn("decision_basis", usage["submission_fields"])
         self.assertNotIn("terminal_reconstruction", usage)
         with self.assertRaises(MissionInterfaceError) as refused:
@@ -895,7 +898,12 @@ class BSDIntermediateAdmissionTests(IntermediateAdmissionHarness):
         self.assertEqual(refused.exception.code, "intermediate_admission_terminal_field")
         self.assertIsNone(self.h.store.read_intermediate_adjudication(case)[2])
         packet = self.interface.execute_participant_formal({"mode": "retrieve"}, grant=grant, binding=admitter)
-        self.assertEqual(len([row for row in packet["items"] if row["role"] == "independent_admission_review"]), 2)
+        self.assertEqual([row["retrieval_handle"] for row in packet["items"] if row["role"] == "admission_case"],
+                         [opened["retrieval_handle"]])
+        self.assertEqual([row["retrieval_handle"] for row in packet["items"] if row["role"] == "independent_admission_review"],
+                         [initial["retrieval_handle"], correction["retrieval_handle"]])
+        self.assertEqual(self.read_item(usage["review_retrieval_handle"], binding=admitter)["subject"]["review_finding"],
+                         "The argument does specify the real domain.")
         pending_actor, pending_grant = assign("admitter", "square-pending-admitter")
         request = {"participant_id": admitter["participant_id"],
                    "assignment_revision": grant["participant_binding"]["assignment_revision"]}
@@ -934,7 +942,8 @@ class BSDIntermediateAdmissionTests(IntermediateAdmissionHarness):
             self.interface.issue_participant_formal_grant(request, binding=self.h.role1, retained_grant=grant)
         self.assertEqual(retained_after_decision.exception.code, "participant_formal_case_decided")
 
-        judgment_handle = f"evidence:{decision.evidence_id}@1"
+        judgment_handle = rejection["retrieval_handle"]
+        self.assertEqual(judgment_handle, f"evidence:{decision.evidence_id}@1")
         judgment = self.read_item(judgment_handle)
         self.assertEqual(judgment["subject"]["objections"][0]["exact_objection"], "Set x = 0.")
         invalid_basis = self.interface.execute_participant_semantic_operation({

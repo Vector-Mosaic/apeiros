@@ -998,6 +998,11 @@ test('each formal opening supplies an executable grant call before the assigned 
     await h.add('worker', 'mission.role1', role, 'case-assignment')
     const assignment = h.rows.get('assignment:case-assignment')!
     assignment.revision = 7
+    const target = role === 'candidate_a1_reviewer'
+      ? { kind: 'candidate', identity: 'claimed-result' }
+      : { kind: 'evidence', identity: 'evidence:intermediate-admission-case:' + 'd'.repeat(64) }
+    assignment.document.formal_scope = { role, target: { ...target, revision: 1, payload_sha256: 'a'.repeat(64) },
+      context: { id: 'context:admission-context', revision: 1, payload_sha256: 'b'.repeat(64) } }
     const principal = { participantId: 'participant-worker', executionId: 'worker', nativeThreadId: 'thread-worker' }
     const grant = { participant_binding: { participant_id: principal.participantId, execution_id: principal.executionId,
       native_thread_id: principal.nativeThreadId }, assignment: { revision: assignment.revision } }
@@ -1026,6 +1031,7 @@ test('each formal opening supplies an executable grant call before the assigned 
     const { request } = await owner.constructRequest(h.rows.get('launch:launch-worker')!, principal.executionId, h.directory)
     const opening = JSON.parse(request.initialContextText!)
     assert.deepEqual(opening.assignment, assignment.document)
+    assert.equal(opening.target_retrieval_handle, `${target.kind}:${target.identity}@1`)
     const tool = role === 'candidate_a1_reviewer' ? 'rh_mission_a1_review' : 'rh_mission_admission'
     assert.match(request.dynamicTools!.find(spec => spec.name === tool)!.description, /rh_mission_formal_grant.*mode=usage/)
     const first = opening.first_formal_call

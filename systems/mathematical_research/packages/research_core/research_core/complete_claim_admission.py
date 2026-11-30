@@ -152,6 +152,10 @@ class AdmissionEvidenceRef:
         _positive(self.revision, "Admission Evidence revision")
         _digest(self.payload_sha256, "Admission Evidence digest")
 
+    @property
+    def retrieval_handle(self) -> str:
+        return f"evidence:{self.evidence_id}@{self.revision}"
+
     def to_payload(self) -> dict[str, Any]:
         return {
             "evidence_id": self.evidence_id,

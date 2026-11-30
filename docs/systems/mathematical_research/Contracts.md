@@ -958,6 +958,15 @@ It does not expand referenced proof files or publications. A canonical record
 that the selected authenticated canonical reader can no longer supply is
 unavailable; an old derived copy cannot substitute for that authority.
 
+Formal Case, Review and Decision Evidence identities include their own
+`evidence:` prefix. The corresponding read handle includes the owner kind,
+the complete identity and the selected revision. Formal handoffs expose
+that exact handle for shared reading while retaining the identity and digest
+for formal action. If a worker supplies an identity as a handle and its
+requested record is absent, the exact reader can suggest the fully qualified
+handle after establishing its readability at the same cut and revision.
+Every existing typed handle retains its original meaning.
+
 A direct `source_read` on either collection returns the same empty unavailable
 result for an unknown handle and a handle outside the caller's authorized
 scientific scope. Once Core has authorized a source, the reader can identify

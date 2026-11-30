@@ -2451,6 +2451,7 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
             {
                 "role": "admission_case",
                 "reference": case_ref.to_payload(),
+                "retrieval_handle": case_ref.retrieval_handle,
                 "document": case.evidence.to_payload(),
             },
         ]
@@ -2521,9 +2522,11 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
                 packet_reviews.append(prior)
                 review = prior
             for item in reversed(packet_reviews):
+                item_ref = item.ref
                 items.append({
                     "role": "independent_admission_review",
-                    "reference": item.ref.to_payload(),
+                    "reference": item_ref.to_payload(),
+                    "retrieval_handle": item_ref.retrieval_handle,
                     "document": item.evidence.to_payload(),
                 })
         page_size = int(request.get("page_size", 25))

@@ -19,7 +19,7 @@ import type { MissionHostConfig } from './config.js'
 import type { MissionExecutionObserver } from './execution-observer.js'
 import type { JsonObject, ParticipantBinding, ParticipantMissionOwnerBridge } from './mission-bridge.js'
 import { MissionBridgeError } from './mission-bridge.js'
-import { intermediateCaseKindRefusal, missionLaunchContract, modelMissionCall, modelMissionUsage, participantFormalGrantRefusal, participantRequestCorrection, participantResearchReadCorrection, participantShapeRejectedBeforeDispatch, requireMissionHostSnapshot } from './mission-host.js'
+import { exactOwnerRetrievalHandle, intermediateCaseKindRefusal, missionLaunchContract, modelMissionCall, modelMissionUsage, participantFormalGrantRefusal, participantRequestCorrection, participantResearchReadCorrection, participantShapeRejectedBeforeDispatch, requireMissionHostSnapshot } from './mission-host.js'
 import { openingMissionHandle, planOpeningDelivery } from './opening-delivery.js'
 import { ParticipantSendRequestError, participantMessageId, type ParticipantCommunications, type ParticipantInputOpportunity } from './participant-communications.js'
 import { ParticipantAdmissionDeniedError } from './participant-control.js'
@@ -1088,9 +1088,11 @@ export class ParticipantMissionHost {
     // copy of its supervisor's entire conversation or a reviewer's conclusion.
     const executive = role === 'role1' || role === 'executive'
     const specialist = ['candidate_a1_reviewer', 'admission_reviewer', 'admitter'].includes(role)
+    const formalScope = specialist && target.formal_scope != null ? object(target.formal_scope, 'formal assignment scope') : null
     const opening = executive
       ? planOpeningDelivery(snapshot.executive_orientation as unknown as JsonObject, continuity, workspaceRoot)
       : { initialContextText: JSON.stringify({ participant_continuity: continuity, assignment: target,
+          ...(formalScope ? { target_retrieval_handle: exactOwnerRetrievalHandle(object(formalScope.target, 'formal assignment target')) } : {}),
           ...(specialist ? { first_formal_call: { tool: 'rh_mission_formal_grant',
             arguments: { participant_id: participant.record_id, assignment_revision: targetRecord.revision } } } : {}),
           scientific_read: { tool: 'rh_mission_research_read', arguments: { mode: 'usage' } },
@@ -1102,7 +1104,7 @@ export class ParticipantMissionHost {
       { type: 'function', name: 'rh_mission', description: closeout
         ? 'Exact admitted-result final Strategy. Begin with operation=usage,input={}. Only record_strategy with closeout is permitted; no ordinary research or historical Epoch checkpoint.'
         : 'Role-authorized scientific Mission owner. Begin with operation=usage,input={}. Direct contribution is distinct from revision of maintained shared understanding. The shared owner resolves your current responsibility; original native lineage is not permission. Legacy terminal Executive Epoch checkpoint is unavailable; participant lifecycle uses its own organization and operational owners.', inputSchema: this.missionProjection(role).inputSchema },
-      { type: 'function', name: 'rh_mission_research_read', description: `Shared scientific discovery and exact-source reading. Begin with mode=usage. ${scientificProject(this.config.projectId).proofGuidance} discover defaults to indexed text; discover_batch groups text/literal queries without embeddings. Vector matching is explicitly optional. Read full source context before reliance. Reads do not confer scientific writing or directing authority.`, inputSchema: this.config.researchReadRequestSchema },
+      { type: 'function', name: 'rh_mission_research_read', description: `Shared scientific discovery and exact-source reading. Begin with mode=usage. ${scientificProject(this.config.projectId).proofGuidance} discover defaults to indexed text; discover_batch groups text/literal queries without embeddings. Vector matching is explicitly optional. When showing a hit's title, keep hit.complete_record_read ?? hit.read and pass that selection to mode=retrieve for its source. Read full source context before reliance. Reads do not confer scientific writing or directing authority.`, inputSchema: this.config.researchReadRequestSchema },
       PAGE_TOOL, { ...PAGE_TOOL, name: 'rh_mission_research_read_page' },
       { type: 'function', name: 'rh_mission_inspect', description: 'Inspect authorized responsibilities, participants, expressed activity and exact retained content. Begin with mode=usage. Projections and messages are evidence with stated coverage; absence is not a conclusion about hidden reasoning or unseen work.', inputSchema: { type: 'object', additionalProperties: true } },
       { type: 'function', name: 'rh_mission_message', description: 'Communicate with an exact participant or the current holder of a continuing responsibility. Begin with operation=usage. The mode selector also works. A queued or accepted delivery is not proof of comprehension or resolution; direction is a separate owner operation.', inputSchema: { type: 'object', additionalProperties: true } },

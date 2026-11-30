@@ -72,6 +72,11 @@ connections could help; it may be the first or only search. **Combined discovery
 search** (`combined`) brings both match bases into one explicitly selected query.
 Use either route again, switch routes or combine their findings when useful;
 there is no fixed sequence, required fallback or requirement to try both.
+When shortening a discovery hit in Code Mode, keep its title alongside the
+selection that opens it, for example
+`{title: hit.source.title, selection: hit.complete_record_read ?? hit.read}`.
+Pass that selection to `rh_mission_research_read` with `mode: "retrieve"` for
+the exact source. Formal Evidence titles can contain a bare Evidence identity.
 You determine their mathematical meaning and usefulness. Treat text matches and semantic rankings
 as leads, not mathematical warrant or applicability judgments. Judge this route
 by useful discovery and total time, not an obligation to use the available model.
