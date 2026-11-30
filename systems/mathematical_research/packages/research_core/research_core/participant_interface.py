@@ -151,9 +151,20 @@ class ParticipantMissionInterfaceMixin:
             if binding is not None:
                 self._participant_authority(binding)
             return organization_usage(participant=binding is not None, for_operation=target)
-        if not isinstance(request, Mapping) or set(request) - {"mode", "kind", "id", "revision", "after", "page_size", "effect", "participant_id", "request", "action", "materials", "known_proof_progress"}:
+        if not isinstance(request, Mapping) or set(request) - {"mode", "kind", "id", "revision", "after", "page_size", "effect", "participant_id", "request", "action", "materials", "known_proof_progress", "include_formal_correspondence", "correspondence"}:
             raise ValueError("organization read has an unsupported field")
         mode = request.get("mode")
+        if mode == "formal_correspondence_outcome":
+            if binding is not None or set(request) != {"mode", "correspondence"}:
+                raise ValueError("formal correspondence handoff is a Host-only read")
+            from .formal_correspondence import optional_lookup, read_outcome
+            with self._store.direct_recovery_read_scope():
+                return {"mission_id": self._mission_id,
+                        "outcome": optional_lookup(read_outcome, self, request["correspondence"])}
+        if "correspondence" in request or ("include_formal_correspondence" in request and
+                (mode != "authorize_communication" or request.get("effect") != "communicate"
+                 or request["include_formal_correspondence"] is not True)):
+            raise ValueError("formal correspondence can only accompany an authorized send")
         if "known_proof_progress" in request and mode != "mission_execution":
             raise ValueError("Proof progress reuse belongs to the private Mission execution poll")
         if mode == "calculation_materials":
@@ -232,14 +243,20 @@ class ParticipantMissionInterfaceMixin:
                     "workspace_root_identity": str(metadata["root_identity"]),
                     "canonical_authority_digest": str(metadata["canonical_authority_digest"])}
         if mode == "authorize_communication":
-            if set(request) != {"mode", "kind", "id", "effect"} or binding is None:
+            if set(request) - {"include_formal_correspondence"} != {"mode", "kind", "id", "effect"} or binding is None:
                 raise ValueError("communication authorization requires exact target, effect and authenticated caller")
             from .mission_organization import authorize_communication
             with self._store.direct_recovery_read_scope():
                 self._participant_authority_in_snapshot(binding)
                 facts = authorize_communication(self._organization_state(), binding,
                     request["kind"], request["id"], effect=request["effect"])
-                return {"mission_id": self._mission_id, "authorization": deep_thaw(facts)}
+                result = {"mission_id": self._mission_id, "authorization": deep_thaw(facts)}
+                if request.get("include_formal_correspondence"):
+                    from .formal_correspondence import capture_scope, optional_lookup
+                    scope = optional_lookup(capture_scope, self, facts, request["kind"], request["id"])
+                    if scope is not None:
+                        result["formal_correspondence"] = scope
+                return result
         if "effect" in request:
             raise ValueError("effect belongs only to communication authorization")
         with self._store.direct_recovery_read_scope():

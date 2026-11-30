@@ -4,6 +4,7 @@ import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 
 import { role1ResponsibilityId, validateParticipantRecoveryReference, type ParticipantRecoveryReference } from './participant-state.js'
+import type { JsonObject, OrganizationReadRequest } from './mission-bridge.js'
 import type { Role1ProofNotice } from './participant-proof-attention.js'
 
 export interface ParticipantCaller {
@@ -50,7 +51,13 @@ export interface ParticipantPreparationReconciliation {
 
 export interface ParticipantCommunicationOwners {
   /** Authenticate on every request; past authorship does not restore governing powers. */
-  authorize(caller: ParticipantCaller, target: ParticipantTarget, effect: 'communicate' | 'inspect' | 'attention'): Promise<void>
+  authorize(caller: ParticipantCaller, target: ParticipantTarget, effect: 'communicate' | 'inspect' | 'attention',
+    includeFormalCorrespondence?: boolean): Promise<void | { formal_correspondence?: unknown }>
+  /** Supplemental scientific evidence for a new holder, read under Host authority. */
+  formalOutcomes?: {
+    role1ResponsibilityId: string
+    read(query: NonNullable<OrganizationReadRequest['correspondence']>): Promise<unknown>
+  }
   /** Resolves continuing responsibility afresh; exact participants are never aliased to successors. */
   resolve(target: ParticipantTarget): Promise<ParticipantDeliveryTarget | null>
   present(target: ParticipantDeliveryTarget, input: { deliveryId: string; text: string; requireHeld?: true; activeHelperTurn?: ParticipantActiveHelperTurn },
@@ -76,6 +83,20 @@ export function participantDigest(value: unknown): string {
 
 export function participantMessageId(author: ParticipantCaller, operationId: string): string {
   return participantDigest({ author, operation_id: operationId })
+}
+
+function isObject(value: unknown): value is JsonObject {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+/** Native correlation IDs are out-of-band. Participant-authored text can never confer owner provenance. */
+function nativeCommunicationDeliveryId(message: ParticipantCommunication, executionId: string, presentation: string): string {
+  const id = participantDigest({ message_id: message.message_id, execution_id: executionId })
+  if (!('owner' in message.author) || message.author.owner !== 'mission_organization') return id
+  // This fingerprint detects clipping of authentic text in a later compaction.
+  // Authority comes from the Host correlation channel and the original organization author.
+  const fingerprint = createHash('sha1').update(presentation).digest('hex')
+  return `org-notice:${id}:${fingerprint}`
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -223,6 +244,9 @@ export interface ParticipantCommunication {
   attention: 'normal' | 'next_input'
   references: unknown[]
   created_at: string
+  /** Core's scope at original authorization. Null means this message has no qualified scope.
+   * Older envelopes without a stamp can use Core's exact historical lookup on succession. */
+  formal_correspondence?: JsonObject | null
   /** Delivery to the current holder is still due, even if a predecessor accepted it. */
   awaiting_current_recipient?: boolean
   deliveries: Array<{
@@ -240,6 +264,12 @@ export interface ParticipantCommunication {
   }>
   /** Participant-authored handling, never a Host assessment of scientific resolution. */
   attention_notes: Array<{ author: ParticipantCaller; text: string; carry_forward: boolean; recorded_at: string }>
+}
+
+/** The send-time join is Host custody, not additional context for the send/list/read caller. */
+function participantMessage(message: ParticipantCommunication): Omit<ParticipantCommunication, 'formal_correspondence'> {
+  const { formal_correspondence: _scope, ...visible } = message
+  return visible
 }
 
 function assertMessage(value: ParticipantCommunication, id: string): void {
@@ -482,20 +512,26 @@ export class ParticipantCommunications {
     if (operation === 'send') {
       const { operationId, destination, body, attention, references } = sendRequest(request)
       return this.serial(async () => {
-        await this.owners.authorize(caller, destination, 'communicate')
+        const captureScope = destination.kind === 'responsibility'
+          && destination.id === this.owners.formalOutcomes?.role1ResponsibilityId
+        const authority = await this.owners.authorize(caller, destination, 'communicate', captureScope)
         const id = participantMessageId(caller, operationId)
         const immutable = { author: caller, target: destination, body, attention, references: references ?? [] }
         const existing = await this.records.load(id)
         if (existing) {
           assertMessage(existing, id)
           if (existing.body_digest !== participantDigest(immutable)) throw new Error('participant_communication_operation_conflict')
-          return { operation, communication: existing, replay: true }
+          return { operation, communication: participantMessage(existing), replay: true }
         }
         const message: ParticipantCommunication = { schema_version: 1, message_id: id, operation_id: operationId,
           body_digest: participantDigest(immutable), ...immutable, created_at: this.now(), deliveries: [], attention_notes: [] }
+        if (captureScope) {
+          const scope = authority?.formal_correspondence
+          message.formal_correspondence = isObject(scope) ? structuredClone(scope) : null
+        }
         await this.save(message)
         await this.deliver(message)
-        return { operation, communication: message, replay: false }
+        return { operation, communication: participantMessage(message), replay: false }
       })
     }
     if (operation === 'read') {
@@ -503,7 +539,7 @@ export class ParticipantCommunications {
       const message = await this.load(text(request.message_id))
       if (message.held_author) throw new Error('participant_communication_unavailable')
       await this.owners.authorize(caller, message.target, 'inspect')
-      return { operation, communication: message }
+      return { operation, communication: participantMessage(message) }
     }
     if (operation === 'list') {
       exactKeys(request, ['operation', 'target', 'after', 'limit'], ['operation', 'target'])
@@ -520,7 +556,7 @@ export class ParticipantCommunications {
         const message = await this.load(id)
         if (message.held_author || message.target.kind !== destination.kind || message.target.id !== destination.id) continue
         if (messages.length >= Number(limit)) { hasMore = true; break }
-        messages.push(message); consumed = id
+        messages.push(participantMessage(message)); consumed = id
       }
       return { operation, communications: messages, next_cursor: hasMore ? consumed : null, has_more: hasMore,
         coverage: 'Retained communication inventory in message-id order; this is not a chronological activity cursor.' }
@@ -535,7 +571,7 @@ export class ParticipantCommunications {
         message.attention_notes.push({ author: { ...caller }, text: text(request.text), carry_forward: request.carry_forward as boolean, recorded_at: this.now() })
         await this.save(message)
         if (request.carry_forward) await this.deliver(message)
-        return { operation, communication: message, meaning: 'Attributed handling only; no scientific record, assignment or execution changed.' }
+        return { operation, communication: participantMessage(message), meaning: 'Attributed handling only; no scientific record, assignment or execution changed.' }
       })
     }
     throw new Error('participant_communication_operation_invalid')
@@ -660,6 +696,43 @@ export class ParticipantCommunications {
     return message
   }
 
+  private isFormalHandoff(message: ParticipantCommunication, recipient: ParticipantDeliveryTarget): boolean {
+    const owner = this.owners.formalOutcomes
+    if (!owner || 'owner' in message.author || message.target.kind !== 'responsibility'
+        || message.target.id !== owner.role1ResponsibilityId || message.formal_correspondence === null) return false
+    const scope = message.formal_correspondence
+    if (scope !== undefined) return typeof scope.addressed_holder_id === 'string'
+      && scope.addressed_holder_id !== recipient.participantId
+    // A legacy envelope needs a previous addressee to establish this is a handoff.
+    // An execution restart of the same participant does not establish succession.
+    return message.deliveries.some(attempt => attempt.target.participantId !== recipient.participantId)
+  }
+
+  private async subsequentFormalOutcome(message: ParticipantCommunication, recipient: ParticipantDeliveryTarget): Promise<JsonObject | null> {
+    if ('owner' in message.author || !this.owners.formalOutcomes) return null
+    const scope = message.formal_correspondence
+    try {
+      const outcome = await this.owners.formalOutcomes.read({
+        sender: { participant_id: message.author.participantId, execution_id: message.author.executionId,
+          native_thread_id: message.author.nativeThreadId },
+        sent_at: message.created_at, ...(scope ? { scope } : {}),
+      })
+      if (!isObject(outcome) || typeof outcome.addressed_holder_id !== 'string' || !outcome.addressed_holder_id
+          || outcome.addressed_holder_id === recipient.participantId
+          || (scope && scope.addressed_holder_id !== outcome.addressed_holder_id)
+          || !['triage', 'review', 'decision'].includes(String(outcome.kind)) || typeof outcome.disposition !== 'string'
+          || typeof outcome.record_handle !== 'string' || !outcome.record_handle.startsWith('evidence:')
+          || (outcome.kind === 'triage' ? outcome.case_handle !== null : typeof outcome.case_handle !== 'string')
+          || typeof outcome.candidate_handle !== 'string' || !outcome.candidate_handle.startsWith('candidate:')
+          || !Array.isArray(outcome.objections) || !Array.isArray(outcome.subsequent_records)) return null
+      return { meaning: 'Later formal record for the sender’s original assignment. Other matters in the original message retain their own status.',
+        ...outcome }
+    } catch {
+      // Optional historical evidence cannot block presentation of the original.
+      return null
+    }
+  }
+
   private async deliver(message: ParticipantCommunication, opportunityExecutionId?: string,
     authorOpportunity?: { author: ParticipantCaller; activeHelperTurn?: ParticipantActiveHelperTurn }): Promise<void> {
     if (!this.proofMessageCurrent(message)) return
@@ -705,12 +778,18 @@ export class ParticipantCommunications {
       }
       if (!authorOpportunity || outcome.state !== 'unavailable') return
     }
-    const deliveryId = participantDigest({ message_id: message.message_id, execution_id: recipient.executionId })
-    const presentation = JSON.stringify(message.held_author ? { kind: 'stopped_scientific_call', body: message.body,
+    // The native delivery ID is stable for this execution. Reuse the exact
+    // render after a known rejection, even if further formal work has since landed.
+    const formalHandoff = this.isFormalHandoff(message, recipient)
+    const established = formalHandoff || prior?.delivery_id.startsWith('org-notice:') ? prior?.presentation : undefined
+    const formalOutcome = formalHandoff && established === undefined ? await this.subsequentFormalOutcome(message, recipient) : null
+    const presentation = established ?? JSON.stringify(message.held_author ? { kind: 'stopped_scientific_call', body: message.body,
       original_read: message.references[0] } : { kind: 'participant_communication', message_id: message.message_id,
       author: message.author, target: message.target, body: message.body, references: message.references,
       requested_attention: message.attention, prior_attention: message.attention_notes,
+      ...(formalOutcome ? { subsequent_formal_outcome: formalOutcome } : {}),
       meaning: 'Attributed communication, not mathematical certification or a change of governing assignment.' })
+    const deliveryId = prior?.delivery_id ?? nativeCommunicationDeliveryId(message, recipient.executionId, presentation)
     const attempt: ParticipantCommunication['deliveries'][number] = { delivery_id: deliveryId, target: recipient, attempted_at: this.now(), presentation,
       ...(authorOpportunity?.activeHelperTurn ? { active_helper_turn: authorOpportunity.activeHelperTurn } : {}),
       outcome: { state: 'uncertain' as const, reason: 'presentation_outcome_not_yet_reconciled' } as ParticipantInputOutcome }

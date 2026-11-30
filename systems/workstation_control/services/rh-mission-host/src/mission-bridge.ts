@@ -71,7 +71,7 @@ const PARTICIPANT_COMMANDS = new Set([
   'prepare_recovery_source', 'read_recovery_source', 'reconcile_recovery_source',
 ])
 const ORGANIZATION_READ_MODES = [
-  'read', 'list', 'usage', 'inspect', 'authorize_communication', 'workspace_binding',
+  'read', 'list', 'usage', 'inspect', 'authorize_communication', 'formal_correspondence_outcome', 'workspace_binding',
   'original_operation', 'a1_visible_source', 'prepare_operation', 'mission_execution', 'authorize_execution_control', 'calculation_materials',
 ] as const
 type OrganizationReadMode = typeof ORGANIZATION_READ_MODES[number]
@@ -411,6 +411,12 @@ export interface OrganizationReadRequest {
   after?: readonly [string, string]
   page_size?: number
   effect?: 'communicate' | 'attention' | 'inspect'
+  include_formal_correspondence?: true
+  correspondence?: {
+    sender: { participant_id: string; execution_id: string; native_thread_id: string }
+    sent_at: string
+    scope?: JsonObject
+  }
   participant_id?: string
   request?: OrganizationOperationRequest
   action?: 'poll' | 'write' | 'interrupt' | 'terminate' | 'readOperation'

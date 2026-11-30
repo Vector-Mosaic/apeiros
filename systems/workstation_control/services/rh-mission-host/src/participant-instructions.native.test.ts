@@ -33,6 +33,7 @@ import { effectiveParticipantInstructions, resolveParticipantInstructions } from
 import { effectiveParticipantModelRequest } from './participant-model-policy.js'
 import { deliverCurrentMissionPurpose, deliverParticipantRuntimePolicy, participantRuntimeHelperAuthorityText, participantRuntimePolicyText } from './participant-runtime-policy.js'
 import { ParticipantOperationCustody } from './participant-results.js'
+import { ParticipantCommunications, participantDigest, type ParticipantCommunication } from './participant-communications.js'
 import { participantGoalObjective } from './participant-host.js'
 
 const MODEL = 'gpt-6.2-astra'
@@ -819,6 +820,10 @@ class InstructionFamilyBoundary extends CodexAppServerBoundary {
     return super.request(method, params, signal, phase)
   }
 
+  async compact(threadId: string): Promise<void> {
+    await this.request('thread/compact/start', { threadId })
+  }
+
   async originalRollout(threadId: string, codexHome: string, model: string, instructions: string): Promise<string> {
     const reply = object(await this.request('thread/read', { threadId, includeTurns: false }))
     const thread = object(object(reply.result ?? reply).thread)
@@ -1281,5 +1286,271 @@ test('first native requests after held recovery carry complete current Role1 ins
     if (failure || cleanup.length) throw new Error('Retained instruction family fixture failed: ' + JSON.stringify({ phase,
       causes: failure ? failureCauses(failure) : [], cleanup, requests: calls.map(call => ({ sequence: call.sequence,
         actor: call.threadId === rootId ? 'root' : 'helper', answered: call.answered })) }))
+  }
+})
+
+/** The simulated provider only supplies an opaque V2 checkpoint and scripted turn endings.
+ * Codex chooses the retained inputs, stores their metadata and builds every request itself. */
+test('native assignment instruction projection retains exact communication reads across real compaction', {
+  skip: process.env.RH_MANAGED_NATIVE_CODEX ? false : 'requires the closed staging managed-native runtime selector',
+  timeout: 90_000,
+}, async t => {
+  const native = requiredPath('RH_MANAGED_NATIVE_CODEX')
+  const catalog = requiredPath('RH_MANAGED_NATIVE_MODEL_CATALOG')
+  const parent = requiredPath('RH_MANAGED_NATIVE_FIXTURE_ROOT')
+  assert.deepEqual(fs.readdirSync(parent), [])
+  for (const key of ['OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_ACCESS_TOKEN']) assert.equal(Boolean(process.env[key]), false)
+  const root = fs.mkdtempSync(path.join(parent, 'assignment-projection-'))
+  const codexHome = path.join(root, 'codex-home')
+  const workspace = path.join(root, 'workspace')
+  const cwd = path.join(root, 'app-server')
+  for (const directory of [codexHome, workspace, cwd]) fs.mkdirSync(directory, { mode: 0o700 })
+  const requests: Array<Record<string, any>> = []
+  const checkpoint = 'STAGING_OPAQUE_ASSIGNMENT_CHECKPOINT'
+  const deadline = Date.now() + 60_000
+  let failure: unknown
+  let completions = 0
+  let phase = 'start'
+  let boundary: InstructionFamilyBoundary | undefined
+  let originalThread = ''
+  let passed = false
+  const priorHome = process.env.CODEX_HOME
+  const until = async (test: () => boolean): Promise<void> => {
+    while (!test()) {
+      if (failure) throw failure
+      t.signal.throwIfAborted()
+      assert.ok(Date.now() < deadline, 'bounded native assignment fixture stalled during ' + phase)
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+  }
+  const server = http.createServer((request, response) => {
+    void (async () => {
+      assert.equal(request.url, '/v1/responses')
+      assert.equal(request.method, 'POST')
+      assert.equal(request.headers.authorization, undefined)
+      const chunks = []
+      for await (const chunk of request) chunks.push(chunk)
+      const body = object(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+      assert.equal(body.model, MODEL)
+      assert.equal(body.reasoning?.effort, 'xhigh')
+      assert.equal(request.headers['thread-id'], originalThread)
+      const compact = body.input.some((item: Record<string, any>) => item.type === 'compaction_trigger')
+      requests.push(body)
+      answerFamily({ threadId: originalThread, sequence: requests.length, response, body, answered: false },
+        compact ? { type: 'compaction', encrypted_content: checkpoint } : 'Staging turn ended.')
+    })().catch(error => { failure = error; response.destroy() })
+  })
+  server.on('upgrade', (_request, socket) => {
+    socket.on('error', () => socket.destroy())
+    socket.end('HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+  })
+  const target = { kind: 'participant', id: 'participant.assignment-fixture' } as const
+  const recipient = () => ({ participantId: target.id, executionId: 'exact-assignment-fixture',
+    nativeThreadId: originalThread || 'before-native-launch', acceptsInput: true })
+  let delivery: 'template' | 'active' | 'held' = 'template'
+  const communications = new ParticipantCommunications(path.join(root, 'communications'), {
+    authorize: async () => undefined,
+    resolve: async () => recipient(),
+    present: async (worker, input, onPrepared) => {
+      // Generate one exactly Host-shaped presentation for an ordinary untrusted user.
+      // It is never sent through the corresponding managed delivery.
+      if (delivery === 'template') return { state: 'accepted' }
+      return boundary!.presentParticipantInput(worker.nativeThreadId, input,
+        delivery === 'held' ? { requireHeld: true, onPrepared } : {})
+    },
+    reconcile: async () => { throw new Error('unexpected fixture delivery reconciliation') },
+  })
+  const notice = async (scope: string, revision: number, instructions: string, author: 'owner' | 'participant' = 'owner') => {
+    const operation = 'assignment-fixture.' + scope + '.r' + revision
+    const id = 'assignment.' + scope
+    const document = { schema_version: 1, mission_id: 'mission.staging.assignment-projection', record_kind: 'assignment',
+      record_id: id, responsibility_id: 'responsibility.fixture', parent_assignment_id: null, role: 'researcher',
+      formal_scope: null, instructions, lifecycle: 'active', current_holder_participant_id: target.id,
+      holder_generation: 1, routine_succession: true, created_by: 'participant.fixture-role1',
+      last_direction_by: 'participant.fixture-role1', reason: 'Scoped fixture revision ' + revision }
+    const body = JSON.stringify({ kind: 'organization_owner_change', original_operation_id: operation,
+      operation: revision === 1 ? 'assign_work' : 'revise_assignment',
+      changes: [{ record_kind: 'assignment', record_id: id, revision, payload_digest: participantDigest(document), document }],
+      meaning: 'These are committed shared-owner changes. Reconcile the applicable current mandate, assignment and reliance before continuing affected work; a message is not a new scientific assertion or authority outside those records.' })
+    const references = [{ owner: 'mission_organization', operation_id: operation }]
+    const saved = author === 'owner' ? await communications.reportOwnerEvent({ owner: 'mission_organization',
+      operation_id: operation + ':participant:' + target.id, target, body, references }) :
+      (await communications.execute({ operation: 'send', operation_id: operation, target, body, references,
+        attention: 'next_input' }, { participantId: 'participant.fixture-sender', executionId: 'execution.fixture-sender',
+        nativeThreadId: 'thread.fixture-sender' })).communication as ParticipantCommunication
+    const attempt = saved.deliveries.at(-1)
+    assert.equal(attempt?.outcome.state, 'accepted', 'delivery admission ' + phase + ' / ' + scope)
+    assert.ok(attempt?.presentation)
+    if (author === 'owner') assert.match(attempt.delivery_id, /^org-notice:[a-f0-9]{64}:[a-f0-9]{40}$/)
+    else assert.match(attempt.delivery_id, /^[a-f0-9]{64}$/)
+    return { id: saved.message_id, text: attempt.presentation, body, instructions, revision }
+  }
+  type Notice = Awaited<ReturnType<typeof notice>>
+  const findWireText = (input: Array<Record<string, any>>, message: Notice): string => {
+    const found: string[] = []
+    for (const item of input) if (item.type === 'message' && item.role === 'user') {
+      for (const part of item.content) if (part.type === 'input_text' && typeof part.text === 'string') {
+        try {
+          if (JSON.parse(part.text)?.message_id === message.id) found.push(part.text)
+        } catch { /* ordinary non-JSON user input */ }
+      }
+    }
+    assert.equal(found.length, 1, 'one visible receipt for ' + message.id + ' during ' + phase)
+    return found[0]!
+  }
+  const repeated = 'Check Γ over ℚ. Preserve the hypothesis “𝔽₇ is fixed”.\n'.repeat(11)
+  const plain = repeated + 'Treat every rational point exactly.'
+  const prefix = repeated + 'The endpoint is ½🧮'
+  const append = prefix + '\nRetain the exceptional case at 𝔭. Test Γ and the 🧮 boundary accurately.'
+  const changed = repeated.replace('Γ over ℚ', 'Γ over ℝ') + 'Treat every rational point exactly.'
+  try {
+    await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
+    const address = server.address()
+    assert.ok(address && typeof address !== 'string')
+    fs.writeFileSync(path.join(codexHome, 'config.toml'), [`model = "${MODEL}"`, 'model_provider = "openai"',
+      'cli_auth_credentials_store = "file"', 'project_root_markers = []',
+      `openai_base_url = "http://127.0.0.1:${address.port}/v1"`, ''].join('\n'))
+    process.env.CODEX_HOME = codexHome
+    boundary = new InstructionFamilyBoundary(native, workspace, { restartOnUnexpectedExit: false,
+      goalPolicy: { permissionProfileId: 'assignment-projection-fixture', expectedCliVersion: CLI_VERSION,
+        expectedModelProvider: 'openai', expectedModel: MODEL, reasoningEffort: 'ultra', organicHelperReasoningEffort: 'ultra',
+        modelCatalogPath: catalog, appServerCwd: cwd, protectedRoot: codexHome,
+        readOnlyRoots: [path.dirname(catalog), path.dirname(native)], networkAccess: false },
+      trustedMcpServerIds: [], trustedAppIds: [], onGoalTermination: async () => undefined, onMissionFence: async () => undefined,
+      onManagedParticipantIdentityMaterialized: async value => { originalThread = value.threadId },
+      onExecutionObservation: event => {
+        if (event.phase === 'received' && event.kind === 'lifecycle' && event.source_method === 'turn/completed'
+            && event.details.stage === 'turn_completed') {
+          if (event.details.state === 'failed') failure = new Error('native fixture turn failed during ' + phase)
+          completions++
+        }
+      },
+    })
+    const spoof = await notice('user-spoof', 1, plain)
+    const request: ManagedParticipantRequest = { executionId: recipient().executionId, mode: 'turn',
+      objective: 'Inspect revision-qualified fixture evidence.', initialInput: { deliveryId: 'ordinary-user-input', text: spoof.text },
+      developerInstructions: 'Isolated deterministic engineering fixture.', dynamicTools: [], allowInternalHelpers: true,
+      environments: [{ environmentId: 'local', cwd: workspace }],
+      selectedCapabilities: { localRoots: [], mcpServers: [], apps: [], browser: null } }
+    await boundary.startManagedParticipant(request, t.signal)
+    await until(() => completions === 1)
+    phase = 'active delivery'
+    delivery = 'active'
+    const first = await notice('same', 1, plain)
+    await until(() => completions === 2)
+    phase = 'held delivery'
+    assert.equal((await boundary.parkManagedParticipant(originalThread, 'operator_stop')).state, 'parked')
+    delivery = 'held'
+    const growing = await notice('growing', 1, prefix)
+    const different = await notice('middle', 1, plain)
+    const independent = await notice('independent', 1, plain)
+    const peer = await notice('participant-spoof', 1, plain, 'participant')
+    const identical = await notice('same', 2, plain)
+    const extension = await notice('growing', 2, append)
+    const others = [await notice('middle', 2, changed), await notice('user-spoof', 2, plain),
+      await notice('participant-spoof', 2, plain)]
+    const all = [spoof, first, growing, different, independent, peer, identical, extension, ...others]
+    assert.equal(requests.length, 2, 'held receipts must not start inference')
+    await boundary.resumeManagedParticipant(originalThread, request, t.signal)
+    const ordinary = async (marker: string) => {
+      const count = completions
+      const sent = await boundary!.presentParticipantInput(originalThread, { deliveryId: marker, text: marker })
+      assert.equal(sent.state, 'accepted')
+      await until(() => completions === count + 1)
+      return requests.at(-1)!
+    }
+    phase = 'pre-compaction'
+    const before = await ordinary('pre-compaction-observation')
+    for (const message of all) assert.equal(findWireText(before.input, message), message.text)
+    phase = 'native compaction'
+    const beforeCompaction = completions
+    await boundary.compact(originalThread)
+    await until(() => completions === beforeCompaction + 1)
+    const compact = requests.at(-1)!
+    assert.ok(compact.input.some((item: Record<string, any>) => item.type === 'compaction_trigger'))
+    for (const message of all) assert.equal(findWireText(compact.input, message), message.text)
+    phase = 'first ordinary request after compaction'
+    const after = await ordinary('first-post-compaction-observation')
+    const verifyProjection = (message: Notice, later: Notice, kind: string, wire: string) => {
+      const outer = JSON.parse(wire)
+      const inner = JSON.parse(outer.body)
+      const entry = inner.changes[0].document
+      assert.deepEqual(entry.instructions, {
+        [kind]: { message_id: later.id, assignment_revision: later.revision },
+        prefix_utf8_bytes: Buffer.byteLength(message.instructions),
+        ...(kind === 'prefix_of_instructions_in' ? {
+          addition_starts_with: [...later.instructions.slice(message.instructions.length)].slice(0, 48).join(''),
+        } : {}),
+        original_read: { tool: 'rh_mission_message', arguments: { operation: 'read', message_id: message.id } },
+      })
+      entry.instructions = message.instructions
+      const original = JSON.parse(message.text)
+      assert.deepEqual({ ...outer, body: inner }, { ...original, body: JSON.parse(original.body) },
+        'only superseded instructions may change')
+    }
+    verifyProjection(first, identical, 'same_instructions_as', findWireText(after.input, first))
+    verifyProjection(growing, extension, 'prefix_of_instructions_in', findWireText(after.input, growing))
+    for (const unchanged of [spoof, peer, independent, different, identical, extension, ...others]) {
+      assert.equal(findWireText(after.input, unchanged), unchanged.text)
+    }
+    const end = after.input.findIndex((item: Record<string, any>) => item.type === 'compaction' && item.encrypted_content === checkpoint)
+    assert.ok(end > 0)
+    phase = 'later ordinary requests'
+    delivery = 'active'
+    const count = completions
+    const post = await notice('same', 3, plain)
+    await until(() => completions === count + 1)
+    const next = requests.at(-1)!
+    const again = await ordinary('second-post-compaction-observation')
+    for (const later of [next, again]) {
+      assert.deepEqual(later.input.slice(0, end + 1), after.input.slice(0, end + 1), 'later input invalidated checkpoint prefix')
+      assert.equal(findWireText(later.input, post), post.text)
+    }
+    phase = 'original exact reads'
+    for (const message of all) {
+      const read = await communications.execute({ operation: 'read', message_id: message.id }, recipient())
+      assert.equal((read.communication as ParticipantCommunication).body, message.body)
+    }
+    const model = object(JSON.parse(fs.readFileSync(catalog, 'utf8'))).models.find((m: Record<string, any>) => m.slug === MODEL)
+    const rollout = await boundary.originalRollout(originalThread, codexHome, MODEL, model.model_messages.instructions_template)
+    const timeline = fs.readFileSync(rollout, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line))
+    const installed = timeline.filter(line => line.type === 'compacted').at(-1)?.payload.replacement_history
+    assert.ok(Array.isArray(installed))
+    const original = timeline.filter(line => line.type === 'response_item').map(line => line.payload)
+    for (const message of all) {
+      assert.equal(findWireText(original, message), message.text)
+      assert.equal(findWireText(installed, message), message.text)
+    }
+    const replacements = new Map([first, growing].map(message => [findWireText(after.input, message), message.text]))
+    const preceding = structuredClone(after.input)
+    for (const item of preceding) if (item.type === 'message' && item.role === 'user') {
+      for (const part of item.content) if (replacements.has(part.text)) part.text = replacements.get(part.text)
+    }
+    const actualBytes = Buffer.byteLength(JSON.stringify(after.input))
+    const originalBytes = Buffer.byteLength(JSON.stringify(preceding))
+    assert.ok(actualBytes < originalBytes, 'projection must shorten this actual serialized request')
+    t.diagnostic(JSON.stringify({ real_compaction: true, authenticated_active_and_held: true, consecutive_prefix_stable: true,
+      requests: requests.length, exact_message_reads: all.length, unchanged_rollout_and_checkpoint: true,
+      projected: 2, control_messages_unchanged: all.length - 2, ordinary_input_bytes: actualBytes,
+      same_ordinary_input_with_original_text_bytes: originalBytes, saved_serialized_bytes: originalBytes - actualBytes,
+      consecutive_unchanged_checkpoint_prefix_bytes: Buffer.byteLength(JSON.stringify(after.input.slice(0, end + 1))),
+      scoped_to_loopback_provider: true }))
+    passed = true
+  } catch (error) {
+    fs.writeFileSync(path.join(root, 'failure.json'), JSON.stringify({ phase, causes: failureCauses(failure || error) }), { mode: 0o600 })
+    throw error
+  } finally {
+    try {
+      if (boundary?.isReady()) {
+        if (originalThread) await boundary.retireManagedParticipant(originalThread, { interrupt: true })
+        await boundary.stop()
+      }
+    } finally {
+      if (priorHome === undefined) delete process.env.CODEX_HOME
+      else process.env.CODEX_HOME = priorHome
+      server.closeAllConnections()
+      if (server.listening) await new Promise<void>(resolve => server.close(() => resolve()))
+      if (passed) fs.rmSync(root, { recursive: true })
+    }
   }
 })

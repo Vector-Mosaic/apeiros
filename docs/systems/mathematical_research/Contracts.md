@@ -124,6 +124,16 @@ or asserting that an issue was understood. The `workspace_binding` read is
 private Host-only and supplies the actual Store root identity for operational
 recovery; no agent supplies or derives it from a path string.
 
+For correspondence addressed to Role1, the Host can retain the sending
+formal reviewer's or admitter's assignment revision, frozen Candidate, applicable
+Admission Case and the holder of Role1 at that moment. On succession a Host-only
+read can show the same participant and execution's later triage finding for that
+Candidate, or its Review or Decision for the exact intermediate or complete Case. The supplement names its
+disposition and objections and links to the exact scientific record. An
+older message can use its original Host timestamp and authenticated historical
+assignment when those suffice to identify the same facts. The original
+message remains visible in full and retains its own attention status.
+
 An authorized operator can send a research question and its supporting material
 to the Mission's continuing Role1 responsibility through the private Host
 control interface. The Host attributes the message to the operator and resolves

@@ -70,10 +70,19 @@ index 3de3510d32e5a18b1c160b22b52755e5104ad71e..cad758620ef856d5cb21d608b5479376
              "prepare" if locator.is_none() && cursor.is_none() => {
                  self.session.prepare_managed_input(execution_id, custody_id, delivery_id, text, input_kind).await
 diff --git a/codex-rs/core/src/context_manager/history.rs b/codex-rs/core/src/context_manager/history.rs
-index e6e8a0e27a52c4e288fab35725607afcd4ea4318..6864322e65b6aa8d30de9196f866376e4efb5429 100644
+index e6e8a0e27a52c4e288fab35725607afcd4ea4318..662a59a7b7f93c7ab574b10f92f93594a75b7d86 100644
 --- a/codex-rs/core/src/context_manager/history.rs
 +++ b/codex-rs/core/src/context_manager/history.rs
-@@ -58,6 +58,7 @@ use codex_protocol::models::AgentMessageInputContent;
+@@ -13,6 +13,8 @@
+ 
+ #[path = "history_rejected_audio.rs"]
+ pub(crate) mod rejected_audio;
++#[path = "history_organization_notices.rs"]
++mod organization_notices;
+ #[path = "history_user_authorization.rs"]
+ mod user_authorization;
+ 
+@@ -58,6 +60,7 @@ use codex_protocol::models::AgentMessageInputContent;
  use codex_protocol::models::AudioReference;
  use codex_protocol::models::BaseInstructions;
  use codex_protocol::models::ContentItem;
@@ -81,7 +90,7 @@ index e6e8a0e27a52c4e288fab35725607afcd4ea4318..6864322e65b6aa8d30de9196f866376e
  use codex_protocol::models::FunctionCallOutputBody;
  use codex_protocol::models::FunctionCallOutputContentItem;
  use codex_protocol::models::ImageDetail;
-@@ -100,6 +101,96 @@ fn next_guardian_review_context_revision() -> u64 {
+@@ -100,6 +103,96 @@ fn next_guardian_review_context_revision() -> u64 {
      GUARDIAN_REVIEW_CONTEXT_REVISION.fetch_add(/*val*/ 1, Ordering::Relaxed)
  }
  
@@ -178,7 +187,7 @@ index e6e8a0e27a52c4e288fab35725607afcd4ea4318..6864322e65b6aa8d30de9196f866376e
  /// Transcript of thread history
  #[derive(Clone)]
  pub(crate) struct ContextManager {
-@@ -713,9 +804,9 @@ impl ContextManager {
+@@ -713,9 +806,10 @@ impl ContextManager {
          input_modalities: &[InputModality],
          image_store: &dyn AttachmentStore,
      ) -> Vec<ResponseItem> {
@@ -187,6 +196,7 @@ index e6e8a0e27a52c4e288fab35725607afcd4ea4318..6864322e65b6aa8d30de9196f866376e
 -            .into_iter()
 +        let mut items = self.for_prompt_annotated(input_modalities, image_store).await;
 +        project_managed_developer_configuration(&mut items);
++        organization_notices::project_settled_prefix(&mut items);
 +        items.into_iter()
              .map(ResponseItemEnvelope::into_item)
              .collect()
@@ -1281,7 +1291,7 @@ index 0d2fed11db745623319b9bf5edc0faab3170ce6c..4ee57f657e9f6836780d8fb6639afcac
          &self,
          mut envelope: ResponseItemEnvelope,
 diff --git a/codex-rs/core/src/session/mod.rs b/codex-rs/core/src/session/mod.rs
-index 27c1f063d7e724fdd34fabd0a233052638f42060..eebc8c55d4ec9133acb67c429853255afa902e49 100644
+index 27c1f063d7e724fdd34fabd0a233052638f42060..53013ae828adacfb0b3aa59e99e3e63afb2965db 100644
 --- a/codex-rs/core/src/session/mod.rs
 +++ b/codex-rs/core/src/session/mod.rs
 @@ -4129,6 +4129,16 @@ impl Session {
@@ -1301,6 +1311,34 @@ index 27c1f063d7e724fdd34fabd0a233052638f42060..eebc8c55d4ec9133acb67c429853255a
          let ResponseItem::Message { id: Some(expected_id), role: expected_role,
              content: expected_content, phase: expected_phase, .. } = &envelope.item else {
              return Err("managed input has no original message identity".to_string());
+@@ -6056,16 +6066,23 @@ impl Session {
+                 codex_history::HEARTBEAT_CONTENT_KIND.to_owned(),
+             )]);
+         }
++        // A participant controls message text, never the app-server's correlation ID.
++        let organization_notice_delivery = client_id.as_ref()
++            .filter(|id| id.starts_with("org-notice:"))
++            .cloned();
++        let response_metadata = (metadata.acceptance_order.is_some() || organization_notice_delivery.is_some())
++            .then(|| CodexHarnessMetadata {
++                user_input_order: metadata.acceptance_order,
++                organization_notice_delivery,
++                ..Default::default()
++            });
+         let (prepared_items, image_preparations) = self
+             .prepare_annotated_conversation_items_for_history(
+                 turn_context,
+                 model_info,
+                 vec![ResponseItemEnvelope {
+                     item: response_item,
+-                    metadata: metadata.acceptance_order.map(|order| CodexHarnessMetadata {
+-                        user_input_order: Some(order),
+-                        ..Default::default()
+-                    }),
++                    metadata: response_metadata,
+                 }],
+             )
+             .await;
 diff --git a/codex-rs/core/src/session/turn.rs b/codex-rs/core/src/session/turn.rs
 index 610b4d0c7775b5dab226b71f8957110138482abd..7cf0c2d9df698145b59921fb9473c30eb095182b 100644
 --- a/codex-rs/core/src/session/turn.rs
@@ -1534,13 +1572,18 @@ index 98e5091514efddff1c7286797c92d7ac62bfa021..2395e0fe6149f4b41e4035c1c5e5c9a4
          let standalone;
          let reservation = if let Some(state) = &call_state {
 diff --git a/codex-rs/history/src/lib.rs b/codex-rs/history/src/lib.rs
-index 28ad371cde7737e9b5a924d4b2da4dfdde9e10e9..614238a10b3b31010aba8a626b5b47529b6912e2 100644
+index 28ad371cde7737e9b5a924d4b2da4dfdde9e10e9..7ca413ef4b8a289a37b470bea0817fefe83c1d2d 100644
 --- a/codex-rs/history/src/lib.rs
 +++ b/codex-rs/history/src/lib.rs
-@@ -158,6 +158,23 @@ pub struct CodexHarnessMetadata {
+@@ -158,6 +158,28 @@ pub struct CodexHarnessMetadata {
      /// Sender context captured by the host when this task message was accepted.
      #[serde(default, skip_serializing_if = "Option::is_none")]
      pub sender_user_messages: Option<Box<SenderUserMessages>>,
++
++    /// Host-supplied correlation ID for an organization notice delivered to an active turn.
++    /// Ordinary messages have none. Held notices use their existing managed_input locator.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub organization_notice_delivery: Option<String>,
 +
 +    /// Original owner attribution for an input recorded while a managed participant is held.
 +    /// Persisted beside the response item, never sent as Responses API metadata.
@@ -1934,3 +1977,199 @@ index ac0089b1661d70506c8393d0728e81df924dd073..dfea05b219a0137aea00d0be2117a0b8
      /// Flushes pending items and closes the live thread writer.
      /// Stores with opt-in disposable preparations may discard an unactivated preparation.
      fn shutdown_thread(&self, thread_id: ThreadId) -> ThreadStoreFuture<'_, ()>;
+diff --git a/codex-rs/core/src/context_manager/history_organization_notices.rs b/codex-rs/core/src/context_manager/history_organization_notices.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..bf370702c7a32abc750984ec5c0f9a216238ce7e
+--- /dev/null
++++ b/codex-rs/core/src/context_manager/history_organization_notices.rs
+@@ -0,0 +1,190 @@
++//! Show an earlier assignment's exact relationship to a later complete assignment already in
++//! the same compacted prefix. Raw receipts, role/assignment policy and the checkpoint stay exact.
++use codex_history::ResponseItemEnvelope;
++use codex_protocol::models::{ContentItem, ResponseItem};
++use serde_json::{Value, json};
++use sha1::{Digest, Sha1};
++use std::collections::{HashMap, HashSet};
++
++struct Notice {
++    index: usize,
++    envelope: Value,
++    body: Value,
++}
++
++#[derive(Hash, PartialEq, Eq)]
++struct Assignment {
++    mission: String,
++    record: String,
++    recipient: String,
++}
++
++struct VisibleText {
++    revision: u64,
++    instructions: String,
++    previous_revision: u64,
++    previous_length: usize,
++    message_id: String,
++}
++
++fn lower_hex(text: &str, n: usize) -> bool {
++    text.len() == n
++        && text
++            .bytes()
++            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
++}
++
++// Only Host-originated delivery IDs reach this path. User/participant JSON with the same body
++// has no such correlation. A clipped or malformed tagged receipt cannot serve as a source.
++fn original_notice(item: &ResponseItemEnvelope, index: usize) -> Result<Option<Notice>, ()> {
++    let Some(meta) = &item.metadata else {
++        return Ok(None);
++    };
++    let Some(tag) = meta
++        .organization_notice_delivery
++        .as_deref()
++        .or_else(|| meta.managed_input.as_ref().map(|m| m.delivery_id.as_str()))
++        .and_then(|v| v.strip_prefix("org-notice:"))
++    else {
++        return Ok(None);
++    };
++    let (delivery, fingerprint) = tag.split_once(':').ok_or(())?;
++    let ResponseItem::Message { role, content, .. } = &item.item else {
++        return Err(());
++    };
++    let [ContentItem::InputText { text }] = content.as_slice() else {
++        return Err(());
++    };
++    if role != "user"
++        || !lower_hex(delivery, 64)
++        || !lower_hex(fingerprint, 40)
++        || fingerprint != format!("{:x}", Sha1::digest(text.as_bytes()))
++    {
++        return Err(());
++    }
++    let envelope: Value = serde_json::from_str(text).map_err(|_| ())?;
++    if envelope["kind"] != "participant_communication"
++        || envelope["author"]["owner"] != "mission_organization"
++        || envelope["target"]["kind"] != "participant"
++        || !envelope["message_id"]
++            .as_str()
++            .is_some_and(|v| lower_hex(v, 64))
++    {
++        return Err(());
++    }
++    let body: Value = serde_json::from_str(envelope["body"].as_str().ok_or(())?).map_err(|_| ())?;
++    if body["kind"] != "organization_owner_change" || !body["changes"].is_array() {
++        return Err(());
++    }
++    Ok(Some(Notice {
++        index,
++        envelope,
++        body,
++    }))
++}
++
++fn project(items: &[ResponseItemEnvelope]) -> Result<Vec<(usize, String)>, ()> {
++    let mut changes = Vec::new();
++    let mut latest: HashMap<Assignment, VisibleText> = HashMap::new();
++    let mut barrier = HashSet::new();
++    for (index, item) in items.iter().enumerate().rev() {
++        let Some(mut notice) = original_notice(item, index)? else {
++            continue;
++        };
++        let message = notice.envelope["message_id"].as_str().ok_or(())?;
++        let recipient = notice.envelope["target"]["id"].as_str().ok_or(())?;
++        let mut changed = false;
++        for row in notice.body["changes"].as_array_mut().ok_or(())? {
++            if row["record_kind"] != "assignment" {
++                continue;
++            }
++            let record = row["record_id"].as_str().ok_or(())?;
++            let revision = row["revision"].as_u64().filter(|r| *r > 0).ok_or(())?;
++            let doc = row["document"].as_object().ok_or(())?;
++            let id = doc.get("record_id").and_then(Value::as_str).ok_or(())?;
++            let mission = doc.get("mission_id").and_then(Value::as_str).ok_or(())?;
++            let instructions = doc.get("instructions").and_then(Value::as_str).ok_or(())?;
++            if record != id || mission.is_empty() || instructions.is_empty() {
++                return Err(());
++            }
++            let key = Assignment {
++                mission: mission.to_owned(),
++                record: record.to_owned(),
++                recipient: recipient.to_owned(),
++            };
++            if barrier.contains(&key) {
++                continue;
++            }
++            let Some(later) = latest.get_mut(&key) else {
++                latest.insert(
++                    key,
++                    VisibleText {
++                        revision,
++                        previous_revision: revision,
++                        previous_length: instructions.len(),
++                        instructions: instructions.to_owned(),
++                        message_id: message.to_owned(),
++                    },
++                );
++                continue;
++            };
++            if revision >= later.previous_revision
++                || instructions.len() > later.previous_length
++                || !later.instructions.starts_with(instructions)
++            {
++                // A history that changed meaning or arrived out of revision order stays complete
++                // at and before this point. The original scientific record determines its scope.
++                barrier.insert(key);
++                continue;
++            }
++            later.previous_revision = revision;
++            later.previous_length = instructions.len();
++            let relationship = if instructions == later.instructions {
++                "same_instructions_as"
++            } else {
++                "prefix_of_instructions_in"
++            };
++            let mut link = json!({
++                (relationship): { "assignment_revision": later.revision, "message_id": later.message_id },
++                "prefix_utf8_bytes": instructions.len(),
++                "original_read": { "tool": "rh_mission_message",
++                    "arguments": { "operation": "read", "message_id": message } },
++            });
++            let addition = &later.instructions[instructions.len()..];
++            if !addition.is_empty() {
++                link["addition_starts_with"] = Value::String(addition.chars().take(48).collect());
++            }
++            // Never turn a short instruction into a longer reference.
++            if link.to_string().len() < serde_json::to_string(instructions).map_err(|_| ())?.len() {
++                row["document"]["instructions"] = link;
++                changed = true;
++            }
++        }
++        if changed {
++            notice.envelope["body"] = Value::String(notice.body.to_string());
++            changes.push((notice.index, notice.envelope.to_string()));
++        }
++    }
++    Ok(changes)
++}
++
++pub(super) fn project_settled_prefix(items: &mut [ResponseItemEnvelope]) {
++    let Some(cut) = items
++        .iter()
++        .rposition(|item| matches!(item.item, ResponseItem::Compaction { .. }))
++    else {
++        return;
++    };
++    // Inputs after the actual checkpoint only qualify at a subsequent compaction. An ordinary new
++    // notice must not rewrite a previously sampled prefix or change a pre-compaction first reading.
++    let Ok(changes) = project(&items[..cut]) else {
++        return;
++    };
++    for (index, projected) in changes {
++        if let ResponseItem::Message { content, .. } = &mut items[index].item
++            && let [ContentItem::InputText { text }] = content.as_mut_slice()
++        {
++            *text = projected;
++        }
++    }
++}

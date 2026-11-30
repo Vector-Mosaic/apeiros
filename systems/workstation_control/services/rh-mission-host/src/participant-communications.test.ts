@@ -643,6 +643,22 @@ test('exact owner event re-entry attempts only known not-submitted input and pre
   assert.equal(f.calls.length, 2)
 })
 
+test('an organization notice retries its exact native rendering after a handling note', async t => {
+  const f = await fixture(t)
+  const event = { owner: 'mission_organization', operation_id: 'original-assignment-change',
+    target: { kind: 'participant' as const, id: 'worker' }, body: 'A frozen organization notice.' }
+  f.setOutcome({ state: 'unavailable', reason: 'not_submitted' })
+  const first = await f.instance.reportOwnerEvent(event)
+  f.setOutcome({ state: 'accepted' })
+  const note = await f.instance.execute({ operation: 'attention_note', message_id: first.message_id,
+    text: 'The original event should still reach this worker.', carry_forward: true }, caller)
+  assert.equal((note.communication as ParticipantCommunication).attention_notes.length, 1)
+  assert.match(f.calls[0]!.deliveryId, /^org-notice:[a-f0-9]{64}:[a-f0-9]{40}$/)
+  assert.equal(f.calls.length, 2)
+  assert.equal(f.calls[1]!.deliveryId, f.calls[0]!.deliveryId)
+  assert.equal(f.calls[1]!.text, f.calls[0]!.text)
+})
+
 function preparationRecovery(): ParticipantRecoveryReference {
   return { operationId: 'stopped-preparation-recovery', requestDigest: participantDigest({ original: 'negative prepare response' }),
     evidence: { handle: 'retained-negative-prepare', operationId: 'retained-preparation-evidence',
@@ -927,3 +943,124 @@ for (const recoveryPath of ['execution reconciliation', 'owner event re-entry'] 
     assert.equal(final.deliveries[1]!.outcome.state, 'accepted')
   })
 }
+
+test('Role1 succession presents the original message and the exact sender’s later formal objection once', async t => {
+  const f = await fixture(t)
+  const sender = { participant_id: caller.participantId, execution_id: caller.executionId, native_thread_id: caller.nativeThreadId }
+  const actorScope = { mission_id: 'mission', sender, role: 'admission_reviewer', assignment_id: 'assignment.fixed-height',
+    assignment_revision: 2, addressed_holder_id: beforeOpportunity.participantId,
+    case_ref: { evidence_id: 'case.fixed-height', revision: 1, payload_sha256: '1'.repeat(64) },
+    candidate_ref: { mission_id: 'mission', candidate_id: 'height', revision: 3, digest_sha256: '2'.repeat(64) },
+    project_commit: 90 }
+  const formalResult = { kind: 'review', disposition: 'material_objection', record_handle: 'evidence:review.fixed-height@1',
+    assignment_id: actorScope.assignment_id, assignment_revision: 2, case_handle: 'evidence:case.fixed-height@1',
+    candidate_handle: 'candidate:height@3', objections: ['The bound fails for the fourth term.'], project_commit: 92,
+    addressed_holder_id: beforeOpportunity.participantId, subsequent_records: [] }
+  const sentAt = '2026-11-20T19:52:49.780Z'
+  const original = 'Please check my access. The fourth term may invalidate the bound.'
+  let ownerReads = 0
+  f.owners.authorize = async (_caller, destination, effect, withScope) => {
+    if (effect === 'communicate') assert.equal(withScope, destination.id === target.id)
+    return { formal_correspondence: actorScope }
+  }
+  f.owners.formalOutcomes = { role1ResponsibilityId: target.id, read: async query => {
+    assert.deepEqual(query, { sender, sent_at: sentAt, scope: actorScope })
+    ownerReads++
+    return formalResult
+  } }
+  const send = { operation: 'send', operation_id: 'original-access', target, body: original, attention: 'next_input' }
+  const initial = new ParticipantCommunications(f.directory, f.owners, () => sentAt)
+  const result = await initial.execute(send, caller)
+  const message = result.communication as ParticipantCommunication
+  assert.equal(Object.hasOwn(message, 'formal_correspondence'), false)
+  const custody = JSON.parse(await fs.readFile(path.join(f.directory, `communication.${message.message_id}.json`), 'utf8'))
+  assert.deepEqual(custody.formal_correspondence, actorScope)
+  assert.equal(JSON.parse(f.calls[0]!.text).subsequent_formal_outcome, undefined)
+  assert.equal(ownerReads, 0)
+  // A new execution of the same Role1 has no successor-specific annotation.
+  f.setCurrent({ ...beforeOpportunity, executionId: 'reopened', nativeThreadId: 'reopened-thread', acceptsInput: true })
+  await initial.onResponsibilityChanged(target.id)
+  assert.equal(ownerReads, 0)
+  f.setCurrent({ ...successorOpportunity, nativeThreadId: 'successor-thread', acceptsInput: true })
+  f.setOutcome({ state: 'unavailable', reason: 'native_input_temporarily_unavailable' })
+  const handoff = new ParticipantCommunications(f.directory, f.owners)
+  await handoff.onResponsibilityChanged(target.id)
+  const handoffText = f.calls.at(-1)!.text
+  const delivered = JSON.parse(handoffText)
+  assert.equal(delivered.body, original)
+  assert.deepEqual(delivered.prior_attention, [])
+  assert.deepEqual(delivered.references, [])
+  assert.deepEqual(delivered.subsequent_formal_outcome, { ...formalResult, meaning: delivered.subsequent_formal_outcome.meaning })
+  assert.equal(ownerReads, 1)
+  // A changed later result cannot silently rewrite the same native delivery ID.
+  f.owners.formalOutcomes.read = async () => assert.fail('retry must reuse the durable original presentation')
+  f.setOutcome({ state: 'accepted' })
+  const restarted = new ParticipantCommunications(f.directory, f.owners)
+  await restarted.onParticipantInputOpportunity(successorOpportunity)
+  assert.equal(f.calls.at(-1)!.text, handoffText)
+  assert.equal(f.calls.at(-1)!.deliveryId, f.calls.at(-2)!.deliveryId)
+  const read = (await restarted.execute({ operation: 'read', message_id: message.message_id }, caller)).communication as ParticipantCommunication
+  assert.equal(read.body_digest, message.body_digest)
+  assert.deepEqual(read.attention_notes, [])
+})
+
+test('a legacy formal message remains fully visible when the sender’s historical scope is unknown or the owner is unavailable', async t => {
+  for (const historical of ['exact', 'ambiguous', 'unavailable'] as const) {
+    const f = await fixture(t)
+    const sentAt = '2026-11-20T19:52:49.780Z'
+    const original = 'Please check my personal grant so I can read the exact case.'
+    // The old Host stored no formal scope and the sender offered no structured references.
+    const originalHost = new ParticipantCommunications(f.directory, f.owners, () => sentAt)
+    await originalHost.execute({ operation: 'send', operation_id: 'legacy-message', target, body: original, attention: 'next_input' }, caller)
+    let lookups = 0
+    f.owners.formalOutcomes = { role1ResponsibilityId: target.id, read: async query => {
+      lookups++
+      assert.deepEqual(query, { sender: { participant_id: caller.participantId, execution_id: caller.executionId,
+        native_thread_id: caller.nativeThreadId }, sent_at: sentAt })
+      if (historical === 'unavailable') throw new Error('historical scope unavailable')
+      if (historical === 'ambiguous') return null
+      return { kind: 'decision', disposition: 'reject', record_handle: 'evidence:decision.fixed-height@1',
+        case_handle: 'evidence:case.fixed-height@1', candidate_handle: 'candidate:height@3',
+        objections: ['A different curve occurs in the second argument.'], project_commit: 93,
+        addressed_holder_id: beforeOpportunity.participantId, subsequent_records: [] }
+    } }
+    const successor = new ParticipantCommunications(f.directory, f.owners)
+    f.setCurrent({ ...successorOpportunity, nativeThreadId: 'successor-thread', acceptsInput: true })
+    await successor.onResponsibilityChanged(target.id)
+    assert.equal(lookups, 1)
+    assert.equal(f.calls.length, 2)
+    const delivered = JSON.parse(f.calls[1]!.text)
+    assert.equal(delivered.body, original)
+    assert.deepEqual(delivered.references, [])
+    assert.equal(delivered.subsequent_formal_outcome?.record_handle,
+      historical === 'exact' ? 'evidence:decision.fixed-height@1' : undefined)
+  }
+})
+
+test('a pending A1 reviewer message at first delivery to the new Role1 carries Candidate-scoped triage and its defects', async t => {
+  const f = await fixture(t)
+  const owner = beforeOpportunity.participantId
+  f.setCurrent({ ...beforeOpportunity, nativeThreadId: 'before-thread', acceptsInput: false })
+  const frozen = { mission_id: 'mission', candidate_id: 'candidate.complete-bsd', revision: 7, digest_sha256: 'f'.repeat(64) }
+  f.owners.authorize = async () => ({ formal_correspondence: { mission_id: 'mission',
+    role: 'candidate_a1_reviewer', addressed_holder_id: owner, assignment_id: 'assignment.a1', assignment_revision: 1,
+    case_ref: null, candidate_ref: frozen, project_commit: 72 } })
+  f.owners.formalOutcomes = { role1ResponsibilityId: target.id, read: async query => {
+    assert.deepEqual(query.scope?.candidate_ref, frozen)
+    return { kind: 'triage', disposition: 'invalidated', record_handle: 'evidence:triage.target@1', case_handle: null,
+      candidate_handle: 'candidate:candidate.complete-bsd@7', objections: ['The sign assumption fails at zero.'],
+      assignment_id: 'assignment.a1', assignment_revision: 1, project_commit: 74, addressed_holder_id: owner,
+      subsequent_records: [] }
+  } }
+  await f.instance.execute({ operation: 'send', operation_id: 'before-access', target,
+    body: 'Please check my access. The sign at zero needs independent attention.', attention: 'next_input' }, caller)
+  assert.equal(f.calls.length, 0)
+  f.setCurrent({ ...successorOpportunity, nativeThreadId: 'successor-thread', acceptsInput: true })
+  await new ParticipantCommunications(f.directory, f.owners).onParticipantInputOpportunity(successorOpportunity)
+  const handoff = JSON.parse(f.calls[0]!.text)
+  assert.equal(handoff.subsequent_formal_outcome.kind, 'triage')
+  assert.equal(handoff.subsequent_formal_outcome.case_handle, null)
+  assert.deepEqual(handoff.subsequent_formal_outcome.objections, ['The sign assumption fails at zero.'])
+  assert.equal(handoff.subsequent_formal_outcome.candidate_handle, 'candidate:candidate.complete-bsd@7')
+  assert.deepEqual(handoff.prior_attention, [])
+})
