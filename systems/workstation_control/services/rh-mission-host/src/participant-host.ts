@@ -22,7 +22,7 @@ import { MissionBridgeError } from './mission-bridge.js'
 import { commissionReviewGuide, commissionReviewOperation, ParticipantReviewCommission } from './participant-review-commission.js'
 import { exactOwnerRetrievalHandle, intermediateCaseKindRefusal, intermediateSecondJudgmentUnneeded, missionLaunchContract, modelMissionCall, modelMissionUsage, participantFormalGrantRefusal, participantRequestCorrection, participantResearchReadCorrection, participantShapeRejectedBeforeDispatch, requireMissionHostSnapshot } from './mission-host.js'
 import { openingMissionHandle, planOpeningDelivery } from './opening-delivery.js'
-import { ParticipantSendRequestError, participantMessageId, type ParticipantCommunications, type ParticipantInputOpportunity } from './participant-communications.js'
+import { ParticipantSendRequestError, participantDigest, participantMessageId, type ParticipantCommunications, type ParticipantInputOpportunity } from './participant-communications.js'
 import { ParticipantAdmissionDeniedError } from './participant-control.js'
 import { CalculationReadFieldError, calculationReadFieldError, type CalculationRecord } from './participant-calculations.js'
 import { readLostCalculationProof } from './participant-stopped-calculation.js'
@@ -253,8 +253,10 @@ function retainedAdmissionDenial(original: ParticipantOperationState): boolean {
 
 function originalEffectRecovery(tool: string, request: JsonObject, binding: ParticipantBinding, originalId: string): JsonObject {
   if (tool === 'rh_mission_message' && request.operation === 'send' && typeof request.operation_id === 'string') {
-    return { owner_read: { tool: 'rh_mission_message', arguments: { operation: 'read', message_id: participantMessageId(binding, request.operation_id) } },
-      meaning: 'Read the original correspondence and compare its contents and delivery state. If a send is still warranted, replay the same message operation_id, target and content; the communication owner deduplicates exact replays.' }
+    const personal = (request.target as JsonObject | null)?.kind === 'participant'
+    return { owner_read: { tool: 'rh_mission_message', arguments: { operation: 'read', message_id: participantMessageId(binding, request.operation_id),
+      ...(personal ? { receipt_only: true } : {}) } },
+      meaning: 'Read the original message receipt to establish storage and delivery. An exact retry uses the same message operation_id, target and content. Sending to a different addressee is a separate decision and requires a new operation_id.' }
   }
   return { owner_read: originalOperationRead(originalId),
     meaning: 'Recover the exact original owner operation before repeating an effect. This response is not proof of noncommit.' }
@@ -1201,7 +1203,7 @@ export class ParticipantMissionHost {
       { type: 'function', name: 'rh_mission_research_read', description: `Shared scientific discovery and exact-source reading. Begin with mode=usage. ${scientificProject(this.config.projectId).proofGuidance} discover defaults to indexed text; discover_batch groups text/literal queries without embeddings. Vector matching is explicitly optional. In Code Mode the ordinary reader assembles this one result before you select fields. Use tools.rh_mission_research_read.firstPage(request) for explicit byte paging. When showing a hit's title, keep hit.complete_record_read ?? hit.read and pass that selection to mode=retrieve for its source. Read full source context before reliance. Reads do not confer scientific writing or directing authority.`, inputSchema: this.config.researchReadRequestSchema },
       PAGE_TOOL, { ...PAGE_TOOL, name: 'rh_mission_research_read_page' },
       { type: 'function', name: 'rh_mission_inspect', description: 'Inspect authorized responsibilities, participants, expressed activity and exact retained content. Begin with mode=usage. Projections and messages are evidence with stated coverage; absence is not a conclusion about hidden reasoning or unseen work.', inputSchema: { type: 'object', additionalProperties: true } },
-      { type: 'function', name: 'rh_mission_message', description: 'Communicate with an exact participant or the current holder of a continuing responsibility. Begin with operation=usage. The mode selector also works. A queued or accepted delivery is not proof of comprehension or resolution; direction is a separate owner operation.', inputSchema: { type: 'object', additionalProperties: true } },
+      { type: 'function', name: 'rh_mission_message', description: 'Communicate with an exact participant or a continuing responsibility. Begin with operation=usage; mode also works. For a personal send, display delivery_receipt (state and any alternative.target). A message ID alone confirms storage. Only the sender chooses a new addressee. Delivery does not establish comprehension or resolution.', inputSchema: { type: 'object', additionalProperties: true } },
       ...(this.toolOwners?.formalTools(role) ?? []),
     ]
     if (closeout) tools = tools.filter(tool => ['rh_mission', 'rh_mission_page', 'rh_mission_research_read', 'rh_mission_research_read_page'].includes(tool.name)).concat({
@@ -1932,6 +1934,29 @@ export class ParticipantMissionHost {
     let output: JsonObject
     let launchDirective: DynamicToolCallResult['nativeCalculationLaunch']
     let admittedRequestDigest: string | null = null
+    // Creation and revision use the same named-Evidence operation. The private
+    // arguments and native authorship stay in the original participant receipt.
+    const evidenceId = call.tool === 'rh_mission' && argumentsObject.operation === 'interpret_material'
+      && argumentsObject.input && typeof argumentsObject.input === 'object' && !Array.isArray(argumentsObject.input)
+      ? (argumentsObject.input as JsonObject).evidence_id : null
+    const queueQuotaEvidence = async (): Promise<string> => {
+      if (typeof evidenceId !== 'string' || !evidenceId.startsWith('evidence:') || !evidenceId.slice(9).trim()) {
+        throw new Error('participant_quota_evidence_identity_unavailable')
+      }
+      try {
+        await this.requireTools().queueStoppedScientificCall({ recipient, operationId: originalId,
+          body: 'Your Evidence filing was refused before dispatch during a usage pause. Read your original request and compare it with the current record before deciding whether to submit again.',
+          references: [originalOperationRead(originalId)], ...(helper ? {
+            quotaHelperEvidence: { evidenceId, submissionDigest: participantDigest(argumentsObject), rootThreadId: binding.nativeThreadId },
+          } : {}) })
+        return 'queued'
+      } catch {
+        createLogger('rh_mission_host').error('rh_mission.stopped_submission_notice_unconfirmed', {
+          mission_id: this.config.missionId, execution_id: executionId, operation_id: originalId,
+        })
+        return 'unconfirmed'
+      }
+    }
     let responseRecorded = false
     let ownerDispatchStarted = false
     try {
@@ -1952,6 +1977,10 @@ export class ParticipantMissionHost {
           catch { this.a1Archive.issue(originalId, 'private_archive_registration_failed') }
         }
         if (original.state === 'completed') {
+          if (original.success === false && original.response?.quota_evidence_notice === 'unconfirmed') {
+            const declined = original.response.error as JsonObject | undefined
+            if (declined?.code === 'participant_execution_paused' && declined.outcome === 'not_executed') await queueQuotaEvidence()
+          }
           if (preflight) preflight.retained = preflight.error instanceof CalculationReadFieldError
             ? original.success === false && original.response?.status === 'read_failed' && (original.response.error as JsonObject | undefined)?.code === preflight.error.code
             : retainedAdmissionDenial(original)
@@ -2213,6 +2242,13 @@ export class ParticipantMissionHost {
           response.correction = readCorrection
           response.meaning = 'Core rejected the request shape. Use the correction to revise this read.'
         }
+      }
+      if (response.status === 'rejected' && admittedRequestDigest !== null && !responseRecorded && !ownerDispatchStarted
+          && error instanceof ParticipantAdmissionDeniedError && error.code === 'participant_execution_paused' && error.quotaOnly
+          && typeof evidenceId === 'string' && evidenceId.startsWith('evidence:') && evidenceId.slice(9).trim()) {
+        // Store the deferred notification before publishing the completed refusal.
+        // The original arguments are already durable even if the final receipt write fails.
+        response.quota_evidence_notice = await queueQuotaEvidence()
       }
       if (admittedRequestDigest !== null && !responseRecorded) {
         try { await this.operations.complete(originalId, binding, originalRequest, response, false); responseRecorded = true }

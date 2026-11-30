@@ -84,6 +84,8 @@ if (filed.status !== "completed" || saved?.record_id !== candidate.candidate_id 
 
 Use the examples independently. For a running cell, collect its result with `functions.wait`. For an uncertain effect, use the receipt's original-operation or message read before retrying. A confirmed first save stands if the next filing or send fails. Resume at that second action using the confirmed revision. For a message retry, keep the same operation ID, recipient, body, attention and references. Filing a complete-target Candidate already opens A1 and sends its identity to Role1. An additional message can carry scientific context the recipient still needs.
 
+For a send to a named participant, show the returned `delivery_receipt` in your tool output. Its state distinguishes delivered input from a held, stopped, retired, or uncertain route. If it offers an `alternative.target`, decide whether the message belongs there and use a new operation ID for that new addressee.
+
 ## Compose by interfaces, not resemblance
 
 For the BSD rank conjecture, consider a descent that proves algebraic rank

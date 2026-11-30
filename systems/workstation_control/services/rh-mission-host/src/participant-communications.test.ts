@@ -21,6 +21,7 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'rh-participant-messages-'))
   t.after(() => fs.rm(directory, { recursive: true, force: true }))
   let current: ParticipantDeliveryTarget = { participantId: 'role1-before', executionId: 'before-execution', nativeThreadId: 'before-thread', acceptsInput: true }
+  const personal = new Map<string, ParticipantDeliveryTarget>()
   let outcome: ParticipantInputOutcome = { state: 'accepted', nativeTurnId: 'turn' }
   let reconciliation: ParticipantInputOutcome = { state: 'uncertain', reason: 'original_input_unavailable' }
   const calls: Array<{ recipient: ParticipantDeliveryTarget; deliveryId: string; text: string; requireHeld?: true; activeHelperTurn?: ParticipantActiveHelperTurn }> = []
@@ -29,15 +30,139 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
   const owners: ParticipantCommunicationOwners = {
     authorize: async () => { if (denied) throw new Error('caller_not_authorized') },
     resolve: async (destination) => destination.kind === 'participant'
-      ? { participantId: destination.id, executionId: 'exact-author-execution', nativeThreadId: 'exact-author-thread', acceptsInput: true }
+      ? personal.get(destination.id) ?? { participantId: destination.id, executionId: 'exact-author-execution', nativeThreadId: 'exact-author-thread', acceptsInput: true }
       : current,
     present: async (recipient, input) => { calls.push({ recipient: { ...recipient }, ...input }); return outcome },
     reconcile: async () => { reconciles++; return reconciliation },
   }
   return { directory, owners, calls, instance: new ParticipantCommunications(directory, owners),
+    setPersonal: (value: ParticipantDeliveryTarget) => { personal.set(value.participantId, value) },
     setCurrent: (value: ParticipantDeliveryTarget) => { current = value }, setOutcome: (value: ParticipantInputOutcome) => { outcome = value },
     setReconcile: (value: ParticipantInputOutcome) => { reconciliation = value }, deny: () => { denied = true }, reconciles: () => reconciles }
 }
+
+test('personal message receipt reports retirement, verifies the original sender and never redirects a replay', async t => {
+  const f = await fixture(t)
+  const former = { kind: 'participant', id: 'former' } as const
+  const alternate = { basis: 'current_assignment_holder', holder_participant_id: 'successor',
+    target: { kind: 'participant', id: 'successor' } }
+  const authorize = async (_caller: ParticipantCaller, _target: unknown, effect: string) => {
+    if (effect === 'inspect') throw new Error('outside_inspection_scope')
+    return { personal_recipient: { reason: 'recipient_retired', alternative: alternate } }
+  }
+  const owners = { ...f.owners, authorize }
+  const communications = new ParticipantCommunications(f.directory, owners)
+  const request = { operation: 'send', operation_id: 'finding', target: former, body: 'An exact signed operand.' }
+  const initial = await communications.execute(request, caller)
+  const message = initial.communication as ParticipantCommunication
+  const id = message.message_id
+  const receipt = initial.delivery_receipt as Record<string, unknown>
+  assert.equal(receipt.state, 'recipient_retired')
+  assert.deepEqual(receipt.target, former)
+  assert.deepEqual(receipt.alternative, alternate)
+  assert.equal(message.awaiting_current_recipient, undefined)
+  assert.equal(message.deliveries.length, 0)
+  const restarted = new ParticipantCommunications(f.directory, owners)
+  const read = { operation: 'read', message_id: id, receipt_only: true }
+  assert.deepEqual(await restarted.execute(read, caller), { operation: 'read', delivery_receipt: receipt })
+  await assert.rejects(restarted.execute(read, { ...caller, participantId: 'other' }), /unavailable/)
+  await assert.rejects(restarted.execute({ operation: 'read', message_id: id }, caller), /outside_inspection_scope/)
+  assert.equal((await restarted.execute(request, caller)).replay, true)
+  await assert.rejects(restarted.execute({ ...request, target: alternate.target }, caller), /operation_conflict/)
+  await restarted.onParticipantInputOpportunity({ participantId: 'successor', executionId: 'e-successor', responsibilityId: null })
+  await restarted.onParticipantInputOpportunity({ participantId: 'former', executionId: 'e-former', responsibilityId: null })
+  assert.equal(f.calls.length, 0)
+})
+
+test('personal message receipt distinguishes a stopped execution and a temporary hold and preserves later acceptance', async t => {
+  const f = await fixture(t)
+  const current = { participantId: 'worker', executionId: 'worker-execution', nativeThreadId: 'worker-thread', acceptsInput: false }
+  const target = { kind: 'participant' as const, id: current.participantId }
+  f.setPersonal(current)
+  let stopped = true
+  const owners = { ...f.owners, authorize: async () => ({ personal_recipient: stopped ? { reason: 'execution_stopped' } : undefined }) }
+  const communications = new ParticipantCommunications(f.directory, owners)
+  const request = { operation: 'send', operation_id: 'missing-input', target, body: 'Which specialization suffices?' }
+  const sent = await communications.execute(request, caller)
+  const id = (sent.communication as ParticipantCommunication).message_id
+  assert.equal((sent.delivery_receipt as Record<string, unknown>).state, 'execution_stopped')
+  assert.equal((sent.communication as ParticipantCommunication).awaiting_current_recipient, true)
+  const read = { operation: 'read', message_id: id, receipt_only: true }
+  stopped = false
+  assert.equal(((await communications.execute(read, caller)).delivery_receipt as Record<string, unknown>).state, 'awaiting_recipient')
+  f.setPersonal({ ...current, acceptsInput: true })
+  await communications.onParticipantInputOpportunity({ ...current, responsibilityId: null })
+  stopped = true
+  assert.equal(((await communications.execute(read, caller)).delivery_receipt as Record<string, unknown>).state, 'accepted')
+  assert.equal(f.calls.length, 1)
+})
+
+test('personal message receipt preserves uncertain original attempts and legacy waiting records through retirement', async t => {
+  const f = await fixture(t)
+  const current = { participantId: 'worker', executionId: 'worker-execution', nativeThreadId: 'worker-thread', acceptsInput: false }
+  const request = { operation: 'send', operation_id: 'pending', target: { kind: 'participant', id: current.participantId }, body: 'Exact qualification.' }
+  f.setPersonal(current)
+  const pending = await f.instance.execute(request, caller)
+  const pendingId = (pending.communication as ParticipantCommunication).message_id
+  f.setPersonal({ ...current, acceptsInput: true })
+  f.setOutcome({ state: 'uncertain' })
+  const second = { ...request, operation_id: 'uncertain' }
+  await f.instance.execute(second, caller)
+  const owners = { ...f.owners, authorize: async () => ({ personal_recipient: { reason: 'recipient_retired' } }) }
+  const restarted = new ParticipantCommunications(f.directory, owners)
+  const fresh = await restarted.execute({ operation: 'read', message_id: pendingId, receipt_only: true }, caller)
+  assert.equal((fresh.delivery_receipt as Record<string, unknown>).state, 'recipient_retired')
+  const history = await restarted.execute({ operation: 'read', message_id: pendingId }, caller)
+  const original = history.communication as ParticipantCommunication
+  assert.equal(original.awaiting_current_recipient, undefined)
+  assert.deepEqual(original.deliveries, [])
+  assert.equal(original.body, request.body)
+  const replay = await restarted.execute(second, caller)
+  assert.equal((replay.delivery_receipt as Record<string, unknown>).state, 'uncertain')
+  assert.equal((replay.delivery_receipt as Record<string, unknown>).alternative, undefined)
+  f.setReconcile({ state: 'accepted' })
+  await restarted.reconcileExecutionDeliveries(current.executionId)
+  const resolved = await restarted.execute(second, caller)
+  assert.equal((resolved.delivery_receipt as Record<string, unknown>).state, 'accepted')
+  assert.equal(f.calls.length, 1)
+})
+
+test('quota Evidence handoff reaches the researcher without its helper or a synthetic input opportunity', async t => {
+  const f = await fixture(t)
+  const helper = { participantId: 'researcher', executionId: 'exact-author-execution', nativeThreadId: 'former-helper' }
+  const root = { ...helper, nativeThreadId: 'exact-author-thread' }
+  const opportunity = { executionId: root.executionId, participantId: root.participantId, responsibilityId: null }
+  const ref = (id: string) => ({ tool: 'rh_mission_organization', arguments: { operation: 'original_operation', input: { operation_id: id } } })
+  const evidence = { evidenceId: 'evidence:sign-correction', submissionDigest: participantDigest({ private: 'helper mathematics' }),
+    rootThreadId: root.nativeThreadId }
+  const notice = { recipient: helper, operationId: 'original-private-1', body: 'private author body', references: [ref('original-private-1')],
+    quotaHelperEvidence: evidence }
+  await f.instance.queueStoppedScientificCall(notice)
+  await f.instance.queueStoppedScientificCall(notice)
+  assert.equal(f.calls.length, 0)
+  const projection = participantDigest({ owner: 'participant_quota_evidence_handoff', operation_id: participantDigest({ helper, ...evidence }) })
+  // Simulate interruption after recording the author's private notice and before writing the projection.
+  await fs.unlink(path.join(f.directory, 'communication.' + projection + '.json'))
+  const afterRestart = new ParticipantCommunications(f.directory, f.owners)
+  await afterRestart.onParticipantInputOpportunity({ ...opportunity, participantId: 'other-researcher' })
+  const replacement = new ParticipantCommunications(f.directory, { ...f.owners,
+    resolve: async () => ({ ...root, nativeThreadId: 'replacement-root', acceptsInput: true }) })
+  await replacement.onParticipantInputOpportunity(opportunity)
+  assert.equal(f.calls.length, 0)
+  await afterRestart.onParticipantInputOpportunity(opportunity)
+  assert.equal(f.calls.length, 1)
+  assert.equal(f.calls[0]!.recipient.nativeThreadId, root.nativeThreadId)
+  assert.match(f.calls[0]!.text, /evidence:sign-correction/)
+  assert.deepEqual(JSON.parse(f.calls[0]!.text).original_read, ref('original-private-1'))
+  assert.doesNotMatch(f.calls[0]!.text, /former-helper|private author|helper mathematics/)
+  // A later identical attempt under another admission hold has its own recoverable original.
+  // The researcher already received the original-operation reference for these exact contents.
+  await afterRestart.queueStoppedScientificCall({ ...notice, operationId: 'original-private-2', references: [ref('original-private-2')] })
+  await new ParticipantCommunications(f.directory, f.owners).onParticipantInputOpportunity(opportunity)
+  assert.equal(f.calls.length, 1)
+  await afterRestart.deliverStoppedScientificCalls(helper)
+  assert.deepEqual(f.calls.slice(1).map(r => JSON.parse(r.text).original_read), [ref('original-private-1'), ref('original-private-2')])
+})
 
 test('stopped scientific calls stay private and reach only their original held native author, once', async t => {
   const f = await fixture(t)

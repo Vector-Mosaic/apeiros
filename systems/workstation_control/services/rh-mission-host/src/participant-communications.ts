@@ -52,7 +52,7 @@ export interface ParticipantPreparationReconciliation {
 export interface ParticipantCommunicationOwners {
   /** Authenticate on every request; past authorship does not restore governing powers. */
   authorize(caller: ParticipantCaller, target: ParticipantTarget, effect: 'communicate' | 'inspect' | 'attention',
-    includeFormalCorrespondence?: boolean): Promise<void | { formal_correspondence?: unknown }>
+    includeFormalCorrespondence?: boolean): Promise<void | { formal_correspondence?: unknown; personal_recipient?: unknown }>
   /** Supplemental scientific evidence for a new holder, read under Host authority. */
   formalOutcomes?: {
     role1ResponsibilityId: string
@@ -240,6 +240,8 @@ export interface ParticipantCommunication {
   target: ParticipantTarget
   /** A shutdown refusal belongs to its original native author, including a helper branch. */
   held_author?: ParticipantCaller
+  /** Link a helper refusal to a deferred notice for its enrolled root; both see their existing original. */
+  quota_helper_evidence?: QuotaHelperEvidence
   body: string
   attention: 'normal' | 'next_input'
   references: unknown[]
@@ -249,6 +251,8 @@ export interface ParticipantCommunication {
   formal_correspondence?: JsonObject | null
   /** Delivery to the current holder is still due, even if a predecessor accepted it. */
   awaiting_current_recipient?: boolean
+  /** A personally named recipient has permanently retired. Preserve any original native attempt for reconciliation. */
+  personal_recipient_retired?: true
   deliveries: Array<{
     delivery_id: string
     target: ParticipantDeliveryTarget
@@ -267,9 +271,40 @@ export interface ParticipantCommunication {
 }
 
 /** The send-time join is Host custody, not additional context for the send/list/read caller. */
-function participantMessage(message: ParticipantCommunication): Omit<ParticipantCommunication, 'formal_correspondence'> {
+function participantMessage(message: ParticipantCommunication, disposition?: unknown): Omit<ParticipantCommunication, 'formal_correspondence'> {
   const { formal_correspondence: _scope, ...visible } = message
+  if (message.target.kind === 'participant' && !('owner' in message.author)
+      && isObject(disposition) && disposition.reason === 'recipient_retired') {
+    // Older records can still carry the last pending flag from before the transfer.
+    // A current read must preserve exact native attempts without suggesting a future delivery.
+    delete visible.awaiting_current_recipient
+    visible.personal_recipient_retired = true
+  }
   return visible
+}
+
+function personalDeliveryReceipt(message: ParticipantCommunication, disposition: unknown): JsonObject {
+  if (message.target.kind !== 'participant' || 'owner' in message.author) return {}
+  const selection = isObject(disposition) ? disposition : {}
+  const outcomes = message.deliveries.map(participantEffectiveInputOutcome)
+  let state = 'awaiting_recipient'
+  if (outcomes.some(item => item.state === 'accepted')) state = 'accepted'
+  else if (outcomes.some(item => item.state === 'uncertain')) state = 'uncertain'
+  else if (selection.reason === 'recipient_retired' || message.personal_recipient_retired) state = 'recipient_retired'
+  else if (message.attention_notes.at(-1)?.carry_forward === false) state = 'attention_closed'
+  else if (selection.reason === 'execution_stopped') state = 'execution_stopped'
+  const receipt: JsonObject = { message_id: message.message_id, operation_id: message.operation_id, target: message.target, state }
+  if (state === 'uncertain') receipt.meaning = 'An original presentation is unresolved. Check this receipt before considering another send.'
+  if (state === 'recipient_retired' || state === 'execution_stopped') {
+    receipt.meaning = state === 'recipient_retired'
+      ? 'The named participant retired. This message has no accepted or uncertain delivery and will not reach a successor.'
+      : 'The named participant’s execution reported stopped. This message has no accepted or uncertain delivery and remains addressed to that person if their execution resumes.'
+    if (isObject(selection.alternative)) {
+      receipt.alternative = selection.alternative
+      receipt.next_action = 'If the information belongs with this holder, send a separate message to alternative.target with a new operation_id.'
+    }
+  }
+  return { delivery_receipt: receipt }
 }
 
 function assertMessage(value: ParticipantCommunication, id: string): void {
@@ -278,11 +313,18 @@ function assertMessage(value: ParticipantCommunication, id: string): void {
     || !['normal', 'next_input'].includes(value.attention)
     || participantDigest('owner' in value.author ? value.author : { author: value.author, operation_id: value.operation_id }) !== id
     || participantDigest({ author: value.author, target: value.target, body: value.body, attention: value.attention, references: value.references,
-      ...(value.held_author === undefined ? {} : { held_author: value.held_author }) }) !== value.body_digest) {
+      ...(value.held_author === undefined ? {} : { held_author: value.held_author }),
+      ...(value.quota_helper_evidence === undefined ? {} : { quota_helper_evidence: value.quota_helper_evidence }) }) !== value.body_digest) {
     throw new Error('participant_communication_custody_invalid')
   }
-  const stoppedCall = 'owner' in value.author && (value.author.owner === STOPPED_CALL_OWNER || endedRootSubmission(value))
+  const stoppedCall = 'owner' in value.author && (value.author.owner === STOPPED_CALL_OWNER || naturalRootNotice(value))
+  if (value.personal_recipient_retired !== undefined && (value.personal_recipient_retired !== true ||
+    value.target.kind !== 'participant' || 'owner' in value.author || value.awaiting_current_recipient)) throw new Error('participant_communication_custody_invalid')
   if (stoppedCall !== (value.held_author !== undefined)) throw new Error('participant_communication_custody_invalid')
+  if (value.quota_helper_evidence !== undefined && (!value.held_author || !('owner' in value.author)
+      || value.author.owner !== STOPPED_CALL_OWNER || !validQuotaEvidence(value.quota_helper_evidence))) {
+    throw new Error('participant_communication_custody_invalid')
+  }
   if (value.held_author !== undefined) {
     const recipient = exactRecipient(value.held_author)
     assertStoppedCallReference(value.references)
@@ -320,10 +362,28 @@ export function participantEffectiveInputOutcome(delivery: ParticipantCommunicat
 const OPERATOR = 'mission_operator'
 const PROOF_OWNER = 'mission_proof_attention'
 const STOPPED_CALL_OWNER = 'participant_stopped_scientific_call'
+const QUOTA_EVIDENCE_OWNER = 'participant_quota_evidence_handoff'
+type QuotaHelperEvidence = { evidenceId: string; submissionDigest: string; rootThreadId: string }
+
+function validQuotaEvidence(value: QuotaHelperEvidence): boolean {
+  return isObject(value) && Object.keys(value).length === 3 && typeof value.rootThreadId === 'string' && value.rootThreadId.trim().length > 0
+    && typeof value.evidenceId === 'string'
+    && value.evidenceId.startsWith('evidence:') && value.evidenceId.slice(9).trim().length > 0
+    && typeof value.submissionDigest === 'string' && /^[0-9a-f]{64}$/.test(value.submissionDigest)
+}
+
+function quotaHandoffMessage(author: ParticipantCaller, evidence: QuotaHelperEvidence, references: unknown[]): OwnerMessageInput {
+  const operation_id = participantDigest({ helper: author, ...evidence })
+  return { owner: QUOTA_EVIDENCE_OWNER, operation_id, target: { kind: 'participant', id: author.participantId },
+    held_author: { ...author, nativeThreadId: evidence.rootThreadId },
+    body: 'A helper on your execution submitted an interpretation for ' + JSON.stringify(evidence.evidenceId) +
+      '. A quota pause prevented that write. Read the exact original to see the helper’s argument and authorship. Compare it with the current Evidence to determine whether any update is still needed.',
+    references }
+}
 const COMPLETED_TURN_OWNER = 'participant_completed_turn_scientific_call'
 
-function endedRootSubmission(message: ParticipantCommunication): boolean {
-  return 'owner' in message.author && message.author.owner === COMPLETED_TURN_OWNER
+function naturalRootNotice(message: ParticipantCommunication): boolean {
+  return 'owner' in message.author && (message.author.owner === COMPLETED_TURN_OWNER || message.author.owner === QUOTA_EVIDENCE_OWNER)
 }
 
 function exactRecipient(value: ParticipantCaller): ParticipantCaller {
@@ -361,6 +421,7 @@ function assertStoppedCallReference(references: unknown[]): void {
 
 type OwnerMessageInput = {
   owner: string; operation_id: string; target: ParticipantTarget; body: string; references?: unknown[]; held_author?: ParticipantCaller
+  quota_helper_evidence?: QuotaHelperEvidence
 }
 
 function operatorReceipt(missionId: string, operationId: string, message: ParticipantCommunication) {
@@ -388,7 +449,9 @@ export function participantCommunicationUsage(): Record<string, unknown> {
           references: 'Optional JSON array of source references.' },
         example: { operation: 'send', operation_id: 'correction-message-1', target: { kind: 'responsibility', id: '<responsibility-id>' },
           body: 'The argument remains conditional on the stated uniformity premise.', attention: 'next_input' } },
-      read: { required: ['operation', 'message_id'], optional: [], example: { operation: 'read', message_id: '<returned-message-id>' } },
+      read: { required: ['operation', 'message_id'], optional: ['receipt_only'],
+        fields: { receipt_only: 'Set true for the original sender’s compact current receipt for an exact participant, including across investigations.' },
+        example: { operation: 'read', message_id: '<returned-message-id>' } },
       list: { required: ['operation', 'target'], optional: ['after', 'limit'],
         fields: { after: 'Previous returned next_cursor; message-id inventory order, not chronological coverage.', limit: { default: 50, minimum: 1, maximum: 200 } },
         example: { operation: 'list', target: { kind: 'responsibility', id: '<responsibility-id>' }, limit: 20 } },
@@ -398,6 +461,7 @@ export function participantCommunicationUsage(): Record<string, unknown> {
     },
     meaning: ['Authenticated caller binding is supplied by the Host, never the request.',
       'Queued or accepted input does not establish reading, resolution or incorporation.',
+      'After a personal send, show delivery_receipt to the worker. A message_id alone establishes retention. Check any explicit alternative before choosing a new addressee.',
       'Communication and attention do not revise scientific records, assignments or execution controls.',
       'Exact-participant addressing does not redirect to a successor. Timely or explicitly carried responsibility matters do.'],
   }
@@ -449,7 +513,19 @@ export class ParticipantCommunications {
       if (!this.initialized) {
         // Reconstruct once from the owner records after restart. Ordinary input
         // opportunities never rescan every historical correspondence file.
-        for (const id of await this.records.ids()) this.remember(await this.load(id))
+        const ids = new Set(await this.records.ids())
+        const missing = new Map<string, OwnerMessageInput>()
+        for (const id of ids) {
+          const msg = await this.load(id)
+          this.remember(msg)
+          if (msg.held_author && msg.quota_helper_evidence) {
+            const handoff = quotaHandoffMessage(msg.held_author, msg.quota_helper_evidence, msg.references)
+            const parentId = participantDigest({ owner: handoff.owner, operation_id: handoff.operation_id })
+            if (!ids.has(parentId)) missing.set(parentId, handoff)
+          }
+        }
+        // Recover an interruption between the private original and its deferred parent notice.
+        for (const handoff of missing.values()) await this.recordOwnerMessage(handoff, 'normal')
         this.initialized = true
       }
       return work()
@@ -464,14 +540,14 @@ export class ParticipantCommunications {
     const latest = message.deliveries.at(-1)
     if (message.held_author) {
       const pending = !latest || participantEffectiveInputOutcome(latest).state !== 'accepted'
-      const completedTurn = endedRootSubmission(message)
+      const naturalRoot = naturalRootNotice(message)
       this.pendingByTarget.update(stoppedAuthorKey(message.held_author), message.message_id,
         pending)
-      if (completedTurn) this.pendingByTarget.update(`participant:${message.held_author.participantId}`, message.message_id, pending)
+      if (naturalRoot) this.pendingByTarget.update(`participant:${message.held_author.participantId}`, message.message_id, pending)
       // The original active queue must also be checked during park, before
       // closing its native custody. This index never schedules a presentation.
       this.uncertainByExecution.update(message.held_author.executionId, message.message_id,
-        !!latest && (completedTurn || latest.active_helper_turn !== undefined) && participantEffectiveInputOutcome(latest).state === 'uncertain')
+        !!latest && (naturalRoot || latest.active_helper_turn !== undefined) && participantEffectiveInputOutcome(latest).state === 'uncertain')
       return
     }
     const uncertain = new Set(message.deliveries.filter(delivery => participantEffectiveInputOutcome(delivery).state === 'uncertain')
@@ -483,7 +559,8 @@ export class ParticipantCommunications {
     const current = this.proofMessageCurrent(message)
     const pending = uncertain.size > 0
       || (handling?.carry_forward !== false && (message.awaiting_current_recipient === true || !latest || participantEffectiveInputOutcome(latest).state !== 'accepted'))
-    this.pendingByTarget.update(`${message.target.kind}:${message.target.id}`, message.message_id, current && pending)
+    this.pendingByTarget.update(`${message.target.kind}:${message.target.id}`, message.message_id,
+      current && pending && !message.personal_recipient_retired)
     if (message.target.kind === 'responsibility') {
       this.continuingByResponsibility.update(message.target.id, message.message_id, current && (carry || pending))
     }
@@ -521,7 +598,8 @@ export class ParticipantCommunications {
         if (existing) {
           assertMessage(existing, id)
           if (existing.body_digest !== participantDigest(immutable)) throw new Error('participant_communication_operation_conflict')
-          return { operation, communication: participantMessage(existing), replay: true }
+          await this.recordRetiredRecipient(existing, authority?.personal_recipient)
+          return { operation, ...personalDeliveryReceipt(existing, authority?.personal_recipient), communication: participantMessage(existing), replay: true }
         }
         const message: ParticipantCommunication = { schema_version: 1, message_id: id, operation_id: operationId,
           body_digest: participantDigest(immutable), ...immutable, created_at: this.now(), deliveries: [], attention_notes: [] }
@@ -529,22 +607,38 @@ export class ParticipantCommunications {
           const scope = authority?.formal_correspondence
           message.formal_correspondence = isObject(scope) ? structuredClone(scope) : null
         }
+        if (destination.kind === 'participant' && isObject(authority?.personal_recipient) && authority.personal_recipient.reason === 'recipient_retired') {
+          message.personal_recipient_retired = true
+        }
         await this.save(message)
         await this.deliver(message)
-        return { operation, communication: participantMessage(message), replay: false }
+        // A transfer can commit between authorization and native resolution.
+        let disposition = authority?.personal_recipient
+        if (destination.kind === 'participant' && !message.personal_recipient_retired &&
+            !message.deliveries.some(attempt => participantEffectiveInputOutcome(attempt).state !== 'unavailable')) {
+          disposition = (await this.owners.authorize(caller, destination, 'communicate'))?.personal_recipient
+          await this.recordRetiredRecipient(message, disposition)
+        }
+        return { operation, ...personalDeliveryReceipt(message, disposition), communication: participantMessage(message), replay: false }
       })
     }
     if (operation === 'read') {
-      exactKeys(request, ['operation', 'message_id'], ['operation', 'message_id'])
+      exactKeys(request, ['operation', 'message_id', 'receipt_only'], ['operation', 'message_id'])
       const message = await this.load(text(request.message_id))
       if (message.held_author) throw new Error('participant_communication_unavailable')
-      await this.owners.authorize(caller, message.target, 'inspect')
-      return { operation, communication: participantMessage(message) }
+      if (request.receipt_only !== undefined && typeof request.receipt_only !== 'boolean') throw new Error('participant_request_invalid')
+      if (request.receipt_only === true) {
+        if (message.target.kind !== 'participant' || !isDeepStrictEqual(caller, message.author)) throw new Error('participant_communication_unavailable')
+        const authority = await this.owners.authorize(caller, message.target, 'communicate')
+        return { operation, ...personalDeliveryReceipt(message, authority?.personal_recipient) }
+      }
+      const authority = await this.owners.authorize(caller, message.target, 'inspect')
+      return { operation, ...personalDeliveryReceipt(message, authority?.personal_recipient), communication: participantMessage(message, authority?.personal_recipient) }
     }
     if (operation === 'list') {
       exactKeys(request, ['operation', 'target', 'after', 'limit'], ['operation', 'target'])
       const destination = target(request.target)
-      await this.owners.authorize(caller, destination, 'inspect')
+      const authority = await this.owners.authorize(caller, destination, 'inspect')
       const limit = request.limit ?? 50
       if (!Number.isSafeInteger(limit) || Number(limit) < 1 || Number(limit) > 200) throw new Error('participant_page_limit_invalid')
       const after = request.after === undefined || request.after === null ? null : text(request.after)
@@ -556,7 +650,7 @@ export class ParticipantCommunications {
         const message = await this.load(id)
         if (message.held_author || message.target.kind !== destination.kind || message.target.id !== destination.id) continue
         if (messages.length >= Number(limit)) { hasMore = true; break }
-        messages.push(participantMessage(message)); consumed = id
+        messages.push(participantMessage(message, authority?.personal_recipient)); consumed = id
       }
       return { operation, communications: messages, next_cursor: hasMore ? consumed : null, has_more: hasMore,
         coverage: 'Retained communication inventory in message-id order; this is not a chronological activity cursor.' }
@@ -577,6 +671,14 @@ export class ParticipantCommunications {
     throw new Error('participant_communication_operation_invalid')
   }
 
+  private async recordRetiredRecipient(message: ParticipantCommunication, disposition: unknown): Promise<void> {
+    if (message.target.kind !== 'participant' || message.personal_recipient_retired || !isObject(disposition)
+      || disposition.reason !== 'recipient_retired') return
+    message.personal_recipient_retired = true
+    delete message.awaiting_current_recipient
+    await this.save(message)
+  }
+
   /** Only actual owner events chosen by the Host call this, not every tool completion. */
   async reportOwnerEvent(input: { owner: string; operation_id: string; target: ParticipantTarget; body: string; references?: unknown[] }): Promise<ParticipantCommunication> {
     return this.sendOwnerMessage(input, 'next_input')
@@ -584,13 +686,22 @@ export class ParticipantCommunications {
 
   /** Record the original refusal even while stopping; queuing and replay never invoke native input. */
   async queueStoppedScientificCall(input: { recipient: ParticipantCaller; operationId: string; body: string; references: unknown[];
-    completedRootTurn?: true }): Promise<void> {
+    completedRootTurn?: true; quotaHelperEvidence?: QuotaHelperEvidence }): Promise<void> {
     const recipient = exactRecipient(input.recipient)
     if (!Array.isArray(input.references)) throw new Error('participant_request_invalid')
     assertStoppedCallReference(input.references)
-    await this.sendOwnerMessage({ owner: input.completedRootTurn ? COMPLETED_TURN_OWNER : STOPPED_CALL_OWNER, operation_id: input.operationId,
-      target: { kind: 'participant', id: recipient.participantId }, held_author: recipient,
-      body: input.body, references: structuredClone(input.references) }, 'normal')
+    const evidence = input.quotaHelperEvidence
+    if (evidence !== undefined && (input.completedRootTurn || !validQuotaEvidence(evidence)
+        || evidence.rootThreadId === recipient.nativeThreadId)) throw new Error('participant_request_invalid')
+    await this.serial(async () => {
+      await this.recordOwnerMessage({ owner: input.completedRootTurn ? COMPLETED_TURN_OWNER : STOPPED_CALL_OWNER, operation_id: input.operationId,
+        target: { kind: 'participant', id: recipient.participantId }, held_author: recipient,
+        body: input.body, references: structuredClone(input.references), ...(evidence ? { quota_helper_evidence: evidence } : {}) }, 'normal')
+      if (evidence) {
+        try { await this.recordOwnerMessage(quotaHandoffMessage(recipient, evidence, input.references), 'normal') }
+        catch (error) { this.initialized = false; throw error }
+      }
+    })
   }
 
   /** Presence only. No native input or message-body read is needed on a warm index. */
@@ -677,22 +788,27 @@ export class ParticipantCommunications {
     const author = { owner: text(input.owner), operation_id: text(input.operation_id) }
     const id = participantDigest(author)
     const immutable = { author, target: target(input.target), body: text(input.body), attention, references: input.references ?? [],
-      ...(input.held_author ? { held_author: input.held_author } : {}) }
+      ...(input.held_author ? { held_author: input.held_author } : {}),
+      ...(input.quota_helper_evidence ? { quota_helper_evidence: input.quota_helper_evidence } : {}) }
+    const presentNow = !input.held_author
     const existing = await this.records.load(id)
     if (existing) {
       assertMessage(existing, id)
       // A later software release can improve the framing for future proof
       // notices. This exact event keeps its original wording and receipt.
-      const retained = input.owner === PROOF_OWNER ? { ...immutable, body: existing.body } : immutable
+      // Identical helper retries retain distinct original-call receipts. The root already has
+      // its pointer to the first exact submission for this author and semantic request.
+      const retained = input.owner === PROOF_OWNER ? { ...immutable, body: existing.body }
+        : input.owner === QUOTA_EVIDENCE_OWNER ? { ...immutable, references: existing.references } : immutable
       if (existing.body_digest !== participantDigest(retained)) throw new Error('participant_communication_operation_conflict')
       this.remember(existing)
-      if (!input.held_author) await this.deliver(existing)
+      if (presentNow) await this.deliver(existing)
       return existing
     }
     const message: ParticipantCommunication = { schema_version: 1, message_id: id, operation_id: input.operation_id,
       body_digest: participantDigest(immutable), ...immutable, created_at: this.now(), deliveries: [], attention_notes: [] }
     await this.save(message)
-    if (!input.held_author) await this.deliver(message)
+    if (presentNow) await this.deliver(message)
     return message
   }
 
@@ -735,8 +851,8 @@ export class ParticipantCommunications {
 
   private async deliver(message: ParticipantCommunication, opportunityExecutionId?: string,
     authorOpportunity?: { author: ParticipantCaller; activeHelperTurn?: ParticipantActiveHelperTurn }): Promise<void> {
-    if (!this.proofMessageCurrent(message)) return
-    const activeOriginal = !authorOpportunity && endedRootSubmission(message)
+    if (!this.proofMessageCurrent(message) || message.personal_recipient_retired) return
+    const activeOriginal = !authorOpportunity && naturalRootNotice(message)
     if (!activeOriginal && !isDeepStrictEqual(message.held_author, authorOpportunity?.author)) return
     const recipient = authorOpportunity ? { ...authorOpportunity.author, acceptsInput: true } : await this.owners.resolve(message.target)
     if (activeOriginal && (!recipient || recipient.participantId !== message.held_author!.participantId
@@ -824,7 +940,7 @@ export class ParticipantCommunications {
       let changed = false
       for (const attempt of message.deliveries) {
         if (attempt.target.executionId !== executionId || participantEffectiveInputOutcome(attempt).state !== 'uncertain') continue
-        if (message.held_author && (attempt !== message.deliveries.at(-1) || (!endedRootSubmission(message) && !attempt.active_helper_turn))) continue
+        if (message.held_author && (attempt !== message.deliveries.at(-1) || (!naturalRootNotice(message) && !attempt.active_helper_turn))) continue
         const result = await this.owners.reconcile(attempt.target, attempt.delivery_id,
           attempt.native_prepared === undefined ? undefined : { text: attempt.presentation!, locator: attempt.native_prepared }, attempt.active_helper_turn)
         if (result.state !== 'uncertain') { attempt.outcome = result; changed = true }

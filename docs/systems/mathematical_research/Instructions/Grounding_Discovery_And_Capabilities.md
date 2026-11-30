@@ -122,6 +122,12 @@ Request the worked Code Mode example from the reader with
 `reply.result.exact_read_guide.code_mode` after parsing the reply. Use the
 returned Evidence or Candidate handle, including its revision when checking
 a historical claim. An unversioned handle selects its head at the read cut.
+The example shows a newer revision, linked repair, or linked complete-target
+successor when the Store reports one. For published Evidence it also shows
+`canonical_item`, including the publication's standing at that cut, its current
+handle and any conflicts with its premises. Use those handles to inspect what
+changed and which conclusions still apply. A repair link can point to a proposal
+that still needs review.
 The outer receipt and its scientific `readable_content` are separate JSON
 values. The fields depend on the record. For example, the authored Evidence
 input `capture_scopes` becomes `source_navigation.items` on an ordinary

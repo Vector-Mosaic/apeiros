@@ -2495,10 +2495,17 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
                             items.append({"role": "proof_criterion_release_subject", "reference": reference,
                                           "document": deep_thaw(seed["document"])})
                     for role, item_ref in frozen_items:
-                        document = lookup(item_ref.family, item_ref.identity, item_ref.revision)
-                        if document is None or document["payload_sha256"] != item_ref.payload_sha256:
+                        item = lookup(item_ref.family, item_ref.identity, item_ref.revision)
+                        if item is None or item["payload_sha256"] != item_ref.payload_sha256:
                             raise WorkspaceIntegrityError("Frozen canonical claim differs from the intermediate Case")
-                        items.append({"role": role, "reference": item_ref.to_payload(), "document": deep_thaw(document["document"])})
+                        entry = {"role": role, "reference": item_ref.to_payload(), "document": item["document"]}
+                        if "publication_ref" in item:
+                            entry.update({key: item[key] for key in (
+                                "publication_ref", "case_ref", "review_ref", "decision_ref",
+                                "review_limitations", "review_non_inferences",
+                                "decision_limitations", "decision_non_inferences",
+                            )})
+                        items.append(entry)
         for item in case.source_closure:
             owner = self._read_recovery_owner_revision(
                 kind=item.kind, identity=item.identity, revision=item.revision

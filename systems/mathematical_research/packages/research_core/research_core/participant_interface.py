@@ -30,6 +30,8 @@ if (item?.status !== "readable") {
     ? ["exact_scope", "limitations", "non_inferences", "source_navigation"]
     : ["exact_statement", "standing", "hypotheses", "limitations", "non_inferences", "supporting_refs"];
   text({id: item.id, kind: item.kind, available_fields: Object.keys(body),
+    newer_revision: item.newer_revision, linked_repair_candidates: item.linked_repair_candidates,
+    linked_complete_target_successors: item.linked_complete_target_successors, canonical_item: body.canonical_item,
     selected: Object.fromEntries(fields.filter(k => Object.hasOwn(body, k)).map(k => [k, body[k]])),
     missing_fields: fields.filter(k => !Object.hasOwn(body, k))});
 }"""
@@ -278,12 +280,17 @@ class ParticipantMissionInterfaceMixin:
         if mode == "authorize_communication":
             if set(request) - {"include_formal_correspondence"} != {"mode", "kind", "id", "effect"} or binding is None:
                 raise ValueError("communication authorization requires exact target, effect and authenticated caller")
-            from .mission_organization import authorize_communication
+            from .mission_organization import authorize_communication, personal_message_disposition
             with self._store.direct_recovery_read_scope():
                 self._participant_authority_in_snapshot(binding)
-                facts = authorize_communication(self._organization_state(), binding,
+                state = self._organization_state()
+                facts = authorize_communication(state, binding,
                     request["kind"], request["id"], effect=request["effect"])
                 result = {"mission_id": self._mission_id, "authorization": deep_thaw(facts)}
+                if request["kind"] == "participant" and request["effect"] in {"communicate", "inspect"}:
+                    disposition = personal_message_disposition(state, request["id"])
+                    if disposition is not None:
+                        result["personal_recipient"] = disposition
                 if request.get("include_formal_correspondence"):
                     from .formal_correspondence import capture_scope, optional_lookup
                     scope = optional_lookup(capture_scope, self, facts, request["kind"], request["id"])

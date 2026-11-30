@@ -880,6 +880,19 @@ class BSDIntermediateAdmissionTests(IntermediateAdmissionHarness):
         self.assertEqual((replay.project_commit, replay.result), (original.project_commit, original.result))
         self.assertEqual(cut, store.read_metadata()["current_project_commit"])
 
+        corollary = self.candidate("interval-squared-positive", "For x≥1, x²≥1.", "Combine x²≥x with x≥1.")
+        dependent = self.open_lemma("interval-corollary", corollary, claim_id="claim.interval-corollary",
+            dependencies=[canonical["current_ref"]], change_basis="Apply the approved bound on its stated interval.")
+        actor, grant = self.assign_case(dependent, "admission_reviewer", "interval-corollary-reviewer")
+        packet = self.interface.execute_participant_formal({"mode": "retrieve"}, binding=actor, grant=grant)
+        premise, = [deep_thaw(item) for item in packet["items"] if item["role"] == "relied_canonical_claim"]
+        self.assertEqual(premise["review_ref"], canonical["review_ref"])
+        self.assertEqual(premise["review_limitations"], submitted["limitations"])
+        self.assertEqual(premise["review_non_inferences"], submitted["non_inferences"])
+        self.assertIsNone(premise["decision_ref"])
+        self.assertEqual(premise["decision_limitations"], [])
+        self.assertEqual(premise["decision_non_inferences"], [])
+
     def test_role1_pivotal_request_before_or_after_open_requires_an_independent_decision(self):
         for stage in ("at-open", "after-reviewer-grant", "during-publication"):
             with self.subTest(stage=stage):
@@ -947,10 +960,26 @@ class BSDIntermediateAdmissionTests(IntermediateAdmissionHarness):
                 self.assertEqual(canonical["decision_ref"], _evidence_ref(accepted["record_ref"]).to_payload())
 
     def test_ordinary_review_cannot_publish_over_changed_head_or_superseded_premise(self):
-        base = self.candidate("square-base", "At x=1, x²=1.", "Multiply one by itself.")
-        initial = self.publish("square-base", base, claim_id="claim.square-base", expected_head=None,
-                               dependencies=[], change_basis="Retain the computed square.")
+        base = self.candidate("square-base", "At x=1, x²=1.",
+                              "One times one is one. The auxiliary inequality x²≥1 holds for every real x.")
+        opened = self.open_lemma("square-base", base, claim_id="claim.square-base",
+            change_basis="Retain the computed square.", second_judgment_reason="Check use of the auxiliary inequality.")
+        reviewer, grant = self.assign_case(opened, "admission_reviewer", "base-reviewer")
+        review_limits = ["Use only the multiplication at x=1. The auxiliary inequality fails at zero."]
+        review_non_inferences = ["No lower bound of one follows at arbitrary x."]
+        reviewed = self.interface.execute_participant_formal({"mode": "submit", "disposition": "no_material_objection",
+            "review_finding": "The equality at the specified input follows from multiplication.",
+            "limitations": review_limits, "non_inferences": review_non_inferences},
+            binding=reviewer, grant=grant, operation_id="base.review")
+        admitter, grant = self.assign_case(opened, "admitter", "base-admitter")
+        decision_limits = ["The equality holds independently of the erroneous auxiliary inequality."]
+        decision_non_inferences = ["The equality at one supplies no estimate at other inputs."]
+        initial = self.interface.execute_participant_formal({"mode": "submit", "disposition": "authorize_exact_delta",
+            "decision_basis": "At one the product equals one without any uniform estimate.",
+            "limitations": decision_limits, "non_inferences": decision_non_inferences},
+            binding=admitter, grant=grant, operation_id="base.decision")
         pin = deep_thaw(initial["published_claim"])
+        original = self.read_item("canonical:claims/claim.square-base@1")
         awaiting = []
         for label, claim_id, head, dependencies in (
             ("racing-head", "claim.square-base", pin, []),
@@ -965,6 +994,19 @@ class BSDIntermediateAdmissionTests(IntermediateAdmissionHarness):
         self.publish("square-new-base", new_base, claim_id="claim.square-base", expected_head=pin,
                      dependencies=[], change_basis="Both signs have the same square.")
         for label, opened, actor, grant in awaiting:
+            packet = self.interface.execute_participant_formal({"mode": "retrieve"}, binding=actor, grant=grant)
+            role = "canonical_claim_being_corrected" if label == "racing-head" else "relied_canonical_claim"
+            row, = [deep_thaw(item) for item in packet["items"] if item["role"] == role]
+            self.assertEqual(row["reference"], pin)
+            self.assertEqual(row["document"], original["document"])
+            self.assertEqual(row["publication_ref"], original["publication_ref"])
+            self.assertEqual(row["case_ref"], original["case_ref"])
+            self.assertEqual(row["review_ref"], _evidence_ref(reviewed["record_ref"]).to_payload())
+            self.assertEqual(row["decision_ref"], _evidence_ref(initial["record_ref"]).to_payload())
+            self.assertEqual(row["review_limitations"], review_limits)
+            self.assertEqual(row["review_non_inferences"], review_non_inferences)
+            self.assertEqual(row["decision_limitations"], decision_limits)
+            self.assertEqual(row["decision_non_inferences"], decision_non_inferences)
             with self.subTest(label=label), self.assertRaises((StaleCommandError, MissionInterfaceError)):
                 self.interface.execute_participant_formal({"mode": "submit", "disposition": "no_material_objection",
                     "review_finding": "The examined premise states that the square is one."},

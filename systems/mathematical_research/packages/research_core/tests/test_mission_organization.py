@@ -14,7 +14,7 @@ from research_core.mission_organization import (  # noqa: E402
     authorize_participant, authorize_participant_custody,
     authorize_scientific_effect, derive_organization_operation,
     bootstrap_context_scopes, derive_context_entrustment,
-    organization_document_digest, role1_responsibility_id,
+    organization_document_digest, personal_message_disposition, role1_responsibility_id,
 )
 from research_core.research_model import deep_thaw  # noqa: E402
 
@@ -426,6 +426,27 @@ class MissionOrganizationTests(unittest.TestCase):
         self.assertEqual(self.executive["participant_id"], facts["participant_id"])
         self.denied(lambda: authorize_communication(self.h.state, self.executive, "participant", other["participant_id"], "attention"))
         self.denied(lambda: authorize_communication(self.h.state, self.executive, "participant", other["participant_id"], "inspect"))
+
+    def test_personal_message_route_reports_only_current_available_holders(self):
+        worker = self.h.assignment(self.executive)
+        identity = worker["participant_id"]
+        def route():
+            return personal_message_disposition(self.h.state, identity)
+        self.assertIsNone(route())
+        self.h.apply("report_execution", {**worker, "execution_state": "suspended"}, host=True)
+        self.assertIsNone(route())
+        self.h.apply("report_execution", {**worker, "execution_state": "stopped"}, host=True)
+        executive = {"basis": "responsible_executive", "holder_participant_id": self.executive["participant_id"],
+                     "target": {"kind": "responsibility", "id": "investigation.a"}}
+        self.assertEqual(route(), {"reason": "execution_stopped", "alternative": executive})
+        successor = self.h.successor(self.executive, "assignment", "assignment.a")
+        self.assertEqual(route(), {"reason": "recipient_retired", "alternative": {
+            "basis": "current_assignment_holder", "holder_participant_id": successor["participant_id"],
+            "target": {"kind": "participant", "id": successor["participant_id"]}}})
+        self.h.change_state(self.executive, "assignment", "assignment.a", "completed")
+        self.assertEqual(route(), {"reason": "recipient_retired", "alternative": executive})
+        self.h.change_state(self.role1, "responsibility", "investigation.a", "closed")
+        self.assertEqual(route(), {"reason": "recipient_retired"})
 
     def test_preparing_successor_can_ask_but_cannot_dispose_attention(self):
         successor = self.h.successor(self.role1, "responsibility", "investigation.a", transfer=False)

@@ -514,6 +514,39 @@ def authorize_communication(state: OrganizationState, binding: Mapping[str, Any]
     _fail("mission_organization_permission_denied", "attention disposition requires the current competent responsibility")
 
 
+def personal_message_disposition(state: OrganizationState, participant_id: str) -> Mapping[str, Any] | None:
+    """Report an ended personal route and any usable alternative at the same authorized read cut."""
+    recipient = state.read("participant", participant_id)["document"]
+    if recipient["status"] == "retired":
+        reason = "recipient_retired"
+    elif recipient["execution_state"] == "stopped":
+        reason = "execution_stopped"
+    else:
+        return None
+
+    assignment_id = recipient["assignment_id"]
+    responsibility_id = recipient["responsibility_id"]
+    routes = ([("assignment", assignment_id)] if assignment_id else []) + [("responsibility", responsibility_id)]
+    for kind, identity in routes:
+        scope = state.read(kind, identity)["document"]
+        holder_id = scope["current_holder_participant_id"]
+        if not holder_id or holder_id == participant_id or _disposition(state, kind, identity) != "continue":
+            continue
+        current = state.read("participant", holder_id, optional=True)
+        if current is None:
+            continue
+        holder = current["document"]
+        if (holder["status"] != "active" or holder["execution_state"] != "running"
+                or holder["responsibility_id"] != responsibility_id
+                or holder["assignment_id"] != (assignment_id if kind == "assignment" else None)):
+            continue
+        target = {"kind": "participant", "id": holder_id} if kind == "assignment" else {"kind": "responsibility", "id": identity}
+        return {"reason": reason, "alternative": {
+            "basis": "current_assignment_holder" if kind == "assignment" else "responsible_executive",
+            "holder_participant_id": holder_id, "target": target}}
+    return {"reason": reason}
+
+
 def authorize_execution_control(state: OrganizationState, binding: Mapping[str, Any], target_participant_id: str, action: str) -> Mapping[str, Any]:
     """Authorize control through current work, independently of creator lineage.
 

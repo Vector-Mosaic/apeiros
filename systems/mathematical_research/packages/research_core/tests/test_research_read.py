@@ -162,6 +162,13 @@ class ResearchReadTests(CurrentParticipantReadFixture, unittest.TestCase):
             binding=researcher)
         self.assertEqual(filed["status"], "completed", filed)
         self._candidate("selected-claim")
+        repaired = self._execute(RECORD_CANDIDATE, {
+            "candidate_id": "candidate:selected-repair", "proposal_kind": "lemma",
+            "exact_statement": "The proposed argument applies at n=4.",
+            "standing": {"status": "open", "basis": "A proposed restriction of the argument."},
+            "genealogy": [{"relation": "repair_of", "candidate": {"id": "candidate:selected-claim", "revision": 1}}],
+        })
+        self.assertEqual(repaired["status"], "completed", repaired)
         ids = ["evidence:selected-scope@1", "candidate:selected-claim@1", "evidence:no-such-record@1"]
         receipts = [self._read("read", ids=[key], binding=helper) for key in ids]
         evidence = json.loads(receipts[0]["result"]["items"][0]["readable_content"])
@@ -209,6 +216,10 @@ console.log(JSON.stringify(results));
         self.assertEqual(fields["source_navigation"]["items"][0]["handle"], artifact)
         self.assertIn("All four summands.", fields["source_navigation"]["items"][0]["exact_scope"].values())
         self.assertEqual(shown_candidate["stored"], ids[1])
+        repair_link = receipts[1]["result"]["items"][0]["linked_repair_candidates"]
+        self.assertEqual(repair_link["handles"], ["candidate:selected-repair@1"])
+        self.assertEqual(shown_candidate["shown"]["linked_repair_candidates"], repair_link)
+        self.assertNotIn("canonical_item", shown_candidate["shown"])
         self.assertIn("selected-claim", shown_candidate["shown"]["selected"]["exact_statement"])
         self.assertIn("hypotheses", shown_candidate["shown"]["missing_fields"])
         self.assertNotIn("hypotheses", shown_candidate["shown"]["selected"])
