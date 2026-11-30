@@ -17,6 +17,24 @@ from .participant_authority import (
 from .research_model import deep_thaw
 
 
+_EXACT_SCIENTIFIC_READ_EXAMPLE = """// Set recordId to the returned Evidence or Candidate handle, including @revision for a pinned read.
+const reply = JSON.parse(await tools.rh_mission_research_read({mode: "retrieve",
+  selection: {mode: "read", ids: [recordId], purpose: "Read the selected result and its qualifications"}}));
+const item = reply.result?.items?.[0];
+if (item?.status !== "readable") {
+  text(item ?? reply);
+} else {
+  const body = JSON.parse(item.readable_content);
+  store("scientificRecord:" + item.id, item);
+  const fields = item.kind === "evidence"
+    ? ["exact_scope", "limitations", "non_inferences", "source_navigation"]
+    : ["exact_statement", "standing", "hypotheses", "limitations", "non_inferences", "supporting_refs"];
+  text({id: item.id, kind: item.kind, available_fields: Object.keys(body),
+    selected: Object.fromEntries(fields.filter(k => Object.hasOwn(body, k)).map(k => [k, body[k]])),
+    missing_fields: fields.filter(k => !Object.hasOwn(body, k))});
+}"""
+
+
 class ParticipantMissionInterfaceMixin:
     def admit_participant_runtime(self, *, closeout: bool = False,
                                   admitted_result_digest: str | None = None) -> Mapping[str, Any]:
@@ -509,7 +527,10 @@ class ParticipantMissionInterfaceMixin:
             if parsed["mode"] == "usage":
                 result = {"selection_schema": deep_thaw(research_read_selection_schema()),
                           "source_families": list(RESEARCH_SOURCE_FAMILIES),
+                          "exact_read_guide": {"usage_call": {"mode": "usage", "topics": ["reads"]}},
                           "authority": "Shared scientific reading does not grant maintenance, direction, formal review, Admission or execution control."}
+                if "reads" in parsed.get("topics", ()):
+                    result["exact_read_guide"]["code_mode"] = _EXACT_SCIENTIFIC_READ_EXAMPLE
                 cut = int(self._store.read_root_retrieval_cut()["project_commit"])
             else:
                 result, cut = research_retrieve(

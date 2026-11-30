@@ -115,6 +115,35 @@ still have its exact obstruction.
 
 For example, a new estimate might remove a specific endpoint restriction in an old transform argument without meeting a separate Jensen or zero-counting requirement. Search and read the relevant old argument and consumer, test the exact bridge, and retain the improved endpoint result even if the complete program still fails. Do not announce a revived proof of the target from a shared phrase or dismiss the improvement because it is not a complete proof. This is an illustration, not a claim about the current Mission or a mandated research program.
 
+### Read qualifications and source attachments
+
+Request the worked Code Mode example from the reader with
+`{mode: "usage", topics: ["reads"]}` and display
+`reply.result.exact_read_guide.code_mode` after parsing the reply. Use the
+returned Evidence or Candidate handle, including its revision when checking
+a historical claim. An unversioned handle selects its head at the read cut.
+The outer receipt and its scientific `readable_content` are separate JSON
+values. The fields depend on the record. For example, the authored Evidence
+input `capture_scopes` becomes `source_navigation.items` on an ordinary
+Evidence read. Each entry carries the original artifact's `handle` and its
+recorded `exact_scope`.
+
+A returned empty list differs from an omitted field. Other fields can carry
+the needed qualification, including an Evidence record's `subject` or a
+Candidate's `domain` and `gaps`. Use `load("scientificRecord:" + id)` with the
+returned versioned ID to inspect those fields or the entire saved record when
+the mathematics depends on them. To open an attached original,
+choose its exact handle after inspecting the scopes. In this example,
+`artifactHandle` is the chosen `source_navigation.items` entry's `handle`.
+
+```js
+const reply = JSON.parse(await tools.rh_mission_research_read({mode: "retrieve",
+  selection: {mode: "read", ids: [artifactHandle], purpose: "Read the original supporting calculation"}}));
+const item = reply.result?.items?.[0];
+if (item?.status === "readable") text(item.readable_content);
+else text(item ?? reply);
+```
+
 ### Read original page images
 
 Use the supplied shared reader's actual usage to select `source_read` with an

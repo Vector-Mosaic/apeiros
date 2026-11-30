@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
+import subprocess
 import unittest
 from unittest import mock
 
@@ -137,6 +139,81 @@ class ResearchReadTests(CurrentParticipantReadFixture, unittest.TestCase):
             "standing": {"status": "open", "basis": "An unverified finite fixture."},
         })
         self.assertEqual(result["status"], "completed", result)
+
+    def test_documented_exact_read_examples_show_qualifications_and_follow_the_selected_original(self):
+        researcher = self._assignment("assignment.example-read")
+        helper = self._assignment("assignment.example-helper", role="helper",
+            parent="assignment.example-read", actor=researcher)
+        def usage(request, binding):
+            receipt = self.interface.execute_participant_research_read(request, binding=binding,
+                                                                       participant_query_context=self.key)
+            validate_participant_research_read_result(receipt)
+            return deep_thaw(receipt["result"]["exact_read_guide"])
+        index = usage({"mode": "usage"}, researcher)
+        self.assertNotIn("code_mode", index)
+        example = usage(index["usage_call"], helper)["code_mode"]
+        source = "1 + 3 + 5 + 7 = 16"
+        filed = self._execute("interpret_material", {
+            "evidence_id": "evidence:selected-scope", "interpretation": source, "scope": "n=4",
+            "strength": "exact_finite_identity", "limitations": [],
+            "significance": "Supplies a finite example.",
+            "capture_scopes": [{"adopted_root_material": {"channel": "shell", "content": source},
+                                "exact_scope": "All four summands.", "coverage": "complete_artifact"}]},
+            binding=researcher)
+        self.assertEqual(filed["status"], "completed", filed)
+        self._candidate("selected-claim")
+        ids = ["evidence:selected-scope@1", "candidate:selected-claim@1", "evidence:no-such-record@1"]
+        receipts = [self._read("read", ids=[key], binding=helper) for key in ids]
+        evidence = json.loads(receipts[0]["result"]["items"][0]["readable_content"])
+        artifact = evidence["source_navigation"]["items"][0]["handle"]
+        original = self._read("read", ids=[artifact], binding=helper)
+        guide = Path(__file__).resolve().parents[5] / "docs/systems/mathematical_research/Instructions/Grounding_Discovery_And_Capabilities.md"
+        section = guide.read_text().split("### Read qualifications and source attachments\n")[1].split("\n### ")[0]
+        source_example = section.split("```js\n")[1].split("\n```")[0]
+        # Evaluate the exact published cells on their genuine JSON transport values.
+        # Check each request against the selected real read before exposing its reply.
+        runner = """
+import fs from 'node:fs';
+import vm from 'node:vm';
+import assert from 'node:assert/strict';
+const rows = JSON.parse(fs.readFileSync(0, 'utf8'));
+const results = [];
+for (const {code, id, receipt} of rows) {
+  const output = [];
+  const stored = {};
+  const read = async request => {
+    assert.equal(request.mode, 'retrieve');
+    assert.equal(request.selection.mode, 'read');
+    assert.deepEqual([...request.selection.ids], [id]);
+    assert.ok(request.selection.purpose);
+    return JSON.stringify(receipt);
+  };
+  await vm.runInNewContext('(async()=>{' + code + '})()', {recordId:id, artifactHandle:id,
+    tools:{rh_mission_research_read:read}, text:value=>output.push(value), store:(key,value)=>stored[key]=value});
+  assert.equal(output.length, 1);
+  results.push({shown:output[0], stored:stored['scientificRecord:' + id]?.id});
+}
+console.log(JSON.stringify(results));
+"""
+        rows = [{"code": example, "id": key, "receipt": receipt} for key, receipt in zip(ids, receipts)]
+        rows.append({"code": source_example, "id": artifact, "receipt": original})
+        result = subprocess.run(["node", "--input-type=module", "-e", runner], input=json.dumps(rows),
+                                capture_output=True, text=True, check=True)
+        shown_evidence, shown_candidate, missing, body = json.loads(result.stdout)
+        self.assertEqual(shown_evidence["stored"], ids[0])
+        fields = shown_evidence["shown"]["selected"]
+        self.assertEqual(fields["exact_scope"], "n=4")
+        self.assertEqual(fields["limitations"], [])
+        self.assertEqual(fields["non_inferences"], evidence["non_inferences"])
+        self.assertTrue(fields["non_inferences"])
+        self.assertEqual(fields["source_navigation"]["items"][0]["handle"], artifact)
+        self.assertIn("All four summands.", fields["source_navigation"]["items"][0]["exact_scope"].values())
+        self.assertEqual(shown_candidate["stored"], ids[1])
+        self.assertIn("selected-claim", shown_candidate["shown"]["selected"]["exact_statement"])
+        self.assertIn("hypotheses", shown_candidate["shown"]["missing_fields"])
+        self.assertNotIn("hypotheses", shown_candidate["shown"]["selected"])
+        self.assertEqual(missing, {"shown": receipts[2]["result"]["items"][0]})
+        self.assertEqual(json.loads(body["shown"])["content"], source)
 
     def test_shared_collection_followup_and_signed_cursor_stay_bound_for_researcher(self):
         from research_core import mission_discovery as discovery

@@ -7,9 +7,12 @@ The actual author, A1 triage reviewer, Admission reviewer and admitter must rema
 From your root thread, open the assigned formal tool with `mode=retrieve` and
 `page_size=1`. This obtains your personal grant for the current assignment
 and returns the frozen Candidate with case-specific guidance. A fresh opening
-supplies this request in `first_formal_call`. Use the returned `continue_packet`
-request for the next ordinary page. To read one item at a time, follow
-`next_cursor` with the same page size.
+supplies this request in `first_formal_call`. Every nonfinal page supplies a
+`continue_packet` request. Use it unchanged in the same tool to read the next
+page. The one-item opening offers a standard 25-item continuation. You can
+also follow its `next_cursor` with `page_size=1` to keep reading one item at
+a time. Cursors bind the page size and grant. If the issued request is stale,
+reopen the assigned packet with `mode=retrieve,page_size=1`.
 If the Host pages a large item, follow its private page descriptor for the
 remaining text. Helpers can read under their parent’s established grant.
 The separate `rh_mission_formal_grant` and formal `mode=usage` remain available.

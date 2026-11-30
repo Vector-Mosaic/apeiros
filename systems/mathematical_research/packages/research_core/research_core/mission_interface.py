@@ -325,6 +325,13 @@ _ADMISSION_RETRIEVAL_SCHEMA_VERSION = "mathematical_research.complete_claim_admi
 _ADMISSION_SUBMISSION_SCHEMA_VERSION = "mathematical_research.complete_claim_admission_submission.v1"
 
 
+def _formal_packet_navigation(next_cursor: str | None, page_size: int) -> dict[str, Any]:
+    if next_cursor is None:
+        return {"next_cursor": None}
+    return {"next_cursor": next_cursor,
+            "continue_packet": {"mode": "retrieve", "page_size": page_size, "cursor": next_cursor}}
+
+
 def _require_text(value: Any, location: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise MissionInterfaceError(
@@ -1820,7 +1827,7 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
                 "context": deep_thaw(grant["context"]),
                 "source_closure": "frozen_candidate_authored_exact_owner_refs",
                 "items": selected,
-                "next_cursor": next_cursor,
+                **_formal_packet_navigation(next_cursor, page_size),
                 "canonical_effect": "none",
                 "public_effect": "none",
             }
@@ -2550,10 +2557,12 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
                 if cursor == self._admission_cursor(str(grant["grant_id"]), page_size, index)
             )
             if len(matches) != 1:
-                raise MissionInterfaceError("admission_cursor_invalid", "Admission cursor is stale.")
+                raise MissionInterfaceError("admission_cursor_invalid", "Admission cursor differs from its exact grant/page.")
             position = matches[0]
         selected = items[position : position + page_size]
         next_position = position + len(selected)
+        next_cursor = (self._admission_cursor(str(grant["grant_id"]), page_size, next_position)
+                       if next_position < len(items) else None)
         return deep_freeze(
             {
                 "schema_version": _ADMISSION_RETRIEVAL_SCHEMA_VERSION,
@@ -2566,7 +2575,7 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
                     "reason": second_judgment_request.second_judgment_reason,
                 }} if second_judgment_request is not None else {}),
                 "items": selected,
-                "next_cursor": None if next_position >= len(items) else self._admission_cursor(str(grant["grant_id"]), page_size, next_position),
+                **_formal_packet_navigation(next_cursor, page_size),
                 "canonical_effect": "none", "public_effect": "none",
             }
         )

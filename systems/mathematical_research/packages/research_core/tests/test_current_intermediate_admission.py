@@ -1154,6 +1154,18 @@ class BSDIntermediateAdmissionTests(IntermediateAdmissionHarness):
         self.assertNotIn("frozen_intermediate_candidate", [item["role"] for item in continued["items"]])
         self.assertNotIn("formal_guidance", second)
         self.assertEqual([item["role"] for item in second["items"]], ["admission_context"])
+        self.assertEqual(opening["continue_packet"]["page_size"], 25)
+        self.assertEqual(second["continue_packet"],
+                         {"mode": "retrieve", "page_size": 1, "cursor": second["next_cursor"]})
+        head = self.interface.execute_participant_formal({"mode": "retrieve", "page_size": 2}, grant=grant, binding=reviewer)
+        self.assertEqual(head["continue_packet"], {"mode": "retrieve", "page_size": 2, "cursor": head["next_cursor"]})
+        with self.assertRaises(MissionInterfaceError) as mismatch:
+            self.interface.execute_participant_formal({**head["continue_packet"], "page_size": 1}, grant=grant, binding=reviewer)
+        self.assertEqual(mismatch.exception.code, "admission_cursor_invalid")
+        tail = self.interface.execute_participant_formal(head["continue_packet"], grant=grant, binding=reviewer)
+        self.assertEqual(head["items"] + tail["items"], opening["items"] + continued["items"])
+        self.assertIsNone(tail["next_cursor"])
+        self.assertNotIn("continue_packet", tail)
         self.assertIn("review_finding", usage["submission_fields"])
         self.assertNotIn("terminal_reconstruction", usage)
         with self.assertRaises(MissionInterfaceError) as refused:
@@ -1301,6 +1313,19 @@ class BSDIntermediateAdmissionTests(IntermediateAdmissionHarness):
         complete = open_complete_case(self, self.h, self.interface, self.existing.context_ref, label="bsd-using-lemma",
             promote_ordinary_id="389-rank-comparison",
             supporting_refs=[{"id": "evidence:" + premise["evidence_id"], "revision": premise["revision"]}])
+        triage = {"grant": complete.grants["candidate_a1_reviewer"], "binding": complete.actors["candidate_a1_reviewer"]}
+        first = self.interface.execute_participant_formal({"mode": "retrieve", "page_size": 1}, **triage)
+        self.assertEqual(first["continue_packet"]["page_size"], 25)
+        rest = self.interface.execute_participant_formal(first["continue_packet"], **triage)
+        second = self.interface.execute_participant_formal({"mode": "retrieve", "cursor": first["next_cursor"], "page_size": 1}, **triage)
+        self.assertEqual(second["continue_packet"], {"mode": "retrieve", "page_size": 1, "cursor": second["next_cursor"]})
+        with self.assertRaises(MissionInterfaceError) as mismatch:
+            self.interface.execute_participant_formal({**second["continue_packet"], "page_size": 2}, **triage)
+        self.assertEqual(mismatch.exception.code, "candidate_a1_review_cursor_invalid")
+        third = self.interface.execute_participant_formal(second["continue_packet"], **triage)
+        self.assertEqual(third["items"], rest["items"][1:2])
+        self.assertIsNone(rest["next_cursor"])
+        self.assertNotIn("continue_packet", rest)
         reviewer, grant = complete.assign("admission_reviewer", name="bsd-using-lemma-review")
         self.interface.execute_participant_formal({"mode": "submit", "disposition": "no_material_objection",
             "reconstruction": {"hypotheses": "The fixture uses an integer r.",

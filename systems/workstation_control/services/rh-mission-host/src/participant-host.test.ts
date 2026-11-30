@@ -1159,6 +1159,26 @@ test('an assigned root opens its first formal page in one call; a helper cannot 
     const helperAfter = await toolOwners.formal(tool, first.arguments, principal, context.signal, 'next-read', 'helper-thread')
     assert.equal(helperAfter.next_cursor, 'next')
     assert.deepEqual(calls, [...expected, 'retrieve'])
+    const code = role === 'candidate_a1_reviewer' ? 'candidate_a1_review_cursor_invalid' : 'admission_cursor_invalid'
+    let failure = new MissionBridgeError('private diagnostic', 1, [{ code, message: 'private diagnostic' }],
+      null, undefined, { action: 'execute_participant_formal' })
+    h.bridge.executeParticipantFormal = async () => { throw failure }
+    const failedPage = async (callId: string) => {
+      const reply = await owner.tool(principal.executionId, { threadId: principal.nativeThreadId, turnId: 'turn', callId,
+        namespace: null, tool, arguments: { mode: 'retrieve', page_size: 3, cursor: 'a'.repeat(64) } }, context)
+      assert.equal(reply.success, false)
+      assert.doesNotMatch(reply.contentItems[0]!.text, /private diagnostic/)
+      return JSON.parse(reply.contentItems[0]!.text)
+    }
+    const denied = await failedPage('wrong-page-size')
+    assert.equal(denied.status, 'read_failed')
+    assert.equal(denied.error.code, code)
+    assert.match(denied.correction.message, /continue_packet/)
+    assert.deepEqual(denied.correction.reopen_call, first)
+    failure = new MissionBridgeError('private diagnostic', 1, [{ code }], 'SIGTERM', undefined, { action: 'execute_participant_formal' })
+    const interrupted = await failedPage('interrupted-page-read')
+    assert.equal(interrupted.error.outcome, 'unresolved')
+    assert.equal(interrupted.correction, undefined)
   })
 })
 

@@ -157,7 +157,32 @@ export function participantInspectionUsage(): Record<string, unknown> {
       organization: { required: ['operation', 'target'], optional: ['after', 'limit'],
         fields: { after: 'The organization owner continuation pair [record_kind, record_id].', limit: { default: 50, minimum: 1, maximum: 200 } },
         example: { operation: 'organization', target: { kind: 'responsibility', id: '<responsibility-id>' }, limit: 20 },
-        returns: 'One owner page and its authorized execution/source bindings; retain the owner continuation rather than assuming complete membership.' },
+        returns: 'organization.target is the requested owner row. Its revision is on the row and its assignment brief is in document.instructions. organization.records is the participant membership page; organization.next_after continues that page. executions contains the admitted source bindings.',
+        code_mode: `// Set assignmentId to the selected assignment ID.
+let reply = JSON.parse(await tools.rh_mission_inspect({
+  operation: "organization", target: {kind: "assignment", id: assignmentId}, limit: 5
+}));
+if (reply.transport === "host_private_json_pages") {
+  const parts = [reply.content];
+  while (!reply.complete) {
+    reply = JSON.parse(await tools.rh_mission_page({handle: reply.handle, offset: reply.next_offset}));
+    if (reply.transport !== "host_private_json_pages") throw Error(JSON.stringify(reply));
+    parts.push(reply.content);
+  }
+  reply = JSON.parse(parts.join(""));
+}
+const org = reply.organization;
+if (!org?.target) {
+  text(org ?? reply);
+} else {
+  const {record_id, revision, document} = org.target;
+  const brief = Object.hasOwn(document, "instructions") ? {instructions: document.instructions}
+    : {missing_field: "instructions", available_fields: Object.keys(document)};
+  text({id: record_id, revision, ...brief, holder: document.current_holder_participant_id,
+    members: org.records.map(row => ({id: row.record_id, role: row.document.role,
+      assignment_id: row.document.assignment_id, responsibility_id: row.document.responsibility_id})),
+    next_after: org.next_after});
+}` },
       activity: { required: common, optional: ['incarnation', 'cursor', 'limit'],
         fields: { incarnation: 'Exact authorized diagnostic source; omitted fresh reads use the latest source. Continuation always selects its original source.',
           cursor: 'Exact returned activity cursor.', limit: { default: 200, minimum: 1, maximum: 500 } },

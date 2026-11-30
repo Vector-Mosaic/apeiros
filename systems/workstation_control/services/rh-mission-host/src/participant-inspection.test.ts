@@ -3,9 +3,11 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { runInNewContext } from 'node:vm'
 import { ParticipantInspection, type ParticipantInspectionExecution, type ParticipantInspectionOwners,
   type ParticipantObservationReader, participantInspectionUsage } from './participant-inspection.js'
 import type { ParticipantCaller } from './participant-communications.js'
+import { ParticipantResultCustody, PARTICIPANT_RESULT_PAGE_BYTES } from './participant-results.js'
 
 const caller: ParticipantCaller = { participantId: 'role1', executionId: 'role1-execution', nativeThreadId: 'role1-thread' }
 const target = { kind: 'responsibility', id: 'investigation-A' }
@@ -147,4 +149,49 @@ test('organization forwards one bounded owner page and exact reads request only 
   assert.deepEqual(f.authorizations.at(-1), { target, selection: { executionId: execution.executionId } })
   const usage = participantInspectionUsage()
   assert.deepEqual(Object.keys(usage.operations as object).sort(), ['activity', 'content', 'history', 'history_content', 'organization', 'snapshot'])
+})
+
+test('organization usage example shows the selected assignment and its paged members, including absent targets', async t => {
+  const f = await fixture(t)
+  const pages = new ParticipantResultCustody(f.directory)
+  const guide = participantInspectionUsage().operations as { organization: { code_mode: string } }
+  const id = 'assignment-A'
+  const holder = 'participant-A'
+  const members = [{record_kind: 'participant', record_id: holder, revision: 3,
+    document: {role: 'researcher', assignment_id: id, responsibility_id: 'investigation-A'}}]
+  const after = ['participant', holder]
+  const selected = {record_kind: 'assignment', record_id: id, revision: 5,
+    document: {instructions: 'Read the bound for this curve.', current_holder_participant_id: holder}}
+  const run = async (organization: Record<string, unknown>) => {
+    const inspector = new ParticipantInspection(f.directory, {...f.owners,
+      authorize: async (_caller, destination, selection) => {
+        assert.deepEqual(destination, {kind: 'assignment', id})
+        assert.deepEqual(selection, {limit: 5})
+        return {organization, executions: []}
+      }}, f.reader)
+    const output: unknown[] = []
+    const tools = {
+      rh_mission_inspect: async (request: unknown) => JSON.stringify(await pages.begin(
+        await inspector.execute(request, caller), caller, 'example-read')),
+      rh_mission_page: async (request: unknown) => JSON.stringify(await pages.read(request, caller)),
+    }
+    await runInNewContext('(async()=>{\n' + guide.organization.code_mode + '\n})()', {
+      tools, assignmentId: id, text: (value: unknown) => output.push(structuredClone(value)),
+    })
+    assert.equal(output.length, 1)
+    return output[0]
+  }
+  // Keep additional material in the real transport while displaying only selected owner/member fields.
+  const shown = await run({state: 'present', target: selected, records: members, next_after: after,
+    authorization: {fixture: 'å'.repeat(PARTICIPANT_RESULT_PAGE_BYTES)}})
+  assert.deepEqual(shown, {id, revision: 5, instructions: selected.document.instructions, holder,
+    members: [{id: holder, role: 'researcher', assignment_id: id, responsibility_id: 'investigation-A'}], next_after: after})
+  const vacant = await run({state: 'present', target: selected, records: [], next_after: null})
+  assert.deepEqual(vacant, {id, revision: 5, instructions: selected.document.instructions, holder, members: [], next_after: null})
+  const absent = {state: 'absent', target: null, records: [], next_after: null}
+  assert.deepEqual(await run(absent), absent)
+  const omitted = await run({state: 'present', target: {...selected, document: {current_holder_participant_id: holder}},
+    records: [], next_after: null})
+  assert.deepEqual(omitted, {id, revision: 5, missing_field: 'instructions', available_fields: ['current_holder_participant_id'],
+    holder, members: [], next_after: null})
 })

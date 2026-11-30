@@ -1514,6 +1514,12 @@ direct-child ancestry or transfer personal formal authority to a successor.
 The assigned participant can open its first page directly from its root
 thread. The Host resolves the personal grant for that participant and current
 assignment revision, then reads the frozen target through the formal owner.
+Every nonfinal formal page supplies an executable `continue_packet` for the
+same tool. On the one-item participant opening this offers a standard 25-item
+continuation past the first item. Its `next_cursor` also supports continuing
+at one item per page. All other continuations retain the issued page size.
+On a rejected A1 or Admission cursor the Host identifies the formal error and
+provides a way to reopen the participant's assigned packet.
 Role1 and the assignee can also request the grant explicitly. A helper can
 read within an established parent grant. Only the eligible root holder can
 exercise the assigned review or decision authority. The Host

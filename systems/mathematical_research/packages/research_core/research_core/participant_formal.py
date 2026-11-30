@@ -473,14 +473,14 @@ def execute_participant_formal(service: Any, request: Mapping[str, Any], *, gran
         packet = (service._candidate_a1_review_retrieve(parsed, grant) if role == "candidate_a1_reviewer"
                   else service._admission_retrieve(parsed, grant))
         if parsed.get("page_size") == 1 and "cursor" not in parsed:
-            opening = {"formal_guidance": _formal_usage(service, grant)}
+            opening = {"formal_guidance": _formal_usage(service, grant), **packet}
             if packet["next_cursor"] is not None:
                 # The ordinary cursor binds page size. Offer the standard packet size
                 # starting after this first item, so a long case need not be read one item at a time.
                 cursor = (service._candidate_a1_review_cursor(grant_id=grant["grant_id"], page_size=25, position=1)
                           if role == "candidate_a1_reviewer" else service._admission_cursor(grant["grant_id"], 25, 1))
                 opening["continue_packet"] = {"mode": "retrieve", "page_size": 25, "cursor": cursor}
-            return deep_freeze({**opening, **packet})
+            return deep_freeze(opening)
         return packet
     return (_submit_triage(service, parsed, grant, authority) if role == "candidate_a1_reviewer"
             else _submit_admission(service, parsed, grant, authority))

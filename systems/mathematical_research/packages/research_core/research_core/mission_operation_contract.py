@@ -2747,7 +2747,11 @@ def validate_participant_research_read_result(value: Mapping[str, Any]) -> Mappi
             "selection_schema": {"type": "object"},
             "source_families": _array(_enum(*RESEARCH_SOURCE_FAMILIES), nonempty=True),
             "authority": _TEXT,
-        })}),
+            "exact_read_guide": _closed({
+                "usage_call": _closed({"mode": {"const": "usage"}, "topics": {"const": ["reads"]}}),
+                "code_mode": _TEXT,
+            }, required=("usage_call",)),
+        }, required=("selection_schema", "source_families", "authority"))}),
         _closed({**envelope, "mode": {"const": "retrieve"}, "result": retained_result,
                  "page_images": _PAGE_IMAGES}, required=(*envelope, "mode", "result")),
     ]}

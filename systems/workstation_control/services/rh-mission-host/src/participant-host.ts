@@ -289,6 +289,21 @@ function organizationReadBusy(error: unknown, mode: 'mission_execution' | 'origi
     (owner as JsonObject).code === 'mission_operation_unavailable'
 }
 
+function formalCursorFailure(error: unknown, tool: string, request: JsonObject): JsonObject | null {
+  if (request.mode !== 'retrieve' || typeof request.cursor !== 'string' ||
+      !(error instanceof MissionBridgeError) || error.exitCode !== 1 || error.terminationSignal !== null ||
+      error.processDiagnostic.responseError !== null || error.commandDiagnostic?.action !== 'execute_participant_formal' ||
+      error.ownerErrors.length !== 1) return null
+  const code = tool === 'rh_mission_admission' ? 'admission_cursor_invalid'
+    : tool === 'rh_mission_a1_review' ? 'candidate_a1_review_cursor_invalid' : null
+  const [issue] = error.ownerErrors
+  if (!code || !issue || typeof issue !== 'object' || Array.isArray(issue) || (issue as JsonObject).code !== code) return null
+  return { error: { code }, correction: {
+    message: 'Use the previous page’s continue_packet request unchanged. Each cursor is bound to its grant and page_size. If the request is unavailable or stale, reopen this assigned packet.',
+    reopen_call: { tool, arguments: { mode: 'retrieve', page_size: 1 } },
+  }, meaning: 'No page was returned.' }
+}
+
 function intermediateSubmissionCorrection(error: unknown, request: JsonObject): string | null {
   if (!(error instanceof MissionBridgeError) || error.exitCode !== 1 || error.terminationSignal !== null ||
       error.processDiagnostic.responseError !== null || error.commandDiagnostic?.action !== 'execute_participant_formal' ||
@@ -2126,8 +2141,9 @@ export class ParticipantMissionHost {
       const submissionCorrection = reviewRequest && admittedRequestDigest !== null && ownerDispatchStarted && !responseRecorded
         ? intermediateSubmissionCorrection(error, reviewRequest) : null
       if (readOnly) {
-        response = { status: 'read_failed', operation_id: originalId, error: wireError(error),
-          meaning: 'This read returned no usable result. Its operation_id identifies this call; it is not a mutating operation receipt. Use the tool usage contract to correct an invalid request; unresolved owner failures require diagnosis.' }
+        response = { status: 'read_failed', operation_id: originalId,
+          ...(formalCursorFailure(error, call.tool, argumentsObject) ?? { error: wireError(error),
+            meaning: 'This read returned no usable result. Its operation_id identifies this call; it is not a mutating operation receipt. Use the tool usage contract to correct an invalid request; unresolved owner failures require diagnosis.' }) }
       } else if (call.tool === 'rh_mission_message' && messageRequest.operation === 'send' && admittedRequestDigest !== null
           && !responseRecorded && error instanceof ParticipantSendRequestError) {
         response = { status: 'rejected', operation_id: originalId, error: { code: 'participant_message_send_invalid', outcome: 'not_executed' },
