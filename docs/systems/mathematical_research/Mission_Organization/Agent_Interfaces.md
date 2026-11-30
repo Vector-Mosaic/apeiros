@@ -722,6 +722,20 @@ the new participant permission and succession arrangement is implemented.
 
 ## Formal roles and exact admission authority
 
+Role1 can open an intermediate Case and commission its chosen independent
+reviewer with one `rh_mission_organization` request,
+`operation=commission_intermediate_review`. The `case` is the standalone
+opening proposal. The `reviewer` identifies the assignment, investigator,
+launch, responsibility, instructions and exact Context. The Host supplies
+the reviewer role and the frozen Case ID, revision and digest returned by the
+formal owner. The ordinary assignment owner controls launch and the personal
+grant owner checks scientific independence. The Case and the assignment
+have separate receipts. After a partial or interrupted commission, repeating
+the same request under the original Role1 execution recovers the opening
+and proceeds from the assignment's actual state. A successor can inspect the
+opened Case and organization before issuing its own direction. Standalone
+Case opening and assignment remain available.
+
 Direct contributions and ordinary account maintenance do not acquire formal
 review, Admission, canonical or public powers. A purported proof or disproof of the Mission target retains its immediate claim-preservation and independent-review
 obligations regardless of which role finds it. A helper's completion message,
@@ -746,12 +760,16 @@ can still reach a holder. Role1 checks the current assignments, commissions
 independent review and starts private manuscript work for the exact revision.
 Each formal participant retains responsibility for their own disposition.
 
-When a formal participant calls before receiving its personal grant, the Host
-reports that it stopped the call before dispatch. The assigned participant can
-resolve its own grant with `rh_mission_formal_grant` using its participant ID
-and current assignment revision. For a rejected submission, the original
-operation read returns its exact contents. After receiving the grant, the
-participant checks the current Case or A1 and decides whether to submit anew.
+The assigned reviewer's root thread can open its Case or A1 with one formal
+retrieval. On the initial read the Host obtains the personal grant for the
+current assignment. The supplied one-item opening returns the first item and
+guidance for that role. A helper can use an established parent grant for
+permitted reads. The assignee and Role1 retain the explicit
+`rh_mission_formal_grant` operation.
+A submission requires an established grant and the holder's own judgment.
+For a submission rejected before dispatch, the original operation read returns
+its exact contents. The participant checks the current Case or A1 before
+deciding whether to submit anew.
 If Role1 or the assignee requests a new grant after the Case has a signed
 Decision, the Host returns Core's refusal and a direct read of that Decision.
 If the reply was lost after dispatch, recover the original operation before

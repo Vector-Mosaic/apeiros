@@ -138,6 +138,11 @@ payload digest. If your retained native tool lacks the fields for opening
 or escalating the case, use `rh_mission_organization` with
 `operation=open_intermediate_admission_case` and the same request as
 `input`. Its `usage` operation supplies the exact schema.
+When you have already chosen the independent reviewer, its Context and its
+brief, use `rh_mission_organization` with `operation=commission_intermediate_review`
+to open the Case and assign that reviewer in one request. Pass the opening
+as `case`, and the named assignment and Context as `reviewer`. After an
+interrupted reply, repeat that same commission with the same IDs.
 Assign a reviewer independent of the argument's authors, including anyone
 who derived the proposition in the linked construction. In BSD, one favorable
 independent review ordinarily publishes an intermediate claim. If a pivotal

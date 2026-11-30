@@ -704,6 +704,26 @@ class BSDIntermediateAdmissionTests(IntermediateAdmissionHarness):
     project = BSD
     run_genesis = bsd_genesis.BSDMissionGenesisCliTests.run_genesis
 
+    def test_commissioned_case_original_effect_recovers_exact_reviewer_target(self):
+        candidate = self.candidate("commission", "The fixture's integer is even.", "It is twice an integer.")
+        request = {"commissioned_intermediate_case": {"candidate_ref": candidate, "intermediate": {
+            "claim_id": "claim.BSD-COMMISSION-FIXTURE", "expected_head": None, "dependencies": [],
+            "change_basis": "Independently examine the stated implication."}}}
+        operation = "fixture-commissioned-opening"
+        with self.assertRaises(MissionInterfaceError):
+            self.interface.open_participant_admission_case(request, binding=self.reader, operation_id=operation + "-unauthorized")
+        opened = self.interface.open_participant_admission_case(request, binding=self.h.role1, operation_id=operation)
+        with self.assertRaises(MissionInterfaceError):
+            self.interface.open_participant_admission_case(request, binding=self.h.role1, operation_id=operation)
+        original = self.interface.original_participant_operation(operation, binding=self.h.role1)
+        self.assertEqual(original["operation"], "open_commissioned_intermediate_case")
+        self.assertEqual(len(original["effects"]), 1)
+        case = _evidence_ref(opened["case_ref"])
+        self.assertIn({"kind": "evidence", "identity": case.evidence_id, "revision": case.revision,
+            "payload_sha256": case.payload_sha256}, original["effects"][0]["participant_operation"]["owner_references"])
+        _, grant = self.assign_case(opened, "admission_reviewer", "commission-reviewer")
+        self.assertEqual(grant["case_ref"]["evidence_id"], case.evidence_id)
+
     def setUp(self):
         from research_core.canonical_snapshot import load_canonical_snapshot
 
@@ -1123,6 +1143,17 @@ class BSDIntermediateAdmissionTests(IntermediateAdmissionHarness):
         usage = self.interface.execute_participant_formal({"mode": "usage"}, grant=grant, binding=reviewer)
         self.assertEqual(usage["target_retrieval_handle"], opened["retrieval_handle"])
         self.assertEqual(self.read_item(usage["target_retrieval_handle"], binding=reviewer)["subject"]["claim_id"], claim_id)
+        opening = self.interface.execute_participant_formal({"mode": "retrieve", "page_size": 1}, grant=grant, binding=reviewer)
+        self.assertEqual(opening["formal_guidance"], usage)
+        self.assertEqual([item["role"] for item in opening["items"]], ["frozen_intermediate_candidate"])
+        second = self.interface.execute_participant_formal({"mode": "retrieve", "page_size": 1, "cursor": opening["next_cursor"]},
+                                                          grant=grant, binding=reviewer)
+        continued = self.interface.execute_participant_formal(opening["continue_packet"], grant=grant, binding=reviewer)
+        self.assertEqual(continued["items"][0], second["items"][0])
+        self.assertIn("admission_case", [item["role"] for item in continued["items"]])
+        self.assertNotIn("frozen_intermediate_candidate", [item["role"] for item in continued["items"]])
+        self.assertNotIn("formal_guidance", second)
+        self.assertEqual([item["role"] for item in second["items"]], ["admission_context"])
         self.assertIn("review_finding", usage["submission_fields"])
         self.assertNotIn("terminal_reconstruction", usage)
         with self.assertRaises(MissionInterfaceError) as refused:

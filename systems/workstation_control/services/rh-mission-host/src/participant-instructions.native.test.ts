@@ -32,7 +32,7 @@ import { readReleaseModelRuntimeProfile, RELEASE_CODEX_CLI_RELATIVE_PATH } from 
 import { effectiveParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
 import { effectiveParticipantModelRequest } from './participant-model-policy.js'
 import { deliverCurrentMissionPurpose, deliverParticipantRuntimePolicy, participantRuntimeHelperAuthorityText, participantRuntimePolicyText } from './participant-runtime-policy.js'
-import { ParticipantOperationCustody } from './participant-results.js'
+import { PARTICIPANT_RESULT_PAGE_BYTES, ParticipantOperationCustody, ParticipantResultCustody } from './participant-results.js'
 import { ParticipantCommunications, participantDigest, type ParticipantCommunication } from './participant-communications.js'
 import { participantGoalObjective } from './participant-host.js'
 
@@ -982,15 +982,23 @@ test('first native requests after held recovery carry complete current Role1 ins
     const appServerCwd = path.join(root, 'app-server')
     const releaseA = path.join(root, 'release-a')
     const releaseB = path.join(root, 'release-b')
+    const commonSource = path.join(INSTRUCTIONS, 'AGENTS.md')
+    const selectedCommon = fs.readFileSync(path.join(repo, commonSource), 'utf8')
+    const shellWait = selectedCommon.split('\n\n').find(paragraph => paragraph.includes('on `tools.exec_command`'))
+    assert.ok(shellWait, 'selected common guidance must identify the shell command wait')
+    assert.ok(shellWait.includes('omit `yield_time_ms`') && shellWait.includes('independent work')
+      && shellWait.includes('`tools.write_stdin`'), 'selected common guidance must cover the foreground wait, early return and collection')
     for (const directory of [codexHome, workspace, appServerCwd]) fs.mkdirSync(directory, { mode: 0o700 })
-    for (const relative of [path.join(INSTRUCTIONS, 'AGENTS.md'), path.join(INSTRUCTIONS, 'executive', 'AGENTS.md'),
+    for (const relative of [commonSource, path.join(INSTRUCTIONS, 'executive', 'AGENTS.md'),
       path.join(INSTRUCTIONS, 'executive', 'role1', 'AGENTS.md')]) {
       const original = path.join(repo, relative)
       assert.ok(fs.lstatSync(original).isFile() && !fs.lstatSync(original).isSymbolicLink())
       for (const release of [releaseA, releaseB]) {
         const destination = path.join(release, relative)
         fs.mkdirSync(path.dirname(destination), { recursive: true, mode: 0o700 })
-        fs.writeFileSync(destination, fs.readFileSync(original), { flag: 'wx', mode: 0o400 })
+        const content = relative === commonSource && release === releaseA
+          ? selectedCommon.replace(shellWait, '') : fs.readFileSync(original)
+        fs.writeFileSync(destination, content, { flag: 'wx', mode: 0o400 })
       }
     }
     for (const [runtime, release] of [[seedRuntime, releaseA], [selectedRuntime, releaseB]] as const) {
@@ -1049,6 +1057,7 @@ test('first native requests after held recovery carry complete current Role1 ins
             .map((item: Record<string, any>) => item.content.map((part: Record<string, any>) => part.text ?? '').join('\n')).join('\n')
           assert.equal(developerText.split(originalDeveloperInstructions).length - 1, 1,
             'first root and fork-none requests must each contain one complete copy of the configured instructions')
+          assert.ok(!developerText.includes(shellWait), 'retained family starts on the previous shell guidance')
           if (threadId === rootId && seedRuntime === selectedRuntime) {
             assert.ok(developerText.includes(originalPolicy.policyRevision), 'fresh root must also receive the checked runtime policy')
             const seedPolicy = body.input.filter((item: Record<string, any>) => item.type === 'message' && item.role === 'developer'
@@ -1081,6 +1090,8 @@ test('first native requests after held recovery carry complete current Role1 ins
           'retained request omitted the complete selected catalog model instructions at developer authority')
         assert.equal(developerMessages.join('\n').split(currentDeveloperInstructions).length - 1, 1,
           'first recovered root/helper request must contain one full copy of the exact changed configuration')
+        assert.equal(currentDeveloperInstructions.split(shellWait).length, 2,
+          'the retained root and organic helper must receive the new shell wait choices in their current developer instructions')
         const equivalentPolicy = currentPolicyText.replace(currentDeveloperInstructions,
           'Use the identical developer instructions already supplied above.')
         // The previous receipt remains in history. If only the role body changed,
@@ -1543,6 +1554,179 @@ test('native assignment instruction projection retains exact communication reads
     try {
       if (boundary?.isReady()) {
         if (originalThread) await boundary.retireManagedParticipant(originalThread, { interrupt: true })
+        await boundary.stop()
+      }
+    } finally {
+      if (priorHome === undefined) delete process.env.CODEX_HOME
+      else process.env.CODEX_HOME = priorHome
+      server.closeAllConnections()
+      if (server.listening) await new Promise<void>(resolve => server.close(() => resolve()))
+      if (passed) fs.rmSync(root, { recursive: true })
+    }
+  }
+})
+
+test('retained native worker selects discovery fields across private transport pages in one Code Mode call', {
+  skip: process.env.RH_MANAGED_NATIVE_CODEX ? false : 'requires the closed staging managed-native runtime selector',
+  timeout: 90_000,
+}, async t => {
+  const binary = requiredPath('RH_MANAGED_NATIVE_CODEX')
+  const catalog = requiredPath('RH_MANAGED_NATIVE_MODEL_CATALOG')
+  const parent = requiredPath('RH_MANAGED_NATIVE_FIXTURE_ROOT')
+  for (const key of ['OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_ACCESS_TOKEN']) assert.equal(Boolean(process.env[key]), false)
+  const root = fs.mkdtempSync(path.join(parent, 'discovery-projection-'))
+  const home = path.join(root, 'codex-home'), workspace = path.join(root, 'workspace'), cwd = path.join(root, 'app-server')
+  for (const directory of [home, workspace, cwd]) fs.mkdirSync(directory, { mode: 0o700 })
+  const priorHome = process.env.CODEX_HOME
+  const pages = new ParticipantResultCustody(path.join(root, 'stored-results'))
+  const read = 'rh_mission_research_read', page = 'rh_mission_research_read_page'
+  const marker = 'NATIVE_FIXTURE_BODY_MUST_STAY_INSIDE_CODE_MODE'
+  const bulky = marker + 'ℚ'.repeat(PARTICIPANT_RESULT_PAGE_BYTES)
+  // The selected qualification sits past two entire physical pages. A preview of
+  // the first page cannot satisfy the assertion. Only the source body is synthetic.
+  const discovery = { result: { mode: 'discover', items: [
+    { record_id: 'first-record', passage: { text: bulky } },
+    { record_id: 'last-record', passage: { text: 'Only for the fixed twist.' } },
+  ] } }
+  const input = { mode: 'retrieve', selection: { mode: 'discover', purpose: 'Inspect a selected result.', query: 'twist' } }
+  const family: string[] = []
+  const fullOffsets: number[] = [], rawOffsets: number[] = [], refusedOffsets: number[] = []
+  let retained = '', requests = 0, reads = 0, finished = 0
+  let boundary: CodexAppServerBoundary | undefined
+  let failure: unknown, passed = false
+  const server = http.createServer((request, response) => {
+    void (async () => {
+      assert.equal(request.url, '/v1/responses')
+      assert.equal(request.method, 'POST')
+      assert.equal(request.headers.authorization, undefined)
+      const chunks: Buffer[] = []
+      for await (const chunk of request) chunks.push(Buffer.from(chunk))
+      const wire = Buffer.concat(chunks).toString('utf8')
+      assert.ok(!wire.includes(marker) && !wire.includes('ℚ'.repeat(1024)), 'raw source passage reached provider context')
+      const body = object(JSON.parse(wire))
+      assert.equal(body.model, MODEL)
+      const thread = request.headers['thread-id']
+      assert.equal(typeof thread, 'string')
+      family.push(thread as string)
+      requests++
+      const call = { response, threadId: thread as string, sequence: requests, body, answered: false }
+      if (requests === 1) {
+        answerFamily(call, 'Retain this original worker and its tool roster for the next turn.')
+      } else if (requests === 2) {
+        assert.equal(thread, retained)
+        // This reproduces the failed production idiom without any page-handling
+        // code in the ordinary request. The second request explicitly selects raw transport.
+        answerFamily(call, { type: 'custom_tool_call', name: 'exec', call_id: 'research-projection', input:
+          'const request=' + JSON.stringify(input) + ';\n'
+          + 'const answer=JSON.parse(await tools.rh_mission_research_read(request));\n'
+          + 'const selected=answer.result.items.map(item=>item.record_id);\n'
+          + 'const raw=JSON.parse(await tools.rh_mission_research_read.firstPage(request));\n'
+          + 'const next=JSON.parse(await tools.rh_mission_research_read_page({handle:raw.handle,offset:raw.next_offset}));\n'
+          + 'let failedAtOffset=false; try { await tools.rh_mission_research_read({...request,selection:{...request.selection,query:"refused continuation"}}); }'
+          + ' catch (error) { failedAtOffset=/Research result incomplete at/.test(error.message) && error.message.includes(\'"offset":\'); }\n'
+          + 'text(JSON.stringify({selected,last:answer.result.items.at(-1).passage.text,failedAtOffset,'
+          + 'firstCharacters:answer.result.items[0].passage.text.length,rawTransport:raw.transport,'
+          + 'rawPartial:!raw.complete,rawAdvanced:next.offset===raw.next_offset && next.handle===raw.handle}));' })
+      } else {
+        assert.equal(requests, 3, 'no intermediate model request is needed to fetch a transport page')
+        const entry = body.input.find((item: Record<string, any>) => item.type === 'custom_tool_call_output'
+          && item.call_id === 'research-projection')
+        const output = typeof entry?.output === 'string' ? entry.output : entry?.output?.filter(
+          (part: Record<string, any>) => part.type === 'input_text').map((part: Record<string, any>) => part.text).join('\n')
+        assert.equal(typeof output, 'string')
+        const receipt = output.split('\n').find((line: string) => line.startsWith('{"selected":'))
+        assert.ok(receipt, 'worker failed to select fields from the logical research result')
+        assert.deepEqual(JSON.parse(receipt), { selected: ['first-record', 'last-record'], last: 'Only for the fixed twist.',
+          failedAtOffset: true, firstCharacters: bulky.length, rawTransport: 'host_private_json_pages', rawPartial: true, rawAdvanced: true })
+        answerFamily(call, 'The selected original result is readable.')
+      }
+    })().catch(error => { failure = error; response.destroy() })
+  })
+  server.on('upgrade', (_request, socket) => {
+    socket.on('error', () => socket.destroy())
+    socket.end('HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+  })
+  const deadline = Date.now() + 60_000
+  const awaitCompletion = async (count: number) => {
+    while (finished < count) {
+      if (failure) throw failure
+      t.signal.throwIfAborted()
+      assert.ok(Date.now() < deadline, 'native research-read projection fixture exceeded its deadline')
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    if (failure) throw failure
+  }
+  try {
+    await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
+    const address = server.address()
+    assert.ok(address && typeof address !== 'string')
+    fs.writeFileSync(path.join(home, 'config.toml'), ['model = "' + MODEL + '"', 'model_provider = "openai"',
+      'cli_auth_credentials_store = "file"', 'project_root_markers = []',
+      'openai_base_url = "http://127.0.0.1:' + address.port + '/v1"', ''].join('\n'))
+    process.env.CODEX_HOME = home
+    boundary = new CodexAppServerBoundary(binary, workspace, { restartOnUnexpectedExit: false,
+      goalPolicy: { permissionProfileId: 'staging-discovery-projection', expectedCliVersion: CLI_VERSION,
+        expectedModelProvider: 'openai', expectedModel: MODEL, reasoningEffort: 'ultra', organicHelperReasoningEffort: 'ultra',
+        modelCatalogPath: catalog, appServerCwd: cwd, protectedRoot: home, readOnlyRoots: [path.dirname(binary), path.dirname(catalog)],
+        networkAccess: false },
+      trustedMcpServerIds: [], trustedAppIds: [], onGoalTermination: async () => undefined, onMissionFence: async () => undefined,
+      onManagedParticipantIdentityMaterialized: async identity => { retained = identity.threadId },
+      onExecutionObservation: event => {
+        if (event.phase === 'received' && event.kind === 'lifecycle' && event.source_method === 'turn/completed'
+            && event.details.stage === 'turn_completed') {
+          finished++
+          if (event.details.state === 'failed') failure ??= new Error('native recovery test turn failed')
+        }
+      },
+      dynamicToolHandler: async call => {
+        assert.equal(call.threadId, retained)
+        const binding = { participantId: 'researcher.staging', executionId: 'staging-reader', nativeThreadId: call.threadId }
+        if (call.tool === read) {
+          reads++
+          assert.deepEqual(call.arguments, reads === 3 ? { ...input, selection: { ...input.selection, query: 'refused continuation' } } : input)
+          return pages.project(discovery, true, binding, call.callId)
+        }
+        assert.equal(call.tool, page)
+        const physical = await pages.read(call.arguments, binding)
+        if (reads === 3) {
+          refusedOffsets.push(physical.offset as number)
+          return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ error: { code: 'unavailable' } }) }] }
+        }
+        const collectedOffsets = reads === 1 ? fullOffsets : rawOffsets
+        collectedOffsets.push(physical.offset as number)
+        return { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify(physical) }] }
+      },
+    })
+    const original: ManagedParticipantRequest = { executionId: 'staging-reader', mode: 'turn',
+      objective: 'Read selected research in an isolated staging fixture.',
+      initialInput: { deliveryId: 'first-staging-turn', text: 'Preserve this worker for a later read.' },
+      developerInstructions: 'Credentialless deterministic staging fixture.', allowInternalHelpers: true,
+      dynamicTools: [{ type: 'function', name: read, description: 'Shared scientific research retrieval.',
+        inputSchema: { type: 'object', properties: { mode: { type: 'string' }, selection: { type: 'object' } }, required: ['mode'] } },
+      { type: 'function', name: page, description: 'Fetch one private physical page.',
+        inputSchema: { type: 'object', properties: { handle: { type: 'string' }, offset: { type: 'integer' } }, required: ['handle', 'offset'] } }],
+      environments: [{ environmentId: 'local', cwd: workspace }], selectedCapabilities: { localRoots: [], mcpServers: [], apps: [], browser: null } }
+    const identity = await boundary.startManagedParticipant(original, t.signal)
+    await awaitCompletion(1)
+    assert.equal((await boundary.parkManagedParticipant(identity.threadId, 'operator_stop')).state, 'parked')
+    const resumed = await boundary.resumeManagedParticipant(identity.threadId, original, t.signal)
+    assert.equal(resumed.threadId, identity.threadId)
+    const sent = await boundary.presentParticipantInput(identity.threadId, { deliveryId: 'resumed-staging-turn', text: 'Read the selected search now.' })
+    assert.equal(sent.state, 'accepted')
+    await awaitCompletion(2)
+    assert.deepEqual(family, Array(3).fill(identity.threadId))
+    assert.equal(reads, 3)
+    assert.ok(fullOffsets.length >= 2)
+    assert.deepEqual(rawOffsets, [fullOffsets[0]])
+    assert.deepEqual(refusedOffsets, [fullOffsets[0]])
+    t.diagnostic(JSON.stringify({ retained_thread: true, provider_requests: requests, selected_records: 2,
+      full_result_page_continuations: fullOffsets.length, explicit_page_continuations: rawOffsets.length,
+      incomplete_result_rejected: true, original_body_in_provider_context: false }))
+    passed = true
+  } finally {
+    try {
+      if (boundary?.isReady()) {
+        if (retained) await boundary.retireManagedParticipant(retained, { interrupt: true })
         await boundary.stop()
       }
     } finally {

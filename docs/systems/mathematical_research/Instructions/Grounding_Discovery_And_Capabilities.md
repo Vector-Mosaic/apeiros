@@ -72,6 +72,14 @@ connections could help; it may be the first or only search. **Combined discovery
 search** (`combined`) brings both match bases into one explicitly selected query.
 Use either route again, switch routes or combine their findings when useful;
 there is no fixed sequence, required fallback or requirement to try both.
+Inside Code Mode, `JSON.parse(await tools.rh_mission_research_read(request))`
+returns the selected JSON result across its private byte pages. Select the useful
+fields before calling `text(...)`. Further search cursors, source material and
+page images are separate selections. To inspect only the first transport page,
+use `tools.rh_mission_research_read.firstPage(request)`. If more bytes are
+needed, pass the returned handle and exact next offset to
+`tools.rh_mission_research_read_page`. Direct tool calls preserve this paged
+transport too. A failed continuation leaves the search outcome undetermined.
 When shortening a discovery hit in Code Mode, keep its title alongside the
 selection that opens it, for example
 `{title: hit.source.title, selection: hit.complete_record_read ?? hit.read}`.

@@ -28,6 +28,62 @@ Keep the proof-program boundary explicit. A theta/Stieltjes route or another sel
 
 If your work purports to prove or disprove the Mission’s selected conjecture, including through an asserted equivalent target, use `record_candidate` within your authority to file the exact `complete_target_claim` with its hypotheses and available support immediately. The Candidate and its OPEN A1 are saved together. Notify the responsible participant and Role1 with the returned identity. If your role lacks Candidate-writing authority, promptly report the exact claim and available support to them for attributed filing. After an uncertain save, recover the original outcome before another filing. Independent review and Admission assess the preserved claim. Establish provenance separately before presenting a result as new.
 
+## File dependent work in one Code Mode call
+
+When you already know both the Evidence and the Candidate it supports, you can submit both in one `functions.exec`. Use your own mathematics and the operations supplied to your role. This worked example uses residues modulo four to show the handoff. If the first result could change the next judgment, inspect it before choosing the next action.
+
+```js
+const squares = "The squares of 0, 1, 2 and 3 are 0, 1, 0 and 1 modulo 4.";
+const evidence = {
+  evidence_id: "evidence:square-residues-mod-four",
+  capture_scopes: [{adopted_root_material: {channel: "calculation", content: squares},
+    exact_scope: "All four residue classes.", coverage: "complete_artifact"}],
+  interpretation: squares, scope: "Integers modulo four.", strength: "exact_finite_identity",
+  limitations: ["This table covers one modulus."], significance: "It determines the possible sums of two squares modulo four."
+};
+const first = JSON.parse(await tools.rh_mission({operation: "interpret_material", input: evidence}));
+const saved = first.result?.records?.find(r => r.record_id === evidence.evidence_id);
+if (first.status !== "completed" || !Number.isSafeInteger(saved?.revision) || saved.revision < 1) {
+  text(first);
+} else {
+  const support = {id: saved.record_id, revision: saved.revision};
+  text({evidence_saved: support});
+  text(await tools.rh_mission({operation: "record_candidate", input: {
+    candidate_id: "candidate:two-squares-mod-four", proposal_kind: "lemma",
+    exact_statement: "No sum of two integer squares is 3 modulo 4.",
+    standing: {status: "open", basis: squares}, mechanism: "The two residues sum to 0, 1 or 2.",
+    supporting_refs: [support], limitations: ["This restriction is only a necessary condition."]
+  }}));
+}
+```
+
+When a particular recipient needs your finding, you can likewise save and notify them in one cell. Choose the recipient, what they need to learn, and a stable message operation ID. Here the recipient is illustrative. Replace it with the actual participant or responsibility you selected. A Candidate may have other support and qualifications to preserve, especially when revising it.
+
+```js
+const notice = {
+  operation: "send", operation_id: "odd-square-mod-eight-handoff",
+  target: {kind: "responsibility", id: "example.residue-investigation"},
+  body: "Your search for an odd square can exclude residues 3, 5 and 7 modulo 8. A surviving residue still needs an existence argument."
+};
+const candidate = {
+  candidate_id: "candidate:odd-square-mod-eight", proposal_kind: "lemma",
+  exact_statement: "Every odd integer square is 1 modulo 8.",
+  standing: {status: "open", basis: "For x = 2k + 1, x² = 4k(k+1) + 1 and k(k+1) is even."}
+};
+const filed = JSON.parse(await tools.rh_mission({operation: "record_candidate", input: candidate}));
+const saved = filed.result;
+if (filed.status !== "completed" || saved?.record_id !== candidate.candidate_id ||
+    !Number.isSafeInteger(saved.revision) || saved.revision < 1) {
+  text(filed);
+} else {
+  const ref = {id: saved.record_id, revision: saved.revision};
+  text({candidate_saved: ref});
+  text(await tools.rh_mission_message({...notice, references: [ref]}));
+}
+```
+
+Use the examples independently. For a running cell, collect its result with `functions.wait`. For an uncertain effect, use the receipt's original-operation or message read before retrying. A confirmed first save stands if the next filing or send fails. Resume at that second action using the confirmed revision. For a message retry, keep the same operation ID, recipient, body, attention and references. Filing a complete-target Candidate already opens A1 and sends its identity to Role1. An additional message can carry scientific context the recipient still needs.
+
 ## Compose by interfaces, not resemblance
 
 For the BSD rank conjecture, consider a descent that proves algebraic rank

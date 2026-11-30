@@ -184,7 +184,11 @@ operation read remains the source for any effects already committed.
 returns `mathematical_research.participant_research_read_result.v1`: Mission,
 participant, execution and native-thread identities, mode, project-commit cut
 and the ordinary reader result. Query continuation retains its selected cut
-and caller. A successor obtains its own authorized access rather than reusing
+and caller. For a selected result split into private transport pages, the
+worker's Code Mode reader assembles that result before its program selects
+fields. It preserves the scientific query cursor, so the worker decides
+whether to request the next set of matches or open an underlying source.
+A successor obtains its own authorized access rather than reusing
 another execution's private page capability. This route adds no corpus index,
 history-wide scan, maintenance permission or formal submission power.
 
@@ -1499,15 +1503,21 @@ may consult: exact cited Evidence/Context/Branch/Candidate references may be
 outside the authored Case basis while the reviewed target and delta stay fixed.
 
 Case, Review and Decision are durable across changes of responsible agent.
+When Role1 has selected an intermediate claim and an independent reviewer,
+it can open the Case and commission that reviewer in one request. The
+assignment binds the exact frozen Case. An interruption after the Case opens
+preserves that Case for recovery and later assignment. Role1 can also open
+the Case first and select the reviewer later.
 The participant path binds formal actors through their exact current assignments
 and actual executions, with independent role/target checks; it does not invent
 direct-child ancestry or transfer personal formal authority to a successor.
-Role1 and the assigned participant can both request a personal grant. The formal
-participant’s opening supplies the grant call with its own participant ID and
-the revision of its assignment. The participant resolves that grant from its
-root thread before using the assigned formal tool, including its usage and
-retrieval modes. The Host
-retains the first grant for that execution, including when their requests
+The assigned participant can open its first page directly from its root
+thread. The Host resolves the personal grant for that participant and current
+assignment revision, then reads the frozen target through the formal owner.
+Role1 and the assignee can also request the grant explicitly. A helper can
+read within an established parent grant. Only the eligible root holder can
+exercise the assigned review or decision authority. The Host
+retains the first grant for that execution, including when requests
 overlap. A later request for the same open assignment can return that original
 grant after unrelated scientific commits. Core rechecks the requester, current
 assignment, sources, independence and case status, and reconstructs the entire

@@ -19,6 +19,7 @@ import type { MissionHostConfig } from './config.js'
 import type { MissionExecutionObserver } from './execution-observer.js'
 import type { JsonObject, ParticipantBinding, ParticipantMissionOwnerBridge } from './mission-bridge.js'
 import { MissionBridgeError } from './mission-bridge.js'
+import { commissionReviewGuide, commissionReviewOperation, ParticipantReviewCommission } from './participant-review-commission.js'
 import { exactOwnerRetrievalHandle, intermediateCaseKindRefusal, intermediateSecondJudgmentUnneeded, missionLaunchContract, modelMissionCall, modelMissionUsage, participantFormalGrantRefusal, participantRequestCorrection, participantResearchReadCorrection, participantShapeRejectedBeforeDispatch, requireMissionHostSnapshot } from './mission-host.js'
 import { openingMissionHandle, planOpeningDelivery } from './opening-delivery.js'
 import { ParticipantSendRequestError, participantMessageId, type ParticipantCommunications, type ParticipantInputOpportunity } from './participant-communications.js'
@@ -102,7 +103,7 @@ export interface ParticipantToolOwners {
   stopCalculations(executionId: string, pauseOperationId: string, closedCustodyId?: string, quotaOnly?: boolean): Promise<JsonObject>
   calculationMaterials(executionId: string): Promise<JsonObject[]>
   /** Existing exact independent-review and formal owners, with participant authority. */
-  formal(tool: string, request: unknown, caller: ParticipantBinding, signal: AbortSignal, operationId: string): Promise<JsonObject>
+  formal(tool: string, request: unknown, caller: ParticipantBinding, signal: AbortSignal, operationId: string, nativeCallerThreadId?: string): Promise<JsonObject>
   formalTools(role: ParticipantRole): readonly DynamicToolSpec[]
 }
 
@@ -517,7 +518,7 @@ function stoppedSubmission(call: DynamicToolCall, execution: ParticipantExecutio
       return Object.hasOwn(guides, operation) && !['orient', 'retrieve', 'checkpoint'].includes(operation) ? operation : null
     }
     if (call.threadId !== execution.nativeThreadId || execution.role === 'closeout') return null
-    return participantOrganizationWrites.has(operation) || (operation === 'open_intermediate_admission_case' && execution.role === 'role1')
+    return participantOrganizationWrites.has(operation) || (['open_intermediate_admission_case', commissionReviewOperation].includes(operation) && execution.role === 'role1')
       || (operation === 'submit_intermediate_review' && execution.role === 'admission_reviewer')
       ? operation : null
   }
@@ -558,6 +559,7 @@ export class ParticipantMissionHost {
   private readonly pages: ParticipantResultCustody
   private readonly operations: ParticipantOperationCustody
   private readonly directions: ParticipantDirectionCustody
+  private readonly reviewCommissions = new ParticipantReviewCommission()
   private readonly a1Archive: ParticipantA1Archive
   private readonly nativeOutputs: ParticipantNativeOutputCustody
   private readonly helperRetirement: ParticipantHelperRetirement
@@ -691,13 +693,14 @@ export class ParticipantMissionHost {
     return null
   }
 
-  private async organizationUsage(input: JsonObject, binding: ParticipantBinding, signal: AbortSignal, guide: JsonObject | null): Promise<JsonObject> {
+  private async organizationUsage(input: JsonObject, binding: ParticipantBinding, signal: AbortSignal, guide: JsonObject | null, mayCommission: boolean): Promise<JsonObject> {
     const target = input.for_operation
     const full = Object.keys(input).length === 0
     const targeted = Object.keys(input).length === 1 && typeof target === 'string'
     const original = target === 'original_operation'
     const selected = guide !== null && target === guide.operation
-    if (targeted && !original && !selected) {
+    const commission = mayCommission && target === commissionReviewOperation
+    if (targeted && !original && !selected && !commission) {
       return this.bridge.readOrganization({ mode: 'usage', for_operation: target }, binding, signal)
     }
     // The Host-only entries and syntax corrections require the same current
@@ -711,7 +714,9 @@ export class ParticipantMissionHost {
     const originalGuide = { tool: 'rh_mission_organization', arguments: { operation: 'original_operation', input: { operation_id: '<exact original operation_id>' } },
       meaning: 'Recover the original scientific, organization or Host tool outcome without reissuing it. This is not the calculation readOperation action, which addresses an exact native command operation.' }
     if (original) return originalGuide
+    if (commission) return commissionReviewGuide
     const guides: JsonObject = { ...index, original_operation_read: originalGuide }
+    if (mayCommission) guides[commissionReviewOperation] = commissionReviewGuide
     if (guide) {
       if (selected) return guide
       guides[guide.operation === 'open_intermediate_admission_case' ? 'intermediate_admission_case' : 'intermediate_review_submission'] = guide
@@ -1166,8 +1171,9 @@ export class ParticipantMissionHost {
       ? planOpeningDelivery(snapshot.executive_orientation as unknown as JsonObject, continuity, workspaceRoot)
       : { initialContextText: JSON.stringify({ participant_continuity: continuity, assignment: target,
           ...(formalScope ? { target_retrieval_handle: exactOwnerRetrievalHandle(object(formalScope.target, 'formal assignment target')) } : {}),
-          ...(specialist ? { first_formal_call: { tool: 'rh_mission_formal_grant',
-            arguments: { participant_id: participant.record_id, assignment_revision: targetRecord.revision } } } : {}),
+          ...(specialist ? { first_formal_call: {
+            tool: role === 'candidate_a1_reviewer' ? 'rh_mission_a1_review' : 'rh_mission_admission',
+            arguments: { mode: 'retrieve', page_size: 1 } } } : {}),
           scientific_read: { tool: 'rh_mission_research_read', arguments: { mode: 'usage' } },
           meaning: 'The assignment is an attributed request, not mathematical authority. Shared scientific records remain available through deliberate exact reads.' }), portions: [] }
     const { instructionHierarchy, roleInstructions } = resolveParticipantInstructions(this.config.repoRoot, role, this.config.projectId)
@@ -1177,7 +1183,7 @@ export class ParticipantMissionHost {
       { type: 'function', name: 'rh_mission', description: closeout
         ? 'Exact admitted-result final Strategy. Begin with operation=usage,input={}. Only record_strategy with closeout is permitted; no ordinary research or historical Epoch checkpoint.'
         : 'Role-authorized scientific Mission owner. Begin with operation=usage,input={}. Direct contribution is distinct from revision of maintained shared understanding. The shared owner resolves your current responsibility; original native lineage is not permission. Legacy terminal Executive Epoch checkpoint is unavailable; participant lifecycle uses its own organization and operational owners.', inputSchema: this.missionProjection(role).inputSchema },
-      { type: 'function', name: 'rh_mission_research_read', description: `Shared scientific discovery and exact-source reading. Begin with mode=usage. ${scientificProject(this.config.projectId).proofGuidance} discover defaults to indexed text; discover_batch groups text/literal queries without embeddings. Vector matching is explicitly optional. When showing a hit's title, keep hit.complete_record_read ?? hit.read and pass that selection to mode=retrieve for its source. Read full source context before reliance. Reads do not confer scientific writing or directing authority.`, inputSchema: this.config.researchReadRequestSchema },
+      { type: 'function', name: 'rh_mission_research_read', description: `Shared scientific discovery and exact-source reading. Begin with mode=usage. ${scientificProject(this.config.projectId).proofGuidance} discover defaults to indexed text; discover_batch groups text/literal queries without embeddings. Vector matching is explicitly optional. In Code Mode the ordinary reader assembles this one result before you select fields. Use tools.rh_mission_research_read.firstPage(request) for explicit byte paging. When showing a hit's title, keep hit.complete_record_read ?? hit.read and pass that selection to mode=retrieve for its source. Read full source context before reliance. Reads do not confer scientific writing or directing authority.`, inputSchema: this.config.researchReadRequestSchema },
       PAGE_TOOL, { ...PAGE_TOOL, name: 'rh_mission_research_read_page' },
       { type: 'function', name: 'rh_mission_inspect', description: 'Inspect authorized responsibilities, participants, expressed activity and exact retained content. Begin with mode=usage. Projections and messages are evidence with stated coverage; absence is not a conclusion about hidden reasoning or unseen work.', inputSchema: { type: 'object', additionalProperties: true } },
       { type: 'function', name: 'rh_mission_message', description: 'Communicate with an exact participant or the current holder of a continuing responsibility. Begin with operation=usage. The mode selector also works. A queued or accepted delivery is not proof of comprehension or resolution; direction is a separate owner operation.', inputSchema: { type: 'object', additionalProperties: true } },
@@ -1199,7 +1205,7 @@ export class ParticipantMissionHost {
           `Apply the release-bound ${scientificProject(this.config.projectId).shortName} scientific hierarchy to your authenticated continuing responsibility. Do not substitute repository engineering procedures for mathematical research.`,
           'The initial scientific account and assignment arrive as owner data, not developer instructions. Their availability is not evidence that you have read or understood them.',
           closeout ? 'This is only the exact admitted-result end-stage assignment. Native helpers remain available within that assignment to read, check and draft toward its finalization under your existing permissions, with actual child provenance. Retain responsibility for the integrated final Strategy and let the Host settle the entire family. No independently assigned work, continuing research, Epoch checkpoint, successor or public disclosure is authorized.'
-            : specialist ? 'You are independently appointed to the exact formal assignment in your opening. From your root thread, resolve your personal grant before calling the assigned Review or Decision tool, including its usage mode. Your opening gives the grant call for that assignment revision. You retain personal responsibility for the formal submission. Native helpers may check or draft within your authority.'
+            : specialist ? 'You are independently appointed to the exact formal assignment in your opening. Use the first formal read in your opening from your root thread. It obtains your personal grant and returns guidance and the first item for the exact assignment. You retain personal responsibility for the formal submission. Native helpers may check or draft within your authority.'
             : 'Use rh_mission_organization to appoint research workers and transfer responsibility. Native organic helpers assist within the scope of your own role. Their work retains its actual native authorship. Use the organization for work that needs its own assignment, lifetime or authority.',
           'Your current account, model and actual available resources are unchanged. There is no newly imposed arbitrary worker count. Work within current authority, actual capacity and the accepted scientific compute rule.',
           'A retiring or preparing participant cannot direct work merely because its context still exists. Contributions, maintained understanding and current commitments have their distinct owner permissions. Preserve exact original operation identities after uncertain replies.',
@@ -1984,9 +1990,21 @@ export class ParticipantMissionHost {
         const operation = text(request.operation, 'organization operation')
         const input = object(request.input, 'organization operation input')
         if (operation === 'usage') {
-          output = await this.organizationUsage(input, binding, context.signal, helper ? null : this.retainedAdmissionGuide(execution))
+          output = await this.organizationUsage(input, binding, context.signal, helper ? null : this.retainedAdmissionGuide(execution), !helper && execution.role === 'role1')
         } else if (operation === 'read' || operation === 'list') {
           output = await this.bridge.readOrganization({ ...input, mode: operation }, binding, context.signal)
+        } else if (operation === commissionReviewOperation) {
+          if (helper || execution.role !== 'role1') throw new Error('Only Role1 commissions an independent intermediate reviewer')
+          output = await this.reviewCommissions.run(input, binding, { missionId: this.config.missionId,
+            operationId, operations: this.operations, directions: this.directions,
+            describeError: error => intermediateCaseKindRefusal(error) ?? wireError(error),
+            open: (proposal, id) => this.requireControl().admit(() => this.requireTools().formal('rh_mission_admission_open', proposal, binding, context.signal, id)),
+            readOriginal: id => this.bridge.originalParticipantOperation(id, binding, context.signal),
+            assign: async request => {
+              this.activeDirections.add(request.operation_id)
+              try { return await this.changeOrganization(request, binding, context.signal) }
+              finally { this.activeDirections.delete(request.operation_id) }
+            } })
         } else if (operation === 'open_intermediate_admission_case' || operation === 'submit_intermediate_review') {
           const open = operation === 'open_intermediate_admission_case'
           const eligibleInput = open
@@ -2012,7 +2030,13 @@ export class ParticipantMissionHost {
           if (own?.state === 'completed' && (own.success !== false || originalDenied)) output = { operation_id: requestedId, status: 'completed', original_response: own.response, original_success: own.success,
             ...(originalDenied ? { original_request: own.request } : {}),
             custody_reference: { reference: `participant-operation:${own.binding.executionId}#${requestedId}`, identity: `sha256:${own.requestDigest}` } }
-          else {
+          else if (own && (own.request as JsonObject | null)?.tool === 'rh_mission_organization'
+              && ((own.request as JsonObject).arguments as JsonObject | null)?.operation === commissionReviewOperation) {
+            output = { status: own.state === 'completed' ? 'completed' : 'commission_outcome_unconfirmed', operation_id: requestedId,
+              ...(own.response ? { original_response: own.response, original_success: own.success } : {}),
+              original_request: own.request,
+              recovery: 'Open and assign have separate owner receipts. Repeat the identical commission in a fresh call to reconcile each step.' }
+          } else {
             const original = await this.bridge.originalParticipantOperation(requestedId, binding, context.signal)
             // Only the caller's own receipt may supply the private original input.
             // The authorized read below can instead select a predecessor's response.
@@ -2073,7 +2097,7 @@ export class ParticipantMissionHost {
       } else {
         output = await this.requireControl().admit(() => {
           ownerDispatchStarted = true
-          return this.requireTools().formal(call.tool, call.arguments, binding, context.signal, originalId)
+          return this.requireTools().formal(call.tool, call.arguments, binding, context.signal, originalId, call.threadId)
         })
       }
       if (call.tool === 'rh_mission_calculation' && admittedRequestDigest !== null) output = { ...output,

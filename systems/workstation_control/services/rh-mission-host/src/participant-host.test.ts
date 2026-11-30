@@ -1085,7 +1085,7 @@ test('concurrent formal issuers preserve one personal grant and revalidate the r
   assert.equal(runtime.host.lookupExecution(role1.executionId)!.formalGrant, null)
 })
 
-test('each formal opening supplies an executable grant call before the assigned tool usage', async t => {
+test('an assigned root opens its first formal page in one call; a helper cannot acquire the grant', async t => {
   for (const role of ['admission_reviewer', 'admitter', 'candidate_a1_reviewer'] as const) await t.test(role, async t => {
     const h = await harness()
     let runtime: Awaited<ReturnType<typeof createParticipantRuntime>> | undefined
@@ -1108,12 +1108,17 @@ test('each formal opening supplies an executable grant call before the assigned 
       calls.push('grant')
       return grant
     }
+    let loseFirstRead = role === 'admitter'
     h.bridge.executeParticipantFormal = async (request, actualGrant, caller) => {
-      assert.deepEqual(request, { mode: 'usage' })
+      assert.deepEqual(request, { mode: 'retrieve', page_size: 1 })
       assert.deepEqual(actualGrant, grant)
       assert.deepEqual(caller, principal)
-      calls.push('usage')
-      return { status: 'ok' }
+      calls.push('retrieve')
+      if (loseFirstRead) {
+        loseFirstRead = false
+        throw new Error('temporarily unavailable after grant')
+      }
+      return { mode: 'retrieve', items: [{ role: 'frozen_candidate' }], next_cursor: 'next', formal_guidance: { role } }
     }
     const config = { ...h.config, pythonPath: 'python3', codexHome: h.directory, missionWorkspaceRoot: h.directory, releaseSha: 'a'.repeat(40) }
     runtime = await createParticipantRuntime(config, h.bridge, { create: () => { throw new Error('No native launch needed') } })
@@ -1128,18 +1133,32 @@ test('each formal opening supplies an executable grant call before the assigned 
     assert.deepEqual(opening.assignment, assignment.document)
     assert.equal(opening.target_retrieval_handle, `${target.kind}:${target.identity}@1`)
     const tool = role === 'candidate_a1_reviewer' ? 'rh_mission_a1_review' : 'rh_mission_admission'
-    assert.match(request.dynamicTools!.find(spec => spec.name === tool)!.description, /rh_mission_formal_grant.*mode=usage/)
+    assert.match(request.dynamicTools!.find(spec => spec.name === tool)!.description, /mode=retrieve,page_size=1/)
     const first = opening.first_formal_call
-    assert.equal(first.tool, 'rh_mission_formal_grant')
+    assert.deepEqual(first, { tool, arguments: { mode: 'retrieve', page_size: 1 } })
     const context = { rootThreadId: principal.nativeThreadId, callerThreadId: principal.nativeThreadId, parentThreadId: null, depth: 0,
       turnId: 'turn', signal: new AbortController().signal, assignmentId: assignment.record_id,
       executionId: principal.executionId, mode: 'turn', status: 'active' } as GoalEpochOperationContext
-    for (const [name, args] of [[first.tool, first.arguments], [tool, { mode: 'usage' }]] as const) {
-      const result = await owner.tool(principal.executionId, { threadId: principal.nativeThreadId, turnId: 'turn',
-        callId: name, namespace: null, tool: name, arguments: args }, context)
-      assert.equal(result.success, true, result.contentItems[0]?.text)
+    const { toolOwners } = runtime.host as unknown as { toolOwners: ParticipantToolOwners }
+    const helperBefore = await toolOwners.formal(tool, first.arguments, principal, context.signal, 'helper-read', 'helper-thread')
+    assert.equal((helperBefore.error as JsonObject).code, 'participant_runtime_formal_grant_required')
+    assert.deepEqual(calls, [])
+    const read = (callId: string) => owner.tool(principal.executionId, { threadId: principal.nativeThreadId, turnId: 'turn',
+      callId, namespace: null, tool: first.tool, arguments: first.arguments }, context)
+    if (loseFirstRead) {
+      const lost = await read('lost-read')
+      assert.equal(lost.success, false)
+      assert.equal(JSON.parse(lost.contentItems[0]!.text).status, 'read_failed')
+      assert.deepEqual(runtime.host.lookupExecution(principal.executionId)?.formalGrant, grant)
     }
-    assert.deepEqual(calls, ['grant', 'usage'])
+    const response = await read('first')
+    assert.equal(response.success, true, response.contentItems[0]?.text)
+    assert.deepEqual(JSON.parse(response.contentItems[0]!.text).formal_guidance, { role })
+    const expected = role === 'admitter' ? ['grant', 'retrieve', 'retrieve'] : ['grant', 'retrieve']
+    assert.deepEqual(calls, expected)
+    const helperAfter = await toolOwners.formal(tool, first.arguments, principal, context.signal, 'next-read', 'helper-thread')
+    assert.equal(helperAfter.next_cursor, 'next')
+    assert.deepEqual(calls, [...expected, 'retrieve'])
   })
 })
 
@@ -5749,4 +5768,76 @@ test('a normal held pause and prepareResume preserve all three crash calculation
   await (h.host as unknown as { startExecution(e: ParticipantExecutionRecord, recovery: boolean): Promise<void> })
     .startExecution(h.host.lookupExecution('root')!, true)
   await fixture.exercise(h.host, h.store)
+})
+
+test('Role1 commissions one exact intermediate reviewer and resumes the original opening after interrupted replies', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  await h.add('root', 'mission.role1', 'role1')
+  await h.add('research', 'mission.role1', 'researcher')
+  const reference = { id: 'evidence:evidence:intermediate-admission-case:' + '1'.repeat(64), revision: 1, payload_sha256: '2'.repeat(64) }
+  const input = { case: { candidate_ref: { id: 'candidate:proposition', revision: 1, payload_sha256: '3'.repeat(64) }, intermediate: {
+    claim_id: 'claim.BSD-TEST', expected_head: null, dependencies: [], change_basis: 'Test the exact lemma.' } },
+    reviewer: { assignment_id: 'review-1', responsibility_id: 'mission.role1', parent_assignment_id: null, instructions: 'Check this lemma independently.',
+      launch_id: 'review-launch-1', participant_id: 'independent-mathematician', routine_succession: false,
+      context: { id: 'context:review', revision: 1, payload_sha256: '4'.repeat(64) } } }
+  let opens = 0, openingId = '', assignments = 0, prepared = 0
+  const open: ParticipantToolOwners['formal'] = async (tool, request, _caller, _signal, id) => {
+    assert.equal(tool, 'rh_mission_admission_open')
+    assert.deepEqual(request, { commissioned_intermediate_case: input.case })
+    opens++
+    openingId = id
+    throw new Error('lost reply after commit')
+  }
+  const originalRead = h.bridge.readOrganization.bind(h.bridge)
+  h.bridge.readOrganization = async (request, binding, signal) => {
+    if (request.mode !== 'prepare_operation') return originalRead(request, binding, signal)
+    assert.equal(request.request?.operation, 'assign_work')
+    prepared++
+    if (prepared === 1) throw new Error('interrupted before assignment admission')
+    return { proposed_changes: [] }
+  }
+  h.bridge.originalParticipantOperation = async id => {
+    assert.equal(id, openingId)
+    return { mission_id: 'mission', operation_id: id, operation: 'open_commissioned_intermediate_case',
+      state: 'effects_recorded', original_binding: { participant_id: 'participant-root', execution_id: 'root', native_thread_id: 'thread-root' },
+      effects: [{ participant_operation: { owner_references: [{ kind: 'evidence', identity: reference.id.slice('evidence:'.length),
+        revision: 1, payload_sha256: reference.payload_sha256 }] } }] }
+  }
+  h.bridge.executeOrganizationOperation = async req => {
+    assignments++
+    assert.equal(req.operation, 'assign_work')
+    const { context, ...selected } = input.reviewer
+    assert.deepEqual(req.input, { ...selected, role: 'admission_reviewer', formal_scope: {
+      role: 'admission_reviewer', context, target: { kind: 'evidence', identity: reference.id.slice('evidence:'.length),
+        revision: reference.revision, payload_sha256: reference.payload_sha256 } } })
+    return { status: 'completed', operation_id: req.operation_id, result: { assignment_id: selected.assignment_id }, changes: [] }
+  }
+  const call = async (host: ParticipantMissionHost, id: string, callId: string, payload: JsonObject = input) => {
+    const threadId = 'thread-' + id
+    const context = { signal: AbortSignal.timeout(5000), rootThreadId: threadId, callerThreadId: threadId, parentThreadId: null,
+      depth: 0, turnId: 'turn', status: 'root', grantId: null, assignmentId: null, executionId: id, mode: 'goal' } as GoalEpochOperationContext
+    const owner = host as unknown as { tool(id: string, call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult> }
+    const reply = await owner.tool(id, { threadId, turnId: 'turn', callId, namespace: null, tool: 'rh_mission_organization',
+      arguments: { operation: 'commission_intermediate_review', input: payload } }, context)
+    return JSON.parse(reply.contentItems[0]!.text)
+  }
+  const first = h.createHost(undefined, open)
+  const unauthorized = await call(first, 'research', 'wrong-principal')
+  assert.notEqual(unauthorized.status, 'commissioned')
+  assert.equal(opens, 0)
+  assert.equal((await call(first, 'root', 'lost')).status, 'case_opening_unconfirmed')
+  const resumed = h.createHost(undefined, open)
+  const partial = await call(resumed, 'root', 'resume')
+  assert.equal(partial.status, 'case_opened_assignment_unconfirmed')
+  assert.deepEqual(partial.case_ref, reference)
+  const results = await Promise.all([call(resumed, 'root', 'retry-1'), call(resumed, 'root', 'retry-2')])
+  assert.deepEqual(results.map(result => result.status), ['commissioned', 'commissioned'])
+  const restarted = h.createHost(undefined, open)
+  const replay = await call(restarted, 'root', 'replay')
+  assert.deepEqual(replay, results[0])
+  const changed = await call(restarted, 'root', 'conflict', { ...input, reviewer: { ...input.reviewer, participant_id: 'another' } })
+  assert.notEqual(changed.status, 'commissioned')
+  assert.equal(opens, 1)
+  assert.equal(assignments, 1)
 })

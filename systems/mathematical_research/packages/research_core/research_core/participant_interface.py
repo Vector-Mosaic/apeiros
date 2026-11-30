@@ -76,6 +76,13 @@ class ParticipantMissionInterfaceMixin:
     def open_participant_admission_case(self, request: Mapping[str, Any], *, binding: Mapping[str, Any],
                                         operation_id: str | None = None) -> Mapping[str, Any]:
         from .participant_formal import open_participant_admission_case
+        if isinstance(request, Mapping) and set(request) == {"commissioned_intermediate_case"}:
+            proposal = request["commissioned_intermediate_case"]
+            if not isinstance(proposal, Mapping) or set(proposal) != {"candidate_ref", "intermediate"}:
+                raise ValueError("Commissioning requires an exact intermediate Case proposal.")
+            return self._execute_participant_effect("open_commissioned_intermediate_case", proposal,
+                binding=binding, operation_id=operation_id,
+                execute=lambda: open_participant_admission_case(self, proposal, binding=binding, commissioned=True))
         return self._execute_participant_effect("open_participant_admission_case", request,
             binding=binding, operation_id=operation_id,
             execute=lambda: open_participant_admission_case(self, request, binding=binding))

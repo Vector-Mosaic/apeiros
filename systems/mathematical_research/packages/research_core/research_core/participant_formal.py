@@ -435,6 +435,31 @@ def _actor_values(grant: Mapping[str, Any]) -> dict[str, Any]:
             "grant_id": grant["grant_id"], "grant_digest_sha256": grant["grant_digest_sha256"]}
 
 
+def _formal_usage(service: Any, grant: Mapping[str, Any]) -> Mapping[str, Any]:
+    role = grant["role"]
+    target = grant["case_ref"]
+    intermediate = target is not None and target["evidence_id"].startswith(INTERMEDIATE_CASE_PREFIX)
+    return deep_freeze({"schema_version": "mathematical_research.participant_formal_usage.v1", "mode": "usage",
+                        "role": role, "allowed_modes": ["usage", "retrieve", "submit"],
+                        "purpose": "Independently examine the exact assigned claim. A correction reviewer receives the prior material-objection Review and may report no remaining objection only with an individually source-backed resolution of each indexed objection on the unchanged case. Shared scientific sources remain available.",
+                        **({"terminal_reconstruction": TERMINAL_RECONSTRUCTION_GUIDANCE}
+                           if role != "candidate_a1_reviewer" and not intermediate else {}),
+                        **({"submission_fields": INTERMEDIATE_REVIEW_GUIDANCE if role == "admission_reviewer" else INTERMEDIATE_DECISION_GUIDANCE,
+                            "submission_effect": (
+                                "One favorable independent review ordinarily publishes the exact BSD intermediate claim with its reasoning and qualifications. Role1 or the reviewer can request a separate admitter by naming a pivotal issue in second_judgment_reason before publication. A material objection blocks publication. A previously recorded two-stage Review retains its required Decision."
+                                if for_project(service.project_id) == BSD else
+                                "An author-disjoint approve Decision after a separate favorable review atomically publishes only this intermediate claim revision. The complete-target process owns the terminal verdict.")}
+                           if intermediate else {}),
+                        "target": deep_thaw(grant["candidate_ref"] if role == "candidate_a1_reviewer" else grant["case_ref"]),
+                        "target_retrieval_handle": (
+                            f"candidate:{grant['candidate_ref']['candidate_id']}@{grant['candidate_ref']['revision']}"
+                            if target is None else AdmissionEvidenceRef.from_payload(target).retrieval_handle
+                        ),
+                        **({"review_retrieval_handle": AdmissionEvidenceRef.from_payload(grant["review_ref"]).retrieval_handle}
+                           if grant["review_ref"] is not None else {}),
+                        "canonical_effect": "none", "public_effect": "none"})
+
+
 def execute_participant_formal(service: Any, request: Mapping[str, Any], *, grant: Mapping[str, Any], binding: Mapping[str, Any]) -> Mapping[str, Any]:
     grant, authority = validate_grant(service, grant, binding=binding)
     role = grant["role"]
@@ -443,30 +468,20 @@ def execute_participant_formal(service: Any, request: Mapping[str, Any], *, gran
                  "admitter": validate_admission_decision_request}[role]
     parsed = validator(request)
     if parsed["mode"] == "usage":
-        target = grant["case_ref"]
-        intermediate = target is not None and target["evidence_id"].startswith(INTERMEDIATE_CASE_PREFIX)
-        return deep_freeze({"schema_version": "mathematical_research.participant_formal_usage.v1", "mode": "usage",
-                            "role": role, "allowed_modes": ["usage", "retrieve", "submit"],
-                            "purpose": "Independently examine the exact assigned claim. A correction reviewer receives the prior material-objection Review and may report no remaining objection only with an individually source-backed resolution of each indexed objection on the unchanged case. Shared scientific sources remain available.",
-                            **({"terminal_reconstruction": TERMINAL_RECONSTRUCTION_GUIDANCE}
-                               if role != "candidate_a1_reviewer" and not intermediate else {}),
-                            **({"submission_fields": INTERMEDIATE_REVIEW_GUIDANCE if role == "admission_reviewer" else INTERMEDIATE_DECISION_GUIDANCE,
-                                "submission_effect": (
-                                    "One favorable independent review ordinarily publishes the exact BSD intermediate claim with its reasoning and qualifications. Role1 or the reviewer can request a separate admitter by naming a pivotal issue in second_judgment_reason before publication. A material objection blocks publication. A previously recorded two-stage Review retains its required Decision."
-                                    if for_project(service.project_id) == BSD else
-                                    "An author-disjoint approve Decision after a separate favorable review atomically publishes only this intermediate claim revision. The complete-target process owns the terminal verdict.")}
-                               if intermediate else {}),
-                            "target": deep_thaw(grant["candidate_ref"] if role == "candidate_a1_reviewer" else grant["case_ref"]),
-                            "target_retrieval_handle": (
-                                f"candidate:{grant['candidate_ref']['candidate_id']}@{grant['candidate_ref']['revision']}"
-                                if target is None else AdmissionEvidenceRef.from_payload(target).retrieval_handle
-                            ),
-                            **({"review_retrieval_handle": AdmissionEvidenceRef.from_payload(grant["review_ref"]).retrieval_handle}
-                               if grant["review_ref"] is not None else {}),
-                            "canonical_effect": "none", "public_effect": "none"})
+        return _formal_usage(service, grant)
     if parsed["mode"] == "retrieve":
-        return (service._candidate_a1_review_retrieve(parsed, grant) if role == "candidate_a1_reviewer"
-                else service._admission_retrieve(parsed, grant))
+        packet = (service._candidate_a1_review_retrieve(parsed, grant) if role == "candidate_a1_reviewer"
+                  else service._admission_retrieve(parsed, grant))
+        if parsed.get("page_size") == 1 and "cursor" not in parsed:
+            opening = {"formal_guidance": _formal_usage(service, grant)}
+            if packet["next_cursor"] is not None:
+                # The ordinary cursor binds page size. Offer the standard packet size
+                # starting after this first item, so a long case need not be read one item at a time.
+                cursor = (service._candidate_a1_review_cursor(grant_id=grant["grant_id"], page_size=25, position=1)
+                          if role == "candidate_a1_reviewer" else service._admission_cursor(grant["grant_id"], 25, 1))
+                opening["continue_packet"] = {"mode": "retrieve", "page_size": 25, "cursor": cursor}
+            return deep_freeze({**opening, **packet})
+        return packet
     return (_submit_triage(service, parsed, grant, authority) if role == "candidate_a1_reviewer"
             else _submit_admission(service, parsed, grant, authority))
 
@@ -599,7 +614,7 @@ def _submit_admission(service: Any, parsed: Mapping[str, Any], grant: Mapping[st
         "mission_effect": "none", "strategy_effect": "none", "public_effect": "none"})
 
 
-def _open_intermediate_case(service: Any, proposal: Mapping[str, Any], ref: CandidateA1Ref, authority: Any) -> Mapping[str, Any]:
+def _open_intermediate_case(service: Any, proposal: Mapping[str, Any], ref: CandidateA1Ref, authority: Any, *, commissioned: bool = False) -> Mapping[str, Any]:
     from .proof_criteria import THETA_CRITERION_ID, THETA_CRITERION_SUBJECTS
 
     candidate = read_intermediate_candidate(service, ref)
@@ -620,16 +635,20 @@ def _open_intermediate_case(service: Any, proposal: Mapping[str, Any], ref: Cand
                              service._candidate_a1_review_source_closure(candidate, require_a1=False)),
         contributors=tuple({key: row[key] for key in ("native_thread_id", "participant_id")} for row in authors["contributors"]))
     case_ref = case.ref
+    # A commissioned opening is a single-effect phase with a stable original
+    # operation ID. Even concurrent recovery across a change of baseline must
+    # use the same Store command slot; a changed Case cannot commit twice.
+    command_id = "commissioned-intermediate-case" if commissioned else "intermediate-admission-case:" + case_ref.evidence_id
     outcome = service._store.commit_intermediate_case(record=case, baseline_snapshot=_intermediate_baseline(service),
         participant_authority=authority.to_mapping(), lease=service._writer_lease(), actor=authority_actor(authority),
-        command_id="intermediate-admission-case:" + case_ref.evidence_id, expected_canonical_authority_digest=authority.canonical_authority_digest)
+        command_id=command_id, expected_canonical_authority_digest=authority.canonical_authority_digest)
     return deep_freeze({"schema_version": "mathematical_research.intermediate_admission_case_result.v1", "status": "opened",
         "case_ref": service._admission_outward_ref(case_ref), "retrieval_handle": case_ref.retrieval_handle,
         "candidate_ref": ref.to_payload(), "replayed": outcome.replayed,
         "canonical_effect": "none", "mathematical_effect": "none", "mission_effect": "none", "strategy_effect": "none", "public_effect": "none"})
 
 
-def open_participant_admission_case(service: Any, request: Mapping[str, Any], *, binding: Mapping[str, Any]) -> Mapping[str, Any]:
+def open_participant_admission_case(service: Any, request: Mapping[str, Any], *, binding: Mapping[str, Any], commissioned: bool = False) -> Mapping[str, Any]:
     from .workspace_store import StaleCommandError
     parsed = validate_participant_admission_case_request(request)
     authority = service._participant_authority(binding)
@@ -661,7 +680,7 @@ def open_participant_admission_case(service: Any, request: Mapping[str, Any], *,
         _fail("admission_candidate_invalid", "Admission requires one exact Candidate revision.")
     ref = CandidateA1Ref(service._mission_id, candidate_id, selector["revision"], selector["payload_sha256"])
     if "intermediate" in parsed:
-        return _open_intermediate_case(service, parsed["intermediate"], ref, authority)
+        return _open_intermediate_case(service, parsed["intermediate"], ref, authority, commissioned=commissioned)
     triage, candidate = service._candidate_a1_selection_for_ref(candidate_id=candidate_id, revision=ref.revision,
         payload_sha256=ref.digest_sha256, permit_committed_triage=True)
     if triage.hold_lifecycle != "open" or triage.triage_disposition != CANDIDATE_A1_TRIAGE_ADMISSION_READY or triage.triage_record is None:

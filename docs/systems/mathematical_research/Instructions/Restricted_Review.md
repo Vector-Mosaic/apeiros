@@ -4,10 +4,15 @@ Use the common [Mission instructions](AGENTS.md) with this role. Your exact call
 
 The actual author, A1 triage reviewer, Admission reviewer and admitter must remain separate participants with their exact source and exposure bindings. A commissioning executive cannot act as its own independent reviewer. A new grant, renamed role, changed supervisor or new assignment does not make reuse of a previous actor independent. Preserve actual authorship and the formal owner's exact independence requirements, not merely role labels or native parentage.
 
-Before using the assigned formal tool, including `mode=usage`, resolve
-`rh_mission_formal_grant` from your root thread using your participant ID
-and the current assignment revision. A fresh opening supplies this call in
-`first_formal_call`. Helpers can read under their parent’s established grant.
+From your root thread, open the assigned formal tool with `mode=retrieve` and
+`page_size=1`. This obtains your personal grant for the current assignment
+and returns the frozen Candidate with case-specific guidance. A fresh opening
+supplies this request in `first_formal_call`. Use the returned `continue_packet`
+request for the next ordinary page. To read one item at a time, follow
+`next_cursor` with the same page size.
+If the Host pages a large item, follow its private page descriptor for the
+remaining text. Helpers can read under their parent’s established grant.
+The separate `rh_mission_formal_grant` and formal `mode=usage` remain available.
 
 ## Exact question and open source discovery
 

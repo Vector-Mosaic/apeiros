@@ -969,3 +969,90 @@ index 2d926b321d0347ebc051c5604244e21dee390cb3..ee5630c5b24c305badefea37a55863a7
              )
              .await
          }
+diff --git a/codex-rs/core/src/tools/code_mode/execute_handler.rs b/codex-rs/core/src/tools/code_mode/execute_handler.rs
+--- a/codex-rs/core/src/tools/code_mode/execute_handler.rs
++++ b/codex-rs/core/src/tools/code_mode/execute_handler.rs
+@@ -76,6 +76,19 @@
+         )
+         .map_err(|error| FunctionCallError::Fatal(error.to_string()))?
+         .apply_code_mode(&mut enabled_tools);
++        // The native Code Mode host installs a new tools object for every cell.
++        // Apply the research-result transport only to its two actual, unnamespaced
++        // Mission tools, including cells on retained participant threads.
++        let has_tool = |name: &str| {
++            enabled_tools
++                .iter()
++                .any(|tool| tool.name == name && tool.tool_name == ToolName::plain(name))
++        };
++        let source = if has_tool("rh_mission_research_read") && has_tool("rh_mission_research_read_page") {
++            format!("{}\n{}", include_str!("research_read.js"), args.code)
++        } else {
++            args.code.clone()
++        };
+         let started_at = std::time::Instant::now();
+         exec.session
+             .managed_participant
+@@ -88,7 +101,7 @@
+                 codex_code_mode::ExecuteRequest {
+                     tool_call_id: call_id.clone(),
+                     enabled_tools,
+-                    source: args.code.clone(),
++                    source,
+                     yield_time_ms: args.yield_time_ms,
+                     max_output_tokens: args.max_output_tokens,
+                 },
+diff --git a/codex-rs/core/src/tools/code_mode/research_read.js b/codex-rs/core/src/tools/code_mode/research_read.js
+new file mode 100644
+--- /dev/null
++++ b/codex-rs/core/src/tools/code_mode/research_read.js
+@@ -0,0 +1,50 @@
++// This runs inside the worker's existing Code Mode cell. Only its explicit emissions
++// reach the model. The two bound native tools still authorize every transport read.
++(function installMissionResearchReader(runtime) {
++    const nativeTools = runtime.tools;
++    const firstPage = nativeTools.rh_mission_research_read;
++    const continuation = nativeTools.rh_mission_research_read_page;
++    const prefix = '{"transport":"host_private_json_pages"';
++
++    async function read(request) {
++        const initial = await firstPage(request);
++        if (typeof initial !== "string" || !initial.startsWith(prefix)) return initial;
++        // Native Code Mode joins image metadata and image URIs after the first
++        // JSON text item. Replace only the paged item, preserving the other items.
++        const newline = initial.indexOf("\n");
++        const suffix = newline < 0 ? "" : initial.slice(newline);
++        const first = runtime.JSON.parse(newline < 0 ? initial : initial.slice(0, newline));
++        const { handle, operation_id, payload_sha256, total_bytes } = first;
++        const validOrigin = operation_id === undefined && payload_sha256 === undefined || typeof operation_id === "string" && typeof payload_sha256 === "string";
++        if (typeof handle !== "string" || !handle || !validOrigin || !runtime.Number.isSafeInteger(total_bytes) || total_bytes <= 0) {
++            throw new runtime.Error("Invalid initial research page identity or size");
++        }
++        const chunks = [];
++        let offset = 0;
++        let page = first;
++        try {
++            for (;;) {
++                if (page.transport !== "host_private_json_pages" || page.encoding !== "utf-8" ||
++                    page.handle !== handle || page.operation_id !== operation_id ||
++                    page.payload_sha256 !== payload_sha256 || page.total_bytes !== total_bytes ||
++                    page.offset !== offset || !runtime.Number.isSafeInteger(page.next_offset) ||
++                    page.next_offset <= offset || page.next_offset > total_bytes ||
++                    page.complete !== (page.next_offset === total_bytes) ||
++                    typeof page.content !== "string" || !page.content.length) {
++                    throw new runtime.Error("The research page does not continue the original result");
++                }
++                chunks.push(page.content);
++                offset = page.next_offset;
++                if (page.complete) return chunks.join("") + suffix;
++                page = runtime.JSON.parse(await continuation({ handle, offset }));
++            }
++        } catch (error) {
++            // Never substitute an empty result for unavailable bytes. The already
++            // materialized scientific snapshot remains readable to its original caller.
++            throw new runtime.Error("Research result incomplete at " +
++                runtime.JSON.stringify({ handle, offset }) + ": " + error.message);
++        }
++    }
++    read.firstPage = firstPage;
++    nativeTools.rh_mission_research_read = read;
++})(globalThis);
