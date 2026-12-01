@@ -5128,6 +5128,9 @@ test('stop during initial bounded binding defers the first turn and persists the
   assert.equal(h.calls.filter(item => item.operation === 'defer-first-activation' && item.execution === id).length, 1)
   assert.equal(h.calls.some(item => item.operation === 'activate'), false)
   assert.equal((await h.host.pause('operator_stop', 'pause-during-first-binding')).status, 'stopped')
+  const digest = createHash('sha256').update(JSON.stringify([initialInput.deliveryId, initialInput.text])).digest('hex')
+  const held = h.store.snapshot().executions[id]!.lastNativeState!.participant as JsonObject
+  assert.equal(held.unsubmittedInitialTurnSha256, digest)
   await h.host.close()
 
   const reopened = new ParticipantStateStore(path.join(h.directory, 'participants.json'), 'mission')
@@ -5139,8 +5142,7 @@ test('stop during initial bounded binding defers the first turn and persists the
   assert.equal(closed.nativeThreadId, execution.nativeThreadId)
   assert.equal(closed.finalCommandSequence, 0)
   assert.deepEqual(closed.commands, [])
-  assert.equal(closed.unsubmittedInitialTurnSha256, createHash('sha256')
-    .update(JSON.stringify([initialInput.deliveryId, initialInput.text])).digest('hex'))
+  assert.equal(closed.unsubmittedInitialTurnSha256, digest)
 })
 
 test('pause parks a bound activation before awaiting its suppressed first turn', async () => {

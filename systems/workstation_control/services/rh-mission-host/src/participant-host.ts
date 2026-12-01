@@ -423,6 +423,9 @@ function operationalNativeReadback(value: ManagedParticipantState): JsonObject {
     latestTurn: value.latestTurn, goalStatus: value.goal?.status ?? null,
     pendingOwnerOperations: value.pendingOwnerOperations, uncertainInputs: value.uncertainInputs,
     commands: value.commands, commandCoverage: value.commandCoverage, control: value.control,
+    ...(value.mode === 'turn' && value.freshness === 'fresh' && value.control?.held &&
+      value.latestTurn === null && value.activeTurnId === null && value.unsubmittedInitialTurnSha256
+      ? { unsubmittedInitialTurnSha256: value.unsubmittedInitialTurnSha256 } : {}),
     ...(value.internalHelperParentThreadId ? { internalHelperParentThreadId: value.internalHelperParentThreadId } : {}),
     ...(value.internalHelperClosed !== undefined ? { internalHelperClosed: value.internalHelperClosed } : {}),
     ...(value.internalHelpers ? { internalHelpers: value.internalHelpers.map(operationalNativeReadback) } : {}) }

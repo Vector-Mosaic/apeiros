@@ -8,10 +8,10 @@ import type { ParticipantClosedNativeCustody, ParticipantExecutionRecord } from 
  * fresh result or permission to restart the calculation. */
 export async function verifyHistoricalCalculation(execution: ParticipantExecutionRecord, record: CalculationRecord,
   report: JsonObject, pauseId: string, readPrior: (record: CalculationRecord) => Promise<CalculationDisposition|null>,
-  closures: readonly ParticipantClosedNativeCustody[] = []): Promise<void> {
+  closures: readonly Omit<ParticipantClosedNativeCustody,'closedAt'>[] = []): Promise<void> {
   const {registeredBy, launchScope, target} = record
   const member = registeredBy.nativeThreadId === execution.nativeThreadId ? execution : execution.nativeHelpers?.[registeredBy.nativeThreadId]
-  const matchesScope = (c: ParticipantClosedNativeCustody) => c.custodyId === launchScope.custodyId
+  const matchesScope = (c: Omit<ParticipantClosedNativeCustody,'closedAt'>) => c.custodyId === launchScope.custodyId
     && c.nativeThreadId === registeredBy.nativeThreadId && c.executionId === execution.executionId
   const closed = member?.closedNativeCustodies[launchScope.custodyId] ?? closures.find(matchesScope)
   const {calculation_id, ...observed} = report, outcome = observed as unknown as CalculationDisposition

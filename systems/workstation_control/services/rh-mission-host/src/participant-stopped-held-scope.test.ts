@@ -4,7 +4,7 @@ import test from 'node:test'
 import { missionPermissionProfileId, RELEASE_CODEX_CLI_RELATIVE_PATH } from './config.js'
 import type { JsonObject } from './mission-bridge.js'
 import type { ParticipantExecutionRecord } from './participant-state.js'
-import { verifyHeldRestartScope } from './participant-stopped-held-scope.js'
+import { verifyHeldBeforeScope, verifyHeldRestartScope } from './participant-stopped-held-scope.js'
 
 function fixture() {
   const release = 'b'.repeat(40), directory = '/opt/fixture/releases/' + release, boot = 'feedface-d552-a188-174f-a4717b310084'
@@ -44,6 +44,15 @@ function fixture() {
   const families = new Map([['one',['thread-104']]])
   return {before,after,scope,bridge,file,reader,participant,execution,host,families,binding,run:(withCodeMode = false)=>verifyHeldRestartScope(before,after,scope,host,[execution],families,binding,withCodeMode)}
 }
+
+test('the before-only read verifies the original held processes without a later closure observation', () => {
+  const f = fixture()
+  const read = () => verifyHeldBeforeScope(f.before,f.scope.before,f.host,[f.execution],f.families,f.binding)
+  assert.equal(read().invocation_id, f.before.unit.InvocationID)
+  assert.equal(Object.hasOwn(read(),'basis'),false)
+  f.scope.before.hierarchy.nodes[0]!.members[0]!.start_ticks++
+  assert.throws(read,/command_service_scope_unestablished/)
+})
 
 test('the held restart joins every actual service member, reader and open native history to its original family', () => {
   const f = fixture(), proof = f.run()

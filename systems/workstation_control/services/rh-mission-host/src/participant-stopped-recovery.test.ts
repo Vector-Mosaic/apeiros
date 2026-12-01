@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { execFileSync, spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import fs from 'node:fs'
@@ -130,7 +130,8 @@ async function holder(t: test.TestContext, canonicalPath: string, additionalPath
   return { child, identity, close }
 }
 
-async function fixture(t: test.TestContext, keepProcesses = false, settledInput = false, instructionRebind = false, role1Anchor = false) {
+async function fixture(t: test.TestContext, keepProcesses = false, settledInput = false, instructionRebind = false,
+  role1Anchor = false, roster: 'all' | 'materialized' = 'all') {
   const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-stopped-recovery-'))
   t.after(async () => { await fs.promises.rm(root, { recursive: true, force: true }) })
   const runtime = path.join(root, 'runtime'), evidenceDirectory = path.join(root, 'evidence')
@@ -212,8 +213,8 @@ async function fixture(t: test.TestContext, keepProcesses = false, settledInput 
   outputExecution.lastNativeState = historicalSnapshot(outputExecution, [], observedAt)
   const store = new ParticipantStateStore(path.join(runtime, 'participants.json'), mission)
   await store.load()
-  await store.update(state => { state.executions = { [inputId]: inputExecution, [outputId]: outputExecution,
-    [unstartedId]: unstarted } })
+  const executions = roster === 'all' ? [inputExecution, outputExecution, unstarted] : [inputExecution, outputExecution]
+  await store.update(state => { state.executions = Object.fromEntries(executions.map(e => [e.executionId, e])) })
   const results = new ParticipantResultCustody(path.join(runtime, 'participant-results'))
   const operations = new ParticipantOperationCustody(path.join(runtime, 'participant-operations'), results)
   const originalPoll = { tool: 'host_code_mode_collection', source: { kind: 'host_native_execution_observation',
@@ -293,7 +294,7 @@ async function fixture(t: test.TestContext, keepProcesses = false, settledInput 
       bytes: Buffer.byteLength(JSON.stringify(outputValue)), sha256: hash(JSON.stringify(outputValue)) }, records: selectedRecords }
   const status = { result: { binding: controlBinding, state: pause.state,
     host: { participants: { restriction_active: true, stopping: true, unresolved_material_custody: [],
-      executions: [inputExecution, outputExecution, unstarted].map(value => ({ ...value,
+      executions: executions.map(value => ({ ...value,
         requestBindingMetadata: participantRequestBindingMetadata(value.request) })) } } } }
   const request: StoppedParticipantRecoveryRequest = {
     schema_version: 'workstation_control.rh_stopped_participant_recovery_request.v1', operation_id: `cold-${randomUUID()}`,
@@ -318,6 +319,82 @@ async function fixture(t: test.TestContext, keepProcesses = false, settledInput 
     collectionKey, originalPoll, pollId, status, before, after, events, terminal, canonicalPath,
     inputHolder, outputHolder, previousRoot, selectedRoot }
 }
+
+test('a maintenance request binds each refusal and failed registration once, before any recovery operation',rootLane,async t=>{
+  const f=await fixture(t), {evidence,...base}=f.request
+  const refusal=(thread:string)=>({execution_id:base.anchor_execution_id,native_thread_id:thread,custody_id:'helper-'+thread,
+    turn_id:'turn-'+thread,item_id:'item-'+thread,canonical_item:{path:f.canonicalPath,start_byte:0,end_byte:1,sha256:hash(thread)}})
+  const failed=Array.from({length:5},(_,i)=>({execution_id:outputId,calculation_id:'registration-'+i}))
+  const refs={cells:[],status:evidence!.status,processes_before:evidence!.processes_before,processes_after:evidence!.processes_after,
+    service_scope:evidence!.processes_after,startup_refusals:[refusal('one'),refusal('two')],failed_calculations:failed}
+  const request={...base,input_reconciliations:[],collection_reconciliations:[],contained_pending_outputs:refs}
+  const read=(change:JsonObject)=>readStoppedParticipantRecovery({...request,contained_pending_outputs:{...refs,...change}})
+  assert.equal((await read({})).status,'not_started')
+  await assert.rejects(read({failed_calculations:[...failed,failed[0]]}),/maintenance_inventory_invalid/)
+  await assert.rejects(read({unavailable_calculations:[failed[0]]}),/maintenance_inventory_invalid/)
+  await assert.rejects(read({startup_refusals:[refusal('one'),refusal('one')]}),/maintenance_inventory_invalid/)
+  await assert.rejects(read({startup_refusals:[{...refusal('one'),process_id:'not-a-prelaunch-refusal'}]}),/refusal_selector_invalid/)
+  const {startup_refusals,...unanchored}=refs
+  await assert.rejects(readStoppedParticipantRecovery({...request,contained_pending_outputs:unanchored}),/inventory_invalid/)
+  assert.equal((await f.readState()).participantIndexSha256,f.baseline.participantIndexSha256)
+})
+
+test('held maintenance CLI reports both original family failures without issuing verification', {
+  skip: rootLane.skip || (os.hostname() !== 'staging.example.invalid' && 'requires the isolated RH staging mount namespace'),
+}, async t => {
+  const f = await fixture(t, true, true, false, true, 'materialized')
+  const { workspace_root, mission_id, release_sha, runtime_dir } = f.request
+  const binding = { workspace_root, mission_id, release_sha, runtime_dir }
+  const workers = [f.inputExecution, f.outputExecution]
+  const original = await f.store.readHeldRecoveryState()
+  const machine = path.join(f.root, 'machine'), group = path.join(f.root, 'service-processes')
+  await fs.promises.mkdir(path.join(machine, 'account-selector'), { recursive: true })
+  await fs.promises.mkdir(group)
+  await fs.promises.mkdir(workspace_root, { recursive: true })
+  const scientificStore = path.join(workspace_root, 'workspace.sqlite3')
+  execFileSync('python3', ['-c', 'import sqlite3, sys; db=sqlite3.connect(sys.argv[1]); db.execute("PRAGMA user_version = 1"); db.close()', scientificStore])
+  const storeStat = await fs.promises.stat(scientificStore)
+  const selection = { registration_id: 'registration-one', selection_revision: 7, native_account_id: 'fixture-account' }
+  await seal(machine, 'active-mission.json', binding)
+  await seal(path.join(machine, 'account-selector'), 'selection.json', { pending: null, selected_account_id: selection.registration_id,
+    revision: selection.selection_revision, observation: { account_id: selection.native_account_id } })
+  const service = '/system.slice/vector-mosaic-rh-mission.service'
+  await fs.promises.writeFile(path.join(group, 'cgroup.procs'), f.before.processes.map(p => p.pid).join('\n') + '\n')
+  const before = { ...f.before, unit: { ...f.before.unit, ActiveState: 'active', ControlGroup: service } }
+  const scope = { cgroup_path: service, boot_id: (await fs.promises.readFile('/proc/sys/kernel/random/boot_id', 'utf8')).trim(),
+    machine_id: (await fs.promises.readFile('/etc/machine-id', 'utf8')).trim() }
+  const rows = workers.map(e => ({ ...e, lastNativeState: { ...e.lastNativeState! },
+    requestBindingMetadata: participantRequestBindingMetadata(e.request), native_helpers: [], pending_native_output_collections: [] }))
+  rows[0]!.lastNativeState.pause_operation_id = 'missing-original-pause'
+  rows[1]!.nativeCustodyId = 'different-native-session'
+  const participants = { ...f.status.result.host.participants, executions: rows, mission_id, pending_direction_operations: [] }
+  const status = { result: { ...f.status.result, host: { initialized: true, closed: false, recovery: { status: 'ready' }, participants } } }
+  const sealed = (name: string, value: unknown) => seal(f.evidenceDirectory, name, value)
+  const capture = await sealed('held-cut.json', { schema: 'rh.maintenance_held_before_cut.v1', binding, original_pause: pauseId,
+    invocation: before.unit.InvocationID, source_selection: selection, role1_goal: 'goal-one',
+    scientific: { store_device: storeStat.dev, store_inode: storeStat.ino, role1_holder: f.inputExecution.participantId,
+      holder_generation: 1, role1_thread: inputThread, role1_goal: 'goal-one' },
+    cohort: { workers: workers.map(({ executionId, nativeThreadId, launchId, participantId, responsibilityId, assignmentId, role }) =>
+      ({ identity: { executionId, nativeThreadId, launchId, participantId, responsibilityId, assignmentId, role } })) },
+    evidence: { status: await sealed('held-status.json', status), processes_before: await sealed('held-processes.json', before),
+      scope_before: await sealed('held-origin.json', scope), obligations: await sealed('held-obligations.json', { startup_refusals: [], failed_calculations: [] }) } })
+
+  // The CLI reads its fixed host and cgroup paths in a private, read-only projection.
+  // /proc remains live so it must authenticate both original rollout holders by PID and start time.
+  const cli = fileURLToPath(new URL('./participant-maintenance-preflight.js', import.meta.url))
+  const run = spawnSync('bwrap', ['--die-with-parent', '--ro-bind', '/', '/', '--tmpfs', '/etc',
+    '--ro-bind', '/etc/machine-id', '/etc/machine-id', '--ro-bind', machine, '/etc/vector-mosaic/rh-mission',
+    '--tmpfs', '/sys/fs/cgroup', '--ro-bind', group, '/sys/fs/cgroup' + service,
+    '--', process.execPath, cli, capture.path, capture.sha256], { encoding: 'utf8' })
+  assert.ifError(run.error)
+  assert.equal(run.status, 2, run.stderr || run.stdout)
+  const failures = [{ execution_id: inputId, reason: 'stopped_recovery_original_family_pause_unestablished' },
+    { execution_id: outputId, reason: 'stopped_recovery_peer_execution_binding_changed' }]
+  const report = JSON.parse(run.stdout.trim())
+  assert.deepEqual(report, { status: 'blocked', reason: 'maintenance_preflight_family_' + inputId + '_' + failures[0]!.reason,
+    family_failures: failures })
+  assert.equal((await f.store.readHeldRecoveryState()).participantIndexSha256, original.participantIndexSha256)
+})
 
 test('completed stopped recovery survives canonical operation rereads without changing original request or receipt bytes', rootLane, async t => {
   const f = await fixture(t, false, false, true)

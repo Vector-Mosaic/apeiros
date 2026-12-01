@@ -80,38 +80,43 @@ function readMembers(snapshot: JsonObject, group: string, expectPopulated: boole
   return members
 }
 
+/** Validate the original service, kernel restrictions and process IDs independently of its later exit. */
+export function verifyOriginalCommandScope(before: JsonObject, origin: JsonObject) {
+  requireScope(origin.phase === 'before' && /^[a-f0-9]{32}$/.test(text(origin.machine_id))
+    && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(text(origin.boot_id)))
+  positive(origin.monotonic_usec); positive(origin.principal_uid); time(before.observed_at); time(origin.observed_at)
+  const originalUnit = object(before.unit), preUnit = object(origin.unit), group = servicePath(origin.cgroup_path)
+  const unit = path.posix.basename(group), invocation = text(preUnit.InvocationID)
+  requireScope(group === originalUnit.ControlGroup && group === preUnit.ControlGroup && preUnit.Id === unit
+    && /^[a-f0-9]{32}$/.test(invocation) && !/^0+$/.test(invocation) && originalUnit.InvocationID === invocation
+    && ['active','deactivating'].includes(String(preUnit.ActiveState)) && ['active','deactivating'].includes(String(originalUnit.ActiveState))
+    && preUnit.MainPID === originalUnit.MainPID && Number(preUnit.MainPID) > 1 && preUnit.ExecMainPID === preUnit.MainPID
+    && preUnit.Delegate === 'no' && text(preUnit.User) !== 'root')
+  const members = readMembers(origin, group, true), processes = list(before.processes).map(object)
+  requireScope(members.has(Number(preUnit.MainPID)) && processes.length > 0 && processes.some(row => row.pid === Number(preUnit.MainPID)))
+  for (const row of processes) requireScope(members.get(positive(row.pid)) === positive(row.start_ticks))
+  return {group, unit, invocation}
+}
+
 /** Validate protected observations captured across the same original service's physical exit.
  * The returned receipt records what is known at closure. It cannot establish when the
  * original command's descendants ceased or whether they succeeded. */
 export function verifyStoppedCommandScope(before: JsonObject, after: JsonObject, scopeEvidence: JsonObject): JsonObject {
   requireScope(scopeEvidence.schema === 'workstation_control.command_scope_closure.v1')
   const origin = object(scopeEvidence.before), end = object(scopeEvidence.after)
-  requireScope(origin.phase === 'before' && end.phase === 'after')
-  requireScope(/^[a-f0-9]{32}$/.test(text(origin.machine_id)) && end.machine_id === origin.machine_id
-    && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(text(origin.boot_id)) && end.boot_id === origin.boot_id)
-  requireScope(positive(origin.monotonic_usec) < positive(end.monotonic_usec))
-  const originalUnit = object(before.unit), finalUnit = object(after.unit), preUnit = object(origin.unit), postUnit = object(end.unit)
-  const group = servicePath(origin.cgroup_path), unit = path.posix.basename(group)
-  requireScope(origin.cgroup_path === end.cgroup_path && group === originalUnit.ControlGroup && group === preUnit.ControlGroup
-    && preUnit.Id === unit && postUnit.Id === unit && (postUnit.ControlGroup === '' || postUnit.ControlGroup === group)
-    && (finalUnit.ControlGroup === undefined || finalUnit.ControlGroup === '' || finalUnit.ControlGroup === group))
-  const invocation = text(preUnit.InvocationID)
-  requireScope(/^[a-f0-9]{32}$/.test(invocation) && !/^0+$/.test(invocation) && originalUnit.InvocationID === invocation
+  const {group, unit, invocation} = verifyOriginalCommandScope(before, origin)
+  const finalUnit = object(after.unit), preUnit = object(origin.unit), postUnit = object(end.unit)
+  requireScope(end.phase === 'after' && end.machine_id === origin.machine_id && end.boot_id === origin.boot_id
+    && positive(origin.monotonic_usec) < positive(end.monotonic_usec) && group === end.cgroup_path
+    && postUnit.Id === unit && (postUnit.ControlGroup === '' || postUnit.ControlGroup === group)
+    && (finalUnit.ControlGroup === undefined || finalUnit.ControlGroup === '' || finalUnit.ControlGroup === group)
     && (postUnit.InvocationID === '' || postUnit.InvocationID === invocation)
-    && (finalUnit.InvocationID === undefined || finalUnit.InvocationID === '' || finalUnit.InvocationID === invocation))
-  requireScope(['active', 'deactivating'].includes(String(preUnit.ActiveState)) && ['active', 'deactivating'].includes(String(originalUnit.ActiveState))
-    && ['inactive', 'failed'].includes(String(finalUnit.ActiveState)) && ['inactive', 'failed'].includes(String(postUnit.ActiveState))
-    && preUnit.MainPID === originalUnit.MainPID && Number(preUnit.MainPID) > 1 && preUnit.ExecMainPID === preUnit.MainPID
-    && postUnit.MainPID === '0' && finalUnit.MainPID === '0' && list(after.processes).length === 0)
-  requireScope(preUnit.Delegate === 'no' && postUnit.Delegate === 'no' && preUnit.User === postUnit.User && text(preUnit.User) !== 'root'
-    && positive(origin.principal_uid) === end.principal_uid)
+    && (finalUnit.InvocationID === undefined || finalUnit.InvocationID === '' || finalUnit.InvocationID === invocation)
+    && ['inactive','failed'].includes(String(finalUnit.ActiveState)) && ['inactive','failed'].includes(String(postUnit.ActiveState))
+    && postUnit.MainPID === '0' && finalUnit.MainPID === '0' && list(after.processes).length === 0
+    && postUnit.Delegate === 'no' && preUnit.User === postUnit.User && origin.principal_uid === end.principal_uid)
   const originalTime = time(before.observed_at), closureTime = time(after.observed_at)
   requireScope(Math.max(time(origin.observed_at), originalTime) <= Math.min(time(end.observed_at), closureTime))
-  const members = readMembers(origin, group, true)
-  requireScope(members.has(Number(preUnit.MainPID)))
-  const originalProcesses = list(before.processes).map(object)
-  requireScope(originalProcesses.length > 0 && originalProcesses.some(row => row.pid === Number(preUnit.MainPID)))
-  for (const row of originalProcesses) requireScope(members.get(positive(row.pid)) === positive(row.start_ticks))
   const initialGroup = object(origin.hierarchy)
   if (end.hierarchy !== null) {
     const finalGroup = object(end.hierarchy)

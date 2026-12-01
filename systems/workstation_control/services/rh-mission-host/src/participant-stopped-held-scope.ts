@@ -4,7 +4,7 @@ import { missionPermissionProfileId, RELEASE_CODEX_CLI_RELATIVE_PATH } from './c
 import type { JsonObject } from './mission-bridge.js'
 import type { ParticipantExecutionRecord } from './participant-state.js'
 import { verifyPeerNativeFiles } from './participant-stopped-family.js'
-import { verifyStoppedCommandScope } from './participant-stopped-physical-closure.js'
+import { verifyOriginalCommandScope, verifyStoppedCommandScope } from './participant-stopped-physical-closure.js'
 import { identifyStoppedAuxiliaryReaders, verifyStoppedNativeStdio } from './participant-stopped-readers.js'
 
 type Binding = {mission_id: string; release_sha: string; workspace_root: string; runtime_dir: string}
@@ -95,17 +95,31 @@ export function verifyHeldRestartScope(before: JsonObject, after: JsonObject, sc
   executions: readonly ParticipantExecutionRecord[], currentFamilies: ReadonlyMap<string, readonly string[]>, binding: Binding, withCodeMode = false,
   unloaded?: UnloadedNativeSelector, companion: 'code_mode' | 'absent' = 'code_mode'): JsonObject {
   const closed = verifyStoppedCommandScope(before, after, scope)
-  const origin = obj(scope.before), end = obj(scope.after), pre = obj(before.unit), post = obj(after.unit)
-  const physical = obj(before.physical_host), finalHost = obj(after.physical_host), originUnit = obj(origin.unit)
-  check(pre.Id === 'vector-mosaic-rh-mission.service' && post.Id === pre.Id && originUnit.Id === pre.Id
-    && typeof origin.machine_id === 'string' && physical.machine_id_sha256 === createHash('sha256').update(origin.machine_id).digest('hex')
-    && physical.boot_id === origin.boot_id && finalHost.boot_id === end.boot_id && finalHost.machine_id_sha256 === physical.machine_id_sha256
-    && typeof physical.nodename === 'string' && physical.nodename.length > 0 && finalHost.nodename === physical.nodename
-    && after.original_invocation_id === pre.InvocationID && after.original_control_group === pre.ControlGroup, 'physical_host_changed')
+  const pre = obj(before.unit), post = obj(after.unit), finalHost = obj(after.physical_host), physical = obj(before.physical_host)
+  check(post.Id === pre.Id && finalHost.boot_id === obj(scope.after).boot_id && finalHost.machine_id_sha256 === physical.machine_id_sha256
+    && finalHost.nodename === physical.nodename && after.original_invocation_id === pre.InvocationID
+    && after.original_control_group === pre.ControlGroup, 'physical_host_changed')
+  check(after.original_identities_checked === rows(before.processes).length, 'incomplete_process_census')
+  return {...closed,...heldScopeOwners(before,obj(scope.before),host,executions,currentFamilies,binding,withCodeMode,unloaded,companion)}
+}
+
+/** Account for every original process, open native family and reader while the service is still held. */
+export function verifyHeldBeforeScope(before: JsonObject, origin: JsonObject, host: JsonObject,
+  executions: readonly ParticipantExecutionRecord[], currentFamilies: ReadonlyMap<string, readonly string[]>, binding: Binding): JsonObject {
+  verifyOriginalCommandScope(before,origin)
+  return heldScopeOwners(before,origin,host,executions,currentFamilies,binding,true)
+}
+
+function heldScopeOwners(before: JsonObject, origin: JsonObject, host: JsonObject,
+  executions: readonly ParticipantExecutionRecord[], currentFamilies: ReadonlyMap<string, readonly string[]>, binding: Binding,
+  withCodeMode: boolean, unloaded?: UnloadedNativeSelector, companion: 'code_mode' | 'absent' = 'code_mode'): JsonObject {
+  const pre = obj(before.unit), physical = obj(before.physical_host)
+  check(pre.Id === 'vector-mosaic-rh-mission.service' && obj(origin.unit).Id === pre.Id && typeof origin.machine_id === 'string'
+    && physical.machine_id_sha256 === createHash('sha256').update(origin.machine_id).digest('hex')
+    && physical.boot_id === origin.boot_id && typeof physical.nodename === 'string' && physical.nodename.length > 0, 'physical_host_changed')
   const processes = rows(before.processes), byPid = new Map(processes.map(proc => [proc.pid, proc]))
   const kernelPids = rows(obj(origin.hierarchy).nodes).flatMap(node => rows(node.members)).map(member => member.pid)
-  check(byPid.size === processes.length && kernelPids.length === byPid.size && kernelPids.every(pid => byPid.has(pid))
-    && after.original_identities_checked === byPid.size, 'incomplete_process_census')
+  check(byPid.size === processes.length && kernelPids.length === byPid.size && kernelPids.every(pid => byPid.has(pid)), 'incomplete_process_census')
   const uid = origin.principal_uid, mainPid = Number(pre.MainPID), main = byPid.get(mainPid)
   check(positive(uid) && main && main.uid === uid && main.ppid === 1 && absolute(main.exe) && path.basename(main.exe) === 'node'
     && rows(main.canonical_fds).length === 0 && absolute(main.cwd) && /^[a-f0-9]{40}$/.test(binding.release_sha)
@@ -169,7 +183,7 @@ export function verifyHeldRestartScope(before: JsonObject, after: JsonObject, sc
     participantFiles.push({execution_id: family.execution.executionId, pid: proc.pid, start_ticks: proc.start_ticks, files})
   }
   check(bridge && workspaceFamilies.size === 0 && participantFiles.length === currentFamilies.size, 'physical_owner_missing')
-  return { ...closed, before_observed_at: before.observed_at, invocation_id: pre.InvocationID,
+  return { before_observed_at: before.observed_at, invocation_id: pre.InvocationID,
     ...(unloadedProcess ? {unloaded_process:unloadedProcess} : {}),
     ...(withCodeMode ? {code_mode_children:codeModes.sort((a,b)=>Number(a.pid)-Number(b.pid))} : {}),
     participant_files: participantFiles.sort((a,b) => String(a.execution_id).localeCompare(String(b.execution_id))) }

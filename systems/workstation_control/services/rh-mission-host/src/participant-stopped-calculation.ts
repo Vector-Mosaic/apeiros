@@ -101,16 +101,25 @@ export async function readLostCalculationProof(execution: ParticipantExecutionRe
  * original held counter equals its launch frontier in the same native Session. */
 export function verifyUnlaunchedCalculation(record: CalculationRecord, report: JsonObject, missionId: string,
   execution: Pick<ParticipantExecutionRecord,'executionId'|'participantId'|'workspaceRoot'>,
-  closures: readonly ParticipantClosedNativeCustody[]): void {
-  const closed = closures.find(c=>c.custodyId === record.launchScope.custodyId && c.nativeThreadId === record.registeredBy.nativeThreadId)
-  if (record.missionId !== missionId || record.registeredBy.executionId !== execution.executionId
+  closures: readonly Omit<ParticipantClosedNativeCustody,'closedAt'>[]): void {
+  const {launchScope, observation} = record
+  const originals = closures.filter(c=>c.custodyId === launchScope.custodyId && c.nativeThreadId === record.registeredBy.nativeThreadId)
+  const closed = originals[0], interval = observation?.heldInterval
+  const last = record.scopeTransitions.at(-1)
+  if (record.schemaVersion !== 'workstation_control.rh_calculation_custody.v1' || record.missionId !== missionId
+      || record.admission.planDigest !== calculationPlanDigest(record.plan) || record.registeredBy.executionId !== execution.executionId
       || record.registeredBy.participantId !== execution.participantId || record.workspaceRoot !== execution.workspaceRoot
       || record.target !== null || record.stop !== null || record.retainedTerminal !== null
-      || !closed || closed.executionId !== execution.executionId || closed.finalCommandSequence === null
-      || closed.finalCommandSequence !== record.launchScope.afterCommandSequence
+      || originals.length !== 1 || !closed || closed.executionId !== execution.executionId
+      || !Number.isSafeInteger(launchScope.afterCommandSequence) || launchScope.afterCommandSequence < 0
+      || closed.finalCommandSequence !== launchScope.afterCommandSequence
+      || (last && !isDeepStrictEqual(last.current,launchScope))
+      || (interval !== undefined && (interval.custodyId !== launchScope.custodyId
+        || interval.throughCommandSequence !== closed.finalCommandSequence || !Number.isSafeInteger(interval.afterCommandSequence)
+        || interval.afterCommandSequence < 0 || interval.afterCommandSequence > interval.throughCommandSequence))
       || report.state !== 'not_launched' || report.reason !== 'complete_held_interval_without_launch' || report.disposition !== 'unresolved'
       || report.target !== null || report.nativeOutcome !== null || report.receipt !== null || report.settlement !== null
-      || !isDeepStrictEqual(report.files,[]) || !isDeepStrictEqual(report,{calculation_id:record.plan.calculationId,...record.observation})) {
+      || !isDeepStrictEqual(report.files,[]) || !isDeepStrictEqual(report,{calculation_id:record.plan.calculationId,...observation})) {
     throw new Error('stopped_recovery_unlaunched_calculation_original_changed')
   }
 }

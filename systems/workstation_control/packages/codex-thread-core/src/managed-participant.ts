@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import type { BoundedGoalEpochRequest, GoalEpochState, GoalEpochStopResult, ThreadGoal } from './boundary.js'
 
 /** Native roots are execution containers; the Host/Core owns their scientific roles. */
@@ -15,6 +16,10 @@ export type ManagedParticipantInput = Readonly<{
   /** Host-authored developer policy; omission preserves historical user input. */
   inputKind?: 'runtime_policy'
 }>
+export function managedInitialTurnDigest(input: ManagedParticipantInput): string {
+  return createHash('sha256').update(JSON.stringify([input.deliveryId,input.text])).digest('hex')
+}
+
 /** Original canonical-history boundary retained by the Host before native append. */
 export type ManagedParticipantInputLocator = Readonly<{
   version: 1
@@ -119,7 +124,7 @@ export function hasQualifiedCanonicalStartupFailure(command: {
     && command.exitCode === 137 && command.descendantStatus === 'settled'
 }
 
-/** Linux unified-exec producer qualified for these pre-exec refusals. */
+/** Linux unified-exec producer qualified for both E2BIG and ENOENT. */
 export const NATIVE_STARTUP_REFUSAL_EXECUTABLE_SHA256 = 'fab71a378a60a57859b1e5dc64381735e14e4a9e54564d257db20e50263cfb80'
 
 /** Call only with an original, bound native item. Shell output alone cannot establish launch failure. */
@@ -134,6 +139,13 @@ function matchesNativeStartupRefusal(value: unknown, diagnostic: string): boolea
 
 export function isNativeArgumentListStartupRefusal(value: unknown): boolean {
   return matchesNativeStartupRefusal(value, 'Failed to create unified exec process: Argument list too long (os error 7)')
+}
+
+/** This second producer was qualified for E2BIG with the original Linux helper command and a same-output executed control. */
+export function isQualifiedNativeArgumentListStartupRefusal(executableSha256: string | null | undefined, item: unknown): boolean {
+  return (executableSha256 === NATIVE_STARTUP_REFUSAL_EXECUTABLE_SHA256 ||
+    executableSha256 === '8e597746918f3d6c1964e3533a48464a6100f1dcac0dcfc3a33e975d9d87660b') &&
+    isNativeArgumentListStartupRefusal(item)
 }
 
 export function isNativeMissingPathStartupRefusal(value: unknown): boolean {

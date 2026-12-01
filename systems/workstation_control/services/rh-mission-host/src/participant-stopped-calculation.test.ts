@@ -56,7 +56,8 @@ test('an unlaunched registration requires the exact closed original Session and 
   const {registration} = example()
   const observation = {state:'not_launched' as const,reason:'complete_held_interval_without_launch',disposition:'unresolved' as const,
     target:null,nativeOutcome:null,settlement:null,receipt:null,files:[]}
-  const record = {...registration,observation,target:null,stop:null,retainedTerminal:null}
+  const record = {...registration,schemaVersion:'workstation_control.rh_calculation_custody.v1' as const,
+    scopeTransitions:[],observation,target:null,stop:null,retainedTerminal:null}
   const report = {calculation_id:record.plan.calculationId,...observation}
   const execution = {...record.registeredBy,workspaceRoot:record.workspaceRoot}
   const closed = {executionId:execution.executionId,nativeThreadId:execution.nativeThreadId,custodyId:record.launchScope.custodyId,
@@ -67,4 +68,11 @@ test('an unlaunched registration requires the exact closed original Session and 
     assert.throws(()=>verifyUnlaunchedCalculation(record,report,record.missionId,execution,[wrong]),/unlaunched_calculation_original_changed/)
   }
   assert.throws(()=>verifyUnlaunchedCalculation({...record,observation:null},report,record.missionId,execution,[closed]),/unlaunched_calculation_original_changed/)
+  for (const heldInterval of [{custodyId:'other',afterCommandSequence:18,throughCommandSequence:19},
+    {custodyId:'original-session',afterCommandSequence:18,throughCommandSequence:20},
+    {custodyId:'original-session',afterCommandSequence:20,throughCommandSequence:19}]) {
+    const changed = {...observation, heldInterval}
+    assert.throws(()=>verifyUnlaunchedCalculation({...record,observation:changed},{...report,heldInterval},record.missionId,execution,[closed]),
+      /unlaunched_calculation_original_changed/)
+  }
 })

@@ -26,6 +26,7 @@ export interface CalculationLaunchScope {
   custodyId: string
   afterCommandSequence: number
 }
+export interface CalculationLaunchInterval extends CalculationLaunchScope { throughCommandSequence: number }
 export interface CalculationResumeMaterials {
   deliveryId: string
   recipientExecutionId: string
@@ -88,6 +89,7 @@ export interface CalculationOwners {
   findOriginal(caller: ParticipantBinding, plan: CalculationPlan, scope: CalculationLaunchScope): Promise<{
     fresh: boolean; complete: boolean; matches: CalculationOriginal[]
     scopeUpdate?: { scope: CalculationLaunchScope; evidence: JsonObject }
+    heldInterval?: CalculationLaunchInterval
   }>
   admissionHeld(caller: ParticipantBinding): Promise<boolean>
   /** Brief Host admission turn: refresh current control authority and the
@@ -126,8 +128,9 @@ function compactOutcome(outcome: ManagedParticipantCommandOutcome): CalculationN
   return { ...outcome, result: { ...facts, outputOwner: 'original_native_operation' } }
 }
 export interface CalculationDisposition {
-  state: 'pending' | 'continuing' | 'stopping' | 'stopped' | 'historical_terminal' | 'not_launched' | 'physically_closed'
+  state: 'pending' | 'continuing' | 'stopping' | 'stopped' | 'historical_terminal' | 'not_launched' | 'physically_closed' | 'failed_without_receipt'
   reason: string
+  heldInterval?: CalculationLaunchInterval
   materialIssue?: string
   disposition: 'unresolved' | 'saved' | 'completed'
   target: CalculationTarget | null
@@ -545,7 +548,7 @@ function hasSettledOriginal(record: CalculationRecord, outcome: CalculationDispo
     && result.exited === true && Number.isSafeInteger(result.exitCode) && result.descendantStatus === 'settled'
 }
 
-function closedTerminalCommand(record: CalculationRecord, closed: ParticipantClosedNativeCustody) {
+function closedTerminalCommand(record: CalculationRecord, closed: Required<CalculationCommandCensus>) {
   const target = record.target
   if (!target || closed.custodyId !== record.launchScope.custodyId || closed.executionId !== target.executionId
       || closed.nativeThreadId !== target.nativeThreadId || closed.finalCommandSequence === null
@@ -560,7 +563,7 @@ function closedTerminalCommand(record: CalculationRecord, closed: ParticipantClo
 
 /** Bind an original workload completion to its independently closed native command.
  * The stopped owner retains this registration and can replay it after the workspace changes. */
-export function verifyRetainedCompletedCalculation(record: CalculationRecord, closed: ParticipantClosedNativeCustody): void {
+export function verifyRetainedCompletedCalculation(record: CalculationRecord, closed: Required<CalculationCommandCensus>): void {
   const { observation, retainedTerminal, plan } = record
   if (record.schemaVersion !== SCHEMA || record.stop !== null || record.admission.planDigest !== calculationPlanDigest(plan)
       || !['supported', 'unverified'].includes(record.admission.state) || !retainedTerminal || !record.target
@@ -597,6 +600,42 @@ export function hasUnverifiedLocalExit(record: CalculationRecord, outcome: Calcu
   return record.plan.quotaPolicy === 'finish_local' && record.admission.state === 'supported' && record.stop === null
     && outcome.state === 'pending' && outcome.disposition === 'unresolved' && outcome.receipt === null
     && hasSettledOriginal(record, outcome)
+}
+
+type CalculationCommandCensus = Pick<ParticipantClosedNativeCustody, 'executionId' | 'nativeThreadId' | 'custodyId'> & {
+  commands: Readonly<ParticipantClosedNativeCustody['commands']>
+  finalCommandSequence?: number | null
+}
+
+/** Match the durable failure independently of later file availability. */
+export function matchesFailedCalculationExit(record: CalculationRecord, outcome: CalculationDisposition,
+  original: CalculationCommandCensus): boolean {
+  const target = record.target, native = outcome.nativeOutcome, result = native?.result
+  if (record.schemaVersion !== SCHEMA || !target || !hasUnverifiedLocalExit(record, outcome) || record.retainedTerminal !== null || outcome.files.length
+      || outcome.reason !== 'calculation_workload_receipt_or_material_missing' || native?.reason !== null || !native.operationId
+      || !result || result.exitCode === null || result.exitCode <= 0 || result.controlApplied !== false
+      || result.outputOwner !== 'original_native_operation' || record.admission.planDigest !== calculationPlanDigest(record.plan)
+      || original.executionId !== target.executionId || original.nativeThreadId !== target.nativeThreadId
+      || original.custodyId !== record.launchScope.custodyId) return false
+  if ('finalCommandSequence' in original && (original.finalCommandSequence == null || !Number.isSafeInteger(original.finalCommandSequence)
+      || original.finalCommandSequence <= record.launchScope.afterCommandSequence)) return false
+  const matched = original.commands.filter(command => command.itemId === target.itemId)
+  const command = matched[0]
+  return matched.length === 1 && command !== undefined && command.turnId === target.turnId && command.processId === target.processId
+    && command.status === 'failed' && command.exitCode === result.exitCode && command.descendantStatus === 'settled'
+}
+
+/** Physical park evidence for a naturally failed registration. Its scientific disposition remains unresolved. */
+export async function isFailedCalculationWithoutReceipt(record: CalculationRecord, outcome: CalculationDisposition,
+  original: CalculationCommandCensus): Promise<boolean> {
+  if (!matchesFailedCalculationExit(record, outcome, original)) return false
+  // An existing receipt naming missing material is a different outcome. A missing
+  // workspace, a symlink or a failed directory read cannot prove the leaf was absent.
+  const receipt = record.plan.stateReceiptPath, parent = path.dirname(receipt)
+  if (path.resolve(receipt) !== receipt || !inside(record.workspaceRoot, receipt)) return false
+  try { if (await fs.promises.realpath(parent) !== parent) return false } catch { return false }
+  try { await fs.promises.lstat(receipt); return false }
+  catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT' }
 }
 
 /** Current material availability is separate from a previously verified terminal.
@@ -762,7 +801,7 @@ export class ParticipantCalculations {
     return this.locked(caller.executionId, async () => {
       const current = await this.read(caller.executionId, calculationId)
       if (!current?.automaticLaunch) throw new Error('calculation_custody_binding_changed')
-      const issue = current.target ? null : await this.bind(current)
+      const issue = current.target ? null : (await this.bind(current)).issue
       if (issue === 'original_launch_not_observed' && !current.stop && !current.retainedTerminal
           && current.automaticLaunch.operationId !== operationId
           && await this.options.owners.canRetryUnlaunched?.(caller, operationId, current.automaticLaunch.scope)) {
@@ -870,11 +909,11 @@ export class ParticipantCalculations {
     }
     return records
   }
-  private async bind(record: CalculationRecord): Promise<string | null> {
+  private async bind(record: CalculationRecord): Promise<{issue: string | null; heldInterval?: CalculationLaunchInterval}> {
     const found = await this.options.owners.findOriginal(record.registeredBy, record.plan, record.launchScope)
-    if (!found.fresh || !found.complete) return 'original_command_coverage_incomplete'
+    if (!found.fresh || !found.complete) return {issue:'original_command_coverage_incomplete'}
     if (found.scopeUpdate) {
-      if (record.target !== null) return 'bound_calculation_scope_cannot_change'
+      if (record.target !== null) return {issue:'bound_calculation_scope_cannot_change'}
       const next = launchScope(found.scopeUpdate.scope)
       if (canonical(next) !== canonical(record.launchScope)) {
         record.scopeTransitions.push({ previous: record.launchScope, current: next, evidence: structuredClone(object(found.scopeUpdate.evidence)) })
@@ -882,14 +921,15 @@ export class ParticipantCalculations {
         await this.write(record)
       }
     }
-    if (found.matches.length !== 1) return found.matches.length === 0 ? 'original_launch_not_observed' : 'original_launch_ambiguous'
+    if (!found.matches.length) return {issue:'original_launch_not_observed', heldInterval:found.heldInterval}
+    if (found.matches.length !== 1) return {issue:'original_launch_ambiguous'}
     const original = found.matches[0]!
     const exact = target(original.target)
     if (!sameBinding(exact, record.registeredBy) || original.command !== record.plan.command || original.cwd !== record.plan.cwd ||
-        original.sourceCommandMatches !== true) return 'original_command_binding_mismatch'
-    if (record.target && canonical(record.target) !== canonical(exact)) return 'single_use_calculation_execution_changed'
+        original.sourceCommandMatches !== true) return {issue:'original_command_binding_mismatch'}
+    if (record.target && canonical(record.target) !== canonical(exact)) return {issue:'single_use_calculation_execution_changed'}
     if (!record.target) { record.target = exact; await this.write(record) }
-    return null
+    return {issue:null}
   }
   private operation(record: CalculationRecord, action: 'poll' | 'readOperation', operationId: string): ManagedParticipantCommandOperation {
     if (!record.target) throw new Error('calculation_not_bound')
@@ -1005,7 +1045,7 @@ export class ParticipantCalculations {
   /** Called only for an effective Host operational pause after native admission
    * is held. It cannot create a scientific withdrawal or resume a calculation. */
   async stop(executionId: string, calculationId: string, pauseOperationId: string,
-    closedOriginal?: ParticipantClosedNativeCustody, quotaOnly = false): Promise<CalculationDisposition> {
+    closedOriginal?: ParticipantClosedNativeCustody, quotaOnly = false, plannedPause = false): Promise<CalculationDisposition> {
     string(pauseOperationId)
     return this.locked(executionId, async () => {
       const record = await this.read(executionId, calculationId)
@@ -1018,7 +1058,7 @@ export class ParticipantCalculations {
       }
       const retired = await this.separatelyRetiredMaterial(record)
       if (retired) return retired
-      if (closedOriginal && this.canReadClosedCompletion(record)) return this.closedCompletion(record, closedOriginal)
+      if (closedOriginal && this.canReadClosedCompletion(record)) return this.closedCompletion(record, closedOriginal, true, plannedPause)
       if (record.retainedTerminal && record.observation?.settlement?.descendantStatus === 'settled') {
         const prior = record.observation
         try {
@@ -1030,9 +1070,13 @@ export class ParticipantCalculations {
         }
         await this.write(record); return record.observation
       }
-      const problem = await this.bind(record)
+      const {issue:problem, heldInterval} = await this.bind(record)
       if (problem === 'original_launch_not_observed') {
-        const observation = { ...pending('complete_held_interval_without_launch'), state: 'not_launched' as const }
+        if (!heldInterval || record.target !== null || heldInterval.custodyId !== record.launchScope.custodyId
+            || heldInterval.throughCommandSequence !== record.launchScope.afterCommandSequence) {
+          return pending('original_command_coverage_incomplete', record.target)
+        }
+        const observation = { ...pending('complete_held_interval_without_launch'), state: 'not_launched' as const, heldInterval }
         record.observation = observation; await this.write(record); return observation
       }
       if (problem) return pending(problem, record.target)
@@ -1114,7 +1158,7 @@ export class ParticipantCalculations {
         return record
       }
       if (!record.target) {
-        if (await this.bind(record) || !record.target) return record
+        if ((await this.bind(record)).issue || !record.target) return record
       }
       const pollId = randomUUID()
       const current = await this.options.owners.control(record.target, this.operation(record, 'poll', pollId))
@@ -1212,10 +1256,14 @@ export class ParticipantCalculations {
     if (!record || record.registeredBy.participantId !== input.participantId || record.workspaceRoot !== input.workspaceRoot) return null
     return reader.stoppedByServiceExit(record, input.readLostCalculationProof)
   }
-  private async closedCompletion(record: CalculationRecord, closed: ParticipantClosedNativeCustody, publish = true): Promise<CalculationDisposition> {
+  private async closedCompletion(record: CalculationRecord, closed: ParticipantClosedNativeCustody, publish = true,
+    plannedPause = false): Promise<CalculationDisposition> {
     const target = record.target!
     const command = closedTerminalCommand(record, closed)
     if (!command) return pending('closed_calculation_command_not_confirmed', target)
+    if (plannedPause && record.observation && await isFailedCalculationWithoutReceipt(record, record.observation, closed)) {
+      return { ...record.observation, state: 'failed_without_receipt' }
+    }
     try {
       const retained = await this.completedMaterials(record, !publish)
       if (retained.receipt.exitCode !== command.exitCode) throw new Error('calculation_receipt_exit_mismatch')
@@ -1235,7 +1283,7 @@ export class ParticipantCalculations {
    * bound a new Session and the exact original Session is physically closed.
    * No native hold/control, new command binding or resumed computation follows. */
   async reconcileClosedCustody(caller: ParticipantBinding, current: ParticipantClosedNativeCustody,
-    closedCustodies: readonly ParticipantClosedNativeCustody[], pauseOperationId?: string): Promise<JsonObject> {
+    closedCustodies: readonly ParticipantClosedNativeCustody[], pauseOperationId?: string, plannedPause = false): Promise<JsonObject> {
     return this.locked(caller.executionId, async () => {
       if (current.executionId !== caller.executionId || current.nativeThreadId !== caller.nativeThreadId
           || !closedCustodies.includes(current)
@@ -1264,7 +1312,7 @@ export class ParticipantCalculations {
           outcome = { ...pending('closed_native_interval_without_launch'), state: 'not_launched' }
         } else if (this.canReadClosedCompletion(record)) {
           const original = closedCustodies.find(closed => closed.custodyId === record.launchScope.custodyId)
-          if (original) outcome = await this.closedCompletion(record, original)
+          if (original) outcome = await this.closedCompletion(record, original, true, plannedPause)
         } else if (record.target && record.retainedTerminal && record.observation
             && record.observation.settlement?.descendantStatus === 'settled') {
           const native = record.observation.nativeOutcome
@@ -1288,7 +1336,7 @@ export class ParticipantCalculations {
         }
         outcomes.push({ calculation_id: record.plan.calculationId, ...outcome })
       }
-      return { status: unknown.length === 0 && outcomes.every(outcome => ['stopped', 'physically_closed', 'historical_terminal', 'not_launched'].includes(String(outcome.state))) ? 'ready' : 'pending',
+      return { status: unknown.length === 0 && outcomes.every(outcome => ['stopped', 'physically_closed', 'historical_terminal', 'not_launched', 'failed_without_receipt'].includes(String(outcome.state))) ? 'ready' : 'pending',
         calculations: outcomes, unregistered_pending_commands: unknown, command_coverage: 'closed_native_custody',
         custody_id: current.custodyId, observed_at: current.closedAt }
     })
@@ -1778,7 +1826,7 @@ export function participantCalculationCustodyUsage(): JsonObject {
       disposition: 'saved or completed, written atomically after referenced bytes are durable; completed continuation is null',
       files: 'nonempty array of {path,size,identity}; actual required state/result, within original workspace',
       limits: 'bounded metadata; no bulk payload in the receipt; mathematical meaning and resume compatibility belong to the qualified workload' },
-    stopping: 'A pause holds new work and checks the exact original command. During a quota-only hold, a supported running finish_local command can finish. Other pauses use its registered checkpoint action. Completion requires a fresh command exit, settled descendants and a matching workload receipt. Unknown commands remain pending.',
+    stopping: 'A pause holds new work and checks the exact original command. During a quota-only hold, a supported running finish_local command can finish. Other pauses use its registered checkpoint action. An explicit operator or maintenance pause can park a naturally failed finish_local command when its original nonzero exit and settled descendants are confirmed and its receipt is absent. Its calculation result stays unresolved. Completion requires a matching workload receipt. Unknown commands remain pending.',
   }
 }
 

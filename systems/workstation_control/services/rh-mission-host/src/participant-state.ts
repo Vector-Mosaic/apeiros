@@ -514,6 +514,46 @@ export class ParticipantStateStore {
     return { state, participantIndexSha256: createHash('sha256').update(before).digest('hex') }
   }
 
+  /** Read one published live revision without taking the writer lease. Control files may be
+   * pruned immediately after a new index is published. Read their exact content addresses
+   * before spending time decoding immutable payloads. This synchronous collection runs only
+   * in the separate observer process and uses one file descriptor at a time. */
+  async readHeldRecoveryState() {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const raw = await this.readPrivate(this.filename, null)
+      const indexText = raw.toString('utf8'), observedAt = new Date().toISOString()
+      if (!Buffer.from(indexText).equals(raw)) throw new Error('participant_live_index_encoding_invalid')
+      const index: unknown = JSON.parse(indexText)
+      if (!record(index) || index.schemaVersion !== 'workstation_control.rh_participant_host_index.v2'
+          || index.missionId !== this.missionId || !record(index.executions)) throw new Error('participant_live_index_binding_invalid')
+      const controls = new Map<string,string>(), revisions = new Map<string,string>()
+      try {
+        for (const [id, ref] of Object.entries(index.executions)) {
+          if (!record(ref) || typeof ref.controlSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(ref.controlSha256)) {
+            throw new Error('participant_live_control_reference_invalid')
+          }
+          const filename = this.contentPath(id,'control',ref.controlSha256)
+          const fd = fs.openSync(filename,fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
+          try {
+            const stat = fs.fstatSync(fd)
+            if (!stat.isFile() || stat.nlink > 1 || (stat.mode & 0o077) !== 0) throw new Error('participant_live_control_not_private')
+            const bytes = fs.readFileSync(fd), text = bytes.toString('utf8')
+            if (!Buffer.from(text).equals(bytes) || digest(text) !== ref.controlSha256) throw new Error('participant_live_control_changed')
+            controls.set(id,text)
+            revisions.set(id,ref.controlSha256)
+          } finally { fs.closeSync(fd) }
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+        if (raw.equals(await this.readPrivate(this.filename,null))) throw new Error('participant_live_control_original_missing')
+        continue
+      }
+      const state = await this.loadState(indexText,controls)
+      return { state, participantIndexSha256:digest(indexText), revisions, observedAt }
+    }
+    throw new Error('participant_live_control_cut_unstable')
+  }
+
   async readStoppedRecoverySnapshot(): Promise<StoppedParticipantCustodySnapshot> {
     const { state, participantIndexSha256 } = await this.readStoppedRecoveryState()
     const executions = Object.values(state.executions).map(execution => {
@@ -553,7 +593,7 @@ export class ParticipantStateStore {
     }
   }
 
-  private async loadState(stoppedIndexText?: string): Promise<ParticipantHostState> {
+  private async loadState(stoppedIndexText?: string, pinnedControls?: ReadonlyMap<string,string>): Promise<ParticipantHostState> {
     let value: unknown
     let publish = false
     try {
@@ -585,7 +625,8 @@ export class ParticipantStateStore {
       const controls = new Map<string, ControlReference>()
       for (const [id, reference] of Object.entries(value.executions)) {
         if (!record(reference) || typeof reference.controlSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(reference.controlSha256)) throw new Error('Participant control reference is invalid')
-        const controlText = await this.readContent(id, 'control', reference.controlSha256)
+        const controlText = pinnedControls ? pinnedControls.get(id) : await this.readContent(id, 'control', reference.controlSha256)
+        if (controlText === undefined) throw new Error('participant_live_control_original_missing')
         const envelope: unknown = JSON.parse(controlText)
         if (!record(envelope) || envelope.schemaVersion !== 'workstation_control.rh_participant_control.v1' ||
             envelope.missionId !== this.missionId || envelope.executionId !== id || !record(envelope.control) ||

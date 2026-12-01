@@ -1057,3 +1057,29 @@ test('stopped recovery rejects an index that changes during decoding', async con
   assert.equal(indexReads, 2)
   assert.throws(() => reader.snapshot(), /has not been recovered/)
 })
+
+test('held observer retains exactly the selected controls when the live writer publishes during payload hydration', async context => {
+  const {filename,store} = await fixture(context)
+  await store.update(state=>{state.executions.one=execution('one');state.executions.two=execution('two')})
+  const former = store.snapshot(), old = await filesFor(filename,'two')
+  const reader = new ParticipantStateStore(filename,'mission-rh'), originalRead = fs.promises.readFile.bind(fs.promises)
+  let published = false
+  context.mock.method(fs.promises,'readFile',async (...args:Parameters<typeof fs.promises.readFile>)=>{
+    if (!published && String(args[0]).includes(path.sep+'payload-')) {
+      published=true
+      await store.update(state=>{state.executions.two!.phase='starting'})
+    }
+    return originalRead(...args)
+  })
+  const original = await reader.readHeldRecoveryState(), later = await reader.readHeldRecoveryState()
+  assert.ok(published)
+  assert.deepEqual(original.state,former)
+  assert.deepEqual(later.state,store.snapshot())
+  assert.notEqual(original.revisions.get('two'),later.revisions.get('two'))
+  assert.equal(original.revisions.get('one'),later.revisions.get('one'))
+  await assert.rejects(fs.promises.lstat(old.controlPath),{code:'ENOENT'})
+  const current=await filesFor(filename,'two')
+  await fs.promises.unlink(current.controlPath)
+  await assert.rejects(reader.readHeldRecoveryState(),/participant_live_control_original_missing/)
+  assert.throws(()=>reader.snapshot(),/has not been recovered/)
+})

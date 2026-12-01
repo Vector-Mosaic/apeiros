@@ -3,7 +3,7 @@ import { constants, promises as fs } from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual as same } from 'node:util'
-import { isNativeArgumentListStartupRefusal, NATIVE_STARTUP_REFUSAL_EXECUTABLE_SHA256,
+import { managedInitialTurnDigest, isNativeArgumentListStartupRefusal, isQualifiedNativeArgumentListStartupRefusal, NATIVE_STARTUP_REFUSAL_EXECUTABLE_SHA256,
   type ManagedParticipantCommand } from '../../../packages/codex-thread-core/dist/index.js'
 import type { JsonObject } from './mission-bridge.js'
 import { isCollectionSettled, participantRequestBindingMetadata, type ParticipantClosedNativeCustody,
@@ -53,8 +53,8 @@ function isHelperCommand(target: CommandTarget): target is ContainedHelperComman
   return Object.hasOwn(target, 'process_id')
 }
 
-function failedCommandSource(target: CommandTarget, execution: ParticipantExecutionRecord, before: JsonObject) {
-  const member = isHelperCommand(target) ? execution.nativeHelpers?.[target.native_thread_id] : execution
+function failedCommandSource(target: CommandTarget, execution: ParticipantExecutionRecord, before: JsonObject, memberRefusal = false) {
+  const member = (isHelperCommand(target) || memberRefusal) && target.native_thread_id !== execution.nativeThreadId ? execution.nativeHelpers?.[target.native_thread_id] : execution
   requireFact(member && target.execution_id === execution.executionId && target.native_thread_id === member.nativeThreadId
     && target.custody_id === member.nativeCustodyId && text(target.turn_id) && text(target.item_id)
     && (!isHelperCommand(target) || (target.native_thread_id !== execution.nativeThreadId && text(target.process_id))),
@@ -69,9 +69,9 @@ function failedCommandSource(target: CommandTarget, execution: ParticipantExecut
   const owner = owners[0]!, files = rows(owner.canonical_fds).filter(f => f.path === source.path)
   requireFact(files.length === 1 && natural(files[0]!.bytes) && source.end_byte <= files[0]!.bytes, 'failed_command_original_unbound')
   const runtime = object(owner.native_runtime)
-  requireFact(runtime.version === '0.169.0' && runtime.sha256 === NATIVE_STARTUP_REFUSAL_EXECUTABLE_SHA256
+  requireFact(runtime.version === '0.169.0' && (memberRefusal || runtime.sha256 === NATIVE_STARTUP_REFUSAL_EXECUTABLE_SHA256)
     && runtime.approval_policy === 'never' && runtime.environment === 'local', 'failed_command_native_runtime_changed')
-  return files[0]!
+  return {file:files[0]!, runtime, owner}
 }
 
 /** The original is private evidence. Preserve its complete bytes for verification on restart. */
@@ -87,7 +87,7 @@ export async function readContainedHelperCommandOriginal(target: ContainedHelper
 }
 
 async function readCommandOriginal(target: CommandTarget, execution: ParticipantExecutionRecord, before: JsonObject): Promise<JsonObject> {
-  const fd = failedCommandSource(target, execution, before)
+  const {file:fd} = failedCommandSource(target, execution, before)
   const original = {canonical_line: await readBoundNativeRecord(target.canonical_item, fd)}
   verifyFailedCommand(target, execution, before, original)
   return original
@@ -120,8 +120,8 @@ export async function readBoundNativeRecord(source: FailedCommandFamily['canonic
   } finally { await file.close() }
 }
 
-function verifyFailedCommand(target: CommandTarget, execution: ParticipantExecutionRecord, before: JsonObject, original: JsonObject) {
-  failedCommandSource(target, execution, before)
+function verifyFailedCommand(target: CommandTarget, execution: ParticipantExecutionRecord, before: JsonObject, original: JsonObject, memberRefusal = false) {
+  const {owner,runtime} = failedCommandSource(target, execution, before, memberRefusal)
   const line = text(original.canonical_line), length = target.canonical_item.end_byte - target.canonical_item.start_byte
   requireFact(Buffer.byteLength(line) === length && line.endsWith('\n') && !line.slice(0,-1).includes('\n')
     && createHash('sha256').update(line).digest('hex') === target.canonical_item.sha256, 'failed_command_original_digest_changed')
@@ -138,11 +138,31 @@ function verifyFailedCommand(target: CommandTarget, execution: ParticipantExecut
       && body.completed_at_ms <= time(before.observed_at) && typeof item.aggregated_output === 'string',
       'helper_command_canonical_terminal_changed')
   } else {
-    requireFact(!Object.hasOwn(item, 'process_id') && same(duration, { secs: 0, nanos: 0 })
-      && isNativeArgumentListStartupRefusal({ type: 'commandExecution', id: item.id, source: 'unifiedExecStartup', processId: null,
-        status: item.status, exitCode: item.exit_code, aggregatedOutput: item.aggregated_output, durationMs: 0 }),
-    'failed_command_not_original_startup_refusal')
+    const projection = {type:'commandExecution',id:item.id,source:'unifiedExecStartup',processId:null,
+      status:item.status,exitCode:item.exit_code,aggregatedOutput:item.aggregated_output,durationMs:0}
+    requireFact(!Object.hasOwn(item,'process_id') && same(duration,{secs:0,nanos:0}) && (memberRefusal
+      ? isQualifiedNativeArgumentListStartupRefusal(text(runtime.sha256),projection) && natural(owner.start_unix_ms)
+        && natural(body.started_at_ms) && body.started_at_ms === body.completed_at_ms && body.completed_at_ms === time(event.timestamp)
+        && owner.start_unix_ms <= body.started_at_ms && body.started_at_ms <= time(before.observed_at)
+      : isNativeArgumentListStartupRefusal(projection)), 'failed_command_not_original_startup_refusal')
   }
+}
+
+/** Bind each exact failed startup to the producing member in this native process. */
+export async function maintenanceRefusalOriginals(targets: FailedCommandFamily[], execution: ParticipantExecutionRecord,
+  before: JsonObject, retained?: JsonObject[]) {
+  requireFact(retained === undefined || retained.length === targets.length,'startup_refusal_inventory_changed')
+  return Promise.all(targets.map(async (target,index) => {
+    const {file}=failedCommandSource(target,execution,before,true)
+    const original=retained?.[index] ?? {canonical_line:await readBoundNativeRecord(target.canonical_item,file)}
+    verifyFailedCommand(target,execution,before,original,true)
+    return original
+  }))
+}
+
+export function pendingRefusalCommands(targets: FailedCommandFamily[]) {
+  return targets.map(t=>({nativeThreadId:t.native_thread_id,turnId:t.turn_id,itemId:t.item_id,
+    processId:null,status:'failed',exitCode:-1,descendantStatus:'unestablished'}))
 }
 
 /** A read-only poll gets a fresh operation ID even when a settled process has no new state. */
@@ -177,15 +197,17 @@ function withoutObservationTimes(readback: JsonObject, checkedOutput = false, un
 export function heldMemberClosure(execution: ParticipantExecutionRecord, member: JsonObject, custodyId: string,
   past: Record<string, ParticipantClosedNativeCustody>, closedAt: string, failed?: FailedCommandFamily): ParticipantClosedNativeCustody {
   if (failed) requireFact(!isHelperCommand(failed), 'failed_command_variant_changed')
-  return closeHeldMember(execution, member, custodyId, past, closedAt, failed)
+  return {...memberInventory(execution,member,custodyId,past,failed),closedAt}
 }
 
-function closeHeldMember(execution: ParticipantExecutionRecord, member: JsonObject, custodyId: string,
-  past: Record<string, ParticipantClosedNativeCustody>, closedAt: string, failed?: CommandTarget, output?: StoppedOutputHelper): ParticipantClosedNativeCustody {
+export type HeldCommandInventory = Omit<ParticipantClosedNativeCustody,'closedAt'>
+function memberInventory(execution: ParticipantExecutionRecord, member: JsonObject, custodyId: string,
+  past: Record<string, ParticipantClosedNativeCustody>, failed?: CommandTarget, output?: StoppedOutputHelper,
+  refusals: FailedCommandFamily[] = [], verifiedInitial?:string): HeldCommandInventory {
   const control = object(member.control), threadId = text(member.threadId)
   requireFact(member.executionId === execution.executionId && control.executionId === execution.executionId && control.custodyId === custodyId
     && control.held === true && !control.unsupportedReason && member.freshness === 'fresh' && member.pendingOwnerOperations === 0
-    && ['connection_lifetime','closed_custody'].includes(String(member.commandCoverage)) && !member.unsubmittedInitialTurnSha256
+    && ['connection_lifetime','closed_custody'].includes(String(member.commandCoverage)) && (member.unsubmittedInitialTurnSha256===undefined || (verifiedInitial!==undefined && member.unsubmittedInitialTurnSha256===verifiedInitial))
     && empty(member.uncertainInputs) && empty(member.readErrors) && empty(control.admittedToolCalls)
     && (output ? output.nativeThreadId === threadId && output.custodyId === custodyId && sameCells(control.unresolvedCodeModeExecutions,output.cells)
       : empty(control.unresolvedCodeModeExecutions))
@@ -197,9 +219,15 @@ function closeHeldMember(execution: ParticipantExecutionRecord, member: JsonObje
   }
   const commands: ManagedParticipantCommand[] = [], seen = new Set<string>()
   let confirmed = false
+  const foundRefusals = new Set<FailedCommandFamily>()
   for (const raw of rows(member.commands)) {
     const targeted = failed !== undefined && raw.turnId === failed.turn_id && raw.itemId === failed.item_id
-    if (targeted) {
+    const refusal = refusals.find(t=>t.turn_id===raw.turnId && t.item_id===raw.itemId)
+    if (refusal) {
+      requireFact(!targeted && refusal.native_thread_id===threadId && refusal.custody_id===custodyId && raw.processId===null
+        && raw.status==='failed' && raw.exitCode===-1 && raw.descendantStatus==='unestablished', 'startup_refusal_member_changed')
+      foundRefusals.add(refusal)
+    } else if (targeted) {
       requireFact(threadId === failed.native_thread_id && custodyId === failed.custody_id && raw.status === 'failed'
         && raw.descendantStatus === 'unestablished' && (isHelperCommand(failed)
           ? raw.exitCode === 137 && raw.processId === failed.process_id : raw.exitCode === -1 && raw.processId === null),
@@ -213,13 +241,14 @@ function closeHeldMember(execution: ParticipantExecutionRecord, member: JsonObje
     const key = JSON.stringify([text(raw.turnId),text(raw.itemId)])
     requireFact(!seen.has(key), 'command_duplicate'); seen.add(key)
     if (prior.has(key)) {
-      requireFact(!targeted && same(prior.get(key), raw), 'original_command_changed')
+      requireFact(!targeted && !refusal && same(prior.get(key), raw), 'original_command_changed')
     } else {
       if (Object.hasOwn(raw, 'canonicalStartupFailureSha256')) {
         requireFact(!targeted && past[custodyId]?.commands.some(command => same(command, raw)),
           'unsubstantiated_startup_failure_reference')
       }
       const command = structuredClone(raw)
+      if (refusal) command.descendantStatus='settled'
       if (targeted) {
         command.descendantStatus = 'settled'
         if (isHelperCommand(failed)) command.canonicalStartupFailureSha256 = failed.canonical_item.sha256
@@ -234,7 +263,8 @@ function closeHeldMember(execution: ParticipantExecutionRecord, member: JsonObje
   requireFact(registrations.size === registered.length && registrations.size === control.commandSequence,
     failed ? 'failed_command_registered_coverage_incomplete' : 'command_coverage_incomplete')
   if (failed) requireFact(confirmed, 'failed_command_not_in_current_custody')
-  return { executionId: execution.executionId, nativeThreadId: threadId, custodyId, commands, finalCommandSequence: control.commandSequence, closedAt }
+  requireFact(foundRefusals.size===refusals.length,'startup_refusal_member_missing')
+  return { executionId: execution.executionId, nativeThreadId: threadId, custodyId, commands, finalCommandSequence: control.commandSequence }
 }
 
 // Waiting at a held admission boundary is resumable. A registered tool or an
@@ -323,21 +353,25 @@ export function stoppedOutputFamily(execution: ParticipantExecutionRecord, row: 
     {physicalClosure,outputs:allowed ? [allowed] : [],operatorStopId})
 }
 
-/** A held family may have outstanding cells in its root and any current helper.
- * Their original output and effects remain independently owned by the collection verifier. */
-export function stoppedPendingOutputFamily(execution: ParticipantExecutionRecord, row: JsonObject, before: JsonObject, after: JsonObject,
-  pauseId: string, physicalClosure: JsonObject, operatorStopId: string, outputs: StoppedOutputHelper[], unavailableCalculations: string[] = [],
-  alternatePauseId?: string) {
-  requireFact(physicalClosure.basis === 'verified_service_cgroup_closure' && time(physicalClosure.observed_at) >= time(after.observed_at)
-    && /^[a-f0-9]{64}$/.test(text(physicalClosure.evidence_sha256)) && text(operatorStopId), 'output_physical_scope_missing')
+function checkPendingFamilyOutputs(execution:ParticipantExecutionRecord,row:JsonObject,outputs:StoppedOutputHelper[]) {
   if (outputs.length) checkOutputMembers(execution,row,outputs)
   const selected = new Set(outputs.map(output=>output.nativeThreadId))
   const helpers = rows(row.native_helpers)
   requireFact(same(helpers.map(helper=>text(helper.nativeThreadId)).sort(),Object.keys(execution.nativeHelpers ?? {}).sort())
     && helpers.every(helper=>selected.has(text(helper.nativeThreadId)) || empty(helper.pending_native_output_collections)),
   'output_helper_inventory_changed')
+}
+
+/** A held family may have outstanding cells in its root and any current helper.
+ * Their original output and effects remain independently owned by the collection verifier. */
+export function stoppedPendingOutputFamily(execution: ParticipantExecutionRecord, row: JsonObject, before: JsonObject, after: JsonObject,
+  pauseId: string, physicalClosure: JsonObject, operatorStopId: string, outputs: StoppedOutputHelper[], unavailableCalculations: string[] = [],
+  alternatePauseId?: string, refusals: FailedCommandFamily[] = [], unsubmittedInitialTurnSha256?:string) {
+  requireFact(physicalClosure.basis === 'verified_service_cgroup_closure' && time(physicalClosure.observed_at) >= time(after.observed_at)
+    && /^[a-f0-9]{64}$/.test(text(physicalClosure.evidence_sha256)) && text(operatorStopId), 'output_physical_scope_missing')
+  checkPendingFamilyOutputs(execution,row,outputs)
   return stoppedFamily(execution,row,before,after,pauseId,true,false,undefined,undefined,true,
-    {physicalClosure,outputs,operatorStopId,quotaOutput:true,unavailableCalculations,alternatePauseId})
+    {physicalClosure,outputs,operatorStopId,quotaOutput:true,unavailableCalculations,alternatePauseId,refusals,unsubmittedInitialTurnSha256})
 }
 
 /** The canonical startup owner authenticates the original failed terminal separately.
@@ -360,10 +394,27 @@ export function retainedCompletedFamily(execution: ParticipantExecutionRecord, r
     && (execution.phase === 'completed' || (execution.phase === 'suspending' && same(held,execution.lastNativeState)))
 }
 
+type ServiceStop = {physicalClosure?:JsonObject; outputs?:StoppedOutputHelper[]; operatorStopId?:string; startupClosure?:boolean;
+  quotaOutput?:boolean; unavailableCalculations?:string[]; alternatePauseId?:string; refusals?:FailedCommandFamily[]; unsubmittedInitialTurnSha256?:string}
+
 function stoppedFamily(execution: ParticipantExecutionRecord, row: JsonObject, before: JsonObject, after: JsonObject,
   pauseId: string, roleGeneral: boolean, failedScheduler: boolean, failed?: FailedCommandFamily,
-  contained?: {target: ContainedHelperCommand; physicalClosure: JsonObject}, allowUsageLimited = false,
-  serviceStop?: {physicalClosure:JsonObject; outputs?:StoppedOutputHelper[]; operatorStopId?:string; startupClosure?:boolean; quotaOutput?:boolean; unavailableCalculations?:string[]; alternatePauseId?:string}) {
+  contained?: {target: ContainedHelperCommand; physicalClosure: JsonObject}, allowUsageLimited = false, serviceStop?: ServiceStop) {
+  const closeTime=text(serviceStop?.physicalClosure?.observed_at ?? contained?.physicalClosure.observed_at ?? after.observed_at)
+  const result=inspectFamily(execution,row,before,after,pauseId,roleGeneral,failedScheduler,failed,contained,allowUsageLimited,serviceStop)
+  return {closed:{...result.root,closedAt:closeTime},helpers:result.helpers.map(h=>({...h,closedAt:closeTime})),proof:result.proof}
+}
+
+export function inspectMaintenanceFamily(execution: ParticipantExecutionRecord, row: JsonObject, before: JsonObject, pauseId: string,
+  operatorStopId: string, pendingCalculations: string[], refusals: FailedCommandFamily[], alternatePauseId?: string, liveReadAt?: string, unsubmittedInitialTurnSha256?:string) {
+  checkPendingFamilyOutputs(execution,row,[])
+  return inspectFamily(execution,row,before,undefined,pauseId,true,false,undefined,undefined,true,
+    {outputs:[],operatorStopId,quotaOutput:true,unavailableCalculations:pendingCalculations,alternatePauseId,refusals,unsubmittedInitialTurnSha256},liveReadAt)
+}
+
+function inspectFamily(execution: ParticipantExecutionRecord, row: JsonObject, before: JsonObject, after: JsonObject | undefined,
+  pauseId: string, roleGeneral: boolean, failedScheduler: boolean, failed?: FailedCommandFamily,
+  contained?: {target: ContainedHelperCommand; physicalClosure: JsonObject}, allowUsageLimited = false, serviceStop?: ServiceStop, liveReadAt?:string) {
   const last = object(row.lastNativeState), native = object(last.participant ?? last)
   const physicalStartup = failed !== undefined && serviceStop?.startupClosure === true
   const outputsByThread = new Map(serviceStop?.outputs?.map(output=>[output.nativeThreadId,output]))
@@ -371,8 +422,9 @@ function stoppedFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
   const hasOutput = outputsByThread.size > 0
   const unavailable = serviceStop?.unavailableCalculations ?? []
   const hasUnavailable = unavailable.length > 0
-  const parked = hasOutput || contained !== undefined || failed !== undefined || (roleGeneral ? last.state === 'parked' : execution.role === 'role1')
-  const persisted = object(execution.lastNativeState), root = object(native.control), closeTime = text(serviceStop?.physicalClosure.observed_at ?? contained?.physicalClosure.observed_at ?? after.observed_at)
+  const refusals=serviceStop?.refusals ?? [], hasRefusal=refusals.length>0
+  const parked = hasRefusal || hasOutput || contained !== undefined || failed !== undefined || (roleGeneral ? last.state === 'parked' : execution.role === 'role1')
+  const persisted = object(execution.lastNativeState), root = object(native.control)
   for (const key of ['nativeThreadId','nativeCustodyId','participantId','executionId','workspaceRoot','role','assignmentId','responsibilityId',
     'disposition','launchId','dispatchId','dispatchRequest','formalGrant','originalOperationId'] as const) {
     requireFact(same(row[key],execution[key]), 'execution_binding_changed')
@@ -380,7 +432,7 @@ function stoppedFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
   const originalCut = withoutObservationTimes(last,hasOutput,unavailable), retainedCut = withoutObservationTimes(persisted,hasOutput,unavailable)
   // A later pass of this same operator stop can record a family already parked
   // by quota. Bind both original identities and compare all other custody facts.
-  const repeatedStop = serviceStop?.operatorStopId && (last.state === 'parked' || ((physicalStartup || (serviceStop.quotaOutput && hasOutput)) && last.state === 'retained_execution')) && persisted.state === last.state
+  const repeatedStop = serviceStop?.operatorStopId && (last.state === 'parked' || ((physicalStartup || (serviceStop.quotaOutput && (hasOutput || hasRefusal))) && last.state === 'retained_execution')) && persisted.state === last.state
     && last.pause_operation_id === pauseId && persisted.pause_operation_id !== pauseId
     && (persisted.pause_operation_id === serviceStop.operatorStopId ||
       (pauseId === serviceStop.operatorStopId && !!serviceStop.alternatePauseId && persisted.pause_operation_id === serviceStop.alternatePauseId))
@@ -389,9 +441,27 @@ function stoppedFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
     && same(originalCut,retainedCut) && native.threadId === execution.nativeThreadId
     && !execution.closedNativeCustodies[text(execution.nativeCustodyId)] && execution.nativeHelpers !== undefined
     && (rootOutput || Object.values(execution.nativeCodeModeCollections).every(isCollectionSettled)), 'original_binding_changed')
-  const pre = time(before.observed_at), post = time(after.observed_at), persistedTime = time(object(persisted.participant ?? persisted).observedAt)
+  const direct=serviceStop?.quotaOutput ? native.unsubmittedInitialTurnSha256 : undefined
+  const unsubmitted=serviceStop?.unsubmittedInitialTurnSha256 ?? (direct===undefined ? undefined : text(direct))
+  if (unsubmitted !== undefined) {
+    const input=execution.request.initialInput, previous=Object.values(execution.closedNativeCustodies)
+    requireFact(serviceStop?.quotaOutput && !failed && !contained && !hasRefusal && !hasUnavailable && !hasOutput
+      && execution.request.mode==='turn' && execution.role!=='role1' && !!execution.assignmentId && !!input
+      && unsubmitted===managedInitialTurnDigest(input) && !execution.unstartedTurnFailure && !execution.pendingStoppedRecovery
+      && (direct===undefined ? !previous.length : (direct===unsubmitted && previous.every(p=>p.custodyId!==execution.nativeCustodyId
+        && p.unsubmittedInitialTurnSha256===direct && p.finalCommandSequence===0 && !p.commands.length && !p.lostSession)))
+      && !Object.keys(execution.nativeHelpers ?? {}).length
+      && !Object.keys(execution.nativeCodeModeCollections).length && execution.failure===null && last.state==='parked'
+      && native.latestTurn===null && native.activeTurnId===null && native.goalStatus===null && object(native.threadStatus).type==='idle'
+      && native.lifecycle==='suspended' && (native.commandCoverage==='connection_lifetime' ||
+        (direct===unsubmitted && previous.length>0 && native.commandCoverage==='closed_custody')) && empty(native.commands) && empty(native.internalHelpers)
+      && empty(root.helperMembers) && natural(root.helperGeneration) && root.commandSequence===0 && root.blockedTools===0 && root.waitingInference===0
+      && root.familyWaitingInference===0 && empty(object(last.calculations).calculations)
+      && empty(object(last.nativeOutputs).receipts),'unsubmitted_turn_binding_changed')
+  }
+  const pre = time(before.observed_at), post = after ? time(after.observed_at) : liveReadAt ? time(liveReadAt) : pre, persistedTime = time(object(persisted.participant ?? persisted).observedAt)
   requireFact(time(native.observedAt) <= pre && time(native.observedAt) <= persistedTime && persistedTime <= post
-    && pre <= post && empty(after.processes), 'observation_time_invalid')
+    && pre <= post && (!after || empty(after.processes)), 'observation_time_invalid')
   const completedGoal = failedScheduler && native.mode === 'goal' && native.goalStatus === 'complete' && native.activeTurnId === null
     && object(native.threadStatus).type === 'idle' && object(native.latestTurn).status === 'completed'
     && root.waitingInference === 0 && root.blockedTools === 0 && root.familyWaitingInference === 0
@@ -443,11 +513,16 @@ function stoppedFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
         && same(calculations.unregistered_pending_commands, [{ nativeThreadId: failed.native_thread_id, turnId: failed.turn_id,
           itemId: failed.item_id, processId: null, status: 'failed', exitCode: -1, descendantStatus: 'unestablished' }]),
       'failed_command_pending_set_changed')
-    } else requireFact(last.state === (hasOutput ? 'retained_execution' : 'parked') && calculations.status === (hasUnavailable ? 'pending' : 'ready')
-      && empty(calculations.unregistered_pending_commands), 'original_pause_incomplete')
+    } else {
+      const pending = rows(calculations.unregistered_pending_commands)
+      const expected = pendingRefusalCommands(refusals)
+      requireFact(last.state === (hasOutput || hasRefusal ? 'retained_execution' : 'parked')
+        && calculations.status === (hasUnavailable || hasRefusal ? 'pending' : 'ready')
+        && pending.length===expected.length && expected.every(w=>pending.filter(p=>same(p,w)).length===1), 'original_pause_incomplete')
+    }
     requireFact(['suspended','suspending'].includes(execution.phase) && ['suspended','suspending'].includes(String(row.phase))
       && native.mode === execution.request.mode && (native.mode === 'goal' ? (native.goalStatus === 'paused' || ((contained || allowUsageLimited) && native.goalStatus === 'usageLimited') || (failedScheduler && completedGoal))
-        : roleGeneral && native.mode === 'turn' && native.goalStatus === null && native.latestTurn !== null && native.latestTurn !== undefined)
+        : roleGeneral && native.mode === 'turn' && native.goalStatus === null && (unsubmitted !== undefined || (native.latestTurn !== null && native.latestTurn !== undefined)))
       && last.pause_operation_id === pauseId
       && empty(calculations.unresolved_native_helpers) && outputs.execution_id === execution.executionId
       && (hasOutput ? outputs.status === 'pending' : outputs.status === 'ready' && empty(outputs.pending)), 'original_pause_incomplete')
@@ -461,14 +536,15 @@ function stoppedFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
   // The native producer increments blockedTools only on rejecting a call under
   // hold, before admission. This cumulative count can survive a completed Goal.
   const terminalTools = root.blockedTools === 0 || ((serviceStop?.startupClosure || serviceStop?.quotaOutput) && natural(root.blockedTools))
-  requireFact(native.lifecycle === (failed || contained || hasOutput ? 'parking' : 'suspended') && root.helpersCoverage === 'current_family_incarnation' && natural(root.helperGeneration)
+  requireFact(native.lifecycle === (failed || contained || hasOutput || hasRefusal ? 'parking' : 'suspended') && root.helpersCoverage === 'current_family_incarnation' && natural(root.helperGeneration)
     && ['familyAdmittedTools','familyActiveInference','familyActiveOwnerOperations'].every(key => root[key] === 0)
     && natural(root.familyWaitingInference) && (parked || (root.familyWaitingInference === 0 && root.waitingInference === 0 && terminalTools)), 'family_work_unresolved')
   if (rootOutput) requireFact(failedOutputTurn(native,rootOutput,true), 'output_root_not_held')
-  const closed = closeHeldMember(execution,native,text(execution.nativeCustodyId),execution.closedNativeCustodies,closeTime,failed,rootOutput)
+  const closed = memberInventory(execution,native,text(execution.nativeCustodyId),execution.closedNativeCustodies,failed,rootOutput,
+    refusals.filter(r=>r.native_thread_id===execution.nativeThreadId),unsubmitted)
   let containedOriginal: JsonObject | undefined
   const stoppedCompletedFamily = serviceStop !== undefined && retainedCompletedFamily(execution,row)
-  const helpers: ParticipantClosedNativeCustody[] = [], members = rows(root.helperMembers), snapshots = rows(native.internalHelpers)
+  const helpers: HeldCommandInventory[] = [], members = rows(root.helperMembers), snapshots = rows(native.internalHelpers)
   const expectedFiles = new Set([closed.nativeThreadId]), retainedIds = new Set<string>(), currentMembers = new Set<string>()
   for (const member of members) {
     const id = text(member.threadId), helper = execution.nativeHelpers[id], matching = snapshots.filter(h => h.threadId === id)
@@ -489,11 +565,13 @@ function stoppedFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
     const cells = outputsByThread.get(id)
     if (cells) requireFact(member.closed === false && !old && actual.threadId === id && failedOutputTurn(actual,cells,!!serviceStop?.quotaOutput),
       'output_helper_not_held')
-    const result = closeHeldMember(execution,actual,helper.nativeCustodyId,helper.closedNativeCustodies,closeTime,target,cells)
+    const memberRefusals=refusals.filter(r=>r.native_thread_id===id)
+    requireFact(!memberRefusals.length || (!old && member.closed===false),'startup_refusal_owner_not_current')
+    const result = memberInventory(execution,actual,helper.nativeCustodyId,helper.closedNativeCustodies,target,cells,memberRefusals)
     if (member.closed === true) {
       requireFact(old && actual.lifecycle === 'retired' && actual.activeTurnId === null && control.blockedTools === 0 && control.waitingInference === 0
         && text(member.retirementOperationId) && member.finalCommandSequence === result.finalCommandSequence
-        && same({...old,closedAt:closeTime},result), 'retired_helper_original_changed')
+        && same(old,{...result,closedAt:old.closedAt}), 'retired_helper_original_changed')
     } else {
       // Host records drained completion before it closes the family's native Sessions.
       const finishedUnderHold = (failedScheduler || (stoppedCompletedFamily && control.helperRetirementEligible !== false))
@@ -507,6 +585,7 @@ function stoppedFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
       helpers.push(result); expectedFiles.add(id)
     }
   }
+  requireFact(refusals.every(r=>r.native_thread_id===execution.nativeThreadId || currentMembers.has(r.native_thread_id)),'startup_refusal_owner_missing')
   if (contained) requireFact(containedOriginal, 'helper_command_owner_missing')
   for (const id of outputsByThread.keys()) {
     requireFact(id === execution.nativeThreadId || currentMembers.has(id), 'output_helper_missing')
@@ -533,7 +612,7 @@ function stoppedFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
         && f.inode > 0 && natural(f.bytes) && f.bytes > 0, 'canonical_file_identity_invalid')
     }
   }
-  return { closed, helpers, proof: { execution_id: execution.executionId, native_thread_id: closed.nativeThreadId, custody_id: closed.custodyId,
+  return { root:unsubmitted === undefined ? closed : {...closed,unsubmittedInitialTurnSha256:unsubmitted}, helpers, proof: { execution_id: execution.executionId, native_thread_id: closed.nativeThreadId, custody_id: closed.custodyId,
     ...(serviceStop ? {open_native_threads:[...expectedFiles].sort(),physical_closure:serviceStop.physicalClosure,
       ...(hasOutput && serviceStop.quotaOutput ? {pending_output_members:serviceStop.outputs} : {}),
       ...(hasOutput && !serviceStop.quotaOutput ? {pending_output_helper:serviceStop.outputs![0]} : {}),
@@ -542,7 +621,7 @@ function stoppedFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
     ...((serviceStop?.startupClosure || serviceStop?.quotaOutput) ? {held_blocked_tool_count:root.blockedTools} : {}),
     ...(physicalStartup && failed ? {original_command:rows(native.commands).find(c=>c.turnId===failed.turn_id && c.itemId===failed.item_id)} : {}),
     ...(contained ? {original_command: containedOriginal, physical_closure: contained.physicalClosure} : {}),
-    basis: physicalStartup ? 'failed_startup_with_later_service_closure' : hasOutput ? (serviceStop?.quotaOutput ? 'held_member_outputs_at_service_closure' : 'held_helper_outputs_at_service_closure') : contained ? 'held_failed_helper_command_with_later_physical_closure' : failed ? 'held_failed_native_command_startup'
+    basis: unsubmitted !== undefined ? 'parked_before_original_turn_submission' : hasRefusal ? 'held_native_startup_refusals' : physicalStartup ? 'failed_startup_with_later_service_closure' : hasOutput ? (serviceStop?.quotaOutput ? 'held_member_outputs_at_service_closure' : 'held_helper_outputs_at_service_closure') : contained ? 'held_failed_helper_command_with_later_physical_closure' : failed ? 'held_failed_native_command_startup'
       : parked ? (native.mode === 'goal' ? 'parked_original_goal' : 'parked_original_turn')
       : (native.mode === 'goal' ? 'completed_original_goal' : 'completed_scientific_turn'), process_id: owner.pid, start_ticks: owner.start_ticks,
     original_canonical_files: files, helper_generation: root.helperGeneration, closed_helper_threads: helpers.map(h => h.nativeThreadId) } }

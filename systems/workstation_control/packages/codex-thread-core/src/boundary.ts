@@ -15,8 +15,9 @@ import type {
 import { createLogger } from './logger.js'
 import {
   hasQualifiedCanonicalStartupFailure,
+  managedInitialTurnDigest,
   isManagedParticipantLostSession,
-  isNativeArgumentListStartupRefusal,
+  isQualifiedNativeArgumentListStartupRefusal,
   isNativeMissingPathStartupRefusal,
   NATIVE_STARTUP_REFUSAL_EXECUTABLE_SHA256,
   projectManagedCapacity,
@@ -4947,10 +4948,6 @@ export class CodexAppServerBoundary
     return { ...found, executionId: request.executionId, mode: request.mode }
   }
 
-  private initialTurnDigest(input: ManagedParticipantInput): string {
-    return createHash('sha256').update(JSON.stringify([input.deliveryId, input.text])).digest('hex')
-  }
-
   private async activateManagedTurn(runtime: GoalRuntime, input: ManagedParticipantInput): Promise<void> {
     const record = runtime.managed!
     if (record.inputs.has(input.deliveryId)) throw new Error('initial managed input already has a retained outcome; reconcile rather than replay')
@@ -5074,7 +5071,7 @@ export class CodexAppServerBoundary
       const original = managed.unsubmittedInitialTurnSha256
       if (original) {
         const held = await this.readManagedParticipantState(runtime.threadId)
-        if (original !== this.initialTurnDigest(request.initialInput!) || this.managedExecutionRemains(held) ||
+        if (original !== managedInitialTurnDigest(request.initialInput!) || this.managedExecutionRemains(held) ||
             held.goal !== null || runtime.activeTurnId !== null || held.activeTurnId !== null || held.latestTurn !== null ||
             held.commands.length || held.internalHelpers?.length || held.control?.commandSequence !== 0 ||
             held.control.blockedTools !== 0 || held.control.waitingInference !== 0 || held.control.unsupportedReason ||
@@ -5137,9 +5134,10 @@ export class CodexAppServerBoundary
     // Projected history can cross Session and release boundaries. Only a native
     // completion from this bound producer (which runs under never-approval)
     // establishes the pre-exec refusal here.
+    const producer = this.options.goalPolicy?.nativeExecutableSha256
     const refusedBeforeExec = origin === 'nativeCompletion' && record.custodyId !== null && process.platform === 'linux' &&
-      this.options.goalPolicy?.nativeExecutableSha256 === NATIVE_STARTUP_REFUSAL_EXECUTABLE_SHA256 &&
-      (isNativeArgumentListStartupRefusal(item) || isNativeMissingPathStartupRefusal(item))
+      (isQualifiedNativeArgumentListStartupRefusal(producer, item) ||
+        (producer === NATIVE_STARTUP_REFUSAL_EXECUTABLE_SHA256 && isNativeMissingPathStartupRefusal(item)))
     const previouslyFailedWithoutProcess = prior?.processId === null && prior.status === 'failed' && prior.descendantStatus === 'settled'
     const differentProcess = prior && typeof item.processId === 'string' &&
       ((prior.processId !== null && prior.processId !== item.processId) || previouslyFailedWithoutProcess)
@@ -6522,7 +6520,7 @@ export class CodexAppServerBoundary
       if (managed) {
         // The native opening is now durable. Keep positive evidence only until
         // this exact assignment's first turn/start is attempted.
-        if (managed.mode === 'turn') runtime.managed!.unsubmittedInitialTurnSha256 = this.initialTurnDigest(managed.initialInput!)
+        if (managed.mode === 'turn') runtime.managed!.unsubmittedInitialTurnSha256 = managedInitialTurnDigest(managed.initialInput!)
         if (!await this.activateManagedParticipant(runtime, managed, true)) return { threadId }
       } else {
       const goalResponse = await this.request('thread/goal/set', {

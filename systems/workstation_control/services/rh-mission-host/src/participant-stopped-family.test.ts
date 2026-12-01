@@ -8,7 +8,7 @@ import type { JsonObject } from './mission-bridge.js'
 import { ParticipantControl, readStoppedParticipantControl } from './participant-control.js'
 import { repeatedHeldPause } from './participant-stopped-recovery.js'
 import { participantRequestBindingMetadata, type ParticipantExecutionRecord } from './participant-state.js'
-import { containedHelperCommandFamily, failedCommandFamily, heldMemberClosure, readContainedHelperCommandOriginal, readFailedCommandOriginal, stoppedOutputFamily, stoppedPendingOutputFamily, stoppedStartupFamily, unstartedPeerFamily, verifyPeerNativeFiles } from './participant-stopped-family.js'
+import { containedHelperCommandFamily, failedCommandFamily, heldMemberClosure, inspectMaintenanceFamily, maintenanceRefusalOriginals, readContainedHelperCommandOriginal, readFailedCommandOriginal, stoppedOutputFamily, stoppedPendingOutputFamily, stoppedStartupFamily, unstartedPeerFamily, verifyPeerNativeFiles } from './participant-stopped-family.js'
 
 const observedAt = '2026-11-23T20:30:00.000Z', stoppedAt = '2026-11-23T20:31:00.000Z'
 const command = { itemId: 'command', turnId: 'turn', processId: '197', status: 'completed', exitCode: 0, descendantStatus: 'settled' }
@@ -79,6 +79,51 @@ test('parked current investigation and bounded review maintain the original held
   assert.equal(recover().proof.basis,'parked_original_turn')
   f.native.control.activeOwnerOperations=1
   assert.throws(recover,/member_work_unresolved/)
+})
+
+test('an original held assignment with no submitted turn preserves its exact initial input through physical closure',async t=>{
+  const f=await fixture(t,true), input={deliveryId:'initial-execution',text:'Exact initial scientific assignment'}
+  const digest=createHash('sha256').update(JSON.stringify([input.deliveryId,input.text])).digest('hex')
+  Object.assign(f.execution,{role:'helper',assignmentId:'assignment',failure:null,nativeHelpers:{}})
+  Object.assign(f.execution.request,{mode:'turn',initialInput:input})
+  Object.assign(f.row,{role:'helper',assignmentId:'assignment',native_helpers:[],requestBindingMetadata:participantRequestBindingMetadata(f.execution.request)})
+  Object.assign(f.native,{mode:'turn',goalStatus:null,activeTurnId:null,latestTurn:null,threadStatus:{type:'idle'},
+    commands:[],internalHelpers:[],commandCoverage:'connection_lifetime'})
+  Object.assign(f.native.control,{helperMembers:[],helperGeneration:1,familyWaitingInference:0,waitingInference:0,blockedTools:0,commandSequence:0})
+  f.files.pop()
+  const last=f.execution.lastNativeState!
+  Object.assign(last.calculations as JsonObject,{command_coverage:'connection_lifetime'})
+  Object.assign(last.nativeOutputs as JsonObject,{receipts:[]})
+  const before=(original?:string)=>inspectMaintenanceFamily(f.execution,f.row,f.before,'pause','pause',[],[],undefined,undefined,original)
+  const physical={basis:'verified_service_cgroup_closure',observed_at:stoppedAt,evidence_sha256:'e'.repeat(64)}
+  const after=()=>stoppedPendingOutputFamily(f.execution,f.row,f.before,f.after,'pause',physical,'pause',[],[],undefined,[],digest)
+  assert.throws(()=>before(),/original_pause_incomplete/)
+  assert.throws(()=>before('0'.repeat(64)),/unsubmitted_turn_binding_changed/)
+  assert.equal(before(digest).root.unsubmittedInitialTurnSha256,digest)
+  assert.equal('closedAt' in before(digest).root,false)
+  assert.equal(after().closed.unsubmittedInitialTurnSha256,digest)
+  assert.equal(after().closed.closedAt,stoppedAt)
+  assert.equal(after().proof.basis,'parked_before_original_turn_submission')
+  assert.equal(f.execution.disposition,'continue')
+  assert.deepEqual(f.execution.request.initialInput,input)
+  Object.assign(f.native,{activeTurnId:'uncertain-turn'})
+  assert.throws(after,/unsubmitted_turn_binding_changed/)
+  Object.assign(f.native,{activeTurnId:null,latestTurn:{id:'first',status:'interrupted'}})
+  assert.throws(after,/unsubmitted_turn_binding_changed/)
+  Object.assign(f.native,{latestTurn:null,unsubmittedInitialTurnSha256:'b'.repeat(64)})
+  assert.throws(after,/unsubmitted_turn_binding_changed/)
+  Object.assign(f.native,{unsubmittedInitialTurnSha256:digest})
+  assert.equal(before().root.unsubmittedInitialTurnSha256,digest)
+  const direct=()=>stoppedPendingOutputFamily(f.execution,f.row,f.before,f.after,'pause',physical,'pause',[])
+  assert.equal(direct().closed.unsubmittedInitialTurnSha256,digest)
+  const reported=structuredClone(f.row.lastNativeState) as JsonObject
+  f.row.lastNativeState=reported
+  delete (reported.participant as JsonObject).unsubmittedInitialTurnSha256
+  assert.throws(direct,/original_binding_changed/)
+  Object.assign(reported.participant as JsonObject,{unsubmittedInitialTurnSha256:digest})
+  Object.assign(f.execution.request,{initialInput:{...input,text:'Changed assignment'}})
+  f.row.requestBindingMetadata=participantRequestBindingMetadata(f.execution.request)
+  assert.throws(direct,/unsubmitted_turn_binding_changed/)
 })
 
 test('a fresh census of a parked family retains its suspended helper waiting on native admission', async t => {
@@ -185,6 +230,124 @@ test('verified service closure preserves a completed Goal and its finished, stil
   f.row.phase = 'completed'
   receipt.basis = 'unverified'
   assert.throws(recover,/physical_scope_missing/)
+})
+
+async function maintenanceRefusalFixture(t: test.TestContext, mode: 'goal' | 'turn' = 'goal') {
+  const f = await fixture(t,true)
+  f.execution.role = 'researcher'; f.row.role = f.execution.role
+  f.execution.assignmentId = 'investigation'; f.row.assignmentId = f.execution.assignmentId
+  f.execution.phase = 'suspending'; f.row.phase = f.execution.phase
+  Object.assign(f.execution.request,{mode})
+  f.row.requestBindingMetadata = participantRequestBindingMetadata(f.execution.request)
+  Object.assign(f.native,{mode,lifecycle:'parking',goalStatus:mode === 'goal' ? 'paused' : null})
+  f.row.native_helpers = [{nativeThreadId:'helper',nativeCustodyId:'helper-session',pending_native_output_collections:[]}]
+  const helper = f.native.internalHelpers[0]!
+  const refusal = {itemId:'no-start',turnId:'helper-turn',processId:null,status:'failed',exitCode:-1,descendantStatus:'unestablished'}
+  const prior = {itemId:'earlier-command',turnId:'prior-turn',processId:'81',status:'completed',exitCode:0,descendantStatus:'settled'} as const
+  const previous = {executionId:'execution',nativeThreadId:'helper',custodyId:'prior-session',
+    closedAt:new Date(Date.parse(observedAt)-60000).toISOString(),finalCommandSequence:1,commands:[prior]}
+  f.execution.nativeHelpers!.helper!.closedNativeCustodies[previous.custodyId] = previous
+  Object.assign(helper,{commands:[prior,command,refusal]})
+  const last = f.execution.lastNativeState as JsonObject
+  last.state = 'retained_execution'
+  Object.assign(last.calculations as JsonObject,{status:'pending',command_coverage:f.native.commandCoverage,
+    unregistered_pending_commands:[{nativeThreadId:'helper',...refusal}]})
+
+  const runtime = {version:'0.169.0',sha256:'8e597746918f3d6c1964e3533a48464a6100f1dcac0dcfc3a33e975d9d87660b',approval_policy:'never',environment:'local'}
+  const completedMs = Date.parse(observedAt) - 1000
+  const owner = Object.assign(f.before.processes[0]!,{native_runtime:runtime,start_unix_ms:completedMs-1000})
+  const item = {type:'CommandExecution',id:refusal.itemId,cwd:f.execution.workspaceRoot,command:['/bin/sh','-c','true'],
+    source:'unified_exec_startup',status:'failed',exit_code:-1,duration:{secs:0,nanos:0},
+    aggregated_output:'Failed to create unified exec process: Argument list too long (os error 7)'}
+  const event = {type:'event_msg',timestamp:new Date(completedMs).toISOString(),payload:{type:'item_completed',
+    thread_id:'helper',turn_id:refusal.turnId,started_at_ms:completedMs,completed_at_ms:completedMs,item}}
+  const fd = f.files[1]!, prefix = '{"type":"session_meta"}\n'
+  async function writeRecord(record: JsonObject) {
+    const line = JSON.stringify(record)+'\n'
+    await fs.writeFile(fd.path,prefix+line)
+    fd.bytes = Buffer.byteLength(prefix+line)
+    return {execution_id:'execution',native_thread_id:'helper',custody_id:'helper-session',turn_id:refusal.turnId,item_id:refusal.itemId,
+      canonical_item:{path:fd.path,start_byte:Buffer.byteLength(prefix),end_byte:fd.bytes,sha256:createHash('sha256').update(line).digest('hex')}}
+  }
+  const target = await writeRecord(event)
+  return {f,refusal,prior,previous,helper,owner,fd,event,writeRecord,target}
+}
+
+test('maintenance inspection preserves a helper startup refusal in its original family until physical closure', async t => {
+  for (const mode of ['goal','turn'] as const) {
+    const {f,refusal,previous,target} = await maintenanceRefusalFixture(t,mode)
+    const originals = await maintenanceRefusalOriginals([target],f.execution,f.before)
+    assert.deepEqual(await maintenanceRefusalOriginals([target],f.execution,f.before,originals),originals)
+    const held = inspectMaintenanceFamily(f.execution,f.row,f.before,'pause','pause',[],[target])
+    assert.equal(held.proof.basis,'held_native_startup_refusals')
+    assert.deepEqual(held.root.commands,[command])
+    const expectedHelper = {executionId:'execution',nativeThreadId:'helper',custodyId:'helper-session',
+      commands:[command,{...refusal,descendantStatus:'settled'}],finalCommandSequence:1}
+    assert.deepEqual(held.helpers,[expectedHelper])
+    assert.equal(Object.hasOwn(held.root,'closedAt'),false)
+    const physical = {basis:'verified_service_cgroup_closure',observed_at:stoppedAt,evidence_sha256:'b'.repeat(64)}
+    const close = () => stoppedPendingOutputFamily(f.execution,f.row,f.before,f.after,'pause',physical,'pause',[],[],undefined,[target])
+    const result = close()
+    assert.deepEqual(result.closed,{...held.root,closedAt:stoppedAt})
+    assert.deepEqual(result.helpers,[{...expectedHelper,closedAt:stoppedAt}])
+    assert.equal(refusal.descendantStatus,'unestablished')
+    assert.deepEqual(f.execution.nativeHelpers!.helper!.closedNativeCustodies,{'prior-session':previous})
+    physical.basis = 'operator_heartbeat'
+    assert.throws(close,/physical_scope_missing/)
+  }
+})
+
+test('an identical later held observation needs its genuine live read bound and cannot create physical closure', async t => {
+  const {f,target} = await maintenanceRefusalFixture(t)
+  const persisted=structuredClone(f.execution.lastNativeState as JsonObject)
+  const later=new Date(Date.parse(f.before.observed_at)+1500).toISOString()
+  const participant=persisted.participant as JsonObject
+  participant.observedAt=later
+  f.execution.lastNativeState=persisted
+  const inspect=(observed?:string)=>inspectMaintenanceFamily(f.execution,f.row,f.before,'pause','pause',[],[target],undefined,observed)
+  assert.throws(()=>inspect(),/observation_time_invalid/)
+  assert.throws(()=>inspect(f.before.observed_at),/observation_time_invalid/)
+  assert.equal(Object.hasOwn(inspect(later).root,'closedAt'),false)
+  participant.pendingOwnerOperations=1
+  assert.throws(()=>inspect(later),/original_binding_changed/)
+})
+
+test('maintenance startup refusal needs the native completion on the original inode, producer, helper and custody', async t => {
+  const {f,owner,fd,event,writeRecord,target} = await maintenanceRefusalFixture(t)
+  const read = (selector = target) => maintenanceRefusalOriginals([selector],f.execution,f.before)
+  const originals = await read()
+  await assert.rejects(read({...target,custody_id:'foreign-session'}),/binding_changed/)
+  await assert.rejects(read({...target,native_thread_id:'other-helper'}),/binding_changed/)
+  await assert.rejects(maintenanceRefusalOriginals([target],f.execution,f.before,[{canonical_line:'{}\n'}]),/digest_changed/)
+  owner.native_runtime.sha256 = 'a'.repeat(64)
+  await assert.rejects(read(),/not_original_startup_refusal/)
+  owner.native_runtime.sha256 = '8e597746918f3d6c1964e3533a48464a6100f1dcac0dcfc3a33e975d9d87660b'
+  owner.start_unix_ms = event.payload.completed_at_ms+1
+  await assert.rejects(read(),/not_original_startup_refusal/)
+  owner.start_unix_ms = event.payload.completed_at_ms-1
+  for (const payload of [{...event.payload,type:'heartbeat'}, {...event.payload,thread_id:'root'},
+    {...event.payload,started_at_ms:event.payload.completed_at_ms-1}, {...event.payload,item:{...event.payload.item,process_id:'197'}}]) {
+    await assert.rejects(read(await writeRecord({...event,payload})),/not_original_startup_refusal/)
+  }
+  await writeRecord(event)
+  await fs.rename(fd.path,fd.path+'.original')
+  await fs.copyFile(fd.path+'.original',fd.path)
+  await assert.rejects(read(),/original_changed/)
+  assert.deepEqual(await maintenanceRefusalOriginals([target],f.execution,f.before,originals),originals)
+  const held = inspectMaintenanceFamily(f.execution,f.row,f.before,'pause','pause',[],[target])
+  await assert.rejects(verifyPeerNativeFiles(held.proof),/canonical_original_changed/)
+})
+
+test('another unaccounted command or duplicate selector prevents maintenance family closure', async t => {
+  const {f,refusal,helper,prior,target} = await maintenanceRefusalFixture(t)
+  const inspect = (targets = [target]) => inspectMaintenanceFamily(f.execution,f.row,f.before,'pause','pause',[],targets)
+  assert.throws(() => inspect([target,target]),/original_pause_incomplete|inventory_changed|duplicate/)
+  assert.throws(() => inspect([{...target,custody_id:'other-session'}]),/startup_refusal_member_changed/)
+  helper.control.commandSequence = 2
+  assert.throws(() => inspect(),/command_coverage_incomplete/)
+  helper.control.commandSequence = 1
+  Object.assign(helper,{commands:[prior,command,refusal,{...refusal,itemId:'unknown'}]})
+  assert.throws(() => inspect(),/command_unsettled/)
 })
 
 test('held failed command closes only its proven native startup refusal and preserves the evidence on reread', async t => {
