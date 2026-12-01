@@ -92,11 +92,14 @@ function isObject(value: unknown): value is JsonObject {
 /** Native correlation IDs are out-of-band. Participant-authored text can never confer owner provenance. */
 function nativeCommunicationDeliveryId(message: ParticipantCommunication, executionId: string, presentation: string): string {
   const id = participantDigest({ message_id: message.message_id, execution_id: executionId })
-  if (!('owner' in message.author) || message.author.owner !== 'mission_organization') return id
-  // This fingerprint detects clipping of authentic text in a later compaction.
-  // Authority comes from the Host correlation channel and the original organization author.
-  const fingerprint = createHash('sha1').update(presentation).digest('hex')
-  return `org-notice:${id}:${fingerprint}`
+  if ('owner' in message.author && !message.held_author) {
+    if (message.author.owner !== 'mission_organization') return id
+    return `org-notice:${id}:${createHash('sha1').update(presentation).digest('hex')}`
+  }
+  // The Host selects the kind from the original communication record. The digest
+  // lets a request projection detect clipping or other changes to its exact text.
+  const kind = message.held_author ? 'stopped-scientific-call' : 'participant-mail'
+  return `${kind}:${id}:${createHash('sha256').update(presentation).digest('hex')}`
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -903,10 +906,10 @@ export class ParticipantCommunications {
       }
       if (!authorOpportunity || outcome.state !== 'unavailable') return
     }
-    // The native delivery ID is stable for this execution. Reuse the exact
-    // render after a known rejection, even if further formal work has since landed.
+    // Fingerprinted IDs include a kind before the first colon; legacy IDs are bare
+    // digests. A retry with a tagged ID must reuse the bytes it authenticated.
     const formalHandoff = this.isFormalHandoff(message, recipient)
-    const established = formalHandoff || prior?.delivery_id.startsWith('org-notice:') ? prior?.presentation : undefined
+    const established = formalHandoff || prior?.delivery_id.includes(':') ? prior?.presentation : undefined
     const formalOutcome = formalHandoff && established === undefined ? await this.subsequentFormalOutcome(message, recipient) : null
     const presentation = established ?? JSON.stringify(message.held_author ? { kind: 'stopped_scientific_call', body: message.body,
       original_read: message.references[0] } : { kind: 'participant_communication', message_id: message.message_id,

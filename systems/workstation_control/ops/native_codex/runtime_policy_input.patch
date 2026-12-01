@@ -73,16 +73,18 @@ diff --git a/codex-rs/core/src/context_manager/history.rs b/codex-rs/core/src/co
 index e6e8a0e27a52c4e288fab35725607afcd4ea4318..662a59a7b7f93c7ab574b10f92f93594a75b7d86 100644
 --- a/codex-rs/core/src/context_manager/history.rs
 +++ b/codex-rs/core/src/context_manager/history.rs
-@@ -13,6 +13,8 @@
+@@ -13,6 +13,10 @@
  
  #[path = "history_rejected_audio.rs"]
  pub(crate) mod rejected_audio;
 +#[path = "history_organization_notices.rs"]
 +mod organization_notices;
++#[path = "history_participant_mail.rs"]
++mod participant_mail;
  #[path = "history_user_authorization.rs"]
  mod user_authorization;
  
-@@ -58,6 +60,7 @@ use codex_protocol::models::AgentMessageInputContent;
+@@ -58,6 +62,7 @@ use codex_protocol::models::AgentMessageInputContent;
  use codex_protocol::models::AudioReference;
  use codex_protocol::models::BaseInstructions;
  use codex_protocol::models::ContentItem;
@@ -90,7 +92,7 @@ index e6e8a0e27a52c4e288fab35725607afcd4ea4318..662a59a7b7f93c7ab574b10f92f93594
  use codex_protocol::models::FunctionCallOutputBody;
  use codex_protocol::models::FunctionCallOutputContentItem;
  use codex_protocol::models::ImageDetail;
-@@ -100,6 +103,96 @@ fn next_guardian_review_context_revision() -> u64 {
+@@ -100,6 +105,96 @@ fn next_guardian_review_context_revision() -> u64 {
      GUARDIAN_REVIEW_CONTEXT_REVISION.fetch_add(/*val*/ 1, Ordering::Relaxed)
  }
  
@@ -187,7 +189,7 @@ index e6e8a0e27a52c4e288fab35725607afcd4ea4318..662a59a7b7f93c7ab574b10f92f93594
  /// Transcript of thread history
  #[derive(Clone)]
  pub(crate) struct ContextManager {
-@@ -713,9 +806,10 @@ impl ContextManager {
+@@ -713,9 +808,11 @@ impl ContextManager {
          input_modalities: &[InputModality],
          image_store: &dyn AttachmentStore,
      ) -> Vec<ResponseItem> {
@@ -197,6 +199,7 @@ index e6e8a0e27a52c4e288fab35725607afcd4ea4318..662a59a7b7f93c7ab574b10f92f93594
 +        let mut items = self.for_prompt_annotated(input_modalities, image_store).await;
 +        project_managed_developer_configuration(&mut items);
 +        organization_notices::project_settled_prefix(&mut items);
++        participant_mail::project_settled_prefix(&mut items);
 +        items.into_iter()
              .map(ResponseItemEnvelope::into_item)
              .collect()
@@ -1340,7 +1343,7 @@ index 27c1f063d7e724fdd34fabd0a233052638f42060..524f7f16d8411125afe24d9bca750864
              sampled_through_sequence: None,
              serving_assessment: None,
              preempt: turn_context
-@@ -6056,16 +6070,23 @@
+@@ -6056,16 +6070,29 @@
                  codex_history::HEARTBEAT_CONTENT_KIND.to_owned(),
              )]);
          }
@@ -1348,10 +1351,16 @@ index 27c1f063d7e724fdd34fabd0a233052638f42060..524f7f16d8411125afe24d9bca750864
 +        let organization_notice_delivery = client_id.as_ref()
 +            .filter(|id| id.starts_with("org-notice:"))
 +            .cloned();
-+        let response_metadata = (metadata.acceptance_order.is_some() || organization_notice_delivery.is_some())
++        let participant_communication_delivery = client_id.as_ref()
++            .filter(|id| id.starts_with("participant-mail:") || id.starts_with("stopped-scientific-call:"))
++            .filter(|_| self.managed_participant.is_bound())
++            .cloned();
++        let response_metadata = (metadata.acceptance_order.is_some() || organization_notice_delivery.is_some()
++            || participant_communication_delivery.is_some())
 +            .then(|| CodexHarnessMetadata {
 +                user_input_order: metadata.acceptance_order,
 +                organization_notice_delivery,
++                participant_communication_delivery,
 +                ..Default::default()
 +            });
          let (prepared_items, image_preparations) = self
@@ -1619,7 +1628,7 @@ diff --git a/codex-rs/history/src/lib.rs b/codex-rs/history/src/lib.rs
 index 28ad371cde7737e9b5a924d4b2da4dfdde9e10e9..7ca413ef4b8a289a37b470bea0817fefe83c1d2d 100644
 --- a/codex-rs/history/src/lib.rs
 +++ b/codex-rs/history/src/lib.rs
-@@ -158,6 +158,28 @@ pub struct CodexHarnessMetadata {
+@@ -158,6 +158,33 @@ pub struct CodexHarnessMetadata {
      /// Sender context captured by the host when this task message was accepted.
      #[serde(default, skip_serializing_if = "Option::is_none")]
      pub sender_user_messages: Option<Box<SenderUserMessages>>,
@@ -1628,6 +1637,11 @@ index 28ad371cde7737e9b5a924d4b2da4dfdde9e10e9..7ca413ef4b8a289a37b470bea0817fef
 +    /// Ordinary messages have none. Held notices use their existing managed_input locator.
 +    #[serde(default, skip_serializing_if = "Option::is_none")]
 +    pub organization_notice_delivery: Option<String>,
++
++    /// Host correlation for participant correspondence or stopped scientific calls in an active session.
++    /// The tag binds the exact presented text. Held history uses managed_input.delivery_id.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub participant_communication_delivery: Option<String>,
 +
 +    /// Original owner attribution for an input recorded while a managed participant is held.
 +    /// Persisted beside the response item, never sent as Responses API metadata.
@@ -2484,3 +2498,409 @@ index 2e208ac16c37c9eb6511f7915cb7361d7980a40e..0f05abd6d51e513e7df4f6f14095ff0c
      let client_session = match transport {
          CompactionRequestTransport::Background(turn_state, auth_owner) => {
              let settings = &step_context.settings;
+diff --git a/codex-rs/core/Cargo.toml b/codex-rs/core/Cargo.toml
+--- a/codex-rs/core/Cargo.toml
++++ b/codex-rs/core/Cargo.toml
+@@ -109,8 +109,9 @@ rmcp = { workspace = true, default-features = false, features = [
+     "server",
+ ] }
+ serde = { workspace = true, features = ["derive"] }
+-serde_json = { workspace = true }
++serde_json = { workspace = true, features = ["preserve_order"] }
+ sha1 = { workspace = true }
++sha2 = { workspace = true }
+ shlex = { workspace = true }
+ similar = { workspace = true }
+ tempfile = { workspace = true }
+diff --git a/codex-rs/core/src/context_manager/history_participant_mail.rs b/codex-rs/core/src/context_manager/history_participant_mail.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..cc59855c20edf7837e65242f317b6fa26edd3adc
+--- /dev/null
++++ b/codex-rs/core/src/context_manager/history_participant_mail.rs
+@@ -0,0 +1,386 @@
++//! Render repeated addressing fields once in a frozen run of attributable public mail.
++//! The caller owns the request copy. Canonical history and compaction inputs retain the originals.
++use codex_history::ResponseItemEnvelope;
++use codex_protocol::models::{ContentItem, ResponseItem};
++use serde_json::{Map, Value, json};
++use sha2::{Digest, Sha256};
++use std::collections::HashSet;
++
++const MAIL_FIELDS: &[&str] = &[
++    "kind",
++    "message_id",
++    "author",
++    "target",
++    "body",
++    "references",
++    "requested_attention",
++    "prior_attention",
++    "subsequent_formal_outcome",
++    "meaning",
++];
++const SHAREABLE: &[&str] = &["kind", "target", "prior_attention", "meaning"];
++
++struct Mail {
++    index: usize,
++    bytes: usize,
++    fields: Map<String, Value>,
++}
++
++enum Entry {
++    Mail(Mail),
++    StoppedCall,
++    Boundary,
++}
++
++fn digest_text(s: &str) -> bool {
++    s.len() == 64
++        && s.bytes()
++            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
++}
++
++fn original(item: &ResponseItemEnvelope, index: usize) -> Option<Entry> {
++    let meta = item.metadata.as_ref()?;
++    let active = meta.participant_communication_delivery.as_deref();
++    let held = meta
++        .managed_input
++        .as_ref()
++        .map(|input| input.delivery_id.as_str());
++    if active.is_some() && held.is_some() && active != held {
++        return None;
++    }
++    let (tag, receipt) = active.or(held)?.split_once(':')?;
++    if tag != "participant-mail" && tag != "stopped-scientific-call" {
++        return None;
++    }
++    let (locator, fingerprint) = receipt.split_once(':')?;
++    let ResponseItem::Message { role, content, .. } = &item.item else {
++        return None;
++    };
++    let [ContentItem::InputText { text }] = content.as_slice() else {
++        return None;
++    };
++    if role != "user"
++        || !digest_text(locator)
++        || !digest_text(fingerprint)
++        || fingerprint != format!("{:x}", Sha256::digest(text.as_bytes()))
++    {
++        return None;
++    }
++    let Value::Object(fields) = serde_json::from_str(text).ok()? else {
++        return None;
++    };
++    // Reject clipped, duplicate-key, differently escaped or unknown shapes. JSON object
++    // insertion order is preserved so a successful round trip includes the original bytes.
++    if serde_json::to_string(&fields).ok()?.as_str() != text {
++        return None;
++    }
++    if tag == "stopped-scientific-call" {
++        return (fields.get("kind")? == "stopped_scientific_call"
++            && fields.len() == 3
++            && fields.get("body")?.is_string()
++            && fields.get("original_read")?.is_object())
++        .then_some(Entry::StoppedCall);
++    }
++    let shape = MAIL_FIELDS
++        .iter()
++        .copied()
++        .filter(|key| *key != "subsequent_formal_outcome" || fields.contains_key(*key));
++    if !fields.keys().map(String::as_str).eq(shape)
++        || fields.get("kind")? != "participant_communication"
++        || !digest_text(fields.get("message_id")?.as_str()?)
++        || !fields.get("body")?.is_string()
++        || !fields.get("references")?.is_array()
++        || !fields.get("requested_attention")?.is_string()
++        || !fields.get("prior_attention")?.is_array()
++        || !fields.get("meaning")?.is_string()
++        || !fields.get("target")?.is_object()
++    {
++        return None;
++    }
++    let target = fields.get("target")?.as_object()?;
++    if target.len() != 2
++        || !matches!(
++            target.get("kind")?.as_str()?,
++            "participant" | "responsibility"
++        )
++        || target.get("id")?.as_str()?.is_empty()
++    {
++        return None;
++    }
++    let author = fields.get("author")?.as_object()?;
++    if !author
++        .keys()
++        .map(String::as_str)
++        .eq(["participantId", "executionId", "nativeThreadId"])
++        || !author
++            .values()
++            .all(|v| v.as_str().is_some_and(|s| !s.is_empty()))
++    {
++        return None;
++    }
++    Some(Entry::Mail(Mail {
++        index,
++        bytes: text.len(),
++        fields,
++    }))
++}
++
++fn factor(group: &[Mail]) -> Option<Vec<String>> {
++    if group.len() < 2 {
++        return None;
++    }
++    let first = &group[0].fields;
++    let mut defaults = Map::new();
++    for &key in SHAREABLE {
++        let value = first.get(key)?;
++        // JSON object equality ignores property order. Share only an identical encoding so even
++        // the order and text of a nested attention note or target round-trip exactly.
++        let exact = serde_json::to_string(value).ok()?;
++        if group.iter().skip(1).all(|mail| {
++            mail.fields
++                .get(key)
++                .and_then(|v| serde_json::to_string(v).ok())
++                .as_ref()
++                == Some(&exact)
++        }) {
++            defaults.insert(key.to_owned(), value.clone());
++        }
++    }
++
++    let mut senders = Map::new();
++    let mut ids = HashSet::new();
++    let mut texts = Vec::with_capacity(group.len());
++    for mail in group {
++        let fields = &mail.fields;
++        if !ids.insert(fields.get("message_id")?.as_str()?) {
++            return None;
++        }
++        let author = fields.get("author")?.as_object()?;
++        let participant = author.get("participantId")?.as_str()?;
++        let route = json!({"executionId": author.get("executionId")?, "nativeThreadId": author.get("nativeThreadId")?});
++        let stored = senders.entry(participant).or_insert(route.clone());
++        if *stored != route {
++            return None;
++        }
++
++        let mut row: Map<String, Value> = fields
++            .iter()
++            .filter(|(k, _)| k.as_str() != "author" && !defaults.contains_key(*k))
++            .map(|(k, v)| (k.clone(), v.clone()))
++            .collect();
++        row.insert(
++            "sender_participant_id".into(),
++            Value::String(participant.to_owned()),
++        );
++        texts.push(serde_json::to_string(&row).ok()?);
++    }
++    let header = json!({
++        "format": "factored_public_communications_v2",
++        "reading": "Through last_message_id, each sender_participant_id row is one participant communication. Add the exact defaults and expand its sender from the table. Intervening notices stand alone.",
++        "last_message_id": group.last()?.fields.get("message_id")?,
++        "participant_communication_defaults": defaults,
++        "sender_execution_and_thread": senders
++    });
++    texts[0] = format!("{header}\n{}", texts[0]);
++    let old: usize = group.iter().map(|m| m.bytes).sum();
++    let new: usize = texts.iter().map(String::len).sum();
++    (new < old).then_some(texts)
++}
++
++fn finish(group: &mut Vec<Mail>, items: &mut [ResponseItemEnvelope]) {
++    if let Some(texts) = factor(group) {
++        for (mail, text) in group.iter().zip(texts) {
++            if let ResponseItem::Message { content, .. } = &mut items[mail.index].item
++                && let [ContentItem::InputText { text: original }] = content.as_mut_slice()
++            {
++                *original = text;
++            }
++        }
++    }
++    group.clear();
++}
++
++pub(super) fn project_settled_prefix(items: &mut [ResponseItemEnvelope]) {
++    let Some(cut) = items
++        .iter()
++        .rposition(|m| matches!(m.item, ResponseItem::Compaction { .. }))
++    else {
++        return;
++    };
++    let frozen = &mut items[..cut];
++    let mut group = vec![];
++    for index in 0..frozen.len() {
++        match original(&frozen[index], index).unwrap_or(Entry::Boundary) {
++            Entry::Mail(mail) => group.push(mail),
++            Entry::StoppedCall => {}
++            Entry::Boundary => finish(&mut group, frozen),
++        }
++    }
++    finish(&mut group, frozen);
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use codex_history::CodexHarnessMetadata;
++
++    fn envelope(tag: &str, text: &str, i: usize) -> ResponseItemEnvelope {
++        let mut item = ResponseItemEnvelope::from(
++            serde_json::from_value::<ResponseItem>(json!({
++                "type":"message","role":"user","id":format!("msg_{i}"),
++                "content":[{"type":"input_text","text":text}]
++            }))
++            .unwrap(),
++        );
++        item.metadata = Some(CodexHarnessMetadata {
++            participant_communication_delivery: Some(format!(
++                "{tag}:{}:{:x}",
++                "d".repeat(64),
++                Sha256::digest(text)
++            )),
++            ..Default::default()
++        });
++        item
++    }
++
++    fn mail(i: usize) -> Value {
++        let mut m = json!({"kind":"participant_communication","message_id":format!("{i:064x}"),
++            "author":{"participantId":format!("participant.{}", i%2),"executionId":format!("exec.{}",i%2),"nativeThreadId":format!("thread.{}",i%2)},
++            "target":{"kind":"responsibility","id":"Role1"},"body":format!("x²+1 for test {i}\nOnly under H."),
++            "references":[{"id":format!("E-{i}"),"rev":2}],
++            "requested_attention":if i==0 {"next_input"} else {"normal"},"prior_attention":[]});
++        if i == 1 {
++            m["subsequent_formal_outcome"] =
++                json!({"state":"closed","reason":"All three assumptions remain visible."});
++        }
++        m["meaning"]=Value::String("Attributed communication, not mathematical certification or a change of governing assignment.".into());
++        m
++    }
++
++    fn marker() -> ResponseItemEnvelope {
++        serde_json::from_value::<ResponseItem>(
++            json!({"type":"compaction","encrypted_content":"checkpoint"}),
++        )
++        .unwrap()
++        .into()
++    }
++
++    fn text(e: &ResponseItemEnvelope) -> &str {
++        let ResponseItem::Message { content, .. } = &e.item else {
++            panic!()
++        };
++        let [ContentItem::InputText { text }] = content.as_slice() else {
++            panic!()
++        };
++        text
++    }
++
++    #[test]
++    fn parent_and_fork_keep_separate_lossless_originals_and_first_deliveries() {
++        let mut originals: Vec<_> = (0..8)
++            .map(|i| envelope("participant-mail", &mail(i).to_string(), i))
++            .collect();
++        let stopped = envelope(
++            "stopped-scientific-call",
++            r#"{"kind":"stopped_scientific_call","body":"retain","original_read":{"id":"E-9"}}"#,
++            16,
++        );
++        originals.insert(2, stopped.clone());
++        let mut fresh = originals.clone();
++        project_settled_prefix(&mut fresh);
++        assert_eq!(fresh, originals);
++        originals.push(marker());
++        originals.push(envelope("participant-mail", &mail(9).to_string(), 9));
++        let mut parent = originals.clone();
++        project_settled_prefix(&mut parent);
++        let (header, _) = text(&parent[0]).split_once('\n').unwrap();
++        let h: Value = serde_json::from_str(header).unwrap();
++        assert_eq!(h["last_message_id"], mail(7)["message_id"]);
++        assert_eq!(parent[2], stopped);
++        assert_eq!(parent[9..], originals[9..]);
++        let mut fork = originals.clone();
++        fork.push(envelope("participant-mail", &mail(10).to_string(), 10));
++        project_settled_prefix(&mut fork);
++        assert_eq!(fork[..9], parent[..9]);
++        for (index, orig) in originals[..9].iter().enumerate().filter(|(i, _)| *i != 2) {
++            // Keep the original native id, role and all item metadata with the exact expanded text.
++            let input = text(&parent[index]);
++            let row: Value =
++                serde_json::from_str(input.split_once('\n').map_or(input, |(_, r)| r)).unwrap();
++            let sender = row["sender_participant_id"].as_str().unwrap();
++            let route = &h["sender_execution_and_thread"][sender];
++            let mut expanded = Map::new();
++            for &key in MAIL_FIELDS {
++                let field = match key {
++                    "author" => Some(
++                        json!({"participantId":sender,"executionId":route["executionId"],"nativeThreadId":route["nativeThreadId"]}),
++                    ),
++                    _ => row
++                        .get(key)
++                        .or_else(|| h["participant_communication_defaults"].get(key))
++                        .cloned(),
++                };
++                if let Some(field) = field {
++                    expanded.insert(key.into(), field);
++                }
++            }
++            let mut restored = parent[index].clone();
++            if let ResponseItem::Message { content, .. } = &mut restored.item {
++                content[0] = ContentItem::InputText {
++                    text: serde_json::to_string(&expanded).unwrap(),
++                };
++            }
++            assert_eq!(&restored, orig);
++        }
++    }
++
++    #[test]
++    fn ambiguous_clipped_legacy_and_out_of_schema_rows_keep_the_originals() {
++        let m = mail(0);
++        let plain = envelope("participant-mail", &m.to_string(), 0);
++        let mut invalid = vec![];
++        let mut ordinary = plain.clone();
++        ordinary.metadata = None;
++        invalid.push(ordinary);
++        let mut clipped = plain.clone();
++        if let ResponseItem::Message { content, .. } = &mut clipped.item {
++            content[0] = ContentItem::InputText {
++                text: mail(1).to_string(),
++            };
++        }
++        invalid.push(clipped);
++        let mut extra = m.clone();
++        extra["sender_participant_id"] = json!("shadow");
++        invalid.push(envelope("participant-mail", &extra.to_string(), 1));
++        let mut wrong_role = plain.clone();
++        if let ResponseItem::Message { role, .. } = &mut wrong_role.item {
++            *role = "developer".into();
++        }
++        invalid.push(wrong_role);
++        for boundary in invalid {
++            let mut input = vec![
++                plain.clone(),
++                boundary,
++                envelope("participant-mail", &mail(1).to_string(), 1),
++                marker(),
++            ];
++            let source = input.clone();
++            project_settled_prefix(&mut input);
++            assert_eq!(input, source);
++        }
++        let mut many: Vec<_> = (0..8)
++            .map(|i| envelope("participant-mail", &mail(i).to_string(), i))
++            .collect();
++        let mut duplicate = many.clone();
++        duplicate[1] = plain;
++        let mut changed = mail(6);
++        changed["author"]["executionId"] = json!("distinct_execution");
++        many[6] = envelope("participant-mail", &changed.to_string(), 6);
++        for mut input in [duplicate, many] {
++            input.push(marker());
++            let source = input.clone();
++            project_settled_prefix(&mut input);
++            assert_eq!(input, source);
++        }
++    }
++}

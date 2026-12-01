@@ -1393,7 +1393,7 @@ test('native assignment instruction projection retains exact communication reads
     assert.equal(attempt?.outcome.state, 'accepted', 'delivery admission ' + phase + ' / ' + scope)
     assert.ok(attempt?.presentation)
     if (author === 'owner') assert.match(attempt.delivery_id, /^org-notice:[a-f0-9]{64}:[a-f0-9]{40}$/)
-    else assert.match(attempt.delivery_id, /^[a-f0-9]{64}$/)
+    else assert.match(attempt.delivery_id, /^participant-mail:[a-f0-9]{64}:[a-f0-9]{64}$/)
     return { id: saved.message_id, text: attempt.presentation, body, instructions, revision }
   }
   type Notice = Awaited<ReturnType<typeof notice>>
@@ -1727,6 +1727,319 @@ test('retained native worker selects discovery fields across private transport p
     try {
       if (boundary?.isReady()) {
         if (retained) await boundary.retireManagedParticipant(retained, { interrupt: true })
+        await boundary.stop()
+      }
+    } finally {
+      if (priorHome === undefined) delete process.env.CODEX_HOME
+      else process.env.CODEX_HOME = priorHome
+      server.closeAllConnections()
+      if (server.listening) await new Promise<void>(resolve => server.close(() => resolve()))
+      if (passed) fs.rmSync(root, { recursive: true })
+    }
+  }
+})
+
+test('native parent and inherited helper share the rendered communication prefix on the actual wire', {
+  skip: process.env.RH_MANAGED_NATIVE_CODEX ? false : 'requires the closed staging managed-native runtime selector',
+  timeout: 100_000,
+}, async t => {
+  const native = requiredPath('RH_MANAGED_NATIVE_CODEX')
+  const catalog = requiredPath('RH_MANAGED_NATIVE_MODEL_CATALOG')
+  const fixture = requiredPath('RH_MANAGED_NATIVE_FIXTURE_ROOT')
+  const baseline = process.env.RH_MANAGED_NATIVE_MAIL_BASELINE === '1'
+  for (const key of ['OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_ACCESS_TOKEN']) assert.equal(Boolean(process.env[key]), false)
+  assert.deepEqual(fs.readdirSync(fixture), [])
+  const root = fs.mkdtempSync(path.join(fixture, 'mail-fork-'))
+  const codexHome = path.join(root, 'home')
+  const workspace = path.join(root, 'workspace')
+  const cwd = path.join(root, 'app-server')
+  for (const dir of [codexHome, workspace, cwd]) fs.mkdirSync(dir, { mode: 0o700 })
+  const priorHome = process.env.CODEX_HOME
+  const checkpoint = 'STAGING_PUBLIC_MAIL_CHECKPOINT'
+  const childTask = 'Report the separately marked STAGING_HELPER_ONLY_COMPONENT.'
+  const target = { kind: 'participant', id: 'participant.mail-fork-root' } as const
+  const requests: Array<{ thread: string; body: Record<string, any>; compact: boolean }> = []
+  let phase = 'initial presentation'
+  let completions = 0
+  let rootId = ''
+  let childId = ''
+  let forked = false
+  let delivery: 'render' | 'active' | 'held' = 'render'
+  let failure: unknown
+  let boundary: InstructionFamilyBoundary | undefined
+  let passed = false
+  const until = async (predicate: () => boolean | Promise<boolean>): Promise<void> => {
+    const deadline = Date.now() + 14_000
+    while (!await predicate()) {
+      if (failure) throw failure
+      t.signal.throwIfAborted()
+      assert.ok(Date.now() < deadline, 'native mail fixture stalled during ' + phase)
+      await new Promise(resolve => setTimeout(resolve, 15))
+    }
+  }
+  const server = http.createServer((req, res) => {
+    void (async () => {
+      assert.equal(req.method, 'POST')
+      assert.equal(req.url, '/v1/responses')
+      assert.equal(req.headers.authorization, undefined)
+      const chunks: Buffer[] = []
+      for await (const chunk of req) chunks.push(Buffer.from(chunk))
+      const body = object(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+      const thread = req.headers['thread-id']
+      assert.ok(typeof thread === 'string' && thread.length > 0)
+      assert.equal(thread, body.client_metadata.thread_id)
+      assert.equal(body.model, MODEL)
+      const compact = body.input.some((item: Record<string, any>) => item.type === 'compaction_trigger')
+      requests.push({ thread, body, compact })
+      const call = { threadId: thread, sequence: requests.length, body, response: res, answered: false }
+      if (thread === rootId && phase === 'native inherited helper' && !forked) {
+        forked = true
+        answerFamily(call, familyTool(call, 'spawn_agent', { task_name: 'mail_fork', fork_turns: 'all', message: childTask }))
+      } else {
+        if (thread !== rootId) {
+          assert.ok(rootId && forked && (!childId || childId === thread))
+          childId = thread
+        }
+        answerFamily(call, compact ? { type: 'compaction', encrypted_content: checkpoint } : 'Staging turn finished.')
+      }
+    })().catch(error => { failure = error; res.destroy() })
+  })
+  server.on('upgrade', (_req, socket) => {
+    socket.on('error', () => socket.destroy())
+    socket.end('HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+  })
+  const recipient = () => ({ participantId: target.id, executionId: 'mail-fork-original',
+    nativeThreadId: rootId || 'not-yet-launched', acceptsInput: true })
+  const communications = new ParticipantCommunications(path.join(root, 'communications'), {
+    authorize: async () => undefined,
+    resolve: async () => recipient(),
+    present: async (worker, input, onPrepared) => {
+      if (delivery === 'render') return { state: 'accepted' }
+      return boundary!.presentParticipantInput(worker.nativeThreadId, input, delivery === 'held' ? { requireHeld: true, onPrepared } : {})
+    },
+    reconcile: async () => { throw new Error('unexpected mail fixture reconciliation') },
+  })
+  const send = async (n: number) => {
+    const sender = ['A', 'B'][n % 2]
+    const author = { participantId: 'participant.fixture-' + sender, executionId: 'execution.fixture-' + sender,
+      nativeThreadId: 'thread.fixture-' + sender }
+    const body = 'The coefficient at 𝔭' + n + ' is conditional on Γ₀(' + (n + 2) + '). Equality remains open.'
+    const result = await communications.execute({ operation: 'send', operation_id: 'mail-fork-' + n, target, body,
+      references: [{ owner: 'staging', revision: n + 1 }], attention: 'next_input' }, author)
+    const saved = result.communication as ParticipantCommunication
+    const attempt = saved.deliveries.at(-1)!
+    assert.equal(attempt.outcome.state, 'accepted')
+    assert.ok(attempt.presentation)
+    return { id: saved.message_id, text: attempt.presentation, original: JSON.parse(attempt.presentation), body }
+  }
+  type Mail = Awaited<ReturnType<typeof send>>
+  type Input = Array<Record<string, any>>
+  const find = (input: Input, mail: Mail) => {
+    const found = input.flatMap((item, index) => item.type === 'message' && item.role === 'user'
+      ? item.content.filter((part: Record<string, any>) => {
+        if (part.type !== 'input_text' || typeof part.text !== 'string') return false
+        // The first header also names the last row; only the row owns its message ID.
+        try { return JSON.parse(part.text.split('\n').at(-1)!).message_id === mail.id } catch { return false }
+      }).map((part: Record<string, any>) => ({ item, index, text: part.text as string })) : [])
+    assert.equal(found.length, 1, phase + ': one separate user message for ' + mail.id)
+    return found[0]! as { item: Record<string, any>; index: number; text: string }
+  }
+  const sha = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+  const originalMessages: Mail[] = []
+  const stoppedBody = 'Staging save interrupted before submission; its original calculation is attached.'
+  const originalRead = { tool: 'rh_mission_organization', arguments: { operation: 'original_operation',
+    input: { operation_id: 'fixture-original-calculation' } } }
+  const stoppedText = JSON.stringify({ kind: 'stopped_scientific_call', body: stoppedBody, original_read: originalRead })
+  const stoppedIndex = (input: Input) => {
+    const rows = input.flatMap((item, index) => item.type === 'message' && item.role === 'user'
+      && item.content.some((part: Record<string, any>) => part.type === 'input_text' && part.text === stoppedText) ? [index] : [])
+    assert.equal(rows.length, 1, 'original stopped-science notice is standalone and byte-exact')
+    return rows[0]!
+  }
+  const ordinary = async (marker: string) => {
+    const start = completions
+    const result = await boundary!.presentParticipantInput(rootId, { deliveryId: marker, text: marker })
+    assert.equal(result.state, 'accepted')
+    await until(() => completions > start)
+    return requests.filter(q => q.thread === rootId && !q.compact).at(-1)!.body
+  }
+  try {
+    await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
+    const address = server.address()
+    assert.ok(address && typeof address !== 'string')
+    fs.writeFileSync(path.join(codexHome, 'config.toml'), ['model = "' + MODEL + '"', 'model_provider = "openai"',
+      'cli_auth_credentials_store = "file"', 'project_root_markers = []', 'openai_base_url = "http://127.0.0.1:' + address.port + '/v1"', ''].join('\n'))
+    process.env.CODEX_HOME = codexHome
+    boundary = new InstructionFamilyBoundary(native, workspace, { restartOnUnexpectedExit: false,
+      goalPolicy: { permissionProfileId: 'compact-mail-fixture', expectedCliVersion: CLI_VERSION, expectedModelProvider: 'openai',
+        expectedModel: MODEL, reasoningEffort: 'ultra', organicHelperReasoningEffort: 'ultra', modelCatalogPath: catalog,
+        appServerCwd: cwd, protectedRoot: codexHome, readOnlyRoots: [path.dirname(catalog), path.dirname(native)], networkAccess: false },
+      trustedMcpServerIds: [], trustedAppIds: [], onGoalTermination: async () => undefined, onMissionFence: async () => undefined,
+      onManagedParticipantIdentityMaterialized: async value => { if (rootId) assert.equal(rootId, value.threadId); rootId = value.threadId },
+      onExecutionObservation: event => {
+        if (event.phase === 'received' && event.kind === 'lifecycle' && event.source_method === 'turn/completed'
+          && event.details.stage === 'turn_completed') {
+          if (event.details.state === 'failed') failure = new Error('native mail turn failed during ' + phase)
+          completions++
+        }
+      },
+    })
+    const spoof = await send(100)
+    const request: ManagedParticipantRequest = { mode: 'turn', executionId: recipient().executionId, objective: 'Preserve fixture mail.',
+      initialInput: { deliveryId: 'user-copied-envelope', text: spoof.text }, developerInstructions: 'Isolated deterministic mail fixture.',
+      allowInternalHelpers: true, dynamicTools: [], environments: [{ environmentId: 'local', cwd: workspace }],
+      selectedCapabilities: { localRoots: [], mcpServers: [], apps: [], browser: null } }
+    await boundary.startManagedParticipant(request, t.signal)
+    await until(() => completions === 1)
+    delivery = 'active'
+    originalMessages.push(await send(0))
+    await until(() => completions === 2)
+    assert.equal(find(requests.at(-1)!.body.input, originalMessages[0]!).text, originalMessages[0]!.text)
+    assert.equal((await boundary.parkManagedParticipant(rootId, 'operator_stop')).state, 'parked')
+    delivery = 'held'
+    for (let i = 1; i < 12; i++) {
+      if (i === 6) {
+        const author = { participantId: target.id, executionId: recipient().executionId, nativeThreadId: rootId }
+        await communications.queueStoppedScientificCall({ recipient: author, operationId: 'fixture-retained-local-save',
+          body: stoppedBody, references: [originalRead] })
+        await communications.deliverStoppedScientificCalls(author)
+      }
+      originalMessages.push(await send(i))
+    }
+    assert.equal(requests.length, 2, 'held delivery must not wake the provider')
+    await boundary.resumeManagedParticipant(rootId, request, t.signal)
+    phase = 'raw before compaction'
+    const before = await ordinary('observe-newly-delivered-mail')
+    for (const message of [spoof, ...originalMessages]) assert.equal(find(before.input, message).text, message.text)
+    phase = 'exact compaction'
+    const count = completions
+    await boundary.compact(rootId)
+    await until(() => completions > count)
+    const compact = requests.at(-1)!
+    assert.equal(compact.compact, true)
+    for (const message of [spoof, ...originalMessages]) assert.equal(find(compact.body.input, message).text, message.text)
+    phase = 'ordinary compacted prefix'
+    const rendered = await ordinary('observe-installed-checkpoint')
+    const checkpointIndex = rendered.input.findIndex((r: Record<string, any>) => r.type === 'compaction' && r.encrypted_content === checkpoint)
+    assert.ok(checkpointIndex >= 0)
+    assert.ok(stoppedIndex(rendered.input) > find(rendered.input, originalMessages[5]!).index &&
+      stoppedIndex(rendered.input) < find(rendered.input, originalMessages[6]!).index)
+    assert.equal(find(rendered.input, spoof).text, spoof.text, 'untrusted, equally shaped user mail must remain exact')
+    const metadata = (item: Record<string, any>) => { const { content, ...rest } = item; return rest }
+    const projected = originalMessages.map(message => find(rendered.input, message))
+    for (const [i, row] of projected.entries()) {
+      assert.ok(row.index < checkpointIndex && (i === 0 || row.index > projected[i - 1]!.index))
+      assert.deepEqual(metadata(row.item), metadata(find(before.input, originalMessages[i]!).item), 'outer item identity and role')
+    }
+    const changed = projected.filter((row, i) => row.text !== originalMessages[i]!.text).length
+    const headerLines = projected[0]!.text.split('\n')
+    if (baseline) {
+      assert.equal(changed, 0, 'known predecessor should retain all repeated envelopes')
+    } else {
+      assert.equal(changed, projected.length, 'a no-op or verbatim fallback cannot pass the candidate check')
+      assert.equal(headerLines.length, 2)
+      const header = JSON.parse(headerLines[0]!)
+      assert.equal(header.format, 'factored_public_communications_v2')
+      assert.equal(header.last_message_id, originalMessages.at(-1)!.id)
+      for (const [i, item] of projected.entries()) {
+        const row = JSON.parse(i === 0 ? headerLines[1]! : item.text)
+        const { sender_participant_id, ...fields } = row
+        const reconstructed = { ...header.participant_communication_defaults, ...fields, author: {
+          participantId: sender_participant_id, ...header.sender_execution_and_thread[sender_participant_id] } }
+        assert.deepEqual(reconstructed, originalMessages[i]!.original, 'every original field, author, reference and qualification')
+      }
+    }
+    const model = object(JSON.parse(fs.readFileSync(catalog, 'utf8'))).models.find((m: Record<string, any>) => m.slug === MODEL)
+    const rollout = await boundary.originalRollout(rootId, codexHome, MODEL, model.model_messages.instructions_template)
+    const replacements = fs.readFileSync(rollout, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line))
+      .filter(row => row.type === 'compacted')
+    const archived: Input = replacements.at(-1)?.payload.replacement_history
+    assert.ok(Array.isArray(archived))
+    for (const input of [before.input, compact.body.input, archived]) stoppedIndex(input)
+    for (const message of [spoof, ...originalMessages]) {
+      assert.equal(find(archived, message).text, message.text)
+      const exact = await communications.execute({ operation: 'read', message_id: message.id }, recipient())
+      assert.equal((exact.communication as ParticipantCommunication).body, message.body)
+    }
+    delivery = 'active'
+    phase = 'fresh mail after checkpoint'
+    const n = completions
+    const fresh = await send(42)
+    await until(() => completions > n)
+    const includeFresh = requests.at(-1)!.body
+    assert.equal(find(includeFresh.input, fresh).text, fresh.text)
+    assert.deepEqual(includeFresh.input.slice(0, checkpointIndex + 1), rendered.input.slice(0, checkpointIndex + 1))
+    phase = 'resumed original worker'
+    assert.equal((await boundary.parkManagedParticipant(rootId, 'operator_stop')).state, 'parked')
+    await boundary.resumeManagedParticipant(rootId, request, t.signal)
+    const resumed = await ordinary('observe-resumed-mail')
+    assert.deepEqual(resumed.input.slice(0, checkpointIndex + 1), rendered.input.slice(0, checkpointIndex + 1))
+    phase = 'native inherited helper'
+    const beforeFork = requests.length
+    await boundary.presentParticipantInput(rootId, { deliveryId: 'fork-from-checked-prefix', text: 'Start a native inherited fixture helper.' })
+    await until(() => requests.slice(beforeFork).some(q => q.thread !== rootId) && requests.slice(beforeFork).filter(q => q.thread === rootId).length >= 2)
+    const parentWire = requests.slice(beforeFork).find(q => q.thread === rootId)!.body
+    const childWire = requests.slice(beforeFork).find(q => q.thread === childId)!.body
+    assert.notEqual(rootId, childId)
+    const state = await boundary.readManagedParticipantState(rootId)
+    assert.ok(state.internalHelpers?.some(member => member.threadId === childId))
+    assert.ok(JSON.stringify(childWire.input).includes(childTask) && !JSON.stringify(parentWire.input).includes(childTask),
+      'the two real requests must differ in the helper suffix')
+    assert.deepEqual(parentWire.instructions, childWire.instructions, 'top-level base instructions differ')
+    assert.deepEqual(parentWire.tools, childWire.tools, 'top-level tool definitions differ')
+    const common = (() => {
+      let i = 0
+      while (i < Math.min(parentWire.input.length, childWire.input.length)
+          && JSON.stringify(parentWire.input[i]) === JSON.stringify(childWire.input[i])) i++
+      return i
+    })()
+    const commonField = (key: string) => Object.hasOwn(parentWire, key) && parentWire[key] === childWire[key]
+    const affectedEnd = find(parentWire.input, originalMessages.at(-1)!).index
+    // Replacing one inherited message must move the measured first difference
+    // to that message, even though all system instructions and tools still match.
+    const control = structuredClone(childWire.input)
+    const touched = find(control, originalMessages[2]!)
+    touched.item.content[0].text += ' [deliberate different fixture datum]'
+    const controlEnd = parentWire.input.findIndex((item: Record<string, any>, i: number) =>
+      JSON.stringify(item) !== JSON.stringify(control[i]))
+    const sharedPrefix = JSON.stringify(parentWire.input.slice(0, affectedEnd + 1))
+    t.diagnostic(JSON.stringify({ stage: 'fork-comparison', baseline, common, checkpointIndex, affectedEnd,
+      parentFirstDifference: parentWire.input[common]?.type, childFirstDifference: childWire.input[common]?.type,
+      matching_cache_key: commonField('prompt_cache_key'), parent_rows: originalMessages.map(m => find(parentWire.input, m).index),
+      child_rows: originalMessages.map(m => find(childWire.input, m).index) }))
+    assert.ok(common > affectedEnd && common > checkpointIndex, 'the actually serialized request prefix must match through all affected mail')
+    assert.equal(controlEnd, touched.index, 'a one-body divergence must invalidate the prefix at that row')
+    assert.equal(commonField('prompt_cache_key'), true, 'the parent and fork must use the same emitted prompt cache routing key')
+    if (process.env.RH_NATIVE_FIXTURE_COUNT_INPUT) {
+      const dest = process.env.RH_NATIVE_FIXTURE_COUNT_INPUT
+      assert.ok(path.isAbsolute(dest))
+      fs.writeFileSync(dest, sharedPrefix, { mode: 0o600, flag: 'wx' })
+    }
+    for (const m of originalMessages) assert.equal(find(parentWire.input, m).text, find(childWire.input, m).text)
+    assert.equal(find(childWire.input, fresh).text, fresh.text)
+    assert.equal(find(childWire.input, spoof).text, spoof.text)
+    assert.equal(stoppedIndex(childWire.input), stoppedIndex(parentWire.input))
+    assert.deepEqual(metadata(parentWire.input[stoppedIndex(parentWire.input)]), metadata(before.input[stoppedIndex(before.input)]))
+    const originalBytes = originalMessages.reduce((sum, m) => sum + Buffer.byteLength(m.text), 0)
+    const renderedBytes = projected.reduce((sum, r) => sum + Buffer.byteLength(r.text), 0)
+    if (!baseline) assert.ok(renderedBytes < originalBytes)
+    t.diagnostic(JSON.stringify({ check: 'compact-mail-wire', baseline, original_mail: originalMessages.length,
+      changed_mail: changed, raw_fresh_delivery: true, real_compaction: true, exact_store_and_checkpoint: true,
+      stable_after_resume: true, original_parent_and_native_inherited_helper: true, same_authority_and_order: true,
+      retained_native_item_ids: projected.filter(row => typeof row.item.id === 'string').length,
+      independent_public_message_ids: new Set(originalMessages.map(m => m.id)).size, mixed_stopped_notice_exact: true,
+      base_instructions_present: Object.hasOwn(parentWire, 'instructions'), top_level_tools_present: Object.hasOwn(parentWire, 'tools'),
+      ordered_input_types_through_last_mail: parentWire.input.slice(0, affectedEnd+1).map((r: Record<string, any>)=>r.role ?? r.type),
+      full_input_prefix_items: common, checked_through_item: checkpointIndex, full_input_prefix_sha256: sha(parentWire.input.slice(0, common)),
+      input_bytes_through_last_mail: Buffer.byteLength(sharedPrefix), through_last_mail_sha256: sha(parentWire.input.slice(0, affectedEnd + 1)),
+      threads_share_prompt_cache_key: commonField('prompt_cache_key'), body_control_first_difference: controlEnd,
+      helper_suffix_is_distinct: true, untrusted_user_copy_preserved: true, original_bytes: originalBytes, rendered_bytes: renderedBytes,
+      account_or_provider_inference: false }))
+    passed = true
+  } finally {
+    try {
+      if (boundary?.isReady()) {
+        if (rootId) await boundary.retireManagedParticipant(rootId, { interrupt: true })
         await boundary.stop()
       }
     } finally {
