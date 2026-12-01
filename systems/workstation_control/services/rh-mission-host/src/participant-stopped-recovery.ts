@@ -1286,9 +1286,11 @@ async function readFailedHelperSources(selected: NonNullable<UnloadedFamilySelec
   const [origin,exit] = await Promise.all([evidenceBytes(selected.origin),evidenceBytes(selected.process_exit)])
   const facts = obj(JSON.parse(origin.toString('utf8'))), incarnation = str(facts.incarnation)
   if (!/^[0-9a-f-]{36}$/.test(incarnation)) throw new Error('stopped_recovery_failed_helper_incarnation_invalid')
-  const [events,exitRow] = await Promise.all([evidenceBytes(facts.event_row_witness),
+  const retained = obj(facts.observation_manifest)
+  const [events,manifest,exitRow] = await Promise.all([evidenceBytes(facts.event_row_witness),
+    evidenceBytes({path:retained.retained,sha256:retained.sha256}),
     readOriginalExitRow(obj(JSON.parse(exit.toString('utf8'))),path.join(runtimeDir,'observations',incarnation))])
-  return {origin:origin.toString('base64'),exit:exit.toString('base64'),events:events.toString('base64'),exit_row:exitRow}
+  return {origin:origin.toString('base64'),exit:exit.toString('base64'),events:events.toString('base64'),manifest:manifest.toString('base64'),exit_row:exitRow}
 }
 
 async function replayHeldServiceSource(request: StoppedParticipantRecoveryRequest, baseline: ParticipantExecutionRecord,

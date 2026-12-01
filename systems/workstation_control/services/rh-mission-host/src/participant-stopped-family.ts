@@ -499,7 +499,9 @@ function stoppedFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
       const finishedUnderHold = (failedScheduler || (stoppedCompletedFamily && control.helperRetirementEligible !== false))
         && actual.activeTurnId === null && object(actual.threadStatus).type === 'idle'
         && object(actual.latestTurn).status === 'completed' && control.waitingInference === 0 && control.blockedTools === 0
-      requireFact((parked || finishedUnderHold) && member.closed === false && !old && actual.lifecycle === 'parking'
+      // A later native census projects the parked root's settled lifecycle onto each open helper.
+      const parkedWithRoot = last.state === 'parked' && native.lifecycle === 'suspended' && actual.lifecycle === 'suspended'
+      requireFact((parked || finishedUnderHold) && member.closed === false && !old && (actual.lifecycle === 'parking' || parkedWithRoot)
         && control.helpersCoverage === root.helpersCoverage && control.helperGeneration === root.helperGeneration
         && same(control.helperMembers,root.helperMembers) && ['familyAdmittedTools','familyActiveInference','familyActiveOwnerOperations','familyWaitingInference'].every(key => control[key] === root[key]), 'open_helper_not_held')
       helpers.push(result); expectedFiles.add(id)

@@ -81,6 +81,27 @@ test('parked current investigation and bounded review maintain the original held
   assert.throws(recover,/member_work_unresolved/)
 })
 
+test('a fresh census of a parked family retains its suspended helper waiting on native admission', async t => {
+  const f = await fixture(t,true), helper = f.native.internalHelpers[0]!
+  f.row.native_helpers = [{nativeThreadId:'helper',nativeCustodyId:'helper-session',pending_native_output_collections:[]}]
+  Object.assign((f.execution.lastNativeState as JsonObject).calculations as JsonObject,{command_coverage:f.native.commandCoverage})
+  Object.assign(helper,{lifecycle:'suspended',activeTurnId:'original-turn',threadStatus:{type:'active'},latestTurn:{id:'original-turn',status:'inProgress'}})
+  Object.assign(helper.control,{waitingInference:1,blockedTools:1,helperRetirementEligible:false})
+  helper.control.familyWaitingInference = f.native.control.familyWaitingInference = 2
+  const physical = {basis:'verified_service_cgroup_closure',observed_at:stoppedAt,evidence_sha256:'a'.repeat(64)}
+  const recover = () => stoppedPendingOutputFamily(f.execution,f.row,f.before,f.after,'pause',physical,'pause',[])
+  assert.deepEqual(recover().helpers[0]?.commands,[command])
+  assert.equal(helper.activeTurnId,'original-turn')
+  helper.control.activeInference = 1
+  assert.throws(recover,/member_work_unresolved/)
+  helper.control.activeInference = 0
+  helper.control.helperGeneration = 4
+  assert.throws(recover,/open_helper_not_held/)
+  helper.control.helperGeneration = 3
+  helper.lifecycle = 'active'
+  assert.throws(recover,/open_helper_not_held/)
+})
+
 
 test('failed-scheduler stop preserves genuinely completed Goals during parking and exact finished flat turns', async t => {
   const goal = await fixture(t,true)

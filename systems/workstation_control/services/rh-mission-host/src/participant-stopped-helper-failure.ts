@@ -154,6 +154,15 @@ export async function failedHelperFamily(execution:ParticipantExecutionRecord,ro
   const folder=path.join(binding.runtime_dir,'observations',incarnation)
   const originalRows=rows(sealedJSON(sources.events,object(origin.event_row_witness).sha256)).map(w=>decodeWitness(w,folder,incarnation))
   const exitCut=object(exit.native_process_close),exitWitness=decodeWitness({...exitCut,row:sources.exit_row},folder,incarnation),exited=exitWitness.row
+  const retained=object(origin.observation_manifest), manifest=object(sealedJSON(sources.manifest,retained.sha256))
+  const selection=object(manifest.selection), source=object(manifest.source), segments=rows(manifest.segments)
+  check(same(object(exit.observation_manifest),{path:retained.retained,sha256:retained.sha256})
+    && selection.incarnation===incarnation && selection.mission_id===binding.mission_id && source.origin==='live'
+    && source.invocation_id===origin.invocation && source.release_sha===binding.release_sha
+    && source.boot_id===object(before.physical_host).boot_id && same(manifest.watermark,retained.watermark)
+    && [...originalRows,exitWitness].every(w=>segments.some(s=>s.file===path.basename(text(w.ref.path)) && s.sha256===w.ref.sha256
+      && Number(s.first_sequence)<=Number(w.row.sequence) && Number(w.row.sequence)<=Number(s.last_sequence)
+      && Number(w.range.end_byte)<=Number(s.bytes))), 'observation_manifest_changed')
   const idAtExit=object(exited.identity),detail=object(exited.details)
   check(idAtExit.epoch_id===id && idAtExit.mission_id===binding.mission_id && exited.source_method==='core/native_process/close' && exited.phase==='received'
     && detail.stage==='native_process_exit' && detail.state==='exited' && same(JSON.parse(text(detail.reason)),{exit_code:0,signal:null,intentional:false})
