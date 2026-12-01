@@ -2,14 +2,15 @@ import { BSD_PROJECT_ID, RH_PROJECT_ID, scientificProject } from './scientific-p
 import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { isDeepStrictEqual } from 'node:util'
-import { boundaryErrorLogFields, managedRegistrationAdmissionReady, ManagedParticipantRecoveryPreflightError, resolveGoalEpochInstructions } from '../../../packages/codex-thread-core/dist/index.js'
+import { boundaryErrorLogFields, GoalEpochMissionConsistencyError, managedRegistrationAdmissionReady, ManagedParticipantRecoveryPreflightError, resolveGoalEpochInstructions, undeliveredManagedHelperTool } from '../../../packages/codex-thread-core/dist/index.js'
 
 import type {
   CodexAppServerBoundaryOptions, CodexExecutionObservation, DynamicToolCall, DynamicToolCallResult, DynamicToolSpec,
   GoalEpochDiagnosticEvent, GoalEpochMaterializedIdentity, GoalEpochNativeMaterialObservation,
   GoalEpochNativeMaterialCustodyOutcome, GoalEpochOperationContext, GoalEpochStopContext, ManagedToolParkEvent,
-  ManagedParticipantContinuingCommand,
+  ManagedParticipantControl, ManagedParticipantContinuingCommand,
   ManagedHelperTurn, ManagedParticipantRequest, ManagedParticipantState, ManagedParticipantIdentity, ManagedParticipantMaterializedIdentity, ManagedParticipantActivationContent, CodexManagedParticipantBoundary,
 } from '../../../packages/codex-thread-core/dist/index.js'
 import type { RhObservationPosition } from '../../../packages/codex-remote-core/dist/rh-observation.js'
@@ -46,12 +47,14 @@ type RecordRead = { record_kind: string; record_id: string; revision: number; pa
 
 /** One actual App Server and original native root per independent participant. */
 export interface ParticipantNativeExecution extends CodexManagedParticipantBoundary {
+  readManagedHelperMembership?(rootThreadId: string, signal: AbortSignal): Promise<ManagedParticipantControl | null>
   start(signal?: AbortSignal): Promise<void>
   stop(): Promise<void>
   waitForFatalBoundaryFence(): Promise<void>
 }
 
 export interface ParticipantBoundaryCallbacks {
+  prepareManagedHelperTool?: CodexAppServerBoundaryOptions['prepareManagedHelperTool']
   onGoalEpochDiagnostic(event: GoalEpochDiagnosticEvent): void
   onExecutionObservation(event: CodexExecutionObservation): RhObservationPosition | void
   isIndependentDynamicToolRead(call: DynamicToolCall, context: GoalEpochOperationContext): boolean
@@ -510,6 +513,14 @@ function participantMissionProjection(source: MissionHostConfig['missionModelPro
   return projection
 }
 
+function helperRequiresParent(call: DynamicToolCall): boolean {
+  const input = call.arguments !== null && typeof call.arguments === 'object' && !Array.isArray(call.arguments)
+    ? call.arguments as JsonObject : {}
+  return ['rh_mission_formal_grant', 'rh_mission_admission_open'].includes(call.tool)
+    || (['rh_mission_a1_review', 'rh_mission_admission'].includes(call.tool) && !['usage', 'retrieve'].includes(String(input.mode)))
+    || (call.tool === 'rh_mission_organization' && !['usage', 'read', 'list', 'original_operation'].includes(String(input.operation)))
+}
+
 function isIndependentParticipantRead(call: DynamicToolCall): boolean {
   if (['rh_mission_research_read', 'rh_mission_page', 'rh_mission_research_read_page', 'rh_mission_inspect'].includes(call.tool)) return true
   if (call.tool === 'rh_mission_calculation') {
@@ -585,6 +596,7 @@ export class ParticipantMissionHost {
   private readonly reviewCommissions = new ParticipantReviewCommission()
   private readonly a1Archive: ParticipantA1Archive
   private readonly nativeOutputs: ParticipantNativeOutputCustody
+  private readonly helperToolSessions = new WeakMap<GoalEpochOperationContext, { root: string; helper: string }>()
   private readonly helperRetirement: ParticipantHelperRetirement
   private readonly pendingDirections = new Map<string, ParticipantDirectionRecord>()
   private readonly activeDirections = new Set<string>()
@@ -1396,6 +1408,7 @@ export class ParticipantMissionHost {
       onExecutionObservation: event => event.kind === 'tool' && event.source_method === 'item/tool/call'
         ? this.observer?.observe(event, executionId, true) : this.observer?.observe(event, executionId),
       isIndependentDynamicToolRead: isIndependentParticipantRead,
+      prepareManagedHelperTool: (call, context) => this.prepareHelperTool(executionId, call, context),
       preflightDynamicToolCall: (call, context) => this.preflightSubmission(executionId, role, call, context),
       onDynamicToolCall: (call, context) => this.tool(executionId, call, context),
       onManagedToolParkedBeforeDispatch: (call, context, event) => this.parkedSubmission(executionId, call, context, event),
@@ -1893,6 +1906,66 @@ export class ParticipantMissionHost {
     return refusal.retained ? result : null
   }
 
+  private prepareHelperTool(executionId: string, call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult | null> | null {
+    const execution = this.authenticated(executionId, call, context)
+    const member = execution.nativeHelpers?.[call.threadId]
+    if (!context.internalHelper || helperRequiresParent(call)) return null
+    const original = this.helperToolSessions.get(context)
+    if (member && execution.nativeCustodyId && member.parentThreadId === context.parentThreadId &&
+        !member.closedNativeCustodies[member.nativeCustodyId] &&
+        (context.rootCustodyId ?? original?.root) === execution.nativeCustodyId &&
+        (context.helperCustodyId ?? original?.helper) === member.nativeCustodyId) {
+      this.helperToolSessions.set(context, { root: execution.nativeCustodyId, helper: member.nativeCustodyId })
+      return null
+    }
+    return this.confirmHelperTool(execution, call, context)
+  }
+
+  private async confirmHelperTool(execution: ParticipantExecutionRecord, call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult | null> {
+    const root = execution.nativeThreadId, custody = execution.nativeCustodyId
+    const boundary = this.boundaryForExecution(execution.executionId)
+    const unavailable = (reason: string) => undeliveredManagedHelperTool(call, reason)
+    if (!root || !custody || !boundary?.readManagedHelperMembership) return unavailable('helper_membership_unavailable')
+    if (context.rootCustodyId && context.rootCustodyId !== custody) throw new GoalEpochMissionConsistencyError('Native helper root custody changed')
+    const attempts = 3
+    const signal = AbortSignal.any([context.signal, AbortSignal.timeout(attempts * this.config.pollIntervalMs)])
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      if (attempt > 0) {
+        try { await delay(this.config.pollIntervalMs, undefined, { signal }) }
+        catch (error) { if (!signal.aborted) throw error }
+      }
+      if (context.signal.aborted) return unavailable('helper_no_longer_active')
+      if (this.stopping || this.closing || this.control?.blocked()) return unavailable('participant_held_before_dispatch')
+      if (signal.aborted) break
+      const current = this.lookupExecution(execution.executionId)
+      if (this.boundaryForExecution(execution.executionId) !== boundary || !current || current.nativeThreadId !== root || current.nativeCustodyId !== custody) {
+        throw new GoalEpochMissionConsistencyError('Native helper root custody changed')
+      }
+      const family = await boundary.readManagedHelperMembership(root, signal)
+      if (!family) continue
+      if (family.executionId !== execution.executionId || family.custodyId !== custody) {
+        throw new GoalEpochMissionConsistencyError('Native helper membership belongs to a different family')
+      }
+      if (family.helpersCoverage !== 'current_family_incarnation' || !family.helperMembers) continue
+      const member = family.helperMembers.find(item => item.threadId === call.threadId)
+      if (!member) continue
+      if (member.parentThreadId !== context.parentThreadId) throw new GoalEpochMissionConsistencyError('Native helper has no retained exact parent custody')
+      if (member.closed) return unavailable('helper_session_ended')
+      if (family.held) return unavailable('participant_held_before_dispatch')
+      if (context.signal.aborted) return unavailable('helper_no_longer_active')
+      if (context.helperCustodyId && context.helperCustodyId !== member.custodyId) {
+        if (current.nativeHelpers?.[call.threadId]?.closedNativeCustodies[context.helperCustodyId]) return unavailable('helper_session_ended')
+        throw new GoalEpochMissionConsistencyError('Native helper Session custody changed')
+      }
+      this.requireRetainedHelperCoverage(current, family.helperMembers)
+      await this.state.reconcileNativeHelpers({ executionId: execution.executionId, rootNativeThreadId: root,
+        rootCustodyId: custody, members: family.helperMembers })
+      this.helperToolSessions.set(context, { root: custody, helper: member.custodyId })
+      return null
+    }
+    return unavailable(context.signal.aborted ? 'helper_no_longer_active' : 'helper_membership_unavailable')
+  }
+
   private async tool(executionId: string, call: DynamicToolCall, context: GoalEpochOperationContext,
     preflight?: { execution: ParticipantExecutionRecord; error: MissionBridgeError | CalculationReadFieldError; retained: boolean }): Promise<DynamicToolCallResult> {
     const execution = preflight?.execution ?? this.authenticated(executionId, call, context)
@@ -1906,14 +1979,15 @@ export class ParticipantMissionHost {
     const argumentsObject = call.arguments !== null && typeof call.arguments === 'object' && !Array.isArray(call.arguments)
       ? call.arguments as JsonObject : {}
     if (helper) {
-      const parentOnly = ['rh_mission_formal_grant', 'rh_mission_admission_open'].includes(call.tool)
-        || (['rh_mission_a1_review', 'rh_mission_admission'].includes(call.tool) && !['usage', 'retrieve'].includes(String(argumentsObject.mode)))
-        || (call.tool === 'rh_mission_organization' && !['usage', 'read', 'list', 'original_operation'].includes(String(argumentsObject.operation)))
-      if (parentOnly) return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ status: 'error',
+      if (helperRequiresParent(call)) return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ status: 'error',
         error: { code: 'parent_participant_action_required', message: 'Continuing organization changes and independent formal review or Admission remain with the authenticated parent participant. Native helpers can contribute ordinary work within its current permissions.' } }) }] }
-      if (!execution.nativeHelpers?.[call.threadId]) await this.reconcileHelperCustody(executionId)
       const member = this.lookupExecution(executionId)?.nativeHelpers?.[call.threadId]
-      if (!member || member.parentThreadId !== context.parentThreadId) throw new Error('Native helper has no retained exact parent custody')
+      if (!member) return undeliveredManagedHelperTool(call, 'helper_membership_unavailable')
+      if (member.parentThreadId !== context.parentThreadId) throw new GoalEpochMissionConsistencyError('Native helper has no retained exact parent custody')
+      const admitted = this.helperToolSessions.get(context)
+      if (admitted && admitted.root !== execution.nativeCustodyId) throw new GoalEpochMissionConsistencyError('Native helper root custody changed')
+      if (member.closedNativeCustodies[admitted?.helper ?? member.nativeCustodyId]) return undeliveredManagedHelperTool(call, 'helper_session_ended')
+      if (admitted && admitted.helper !== member.nativeCustodyId) throw new GoalEpochMissionConsistencyError('Native helper Session custody changed')
       this.helperInputOpportunity({ executionId, rootThreadId: context.rootThreadId, parentThreadId: member.parentThreadId,
         threadId: call.threadId, turnId: call.turnId }, execution.participantId)
     }
@@ -2303,11 +2377,7 @@ export class ParticipantMissionHost {
         || actual.control.custodyId !== execution.nativeCustodyId || !actual.control.helperMembers || !actual.internalHelpers) {
       throw new Error('Native helper family has no current exact member census')
     }
-    const currentMembers = new Set(actual.control.helperMembers.map(member => member.threadId))
-    if (Object.values(execution.nativeHelpers ?? {}).some(helper => !currentMembers.has(helper.nativeThreadId)
-        && !helper.closedNativeCustodies[helper.nativeCustodyId])) {
-      throw new Error('An original native helper has unresolved custody outside the current family')
-    }
+    this.requireRetainedHelperCoverage(execution, actual.control.helperMembers)
     await this.state.reconcileNativeHelpers({ executionId, rootNativeThreadId: execution.nativeThreadId,
       rootCustodyId: execution.nativeCustodyId, members: actual.control.helperMembers })
     for (const helper of actual.internalHelpers) {
@@ -2319,6 +2389,14 @@ export class ParticipantMissionHost {
           || Object.values(retained.nativeCodeModeCollections).some(collection => !isCollectionSettled(collection)))) {
         throw new Error('Retired native helper has unresolved original custody')
       }
+    }
+  }
+
+  private requireRetainedHelperCoverage(execution: ParticipantExecutionRecord, members: NonNullable<ManagedParticipantControl['helperMembers']>): void {
+    const currentMembers = new Set(members.map(member => member.threadId))
+    if (Object.values(execution.nativeHelpers ?? {}).some(helper => !currentMembers.has(helper.nativeThreadId)
+        && !helper.closedNativeCustodies[helper.nativeCustodyId])) {
+      throw new Error('An original native helper has unresolved custody outside the current family')
     }
   }
 

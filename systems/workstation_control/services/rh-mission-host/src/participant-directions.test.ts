@@ -7,7 +7,8 @@ import test from 'node:test'
 
 import type { JsonObject, OrganizationOperationRequest, ParticipantBinding } from './mission-bridge.js'
 import { ParticipantDirectionCustody } from './participant-directions.js'
-import { checkFailedScheduler } from './participant-stopped-directions.js'
+import { checkFailedHelperDirections, checkFailedScheduler } from './participant-stopped-directions.js'
+import { ParticipantOperationCustody } from './participant-results.js'
 
 const author: ParticipantBinding = { participantId: 'executive-A1', executionId: 'execution-A1', nativeThreadId: 'native-A1' }
 const direction = (id = 'change-one'): OrganizationOperationRequest => ({ operation_id: id, operation: 'revise_assignment',
@@ -262,4 +263,58 @@ test('self-stopped scheduler settles only the specific original Core noncommits 
   assert.deepEqual(final.request,original); assert.deepEqual(final.binding,author)
   assert.equal(final.state,'not_committed'); assert.equal(final.original_result,null)
   assert.deepEqual(await h.open().readStoppedPendingIds(),[])
+})
+
+test('stopped helper family requires the original failed tool receipt, its affected executions, and Core read after writer exit', async t => {
+  const h = await fixture(t), operations = new ParticipantOperationCustody(path.join(h.root, 'operations'))
+  const request = direction(), id = request.operation_id
+  await h.custody.admit(request, author)
+  const target = { executionId: 'affected-researcher' }, plan = { preflight: {}, execution_ids: [target.executionId] }
+  const retained = await h.custody.planned(id, plan)
+  const toolRequest = { tool: 'rh_mission_organization', arguments: { operation: request.operation, input: request.input } }
+  await operations.begin(id, author, toolRequest)
+  const db = path.join(h.root, 'workspace.sqlite3')
+  await fs.promises.writeFile(db, '')
+  const stat = await fs.promises.stat(db)
+  const missionId = 'mission-one', release = 'release', pauseId = 'operator-pause', invocation = 'original-unit'
+  const unit = { InvocationID: invocation, MainPID: '25', ControlGroup: '/system.slice/mission.service', ActiveState: 'active' }
+  const zero = { ...unit, MainPID: '0', ActiveState: 'inactive' }
+  const beforeTime = '2026-12-01T12:00:00Z', closedAt = '2026-12-01T12:05:00Z', sampledAt = '2026-12-01T12:06:00Z'
+  const coreResult = { schema_version: 'mathematical_research.participant_original_operation.v1', operation_id: id, mission_id: missionId,
+    state: 'no_committed_effects', effects: [], units: [], may_reexecute_original_request: false,
+    original_binding: null, operation_request_sha256: null, operation: null, complete_semantic_response: null }
+  const summary = { operation_id: id, operation: request.operation, state: 'admitted', request_digest: retained.request_digest,
+    binding: author, execution_ids: plan.execution_ids, core_state: 'no_committed_effects', original_result_present: false }
+  const core = { results: { [id]: coreResult }, metadata: { project_id: 'project-one', current_root_digest: 'c'.repeat(64),
+    current_project_commit: 45, current_writer_epoch: 2 } }
+  const original = { schema: 'bsd1_direction_recovery_observation_v1', phase: 'before', mission_id: missionId, release_sha: release,
+    pause_id: pauseId, original_invocation_id: invocation, unit, last_pause_request_digest: 'a'.repeat(64),
+    core_checked_from: beforeTime, core_checked_at: beforeTime, store_stat: [stat.dev, stat.ino], core,
+    directions: [summary], direction_records: [retained] }
+  const final = { ...original, phase: 'after', unit: zero, core_checked_from: sampledAt, core_checked_at: sampledAt }
+  const participants = { mission_id: missionId, restriction_active: true, executions: [author, target], pending_direction_operations: [id] }
+  const input = { missionId, release, pauseId, operationId: 'recovery', receiptDigest: 'd'.repeat(64), operations, directions: h.open(),
+    host: { participants }, pauses: [{ reason: 'operator', operation_id: pauseId, original_request: { operation: 'pause',
+      operation_id: pauseId, binding: { mission_id: missionId, release_sha: release, workspace_root: h.root } } }],
+    before: { unit: { ...unit, ActiveState: 'deactivating' }, observed_at: beforeTime },
+    after: { unit: zero, processes: [], observed_at: closedAt }, writerClosedAt: closedAt, original, final }
+  const fails = (changes: Partial<Parameters<typeof checkFailedHelperDirections>[0]>) =>
+    assert.rejects(checkFailedHelperDirections({ ...input, ...changes }), /failed_scheduler_or_direction/)
+  await fails({})
+  await operations.complete(id, author, toolRequest, { operation_id: id, status: 'not_confirmed' }, false)
+  const decisions = await checkFailedHelperDirections(input)
+  assert.deepEqual(decisions.map(item => item.operationId), [id])
+  assert.deepEqual(await h.open().readStoppedPendingIds(), [id])
+  await fails({ final: { ...final, core_checked_from: beforeTime } })
+  await fails({ writerClosedAt: '2026-12-01T12:06:01Z' })
+  await fails({ original: { ...original, original_invocation_id: 'different-unit' } })
+  await fails({ final: { ...final, store_stat: [stat.dev, stat.ino + 1] } })
+  await fails({ final: { ...final, core: { ...core, results: { [id]: { ...coreResult, state: 'organization_operation_recorded' } } } } })
+  await fails({ final: { ...final, core: { ...core, results: { [id]: { ...coreResult, effects: ['unexpected'] } } } } })
+  await fails({ host: { participants: { ...participants, executions: [author] } } })
+  await fails({ host: { participants: { ...participants, pending_direction_operations: [id, 'unreported'] } } })
+  await h.custody.markNotCommitted(id, decisions[0]!.evidence)
+  assert.deepEqual(await checkFailedHelperDirections({ ...input, directions: h.open() }), decisions)
+  await fails({ receiptDigest: 'e'.repeat(64), directions: h.open() })
+  assert.equal((await operations.read(id, author)).response!.status, 'not_confirmed')
 })

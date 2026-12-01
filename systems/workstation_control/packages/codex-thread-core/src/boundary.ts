@@ -319,6 +319,13 @@ export type ManagedToolParkEvent = Readonly<{
   argumentsPosition: Readonly<{ incarnation: string; sequence: number; contentKey: string }> | null
 }>
 
+export function undeliveredManagedHelperTool(call: DynamicToolCall, reason: string): DynamicToolCallResult {
+  return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({
+    status: 'not_executed', dispatch_state: 'not_started', reason,
+    thread_id: call.threadId, turn_id: call.turnId, call_id: call.callId,
+  }) }] }
+}
+
 export type GoalEpochCallerStatus = 'root' | GoalEpochDescendantStatus
 
 export type GoalEpochOperationContext = Readonly<{
@@ -336,6 +343,9 @@ export type GoalEpochOperationContext = Readonly<{
   mode?: 'goal' | 'turn'
   /** Authenticated native lineage inside one managed execution, never a model-supplied role. */
   internalHelper?: true
+  /** Original native Sessions, when known as this helper's RPC arrives. */
+  rootCustodyId?: string
+  helperCustodyId?: string
 }>
 
 export class GoalEpochCancelledError extends Error {
@@ -613,6 +623,9 @@ export type CodexAppServerBoundaryOptions = {
   ) => Promise<DynamicToolCallResult>
   /** The semantic owner may identify reads independent of pending owner effects. */
   isIndependentDynamicToolRead?: (call: DynamicToolCall, context: GoalEpochOperationContext) => boolean
+  /** A missing helper binding can be verified before admitting this original
+   * to the effect queue. An already bound caller returns null synchronously. */
+  prepareManagedHelperTool?: (call: DynamicToolCall, context: GoalEpochOperationContext) => Promise<DynamicToolCallResult | null> | null
   /** A previously authorized root call never reached its handler because the Host parked it.
    * Return null for operations for which the Host has no recovery notice. */
   onManagedToolParkedBeforeDispatch?: (
@@ -794,6 +807,7 @@ type GoalEpochDiagnosticEventInput = Readonly<
 type CachedDynamicToolCall = {
   fingerprint: string
   result: Promise<DynamicToolCallResult>
+  helperRefusedBeforeDispatch?: boolean
   timings: { owner_queue_wait_ms?: number; owner_execution_ms?: number }
 }
 
@@ -2243,6 +2257,7 @@ export class CodexAppServerBoundary
   private restartTimer: NodeJS.Timeout | null = null
   private messageQueue: Promise<void> = Promise.resolve()
   private ownerEffectQueue: Promise<void> = Promise.resolve()
+  private readonly preparingHelperEffects = new WeakMap<DescendantRuntime, Promise<void>>()
   private readonly pendingRuntimeMessages = new Set<Promise<void>>()
   private readonly observationSourceId = randomUUID()
   private observationReceiptSequence = 0
@@ -4208,6 +4223,7 @@ export class CodexAppServerBoundary
     const key = binding.rootThreadId + '\u0000' + call.threadId + '\u0000' + call.callId
     const fingerprint = stableJson({
       threadId: call.threadId,
+      ...(internalHelper ? { turnId: call.turnId } : {}),
       tool: call.tool,
       namespace: call.namespace,
       arguments: call.arguments,
@@ -4215,6 +4231,7 @@ export class CodexAppServerBoundary
       assignmentId: delegatedGrant?.assignmentId ?? null,
     })
     const cached = this.dynamicToolCalls.get(key)
+    let original = cached
     const admittedAt = performance.now()
     const timings: CachedDynamicToolCall['timings'] = cached?.timings ?? {}
     if (cached && cached.fingerprint !== fingerprint) {
@@ -4241,7 +4258,9 @@ export class CodexAppServerBoundary
         ])
       : delegatedGrant?.controller.signal ?? binding.runtime.dynamicOperationController.signal
     const admittedBinding = binding
-    const context = this.operationContext(binding, call.turnId, operationSignal, !sharedResearchRead)
+    const caller = this.operationContext(binding, call.turnId, operationSignal, !sharedResearchRead)
+    const context = internalHelper ? { ...caller, rootCustodyId: binding.runtime.managed?.custodyId ?? undefined,
+      helperCustodyId: this.managedParticipants.get(call.threadId)?.custodyId ?? undefined } : caller
     let independentRead = sharedResearchRead
     if (!independentRead) {
       try { independentRead = this.options.isIndependentDynamicToolRead?.(call, context) === true }
@@ -4263,12 +4282,26 @@ export class CodexAppServerBoundary
     })
     const managed = binding.runtime.managed
     const activeLifetime = managed?.inactive
+    let verifiedHelperSession: string | null = null
+    let preparingHelper = false
     let queuedRootTurn: ManagedParticipantRecord['queuedRootToolTurn']
     if (!cached && managed && !descendant && !independentRead && this.options.onManagedToolParkedBeforeDispatch) {
       if (managed.queuedRootToolTurn?.turnId !== call.turnId) managed.queuedRootToolTurn = { turnId: call.turnId }
       queuedRootTurn = managed.queuedRootToolTurn
     }
     const invoke = async (): Promise<DynamicToolCallResult> => {
+      if (preparingHelper) {
+        if (callerEnded() || managed?.lifecycle !== 'active' || managed.inactive !== activeLifetime ||
+            !admittedBinding.runtime.toolNames.has(call.tool) || this.nativeHelperPolicy !== RH_NATIVE_HELPER_POLICY) {
+          original!.helperRefusedBeforeDispatch = true
+          return undeliveredManagedHelperTool(call, 'helper_no_longer_active')
+        }
+        const current = this.managedParticipants.get(call.threadId)
+        if (current?.internalHelperClosed || (verifiedHelperSession !== null && current?.custodyId !== verifiedHelperSession)) {
+          original!.helperRefusedBeforeDispatch = true
+          return undeliveredManagedHelperTool(call, 'helper_session_ended')
+        }
+      }
       // An admitted effect can wait behind earlier effects. Never execute it
       // after its actual caller/Goal lifetime has ended in the meantime.
       if (callerEnded()) {
@@ -4318,7 +4351,7 @@ export class CodexAppServerBoundary
     }
     const respond = async (ownerResult: DynamicToolCallResult): Promise<void> => {
       let result = ownerResult
-      if ((descendant || independentRead) && callerEnded()) result = inactiveResult()
+      if ((descendant || independentRead) && callerEnded() && !original?.helperRefusedBeforeDispatch) result = inactiveResult()
       const terminalRuntime =
         !descendant &&
         result.terminalHandoff === 'owner_checkpoint' &&
@@ -4375,23 +4408,66 @@ export class CodexAppServerBoundary
     // Reserve the identity during admission, before either lane starts. Two
     // simultaneous duplicate reads must never invoke the owner twice.
     const result = deferred<DynamicToolCallResult>()
-    this.dynamicToolCalls.set(key, { fingerprint, result: result.promise, timings })
+    original = { fingerprint, result: result.promise, timings }
+    this.dynamicToolCalls.set(key, original)
     if (admittedBinding.runtime.managed) {
       const managed = admittedBinding.runtime.managed
       managed.pendingOwnerCalls.add(key)
       void result.promise.then(() => managed.pendingOwnerCalls.delete(key), () => managed.pendingOwnerCalls.delete(key))
     }
     void result.promise.catch(() => undefined)
-    const execute = async (): Promise<void> => {
+    const execute = async (refusal?: DynamicToolCallResult): Promise<void> => {
       try {
+        if (refusal) original!.helperRefusedBeforeDispatch = true
         timings.owner_queue_wait_ms ??= independentRead ? 0 : Math.max(0, performance.now() - admittedAt)
-        const value = await invoke()
+        const value = refusal ?? await invoke()
         await respond(value)
         const { nativeCalculationLaunch: _issued, ...replay } = value
         result.resolve(replay)
       } catch (error) {
         result.reject(error instanceof Error ? error : new Error(String(error)))
         throw error
+      }
+    }
+    if (internalHelper && descendant && this.options.prepareManagedHelperTool) {
+      let admission: Promise<DynamicToolCallResult | null> | null
+      try { admission = this.options.prepareManagedHelperTool(call, context) }
+      catch (error) { admission = Promise.reject(error) }
+      const earlier = independentRead ? undefined : this.preparingHelperEffects.get(descendant)
+      if (admission !== null || earlier) {
+        // The RPC and its replay key are already reserved. An unbound caller
+        // has no admitted effect to order ahead of other active participants.
+        preparingHelper = true
+        const completion = Promise.resolve(admission).then(async refusal => {
+          if (refusal !== null) {
+            const checked = coerceDynamicToolResult(refusal)
+            if (checked.success || checked.terminalHandoff || checked.nativeCalculationLaunch) {
+              throw new Error('helper admission cannot dispatch an owner effect')
+            }
+            await execute(checked)
+            return
+          }
+          verifiedHelperSession = this.managedParticipants.get(call.threadId)?.custodyId ?? null
+          if (earlier) await earlier
+          if (independentRead) await execute()
+          else await this.enqueueOwnerEffect(execute)
+        }, async error => {
+          if (error instanceof GoalEpochCancelledError && callerEnded()) {
+            await execute(undeliveredManagedHelperTool(call, 'helper_no_longer_active'))
+            return
+          }
+          this.rejectRuntimeObservation(observation, error, { code: 'helper_custody_conflict', containment: true })
+          this.triggerFatalContainment(error instanceof GoalEpochSharedAuthorityLossError
+            ? 'shared_authority_loss' : 'mission_consistency_failure', error, observation)
+          await execute(undeliveredManagedHelperTool(call, 'helper_custody_unverified'))
+        }).catch(error => { result.reject(error); throw error })
+        if (!independentRead) {
+          this.preparingHelperEffects.set(descendant, completion)
+          const clear = () => { if (this.preparingHelperEffects.get(descendant) === completion) this.preparingHelperEffects.delete(descendant) }
+          void completion.then(clear, clear)
+        }
+        work.completions.push(completion)
+        return
       }
     }
     if (independentRead || !this.options.preflightDynamicToolCall) {
@@ -5340,9 +5416,41 @@ export class CodexAppServerBoundary
   }
 
   private async nativeManagedControl(managed: ManagedParticipantRecord, action: 'bind' | 'hold' | 'release' | 'read' | 'recover_helpers', signal?: AbortSignal): Promise<ManagedParticipantControl> {
-    const result = extractResult(await this.request('thread/managed/control', {
+    const reply = await this.request('thread/managed/control', {
       threadId: managed.identity.threadId, executionId: managed.identity.executionId, action,
-    }, signal, 'managed participant control'))
+    }, signal, 'managed participant control')
+    return this.acceptManagedControl(managed, action, reply)
+  }
+
+  /** One root-owned membership snapshot. Positive protocol or custody
+   * conflicts still throw; a missing reply grants no authority. */
+  async readManagedHelperMembership(threadId: string, signal: AbortSignal): Promise<ManagedParticipantControl | null> {
+    const root = this.managedParticipant(threadId)
+    if (root.internalHelperParentThreadId) throw new Error('helper membership requires its managed root')
+    let reply: unknown
+    try {
+      reply = await this.request('thread/managed/control', { threadId, executionId: root.identity.executionId, action: 'read' },
+        signal, 'helper tool membership')
+    } catch (error) {
+      if (error instanceof GoalEpochSharedAuthorityLossError || error instanceof GoalEpochMissionConsistencyError) throw error
+      if (error instanceof JsonRpcResponseError && error.jsonRpcCode === -32600 &&
+          (error.message === 'managed execution identity does not match' || error.message === 'participant is not bound to managed execution')) {
+        throw new GoalEpochSharedAuthorityLossError('Native root no longer belongs to its managed execution', { cause: error })
+      }
+      return null
+    }
+    const observed = extractResult(reply)
+    if ((observed?.executionId && observed.executionId !== root.identity.executionId) ||
+        (observed?.custodyId && observed.custodyId !== root.custodyId)) {
+      throw new GoalEpochSharedAuthorityLossError('Native root no longer belongs to its managed execution or Session')
+    }
+    if (!observed?.executionId || !observed.custodyId || observed.helpersCoverage !== 'current_family_incarnation' ||
+        !Array.isArray(observed.helperMembers) || observed.helperGeneration === undefined) return null
+    return this.acceptManagedControl(root, 'read', reply)
+  }
+
+  private acceptManagedControl(managed: ManagedParticipantRecord, action: 'bind' | 'hold' | 'release' | 'read' | 'recover_helpers', reply: unknown): ManagedParticipantControl {
+    const result = extractResult(reply)
     if (result?.executionId !== managed.identity.executionId || typeof result.custodyId !== 'string' || result.custodyId === '' || typeof result.held !== 'boolean' ||
         !(result.unsupportedReason == null || typeof result.unsupportedReason === 'string') ||
         !(result.helperRetirementEligible === undefined || typeof result.helperRetirementEligible === 'boolean') ||

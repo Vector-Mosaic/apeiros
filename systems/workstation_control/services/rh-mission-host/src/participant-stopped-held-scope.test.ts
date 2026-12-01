@@ -97,6 +97,8 @@ test('a lost native thread retains its exclusive original process and transport 
   const run = () => verifyHeldRestartScope(f.before,f.after,f.scope,f.host,[f.execution,lost],f.families,f.binding,true,target)
   const proof = run()
   assert.equal((proof.unloaded_process as JsonObject).native_thread_id,'thread-lost')
+  const idle = () => verifyHeldRestartScope(f.before,f.after,f.scope,f.host,[f.execution,lost],f.families,f.binding,true,target,'absent')
+  assert.throws(idle,/unloaded_native_descendants_changed/)
   assert.deepEqual((proof.unloaded_process as JsonObject).transport,socket)
   assert.deepEqual(proof.participant_files,[{execution_id:'one',pid:104,start_ticks:2000,files:[f.file]}])
   assert.throws(()=>f.run(true),/unbound_native_process/)
@@ -108,4 +110,11 @@ test('a lost native thread retains its exclusive original process and transport 
   f.before.processes.push({...child,pid:107,ppid:106,start_ticks:2300})
   kernel.pids.push(107); kernel.members.push({...kernel.members[0]!,pid:107,start_ticks:2300}); f.after.original_identities_checked++
   assert.throws(run,/unloaded_native_descendants_changed/)
+  // Removing the two genuine child entries models a different, childless
+  // replacement process. Its own three Host endpoints must still be unique.
+  f.before.processes.splice(-2); kernel.pids.splice(-2); kernel.members.splice(-2); f.after.original_identities_checked-=2
+  assert.equal((idle().unloaded_process as JsonObject).companion,null)
+  assert.throws(run,/unloaded_native_descendants_changed/)
+  socket[0]!.host_fd=f.reader.native_control_stdio[0]!.host_fd
+  assert.throws(idle,/stdio_binding/)
 })

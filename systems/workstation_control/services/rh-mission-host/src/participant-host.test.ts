@@ -2653,6 +2653,83 @@ test('an organically reopened helper receives its private notice on its current 
   assert.deepEqual(h.calls.slice(priorActions), [], 'a notice cannot start, stop, hold or release research')
 })
 
+test('a nested helper can submit under its participant only after the current native family confirms the caller', async t => {
+  for (const scenario of ['confirmed', 'foreign execution', 'foreign root custody', 'changed parent', 'closed helper', 'held family', 'unavailable'] as const) {
+    await t.test(scenario, async t => {
+      const h = await harness()
+      t.after(h.cleanup)
+      await h.add('root', 'mission.role1', 'role1')
+      await h.host.initialize()
+      const host = h.host as unknown as { startExecution(execution: ParticipantExecutionRecord, recovery: boolean): Promise<void> }
+      await host.startExecution(h.store.snapshot().executions.root!, true)
+      const callback = h.callbacks.get('root')!
+      const boundary = h.host.boundaryForExecution('root')!
+      const { threadId: root, control } = h.live.get('root')!
+      assert.ok(control)
+      const parent = { threadId: 'helper-parent', parentThreadId: root, custodyId: 'session-parent' }
+      const child = { threadId: 'helper-nested', parentThreadId: parent.threadId, custodyId: 'session-nested' }
+      const context = { signal: new AbortController().signal, rootThreadId: root, callerThreadId: child.threadId,
+        parentThreadId: parent.threadId, depth: 2, internalHelper: true, turnId: 'nested-turn', status: 'active', grantId: null,
+        assignmentId: null, executionId: 'root', mode: 'goal' } as const satisfies GoalEpochOperationContext
+      const call = { threadId: child.threadId, turnId: context.turnId, callId: 'nested-filing', namespace: null, tool: 'rh_mission',
+        arguments: { operation: 'record_context', input: { summary: 'Retain the nested helper’s calculation.' } } } satisfies DynamicToolCall
+      const principal = { participantId: 'participant-root', executionId: 'root', nativeThreadId: root }
+      const submit = h.bridge.executeParticipantSemanticOperation.bind(h.bridge)
+      h.bridge.executeParticipantSemanticOperation = (...args) => {
+        assert.deepEqual(args[1], principal)
+        return submit(...args)
+      }
+      let reads = 0
+      boundary.readManagedHelperMembership = async (rootThreadId, signal) => {
+        assert.equal(rootThreadId, root)
+        assert.equal(signal.aborted, false)
+        reads++
+        if (scenario === 'unavailable' || (scenario === 'confirmed' && reads === 1)) return null
+        return { ...control, held: scenario === 'held family', executionId: scenario === 'foreign execution' ? 'other' : control.executionId,
+          custodyId: scenario === 'foreign root custody' ? 'other-root-custody' : control.custodyId,
+          helpersCoverage: 'current_family_incarnation', helperGeneration: 2,
+          helperMembers: [parent, { ...child, parentThreadId: scenario === 'changed parent' ? root : parent.threadId,
+            closed: scenario === 'closed helper' }] }
+      }
+      const prepare = callback.prepareManagedHelperTool!
+      const invoke = async () => (await prepare(call, context)) ?? callback.onDynamicToolCall(call, context)
+      assert.equal(h.host.lookupExecution('root')!.nativeHelpers?.[child.threadId], undefined)
+      if (scenario === 'confirmed') {
+        assert.equal((await invoke()).success, true)
+        assert.equal(reads, 2)
+        const retained = h.host.lookupExecution('root')!.nativeHelpers!
+        assert.equal(retained[parent.threadId]!.parentThreadId, root)
+        assert.equal(retained[child.threadId]!.parentThreadId, parent.threadId)
+        assert.equal(retained[child.threadId]!.nativeCustodyId, child.custodyId)
+        assert.equal(prepare(call, context), null, 'retained membership is immediately available')
+        assert.equal((await invoke()).success, true)
+        assert.equal(reads, 2)
+        assert.equal(h.semanticCalls, 1)
+        const operations = new ParticipantOperationCustody(path.join(h.directory, 'participant-operations'),
+          new ParticipantResultCustody(path.join(h.directory, 'participant-results')))
+        const operationId = createHash('sha256').update(['root', child.threadId, call.callId].join('\0')).digest('hex')
+        const original = await operations.read(operationId, principal)
+        assert.deepEqual((original.request as JsonObject).native_actor, { root_thread_id: root, parent_thread_id: parent.threadId,
+          thread_id: child.threadId, turn_id: context.turnId, call_id: call.callId })
+      } else if (scenario === 'unavailable' || scenario === 'closed helper' || scenario === 'held family') {
+        const outcome = await invoke()
+        assert.equal(outcome.success, false)
+        const refusal = JSON.parse(outcome.contentItems[0]!.text)
+        assert.equal(refusal.status, 'not_executed')
+        assert.equal(refusal.dispatch_state, 'not_started')
+        assert.equal(refusal.reason, { unavailable: 'helper_membership_unavailable', 'closed helper': 'helper_session_ended',
+          'held family': 'participant_held_before_dispatch' }[scenario])
+        assert.deepEqual([refusal.thread_id, refusal.turn_id, refusal.call_id], [child.threadId, context.turnId, call.callId])
+        if (scenario === 'unavailable') assert.equal(reads, 3)
+        assert.equal(h.semanticCalls, 0)
+      } else {
+        await assert.rejects(invoke, /execution|custody|parent|family/i)
+        assert.equal(h.semanticCalls, 0)
+      }
+    })
+  }
+})
+
 test('a surviving internal helper gets its own Host gate refusal and exact original read', async t => {
   const h = await harness(async () => { throw new ParticipantAdmissionDeniedError('participant_execution_paused', 'operator-pause') })
   t.after(h.cleanup)

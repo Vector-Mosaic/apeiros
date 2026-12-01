@@ -8,7 +8,9 @@ import { isCollectionSettled, participantRequestBindingMetadata, type Participan
 import { verifyUnloadedNativeProcess } from './participant-stopped-held-scope.js'
 
 export type UnloadedFamilySelector = {execution_id:string; native_thread_id:string; custody_id:string; native_pid:number;
-  start_ticks:number; native_evidence:{path:string;sha256:string}}
+  start_ticks:number; native_evidence:{path:string;sha256:string};
+  failed_scheduler?:{origin:{path:string;sha256:string}; process_exit:{path:string;sha256:string}; directions_before:{path:string;sha256:string};
+    directions_after:{path:string;sha256:string}}}
 type Binding = {mission_id:string; release_sha:string; workspace_root:string; runtime_dir:string; original_pause:{operation_id:string};
   contained_pending_outputs?:{status:{sha256:string}}}
 const digest = (raw: Buffer|string) => createHash('sha256').update(raw).digest('hex')
@@ -167,7 +169,7 @@ function projectLine(line:Buffer,start:number,member:JsonObject,epoch:number,met
 }
 
 /** Re-read the frozen original prefix. The native unarchive owner may move this same inode back to sessions. */
-async function checkRollout(member:JsonObject, binding:Binding, epoch:number) {
+export async function verifyUnloadedRollout(member:JsonObject, binding:Binding, epoch:number) {
   const original=obj(member.rollout), name=path.basename(text(original.path)), id=text(member.thread_id)
   const date=/^rollout-(\d{4})-(\d\d)-(\d\d)T/.exec(name)
   check(date && name.endsWith('-'+id+'.jsonl'),'rollout_name')
@@ -254,7 +256,7 @@ export async function unloadedNativeFamily(execution:ParticipantExecutionRecord,
       && Array.isArray(member.current_turns) && member.current_turns.length>0)),'unreported_helper')
   }
   for(const [id,parent] of spawned)check(byId.get(id)?.parent_thread_id===parent,'spawned_helper_missing')
-  if(readOriginals)await Promise.all([verifyRefusalOriginals(facts),...members.map(m=>checkRollout(m,binding,start))])
+  if(readOriginals)await Promise.all([verifyRefusalOriginals(facts),...members.map(m=>verifyUnloadedRollout(m,binding,start))])
   return {closed:closure(selector.native_thread_id,selector.custody_id),helpers:helpers.sort((a,b)=>a.nativeThreadId.localeCompare(b.nativeThreadId)),
     proof:{basis:'native_family_unloaded_before_verified_service_exit',process,physical_closure:physical,evidence_sha256:selector.native_evidence.sha256,
       original_commands:learned,unacknowledged_terminal_helpers:members.filter(m=>m.custody_id===null).map(m=>m.thread_id).sort()}}

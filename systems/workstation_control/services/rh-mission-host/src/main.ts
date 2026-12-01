@@ -615,6 +615,7 @@ export async function runMissionHostProcess(
           trustedMcpServerIds: config.trustedMcpServerIds, trustedAppIds: config.trustedAppIds,
           dynamicToolHandler: callbacks.onDynamicToolCall,
           onManagedToolParkedBeforeDispatch: callbacks.onManagedToolParkedBeforeDispatch,
+          prepareManagedHelperTool: callbacks.prepareManagedHelperTool,
           preflightDynamicToolCall: callbacks.preflightDynamicToolCall,
           isIndependentDynamicToolRead: callbacks.isIndependentDynamicToolRead,
           onGoalEpochDiagnostic: callbacks.onGoalEpochDiagnostic,

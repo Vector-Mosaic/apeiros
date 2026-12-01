@@ -7,7 +7,7 @@ import { missionPermissionProfileId, RELEASE_CODEX_CLI_RELATIVE_PATH } from './c
 import { ParticipantCommunications, participantDigest, type ParticipantCommunicationOwners } from './participant-communications.js'
 import { readStoppedParticipantControl, type ParticipantControlBinding } from './participant-control.js'
 import { ParticipantDirectionCustody } from './participant-directions.js'
-import { checkFailedScheduler } from './participant-stopped-directions.js'
+import { checkFailedScheduler, checkFailedHelperDirections } from './participant-stopped-directions.js'
 import { ParticipantCalculations, isPriorTerminalMaterialUnavailable, verifyRetainedCompletedCalculation, type CalculationRecord, type CalculationDisposition } from './participant-calculations.js'
 import { verifyPriorRetiredCalculation } from './participant-calculation-retirement.js'
 import { heldFamilyAtReboot, verifyRebootWitness, verifyCurrentReboot } from './participant-stopped-reboot.js'
@@ -26,6 +26,7 @@ import { verifyInterruptedOutputOriginal } from './participant-stopped-interrupt
 import { heldRestartFamily } from './participant-stopped-held.js'
 import { verifyHeldRestartScope, verifyHeldRestartFiles } from './participant-stopped-held-scope.js'
 import { unloadedNativeFamily, type UnloadedFamilySelector } from './participant-stopped-unloaded.js'
+import { failedHelperFamily, readOriginalExitRow } from './participant-stopped-helper-failure.js'
 import { verifyHistoricalCalculation } from './participant-stopped-historical-calculation.js'
 import { readLostCalculationProof, verifyUnlaunchedCalculation } from './participant-stopped-calculation.js'
 import { participantInstructionSourceRoot, rebindParticipantInstructions } from './participant-instructions.js'
@@ -118,7 +119,14 @@ function parseRequest(value: unknown): StoppedParticipantRecoveryRequest {
     const refs = obj(request.contained_pending_outputs)
     if (refs.unloaded !== undefined) {
       const u = obj(refs.unloaded)
-      if (!same(Object.keys(u).sort(),['custody_id','execution_id','native_evidence','native_pid','native_thread_id','start_ticks'])
+      const required = ['custody_id','execution_id','native_evidence','native_pid','native_thread_id','start_ticks']
+      if (u.failed_scheduler !== undefined) {
+        required.push('failed_scheduler')
+        const failure = obj(u.failed_scheduler)
+        if (!same(Object.keys(failure).sort(), ['directions_after','directions_before','origin','process_exit'])) throw new Error('stopped_recovery_failed_helper_selector_invalid')
+        for (const ref of Object.values(failure)) evidenceRef(ref)
+      }
+      if (!same(Object.keys(u).sort(),required.sort())
         || str(u.execution_id) !== request.anchor_execution_id || !str(u.native_thread_id) || !str(u.custody_id)
         || !Number.isSafeInteger(u.native_pid) || Number(u.native_pid) < 2 || !Number.isSafeInteger(u.start_ticks) || Number(u.start_ticks) < 1) {
         throw new Error('stopped_recovery_unloaded_selector_invalid')
@@ -1192,30 +1200,40 @@ async function heldServiceEffects(context: Context, baselines: ParticipantExecut
   const control = await readStoppedParticipantControl(path.join(request.runtime_dir,'participant-control'),expected,request.original_pause.operation_id)
   const reported = list(participants.executions).map(v=>obj(v)), heldPauses = list(obj(observed.state).pauses)
   const originalReason = control.operation.request.input.reason
+  const unloaded = request.contained_pending_outputs?.unloaded
+  const scheduler = unloaded?.failed_scheduler
   const acceptedReason = originalReason === 'operator' || (originalReason === 'maintenance' && Boolean(request.contained_pending_outputs?.unavailable_calculations))
   if (!same(observed.binding,expected) || participants.restriction_active !== true || obj(host.recovery).status !== 'ready'
       || !same(reported.map(row=>str(row.executionId)).sort(),baselines.map(e=>e.executionId).sort())
       || !acceptedReason || !heldPauses.some(v=>obj(v).operation_id === request.original_pause.operation_id && obj(v).reason === originalReason)
       || !heldPauses.every(value=>control.state.pauses.some(p=>same(p,value)))
-      || stopped.state.materialCustodyFailures.length || list(participants.pending_direction_operations).length
-      || (await owned.directions.readStoppedPendingIds()).length) throw new Error('stopped_recovery_interrupted_host_custody_changed')
+      || stopped.state.materialCustodyFailures.length || (!scheduler && (list(participants.pending_direction_operations).length
+      || (await owned.directions.readStoppedPendingIds()).length))) throw new Error('stopped_recovery_interrupted_host_custody_changed')
   const physical = verifyStoppedCommandScope(before,after,scope)
   await requireCurrentStoppedCommandScope(scope)
   const openFiles = list(before.processes).flatMap(value=>list(obj(value).canonical_fds).map(file=>str(obj(file).path)))
   const plans: Plan[] = [], currentFamilies = new Map<string,string[]>()
   const verifiedShutdowns = new Set<string>()
-  const unloaded = request.contained_pending_outputs?.unloaded
+  const directionNoncommits = scheduler ? await checkFailedHelperDirections({
+    missionId:request.mission_id, release:request.release_sha, pauseId:request.original_pause.operation_id,
+    operationId:request.operation_id, receiptDigest:scheduler.directions_after.sha256, host, pauses:heldPauses,
+    before, after, writerClosedAt:physical.observed_at, original:await evidence(scheduler.directions_before), final:await evidence(scheduler.directions_after),
+    directions:owned.directions, operations:owned.operations,
+  }) : []
   for (const execution of baselines) {
     if (unloaded?.execution_id === execution.executionId) {
       const row = reported.find(r=>r.executionId === execution.executionId)!
       const bytes = await evidenceBytes(unloaded.native_evidence), failure = obj(obj(obj(control.operation.result).participants).failure)
-      const family = await unloadedNativeFamily(execution,row,request,unloaded,before,physical,bytes,failure,true)
+      const dispatch = scheduler ? await readFailedHelperSources(scheduler,request.runtime_dir) : undefined
+      const family = dispatch ? await failedHelperFamily(execution,row,request,unloaded,before,physical,bytes,failure,dispatch,owned.operations,true)
+        : await unloadedNativeFamily(execution,row,request,unloaded,before,physical,bytes,failure,true)
       const records = await ParticipantCalculations.listStoppedForExecution(path.join(request.runtime_dir,'participant-calculations'),
         request.mission_id,execution.executionId)
       if (records.length) throw new Error('stopped_recovery_unloaded_calculations_present')
       plans.push({execution,closed:family.closed,helperClosures:family.helpers,inputs:[],collections:[],originals:[{
         kind:'held_family_after_pending_outputs',closed:family.closed,helpers:family.helpers,proof:family.proof,
         held_status_execution:row,unloaded_original:bytes.toString('base64'),failure,calculations:[],before,after,scope,
+        ...(dispatch ? {failed_helper_sources:dispatch} : {}),
       }]})
       continue
     }
@@ -1255,13 +1273,22 @@ async function heldServiceEffects(context: Context, baselines: ParticipantExecut
   if (!allCurrent.has(request.anchor_execution_id)
       || [...(request.contained_pending_outputs?.cells ?? []),...(request.contained_pending_outputs?.unavailable_calculations ?? [])]
         .some(c=>!currentFamilies.has(c.execution_id))) throw new Error('stopped_recovery_interrupted_anchor_missing')
-  const inventory = verifyHeldRestartScope(before,after,scope,host,baselines,currentFamilies,request,true,unloaded)
+  const inventory = verifyHeldRestartScope(before,after,scope,host,baselines,currentFamilies,request,true,unloaded,scheduler ? 'absent' : 'code_mode')
   await verifyHeldRestartFiles(inventory)
   const presentations = await owned.communications.readStoppedPreparationsFor(allCurrent)
   if (presentations.some(row=>row.attempt.outcome.state === 'uncertain' && !row.attempt.reconciliation)) {
     throw new Error('stopped_recovery_interrupted_presentation_uncertain')
   }
-  return {plans,heldRebind:null,directionNoncommits:[]}
+  return {plans,heldRebind:null,directionNoncommits}
+}
+
+async function readFailedHelperSources(selected: NonNullable<UnloadedFamilySelector['failed_scheduler']>, runtimeDir:string) {
+  const [origin,exit] = await Promise.all([evidenceBytes(selected.origin),evidenceBytes(selected.process_exit)])
+  const facts = obj(JSON.parse(origin.toString('utf8'))), incarnation = str(facts.incarnation)
+  if (!/^[0-9a-f-]{36}$/.test(incarnation)) throw new Error('stopped_recovery_failed_helper_incarnation_invalid')
+  const [events,exitRow] = await Promise.all([evidenceBytes(facts.event_row_witness),
+    readOriginalExitRow(obj(JSON.parse(exit.toString('utf8'))),path.join(runtimeDir,'observations',incarnation))])
+  return {origin:origin.toString('base64'),exit:exit.toString('base64'),events:events.toString('base64'),exit_row:exitRow}
 }
 
 async function replayHeldServiceSource(request: StoppedParticipantRecoveryRequest, baseline: ParticipantExecutionRecord,
@@ -1274,7 +1301,9 @@ async function replayHeldServiceSource(request: StoppedParticipantRecoveryReques
     const physical = verifyStoppedCommandScope(before,after,scope)
     const encoded = str(source.unloaded_original), bytes = Buffer.from(encoded,'base64')
     if (bytes.toString('base64') !== encoded || hash(bytes) !== unloaded.native_evidence.sha256) throw new Error('stopped_recovery_unloaded_evidence_changed')
-    const family = await unloadedNativeFamily(baseline,row,request,unloaded,before,physical,bytes,obj(source.failure),false)
+    const family = unloaded.failed_scheduler
+      ? await failedHelperFamily(baseline,row,request,unloaded,before,physical,bytes,obj(source.failure),obj(source.failed_helper_sources),operations,false)
+      : await unloadedNativeFamily(baseline,row,request,unloaded,before,physical,bytes,obj(source.failure),false)
     if (!same(family.closed,source.closed) || !same(family.proof,source.proof) || !same(family.helpers,source.helpers)
         || !same(family.helpers,receipt.helper_closures) || !same(source.calculations,[]) || !same(receipt.interrupted_collection_keys ?? [],[])
         || family.helpers.some(h=>!same(execution.nativeHelpers?.[h.nativeThreadId]?.closedNativeCustodies[h.custodyId],h))) {
@@ -1887,7 +1916,7 @@ export async function readStoppedParticipantRecovery(value: unknown): Promise<Js
   }
   if (request.held_rebind || familyRecovery(request)) {
     const { heldRebind, directionNoncommits } = await validateEffects(context)
-    if (request.closed_retired_preflights?.failed_scheduler) {
+    if (request.closed_retired_preflights?.failed_scheduler || request.contained_pending_outputs?.unloaded?.failed_scheduler) {
       if (!same(receipt.uncommitted_direction_ids, directionNoncommits.map(original => original.operationId).sort())
           || (await owned.directions.readStoppedPendingIds()).length) throw new Error('stopped_recovery_original_direction_unsettled')
       for (const original of directionNoncommits) {

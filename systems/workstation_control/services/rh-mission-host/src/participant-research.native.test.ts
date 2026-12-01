@@ -281,6 +281,7 @@ test('current participant delivers exact original page through native and code m
         onGoalEpochDiagnostic: callbacks.onGoalEpochDiagnostic,
         onExecutionObservation: event => { if (event.source_method === 'core/native_process/close') nativeClosed++; return callbacks.onExecutionObservation(event) },
         onNativeMaterialObserved: callbacks.onNativeMaterialObserved, onGoalTermination: callbacks.onGoalTermination,
+        prepareManagedHelperTool: callbacks.prepareManagedHelperTool,
         onMissionFence: callbacks.onMissionFence, onManagedParticipantIdentityMaterialized: callbacks.onManagedParticipantIdentityMaterialized,
         onManagedParticipantBeforeRelease: callbacks.onManagedParticipantBeforeRelease,
         mayReleaseManagedParticipant: callbacks.mayReleaseManagedParticipant,
