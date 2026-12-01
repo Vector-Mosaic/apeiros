@@ -2712,9 +2712,14 @@ export class ParticipantMissionHost {
 
   private async recordNativeCompletion(execution: ParticipantExecutionRecord, actual: ManagedParticipantState): Promise<boolean> {
     if (!drainedNativeCompletion(execution, actual)) return false
+    const terminal = operationalNativeReadback(actual)
     if (execution.phase !== 'completed') {
-      await this.updateExecution(execution.executionId, { phase: 'completed', lastNativeState: operationalNativeReadback(actual) })
+      await this.updateExecution(execution.executionId, { phase: 'completed', lastNativeState: terminal })
       await this.reportExecution(execution, 'stopped')
+    } else if (!execution.lastNativeState || !isDeepStrictEqual(withoutNativeReadTime(execution.lastNativeState), withoutNativeReadTime(terminal))) {
+      // A held terminal family may have physically parked since the first observation.
+      await this.updateExecution(execution.executionId, { lastNativeState: terminal }, current => current.phase === 'completed'
+        && current.nativeThreadId === actual.threadId && current.nativeCustodyId === actual.control?.custodyId)
     }
     // Native completion closes this execution's cognitive work. It neither
     // completes an assignment nor establishes an RH claim in the shared owner.
@@ -2861,7 +2866,11 @@ export class ParticipantMissionHost {
     let site = 'start_parking'
     try {
       const threadId = text(execution.nativeThreadId, 'park identity')
-      await this.updateExecution(execution.executionId, { phase: 'suspending' })
+      // Recheck independent owners even for finished work. Starting the check
+      // cannot overturn a completion that another pause or cold start may read.
+      if (execution.phase !== 'completed') {
+        await this.updateExecution(execution.executionId, { phase: 'suspending' }, current => current.phase !== 'completed')
+      }
       site = 'hold_native'
       await boundary.holdManagedParticipant(threadId)
       site = 'reconcile_input'

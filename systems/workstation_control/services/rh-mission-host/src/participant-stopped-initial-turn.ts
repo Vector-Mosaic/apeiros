@@ -25,7 +25,41 @@ function lineObjects(bytes:Buffer):string[] {
   return contents.slice(0,-1).split('\n')
 }
 
-function source(e:ParticipantExecutionRecord, before:JsonObject, b:Binding, w:JsonObject) {
+export type InitialTurnCut = {row:JsonObject; pauseId:string; operatorStopId:string; alternatePauseId?:string; readThrough:string}
+
+/** Retain the native receipt named by the frozen Host status. Re-reading a held
+ * worker may update both observation clocks while the same admission hold remains. */
+export function checkInitialTurnCut(e:ParticipantExecutionRecord,before:JsonObject,cut?:InitialTurnCut):JsonObject {
+  const current=obj(e.lastNativeState), captured=cut?obj(cut.row.lastNativeState):current
+  const native=obj(captured.participant ?? captured), control=obj(native.control)
+  const originally=date(native.observedAt), kernel=date(before.observed_at)
+  need(native.executionId===e.executionId && native.threadId===e.nativeThreadId && control.executionId===e.executionId
+    && control.custodyId===e.nativeCustodyId && control.held===true && native.activeTurnId===null && native.latestTurn===null
+    && originally<=kernel,'held_native')
+  if (!cut) return native
+  const readThrough=date(cut.readThrough), currentNative=obj(current.participant)
+  const latest=date(currentNative.observedAt), acceptedPause=captured.pause_operation_id
+  need(cut.row.executionId===e.executionId && cut.row.nativeThreadId===e.nativeThreadId && cut.row.nativeCustodyId===e.nativeCustodyId
+    && captured.state==='parked' && captured.participant===native && acceptedPause===str(cut.pauseId)
+    && str(cut.operatorStopId) && (current.pause_operation_id===acceptedPause || current.pause_operation_id===cut.operatorStopId ||
+      (cut.operatorStopId===acceptedPause && cut.alternatePauseId!==undefined && current.pause_operation_id===cut.alternatePauseId))
+    && originally<=latest && kernel<=readThrough && latest<=readThrough,'held_cut')
+  const snapshot=(record:JsonObject)=>{
+    const copy=structuredClone(record)
+    delete obj(copy.participant).observedAt
+    delete obj(copy.calculations).observed_at
+    delete copy.pause_operation_id
+    return copy
+  }
+  const oldPoll=obj(captured.calculations).observed_at, newPoll=obj(current.calculations).observed_at
+  if (oldPoll!==undefined || newPoll!==undefined) {
+    need(date(oldPoll)<=kernel && date(newPoll)<=readThrough && date(oldPoll)<=date(newPoll),'calculation_time')
+  }
+  need(same(snapshot(captured),snapshot(current)),'held_state_changed')
+  return native
+}
+
+function source(e:ParticipantExecutionRecord, before:JsonObject, b:Binding, w:JsonObject,cut?:InitialTurnCut) {
   const thread=str(e.nativeThreadId), original=obj(w.rollout), physical=obj(before.physical_host), unit=obj(before.unit)
   need(w.schema==='rh_unsubmitted_initial_turn_witness.v1' && e.executionId===w.execution_id && thread===w.native_thread_id
     && e.nativeCustodyId===w.custody_id && str(e.nativeCustodyId) && e.request.executionId===e.executionId && e.request.mode==='turn'
@@ -40,10 +74,7 @@ function source(e:ParticipantExecutionRecord, before:JsonObject, b:Binding, w:Js
     && proc.permission_profile_id===missionPermissionProfileId(b.mission_id,b.release_sha) && num(proc.start_ticks)>0 && num(proc.pid)>1
     && num(proc.start_unix_ms)>0 && num(fd.device)===original.device && num(fd.inode)>0 && fd.inode===original.inode
     && num(fd.bytes)>0 && fd.bytes===original.bytes && num(fd.fd)>=0,'native_owner')
-  const native=obj(obj(e.lastNativeState).participant ?? e.lastNativeState), control=obj(native.control)
-  need(native.executionId===e.executionId && native.threadId===thread && control.executionId===e.executionId
-    && control.custodyId===e.nativeCustodyId && control.held===true && native.activeTurnId===null && native.latestTurn===null
-    && date(native.observedAt)<=date(before.observed_at),'held_native')
+  const native=checkInitialTurnCut(e,before,cut)
   return {execution:e.executionId,thread,custody:e.nativeCustodyId,workspace:e.workspaceRoot,mode:e.request.mode,
     profile:str(proc.permission_profile_id),pid:num(proc.pid),start_ticks:num(proc.start_ticks),start_ms:num(proc.start_unix_ms),
     fd:num(fd.fd),rollout:original,host:str(physical.nodename),boot:str(physical.boot_id),invocation:str(unit.InvocationID),
@@ -188,8 +219,8 @@ function cutRefs(w:JsonObject):JsonObject[] {
   return cuts.map(c=>({manifest:obj(c.manifest),segments_dir:str(c.segments_dir),first_segment_sequence:num(c.first_segment_sequence)}))
 }
 
-export async function verifyInitialTurnWitness(e:ParticipantExecutionRecord,before:JsonObject,b:Binding,w:JsonObject,readEvidence:Reader) {
-  const s=source(e,before,b,w), records=await readBootstrap(s), cuts:JsonObject[]=[], events:JsonObject[]=[]
+export async function verifyInitialTurnWitness(e:ParticipantExecutionRecord,before:JsonObject,b:Binding,w:JsonObject,readEvidence:Reader,cut?:InitialTurnCut) {
+  const s=source(e,before,b,w,cut), records=await readBootstrap(s), cuts:JsonObject[]=[], events:JsonObject[]=[]
   let last=0, lastHash='', incarnation=''
   for (const c of cutRefs(w)) {
     const ref=obj(c.manifest), bytes=await readEvidence(ref)
@@ -233,11 +264,11 @@ export async function verifyInitialTurnWitness(e:ParticipantExecutionRecord,befo
   }
   return replayInitialTurnWitness(e,before,b,w,{schema:'rh_verified_initial_turn.v1',source:s,cuts,records,events,
     witness_sha256:participantDigest(w),epoch_count:events.length,epoch_sha256:participantDigest(events),
-    native_projection_sha256:participantDigest(records),cursor_count:last-num(cuts[0]!.from)+1})
+    native_projection_sha256:participantDigest(records),cursor_count:last-num(cuts[0]!.from)+1},cut)
 }
 
-export function replayInitialTurnWitness(e:ParticipantExecutionRecord,before:JsonObject,b:Binding,w:JsonObject,proof:JsonObject) {
-  const s=source(e,before,b,w), refs=cutRefs(w), cuts=rows(proof.cuts), records=rows(proof.records), events=rows(proof.events)
+export function replayInitialTurnWitness(e:ParticipantExecutionRecord,before:JsonObject,b:Binding,w:JsonObject,proof:JsonObject,cut?:InitialTurnCut) {
+  const s=source(e,before,b,w,cut), refs=cutRefs(w), cuts=rows(proof.cuts), records=rows(proof.records), events=rows(proof.events)
   need(proof.schema==='rh_verified_initial_turn.v1' && proof.witness_sha256===participantDigest(w)
     && same(proof.source,s) && cuts.length===refs.length && cuts.length>0 && events.length>0
     && proof.epoch_count===events.length && proof.epoch_sha256===participantDigest(events)

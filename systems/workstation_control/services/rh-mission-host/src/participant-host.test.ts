@@ -1589,6 +1589,37 @@ test('a held restart recovers legacy terminal work once and resumes only continu
   await h.host.initialize()
   for (const id of ['goal', 'turn', 'continuing']) await reconcile(h.host, id)
   assert.equal((await h.host.pause('operator_stop', 'first-pause')).status, 'stopped')
+  const parked = h.store.snapshot().executions
+  const atNativePark = new Set<string>()
+  let release!: () => void
+  const wait = new Promise<void>(resolve => { release = resolve })
+  for (const id of ['goal', 'turn', 'continuing']) {
+    const boundary = h.host.boundaryForExecution(id)!
+    const park = boundary.parkManagedParticipant.bind(boundary)
+    boundary.parkManagedParticipant = async (...args) => {
+      atNativePark.add(id)
+      await wait
+      return park(...args)
+    }
+    const actual = h.live.get(id)!
+    h.live.set(id, { ...actual, observedAt: new Date(Date.parse(actual.observedAt) + 1000).toISOString() })
+  }
+  const shutdown = h.host.pause('operator_stop', 'service-shutdown')
+  try {
+    await h.waitFor(() => atNativePark.size === 3)
+    // A process cutoff here must retain each completed peer's actual disposition.
+    const disk = await new ParticipantStateStore(h.store.filename, 'mission').load()
+    for (const id of ['goal', 'turn']) {
+      assert.equal(disk.executions[id]!.phase, 'completed')
+      assert.equal(parked[id]!.lastNativeState!.lifecycle, 'suspended')
+      assert.deepEqual(disk.executions[id]!.lastNativeState, parked[id]!.lastNativeState)
+    }
+    assert.equal(disk.executions.continuing!.phase, 'suspending')
+  } finally {
+    release()
+    assert.equal((await shutdown).status, 'stopped')
+  }
+  for (const id of ['goal', 'turn']) assert.deepEqual(h.host.lookupExecution(id)!.lastNativeState, parked[id]!.lastNativeState)
   await h.host.close()
   for (const id of ['goal', 'turn']) {
     const execution = h.host.lookupExecution(id)!

@@ -927,7 +927,7 @@ export class ParticipantStateStore {
 
   /** Records external closure separately from a successful ordinary boundary.stop. */
   async reconcileStoppedNativeCustody(input: { executionId: string; nativeThreadId: string; custodyId: string;
-    closed: ParticipantClosedNativeCustody; recovery: ParticipantRecoveryReference; unstartedTurn?: boolean;
+    closed: ParticipantClosedNativeCustody; recovery: ParticipantRecoveryReference; unstartedTurn?: boolean; restoreCompleted?:boolean;
     helperClosures?: ParticipantClosedNativeCustody[] }): Promise<void> {
     input = structuredClone(input)
     const closed = structuredClone(input.closed)
@@ -946,6 +946,7 @@ export class ParticipantStateStore {
         && isDeepStrictEqual(current.closedNativeCustodies[input.custodyId], closed)
         && helpers.every(helper => isDeepStrictEqual(current.nativeHelpers?.[helper.nativeThreadId]?.closedNativeCustodies[helper.custodyId], helper))
         && (!input.unstartedTurn || isDeepStrictEqual(current.unstartedTurnFailure, input.recovery))
+        && (!input.restoreCompleted || current.phase==='completed')
         && isDeepStrictEqual(current.closedNativeCustodyRecovery?.[input.custodyId], provenance)) return
     await this.update(state => {
       const execution = state.executions[input.executionId]
@@ -968,6 +969,10 @@ export class ParticipantStateStore {
         if (byThread.size) throw new Error('Stopped native helper has no current original')
       }
       execution.closedNativeCustodyRecovery = { ...execution.closedNativeCustodyRecovery, [input.custodyId]: provenance }
+      if (input.restoreCompleted) {
+        if (input.unstartedTurn || execution.phase!=='suspending') throw new Error('Stopped terminal execution phase changed')
+        execution.phase='completed'
+      }
       if (input.unstartedTurn) {
         if (execution.phase !== 'suspending' || execution.role === 'role1' || execution.request.mode !== 'turn'
             || !execution.assignmentId || closed.finalCommandSequence !== 0 || closed.commands.length !== 0) {

@@ -10,7 +10,7 @@ import type { JsonObject } from './mission-bridge.js'
 import { participantCanonical } from './participant-communications.js'
 import type { ParticipantExecutionRecord } from './participant-state.js'
 import { makeInitialTurnFixture } from './participant-stopped-initial-turn.fixture.js'
-import { verifyInitialTurnWitness, replayInitialTurnWitness } from './participant-stopped-initial-turn.js'
+import { checkInitialTurnCut, verifyInitialTurnWitness, replayInitialTurnWitness, type InitialTurnCut } from './participant-stopped-initial-turn.js'
 
 const hash=(b:Buffer|string)=>createHash('sha256').update(b).digest('hex')
 const encode=(r:JsonObject[])=>Buffer.from(r.map(x=>JSON.stringify(x)+'\n').join(''))
@@ -69,6 +69,44 @@ test('receipt replay preserves the witness after sorted-key JSON persistence', a
   const observations=persisted.proof.events as JsonObject[]
   observations[0]!.received_at=new Date(0).toISOString()
   assert.throws(()=>replayInitialTurnWitness(f.execution,f.before,f.binding,persisted.witness,persisted.proof),/replay_binding/)
+})
+
+test('a subsequent held read preserves the bound original observation and its acknowledged bootstrap', async t=>{
+  const f=await fixture(t), original=structuredClone(f.execution.lastNativeState!)
+  const observedAt=String((original.participant as JsonObject).observedAt), originalMs=Date.parse(observedAt)
+  Object.assign(original,{state:'parked',pause_operation_id:'maintenance',
+    calculations:{status:'ready',observed_at:observedAt,calculations:[]}})
+  const row={executionId:f.execution.executionId,nativeThreadId:f.execution.nativeThreadId,nativeCustodyId:f.execution.nativeCustodyId,
+    lastNativeState:original}
+  const current=structuredClone(original), native=current.participant as JsonObject, control=native.control as JsonObject
+  const later=new Date(originalMs+4000).toISOString()
+  current.pause_operation_id='shutdown'
+  native.observedAt=later
+  ;(current.calculations as JsonObject).observed_at=later
+  f.execution.lastNativeState=current
+  f.before.observed_at=new Date(originalMs+1000).toISOString()
+  const cut:InitialTurnCut={row,pauseId:'maintenance',operatorStopId:'maintenance',alternatePauseId:'shutdown',readThrough:later}
+  const verify=(c=cut)=>verifyInitialTurnWitness(f.execution,f.before,f.binding,f.witness,
+    ref=>fs.readFile(String((ref as JsonObject).path)),c)
+  const result=await verify()
+  assert.equal((result.proof.source as JsonObject).held_at,observedAt)
+  assert.deepEqual(replayInitialTurnWitness(f.execution,f.before,f.binding,f.witness,result.proof,cut),result)
+  await assert.rejects(verify({...cut,readThrough:f.before.observed_at}),/held_cut/)
+  await assert.rejects(verify({...cut,alternatePauseId:'unrelated'}),/held_cut/)
+  control.activeInference=1
+  await assert.rejects(verify(),/held_state_changed/)
+  delete control.activeInference
+  const unmatched=structuredClone(cut)
+  const unmatchedSnapshot=(unmatched.row.lastNativeState as JsonObject).participant as JsonObject
+  unmatchedSnapshot.observedAt=new Date(originalMs-1).toISOString()
+  await assert.rejects(verify(unmatched),/epoch_incomplete/)
+
+  const digest=managedInitialTurnDigest(f.execution.request.initialInput!)
+  ;(original.participant as JsonObject).unsubmittedInitialTurnSha256=digest
+  native.unsubmittedInitialTurnSha256=digest
+  assert.equal(checkInitialTurnCut(f.execution,f.before,cut).unsubmittedInitialTurnSha256,digest)
+  delete native.unsubmittedInitialTurnSha256
+  assert.throws(()=>checkInitialTurnCut(f.execution,f.before,cut),/held_state_changed/)
 })
 
 test('gaps, attempted first turns, missing injection and a different thread prevent bootstrap recovery', async t=>{

@@ -366,12 +366,12 @@ function checkPendingFamilyOutputs(execution:ParticipantExecutionRecord,row:Json
  * Their original output and effects remain independently owned by the collection verifier. */
 export function stoppedPendingOutputFamily(execution: ParticipantExecutionRecord, row: JsonObject, before: JsonObject, after: JsonObject,
   pauseId: string, physicalClosure: JsonObject, operatorStopId: string, outputs: StoppedOutputHelper[], unavailableCalculations: string[] = [],
-  alternatePauseId?: string, refusals: FailedCommandFamily[] = [], unsubmittedInitialTurnSha256?:string) {
+  alternatePauseId?: string, refusals: FailedCommandFamily[] = [], unsubmittedInitialTurnSha256?:string,verifiedPrior=false) {
   requireFact(physicalClosure.basis === 'verified_service_cgroup_closure' && time(physicalClosure.observed_at) >= time(after.observed_at)
     && /^[a-f0-9]{64}$/.test(text(physicalClosure.evidence_sha256)) && text(operatorStopId), 'output_physical_scope_missing')
   checkPendingFamilyOutputs(execution,row,outputs)
   return stoppedFamily(execution,row,before,after,pauseId,true,false,undefined,undefined,true,
-    {physicalClosure,outputs,operatorStopId,quotaOutput:true,unavailableCalculations,alternatePauseId,refusals,unsubmittedInitialTurnSha256})
+    {physicalClosure,outputs,operatorStopId,quotaOutput:true,unavailableCalculations,alternatePauseId,refusals,unsubmittedInitialTurnSha256,verifiedPrior})
 }
 
 /** The canonical startup owner authenticates the original failed terminal separately.
@@ -388,14 +388,16 @@ export function stoppedStartupFamily(execution: ParticipantExecutionRecord, row:
 
 /** A shutdown pass first marks the index as suspending. Until it records another
  * native observation, the exact completed snapshot still belongs to the held family. */
-export function retainedCompletedFamily(execution: ParticipantExecutionRecord, row: JsonObject): boolean {
+export function retainedCompletedFamily(execution: ParticipantExecutionRecord, row: JsonObject,verifiedPrior=false): boolean {
   const held = object(row.lastNativeState)
   return row.phase === 'completed' && held.participant === undefined && held.calculations === undefined
-    && (execution.phase === 'completed' || (execution.phase === 'suspending' && same(held,execution.lastNativeState)))
+    && (execution.phase === 'completed' || (execution.phase === 'suspending' && (same(held,execution.lastNativeState) ||
+      (verifiedPrior && Array.isArray(held.internalHelpers) && !!execution.lastNativeState && Array.isArray(execution.lastNativeState.internalHelpers)
+        && same(withoutObservationTimes(held),withoutObservationTimes(execution.lastNativeState))))))
 }
 
 type ServiceStop = {physicalClosure?:JsonObject; outputs?:StoppedOutputHelper[]; operatorStopId?:string; startupClosure?:boolean;
-  quotaOutput?:boolean; unavailableCalculations?:string[]; alternatePauseId?:string; refusals?:FailedCommandFamily[]; unsubmittedInitialTurnSha256?:string}
+  quotaOutput?:boolean; unavailableCalculations?:string[]; alternatePauseId?:string; refusals?:FailedCommandFamily[]; unsubmittedInitialTurnSha256?:string; verifiedPrior?:boolean}
 
 function stoppedFamily(execution: ParticipantExecutionRecord, row: JsonObject, before: JsonObject, after: JsonObject,
   pauseId: string, roleGeneral: boolean, failedScheduler: boolean, failed?: FailedCommandFamily,
@@ -406,10 +408,10 @@ function stoppedFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
 }
 
 export function inspectMaintenanceFamily(execution: ParticipantExecutionRecord, row: JsonObject, before: JsonObject, pauseId: string,
-  operatorStopId: string, pendingCalculations: string[], refusals: FailedCommandFamily[], alternatePauseId?: string, liveReadAt?: string, unsubmittedInitialTurnSha256?:string) {
+  operatorStopId: string, pendingCalculations: string[], refusals: FailedCommandFamily[], alternatePauseId?: string, liveReadAt?: string, unsubmittedInitialTurnSha256?:string,verifiedPrior=false) {
   checkPendingFamilyOutputs(execution,row,[])
   return inspectFamily(execution,row,before,undefined,pauseId,true,false,undefined,undefined,true,
-    {outputs:[],operatorStopId,quotaOutput:true,unavailableCalculations:pendingCalculations,alternatePauseId,refusals,unsubmittedInitialTurnSha256},liveReadAt)
+    {outputs:[],operatorStopId,quotaOutput:true,unavailableCalculations:pendingCalculations,alternatePauseId,refusals,unsubmittedInitialTurnSha256,verifiedPrior},liveReadAt)
 }
 
 function inspectFamily(execution: ParticipantExecutionRecord, row: JsonObject, before: JsonObject, after: JsonObject | undefined,
@@ -543,7 +545,7 @@ function inspectFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
   const closed = memberInventory(execution,native,text(execution.nativeCustodyId),execution.closedNativeCustodies,failed,rootOutput,
     refusals.filter(r=>r.native_thread_id===execution.nativeThreadId),unsubmitted)
   let containedOriginal: JsonObject | undefined
-  const stoppedCompletedFamily = serviceStop !== undefined && retainedCompletedFamily(execution,row)
+  const stoppedCompletedFamily = serviceStop !== undefined && retainedCompletedFamily(execution,row,serviceStop.verifiedPrior)
   const helpers: HeldCommandInventory[] = [], members = rows(root.helperMembers), snapshots = rows(native.internalHelpers)
   const expectedFiles = new Set([closed.nativeThreadId]), retainedIds = new Set<string>(), currentMembers = new Set<string>()
   for (const member of members) {
