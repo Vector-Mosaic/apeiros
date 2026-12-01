@@ -122,7 +122,7 @@ export async function failedHelperFamily(execution:ParticipantExecutionRecord,ro
   const root=selector.native_thread_id,id=selector.execution_id,incarnation=text(origin.incarnation)
   check(origin.mission_id===binding.mission_id && origin.original_pause===binding.original_pause.operation_id && origin.root_execution===id
     && origin.root_thread===root && membersDoc.original_pause===origin.original_pause && membersDoc.source_release===binding.release_sha
-    && membersDoc.incarnation===incarnation && same(membersDoc.unavailable,[]) && exit.root_execution_id===id && exit.root_thread===root
+    && membersDoc.incarnation===incarnation && same(membersDoc.unavailable,{}) && exit.root_execution_id===id && exit.root_thread===root
     && origin.invocation===object(before.unit).InvocationID && exit.original_invocation===origin.invocation,'source_binding_changed')
   check(execution.executionId===id && execution.nativeThreadId===root && execution.nativeCustodyId===selector.custody_id
     && execution.phase==='suspending' && row.phase===execution.phase && execution.nativeHelpers && execution.request.mode==='goal'

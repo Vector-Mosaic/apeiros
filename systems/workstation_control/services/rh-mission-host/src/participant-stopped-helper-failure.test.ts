@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
+import {createHash} from 'node:crypto'
 import test from 'node:test'
 import type {JsonObject} from './mission-bridge.js'
-import {verifyFailedHelperCall} from './participant-stopped-helper-failure.js'
+import type {ParticipantExecutionRecord} from './participant-state.js'
+import type {ParticipantOperationCustody} from './participant-results.js'
+import {failedHelperFamily, verifyFailedHelperCall} from './participant-stopped-helper-failure.js'
 
 const binding={mission_id:'mission.fixture',release_sha:'b'.repeat(40),workspace_root:'/mission',runtime_dir:'/runtime',
   original_pause:{operation_id:'pause'}}
@@ -9,6 +12,24 @@ const selector={execution_id:'execution',native_thread_id:'parent',custody_id:'s
   native_evidence:{path:'/evidence',sha256:'a'.repeat(64)}}
 const incarnation='feedface-6d2e-c12c-da96-b31cf8dbd219'
 const original={incarnation,affected_helper:'child',failed_call:'original-call'}
+test('the archive collector binds a complete per-thread availability map and rejects missing or malformed members',async () => {
+  const bytes=(value:unknown)=>Buffer.from(JSON.stringify(value))
+  const ref=(data:Buffer)=>({path:'/original',sha256:createHash('sha256').update(data).digest('hex')})
+  const origin=bytes({incarnation,mission_id:binding.mission_id,original_pause:'pause',root_execution:'execution',root_thread:'parent',invocation:'host'})
+  const exit=bytes({root_execution_id:'execution',root_thread:'parent',original_invocation:'host'})
+  const before={unit:{InvocationID:'host'}}
+  const verify=(unavailable:unknown)=>{
+    const members=bytes({incarnation,original_pause:'pause',source_release:binding.release_sha,members:[],unavailable})
+    const selected={...selector,native_evidence:ref(members),failed_scheduler:{origin:ref(origin),process_exit:ref(exit),
+      directions_before:ref(origin),directions_after:ref(exit)}}
+    return failedHelperFamily({executionId:'foreign'} as ParticipantExecutionRecord,{},binding,selected,before,{},members,{},
+      {origin:origin.toString('base64'),exit:exit.toString('base64')},{} as ParticipantOperationCustody,false)
+  }
+  // This unrelated execution must reach, and fail, the independent custody check.
+  await assert.rejects(verify({}),/retained_owner_changed/)
+  for (const unavailable of [{child:'original rollout unavailable'},[],null,undefined])
+    await assert.rejects(verify(unavailable),/source_binding_changed/)
+})
 function event(sequence:number, source_method:string, phase:string, details:JsonObject, options:{parent?:boolean;caused?:boolean}={}):JsonObject {
   const identity={mission_id:binding.mission_id,epoch_id:selector.execution_id,root_thread_id:selector.native_thread_id,
     thread_id:options.parent?'parent':'child',parent_thread_id:options.parent?null:'parent',turn_id:options.parent?null:'turn',
