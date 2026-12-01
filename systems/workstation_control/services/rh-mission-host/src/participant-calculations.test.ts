@@ -10,6 +10,7 @@ import type { ManagedParticipantCommandOutcome } from '../../../packages/codex-t
 import { CalculationRegistrationAttempt, ParticipantCalculations, calculationPlanDigest, calculationInlineCommand, calculationSavedBasis, hasUnverifiedLocalExit, isFailedCalculationWithoutReceipt, matchesFailedCalculationExit, verifyCalculationPlanSupport, verifyRetainedCompletedCalculation,
   type CalculationOwners, type CalculationPlan, type CalculationOriginal, type CalculationTarget, type CalculationDemonstrationWitness, type CalculationDisposition } from './participant-calculations.js'
 import { ParticipantOperationCustody } from './participant-results.js'
+import type { ParticipantPause } from './participant-control.js'
 import type { ParticipantNativeExecution } from './participant-host.js'
 import { createParticipantCalculationStop } from './participant-runtime.js'
 import { participantRequestBindingMetadata, type ParticipantClosedNativeCustody, type ParticipantExecutionRecord } from './participant-state.js'
@@ -677,13 +678,20 @@ test('a planned park acknowledges an exact failed command and preserves the orig
   const state = { executionId: caller.executionId, threadId: caller.nativeThreadId, freshness: 'fresh',
     commandCoverage: 'connection_lifetime', control: { held: true, custodyId: closed.custodyId, admittedTools: 0 }, commands: [command] }
   let boundary: ParticipantNativeExecution | null = { readManagedParticipantState: async () => state } as unknown as ParticipantNativeExecution
-  const stop = createParticipantCalculationStop({ lookupExecution: () => execution, boundaryForExecution: () => boundary },
-    f.store, id => id === 'maintenance' || id === 'operator')
-  assert.equal((await stop(caller.executionId, 'withdrawal')).status, 'pending')
+  const quota = {operation_id:'quota', reason:'quota'} as const
+  const maintenance = {operation_id:'maintenance', reason:'maintenance'} as const
+  const operator = {operation_id:'operator', reason:'operator'} as const
+  let active: Array<Pick<ParticipantPause, 'operation_id' | 'reason'>> = [quota]
+  const host = { lookupExecution: () => execution, boundaryForExecution: () => boundary }
+  const stop = createParticipantCalculationStop(host, f.store, () => active)
   assert.equal((await stop(caller.executionId, 'quota', undefined, true)).status, 'local_terminal_unverified')
-  for (const pause of ['maintenance', 'operator']) {
+  assert.equal((await stop(caller.executionId, 'quota')).status, 'pending', 'a full park alone is not an explicit deliberate hold')
+  active = [quota, maintenance, operator]
+  assert.equal((await stop(caller.executionId, 'withdrawal')).status, 'pending', 'a different request cannot inherit the held policy')
+  for (const pause of ['maintenance', 'operator', 'quota']) {
     const parked = await stop(caller.executionId, pause)
     assert.equal(parked.status, 'ready')
+    assert.equal(parked.deliberate_pause_operation_id, pause === 'quota' ? 'maintenance' : undefined)
     const [report] = parked.calculations as CalculationDisposition[]
     assert.equal(report!.state, 'failed_without_receipt')
     assert.equal(report!.disposition, 'unresolved')
@@ -717,10 +725,43 @@ test('a planned park acknowledges an exact failed command and preserves the orig
   assert.equal(continuation.exitCode, 1)
   assert.equal(continuation.resume, null)
 
-  boundary = null
   execution.closedNativeCustodies[closed.custodyId] = closed
+  execution.nativeCustodyId = state.control.custodyId = 'replacement-session'
+  state.commands = []
+  const recovered = await stop(caller.executionId, 'quota')
+  assert.equal(recovered.status, 'ready')
+  assert.equal(recovered.deliberate_pause_operation_id, 'maintenance')
+  assert.equal((recovered.calculations as CalculationDisposition[])[0]!.state, 'failed_without_receipt')
+  active = [{operation_id:'next-denial',reason:'quota'}]
+  const restarted = createParticipantCalculationStop(host, new ParticipantCalculations(f.options), () => active)
+  const nextQuota = await restarted(caller.executionId, 'next-denial', undefined, true)
+  assert.equal(nextQuota.status, 'ready')
+  assert.equal(nextQuota.deliberate_pause_operation_id, undefined)
+  const [ended] = nextQuota.calculations as CalculationDisposition[]
+  assert.equal(ended!.state, 'failed_without_receipt')
+  assert.equal(ended!.disposition, 'unresolved')
+  assert.equal(ended!.receipt, null)
+  assert.deepEqual(ended!.files, [])
+  state.commands = [{ ...command, itemId:'new-current-command', exitCode:null, status:'inProgress', descendantStatus:'unestablished' }]
+  assert.equal((await restarted(caller.executionId, 'next-denial', undefined, true)).status, 'pending')
+  state.commands = []
+  execution.closedNativeCustodies[closed.custodyId] = { ...closed, commands: [{ ...command, exitCode: 0 }] }
+  assert.equal((await restarted(caller.executionId, 'next-denial', undefined, true)).status, 'pending', 'a different terminal cannot settle the old registration')
+  execution.closedNativeCustodies[closed.custodyId] = closed
+  execution.nativeCustodyId = closed.custodyId
+  boundary = null
+  active = [quota, maintenance, operator]
   assert.equal((await stop(caller.executionId, 'maintenance', closed.custodyId)).status, 'ready')
   assert.equal((await stop(caller.executionId, 'withdrawal', closed.custodyId)).status, 'pending')
+  const mixed = await stop(caller.executionId, 'quota', closed.custodyId)
+  assert.equal(mixed.status, 'ready')
+  assert.equal(mixed.deliberate_pause_operation_id, 'maintenance')
+  assert.equal((mixed.calculations as CalculationDisposition[])[0]!.state, 'failed_without_receipt')
+  active = [quota]
+  assert.equal((await stop(caller.executionId, 'quota', closed.custodyId)).status, 'ready')
+  active = [maintenance]
+  assert.equal((await stop(caller.executionId, 'quota', closed.custodyId)).status, 'pending')
+  active = [quota, operator]
   await f.receipt('saved')
   await fs.promises.unlink(path.join(f.workspace, 'state.json'))
   assert.equal(matchesFailedCalculationExit(record, original, closed), true, 'later files do not replace the original failed command')
@@ -732,7 +773,8 @@ test('a planned park acknowledges an exact failed command and preserves the orig
   assert.throws(()=>replayFailedRegistration('different-mission',execution,[closed],archived,report),/original_changed/)
   await assert.rejects(inspectFailedRegistration(record.missionId,execution,[closed],record,report),/unconfirmed/)
   assert.equal(await failed(), false, 'a present receipt with missing material remains a separate recovery subject')
-  assert.equal((await stop(caller.executionId, 'maintenance', closed.custodyId)).status, 'pending')
+  assert.equal((await stop(caller.executionId, 'quota', closed.custodyId)).status, 'pending')
+  assert.equal((await stop(caller.executionId, 'operator', closed.custodyId)).status, 'pending')
   assert.ok(f.calls.every(call => call === 'poll'))
 })
 

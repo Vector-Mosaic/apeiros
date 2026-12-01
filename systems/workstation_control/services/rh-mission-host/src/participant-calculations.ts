@@ -1045,7 +1045,7 @@ export class ParticipantCalculations {
   /** Called only for an effective Host operational pause after native admission
    * is held. It cannot create a scientific withdrawal or resume a calculation. */
   async stop(executionId: string, calculationId: string, pauseOperationId: string,
-    closedOriginal?: ParticipantClosedNativeCustody, quotaOnly = false, plannedPause = false): Promise<CalculationDisposition> {
+    closedOriginal?: ParticipantClosedNativeCustody, quotaOnly = false, acceptClosedFailure = false): Promise<CalculationDisposition> {
     string(pauseOperationId)
     return this.locked(executionId, async () => {
       const record = await this.read(executionId, calculationId)
@@ -1058,7 +1058,7 @@ export class ParticipantCalculations {
       }
       const retired = await this.separatelyRetiredMaterial(record)
       if (retired) return retired
-      if (closedOriginal && this.canReadClosedCompletion(record)) return this.closedCompletion(record, closedOriginal, true, plannedPause)
+      if (closedOriginal && this.canReadClosedCompletion(record)) return this.closedCompletion(record, closedOriginal, true, acceptClosedFailure)
       if (record.retainedTerminal && record.observation?.settlement?.descendantStatus === 'settled') {
         const prior = record.observation
         try {
@@ -1257,11 +1257,11 @@ export class ParticipantCalculations {
     return reader.stoppedByServiceExit(record, input.readLostCalculationProof)
   }
   private async closedCompletion(record: CalculationRecord, closed: ParticipantClosedNativeCustody, publish = true,
-    plannedPause = false): Promise<CalculationDisposition> {
+    acceptClosedFailure = false): Promise<CalculationDisposition> {
     const target = record.target!
     const command = closedTerminalCommand(record, closed)
     if (!command) return pending('closed_calculation_command_not_confirmed', target)
-    if (plannedPause && record.observation && await isFailedCalculationWithoutReceipt(record, record.observation, closed)) {
+    if (acceptClosedFailure && record.observation && await isFailedCalculationWithoutReceipt(record, record.observation, closed)) {
       return { ...record.observation, state: 'failed_without_receipt' }
     }
     try {
@@ -1283,7 +1283,7 @@ export class ParticipantCalculations {
    * bound a new Session and the exact original Session is physically closed.
    * No native hold/control, new command binding or resumed computation follows. */
   async reconcileClosedCustody(caller: ParticipantBinding, current: ParticipantClosedNativeCustody,
-    closedCustodies: readonly ParticipantClosedNativeCustody[], pauseOperationId?: string, plannedPause = false): Promise<JsonObject> {
+    closedCustodies: readonly ParticipantClosedNativeCustody[], pauseOperationId?: string, acceptClosedFailure = false): Promise<JsonObject> {
     return this.locked(caller.executionId, async () => {
       if (current.executionId !== caller.executionId || current.nativeThreadId !== caller.nativeThreadId
           || !closedCustodies.includes(current)
@@ -1312,7 +1312,7 @@ export class ParticipantCalculations {
           outcome = { ...pending('closed_native_interval_without_launch'), state: 'not_launched' }
         } else if (this.canReadClosedCompletion(record)) {
           const original = closedCustodies.find(closed => closed.custodyId === record.launchScope.custodyId)
-          if (original) outcome = await this.closedCompletion(record, original, true, plannedPause)
+          if (original) outcome = await this.closedCompletion(record, original, true, acceptClosedFailure)
         } else if (record.target && record.retainedTerminal && record.observation
             && record.observation.settlement?.descendantStatus === 'settled') {
           const native = record.observation.nativeOutcome

@@ -614,6 +614,8 @@ export class ParticipantMissionHost {
   private readonly inertRecoveries = new Set<string>()
   private readonly starts = new Map<string, Promise<void>>()
   private readonly completedReleases = new Map<string, Promise<void>>()
+  private pauseTail:Promise<void>=Promise.resolve()
+  private readonly parks=new Map<string,Promise<JsonObject>>()
   private quotaParkReceipts: Map<string, QuotaParkReceipt> | null = null
   // Current native binding, not a historical thread/custody ID. A pause may
   // park a bound startup before its first turn, but must not address an unbound
@@ -2862,15 +2864,34 @@ export class ParticipantMissionHost {
   }
 
   private async parkExecution(execution: ParticipantExecutionRecord, boundary: ParticipantNativeExecution,
-    reason: 'usage_limited' | 'operator_stop', pauseId: string): Promise<JsonObject> {
+    reason: 'usage_limited' | 'operator_stop', pauseId: string, schedulerRecheck = false): Promise<JsonObject> {
+    const id=execution.executionId, prior=this.parks.get(id)
+    const park=async()=>{
+      const current=this.lookupExecution(id)
+      if (!current || current.nativeThreadId!==execution.nativeThreadId || current.nativeCustodyId!==execution.nativeCustodyId
+          || this.boundaries.get(id)!==boundary) throw new Error('Participant native binding changed before parking')
+      // A scheduler may have seen an active worker just before an explicit
+      // pause parked it. Repeat the scheduler's own ordinary eligibility test
+      // inside the worker lane before issuing another native park.
+      if (schedulerRecheck && current.lastNativeState && (current.phase === 'suspended' ||
+          (current.phase === 'completed' && current.lastNativeState.lifecycle === 'suspended'))) return current.lastNativeState
+      return this.parkCurrentExecution(current,boundary,reason,pauseId)
+    }
+    const active=prior ? prior.then(park,park) : park()
+    this.parks.set(id,active)
+    try { return await active }
+    finally { if (this.parks.get(id)===active) this.parks.delete(id) }
+  }
+
+  private async parkCurrentExecution(execution: ParticipantExecutionRecord, boundary: ParticipantNativeExecution,
+    reason:'usage_limited'|'operator_stop',pauseId:string):Promise<JsonObject> {
     let site = 'start_parking'
     try {
       const threadId = text(execution.nativeThreadId, 'park identity')
       // Recheck independent owners even for finished work. Starting the check
       // cannot overturn a completion that another pause or cold start may read.
-      if (execution.phase !== 'completed') {
-        await this.updateExecution(execution.executionId, { phase: 'suspending' }, current => current.phase !== 'completed')
-      }
+      const needsSuspending=(current:ParticipantExecutionRecord)=>current.phase!=='completed'
+      if (needsSuspending(execution)) await this.updateExecution(execution.executionId,{phase:'suspending'},needsSuspending)
       site = 'hold_native'
       await boundary.holdManagedParticipant(threadId)
       site = 'reconcile_input'
@@ -2920,6 +2941,14 @@ export class ParticipantMissionHost {
   /** Requested pause is distinct from the achieved, read-back stopping point. */
   async pause(reason: 'usage_limited' | 'operator_stop', originalPauseId?: string,
     parkedThisPass?: Map<ParticipantNativeExecution, string>): Promise<JsonObject> {
+    const run=()=>this.pauseFleet(reason,originalPauseId,parkedThisPass)
+    const pass=this.pauseTail.then(run)
+    this.pauseTail=pass.then(()=>undefined,()=>undefined)
+    return pass
+  }
+
+  private async pauseFleet(reason:'usage_limited'|'operator_stop',originalPauseId?:string,
+    parkedThisPass?: Map<ParticipantNativeExecution,string>):Promise<JsonObject> {
     const pauseId = originalPauseId ?? await this.requireControl().pauseOperationIdentity()
       ?? (this.missionTerminal === null ? null : operationId(this.config.missionId, JSON.stringify({
         kind: 'operational_stop_for_observed_mission_disposition', mission_ref: this.missionTerminal.mission_ref,
@@ -2967,7 +2996,8 @@ export class ParticipantMissionHost {
         const revision = this.state.executionRevision(id)
         await this.requireTools().reconcileInput(execution.executionId)
         const calculations = await this.requireTools().stopCalculations(execution.executionId, pauseId, execution.nativeCustodyId!)
-        const outcome = { execution_id: id, status: calculations.status === 'ready' ? 'closed_completed' : 'pending', calculations }
+        const stillClosed=revision!==null && revision===this.state.executionRevision(id) && !this.boundaries.has(id)
+        const outcome = { execution_id:id, status:calculations.status==='ready' && stillClosed ? 'closed_completed':'pending',calculations }
         if (receipts && revision && revision === this.state.executionRevision(id) && noCalculationWork(calculations)) {
           receipts.set(id, { revision, boundary: null, operationId: pauseId, outcome })
         }
@@ -2996,7 +3026,8 @@ export class ParticipantMissionHost {
       if (starting) {
         try { await starting } catch { /* Retained failure is evaluated by the final phase check. */ }
         const current = this.lookupExecution(execution.executionId)!
-        if (['starting', 'materialized', 'running', 'suspending', 'unknown'].includes(current.phase)
+        const startupParkedSeparately = current.phase === 'suspended' && current.lastNativeState?.pause_operation_id !== pauseId
+        if ((startupParkedSeparately || ['starting', 'materialized', 'running', 'suspending', 'unknown'].includes(current.phase))
             && !(reason === 'usage_limited' && this.heldForQuota(current))) {
           // A late startup callback/readback may supersede the phase written by
           // park. Reconcile once through the same owner and original pause;
@@ -3020,41 +3051,82 @@ export class ParticipantMissionHost {
       }
       return row
     }
-    const active = [...this.state.executionPhases()].filter(([, phase]) => phase !== 'retired' && phase !== 'failed')
-    const outcomes = await Promise.all(active.map(async ([id]) => {
-      try { return await pauseOne(id) }
-      catch (error) {
-        this.recordFailureSite(error, this.lookupExecution(id)!, 'pause_execution')
-        if (receipts) {
-          // Let the other owners finish before the next denial starts another pass.
-          receipts.delete(id)
-          return { execution_id: id, status: 'pending', failure: this.describeFailure(error) } as JsonObject
-        }
-        throw error
+    const initial=this.state.executionPhases()
+    const active=[...initial].filter(([,phase])=>phase!=='retired' && phase!=='failed')
+    const observed=new Map<string,{revision:string|null;boundary:ParticipantNativeExecution|undefined}>()
+    const passes=await Promise.allSettled(active.map(async ([id])=>{
+      try {
+        const row=await pauseOne(id)
+        observed.set(id,{revision:this.state.executionRevision(id),boundary:this.boundaries.get(id)})
+        return row
+      } catch(error) {
+        this.recordFailureSite(error,this.lookupExecution(id)!,'pause_execution')
+        if (!receipts) throw error
+        receipts.delete(id)
+        return {execution_id:id,status:'pending',failure:this.describeFailure(error)} as JsonObject
       }
     }))
+    const outcomes=passes.map(pass=>{ if(pass.status==='rejected') throw pass.reason; return pass.value })
     await this.state.drain()
-    const continuing = outcomes.filter(item => reason === 'usage_limited'
-      && ['inference_held_with_local_compute', 'inference_held_with_unverified_result'].includes(String(item.state))
-      && this.heldForQuota(this.lookupExecution(String(item.execution_id))!))
-    // A late startup or owner update can arrive while a different worker is parking.
+    const phases=this.state.executionPhases(), unresolved:string[]=[]
+    let continuing=false
     for (const row of outcomes) {
-      const id = String(row.execution_id)
-      const prior = reused.get(id)
-      if (prior && !sameReceipt(id, prior)) {
-        receipts?.delete(id)
-        reused.delete(id)
-        row.status = 'pending'
-        row.reason = 'quota_parking_evidence_changed'
+      const id=String(row.execution_id), prior=reused.get(id), cut=observed.get(id)
+      let why:string|null=null
+      if (prior && !sameReceipt(id,prior)) {
+        receipts?.delete(id);reused.delete(id)
+        row.status='pending';row.reason='quota_parking_evidence_changed'
         delete row.verified_by_pause_operation_id
+        why='quota_parking_evidence_changed'
+      } else if (!cut || cut.revision!==this.state.executionRevision(id) || cut.boundary!==this.boundaries.get(id)) {
+        why='participant_changed_during_stop'
+      } else {
+        const state=this.stopRowState(row,phases.get(id),reason)
+        if (state==='pending') why='participant_stop_not_established'
+        if (state==='inference_held') continuing=true
+      }
+      if (why) { unresolved.push(id);row.stop_check=why }
+    }
+    const seen=new Set(outcomes.map(row=>row.execution_id))
+    for (const [id,phase] of phases) {
+      if (!seen.has(id) && (!initial.has(id) || (phase!=='retired' && phase!=='failed'))) {
+        unresolved.push(id)
+        outcomes.push({execution_id:id,status:'pending',stop_check:'participant_added_during_stop'})
       }
     }
-    const phases = this.state.executionPhases()
-    const unresolved = outcomes.filter(item => !continuing.includes(item)
-      && (item.status === 'pending' || !['suspended', 'retired', 'failed', 'completed', 'dispatch_prepared', 'dispatch_authorized']
-        .includes(phases.get(String(item.execution_id)) ?? 'unknown')))
-    return { status: unresolved.length ? 'pending' : continuing.length ? 'inference_held' : 'stopped', participants: outcomes,
-      ...(receipts ? { reused_quota_parking_results: reused.size, unresolved_execution_ids: unresolved.map(row => row.execution_id) } : {}) }
+    return {status:unresolved.length ? 'pending' : continuing ? 'inference_held' : 'stopped',participants:outcomes,
+      unresolved_execution_ids:unresolved,...(receipts ? {reused_quota_parking_results:reused.size} : {})}
+  }
+
+  /** Both this operation's original owner outcomes and the current same-custody state must support stopping. */
+  private stopRowState(row:JsonObject,phase:ParticipantExecutionRecord['phase']|undefined,reason:'usage_limited'|'operator_stop') {
+    const id=String(row.execution_id)
+    if (row.status==='no_active_execution') return (phase==='dispatch_prepared' || phase==='dispatch_authorized') && !this.boundaries.has(id) && !this.starts.has(id) ? 'stopped' : 'pending'
+    if (row.status==='retired') return phase==='retired' && !this.boundaries.has(id) ? 'stopped' : 'pending'
+    if (row.status==='closed_completed') return phase==='completed' && !this.boundaries.has(id) && object(row.calculations,'closed calculations').status==='ready' ? 'stopped' : 'pending'
+    if (row.status==='suspended') return phase==='suspended' && row.native_boundary_closed===true && row.original_native_custody_closed===true
+      && row.original_native_helper_custody_closed===true && row.native_output_settled===true && object(row.calculations,'closed calculations').status==='ready' ? 'stopped' : 'pending'
+    const execution=this.lookupExecution(id)
+    if (row.status==='already_closed_native_owner') return execution && phase==='suspended' && !this.boundaries.has(id)
+      && retainedClosedParkedCustody(execution) ? 'stopped' : 'pending'
+    if (!execution || row.status==='pending' || !['parked','inference_held_with_local_compute','inference_held_with_unverified_result'].includes(String(row.state))
+        || !row.participant || !row.calculations || !row.nativeOutputs) return 'pending'
+    const participant=object(row.participant,'parked participant')
+    if (!participant.control) return 'pending'
+    const control=object(participant.control,'parked control')
+    if (participant.executionId!==id || participant.threadId!==execution.nativeThreadId || !execution.nativeCustodyId
+        || control.custodyId!==execution.nativeCustodyId || control.held!==true || participant.freshness!=='fresh'
+        || object(row.nativeOutputs,'native outputs').status!=='ready' || !execution.lastNativeState) return 'pending'
+    const current=execution.lastNativeState, held=current.participant ?? current
+    if (!isDeepStrictEqual(withoutNativeReadTime(participant),withoutNativeReadTime(object(held,'current participant')))) return 'pending'
+    const calculations=object(row.calculations,'calculations')
+    if (phase!=='completed' && (current.state!==row.state || current.pause_operation_id!==row.pause_operation_id ||
+        !isDeepStrictEqual(current.calculations,row.calculations) || !isDeepStrictEqual(current.nativeOutputs,row.nativeOutputs))) return 'pending'
+    if (row.state==='parked' && calculations.status==='ready' && (phase==='suspended' || phase==='completed')) return 'stopped'
+    if (reason==='usage_limited' && this.requireControl().quotaOnlyBlocked?.() && this.heldForQuota(execution) &&
+        ((row.state==='inference_held_with_local_compute' && calculations.status==='continuing_local') ||
+        (row.state==='inference_held_with_unverified_result' && calculations.status==='local_terminal_unverified'))) return 'inference_held'
+    return 'pending'
   }
 
   private async pauseFailedRecovery(execution: ParticipantExecutionRecord, pauseId: string): Promise<JsonObject> {
@@ -3254,7 +3326,7 @@ export class ParticipantMissionHost {
         // The original workload persists its receipt. A release reads that command,
         // and an independent stronger pause always takes the full physical stop.
         if (this.heldForQuota(execution) && reason === 'usage_limited') return
-        await this.parkExecution(execution, boundary, reason, await this.executionStopIdentity(execution))
+        await this.parkExecution(execution, boundary, reason, await this.executionStopIdentity(execution), true)
       }
       return
     }
