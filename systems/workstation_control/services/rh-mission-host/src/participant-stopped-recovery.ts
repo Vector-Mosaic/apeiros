@@ -5,7 +5,7 @@ import path from 'node:path'
 import type { ManagedParticipantCommand } from '../../../packages/codex-thread-core/dist/index.js'
 import { missionPermissionProfileId, RELEASE_CODEX_CLI_RELATIVE_PATH } from './config.js'
 import { ParticipantCommunications, participantDigest, type ParticipantCommunicationOwners } from './participant-communications.js'
-import { readStoppedParticipantControl } from './participant-control.js'
+import { readStoppedParticipantControl, type ParticipantControlBinding } from './participant-control.js'
 import { ParticipantDirectionCustody } from './participant-directions.js'
 import { checkFailedScheduler } from './participant-stopped-directions.js'
 import { ParticipantCalculations, isPriorTerminalMaterialUnavailable, type CalculationRecord, type CalculationDisposition } from './participant-calculations.js'
@@ -1017,11 +1017,16 @@ function selectedUnavailable(request: StoppedParticipantRecoveryRequest, executi
   return request.contained_pending_outputs?.unavailable_calculations?.filter(c=>c.execution_id === executionId) ?? []
 }
 
-/** Maintenance and the Host's signal handler can retry concurrently under the same held admission.
- * Authenticate each operation before comparing snapshots taken in the opposite order. */
-function repeatedMaintenancePause(request: StoppedParticipantRecoveryRequest, row: JsonObject, execution: ParticipantExecutionRecord, active: unknown[]) {
+type HeldPauseRequest = ParticipantControlBinding & {
+  original_pause: {operation_id: string}
+  contained_pending_outputs?: {unavailable_calculations?: UnavailableCalculation[]}
+}
+
+/** Identify the two original holds before the family verifier compares every other custody fact. */
+export function repeatedHeldPause(request: HeldPauseRequest, row: JsonObject, execution: ParticipantExecutionRecord,
+  active: unknown[], held: unknown[], before: JsonObject) {
   const observed = obj(row.lastNativeState).pause_operation_id, retained = obj(execution.lastNativeState).pause_operation_id
-  if (!request.contained_pending_outputs?.unavailable_calculations || observed !== request.original_pause.operation_id
+  if (!request.contained_pending_outputs || observed !== request.original_pause.operation_id
       || typeof retained !== 'string' || retained === observed) return undefined
   const originals = [observed,retained].map(id=>{
     const matching = active.map(p=>obj(p)).filter(p=>p.operation_id === id)
@@ -1033,11 +1038,25 @@ function repeatedMaintenancePause(request: StoppedParticipantRecoveryRequest, ro
     }
     return pause
   })
-  if (!same(originals.map(p=>p.reason).sort(),['maintenance','operator']) ||
-      originals.find(p=>p.reason === 'operator')?.detail !== 'Native operator requested this Host to stop.') {
-    throw new Error('stopped_recovery_repeated_pause_reason_changed')
+  const first = originals[0]!, second = originals[1]!
+  const shutdownDetail = 'Native operator requested this Host to stop.'
+  if (request.contained_pending_outputs.unavailable_calculations && same(originals.map(p=>p.reason).sort(),['maintenance','operator'])
+      && originals.find(p=>p.reason === 'operator')?.detail === shutdownDetail) {
+    return {alternatePauseId:retained, originals}
   }
-  return {id:retained,originals}
+  if (first.reason !== 'operator' || second.reason !== 'operator' || first.detail === shutdownDetail || second.detail !== shutdownDetail
+      || !originals.every(p=>same(obj(p.original_request).input,{reason:'operator',detail:p.detail}))
+      || !originals.every(p=>held.some(h=>obj(h).operation_id === p.operation_id && same(h,p)))
+      || obj(before.unit).ActiveState !== 'deactivating') throw new Error('stopped_recovery_repeated_pause_reason_changed')
+  const firstTime = time(first.requested_at), shutdownTime = time(second.requested_at), censusTime = time(before.observed_at)
+  const serviceStops = held.map(h=>obj(h)).filter(p=>p.reason === 'operator' && p.detail === shutdownDetail
+    && time(p.requested_at) >= firstTime && time(p.requested_at) <= censusTime)
+  if (firstTime >= shutdownTime || shutdownTime > censusTime || serviceStops.length !== 1
+      || firstTime > time(obj(obj(row.lastNativeState).participant).observedAt)
+      || shutdownTime > time(obj(obj(execution.lastNativeState).participant).observedAt)) {
+    throw new Error('stopped_recovery_repeated_pause_order_changed')
+  }
+  return {shutdownId:retained, originals}
 }
 
 function verifyUnavailableCalculation(request: StoppedParticipantRecoveryRequest, execution: ParticipantExecutionRecord,
@@ -1144,6 +1163,7 @@ async function heldServiceEffects(context: Context, baselines: ParticipantExecut
   await requireCurrentStoppedCommandScope(scope)
   const openFiles = list(before.processes).flatMap(value=>list(obj(value).canonical_fds).map(file=>str(obj(file).path)))
   const plans: Plan[] = [], currentFamilies = new Map<string,string[]>()
+  const verifiedShutdowns = new Set<string>()
   const unloaded = request.contained_pending_outputs?.unloaded
   for (const execution of baselines) {
     if (unloaded?.execution_id === execution.executionId) {
@@ -1164,15 +1184,20 @@ async function heldServiceEffects(context: Context, baselines: ParticipantExecut
       continue
     }
     const row = reported.find(r=>r.executionId === execution.executionId)!, pause = containedFamilyPause(request,row,heldPauses)
-    const repeated = repeatedMaintenancePause(request,row,execution,control.state.pauses)
+    const repeated = repeatedHeldPause(request,row,execution,control.state.pauses,heldPauses,before)
+    if (repeated?.shutdownId && !verifiedShutdowns.has(repeated.shutdownId)) {
+      const shutdown = await readStoppedParticipantControl(path.join(request.runtime_dir,'participant-control'),expected,repeated.shutdownId)
+      if (shutdown.stateSha256 !== request.original_pause.state_sha256) throw new Error('stopped_recovery_original_pause_changed')
+      verifiedShutdowns.add(repeated.shutdownId)
+    }
     const anchor = request.anchor_execution_id === execution.executionId
     const material = anchor && archive ? await interruptedMaterial(request,owned.output,execution,before,after,archive) : undefined
     const pending = request.contained_pending_outputs ? await pendingOutputMaterial(request,owned.output,execution,before) : undefined
     const startup = anchor ? request.contained_startup_failure?.command : undefined
     const original = startup ? await readStoppedStartupOriginal(startup,execution,before) : undefined
     const family = pending
-      ? stoppedPendingOutputFamily(execution,row,before,after,pause.id,physical,request.original_pause.operation_id,pending.allowed,
-        selectedUnavailable(request,execution.executionId).map(c=>c.calculation_id),repeated?.id)
+      ? stoppedPendingOutputFamily(execution,row,before,after,pause.id,physical,repeated?.shutdownId ?? request.original_pause.operation_id,pending.allowed,
+        selectedUnavailable(request,execution.executionId).map(c=>c.calculation_id),repeated?.alternatePauseId)
       : request.contained_startup_failure
       ? stoppedStartupFamily(execution,row,before,after,pause.id,physical,request.original_pause.operation_id,startup)
       : stoppedOutputFamily(execution,row,before,after,pause.id,physical,material?.allowed,request.original_pause.operation_id)
@@ -1223,14 +1248,15 @@ async function replayHeldServiceSource(request: StoppedParticipantRecoveryReques
     ? await interruptedMaterial(request,new ParticipantNativeOutputCustody(owners(request).state,operations,()=>undefined),
       baseline,before,after,obj(source.archive) as unknown as InterruptedArchive) : undefined
   const pause = containedFamilyPause(request,row,[source.family_maintenance,source.family_quota].filter(v=>v))
-  const repeated = repeatedMaintenancePause(request,row,baseline,list(source.repeated_pauses ?? []))
+  const archivedPauses = list(source.repeated_pauses ?? [])
+  const repeated = repeatedHeldPause(request,row,baseline,archivedPauses,archivedPauses,before)
   const pending = request.contained_pending_outputs ? await pendingOutputMaterial(request,
     new ParticipantNativeOutputCustody(owners(request).state,operations,()=>undefined),baseline,before,source.pending_output_tails ?? []) : undefined
   const original = pending ?? guarded
   const physical = verifyStoppedCommandScope(before,after,scope)
   const family = pending
-    ? stoppedPendingOutputFamily(baseline,row,before,after,pause.id,physical,request.original_pause.operation_id,pending.allowed,
-      selectedUnavailable(request,baseline.executionId).map(c=>c.calculation_id),repeated?.id)
+    ? stoppedPendingOutputFamily(baseline,row,before,after,pause.id,physical,repeated?.shutdownId ?? request.original_pause.operation_id,pending.allowed,
+      selectedUnavailable(request,baseline.executionId).map(c=>c.calculation_id),repeated?.alternatePauseId)
     : request.contained_startup_failure
     ? stoppedStartupFamily(baseline,row,before,after,pause.id,physical,request.original_pause.operation_id,startup)
     : stoppedOutputFamily(baseline,row,before,after,pause.id,physical,guarded?.allowed,request.original_pause.operation_id)

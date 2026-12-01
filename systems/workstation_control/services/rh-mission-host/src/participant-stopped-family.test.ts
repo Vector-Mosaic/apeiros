@@ -5,6 +5,8 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import type { JsonObject } from './mission-bridge.js'
+import { ParticipantControl, readStoppedParticipantControl } from './participant-control.js'
+import { repeatedHeldPause } from './participant-stopped-recovery.js'
 import { participantRequestBindingMetadata, type ParticipantExecutionRecord } from './participant-state.js'
 import { containedHelperCommandFamily, failedCommandFamily, heldMemberClosure, readContainedHelperCommandOriginal, readFailedCommandOriginal, stoppedOutputFamily, stoppedPendingOutputFamily, stoppedStartupFamily, unstartedPeerFamily, verifyPeerNativeFiles } from './participant-stopped-family.js'
 
@@ -304,6 +306,73 @@ test('a repeated operator stop preserves the previous parked cut and rejects any
   assert.throws(()=>run('different-original'),/original_binding_changed/)
   f.native.control.activeInference=1
   assert.throws(()=>run('operator'),/original_binding_changed/)
+})
+
+test('an operator pause followed by Host shutdown preserves both original holds and the same parked family', async t => {
+  const f = await fixture(t,true)
+  const directory = path.join(f.execution.workspaceRoot,'participant-control')
+  const binding = {mission_id:'mission',release_sha:'a'.repeat(40),workspace_root:f.execution.workspaceRoot}
+  const forbidden = async (): Promise<never> => { throw new Error('unexpected live operation') }
+  let now = '2026-11-23T20:28:00.000Z'
+  const control = new ParticipantControl({directory,binding,accountBinding:'fixture',owners:{
+    now:()=>new Date(now),stop:async()=>({state:'pending',result:{status:'stop_requested'}}),prepareResume:forbidden,
+    prepareRecoverySource:forbidden,reconcileOperation:forbidden,readCapacity:forbidden,readAllowance:forbidden}})
+  t.after(()=>control.close())
+  const pause = (id:string,detail:string) => control.execute({operation:'pause',operation_id:id,binding,input:{reason:'operator',detail}})
+  await pause('pause','Keep the mission parked.')
+  now = '2026-11-23T20:29:00.000Z'
+  await pause('shutdown','Native operator requested this Host to stop.')
+  const first = await readStoppedParticipantControl(directory,binding,'pause')
+  const second = await readStoppedParticipantControl(directory,binding,'shutdown')
+  assert.equal(first.stateSha256,second.stateSha256)
+  const request: Parameters<typeof repeatedHeldPause>[0] = {...binding,original_pause:{operation_id:'pause'},contained_pending_outputs:{}}
+  const before = {...f.before,unit:{...f.before.unit,ActiveState:'deactivating'}}
+  const receipt = {basis:'verified_service_cgroup_closure',observed_at:stoppedAt,evidence_sha256:'1'.repeat(64)}
+  const active = second.state.pauses, held = structuredClone(first.state.pauses)
+  const identify = (current:unknown[]=active,snapshot:unknown[]=held) => repeatedHeldPause(request,f.row,f.execution,current,snapshot,before)
+  assert.equal(identify(),undefined)
+  f.row.native_helpers = [{nativeThreadId:'helper',nativeCustodyId:'helper-session',pending_native_output_collections:[]}]
+  Object.assign(f.execution.lastNativeState!.calculations as JsonObject,{command_coverage:f.native.commandCoverage})
+  f.row.lastNativeState = structuredClone(f.execution.lastNativeState)
+  f.execution.lastNativeState!.pause_operation_id = 'shutdown'
+  const accepted = identify()!
+  assert.equal(accepted.shutdownId,'shutdown')
+  assert.deepEqual(accepted.originals.map(p=>p.original_request),[first.operation.request,second.operation.request])
+  assert.deepEqual(identify(accepted.originals,accepted.originals),accepted)
+  const recover = (id:string) => stoppedPendingOutputFamily(f.execution,f.row,before,f.after,'pause',receipt,id,[])
+  const family = recover(accepted.shutdownId!)
+  assert.equal(family.proof.original_family_pause,'pause')
+  assert.equal(family.proof.repeated_operator_stop,'shutdown')
+  assert.deepEqual(family.closed.commands,[command])
+  assert.throws(()=>recover('pause'),/original_binding_changed/)
+  f.native.control.activeInference = 1
+  assert.throws(()=>recover('shutdown'),/original_binding_changed/)
+  f.native.control.activeInference = 0
+  assert.throws(()=>identify(active.slice(0,1)),/not_held/)
+  assert.throws(()=>identify(active,held.slice(0,1)),/reason_changed/)
+  assert.throws(()=>identify([...active,active[1]!]),/not_held/)
+  const changed = structuredClone(active)
+  changed[1]!.original_request!.binding.release_sha = 'b'.repeat(40)
+  assert.throws(()=>identify(changed,changed),/original_changed/)
+  const unrelated = structuredClone(active)
+  unrelated[1]!.detail = 'Another operator pause.'
+  unrelated[1]!.original_request!.input.detail = unrelated[1]!.detail
+  assert.throws(()=>identify(unrelated,unrelated),/reason_changed/)
+  const reversed = structuredClone(active)
+  reversed[1]!.requested_at = '2026-11-23T20:27:00.000Z'
+  assert.throws(()=>identify(reversed,reversed),/order_changed/)
+  const another = structuredClone(active[1]!)
+  another.operation_id = 'another-stop'
+  another.original_request!.operation_id = another.operation_id
+  assert.throws(()=>identify([...active,another],[...held,another]),/order_changed/)
+  before.unit.ActiveState = 'active'
+  assert.throws(()=>identify(),/reason_changed/)
+  const maintenance = structuredClone(active)
+  maintenance[0]!.reason = 'maintenance'
+  maintenance[0]!.original_request!.input.reason = 'maintenance'
+  assert.throws(()=>identify(maintenance,maintenance),/reason_changed/)
+  request.contained_pending_outputs!.unavailable_calculations = [{execution_id:'execution',calculation_id:'previous'}]
+  assert.equal(identify(maintenance,maintenance)?.alternatePauseId,'shutdown')
 })
 
 test('a failed Goal startup has its own original terminal and later cgroup closure while blocked tools stay unadmitted', async t => {
