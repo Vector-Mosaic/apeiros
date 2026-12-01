@@ -607,9 +607,10 @@ export async function runMissionHostProcess(
     try { await fs.promises.unlink(quiescencePath) }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
     const participantBoundaries: ParticipantBoundaryFactory = overrides.participantBoundaries ?? {
-      create(workspaceRoot, callbacks) {
+      create(workspaceRoot, callbacks, exclusions) {
         return new CodexAppServerBoundary(config.codexCliPath, workspaceRoot, {
           restartOnUnexpectedExit: false,
+          ...(exclusions ? { managedDynamicToolExclusions: exclusions } : {}),
           goalPolicy: researchGoalProcessConfig(config),
           trustedMcpServerIds: config.trustedMcpServerIds, trustedAppIds: config.trustedAppIds,
           dynamicToolHandler: callbacks.onDynamicToolCall,

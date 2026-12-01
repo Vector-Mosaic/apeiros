@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { boundaryErrorLogFields, managedRegistrationAdmissionReady, ManagedParticipantRecoveryPreflightError, resolveGoalEpochInstructions } from '../../../packages/codex-thread-core/dist/index.js'
 
 import type {
-  CodexExecutionObservation, DynamicToolCall, DynamicToolCallResult, DynamicToolSpec,
+  CodexAppServerBoundaryOptions, CodexExecutionObservation, DynamicToolCall, DynamicToolCallResult, DynamicToolSpec,
   GoalEpochDiagnosticEvent, GoalEpochMaterializedIdentity, GoalEpochNativeMaterialObservation,
   GoalEpochNativeMaterialCustodyOutcome, GoalEpochOperationContext, GoalEpochStopContext, ManagedToolParkEvent,
   ManagedParticipantContinuingCommand,
@@ -69,7 +69,8 @@ export interface ParticipantBoundaryCallbacks {
 }
 
 export interface ParticipantBoundaryFactory {
-  create(workspaceRoot: string, callbacks: ParticipantBoundaryCallbacks): ParticipantNativeExecution
+  create(workspaceRoot: string, callbacks: ParticipantBoundaryCallbacks,
+    exclusions?: CodexAppServerBoundaryOptions['managedDynamicToolExclusions']): ParticipantNativeExecution
 }
 
 /** Operational restrictions are independent of scientific authority and proof state. */
@@ -105,6 +106,7 @@ export interface ParticipantToolOwners {
   /** Existing exact independent-review and formal owners, with participant authority. */
   formal(tool: string, request: unknown, caller: ParticipantBinding, signal: AbortSignal, operationId: string, nativeCallerThreadId?: string): Promise<JsonObject>
   formalTools(role: ParticipantRole): readonly DynamicToolSpec[]
+  excludedFormalToolNames(role: ParticipantRole): readonly string[]
 }
 
 function object(value: unknown, label: string): JsonObject {
@@ -1556,6 +1558,7 @@ export class ParticipantMissionHost {
       await this.updateExecution(execution.executionId, { observationIncarnations: [...execution.observationIncarnations, this.observer.incarnation] })
     }
     const callbacks = this.callbacks(execution)
+    const exclusions = this.requireTools().excludedFormalToolNames(execution.role)
     const boundary = this.boundaryFactory.create(execution.workspaceRoot, { ...callbacks,
       onManagedParticipantIdentityMaterialized: async identity => {
         const content = await callbacks.onManagedParticipantIdentityMaterialized(identity)
@@ -1563,7 +1566,7 @@ export class ParticipantMissionHost {
         signalMaterialized()
         return content
       },
-    })
+    }, { executionId: execution.executionId, tools: exclusions })
     this.boundaries.set(execution.executionId, boundary)
     this.helperRetirementsPending.delete(execution.executionId)
     this.boundAssignmentInstructions.delete(execution.executionId)

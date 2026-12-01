@@ -194,10 +194,15 @@ function createVersionCanaryCodexCli(
   stderrText = '',
   ultraPolicy: unknown = 'explicit_catalog_mapping_no_fallback_v1',
   honorReasoningPolicy = true,
+  toolExclusionsReadback?: string,
 ): string {
   const serverPath = path.join(root, 'version-canary-app-server.mjs')
   const source = [
     "import readline from 'node:readline'",
+    ...(toolExclusionsReadback ? [
+      "import { writeFileSync } from 'node:fs'",
+      `writeFileSync(${JSON.stringify(toolExclusionsReadback)}, JSON.stringify(process.env.VM_RH_MANAGED_DYNAMIC_TOOL_EXCLUSIONS ?? null))`,
+    ] : []),
     `const userAgent = ${JSON.stringify(userAgent)}`,
     `const ultraPolicy = ${JSON.stringify(ultraPolicy)}`,
     ...(stderrText ? [`process.stderr.write(${JSON.stringify(stderrText)})`] : []),
@@ -1272,6 +1277,43 @@ test('root/helper reasoning is normalized per launch and unrelated boundaries do
       assert.deepEqual(native.processReasoningPolicy, expected)
       assert.deepEqual(native.nativeReasoningPolicy, expected)
     } finally { await boundary.stop() }
+  }
+})
+
+test('the spawned App Server receives only the selected execution tool exclusions', async t => {
+  const key = 'VM_RH_MANAGED_DYNAMIC_TOOL_EXCLUSIONS'
+  const inherited = process.env[key]
+  process.env[key] = JSON.stringify({ executionId: 'unrelated', tools: ['rh_mission'] })
+  t.after(() => {
+    if (inherited === undefined) delete process.env[key]
+    else process.env[key] = inherited
+  })
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'codex-execution-exclusions-')))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const readback = path.join(root, 'observed-child-environment.json')
+  const cli = createVersionCanaryCodexCli(root, 'workstation-control-bridge/0.144.1 (test; x86_64)',
+    undefined, undefined, undefined, readback)
+  for (const selection of [
+    { executionId: 'execution:researcher.test', tools: ['rh_mission_admission', 'rh_mission_formal_grant'] },
+    { executionId: 'execution:empty', tools: [] },
+    undefined,
+  ]) {
+    const boundary = new CodexAppServerBoundary(cli, root, {
+      restartOnUnexpectedExit: false, managedDynamicToolExclusions: selection,
+    })
+    try {
+      await boundary.start()
+      const observed = JSON.parse(fs.readFileSync(readback, 'utf8'))
+      if (selection?.tools.length) {
+        assert.equal(typeof observed, 'string')
+        assert.deepEqual(JSON.parse(observed), selection)
+      } else {
+        assert.equal(observed, null)
+      }
+    } finally {
+      await boundary.stop()
+      fs.rmSync(readback, { force: true })
+    }
   }
 })
 

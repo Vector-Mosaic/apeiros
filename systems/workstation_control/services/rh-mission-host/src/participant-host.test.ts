@@ -257,7 +257,7 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
       return native(id, callback)
     } }, null, store)
     const stopCalculations = calculationStop?.(host, directory)
-    host.installOwners({ a1ArchiveHistory, inspect: async () => ({}), communicate, formal, formalTools: () => [], proofAttention: async () => undefined,
+    host.installOwners({ a1ArchiveHistory, inspect: async () => ({}), communicate, formal, formalTools: () => [], excludedFormalToolNames: () => [], proofAttention: async () => undefined,
       queueStoppedScientificCall: async notice => { stoppedNotices.push(notice) },
       hasPendingStoppedScientificCalls: async () => false,
       deliverStoppedScientificCalls: async author => { heldAuthors.push(author) },
@@ -576,6 +576,65 @@ test('live allowance selects the attached participant connection and never mater
   const serving = h.host.boundaryForExecution('root')
   assert.ok(serving)
   assert.equal(h.host.attachedAccountBoundary(), serving)
+})
+
+test('participant startup and recovery give the native boundary the exclusions for its own role and execution', async t => {
+  const h = await harness()
+  let runtime: Awaited<ReturnType<typeof createParticipantRuntime>> | undefined
+  t.after(async () => { try { await runtime?.close() } finally { await h.cleanup() } })
+  const grant = 'rh_mission_formal_grant', open = 'rh_mission_admission_open'
+  const triage = 'rh_mission_a1_review', admission = 'rh_mission_admission'
+  const attempt = 'rh_formal_attempt', calculation = 'rh_mission_calculation'
+  const ordinary = [grant, open, triage, admission]
+  const excluded = {
+    role1: [triage, admission],
+    executive: ordinary, researcher: ordinary, helper: ordinary, advisory: ordinary,
+    candidate_a1_reviewer: [attempt, open, admission],
+    admission_reviewer: [attempt, open, triage], admitter: [attempt, open, triage],
+    closeout: [attempt, calculation, grant, open, triage, admission],
+  } satisfies Record<ParticipantExecutionRecord['role'], string[]>
+  const executions = [
+    ...Object.keys(excluded).map(role => ({ role: role as ParticipantExecutionRecord['role'], recovery: true })),
+    { role: 'researcher' as const, recovery: false },
+  ]
+  const expected = new Map<string, string[]>()
+  for (const { role, recovery } of executions) {
+    const id = role + (recovery ? '-return' : '-new')
+    expected.set(id, excluded[role])
+    const responsibility = role === 'role1' ? h.config.missionId + '.role1' : 'responsibility-' + role
+    await h.add(id, responsibility, role, role === 'role1' || role === 'executive' ? null : 'assignment-' + id)
+    if (!recovery) await h.store.update(state => {
+      state.executions[id]!.phase = 'dispatch_authorized'
+      state.executions[id]!.nativeThreadId = null
+    })
+  }
+  // Stop at native process construction. The fixture tests the actual Host owner and
+  // factory arguments; the boundary suite checks the resulting child process environment.
+  const boundaryReached = new Error('captured participant boundary request')
+  const observed = new Set<string>()
+  const snapshot = currentMissionSnapshot()
+  ;(snapshot.current_state as JsonObject).project_id = BSD_PROJECT_ID
+  ;(snapshot.executive_orientation as JsonObject).target = { target: scientificProject(BSD_PROJECT_ID).completeTarget,
+    statement: 'For every elliptic curve over the rationals, the arithmetic and analytic ranks agree.', canonical_status: 'open' }
+  h.bridge.hostSnapshot = async () => snapshot
+  const config = { ...h.config, projectId: BSD_PROJECT_ID, pythonPath: 'python3', codexHome: h.directory,
+    missionWorkspaceRoot: h.directory, releaseSha: 'a'.repeat(40) }
+  runtime = await createParticipantRuntime(config, h.bridge, { create(workspace, _callbacks, selection) {
+    const id = path.basename(workspace)
+    assert.ok(selection)
+    assert.equal(selection.executionId, id)
+    assert.deepEqual([...selection.tools].sort(), [...expected.get(id)!].sort())
+    observed.add(id)
+    throw boundaryReached
+  } })
+  const owner = runtime.host as unknown as {
+    startExecution(execution: ParticipantExecutionRecord, recovery: boolean, inert: boolean): Promise<void>
+  }
+  for (const [id] of expected) {
+    await assert.rejects(owner.startExecution(runtime.host.lookupExecution(id)!, id.endsWith('-return'), true),
+      (error: unknown) => error === boundaryReached)
+  }
+  assert.deepEqual(observed, new Set(expected.keys()))
 })
 
 test('cold and in-place bounded resume start only the unfinished interrupted turn and reconcile uncertain delivery without replay', async t => {

@@ -1039,10 +1039,19 @@ index 0000000000000000000000000000000000000000..897b498f21c922681a6ac43bf29ddfaf
 +    }
 +}
 diff --git a/codex-rs/core/src/managed_participant.rs b/codex-rs/core/src/managed_participant.rs
-index d90d9ca5d2dca85de4a9d108e84f9128ac113ae0..a473496e4aa2f374133c8e5f427d00e7b8e358a7 100644
+index d90d9ca5d2dca85de4a9d108e84f9128ac113ae0..30e4f0a69053f05566813e27aee2d9e0f32ecd10 100644
 --- a/codex-rs/core/src/managed_participant.rs
 +++ b/codex-rs/core/src/managed_participant.rs
-@@ -120,6 +120,7 @@ struct State {
+@@ -3,6 +3,8 @@
+ //! Holding admission does not cancel an active response, tool, or process. The
+ //! owning Host reconciles those separately from the held state reported here.
+
++pub(crate) mod request_tools;
++
+ use serde::Serialize;
+ use std::collections::BTreeMap;
+ use std::collections::BTreeSet;
+@@ -120,6 +122,7 @@
      execution_id: Option<String>,
      custody_id: Option<String>,
      held: bool,
@@ -1050,10 +1059,10 @@ index d90d9ca5d2dca85de4a9d108e84f9128ac113ae0..a473496e4aa2f374133c8e5f427d00e7
      admitted_tools: u64,
      admitted_tool_calls: BTreeMap<(String, String), ManagedAdmittedToolCall>,
      unresolved_code_mode_executions: BTreeMap<(String, String), ManagedCodeModeExecution>,
-@@ -132,6 +133,12 @@ struct State {
+@@ -132,6 +135,12 @@
      unsupported_reason: Option<String>,
  }
- 
+
 +pub(crate) struct HeldHelperReportOrigin {
 +    pub execution: String,
 +    pub parent: String,
@@ -1063,10 +1072,10 @@ index d90d9ca5d2dca85de4a9d108e84f9128ac113ae0..a473496e4aa2f374133c8e5f427d00e7
  struct Member {
      incarnation: u64,
      parent_thread_id: Option<String>,
-@@ -765,6 +772,21 @@ impl ManagedParticipantControl {
+@@ -765,6 +774,21 @@
          Ok(())
      }
- 
+
 +    /// Observe the original helper's current native custody without changing family admission.
 +    /// A recorded physical closure, even after a reopen, fences all writers of that incarnation.
 +    pub(crate) fn author_notice_custody(&self, execution_id: &str, custody_id: &str, original: &str) -> Result<(bool, bool), String> {
@@ -1085,7 +1094,7 @@ index d90d9ca5d2dca85de4a9d108e84f9128ac113ae0..a473496e4aa2f374133c8e5f427d00e7
      pub fn native_thread_id(&self) -> &str {
          &self.thread_id
      }
-@@ -870,6 +892,9 @@ impl ManagedParticipantControl {
+@@ -870,6 +894,9 @@
                  {
                      return Err("original helper retirement is still pending".to_string());
                  }
@@ -1095,10 +1104,10 @@ index d90d9ca5d2dca85de4a9d108e84f9128ac113ae0..a473496e4aa2f374133c8e5f427d00e7
                  for member in family.members.values_mut() {
                      if !member.closed {
                          member.state.held = false;
-@@ -998,16 +1023,60 @@ impl ManagedParticipantControl {
+@@ -998,16 +1025,60 @@
          Ok(())
      }
- 
+
 -    pub(crate) fn try_admit_tool(
 +    #[cfg(test)]
 +    pub(crate) fn try_admit_tool(&self, call: ManagedAdmittedToolCall) -> Result<ManagedActionGuard, String> {
@@ -1158,7 +1167,7 @@ index d90d9ca5d2dca85de4a9d108e84f9128ac113ae0..a473496e4aa2f374133c8e5f427d00e7
          let state = &mut family.member_mut(&self.thread_id, self.incarnation).state;
          let managed = state.execution_id.is_some();
          if managed && state.held {
-@@ -1026,15 +1095,15 @@ impl ManagedParticipantControl {
+@@ -1026,15 +1097,15 @@
                  .checked_add(1)
                  .expect("managed tool count overflow");
              state.admitted_tool_calls.insert(key.clone(), call);
@@ -1175,9 +1184,9 @@ index d90d9ca5d2dca85de4a9d108e84f9128ac113ae0..a473496e4aa2f374133c8e5f427d00e7
 -        Ok(self.guard(Admission::Tool, managed))
 +        Ok((self.guard(Admission::Tool, managed), None))
      }
- 
+
      /// Retain start uncertainty even if the backend fails after receiving work
-@@ -1630,6 +1699,10 @@ mod family_tests {
+@@ -1630,6 +1701,10 @@
              .member("leaf".to_string(), Some("child".to_string()))
              .unwrap();
          let child_custody = child.control("execution", "read").unwrap().custody_id;
@@ -1291,10 +1300,10 @@ index 0d2fed11db745623319b9bf5edc0faab3170ce6c..4ee57f657e9f6836780d8fb6639afcac
          &self,
          mut envelope: ResponseItemEnvelope,
 diff --git a/codex-rs/core/src/session/mod.rs b/codex-rs/core/src/session/mod.rs
-index 27c1f063d7e724fdd34fabd0a233052638f42060..53013ae828adacfb0b3aa59e99e3e63afb2965db 100644
+index 27c1f063d7e724fdd34fabd0a233052638f42060..524f7f16d8411125afe24d9bca75086401f3672b 100644
 --- a/codex-rs/core/src/session/mod.rs
 +++ b/codex-rs/core/src/session/mod.rs
-@@ -4129,6 +4129,16 @@ impl Session {
+@@ -4129,6 +4129,16 @@
          history: &[ResponseItemEnvelope],
          envelope: &ResponseItemEnvelope,
      ) -> Result<bool, String> {
@@ -1311,7 +1320,27 @@ index 27c1f063d7e724fdd34fabd0a233052638f42060..53013ae828adacfb0b3aa59e99e3e63a
          let ResponseItem::Message { id: Some(expected_id), role: expected_role,
              content: expected_content, phase: expected_phase, .. } = &envelope.item else {
              return Err("managed input has no original message identity".to_string());
-@@ -6056,16 +6066,23 @@ impl Session {
+@@ -4469,7 +4479,10 @@
+                 settings = Arc::new(inherited_settings);
+             }
+         }
+-        let dynamic_tools = self.dynamic_tools().await;
++        let managed_tool_exclusions = self.managed_participant.request_tool_exclusions()?;
++        let dynamic_tools = crate::managed_participant::request_tools::active_catalog(
++            self.dynamic_tools().await, &managed_tool_exclusions,
++        );
+         let token_budget = token_budget::resolve_token_budget(
+             turn_context.configured_token_budget.as_ref(),
+             turn_context.use_model_token_budget_defaults,
+@@ -4729,6 +4742,7 @@
+         }
+         let (executor_hook_sources, mcp, tool_router, extension_data) = prepared_tools??;
+         let step_context = Arc::new(StepContext {
++            managed_tool_exclusions,
+             sampled_through_sequence: None,
+             serving_assessment: None,
+             preempt: turn_context
+@@ -6056,16 +6070,23 @@
                  codex_history::HEARTBEAT_CONTENT_KIND.to_owned(),
              )]);
          }
@@ -1340,10 +1369,25 @@ index 27c1f063d7e724fdd34fabd0a233052638f42060..53013ae828adacfb0b3aa59e99e3e63a
              )
              .await;
 diff --git a/codex-rs/core/src/session/turn.rs b/codex-rs/core/src/session/turn.rs
-index 610b4d0c7775b5dab226b71f8957110138482abd..7cf0c2d9df698145b59921fb9473c30eb095182b 100644
+index 610b4d0c7775b5dab226b71f8957110138482abd..a3f87077f298f24d2f70f163cc36a188bffb43b7 100644
 --- a/codex-rs/core/src/session/turn.rs
 +++ b/codex-rs/core/src/session/turn.rs
-@@ -1940,6 +1940,13 @@ async fn run_sampling_request(
+@@ -1834,12 +1834,13 @@
+
+ #[instrument(level = "trace", skip_all)]
+ pub(crate) fn build_prompt(
+-    input: Vec<ResponseItem>,
++    mut input: Vec<ResponseItem>,
+     step_context: &StepContext,
+     base_instructions: BaseInstructions,
+     incremental_tools: bool,
+ ) -> Prompt {
+     let turn_context = &step_context.turn;
++    crate::managed_participant::request_tools::project_advertisements(&mut input, &step_context.managed_tool_exclusions);
+     Prompt {
+         input,
+         tools: if incremental_tools {
+@@ -1940,6 +1941,13 @@
                      CodexErr::Fatal(reason)
                  }
              })?;
@@ -2173,3 +2217,270 @@ index 0000000000000000000000000000000000000000..bf370702c7a32abc750984ec5c0f9a21
 +        }
 +    }
 +}
+diff --git a/codex-rs/core/src/managed_participant/request_tools.rs b/codex-rs/core/src/managed_participant/request_tools.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7b886f8942da440b91782869325f5f11513e6b16
+--- /dev/null
++++ b/codex-rs/core/src/managed_participant/request_tools.rs
+@@ -0,0 +1,213 @@
++//! Request-local tool advertisements for a specifically bound managed family.
++use super::ManagedParticipantControl;
++use codex_protocol::ResponseItemId;
++use codex_protocol::dynamic_tools::DynamicToolSpec;
++use codex_protocol::error::CodexErr;
++use codex_protocol::models::ResponseItem;
++use serde::Deserialize;
++use serde_json::Value;
++use std::sync::Arc;
++use std::sync::OnceLock;
++use uuid::Uuid;
++
++const ENV: &str = "VM_RH_MANAGED_DYNAMIC_TOOL_EXCLUSIONS";
++
++#[derive(Deserialize)]
++#[serde(rename_all = "camelCase", deny_unknown_fields)]
++struct Selection {
++    execution_id: String,
++    tools: Arc<[String]>,
++}
++
++impl ManagedParticipantControl {
++    pub(crate) fn request_tool_exclusions(&self) -> Result<Arc<[String]>, CodexErr> {
++        let family = self
++            .inner
++            .state
++            .lock()
++            .expect("managed participant lock poisoned");
++        let member = family.member(&self.thread_id, self.incarnation);
++        let Some(id) = &member.state.execution_id else {
++            return Ok(Arc::default());
++        };
++        // The dedicated app-server process receives this policy before launch.
++        // Unbound sessions in the same process retain their own ordinary tool plan.
++        static POLICY: OnceLock<Result<Option<Selection>, ()>> = OnceLock::new();
++        let policy = POLICY
++            .get_or_init(|| {
++                let Some(value) = std::env::var_os(ENV) else {
++                    return Ok(None);
++                };
++                let selection: Selection =
++                    serde_json::from_str(value.to_str().ok_or(())?).map_err(|_| ())?;
++                if selection.execution_id.is_empty()
++                    || selection.tools.iter().any(|name| {
++                        name.is_empty()
++                            || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
++                    })
++                {
++                    return Err(());
++                }
++                Ok(Some(selection))
++            })
++            .as_ref()
++            .map_err(|()| CodexErr::InvalidRequest(format!("Invalid {ENV} policy")))?;
++        Ok(policy
++            .as_ref()
++            .filter(|p| &p.execution_id == id)
++            .map(|p| Arc::clone(&p.tools))
++            .unwrap_or_default())
++    }
++}
++
++pub(crate) fn active_catalog(
++    specs: Arc<[DynamicToolSpec]>,
++    excluded: &[String],
++) -> Arc<[DynamicToolSpec]> {
++    let excluded_spec = |s: &DynamicToolSpec| matches!(s, DynamicToolSpec::Function(f) if excluded.contains(&f.name));
++    if excluded.is_empty() || !specs.iter().any(excluded_spec) {
++        return specs;
++    }
++    specs
++        .iter()
++        .filter(|spec| !excluded_spec(spec))
++        .cloned()
++        .collect()
++}
++
++// Match the native renderer's named heading AND its generated declaration.
++// All bytes belonging to other definitions and common instructions are retained.
++fn remove_exec_definition(body: &mut String, name: &str) {
++    let heading = format!("### `{name}`\n");
++    let declaration = format!("\n\nexec tool declaration:\n```ts\ndeclare const tools: {{ {name}(");
++    let mut offset = 0;
++    while let Some(found) = body[offset..].find(&heading) {
++        let start = offset + found;
++        let after_heading = start + heading.len();
++        if start > 0 && !body[..start].ends_with('\n') {
++            offset = after_heading;
++            continue;
++        }
++        let section = &body[after_heading..];
++        let section = section
++            .split_once("\n### `")
++            .map_or(section, |(current, _)| current);
++        let Some(sig) = section.find(&declaration) else {
++            offset = after_heading;
++            continue;
++        };
++        let Some(close) = section[sig + declaration.len()..].find("\n```") else {
++            offset = after_heading;
++            continue;
++        };
++        let end = after_heading + sig + declaration.len() + close + "\n```".len();
++        if !body[end..].is_empty() && !body[end..].starts_with('\n') {
++            offset = after_heading;
++            continue;
++        }
++        let (start, end) = if body[end..].starts_with("\n\n") {
++            (start, end + 2)
++        } else if body[..start].ends_with("\n\n") {
++            (start - 2, end)
++        } else {
++            (start, end)
++        };
++        body.replace_range(start..end, "");
++        offset = start;
++    }
++}
++
++fn contains_excluded(def: &Value, excluded: &[String]) -> bool {
++    let name = def.get("name").and_then(Value::as_str);
++    if name.is_some_and(|name| excluded.iter().any(|e| e == name))
++        && def.get("type").and_then(Value::as_str) == Some("function")
++    {
++        return true;
++    }
++    name == Some("functions")
++        && def
++            .get("tools")
++            .and_then(Value::as_array)
++            .is_some_and(|tools| {
++                tools
++                    .iter()
++                    .any(|tool| match tool.get("name").and_then(Value::as_str) {
++                        Some("exec") => tool
++                            .get("description")
++                            .and_then(Value::as_str)
++                            .is_some_and(|desc| excluded.iter().any(|e| desc.contains(e.as_str()))),
++                        Some(name) => excluded.iter().any(|e| e == name),
++                        None => false,
++                    })
++            })
++}
++
++pub(crate) fn has_older_advertisement(input: &[ResponseItem], excluded: &[String]) -> bool {
++    !excluded.is_empty() && input.iter().any(|item| matches!(item,
++        ResponseItem::AdditionalTools{role,tools,..} if role == "developer" && tools.iter().any(|tool| contains_excluded(tool, excluded))))
++}
++
++fn project_definition(definition: &Value, excluded: &[String]) -> Option<Value> {
++    let name = definition.get("name").and_then(Value::as_str);
++    if name.is_some_and(|name| excluded.iter().any(|e| e == name))
++        && definition.get("type").and_then(Value::as_str) == Some("function")
++    {
++        return None;
++    }
++    if name != Some("functions") || !definition.get("tools").is_some_and(Value::is_array) {
++        return Some(definition.clone());
++    }
++    let mut namespace = definition.clone();
++    let Value::Array(members) = &mut namespace["tools"] else {
++        unreachable!()
++    };
++    members.retain_mut(|tool| {
++        let name = tool.get("name").and_then(Value::as_str);
++        if name.is_some_and(|name| excluded.iter().any(|e| e == name)) {
++            return false;
++        }
++        if name == Some("exec")
++            && let Some(Value::String(body)) = tool.get_mut("description")
++        {
++            for excluded_tool in excluded {
++                remove_exec_definition(body, excluded_tool);
++            }
++        }
++        true
++    });
++    (!members.is_empty()).then_some(namespace)
++}
++
++pub(crate) fn project_advertisements(input: &mut Vec<ResponseItem>, excluded: &[String]) {
++    if excluded.is_empty() {
++        return;
++    }
++    input.retain_mut(|item| {
++        let ResponseItem::AdditionalTools { id, role, tools } = item else {
++            return true;
++        };
++        if role != "developer" || !tools.iter().any(|def| contains_excluded(def, excluded)) {
++            return true;
++        }
++        let projected: Vec<_> = tools
++            .iter()
++            .filter_map(|def| project_definition(def, excluded))
++            .collect();
++        if projected.as_slice() == &**tools {
++            return true;
++        }
++        if projected.is_empty() {
++            return false;
++        }
++        // An already-issued item ID must never denote different content on the wire.
++        if let Some(original) = id {
++            let namespace = Uuid::new_v5(&Uuid::NAMESPACE_OID, original.as_bytes());
++            *original = ResponseItemId::with_suffix(
++                "at",
++                Uuid::new_v5(&namespace, excluded.join("\n").as_bytes()),
++            );
++        }
++        *tools = projected.into();
++        true
++    });
++}
+diff --git a/codex-rs/core/src/session/step_context.rs b/codex-rs/core/src/session/step_context.rs
+index 4da137bc3f58ca39bb79fc927b5b47959eaf90b2..9003bdb386b8dbbcd168ce67c516d02c62c7fbeb 100644
+--- a/codex-rs/core/src/session/step_context.rs
++++ b/codex-rs/core/src/session/step_context.rs
+@@ -26,6 +26,7 @@
+ /// Request-scoped state that may change between model sampling requests.
+ #[derive(Clone)]
+ pub(crate) struct StepContext {
++    pub(crate) managed_tool_exclusions: Arc<[String]>,
+     /// Input prefix captured for this normal inference attempt, acknowledged with its output.
+     pub(crate) sampled_through_sequence: Option<u64>,
+     /// Final serving value for this invocation; retained by its code cell across waits.
+diff --git a/codex-rs/core/src/session/tests.rs b/codex-rs/core/src/session/tests.rs
+index 39dcd3cd54a22b74678a63f556a9e944eb1f4947..82ad73c7d87a268e9761775b5781acd86f29d6c8 100644
+--- a/codex-rs/core/src/session/tests.rs
++++ b/codex-rs/core/src/session/tests.rs
+@@ -298,6 +298,7 @@
+         });
+         settings.service_tier = turn.config.service_tier.clone();
+         Arc::new(Self {
++            managed_tool_exclusions: Arc::default(),
+             sampled_through_sequence: None,
+             preempt: turn
+                 .config
+diff --git a/codex-rs/core/src/compact_remote_v2.rs b/codex-rs/core/src/compact_remote_v2.rs
+index 2e208ac16c37c9eb6511f7915cb7361d7980a40e..0f05abd6d51e513e7df4f6f14095ff0cdd79794c 100644
+--- a/codex-rs/core/src/compact_remote_v2.rs
++++ b/codex-rs/core/src/compact_remote_v2.rs
+@@ -297,6 +297,19 @@
+     submitted_audio: Option<&crate::context_manager::rejected_audio::SubmittedFileAudio>,
+ ) -> CodexResult<RemoteCompactionV2Output> {
+     let turn_context = &step_context.turn;
++    // Keep the original input available to the compaction installation and its metadata.
++    let mut projected;
++    let prompt = if !crate::managed_participant::request_tools::has_older_advertisement(
++        &prompt.input, &step_context.managed_tool_exclusions,
++    ) {
++        prompt
++    } else {
++        projected = prompt.clone();
++        crate::managed_participant::request_tools::project_advertisements(
++            &mut projected.input, &step_context.managed_tool_exclusions,
++        );
++        &projected
++    };
+     let client_session = match transport {
+         CompactionRequestTransport::Background(turn_state, auth_owner) => {
+             let settings = &step_context.settings;

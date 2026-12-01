@@ -605,6 +605,8 @@ export type CodexAppServerBoundaryOptions = {
   /** Process/config cwd only; never replaces a thread's selected workspace. */
   appServerCwd?: string
   goalPolicy?: GoalProcessConfig
+  /** Active tool advertisement for one managed family, including recovered native threads. */
+  managedDynamicToolExclusions?: { executionId: string; tools: readonly string[] }
   dynamicToolHandler?: (
     call: DynamicToolCall,
     context: GoalEpochOperationContext,
@@ -2308,6 +2310,11 @@ export class CodexAppServerBoundary
     delete childEnvironment.CODEX_RH_ROOT_REASONING_EFFORT
     delete childEnvironment.CODEX_RH_HELPER_REASONING_EFFORT
     delete childEnvironment.CODEX_RH_MANAGED_PROXY_CA_DIR
+    delete childEnvironment.VM_RH_MANAGED_DYNAMIC_TOOL_EXCLUSIONS
+    const exclusions = this.options.managedDynamicToolExclusions
+    if (exclusions?.tools.length) {
+      childEnvironment.VM_RH_MANAGED_DYNAMIC_TOOL_EXCLUSIONS = JSON.stringify(exclusions)
+    }
     if (normalizedGoalPolicy?.runtimeProxyCertificates && normalizedGoalPolicy.networkAccess) {
       childEnvironment.CODEX_RH_MANAGED_PROXY_CA_DIR = path.join(normalizedGoalPolicy.appServerCwd, 'proxy-certificates')
     }
