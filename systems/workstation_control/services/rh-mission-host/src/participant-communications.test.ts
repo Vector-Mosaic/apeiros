@@ -751,7 +751,8 @@ test('timely predecessor acceptance does not lose delivery to a temporarily rest
 
 test('communication usage names the actual expressive handling operation', () => {
   const usage = participantCommunicationUsage()
-  assert.deepEqual(Object.keys(usage.operations as object).sort(), ['attention_note', 'list', 'read', 'send'])
+  assert.deepEqual(Object.keys(usage.operations as object).sort(),
+    ['attention_note', 'list', 'pack_files', 'read', 'send', 'unpack_files'])
 })
 
 test('exact owner event re-entry attempts only known not-submitted input and preserves original identity', async (t) => {

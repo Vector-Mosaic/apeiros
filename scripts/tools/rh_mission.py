@@ -347,6 +347,10 @@ _HOST_BRIDGE_ACTIONS: Mapping[str, Mapping[str, Any]] = {
         "owner_method": "execute_participant_research_read",
         "payload_keys": {"request", "binding", "participant_query_context"},
     },
+    "share_participant_files": {
+        "owner_method": "share_participant_files",
+        "payload_keys": {"request", "binding", "workspace_root", "operation_id"},
+    },
     "capture_participant_material_observation": {
         "owner_method": "capture_participant_material_observation",
         "payload_keys": {"observation", "binding"},
@@ -4546,7 +4550,7 @@ _PARTICIPANT_BRIDGE_ACTIONS = frozenset({
     "admit_participant_runtime", "read_organization", "execute_organization_operation",
     "participant_orientation", "original_participant_operation",
     "execute_participant_semantic_operation", "execute_participant_research_read",
-    "capture_participant_material_observation",
+    "capture_participant_material_observation", "share_participant_files",
     "issue_participant_formal_grant", "execute_participant_formal",
     "open_participant_admission_case",
     "execute_participant_formal_attempt",
@@ -4691,6 +4695,11 @@ def _validate_participant_bridge_payload(
             )
     elif action == "execute_participant_research_read":
         payload["request"] = deep_thaw(validate_research_read_request(payload["request"]))
+    elif action == "share_participant_files":
+        _require_host_text(payload["operation_id"], location="payload.operation_id")
+        root = _require_host_text(payload["workspace_root"], location="payload.workspace_root")
+        if not Path(root).is_absolute():
+            raise MissionInterfaceError("mission_host_bridge_request_invalid", "Expected the trusted absolute participant workspace.")
     elif action == "capture_participant_material_observation":
         if not isinstance(payload["observation"], Mapping):
             raise MissionInterfaceError("mission_host_bridge_request_invalid", "Participant observation must be an object.")
@@ -5061,7 +5070,8 @@ def _dispatch_host_bridge_attempt(
     } or (
         action in {"execute_semantic_operation", "execute_participant_semantic_operation"}
         and attempt_payload["request"]["operation"] in {"retrieve", "orient"}
-    )
+    ) or (action == "share_participant_files" and isinstance(attempt_payload["request"], Mapping)
+          and attempt_payload["request"].get("operation") == "unpack_files")
     with ExitStack() as setup_scope:
         if failure_stage is not None:
             failure_stage["stage"] = "owner_open"
@@ -5249,6 +5259,9 @@ def _dispatch_host_bridge_attempt(
             participant_options["participant_query_context"] = attempt_payload["participant_query_context"]
         with operation_timing_stage("semantic_dispatch"):
             result = method(attempt_payload["request"], **participant_options)
+    elif action == "share_participant_files":
+        result = method(attempt_payload["request"], binding=binding, workspace_root=attempt_payload["workspace_root"],
+                        operation_id=attempt_payload["operation_id"])
     elif action == "capture_participant_material_observation":
         try:
             result = method(attempt_payload["observation"], binding=binding)

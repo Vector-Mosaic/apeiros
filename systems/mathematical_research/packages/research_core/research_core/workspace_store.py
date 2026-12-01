@@ -6968,6 +6968,15 @@ def _validate_participant_scientific_authority(
         state = _organization_state(connection, project_id=project_id, mission_id=mission_id)
         if provenance.get("bridge") == "managed_participant_observation":
             facts = authorize_participant_custody(state, authority["binding"])
+        elif provenance.get("bridge") == "participant_shared_files":
+            from .participant_file_transfer import validate_participant_file_capture
+            mission = _typed_head_from_connection(connection, TypedWorkspaceId(IdentityKind.MISSION, mission_id))
+            current = loads_strict_json_object(str(mission["payload_json"])) if mission else {}
+            if (not current.get("effective") or current.get("lifecycle") != "active" or
+                    _current_admitted_result_from_connection(connection, project_id=project_id, mission_id=mission_id) is not None):
+                raise StaleCommandError("shared files require effective ongoing Mission research")
+            facts = authorize_participant(state, authority["binding"])
+            validate_participant_file_capture(record, source.semantic_payload["artifacts"], facts)
         elif provenance.get("bridge") == "participant_interpret_material":
             if _current_admitted_result_from_connection(connection, project_id=project_id, mission_id=mission_id) is not None:
                 raise StaleCommandError("canonical result does not authorize new participant interpretation")
@@ -36837,6 +36846,16 @@ class WorkspaceStore:
         thawed["record"]["created_at"] = str(row["created_at"])
         return deep_freeze(thawed)
 
+    def read_capture_blob_metadata(self, sha256: str) -> BlobRecord | None:
+        """Preserve existing shared byte identity and security disposition when packing files."""
+        with self._connection(read_only=True) as connection:
+            if not connection.in_transaction:
+                connection.execute("BEGIN")
+            if int(self._metadata(connection)["root_digest_version"]) == 6:
+                self._verify_current_boundary(connection)
+            row = _exact_blob_row(connection, sha256)
+            return None if row is None else _blob_record_from_row(row, label="shared Capture Blob")
+
     def read_raw_capture_artifact_binding(
         self,
         *,
@@ -36861,6 +36880,16 @@ class WorkspaceStore:
                 "custody": "verified_committed_available",
                 "physical_content": "not_rehashed",
             })
+
+    def copy_raw_capture_artifact(self, staging_sink, *, cas: EvidenceCAS, mission_id: str,
+                                  capture_id: str, artifact_ordinal: int) -> None:
+        """Copy verified bytes only into unpublished participant staging under current Capture custody."""
+        with self._raw_capture_artifact_read_authority(cas=cas, mission_id=mission_id,
+                capture_id=capture_id, artifact_ordinal=artifact_ordinal) as (_, blob):
+            try:
+                cas._verified_record_content(blob, private_sink=staging_sink.write)
+            except EvidenceStoreError as exc:
+                raise WorkspaceIntegrityError("raw Capture artifact CAS bytes are unavailable or corrupt") from exc
 
     def read_raw_capture_artifact_bytes(
         self,

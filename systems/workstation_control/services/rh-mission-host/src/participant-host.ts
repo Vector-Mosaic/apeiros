@@ -254,6 +254,10 @@ function retainedAdmissionDenial(original: ParticipantOperationState): boolean {
 }
 
 function originalEffectRecovery(tool: string, request: JsonObject, binding: ParticipantBinding, originalId: string): JsonObject {
+  if (tool === 'rh_mission_message' && request.operation === 'unpack_files') {
+    return { owner_read: originalOperationRead(originalId),
+      meaning: 'Read the original receipt. If it is unavailable, repeat unpack_files with the same Capture and destination. The tool verifies an existing directory against the Capture and preserves conflicting files.' }
+  }
   if (tool === 'rh_mission_message' && request.operation === 'send' && typeof request.operation_id === 'string') {
     const personal = (request.target as JsonObject | null)?.kind === 'participant'
     return { owner_read: { tool: 'rh_mission_message', arguments: { operation: 'read', message_id: participantMessageId(binding, request.operation_id),
@@ -1205,7 +1209,7 @@ export class ParticipantMissionHost {
       { type: 'function', name: 'rh_mission_research_read', description: `Shared scientific discovery and exact-source reading. Begin with mode=usage. ${scientificProject(this.config.projectId).proofGuidance} discover defaults to indexed text; discover_batch groups text/literal queries without embeddings. Vector matching is explicitly optional. In Code Mode the ordinary reader assembles this one result before you select fields. Use tools.rh_mission_research_read.firstPage(request) for explicit byte paging. When showing a hit's title, keep hit.complete_record_read ?? hit.read and pass that selection to mode=retrieve for its source. Read full source context before reliance. Reads do not confer scientific writing or directing authority.`, inputSchema: this.config.researchReadRequestSchema },
       PAGE_TOOL, { ...PAGE_TOOL, name: 'rh_mission_research_read_page' },
       { type: 'function', name: 'rh_mission_inspect', description: 'Inspect authorized responsibilities, participants, expressed activity and exact retained content. Begin with mode=usage. Projections and messages are evidence with stated coverage; absence is not a conclusion about hidden reasoning or unseen work.', inputSchema: { type: 'object', additionalProperties: true } },
-      { type: 'function', name: 'rh_mission_message', description: 'Communicate with an exact participant or a continuing responsibility. Begin with operation=usage; mode also works. For a personal send, display delivery_receipt (state and any alternative.target). A message ID alone confirms storage. Only the sender chooses a new addressee. Delivery does not establish comprehension or resolution.', inputSchema: { type: 'object', additionalProperties: true } },
+      { type: 'function', name: 'rh_mission_message', description: 'Communicate with an exact participant or a continuing responsibility. Use pack_files and unpack_files to share exact research files. Begin with operation=usage; mode also works. For a personal send, display delivery_receipt (state and any alternative.target). A message ID alone confirms storage. Only the sender chooses a new addressee. Delivery does not establish comprehension or resolution.', inputSchema: { type: 'object', additionalProperties: true } },
       ...(this.toolOwners?.formalTools(role) ?? []),
     ]
     if (closeout) tools = tools.filter(tool => ['rh_mission', 'rh_mission_page', 'rh_mission_research_read', 'rh_mission_research_read_page'].includes(tool.name)).concat({
@@ -2006,7 +2010,19 @@ export class ParticipantMissionHost {
       } else if (call.tool === 'rh_mission_inspect') {
         output = await this.requireTools().inspect(call.arguments, binding)
       } else if (call.tool === 'rh_mission_message') {
-        output = await this.requireTools().communicate(messageRequest, binding)
+        if (messageRequest.operation === 'pack_files' || messageRequest.operation === 'unpack_files') {
+          const control = this.requireControl()
+          const transfer = () => {
+            ownerDispatchStarted = true
+            return this.bridge.shareParticipantFiles(messageRequest, binding, execution.workspaceRoot, originalId, context.signal)
+          }
+          // Restoring files reads the immutable Capture and writes only inside this
+          // worker's workspace. Other participants can keep filing during the copy.
+          output = messageRequest.operation === 'unpack_files' && !control.blocked()
+            ? await transfer() : await control.admit(transfer, 'scientific_material')
+        } else {
+          output = await this.requireTools().communicate(messageRequest, binding)
+        }
       } else if (call.tool === 'rh_mission_calculation') {
         const invalidRead = calculationReadFieldError(argumentsObject)
         if (invalidRead) throw invalidRead

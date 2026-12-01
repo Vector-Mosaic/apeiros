@@ -177,12 +177,17 @@ run `python3 -m venv .venv`, then `.venv/bin/python -m pip install PACKAGE`
 and use `.venv/bin/python` to run your program. If it needs different versions
 of the shared libraries, unset `PYTHONPATH` for its private install and run.
 
-When another researcher could use your tool, preserve the exact source through
-the scientific Capture operation. Describe what it computes, how to run it,
-which tool or library versions and inputs it needs, and a useful check on its output.
-Share the Capture and artifact reference. The recipient can retrieve those
-bytes through Mission research read, inspect them and run the checker in their
-own workspace. A private filename alone will not give them the tool.
+When sharing a tool or dataset, list its source and required input files in one
+`rh_mission_message` call, for example
+`{"operation":"pack_files","paths":["check.py","data/curve.json"]}`.
+Paths are relative to your private workspace. Send the returned `capture_handle`
+with the run command, dependencies and a useful check on the output. The
+recipient can recover the exact files with one call to the same tool:
+`{"operation":"unpack_files","capture_handle":"capture:<returned-id>","destination":"curve-check"}`.
+This verifies file sizes and hashes and publishes the files together under the
+named directory in the recipient's workspace. Files are restored as private
+data. For a script, inspect it and run it with the indicated interpreter.
+Individual artifacts remain available through scientific research read.
 
 ## Use available compute efficiently
 

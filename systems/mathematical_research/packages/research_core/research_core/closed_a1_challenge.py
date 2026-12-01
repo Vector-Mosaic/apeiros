@@ -136,7 +136,7 @@ def _answer_authors(store, connection, mission_id, reference, prior, finding, cu
             continue
         provenance = body["provenance"]
         original = provenance.get("original_participant_binding")
-        if provenance.get("bridge") in ("participant_interpret_material", "managed_participant_observation"):
+        if provenance.get("bridge") in ("participant_interpret_material", "managed_participant_observation", "participant_shared_files"):
             original = {key: provenance[key] for key in ("participant_id", "execution_id", "native_thread_id")}
         if original is not None:
             yield ws._historical_participant_identity(connection, project_id=store.project_id, mission_id=mission_id,

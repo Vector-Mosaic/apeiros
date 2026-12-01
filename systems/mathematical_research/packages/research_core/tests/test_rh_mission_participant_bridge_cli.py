@@ -191,6 +191,8 @@ class ParticipantBridgeCliTests(unittest.TestCase):
                 "participant_query_context": QUERY_CONTEXT,
             },
             "capture_participant_material_observation": {"observation": {"source": "native"}},
+            "share_participant_files": {"request": {"operation": "pack_files", "paths": ["table"]},
+                                       "workspace_root": "/fixture/participant", "operation_id": "files.original"},
             "issue_participant_formal_grant": {"request": {"case_id": "case.exact"}},
             "execute_participant_formal": {"request": {"case_id": "case.exact"}, "grant": {"grant_id": "grant.exact"}},
             "open_participant_admission_case": {"request": {"candidate_id": "candidate.exact"}},

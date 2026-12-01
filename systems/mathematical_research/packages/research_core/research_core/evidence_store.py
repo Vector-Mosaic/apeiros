@@ -2639,20 +2639,20 @@ class EvidenceCAS:
     def _read_verified_record_range(
         self, record: BlobRecord, *, offset_bytes: int, max_bytes: int,
     ) -> bytes:
-        """Verify one full physical byte snapshot and return its selected range.
-
-        Hashing and returned bytes share one descriptor. Every call reads and
-        materializes the whole Blob; no bytes escape before integrity succeeds.
-        Only the Store's authorized readers consume this private physical
-        primitive and enforce explicit quarantine/security dispositions. It
-        conveys no authorization or reusable verification capability and does
-        not classify research text by resemblance to credentials.
-        """
-        if type(record) is not BlobRecord:
-            raise TypeError("physical CAS reads require one exact BlobRecord")
+        """Read the complete immutable buffer once and return its verified selected range."""
         if (type(offset_bytes) is not int or offset_bytes < 0
             or type(max_bytes) is not int or max_bytes < 0):
             raise ValueError("physical CAS byte range must be nonnegative")
+        raw = self._verified_record_content(record)
+        if offset_bytes == 0 and max_bytes >= record.length:
+            return raw
+        return raw[offset_bytes:offset_bytes + max_bytes]
+
+    def _verified_record_content(self, record: BlobRecord, *,
+                                 private_sink: Callable[[bytes], Any] | None = None) -> bytes:
+        """Read one pinned CAS object, or stream it to private staging the caller discards on failure."""
+        if type(record) is not BlobRecord:
+            raise TypeError("physical CAS reads require one exact BlobRecord")
         path = self.root / cas_relative_path(record.sha256)
 
         def boundary() -> os.stat_result:
@@ -2677,6 +2677,9 @@ class EvidenceCAS:
         if self.path_for_digest(record.sha256) != path:
             raise EvidenceStoreError("blob_corrupt", "CAS object path changed its physical binding.")
         descriptor = -1
+        total = 0
+        digest = hashlib.sha256()
+        consumer_failed = False
         try:
             descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0)
                                  | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
@@ -2687,12 +2690,31 @@ class EvidenceCAS:
                     raise EvidenceStoreError("blob_corrupt", "CAS object changed while being opened.")
                 if opened.st_size != record.length:
                     raise EvidenceStoreError("blob_corrupt", "CAS object differs from its committed bytes.")
-                # Retain one immutable full buffer, not a bytearray plus a
-                # second whole-Blob copy. The extra byte detects concurrent
-                # growth without following an unbounded tail.
-                raw = stream.read(record.length + 1)
+                if private_sink is None:
+                    # Ordinary reads preserve the single allocation and return that exact
+                    # immutable object. The extra byte detects growth after the initial stat.
+                    raw = stream.read(record.length + 1)
+                    total = len(raw)
+                    digest.update(raw)
+                else:
+                    raw = b""
+                    while total < record.length:
+                        chunk = stream.read(min(record.length - total, 1024 * 1024))
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        digest.update(chunk)
+                        try:
+                            private_sink(chunk)
+                        except OSError:
+                            consumer_failed = True
+                            raise
+                    if stream.read(1):
+                        raise EvidenceStoreError("blob_corrupt", "CAS object grew beyond its committed length.")
                 opened_after = os.fstat(stream.fileno())
         except OSError as exc:
+            if consumer_failed:
+                raise
             code = "blob_corrupt" if exc.errno == errno.ELOOP else "blob_missing"
             raise EvidenceStoreError(code, "CAS object could not be read safely.") from exc
         finally:
@@ -2702,14 +2724,12 @@ class EvidenceCAS:
         if not unchanged(opened, opened_after) or not unchanged(opened_after, after):
             raise EvidenceStoreError("blob_corrupt", "CAS object changed while its bytes were read.")
         # Complete integrity covers bytes outside the selected range too.
-        if len(raw) != record.length or not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), record.sha256):
+        if total != record.length or not hmac.compare_digest(digest.hexdigest(), record.sha256):
             raise EvidenceStoreError("blob_corrupt", "CAS object differs from its committed bytes.")
         self._observe_event(EventKind.CAS_VERIFIED, {
             "digest_sha256": record.sha256, "byte_count": record.length, "status": "passed",
         })
-        if offset_bytes == 0 and max_bytes >= record.length:
-            return raw
-        return raw[offset_bytes:offset_bytes + max_bytes]
+        return raw
 
     def scrub(self, records: Iterable[BlobRecord]) -> tuple[dict[str, Any], ...]:
         results: list[dict[str, Any]] = []

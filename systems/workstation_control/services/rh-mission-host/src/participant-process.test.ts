@@ -69,7 +69,7 @@ class ControlledParticipants implements ParticipantBoundaryFactory {
     this.callbacks.get(executionId)!.onParticipantInputOpportunity({ executionId, threadId: entry.threadId, mode: entry.request.mode })
   }
 
-  async invokeTool(executionId: string, tool: 'rh_mission' | 'rh_mission_calculation' | 'rh_mission_organization', input: JsonObject,
+  async invokeTool(executionId: string, tool: 'rh_mission' | 'rh_mission_calculation' | 'rh_mission_organization' | 'rh_mission_message', input: JsonObject,
     callId: string = randomUUID()) {
     const entry = this.records.get(executionId)
     assert.ok(entry)
@@ -945,6 +945,92 @@ test('the Host routes new and retained tool schemas to one managed launch and ke
   assert.deepEqual(inputs, [plan, plan])
   h.signalStop()
   await h.finish(running)
+})
+
+test('researchers share selected workspace files through the retained message tool', processOptions, async context => {
+  const h = await fixture(context, false, undefined, true)
+  const first = h.start()
+  const initial = await h.awaitStatus(first, value => executions(value).some(item => item.phase === 'running'))
+  const role1 = executions(initial)[0]!
+  for (const name of ['sender', 'recipient']) {
+    const assign = await h.native.invokeTool(String(role1.executionId), 'rh_mission_organization', {
+      operation: 'assign_work', input: {
+        assignment_id: 'assignment.' + name, responsibility_id: h.config.missionId + '.role1', parent_assignment_id: null,
+        role: 'researcher', instructions: 'Check the exact workspace files for this staged research assignment.',
+        participant_id: 'p.' + name, launch_id: 'l.' + name, routine_succession: true,
+      },
+    })
+    assert.equal(assign.success, true, JSON.stringify(assign.body))
+  }
+  const allAssigned = (value: JsonObject) => ['sender', 'recipient'].every(name =>
+    executions(value).some(item => item.participantId === 'p.' + name && item.phase === 'running'))
+  const assigned = executions(await h.awaitStatus(first, allAssigned))
+  const sender = assigned.find(item => item.participantId === 'p.sender')!
+  const recipient = assigned.find(item => item.participantId === 'p.recipient')!
+  const source = String(sender.workspaceRoot), target = String(recipient.workspaceRoot)
+  assert.notEqual(source, target)
+  const files = new Map<string, Buffer>([
+    ['proof.txt', Buffer.from('A∩B\r\n')],
+    ['data/output.bin', Buffer.from([0, 255, 1, 128, 0])],
+    ['data/empty', Buffer.alloc(0)],
+  ])
+  await fs.promises.mkdir(path.join(source, 'data'))
+  for (const [rel, bytes] of files) await fs.promises.writeFile(path.join(source, rel), bytes)
+  await fs.promises.writeFile(path.join(source, 'private-file'), 'outside selection')
+  const message = 'rh_mission_message'
+  const senderId = String(sender.executionId), receiverId = String(recipient.executionId)
+  const messageSchema = (id: string) => h.native.records.get(id)!.request.dynamicTools?.find(tool => tool.name === message)?.inputSchema
+  const checkGuide = async (id: string) => {
+    const hierarchy = h.native.records.get(id)!.request.instructionHierarchy
+    assert.ok(hierarchy)
+    const guide = await fs.promises.readFile(path.join(hierarchy.authorityRoot, 'AGENTS.md'), 'utf8')
+    assert.match(guide, /"operation":"pack_files"/)
+    assert.match(guide, /"operation":"unpack_files"/)
+  }
+  assert.deepEqual(messageSchema(senderId), { type: 'object', additionalProperties: true })
+  const retainedSchema = messageSchema(receiverId)
+  assert.deepEqual(retainedSchema, messageSchema(senderId))
+  const help = await h.native.invokeTool(senderId, message, { operation: 'usage' })
+  assert.equal(help.success, true, JSON.stringify(help.body))
+  assert.match(JSON.stringify(help.body), /pack_files/)
+  assert.match(JSON.stringify(help.body), /unpack_files/)
+  await checkGuide(senderId)
+  const packed = await h.native.invokeTool(senderId, message, { operation: 'pack_files', paths: [...files.keys()] })
+  assert.equal(packed.success, true, JSON.stringify(packed.body))
+  const capture = packed.body.capture_handle
+  assert.equal(typeof capture, 'string')
+  assert.match(String(capture), /^capture:.+/)
+  h.signalStop()
+  await h.finish(first)
+  const proof = object(JSON.parse(await fs.promises.readFile(h.proofPath, 'utf8')))
+  const pauseIds = (object(proof.control_state).pauses as JsonObject[]).map(pause => pause.operation_id)
+  const second = h.start()
+  await h.awaitStatus(second, value => executions(value).some(item => item.phase === 'suspended'))
+  const resume = await h.request('resume', { pause_operation_ids: pauseIds })
+  assert.equal(resume.error, undefined, JSON.stringify(resume))
+  const resumed = executions(await h.awaitStatus(second, allAssigned)).find(item => item.participantId === 'p.recipient')!
+  assert.equal(resumed.executionId, receiverId)
+  assert.equal(resumed.nativeThreadId, recipient.nativeThreadId)
+  assert.deepEqual(messageSchema(receiverId), retainedSchema)
+  await checkGuide(receiverId)
+  const unpacked = await h.native.invokeTool(receiverId, message, {
+    operation: 'unpack_files', capture_handle: capture, destination: 'from-sender',
+  })
+  assert.equal(unpacked.success, true, JSON.stringify(unpacked.body))
+  assert.equal(unpacked.body.status, 'unpacked', JSON.stringify(unpacked.body))
+  for (const [rel, bytes] of files) assert.deepEqual(await fs.promises.readFile(path.join(target, 'from-sender', rel)), bytes)
+  const native = process.env.RH_MANAGED_NATIVE_CODEX
+  if (native) {
+    const received = [...files.keys()].map(rel => path.join('from-sender', rel))
+    const verify = spawnSync(native, ['sandbox', '--', '/usr/bin/sha256sum', '--', ...received], { cwd: target, encoding: 'utf8' })
+    assert.equal(verify.status, 0, verify.stderr)
+    assert.deepEqual(verify.stdout.trimEnd().split('\n'), [...files].map(([rel, bytes]) =>
+      createHash('sha256').update(bytes).digest('hex') + '  ' + path.join('from-sender', rel)))
+  }
+  await missing(path.join(target, 'from-sender/private-file'))
+  await missing(path.join(source, 'from-sender'))
+  h.signalStop()
+  await h.finish(second)
 })
 
 test('explicit pause survives actual process restart and only exact operator release resumes the original participant', processOptions, async context => {

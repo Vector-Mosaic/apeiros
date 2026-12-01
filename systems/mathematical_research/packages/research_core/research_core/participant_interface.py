@@ -551,6 +551,12 @@ class ParticipantMissionInterfaceMixin:
                     "mode": parsed["mode"], "project_commit_cut": cut, "result": result,
                     **({"page_images": page_images} if page_images is not None else {})}
 
+    def share_participant_files(self, request: Mapping[str, Any], *, binding: Mapping[str, Any],
+                                workspace_root: str, operation_id: str) -> Mapping[str, Any]:
+        from .participant_file_transfer import share_participant_files
+        return share_participant_files(self, request, binding=binding, workspace_root=workspace_root,
+                                       operation_id=operation_id)
+
     def capture_participant_material_observation(self, observation: Mapping[str, Any], *, binding: Mapping[str, Any]) -> Mapping[str, Any]:
         from .mission_evidence import RawCaptureArtifactInput, prepare_raw_capture, commit_raw_capture
         authority = self._participant_authority(binding, custody=True)
