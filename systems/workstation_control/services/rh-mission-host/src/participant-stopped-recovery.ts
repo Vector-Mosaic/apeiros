@@ -8,11 +8,11 @@ import { ParticipantCommunications, participantDigest, type ParticipantCommunica
 import { readStoppedParticipantControl, type ParticipantControlBinding } from './participant-control.js'
 import { ParticipantDirectionCustody } from './participant-directions.js'
 import { checkFailedScheduler } from './participant-stopped-directions.js'
-import { ParticipantCalculations, isPriorTerminalMaterialUnavailable, type CalculationRecord, type CalculationDisposition } from './participant-calculations.js'
+import { ParticipantCalculations, isPriorTerminalMaterialUnavailable, verifyRetainedCompletedCalculation, type CalculationRecord, type CalculationDisposition } from './participant-calculations.js'
 import { verifyPriorRetiredCalculation } from './participant-calculation-retirement.js'
 import { heldFamilyAtReboot, verifyRebootWitness, verifyCurrentReboot } from './participant-stopped-reboot.js'
 import { verifyClosedRetiredPreflight } from './participant-stopped-former.js'
-import { containedHelperCommandFamily, failedCommandFamily, readContainedHelperCommandOriginal, readFailedCommandOriginal,
+import { containedHelperCommandFamily, failedCommandFamily, readContainedHelperCommandOriginal, readFailedCommandOriginal, retainedCompletedFamily,
   type ContainedHelperCommand, type FailedCommandFamily, unstartedPeerFamily, verifyPeerNativeFiles } from './participant-stopped-family.js'
 import { requireCurrentStoppedCommandScope, verifyStoppedCommandScope } from './participant-stopped-physical-closure.js'
 import { identifyStoppedAuxiliaryReaders } from './participant-stopped-readers.js'
@@ -1093,8 +1093,43 @@ function verifyUnavailableCalculation(request: StoppedParticipantRecoveryRequest
   }
 }
 
-async function heldServiceCalculations(context: Context, execution: ParticipantExecutionRecord, closures: readonly ParticipantClosedNativeCustody[],
-  observedPause: string, startup?: FailedCommandFamily) {
+function checkCompletedFamilyRegistration(missionId: string, execution: ParticipantExecutionRecord,
+  closures: readonly ParticipantClosedNativeCustody[], record: CalculationRecord) {
+  const originals = closures.filter(closed => closed.executionId === execution.executionId
+    && closed.nativeThreadId === record.registeredBy.nativeThreadId && closed.custodyId === record.launchScope.custodyId)
+  if (record.schemaVersion !== 'workstation_control.rh_calculation_custody.v1' || record.missionId !== missionId
+      || record.registeredBy.executionId !== execution.executionId || record.registeredBy.participantId !== execution.participantId
+      || record.workspaceRoot !== execution.workspaceRoot || originals.length !== 1) {
+    throw new Error('stopped_recovery_completed_calculation_binding_changed')
+  }
+  verifyRetainedCompletedCalculation(record,originals[0]!)
+}
+
+export async function inspectCompletedFamilyRegistrations(directory: string, missionId: string, execution: ParticipantExecutionRecord,
+  closures: readonly ParticipantClosedNativeCustody[], records: CalculationRecord[]) {
+  const checks = []
+  for (const record of records) {
+    checkCompletedFamilyRegistration(missionId,execution,closures,record)
+    await ParticipantCalculations.inspectRetainedCompletedMaterials(record,directory)
+    checks.push({calculation_id:record.plan.calculationId,registration_sha256:participantDigest(record),completed_registration:record})
+  }
+  return checks
+}
+
+export function replayCompletedFamilyRegistrations(missionId: string, execution: ParticipantExecutionRecord,
+  closures: readonly ParticipantClosedNativeCustody[], checks: JsonObject[]) {
+  const ids = new Set<string>()
+  for (const check of checks) {
+    const record = obj(check.completed_registration) as unknown as CalculationRecord
+    if (check.calculation_id !== record.plan.calculationId || check.registration_sha256 !== participantDigest(record)
+        || ids.has(record.plan.calculationId)) throw new Error('stopped_recovery_completed_calculation_original_changed')
+    ids.add(record.plan.calculationId)
+    checkCompletedFamilyRegistration(missionId,execution,closures,record)
+  }
+}
+
+async function heldServiceCalculations(context: Context, execution: ParticipantExecutionRecord, row: JsonObject,
+  closures: readonly ParticipantClosedNativeCustody[], observedPause: string, startup?: FailedCommandFamily) {
   const directory = path.join(context.request.runtime_dir,'participant-calculations')
   const records = await ParticipantCalculations.listStoppedForExecution(directory,context.request.mission_id,execution.executionId)
   const status = obj(execution.lastNativeState), calculationStatus = status.calculations === undefined ? null : obj(status.calculations)
@@ -1102,6 +1137,11 @@ async function heldServiceCalculations(context: Context, execution: ParticipantE
   const unknown = startup ? [{nativeThreadId:startup.native_thread_id,turnId:startup.turn_id,itemId:startup.item_id,
     processId:null,status:'failed',exitCode:-1,descendantStatus:'unestablished'}] : []
   const selected = selectedUnavailable(context.request,execution.executionId)
+  // Completed executions store a bare native snapshot. Each independent registration
+  // must carry its own original terminal observation and physically verified materials.
+  if (context.request.contained_pending_outputs && retainedCompletedFamily(execution,row) && !calculationStatus && !selected.length) {
+    return inspectCompletedFamilyRegistrations(directory,context.request.mission_id,execution,closures,records)
+  }
   if (!same(selected.map(c=>c.calculation_id).sort(),reports.filter(r=>r.state === 'pending').map(r=>r.calculation_id).sort())
       || (calculationStatus && (calculationStatus.status !== (startup || selected.length ? 'pending' : 'ready') || !same(calculationStatus.unregistered_pending_commands,unknown)
       || !same(calculationStatus.unresolved_native_helpers,[])))
@@ -1201,7 +1241,7 @@ async function heldServiceEffects(context: Context, baselines: ParticipantExecut
       : request.contained_startup_failure
       ? stoppedStartupFamily(execution,row,before,after,pause.id,physical,request.original_pause.operation_id,startup)
       : stoppedOutputFamily(execution,row,before,after,pause.id,physical,material?.allowed,request.original_pause.operation_id)
-    const calculations = await heldServiceCalculations(context,execution,[family.closed,...family.helpers],pause.id,startup)
+    const calculations = await heldServiceCalculations(context,execution,row,[family.closed,...family.helpers],pause.id,startup)
     currentFamilies.set(execution.executionId,list(family.proof.open_native_threads).map(v=>str(v)))
     plans.push({execution,closed:family.closed,helperClosures:family.helpers,inputs:[],collections:[],interruptions:pending?.interruptions ?? material?.interruptions,originals:[{
       kind:pending ? 'held_family_after_pending_outputs' : request.contained_startup_failure ? 'held_family_after_startup_failure' : 'held_family_after_output_interruption',
@@ -1262,13 +1302,16 @@ async function replayHeldServiceSource(request: StoppedParticipantRecoveryReques
     : stoppedOutputFamily(baseline,row,before,after,pause.id,physical,guarded?.allowed,request.original_pause.operation_id)
   const calculations = list(source.calculations).map(v=>obj(v)), previous = obj(baseline.lastNativeState)
   const reports = previous.calculations === undefined ? [] : list(obj(previous.calculations).calculations).map(v=>obj(v))
+  const bareCompletion = request.contained_pending_outputs && retainedCompletedFamily(baseline,row)
+    && previous.calculations === undefined && !selectedUnavailable(request,baseline.executionId).length
+  if (bareCompletion) replayCompletedFamilyRegistrations(request.mission_id,baseline,[family.closed,...family.helpers],calculations)
   if (!same(family.closed,source.closed) || !same(family.proof,source.proof) || !same(family.helpers,source.helpers)
       || !same(family.helpers,receipt.helper_closures)
       || family.helpers.some(h=>!same(execution.nativeHelpers?.[h.nativeThreadId]?.closedNativeCustodies[h.custodyId],h))
       || !same(original?.facts ?? [],source.interrupted_originals ?? [])
       || !same(receipt.interrupted_collection_keys ?? [],original?.interruptions.map(c=>c.collectionKey) ?? [])
-      || calculations.length !== reports.length || calculations.some(fact=>
-        !reports.some(r=>r.calculation_id === fact.calculation_id && participantDigest(r) === fact.report_sha256))) {
+      || (!bareCompletion && (calculations.length !== reports.length || calculations.some(fact=>
+        !reports.some(r=>r.calculation_id === fact.calculation_id && participantDigest(r) === fact.report_sha256))))) {
     throw new Error('stopped_recovery_interrupted_family_receipt_changed')
   }
   for (const report of reports.filter(r=>r.state === 'not_launched')) {

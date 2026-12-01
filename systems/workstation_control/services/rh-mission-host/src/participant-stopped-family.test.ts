@@ -133,13 +133,20 @@ test('verified service closure preserves a completed Goal and its finished, stil
   f.row.native_helpers = [{nativeThreadId:'helper',nativeCustodyId:'helper-session',pending_native_output_collections:[]}]
   const receipt = {basis:'verified_service_cgroup_closure',observed_at:stoppedAt,evidence_sha256:'1'.repeat(64)}
   const recover = () => stoppedPendingOutputFamily(f.execution,f.row,f.before,f.after,'pause',receipt,'shutdown',[])
+  assert.equal(recover().proof.basis,'completed_original_goal')
+  // parkExecution changes phase before it can update lastNativeState.
+  f.execution.phase = 'suspending'
+  f.execution.lastNativeState = structuredClone(f.native)
   const result = recover()
   assert.equal(result.proof.basis,'completed_original_goal')
   assert.deepEqual(result.proof.open_native_threads,['helper','root'])
   assert.deepEqual(result.helpers,[{executionId:'execution',nativeThreadId:'helper',custodyId:'helper-session',
     commands:[failedCommand],finalCommandSequence:1,closedAt:stoppedAt}])
   await verifyPeerNativeFiles(result.proof)
-  assert.throws(()=>unstartedPeerFamily(f.execution,f.row,f.before,f.after,'pause',true),/open_helper_not_held/)
+  assert.throws(()=>unstartedPeerFamily(f.execution,f.row,f.before,f.after,'pause',true),/completed_assignment_unestablished/)
+  f.execution.lastNativeState.observedAt = '2026-11-23T20:30:01.000Z'
+  assert.throws(recover,/open_helper_not_held/)
+  f.execution.lastNativeState = f.native
   child.latestTurn.status = 'inProgress'
   assert.throws(recover,/open_helper_not_held/)
   child.latestTurn.status = 'completed'

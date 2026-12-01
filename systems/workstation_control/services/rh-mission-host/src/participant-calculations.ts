@@ -545,6 +545,53 @@ function hasSettledOriginal(record: CalculationRecord, outcome: CalculationDispo
     && result.exited === true && Number.isSafeInteger(result.exitCode) && result.descendantStatus === 'settled'
 }
 
+function closedTerminalCommand(record: CalculationRecord, closed: ParticipantClosedNativeCustody) {
+  const target = record.target
+  if (!target || closed.custodyId !== record.launchScope.custodyId || closed.executionId !== target.executionId
+      || closed.nativeThreadId !== target.nativeThreadId || closed.finalCommandSequence === null
+      || closed.finalCommandSequence <= record.launchScope.afterCommandSequence) return null
+  const matches = closed.commands.filter(command => command.itemId === target.itemId)
+  const command = matches[0]
+  if (matches.length !== 1 || !command || command.turnId !== target.turnId || command.processId !== target.processId
+      || !['completed', 'failed'].includes(command.status) || command.descendantStatus !== 'settled'
+      || !Number.isSafeInteger(command.exitCode)) return null
+  return command
+}
+
+/** Bind an original workload completion to its independently closed native command.
+ * The stopped owner retains this registration and can replay it after the workspace changes. */
+export function verifyRetainedCompletedCalculation(record: CalculationRecord, closed: ParticipantClosedNativeCustody): void {
+  const { observation, retainedTerminal, plan } = record
+  if (record.schemaVersion !== SCHEMA || record.stop !== null || record.admission.planDigest !== calculationPlanDigest(plan)
+      || !['supported', 'unverified'].includes(record.admission.state) || !retainedTerminal || !record.target
+      || !observation || observation.state !== 'stopped' || observation.disposition !== 'completed'
+      || observation.reason !== 'terminal_workload_state_retained' || !hasSettledOriginal(record, observation)) {
+    throw new Error('stopped_calculation_original_completion_unconfirmed')
+  }
+  const native = observation.nativeOutcome!, result = native.result!, command = closedTerminalCommand(record, closed)
+  if (!command || !Number.isSafeInteger(closed.finalCommandSequence)
+      || !Number.isSafeInteger(record.launchScope.afterCommandSequence) || record.launchScope.afterCommandSequence < 0
+      || typeof native.operationId !== 'string' || !native.operationId.length || native.reason !== null
+      || result.controlApplied !== false || result.outputOwner !== 'original_native_operation' || result.exitCode !== command.exitCode) {
+    throw new Error('stopped_calculation_original_command_unconfirmed')
+  }
+  const { receipt, files } = retainedTerminal
+  if (canonical(observation.receipt) !== canonical(receipt) || canonical(observation.files) !== canonical(files)
+      || receipt.schemaVersion !== 'workstation_control.rh_calculation_state.v1' || receipt.disposition !== 'completed'
+      || receipt.continuation !== null || receipt.exitCode !== command.exitCode || (plan.quotaPolicy === 'finish_local' && command.exitCode !== 0)
+      || receipt.calculationId !== plan.calculationId || receipt.runToken !== plan.runToken || receipt.sourceIdentity !== plan.source.identity
+      || canonical(receipt.parameters) !== canonical(plan.parameters) || canonical(receipt.inputs) !== canonical(plan.inputs)
+      || canonical(receipt.resumedFrom) !== canonical(plan.resumeFrom ?? null) || canonical(receipt.resumedMaterials) !== canonical(plan.resumeMaterials ?? null)
+      || !Number.isSafeInteger(receipt.revision) || receipt.revision < 1 || !files.length || receipt.files.length !== files.length
+      || new Set(files.map(file => file.path)).size !== files.length || !files.every((pin, index) => {
+        const file = receipt.files[index]!
+        return file.path === pin.path && path.isAbsolute(pin.path) && path.normalize(pin.path) === pin.path && inside(record.workspaceRoot, pin.path)
+          && file.identity === pin.identity && /^sha256:[0-9a-f]{64}$/.test(pin.identity) && file.size === pin.size
+          && Number.isSafeInteger(pin.size) && pin.size >= 0 && Number.isSafeInteger(pin.dev) && Number.isSafeInteger(pin.ino) && pin.ino > 0
+          && Number.isFinite(pin.mtimeMs) && Number.isFinite(pin.ctimeMs)
+      })) throw new Error('stopped_calculation_original_material_unconfirmed')
+}
+
 /** The original computation has ended, although its result still cannot be relied on. */
 export function hasUnverifiedLocalExit(record: CalculationRecord, outcome: CalculationDisposition): boolean {
   return record.plan.quotaPolicy === 'finish_local' && record.admission.state === 'supported' && record.stop === null
@@ -1127,6 +1174,13 @@ export class ParticipantCalculations {
     }
     return retained
   }
+  /** Re-read all workload files at the stopped inspection boundary. No observation is published. */
+  static async inspectRetainedCompletedMaterials(record: CalculationRecord, directory: string): Promise<void> {
+    const reader = new ParticipantCalculations({ directory, missionId: record.missionId,
+      get owners(): CalculationOwners { throw new Error('stopped_calculation_native_owner_unavailable') } })
+    const actual = await reader.completedMaterials(record, true)
+    if (canonical(actual) !== canonical(record.retainedTerminal)) throw new Error('stopped_calculation_original_material_unconfirmed')
+  }
   /** The stopped recovery owner supplies its own authenticated closure under the
    * actual runtime lease. Inspection has no native or publication capability. */
   static async inspectClosedCompletion(input: {
@@ -1160,14 +1214,8 @@ export class ParticipantCalculations {
   }
   private async closedCompletion(record: CalculationRecord, closed: ParticipantClosedNativeCustody, publish = true): Promise<CalculationDisposition> {
     const target = record.target!
-    const commands = closed.commands.filter(command => command.itemId === target.itemId)
-    const command = commands[0]
-    if (closed.custodyId !== record.launchScope.custodyId || closed.executionId !== target.executionId || closed.nativeThreadId !== target.nativeThreadId
-        || closed.finalCommandSequence === null || closed.finalCommandSequence <= record.launchScope.afterCommandSequence
-        || commands.length !== 1 || !command || command.turnId !== target.turnId || command.processId !== target.processId
-        || !['completed', 'failed'].includes(command.status) || command.descendantStatus !== 'settled' || !Number.isSafeInteger(command.exitCode)) {
-      return pending('closed_calculation_command_not_confirmed', target)
-    }
+    const command = closedTerminalCommand(record, closed)
+    if (!command) return pending('closed_calculation_command_not_confirmed', target)
     try {
       const retained = await this.completedMaterials(record, !publish)
       if (retained.receipt.exitCode !== command.exitCode) throw new Error('calculation_receipt_exit_mismatch')

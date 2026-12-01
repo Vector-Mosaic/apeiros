@@ -7,11 +7,13 @@ import path from 'node:path'
 import test from 'node:test'
 
 import type { ManagedParticipantCommandOutcome } from '../../../packages/codex-thread-core/dist/index.js'
-import { CalculationRegistrationAttempt, ParticipantCalculations, calculationPlanDigest, calculationInlineCommand, calculationSavedBasis, hasUnverifiedLocalExit, verifyCalculationPlanSupport,
+import { CalculationRegistrationAttempt, ParticipantCalculations, calculationPlanDigest, calculationInlineCommand, calculationSavedBasis, hasUnverifiedLocalExit, verifyCalculationPlanSupport, verifyRetainedCompletedCalculation,
   type CalculationOwners, type CalculationPlan, type CalculationOriginal, type CalculationTarget, type CalculationDemonstrationWitness, type CalculationDisposition } from './participant-calculations.js'
 import { ParticipantOperationCustody } from './participant-results.js'
 import { createParticipantCalculationStop } from './participant-runtime.js'
-import type { ParticipantClosedNativeCustody, ParticipantExecutionRecord } from './participant-state.js'
+import { participantRequestBindingMetadata, type ParticipantClosedNativeCustody, type ParticipantExecutionRecord } from './participant-state.js'
+import { retainedCompletedFamily, stoppedPendingOutputFamily, verifyPeerNativeFiles } from './participant-stopped-family.js'
+import { inspectCompletedFamilyRegistrations, replayCompletedFamilyRegistrations } from './participant-stopped-recovery.js'
 
 const caller = { participantId: 'researcher-one', executionId: 'execution-original', nativeThreadId: 'thread-original' }
 
@@ -314,6 +316,82 @@ test('an exact closed command can establish prior completion without a new nativ
   await fs.promises.writeFile(path.join(f.workspace, 'state.json'), '{"next":10,"sum":46}')
   assert.equal((await stop()).status, 'pending', 'same-size changed material invalidates replay')
   assert.deepEqual(f.calls, calls)
+})
+
+test('a completed Goal retains its original calculation across shutdown and cold replay without a pause report', async t => {
+  const f = await fixture(t)
+  f.owners.readPlanSupport = async (_actor, plan) => ({ state:'unverified', planDigest:calculationPlanDigest(plan),
+    evidence:{reason:'actual_demonstration_original_unavailable'} })
+  await f.store.register('register', caller, f.plan)
+  f.launch()
+  f.finish()
+  await f.receipt('completed', 1, true)
+  assert.equal((await f.store.stop(caller.executionId, f.plan.calculationId, 'original-hold')).reason, 'terminal_workload_state_retained')
+  const records = await ParticipantCalculations.listStoppedForExecution(f.options.directory, f.options.missionId, caller.executionId)
+  assert.equal(records.length, 1)
+  const record = records[0]!
+  assert.equal(record.stop, null)
+  assert.equal(record.admission.state, 'unverified')
+  const command = {itemId:f.target.itemId, turnId:f.target.turnId, processId:f.target.processId,
+    status:'completed', exitCode:0, descendantStatus:'settled'} as const
+  const observedAt = new Date().toISOString()
+  const native = {threadId:caller.nativeThreadId,executionId:caller.executionId,mode:'goal',freshness:'fresh',observedAt,
+    lifecycle:'suspended',goalStatus:'complete',activeTurnId:null,threadStatus:{type:'idle'},latestTurn:{id:f.target.turnId,status:'completed'},
+    pendingOwnerOperations:0,readErrors:[],uncertainInputs:[],commandCoverage:'connection_lifetime',commands:[command],internalHelpers:[],
+    control:{executionId:caller.executionId,custodyId:record.launchScope.custodyId,held:true,helpersCoverage:'current_family_incarnation',
+      helperGeneration:0,helperMembers:[],admittedToolCalls:[],unresolvedCodeModeExecutions:[],admittedTools:0,activeInference:0,
+      activeOwnerOperations:0,blockedTools:0,waitingInference:0,familyAdmittedTools:0,familyActiveInference:0,familyActiveOwnerOperations:0,
+      familyWaitingInference:0,commandSequence:1}}
+  const execution = {...caller,nativeCustodyId:record.launchScope.custodyId,role:'researcher',workspaceRoot:f.workspace,
+    phase:'suspending',lastNativeState:native,nativeHelpers:{},nativeCodeModeCollections:{},closedNativeCustodies:{},
+    request:{mode:'goal',developerInstructions:'Research the assigned question.'}} as unknown as ParticipantExecutionRecord
+  const held = {...execution,phase:'completed',lastNativeState:structuredClone(native),native_helpers:[],pending_native_output_collections:[],
+    requestBindingMetadata:participantRequestBindingMetadata(execution.request)}
+  const rollout = path.join(f.workspace, 'rollout-original-' + caller.nativeThreadId + '.jsonl')
+  await fs.promises.writeFile(rollout,'retained original')
+  const stat = await fs.promises.stat(rollout)
+  const before = {observed_at:observedAt,unit:{MainPID:'17',ActiveState:'deactivating'},processes:[{pid:19,ppid:17,start_ticks:190,
+    workspace_root:f.workspace,canonical_fds:[{fd:3,path:rollout,device:stat.dev,inode:stat.ino,bytes:stat.size}]}]}
+  const after = {observed_at:observedAt,processes:[]}
+  const receipt = {basis:'verified_service_cgroup_closure',observed_at:observedAt,evidence_sha256:'1'.repeat(64)}
+  assert.equal(retainedCompletedFamily(execution,held), true)
+  const family = stoppedPendingOutputFamily(execution,held,before,after,'original-hold',receipt,'shutdown',[])
+  assert.equal(family.proof.basis, 'completed_original_goal')
+  await verifyPeerNativeFiles(family.proof)
+  const closures = [family.closed,...family.helpers]
+  const inspect = () => inspectCompletedFamilyRegistrations(f.options.directory,f.options.missionId,execution,closures,records)
+  const checks = await inspect()
+  const replay = () => replayCompletedFamilyRegistrations(f.options.missionId,execution,closures,checks)
+  assert.deepEqual(checks[0]!.completed_registration, record)
+  assert.equal(checks[0]!.completed_registration.admission.state, 'unverified')
+  assert.equal(Object.hasOwn(checks[0]!, 'report_sha256'), false)
+  replay()
+  assert.deepEqual(await f.store.read(caller.executionId, f.plan.calculationId), record)
+  assert.deepEqual(f.calls, ['poll'])
+
+  const wrongFrontier = {...family.closed,finalCommandSequence:record.launchScope.afterCommandSequence}
+  const unresolvedCommand = {...command,descendantStatus:'unestablished'} as const
+  for (const wrong of [wrongFrontier, {...family.closed,custodyId:'other'}, {...family.closed,commands:[unresolvedCommand]},
+    {...family.closed,commands:[command,command]}, {...family.closed,commands:[{...command,exitCode:1}]}]) {
+    assert.throws(()=>verifyRetainedCompletedCalculation(record,wrong), /original_command_unconfirmed/)
+  }
+  const observation = record.observation!, original = observation.nativeOutcome!
+  const changed = {...record,observation:{...observation,nativeOutcome:{...original,result:{...original.result!,sourceCommandMatches:false}}}}
+  assert.throws(()=>verifyRetainedCompletedCalculation(changed,family.closed), /original_completion_unconfirmed/)
+  const partial = {...record,retainedTerminal:null}
+  assert.throws(()=>verifyRetainedCompletedCalculation(partial,family.closed), /original_completion_unconfirmed/)
+  const forged = structuredClone(checks)
+  forged[0]!.completed_registration.registrationOperationId = 'other'
+  assert.throws(()=>replayCompletedFamilyRegistrations(f.options.missionId,execution,closures,forged), /original_changed/)
+
+  const raw = await fs.promises.readFile(f.plan.stateReceiptPath)
+  await fs.promises.writeFile(f.plan.stateReceiptPath,JSON.stringify({...record.retainedTerminal!.receipt,revision:2}))
+  await assert.rejects(inspect,/terminal_receipt_changed/)
+  await fs.promises.writeFile(f.plan.stateReceiptPath,raw)
+  await fs.promises.writeFile(record.retainedTerminal!.files[0]!.path,'{"next":10,"sum":46}')
+  await assert.rejects(inspect,/saved_material_changed/)
+  replay()
+  assert.deepEqual(f.calls, ['poll'])
 })
 
 test('an uncertain stop retains original action and restart reconciles without duplicate input', async t => {

@@ -352,6 +352,14 @@ export function stoppedStartupFamily(execution: ParticipantExecutionRecord, row:
   return stoppedFamily(execution,row,before,after,pauseId,true,false,target,undefined,true,{physicalClosure,operatorStopId,startupClosure:true})
 }
 
+/** A shutdown pass first marks the index as suspending. Until it records another
+ * native observation, the exact completed snapshot still belongs to the held family. */
+export function retainedCompletedFamily(execution: ParticipantExecutionRecord, row: JsonObject): boolean {
+  const held = object(row.lastNativeState)
+  return row.phase === 'completed' && held.participant === undefined && held.calculations === undefined
+    && (execution.phase === 'completed' || (execution.phase === 'suspending' && same(held,execution.lastNativeState)))
+}
+
 function stoppedFamily(execution: ParticipantExecutionRecord, row: JsonObject, before: JsonObject, after: JsonObject,
   pauseId: string, roleGeneral: boolean, failedScheduler: boolean, failed?: FailedCommandFamily,
   contained?: {target: ContainedHelperCommand; physicalClosure: JsonObject}, allowUsageLimited = false,
@@ -459,6 +467,7 @@ function stoppedFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
   if (rootOutput) requireFact(failedOutputTurn(native,rootOutput,true), 'output_root_not_held')
   const closed = closeHeldMember(execution,native,text(execution.nativeCustodyId),execution.closedNativeCustodies,closeTime,failed,rootOutput)
   let containedOriginal: JsonObject | undefined
+  const stoppedCompletedFamily = serviceStop !== undefined && retainedCompletedFamily(execution,row)
   const helpers: ParticipantClosedNativeCustody[] = [], members = rows(root.helperMembers), snapshots = rows(native.internalHelpers)
   const expectedFiles = new Set([closed.nativeThreadId]), retainedIds = new Set<string>(), currentMembers = new Set<string>()
   for (const member of members) {
@@ -487,9 +496,7 @@ function stoppedFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
         && same({...old,closedAt:closeTime},result), 'retired_helper_original_changed')
     } else {
       // Host records drained completion before it closes the family's native Sessions.
-      const stoppedCompletedFamily = serviceStop !== undefined && execution.phase === 'completed'
-        && row.phase === 'completed' && control.helperRetirementEligible !== false
-      const finishedUnderHold = (failedScheduler || stoppedCompletedFamily)
+      const finishedUnderHold = (failedScheduler || (stoppedCompletedFamily && control.helperRetirementEligible !== false))
         && actual.activeTurnId === null && object(actual.threadStatus).type === 'idle'
         && object(actual.latestTurn).status === 'completed' && control.waitingInference === 0 && control.blockedTools === 0
       requireFact((parked || finishedUnderHold) && member.closed === false && !old && actual.lifecycle === 'parking'
