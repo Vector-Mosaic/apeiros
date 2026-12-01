@@ -236,6 +236,17 @@ exact-read sidecar adds no raw-body materialization; existing Store/CAS
 integrity verification may still hash selected bytes. Existing Host private
 JSON paging owns oversized results. No writer or data migration is introduced.
 
+## Working Context citations
+
+On an ordinary `read` of a working Context, each `indispensable_ground[].why`
+displays the author's reason followed by a line identifying the cited revision.
+On indexed Stores, the reader includes an exact handle for a newer revision
+of that source when the same Mission has one at the selected cut. Following
+either handle opens that version through the ordinary reader. The comparison
+establishes which versions exist. A reader evaluates what changed between them.
+The Store retains the authored reason verbatim. A `history_read` of the note
+returns it in that form, as do the source projections used for indexing.
+
 ## Private decision observation
 
 `MissionInterface.observe_mission(request, cursor_mac_key=...)` supplies the

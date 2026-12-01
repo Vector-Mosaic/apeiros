@@ -1613,6 +1613,10 @@ class ExecutiveOrientationTests(unittest.TestCase):
                     readable,
                     {
                         **expected_semantics,
+                        "indispensable_ground": [{
+                            "reference": {"id": "mission:mission.1", "revision": 1},
+                            "why": "The exact Mission purpose bounds the decision.\n[Cited: mission:mission.1@1]",
+                        }],
                         "owner_source_references": expected_source_refs,
                         "immutable_historical_references": expected_historical_refs,
                         "untrusted_material_locators": source[

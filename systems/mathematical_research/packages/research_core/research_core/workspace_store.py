@@ -31828,18 +31828,12 @@ class WorkspaceStore:
             "root_digest": str(commit["root_digest"]), "transition_head_digest": commit["transition_head_digest"],
             "canonical_authority_digest": str(commit["canonical_authority_digest"])})
 
-    def read_indexed_observation_owner(
+    def read_indexed_observation_reference(
         self, *, mission_id: str, kind: str, identity: str,
         source_project_commit: int, revision: int | None = None,
-    ) -> Mapping[str, Any] | None:
-        """Authenticate a single semantic owner through the existing index.
-
-        The authenticated inventory supplies origin, identity and digest; the
-        existing source reader validates exact physical bytes. This is not the
-        old root5 origin-discovery fallback, nor authority for raw source links.
-        Evidence's separately journaled source relations retain their owner read.
-        """
-        from .owner_content_access import _index, current_inventory_posting_at_cut, read_authenticated_source
+    ) -> tuple[Mapping[str, Any], int] | None:
+        """Select an authenticated reference and its origin without loading the source body."""
+        from .owner_content_access import _index, current_inventory_posting_at_cut
         from .owner_content_index import inventory_directory_key
 
         if kind not in {"mission", "strategy", "branch", "candidate", "context", "evidence", "session", "capture-annotation"}:
@@ -31878,9 +31872,28 @@ class WorkspaceStore:
             raise WorkspaceIntegrityError("observation index source binding is inconsistent")
         if origin > source_project_commit:
             return None
+        return expected_reference, origin
+
+    def read_indexed_observation_owner(
+        self, *, mission_id: str, kind: str, identity: str,
+        source_project_commit: int, revision: int | None = None,
+    ) -> Mapping[str, Any] | None:
+        """Read and authenticate the actual source bytes behind the indexed reference."""
+        from .owner_content_access import read_authenticated_source
+
+        mission_id = _require_text(mission_id, "observation Mission")
+        selected = self.read_indexed_observation_reference(
+            mission_id=mission_id, kind=kind, identity=identity, revision=revision,
+            source_project_commit=source_project_commit,
+        )
+        if selected is None:
+            return None
+        reference, origin = selected
+        identity, selected_revision = reference["identity"], reference["revision"]
+        connection = self._direct_recovery_read_connection.get()
         source = read_authenticated_source(connection, project_id=self.project_id,
             reference=reference, indexed_origin_commit=origin)
-        if source.project_id != self.project_id or source.mission_id != mission_id or source.reference != expected_reference or source.origin_commit != origin:
+        if source.project_id != self.project_id or source.mission_id != mission_id or source.reference != reference or source.origin_commit != origin:
             raise WorkspaceIntegrityError("observation index differs from exact source custody")
         provenance = None
         if kind not in {"evidence", "capture-annotation"}:
@@ -31891,8 +31904,8 @@ class WorkspaceStore:
                 raise WorkspaceIntegrityError("indexed observation source provenance disappeared")
             provenance = {"predecessor_revision": row["predecessor_revision"], "created_actor": str(row["created_actor"]), "created_at": str(row["created_at"])}
         return deep_freeze({"kind": kind, "identity": identity, "revision": selected_revision,
-            "project_commit": origin, "payload_digest": posting.payload_digest,
-            "owner": {"mission_id": mission_id, "reference": expected_reference,
+            "project_commit": origin, "payload_digest": reference["payload_sha256"],
+            "owner": {"mission_id": mission_id, "reference": reference,
                       "document": deep_thaw(source.document), "revision_provenance": provenance}})
 
     def read_observation_capture_page(

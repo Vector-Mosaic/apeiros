@@ -473,6 +473,82 @@ console.log(JSON.stringify(results));
         self.assertNotEqual(current["result"]["items"][0]["id"], later["result"]["items"][0]["id"])
         self.assertEqual(current["result"]["items"][0]["id"], "context:research-history@2")
 
+    def test_working_note_citation_selection_and_followthrough(self):
+        from research_core.mission_retrieval import research_retrieve
+
+        worker = self._assignment("assignment.working-note-reader")
+        first = self._context("depth-test", "Depth 47 suffices; the dimension is unevaluated.")
+        self._context("local-test", "The local test leaves the derivative open.")
+        reasons = ["The comparison now reaches depth 47.", "Local vanishing alone leaves both outcomes open."]
+        sources = ["context:depth-test", "context:local-test"]
+        filed = self._execute(RECORD_CONTEXT, {
+            "context_id": "context:comparison", "subject": "A finite comparison.",
+            "question": "Which conclusions can we draw?",
+            "material": [{"id": source, "why": reason} for source, reason in zip(sources, reasons)],
+            "known_omissions": ["The derivative is still unknown."],
+            "restricted_uses": ["Use the specified curve."],
+        })
+        self.assertEqual(filed["status"], "completed", filed)
+        evidence = self._execute("interpret_material", {
+            "evidence_id": "evidence:companion-test", "interpretation": "The recorded local test vanishes.",
+            "scope": "The finite fixture only.", "strength": "exact_finite_identity",
+            "significance": "A distinct finite test.", "limitations": [],
+            "capture_scopes": [{"adopted_root_material": {"channel": "shell", "content": "0"},
+                                "exact_scope": "The selected local output.", "coverage": "complete_artifact"}],
+        }, binding=worker)
+        self.assertEqual(evidence["status"], "completed", evidence)
+        note = "context:comparison@1"
+        ids = [note, "evidence:companion-test@1"]
+        before = self._read("read", ids=ids, binding=worker)
+        self._context("depth-test", "Depth 42 suffices; the dimension is unevaluated.", previous=first)
+        after = self._read("read", ids=ids, binding=worker)
+        executive = self._execute("retrieve", {"mode": "read", "purpose": "Compare the cited mathematics.",
+                                               "ids": ids}, binding=self.role1)
+        self.assertEqual(executive["status"], "completed", executive)
+        self.assertEqual(executive["result"]["items"], after["result"]["items"])
+
+        # This is how Role1 selected the grounds at BSD Store cut 37539.
+        # The worker saw the strings returned by this JS, not sibling metadata.
+        selector = """
+const fs = require('node:fs');
+const b = JSON.parse(fs.readFileSync(0, 'utf8'));
+const p = JSON.parse(b.result.items[0].readable_content);
+const visible = [p.question,p.known_omissions,p.restricted_uses,p.indispensable_ground.map(z=>z.why)];
+console.log(JSON.stringify(visible));
+"""
+        def displayed(receipt):
+            run = subprocess.run(["node", "-e", selector], input=json.dumps(receipt),
+                                 capture_output=True, text=True, check=True)
+            return json.loads(run.stdout)
+
+        first_visible = displayed(before)
+        last_visible = displayed(after)
+        self.assertEqual(first_visible[:3], ["Which conclusions can we draw?",
+                                             ["The derivative is still unknown."], ["Use the specified curve."]])
+        self.assertEqual(last_visible[:3], first_visible[:3])
+        old, new, stable = "context:depth-test@1", "context:depth-test@2", "context:local-test@1"
+        self.assertEqual(first_visible[3], [f"{reasons[0]}\n[Cited: {old}]", f"{reasons[1]}\n[Cited: {stable}]"])
+        self.assertEqual(last_visible[3], [f"{reasons[0]}\n[Cited: {old} | Newer at this read: {new}]",
+                                           first_visible[3][1]])
+        handles = [token.rstrip("]") for reason in last_visible[3] for token in reason.split()
+                   if token.startswith("context:")]
+        followed = self._read("read", ids=handles, binding=worker)["result"]["items"]
+        self.assertEqual([item["id"] for item in followed], [old, new, stable])
+        self.assertEqual([json.loads(item["readable_content"])["treatments"]["retained"]["account"]
+                          for item in followed], ["Depth 47 suffices; the dimension is unevaluated.",
+                                                  "Depth 42 suffices; the dimension is unevaluated.",
+                                                  "The local test leaves the derivative open."])
+
+        with self.store.direct_recovery_read_scope():
+            at_cut, cut = research_retrieve(self.interface, {"mode": "read", "ids": ids,
+                "purpose": "Reconstruct the earlier worker view."}, caller={"mission_id": "mission.1", **worker},
+                research_query_context=self.key, project_commit_cut=before["project_commit_cut"])
+        self.assertEqual(cut, before["project_commit_cut"])
+        self.assertEqual(displayed({"result": deep_thaw(at_cut)}), first_visible)
+        history = self._read("history_read", ids=[note], include_raw_bodies=False, binding=worker)
+        authored = json.loads(history["result"]["items"][0]["readable_content"])
+        self.assertEqual([ground["why"] for ground in authored["indispensable_ground"]], reasons)
+
     def test_shared_reads_do_not_add_write_power_or_accept_wrong_mission_binding(self):
         for request in ({"mode": "record_strategy"}, {"operation": "record_strategy", "input": {}},
                         {"mode": "retrieve", "selection": {"mode": "proof_attention", "purpose": "not a shared read"}}):

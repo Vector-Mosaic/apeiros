@@ -117,6 +117,12 @@ For example, a new estimate might remove a specific endpoint restriction in an o
 
 ### Read qualifications and source attachments
 
+In an ordinary working Context read, each `indispensable_ground[].why` ends
+with the exact handle its author cited. If the indexed source has a newer
+revision at your read cut, the same line gives that handle too. Open either
+handle with `read` to compare the mathematics. To quote or reuse the author's
+original reason, use `history_read` on the exact Context.
+
 Request the worked Code Mode example from the reader with
 `{mode: "usage", topics: ["reads"]}` and display
 `reply.result.exact_read_guide.code_mode` after parsing the reply. Use the

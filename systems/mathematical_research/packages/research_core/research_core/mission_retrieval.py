@@ -269,9 +269,38 @@ def _attach_working_record_navigation(service: Any, items: list, *, cut: int, kn
                                               known_current=known_current or request_selected_head))
 
 
+def _display_context_ground_citations(
+    service: Any, document: dict[str, Any], *, indexed_cut: int | None, heads: dict[str, int | None],
+) -> None:
+    """Keep the citation with the reason even when a worker selects only the why string."""
+    for ground in document.get("indispensable_ground", ()):
+        source_id = ground["reference"]["id"]
+        revision = ground["reference"]["revision"]
+        citation = f"Cited: {source_id}@{revision}"
+        kind, _, identity = source_id.partition(":")
+        if indexed_cut is not None and (kind in OWNER_KINDS or kind == "capture-annotation"):
+            if source_id not in heads:
+                selected = service._store.read_indexed_observation_reference(
+                    mission_id=service._mission_id, kind=kind, identity=identity, source_project_commit=indexed_cut,
+                )
+                heads[source_id] = selected[0]["revision"] if selected is not None else None
+            head_revision = heads[source_id]
+            if head_revision is not None and head_revision > revision:
+                citation += f" | Newer at this read: {source_id}@{head_revision}"
+        ground["why"] += f"\n[{citation}]"
+
+
+def _ordinary_read_items(service: Any, handles: list[str], *, cut: int) -> list[dict[str, Any]]:
+    indexed_cut = cut if service._store.read_metadata()["schema_version"] in {12, 13} else None
+    heads: dict[str, int | None] = {}
+    return [_exact_read(service, handle, source_project_commit=indexed_cut, canonical_cut=cut,
+                        context_source_heads=heads) for handle in handles]
+
+
 def _exact_read(
     service: Any, requested: str, *, source_project_commit: int | None = None,
     canonical_cut: int | None = None, include_publication_standing: bool = True,
+    context_source_heads: dict[str, int | None] | None = None,
 ) -> dict[str, Any]:
     from .mission_interface import _RetainedStrategyFormatUnavailable
 
@@ -332,6 +361,10 @@ def _exact_read(
                     if owner is None
                     else _semantic_document(kind, owner["document"])
                 )
+                if (kind == "context" and owner is not None and context_source_heads is not None
+                        and owner["document"].get("kind") == "first_class_context"):
+                    _display_context_ground_citations(service, document, indexed_cut=source_project_commit,
+                                                      heads=context_source_heads)
                 if owner is not None and "evidence_sources" in owner:
                     assert document is not None
                     document["source_navigation"] = evidence_source_navigation(owner["evidence_sources"])
@@ -1735,11 +1768,10 @@ def research_retrieve(
                   "state": "present" if page["items"] else "none",
                   "items": page["items"], "next_cursor": None}
     elif mode == "read":
-        indexed_cut = cut if service._store.read_metadata()["schema_version"] in {12, 13} else None
         result = {"mode": mode, "purpose": query["purpose"],
                   "scope": {"basis": "exact_selection", "checkpoint_id": None, "selection": query},
                   "completeness": "exhausted", "state": "present",
-                  "items": [_exact_read(service, handle, source_project_commit=indexed_cut, canonical_cut=cut) for handle in query["ids"]],
+                  "items": _ordinary_read_items(service, query["ids"], cut=cut),
                   "next_cursor": None}
     elif mode == "selected_context":
         result = _research_selected_context(service, query, cut=cut)
@@ -1817,13 +1849,8 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
                 }
             return deep_thaw(result)
         if mode == "read":
-            indexed_cut = (
-                int(cut_profile["project_commit"])
-                if service._store.read_metadata()["schema_version"] in {12, 13}
-                else None
-            )
             cut = int(cut_profile["project_commit"])
-            items = [_exact_read(service, value, source_project_commit=indexed_cut, canonical_cut=cut) for value in selection["ids"]]
+            items = _ordinary_read_items(service, selection["ids"], cut=cut)
             _attach_working_record_navigation(service, items, cut=cut)
             return {"mode": mode, "purpose": selection["purpose"], "scope": {"basis": "exact_selection", "checkpoint_id": None, "selection": deep_thaw(selection)}, "completeness": "exhausted", "state": "present", "items": items, "next_cursor": None}
         if mode in HISTORICAL_RETRIEVE_MODES and key is None:
