@@ -4613,9 +4613,34 @@ def _validate_participant_bridge_payload(
             raise MissionInterfaceError("mission_host_bridge_request_invalid", "Organization input must be an object.")
     elif action == "read_organization":
         request = payload["request"]
+        if isinstance(request, Mapping) and request.get("mode") == "authorize_communication":
+            if (set(request) - {"include_formal_correspondence"} != {"mode", "kind", "id", "effect"}
+                or request["kind"] not in {"participant", "responsibility"}
+                or request["effect"] not in {"communicate", "attention", "inspect"}
+                or "binding" not in payload):
+                raise MissionInterfaceError("mission_host_bridge_request_invalid", "Communication authorization requires an exact authenticated target and effect.")
+            if "include_formal_correspondence" in request and (
+                request["include_formal_correspondence"] is not True or request["effect"] != "communicate"
+            ):
+                raise MissionInterfaceError("mission_host_bridge_request_invalid", "Formal correspondence capture requires an authenticated send.")
+            _require_host_text(request["id"], location="payload.request.id")
+            return
+        if isinstance(request, Mapping) and request.get("mode") == "formal_correspondence_outcome":
+            _require_closed_mapping(request, {"mode", "correspondence"}, location="payload.request")
+            correspondence = request["correspondence"]
+            if ("binding" in payload or not isinstance(correspondence, Mapping)
+                or set(correspondence) - {"scope"} != {"sender", "sent_at"}
+                or ("scope" in correspondence and not isinstance(correspondence["scope"], Mapping))):
+                raise MissionInterfaceError("mission_host_bridge_request_invalid", "Formal correspondence outcome requires the private Host's original message reference.")
+            sender = _require_closed_mapping(correspondence["sender"], {"participant_id", "execution_id", "native_thread_id"},
+                                             location="payload.request.correspondence.sender")
+            for key, value in sender.items():
+                _require_host_text(value, location=f"payload.request.correspondence.sender.{key}")
+            _require_host_text(correspondence["sent_at"], location="payload.request.correspondence.sent_at")
+            return
         if (not isinstance(request, Mapping) or "mode" not in request
-            or set(request) - {"mode", "kind", "id", "revision", "after", "page_size", "effect", "participant_id", "request", "action", "materials", "for_operation", "known_proof_progress"}
-            or request["mode"] not in {"read", "list", "usage", "inspect", "authorize_communication", "workspace_binding",
+            or set(request) - {"mode", "kind", "id", "revision", "after", "page_size", "participant_id", "request", "action", "materials", "for_operation", "known_proof_progress"}
+            or request["mode"] not in {"read", "list", "usage", "inspect", "workspace_binding",
                                        "original_operation", "a1_visible_source", "prepare_operation", "mission_execution", "authorize_execution_control", "calculation_materials"}):
             raise MissionInterfaceError("mission_host_bridge_request_invalid", "Organization read has an invalid closed shape.")
         if "known_proof_progress" in request:
@@ -4657,15 +4682,6 @@ def _validate_participant_bridge_payload(
                 or request["action"] not in {"poll", "write", "interrupt", "terminate", "readOperation"}):
                 raise MissionInterfaceError("mission_host_bridge_request_invalid", "Execution control authorization requires an exact authenticated target and action.")
             _require_host_text(request["id"], location="payload.request.id")
-        elif request["mode"] == "authorize_communication":
-            if (set(request) != {"mode", "kind", "id", "effect"}
-                or request["kind"] not in {"participant", "responsibility"}
-                or request["effect"] not in {"communicate", "attention", "inspect"}
-                or "binding" not in payload):
-                raise MissionInterfaceError("mission_host_bridge_request_invalid", "Communication authorization requires an exact authenticated target and effect.")
-            _require_host_text(request["id"], location="payload.request.id")
-        if "effect" in request and request["mode"] != "authorize_communication":
-            raise MissionInterfaceError("mission_host_bridge_request_invalid", "Organization effect is only valid for communication authorization.")
         if "action" in request and request["mode"] != "authorize_execution_control":
             raise MissionInterfaceError("mission_host_bridge_request_invalid", "Organization control action is only valid for execution authorization.")
         if "request" in request and request["mode"] != "prepare_operation":

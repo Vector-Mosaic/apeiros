@@ -6,7 +6,7 @@ import json
 import sys
 import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
@@ -812,6 +812,43 @@ class ParticipantBridgeCliTests(unittest.TestCase):
         ):
             with self.subTest(request=request), self.assertRaises(TOOL.MissionInterfaceError):
                 _parse("read_organization", {"request": request, "binding": PARTICIPANT})
+
+    def test_role1_correspondence_forwards_the_sender_and_keeps_outcome_reads_host_only(self):
+        address = {"mode": "authorize_communication", "kind": "responsibility", "id": "mission.rh.role1"}
+        send = {**address, "effect": "communicate", "include_formal_correspondence": True}
+        original = {"sender": PARTICIPANT, "sent_at": "2026-12-01T16:47:13.307Z"}
+        outcome = {"mode": "formal_correspondence_outcome", "correspondence": original}
+        for request, binding in (
+            (send, PARTICIPANT),
+            ({**address, "effect": "inspect"}, PARTICIPANT),
+            (outcome, None),
+            ({**outcome, "correspondence": {**original, "scope": {"project_commit": 17}}}, None),
+        ):
+            payload = {"request": request, **({"binding": binding} if binding else {})}
+            owner = Mock()
+            owner.read_organization.return_value = {"mission_id": "mission.rh"}
+            with self.subTest(request=request), patch.object(TOOL.MissionInterface, "open_read_setup", return_value=nullcontext(owner)):
+                action, parsed = _parse("read_organization", payload)
+                self.assertEqual(parsed, payload)
+                self.assertEqual(_dispatch(action, parsed), {"mission_id": "mission.rh"})
+                owner.read_organization.assert_called_once_with(request, binding=binding)
+
+        for payload in (
+            {"request": send},
+            *({"request": {**send, "include_formal_correspondence": flag}, "binding": PARTICIPANT} for flag in (False, 1, "true")),
+            *({"request": {**send, "effect": effect}, "binding": PARTICIPANT} for effect in ("inspect", "attention")),
+            {"request": {"mode": "list", "include_formal_correspondence": True}, "binding": PARTICIPANT},
+            {"request": {**send, "correspondence": original}, "binding": PARTICIPANT},
+            {"request": outcome, "binding": PARTICIPANT},
+            {"request": {**outcome, "id": "another"}},
+            {"request": {"mode": "inspect", "correspondence": original}, "binding": PARTICIPANT},
+            {"request": {**outcome, "correspondence": {"sent_at": original["sent_at"]}}},
+            {"request": {**outcome, "correspondence": {**original, "sender": {"participant_id": "unbound"}}}},
+            {"request": {**outcome, "correspondence": {**original, "scope": "unbound"}}},
+        ):
+            with self.subTest(payload=payload), self.assertRaises(TOOL.MissionInterfaceError) as raised:
+                _parse("read_organization", payload)
+            self.assertEqual(raised.exception.code, "mission_host_bridge_request_invalid")
 
     def test_recovery_source_rejects_wrong_installed_release_before_opening_workspace(self):
         for action in ("prepare_recovery_source", "read_recovery_source", "reconcile_recovery_source"):

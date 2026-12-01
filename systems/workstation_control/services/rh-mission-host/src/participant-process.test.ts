@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
+import http from 'node:http'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
@@ -10,6 +11,7 @@ import { fileURLToPath } from 'node:url'
 
 import type { ManagedParticipantRequest, ManagedParticipantState, ManagedParticipantIdentity, ManagedParticipantClosedCustody,
   ManagedParticipantAdmittedToolCall, ManagedParticipantCommand, GoalEpochOperationContext } from '../../../packages/codex-thread-core/dist/index.js'
+import { CodexAppServerBoundary } from '../../../packages/codex-thread-core/dist/index.js'
 import { projectNativeObservation } from '../../../packages/codex-thread-core/dist/native-observation.js'
 import { PINNED_MODEL, PINNED_MODEL_PROVIDER, PINNED_REASONING_EFFORT, PINNED_CODEX_CLI_VERSION, PINNED_MODEL_CATALOG_RELATIVE_PATH,
   acquireRuntimeLock, type MissionHostConfig, type MissionModelProjection } from './config.js'
@@ -341,10 +343,10 @@ async function waitFor(check: () => boolean | Promise<boolean>, description: str
   }
 }
 
-async function fixture(context: test.TestContext, blockInitialization = false, installedRecoveryRelease?: string, bsd = false) {
+async function fixture(context: test.TestContext, blockInitialization = false, installedRecoveryRelease?: string, bsd = false, fixtureParent?: string) {
   // These Linux process cases exercise a real pathname socket. The staging
   // recipe's long TMPDIR would exceed sun_path before the socket filename.
-  const root = await fs.promises.mkdtemp(path.join(process.platform === 'linux' ? '/tmp' : os.tmpdir(), 'rh-participant-process-'))
+  const root = await fs.promises.mkdtemp(path.join(fixtureParent ?? (process.platform === 'linux' ? '/tmp' : os.tmpdir()), 'rh-participant-process-'))
   let cleanup = async () => { await fs.promises.rm(root, { recursive: true, force: true }) }
   context.after(() => cleanup())
   const runtimeDir = path.join(root, 'runtime'), goalsRoot = path.join(root, 'goals'), codexHome = path.join(root, 'codex-home')
@@ -945,6 +947,190 @@ test('the Host routes new and retained tool schemas to one managed launch and ke
   assert.deepEqual(inputs, [plan, plan])
   h.signalStop()
   await h.finish(running)
+})
+
+test('researcher sends to the current Role1 responsibility and Role1 reads the original held input', {
+  ...processOptions, skip: !process.env.RH_MANAGED_NATIVE_CODEX || 'linux' !== process.platform,
+}, async context => {
+  const native = process.env.RH_MANAGED_NATIVE_CODEX!
+  const parent = process.env.RH_MANAGED_NATIVE_FIXTURE_ROOT
+  assert.ok(parent && path.isAbsolute(parent))
+  assert.equal(await fs.promises.realpath(parent), parent)
+  assert.equal(await fs.promises.realpath(native), native)
+  for (const key of ['OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_ACCESS_TOKEN']) assert.equal(Boolean(process.env[key]), false)
+  const h = await fixture(context, false, undefined, true, parent)
+  const config = { ...h.config, codexCliPath: native }
+  const target = { kind: 'responsibility', id: config.missionId + '.role1' }
+  const operationId = randomUUID()
+  const body = 'Staging correspondence ' + operationId + '. The coefficient is conditional on the stated hypothesis.'
+  type Request = { threadId: string; input: JsonObject[]; response: http.ServerResponse }
+  const inbox: Request[] = []
+  const finalItem = () => ({ type: 'message', id: randomUUID(), role: 'assistant',
+    content: [{ type: 'output_text', text: 'Staging turn finished.' }] })
+  const answer = (request: Request, item: JsonObject) => {
+    const id = randomUUID()
+    const events = [{ type: 'response.created', response: { id } }, { type: 'response.output_item.done', item },
+      { type: 'response.completed', response: { id, usage: { input_tokens: 0, input_tokens_details: null,
+        output_tokens: 0, output_tokens_details: null, total_tokens: 0 } } }]
+    const payload = events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('')
+    request.response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Content-Length': Buffer.byteLength(payload) })
+    request.response.end(payload)
+  }
+  let closing = false, failure: unknown
+  const server = http.createServer((req, res) => {
+    void (async () => {
+      assert.equal(req.method, 'POST'); assert.equal(req.url, '/v1/responses'); assert.equal(req.headers.authorization, undefined)
+      const chunks: Buffer[] = []
+      for await (const chunk of req) chunks.push(Buffer.from(chunk))
+      const wire = object(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+      const threadId = object(wire.client_metadata).thread_id
+      assert.ok(typeof threadId === 'string' && Array.isArray(wire.input))
+      const request = { threadId, input: wire.input.map(object), response: res }
+      if (closing) answer(request, finalItem())
+      else inbox.push(request)
+    })().catch(error => { failure = error; res.destroy() })
+  })
+  server.on('upgrade', (_req, socket) => {
+    socket.on('error', () => socket.destroy())
+    socket.end('HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+  })
+  const check = (condition: () => boolean | Promise<boolean>, label: string) => waitFor(condition, label, () => failure)
+  const take = async (select: (request: Request) => boolean, label: string) => {
+    await check(() => inbox.some(select), label)
+    return inbox.splice(inbox.findIndex(select), 1)[0]!
+  }
+  const call = (request: Request, name: string, args: JsonObject) => {
+    const callId = randomUUID()
+    answer(request, { type: 'function_call', call_id: callId, name, arguments: JSON.stringify(args) })
+    return callId
+  }
+  const responses = new Map<string, { success: boolean; body: JsonObject }>()
+  const result = async (callId: string) => {
+    await check(() => responses.has(callId), 'the original native dynamic tool result ' + callId)
+    const reply = responses.get(callId)!
+    assert.ok(reply.success, JSON.stringify(reply.body))
+    return reply.body
+  }
+  const bridge = new PythonMissionBridge(config)
+  const read = bridge.readOrganization.bind(bridge)
+  bridge.readOrganization = async (...args) => {
+    try { return await read(...args) }
+    catch (error) {
+      if (args[0].mode === 'authorize_communication' && error instanceof MissionBridgeError) {
+        context.diagnostic(JSON.stringify({ mode: args[0].mode, selector: args[0], owner_errors: error.ownerErrors }))
+      }
+      throw error
+    }
+  }
+  const org = async (kind: 'responsibility' | 'participant', id: string) => {
+    const result = await bridge.readOrganization({ mode: 'read', kind, id })
+    assert.equal(result.mission_id, config.missionId)
+    assert.ok(Array.isArray(result.records) && result.records.length === 1)
+    const row = object(result.records[0])
+    assert.equal(row.record_id, id)
+    return object(row.document)
+  }
+  const priorHome = process.env.CODEX_HOME
+  const stop = new AbortController()
+  let runtime: ParticipantRuntime | undefined, running: Promise<unknown> | undefined
+  const lock = await acquireRuntimeLock(config.lockPath, config.releaseSha)
+  try {
+    await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
+    const address = server.address(); assert.ok(address && typeof address !== 'string')
+    await fs.promises.writeFile(path.join(config.codexHome, 'config.toml'), [`model = "${config.expectedModel}"`,
+      'model_provider = "openai"', 'cli_auth_credentials_store = "file"', 'project_root_markers = []',
+      `openai_base_url = "http://127.0.0.1:${address.port}/v1"`, ''].join('\n'), { flag: 'wx', mode: 0o600 })
+    process.env.CODEX_HOME = config.codexHome
+    runtime = await createParticipantRuntime(config, bridge, { create(workspace, cb, exclusions) {
+      return new CodexAppServerBoundary(native, workspace, {
+        restartOnUnexpectedExit: false, managedDynamicToolExclusions: exclusions,
+        goalPolicy: { permissionProfileId: config.permissionProfileId, expectedCliVersion: config.expectedCliVersion,
+          expectedModelProvider: config.expectedModelProvider, expectedModel: config.expectedModel, reasoningEffort: config.reasoningEffort,
+          modelCatalogPath: config.modelCatalogPath, appServerCwd: config.runtimeDir, protectedRoot: config.codexHome,
+          readOnlyRoots: [config.repoRoot], networkAccess: false }, trustedMcpServerIds: [], trustedAppIds: [],
+        ...cb, dynamicToolHandler: async (nativeCall, binding) => {
+          const output = await cb.onDynamicToolCall(nativeCall, binding)
+          responses.set(nativeCall.callId, { success: output.success, body: object(JSON.parse(output.contentItems[0]!.text)) })
+          return output
+        },
+      })
+    } })
+    running = runtime.host.run(stop.signal).catch(error => { failure = error })
+    const first = await take(() => true, 'the native Role1 initial input')
+    const holderId = (await org('responsibility', target.id)).current_holder_participant_id
+    assert.equal(typeof holderId, 'string')
+    const holder = await org('participant', String(holderId))
+    assert.equal(holder.native_thread_id, first.threadId)
+    const workerId = 'p.mail-sender'
+    const assigned = call(first, 'rh_mission_organization', { operation: 'assign_work', input: {
+      assignment_id: 'assignment.mail', responsibility_id: target.id, parent_assignment_id: null, role: 'researcher',
+      instructions: 'Send the exact staged coefficient to Role1.', participant_id: workerId, launch_id: 'launch.mail',
+      routine_succession: true } })
+    await result(assigned)
+    const worker = await take(req => req.threadId !== first.threadId, 'the independently launched native researcher')
+    const sender = await org('participant', workerId)
+    assert.equal(sender.native_thread_id, worker.threadId)
+    const recipient = runtime.host.boundaryForExecution(String(holder.execution_id))!
+    assert.ok((await recipient.holdManagedParticipant(first.threadId)).held)
+    for (const req of inbox.splice(0)) answer(req, finalItem())
+    const sent = await result(call(worker, 'rh_mission_message', { operation: 'send', operation_id: operationId, target,
+      body, references: [], attention: 'next_input' }))
+    const message = object(sent.communication)
+    assert.equal(message.body, body); assert.equal(message.operation_id, operationId)
+    assert.deepEqual(message.target, target)
+    assert.deepEqual(message.author, { participantId: workerId, executionId: sender.execution_id, nativeThreadId: worker.threadId })
+    assert.ok(typeof message.message_id === 'string' && message.message_id.length > 0)
+    assert.ok(Array.isArray(message.deliveries) && message.deliveries.length === 1)
+    const delivery = object(message.deliveries[0]), prepared = object(delivery.native_prepared), outcome = object(delivery.outcome)
+    assert.equal(object(delivery.target).participantId, holderId); assert.equal(object(delivery.target).executionId, holder.execution_id)
+    assert.equal(object(delivery.target).nativeThreadId, first.threadId); assert.equal(outcome.state, 'accepted')
+    assert.ok(typeof outcome.nativeInputId === 'string' && outcome.nativeInputId.length > 0)
+    assert.equal(outcome.nativeInputId, prepared.nativeItemId)
+    assert.equal((await recipient.readManagedParticipantState(first.threadId)).control?.held, true)
+    await recipient.releaseManagedParticipant(first.threadId)
+    // The recipient reads the ID found in its own serialized native input.
+    // An accepted send or a Host-authored copy cannot satisfy this observation.
+    let readCall: string | undefined
+    while (!readCall) {
+      const next = await take(req => req.threadId === first.threadId, 'Role1 native input after its hold')
+      const originals = next.input.filter(row => row.type === 'message' && row.role === 'user' && Array.isArray(row.content))
+        .flatMap(row => (row.content as JsonObject[]).filter(part => part.type === 'input_text' && part.text === delivery.presentation))
+      if (!originals.length) { answer(next, finalItem()); continue }
+      assert.equal(originals.length, 1)
+      const original = object(JSON.parse(String(originals[0]!.text)))
+      assert.equal(original.body, body); assert.equal(original.message_id, message.message_id)
+      assert.deepEqual(original.author, message.author); assert.deepEqual(original.target, target)
+      readCall = call(next, 'rh_mission_message', { operation: 'read', message_id: original.message_id })
+    }
+    const readback = object((await result(readCall)).communication)
+    assert.deepEqual(readback, message)
+    const replyRequest = await take(req => req.threadId === first.threadId && req.input.some(
+      row => row.type === 'function_call_output' && row.call_id === readCall), 'native Role1 mailbox result')
+    const output = replyRequest.input.find(row => row.type === 'function_call_output' && row.call_id === readCall)!.output
+    const resultText = Array.isArray(output) ? object(output.find(part => object(part).type === 'input_text')).text : output
+    assert.equal(typeof resultText, 'string')
+    assert.deepEqual(object(JSON.parse(String(resultText))).communication, message)
+    answer(replyRequest, finalItem())
+    context.diagnostic(JSON.stringify({ sender: message.author, responsibility: target.id, holder: holderId,
+      holder_execution: holder.execution_id, holder_thread: first.threadId, message_id: message.message_id, body,
+      native_held_input_id: outcome.nativeInputId, delivery_id: delivery.delivery_id, native_input_and_mailbox_read: true }))
+  } finally {
+    closing = true
+    const pause = runtime?.control.execute({ operation_id: randomUUID(), operation: 'pause', binding: h.binding,
+      input: { reason: 'operator', detail: 'The staging correspondence fixture is stopping its two native participants.' } })
+    for (const request of inbox.splice(0)) if (!request.response.destroyed) answer(request, finalItem())
+    try {
+      await pause
+      stop.abort()
+      await running
+      if (runtime) await runtime.close(); else await bridge.close()
+    } finally {
+      if (priorHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = priorHome
+      server.closeAllConnections()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+      await lock.release()
+    }
+  }
 })
 
 test('researchers share selected workspace files through the retained message tool', processOptions, async context => {
