@@ -486,7 +486,11 @@ function stoppedFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
         && text(member.retirementOperationId) && member.finalCommandSequence === result.finalCommandSequence
         && same({...old,closedAt:closeTime},result), 'retired_helper_original_changed')
     } else {
-      const finishedUnderHold = failedScheduler && actual.activeTurnId === null && object(actual.threadStatus).type === 'idle'
+      // Host records drained completion before it closes the family's native Sessions.
+      const stoppedCompletedFamily = serviceStop !== undefined && execution.phase === 'completed'
+        && row.phase === 'completed' && control.helperRetirementEligible !== false
+      const finishedUnderHold = (failedScheduler || stoppedCompletedFamily)
+        && actual.activeTurnId === null && object(actual.threadStatus).type === 'idle'
         && object(actual.latestTurn).status === 'completed' && control.waitingInference === 0 && control.blockedTools === 0
       requireFact((parked || finishedUnderHold) && member.closed === false && !old && actual.lifecycle === 'parking'
         && control.helpersCoverage === root.helpersCoverage && control.helperGeneration === root.helperGeneration

@@ -117,6 +117,48 @@ test('terminal original review may retain held completed helpers before their op
   helper.latestTurn.status='inProgress'; assert.throws(recover,/open_helper_not_held/)
 })
 
+test('verified service closure preserves a completed Goal and its finished, still-open helper Session', async t => {
+  const f = await fixture(t,true)
+  const child = f.native.internalHelpers[0]!
+  f.row.phase = f.execution.phase = 'completed'
+  f.row.role = f.execution.role = 'researcher'
+  f.row.assignmentId = f.execution.assignmentId = 'research-assignment'
+  Object.assign(f.native,{goalStatus:'complete',activeTurnId:null,threadStatus:{type:'idle'},latestTurn:{id:'turn',status:'completed'}})
+  f.native.control.waitingInference = 0
+  f.native.control.familyWaitingInference = child.control.familyWaitingInference = 0
+  Object.assign(child.control,{helperRetirementEligible:true})
+  const failedCommand = {...command,status:'failed',exitCode:17}
+  child.commands = [failedCommand]
+  f.row.lastNativeState = f.execution.lastNativeState = f.native
+  f.row.native_helpers = [{nativeThreadId:'helper',nativeCustodyId:'helper-session',pending_native_output_collections:[]}]
+  const receipt = {basis:'verified_service_cgroup_closure',observed_at:stoppedAt,evidence_sha256:'1'.repeat(64)}
+  const recover = () => stoppedPendingOutputFamily(f.execution,f.row,f.before,f.after,'pause',receipt,'shutdown',[])
+  const result = recover()
+  assert.equal(result.proof.basis,'completed_original_goal')
+  assert.deepEqual(result.proof.open_native_threads,['helper','root'])
+  assert.deepEqual(result.helpers,[{executionId:'execution',nativeThreadId:'helper',custodyId:'helper-session',
+    commands:[failedCommand],finalCommandSequence:1,closedAt:stoppedAt}])
+  await verifyPeerNativeFiles(result.proof)
+  assert.throws(()=>unstartedPeerFamily(f.execution,f.row,f.before,f.after,'pause',true),/open_helper_not_held/)
+  child.latestTurn.status = 'inProgress'
+  assert.throws(recover,/open_helper_not_held/)
+  child.latestTurn.status = 'completed'
+  Object.assign(child.control,{helperRetirementEligible:false})
+  assert.throws(recover,/open_helper_not_held/)
+  Object.assign(child.control,{helperRetirementEligible:true})
+  child.control.activeOwnerOperations = 1
+  assert.throws(recover,/member_work_unresolved/)
+  child.control.activeOwnerOperations = 0
+  failedCommand.descendantStatus = 'unestablished'
+  assert.throws(recover,/command_unsettled/)
+  failedCommand.descendantStatus = 'settled'
+  f.row.phase = 'suspending'
+  assert.throws(recover,/open_helper_not_held/)
+  f.row.phase = 'completed'
+  receipt.basis = 'unverified'
+  assert.throws(recover,/physical_scope_missing/)
+})
+
 test('held failed command closes only its proven native startup refusal and preserves the evidence on reread', async t => {
   const f = await fixture(t,false)
   const runtime = {version:'0.169.0',sha256:'fab71a378a60a57859b1e5dc64381735e14e4a9e54564d257db20e50263cfb80',approval_policy:'never',environment:'local'}
