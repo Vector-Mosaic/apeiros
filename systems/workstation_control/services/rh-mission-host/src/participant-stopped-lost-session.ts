@@ -127,13 +127,24 @@ export function lostSessionFamily(execution: ParticipantExecutionRecord, physica
   const closedAt = text(physical.observed_at), stopTime = timestamp(closedAt)
   check(physical.basis === 'original_service_crash_and_maintenance_scope_closed' && hash(physical.evidence_sha256)
     && text(physical.original_invocation) !== text(physical.maintenance_invocation), 'physical_scope_missing')
-  const last = obj(execution.lastNativeState), native = obj(last.participant), rc = obj(native.control)
+  const last = obj(execution.lastNativeState)
+  const wrapped = last.participant !== undefined
+  const native = wrapped ? obj(last.participant) : last, rc = obj(native.control)
+  const preCrashOutputReady = wrapped && last.nativeOutputs !== null && typeof last.nativeOutputs === 'object'
+    && !Array.isArray(last.nativeOutputs) && (last.nativeOutputs as JsonObject).status === 'ready'
+  const preCrashReadback = !wrapped || (rc.custodyId === oldRoot && (last.state === 'parked' || preCrashOutputReady))
   const failure = obj(execution.failure), originalHelpers = execution.nativeHelpers
   check(execution.phase === 'suspending' && !execution.pendingStoppedRecovery && !execution.closedNativeCustodies[oldRoot]
     && originalHelpers && Object.values(execution.nativeCodeModeCollections).every(isCollectionSettled)
     && failure.execution_id === execution.executionId && failure.site === 'recover_native_participant' && failure.outcome === 'unresolved'
-    && failure.error_class === 'Error' && ['suspending', 'suspended', 'running', 'completed'].includes(String(failure.phase)) && last.state === 'retained_execution'
-    && activePauseIds.includes(text(last.pause_operation_id)) && native.threadId === root && native.mode === execution.request.mode
+    && failure.error_class === 'Error' && ['suspending', 'suspended', 'running', 'completed'].includes(String(failure.phase))
+    && (preCrashReadback
+      ? (wrapped
+        ? ['parked', 'retained_execution'].includes(String(last.state)) && activePauseIds.includes(text(last.pause_operation_id))
+        : last.pause_operation_id === undefined
+          && (failure.phase === 'completed' || ['suspended', 'completed'].includes(String(native.lifecycle))))
+      : last.state === 'retained_execution' && activePauseIds.includes(text(last.pause_operation_id)))
+    && native.threadId === root && native.mode === execution.request.mode
     && (native.mode === 'goal' ? ['paused', 'usageLimited', 'complete'].includes(String(native.goalStatus))
       : native.mode === 'turn' && native.goalStatus === null), 'original_binding_changed')
   const source = rows(failure.source_locations)
@@ -153,6 +164,69 @@ export function lostSessionFamily(execution: ParticipantExecutionRecord, physica
         'historical_helper_binding_changed')
       previouslyClosed.push(id)
     } else open.set(id,helper.nativeCustodyId)
+  }
+
+  const evidenceSha256 = physical.evidence_sha256
+  function closure(nativeThreadId:string,custodyId:string):ParticipantClosedNativeCustody {
+    return {executionId:execution.executionId,nativeThreadId,custodyId,closedAt,finalCommandSequence:null,commands:[],
+      lostSession:{basis:'physical_process_exit',evidenceSha256}}
+  }
+
+  // Maintenance boot can fail in recover_native_participant before registering
+  // activeGoals, leaving the untouched pre-crash lastNativeState intact on disk.
+  if (preCrashReadback) {
+    check(rc.custodyId === oldRoot && rc.executionId === execution.executionId && native.executionId === execution.executionId
+      && timestamp(native.observedAt) <= stopTime && native.freshness === 'fresh' && same(native.readErrors, [])
+      && native.commandCoverage !== 'recovered_partial', 'pre_crash_session_unestablished')
+    const sourceMembers = rc.helperMembers !== undefined ? rows(rc.helperMembers) : []
+    const memberById = new Map(sourceMembers.map(m => [text(m.threadId), m]))
+    check(memberById.size === sourceMembers.length && Array.from(open.keys()).every(id => memberById.has(id))
+      && !memberById.has(root), 'family_membership_changed')
+    for (const [id, custodyId] of open) {
+      const identity = memberById.get(id)!
+      check(identity.parentThreadId === root && identity.custodyId === custodyId, 'pre_crash_helper_changed')
+    }
+    if (wrapped) {
+      const calculations = obj(last.calculations), output = obj(last.nativeOutputs)
+      check(output.status === 'ready' && output.execution_id === execution.executionId
+        && Array.isArray(output.receipts) && same(output.pending, []), 'output_census_changed')
+      check((last.state === 'parked' ? calculations.status === 'ready' && same(calculations.unregistered_pending_commands, [])
+          : ['ready', 'pending'].includes(String(calculations.status)) && Array.isArray(calculations.unregistered_pending_commands))
+        && calculations.command_coverage !== 'recovered_partial'
+        && timestamp(calculations.observed_at) <= stopTime
+        && Array.isArray(calculations.unresolved_native_helpers) && same(calculations.unresolved_native_helpers, []),
+        'old_calculation_census_changed')
+      const checks = new Map(calculationChecks.map(c => [text(c.calculation_id), c]))
+      const reports = rows(calculations.calculations), ids = new Set<string>()
+      check(checks.size === calculationChecks.length, 'duplicate_calculation_check')
+      for (const report of reports) {
+        const id = text(report.calculation_id)
+        check(!ids.has(id), 'duplicate_calculation')
+        ids.add(id); checkCalculation(report, checks.get(id), execution); checks.delete(id)
+      }
+      check(checks.size === 0, 'extra_calculation_check')
+    } else {
+      check(last.calculations === undefined && last.nativeOutputs === undefined && calculationChecks.length === 0,
+        'pre_crash_direct_readback_changed')
+    }
+    return {
+      closed: closure(root, oldRoot),
+      helpers: [...open].map(([thread, id]) => closure(thread, id)),
+      proof: {
+        basis: 'original_native_sessions_lost_on_process_exit',
+        physical_evidence_sha256: evidenceSha256,
+        original_invocation: physical.original_invocation,
+        maintenance_invocation: physical.maintenance_invocation,
+        original_pause_id: wrapped ? last.pause_operation_id : (activePauseIds[0] ?? null),
+        previously_closed_helpers: previouslyClosed.sort(),
+        maintenance_root_custody_id: null,
+        maintenance_members: sourceMembers,
+        maintenance_only_threads: [...memberById.keys()].filter(t => !Object.hasOwn(originalHelpers, t)).sort(),
+        old_sessions_without_final_command_count: [root, ...open.keys()].sort(),
+        calculation_checks: calculationChecks,
+        pre_crash_readback_custody_id: oldRoot,
+      },
+    }
   }
 
   const sourceMembers = rows(rc.helperMembers), snapshots = rows(native.internalHelpers)
@@ -202,11 +276,6 @@ export function lostSessionFamily(execution: ParticipantExecutionRecord, physica
     ids.add(id); checkCalculation(report,checks.get(id),execution); checks.delete(id)
   }
   check(checks.size===0,'extra_calculation_check')
-  const evidenceSha256 = physical.evidence_sha256
-  function closure(nativeThreadId:string,custodyId:string):ParticipantClosedNativeCustody {
-    return {executionId:execution.executionId,nativeThreadId,custodyId,closedAt,finalCommandSequence:null,commands:[],
-      lostSession:{basis:'physical_process_exit',evidenceSha256}}
-  }
   return {closed:closure(root,oldRoot),helpers:[...open].map(([thread,id])=>closure(thread,id)),
     proof:{basis:'original_native_sessions_lost_on_process_exit',physical_evidence_sha256:evidenceSha256,
       original_invocation:physical.original_invocation,maintenance_invocation:physical.maintenance_invocation,

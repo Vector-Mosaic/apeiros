@@ -194,3 +194,154 @@ test('power-loss recovery accepts running/completed/suspended failure phases, co
     assert.throws(f.run, /not_launched_evidence_missing/)
   }
 })
+
+test('preserves untouched pre-crash lastNativeState (wrapped parked/retained_execution and unwrapped direct readback) and fails closed on tampering', () => {
+  const when = '2026-12-02T18:50:00.000Z', closedAt = '2026-12-02T19:00:00.000Z'
+  const physical = {
+    basis: 'original_service_crash_and_maintenance_scope_closed',
+    evidence_sha256: 'b'.repeat(64),
+    original_invocation: 'orig-inv',
+    maintenance_invocation: 'maint-inv',
+    observed_at: closedAt,
+  }
+  const target = { executionId: 'e', participantId: 'pi', nativeThreadId: 'root', turnId: 't1', itemId: 'i1', processId: 'p1' }
+
+  const makeWrapped = (opts: { mode?: 'goal' | 'turn'; state?: 'parked' | 'retained_execution'; calcStatus?: 'ready' | 'pending'; unregistered?: JsonObject[] } = {}) => {
+    const mode = opts.mode ?? 'goal'
+    const state = opts.state ?? 'parked'
+    const members = [
+      { threadId: 'open', parentThreadId: 'root', custodyId: 'old-open', closed: false },
+      { threadId: 'closed', parentThreadId: 'root', custodyId: 'old-closed', closed: true },
+    ]
+    const native: JsonObject = {
+      threadId: 'root', executionId: 'e', mode, freshness: 'fresh',
+      lifecycle: state === 'parked' ? 'suspended' : 'parking',
+      observedAt: when, threadStatus: { type: 'idle' }, latestTurn: { id: 't1', status: 'completed' },
+      activeTurnId: state === 'parked' ? null : 't-live',
+      pendingOwnerOperations: 0, uncertainInputs: [], readErrors: [],
+      commands: [{ itemId: 'c1', status: 'completed', descendantStatus: 'settled' }],
+      commandCoverage: 'connection_lifetime',
+      goalStatus: mode === 'goal' ? 'usageLimited' : null,
+      control: {
+        executionId: 'e', custodyId: 'old-root', helpersCoverage: 'current_family_incarnation',
+        helperMembers: members, helperGeneration: 2, held: true,
+        waitingInference: state === 'parked' ? 0 : 1, blockedTools: 0, commandSequence: 5,
+      },
+    }
+    const calculations: JsonObject = {
+      status: opts.calcStatus ?? (state === 'parked' ? 'ready' : 'pending'),
+      command_coverage: 'connection_lifetime',
+      observed_at: when,
+      unregistered_pending_commands: opts.unregistered ?? [],
+      unresolved_native_helpers: [],
+      calculations: [
+        { calculation_id: 'c-done', state: 'stopped', reason: 'closed_native_terminal_workload_state_retained',
+          disposition: 'completed', target, receipt: { calculationId: 'c-done', disposition: 'completed' },
+          settlement: { source: 'original_closed_native_command', descendantStatus: 'settled' }, nativeOutcome: null, files: [] },
+        { calculation_id: 'c-fail', state: 'failed_without_receipt', reason: 'calculation_workload_receipt_or_material_missing',
+          disposition: 'unresolved', target, receipt: null,
+          settlement: { source: 'original_native_command_owner', descendantStatus: 'settled' },
+          nativeOutcome: { state: 'completed', custodyId: 'old-root', result: { exited: true, exitCode: 1 } }, files: [] },
+      ],
+    }
+    const nativeOutputs: JsonObject = { status: 'ready', execution_id: 'e', receipts: [{ id: 'out-1' }], pending: [] }
+    const prior = { custodyId: 'old-closed', executionId: 'e', nativeThreadId: 'closed', commands: [], closedAt: when, finalCommandSequence: 0 }
+    const execution = {
+      executionId: 'e', participantId: 'pi', workspaceRoot: '/w', nativeThreadId: 'root', nativeCustodyId: 'old-root',
+      closedNativeCustodies: {}, phase: 'suspending', nativeCodeModeCollections: {}, request: { mode },
+      lastNativeState: { state, pause_operation_id: 'quota-1', participant: native, calculations, nativeOutputs },
+      nativeHelpers: {
+        open: { nativeThreadId: 'open', nativeCustodyId: 'old-open', parentThreadId: 'root', closedNativeCustodies: {}, nativeCodeModeCollections: {} },
+        closed: { nativeThreadId: 'closed', nativeCustodyId: 'old-closed', parentThreadId: 'root', closedNativeCustodies: { 'old-closed': prior }, nativeCodeModeCollections: {} },
+      },
+      failure: {
+        execution_id: 'e', site: 'recover_native_participant', outcome: 'unresolved', error_class: 'Error',
+        phase: state === 'parked' ? 'suspended' : 'suspending',
+        source_locations: ['codex-thread-core/boundary', 'participant-host', 'participant-host'].map((module, i) => ({ module, line: i + 1, column: 1 })),
+      },
+    } as unknown as ParticipantExecutionRecord
+    return { execution, native, calculations, nativeOutputs }
+  }
+
+  // 1. Wrapped goal parked execution
+  const parkedGoal = makeWrapped()
+  const resGoal = lostSessionFamily(parkedGoal.execution, physical, ['op-pause', 'quota-1'], [])
+  assert.equal(resGoal.closed.custodyId, 'old-root')
+  assert.equal(resGoal.closed.finalCommandSequence, null)
+  assert.deepEqual(resGoal.helpers.map(h => [h.nativeThreadId, h.custodyId]), [['open', 'old-open']])
+  assert.equal(resGoal.proof.original_pause_id, 'quota-1')
+  assert.equal(resGoal.proof.maintenance_root_custody_id, null)
+  assert.equal(resGoal.proof.pre_crash_readback_custody_id, 'old-root')
+  assert.deepEqual(resGoal.proof.previously_closed_helpers, ['closed'])
+  assert.deepEqual(lostSessionFamily(parkedGoal.execution, physical, ['op-pause', 'quota-1'], []), resGoal)
+
+  // 2. Wrapped turn parked execution
+  const parkedTurn = makeWrapped({ mode: 'turn' })
+  assert.equal(lostSessionFamily(parkedTurn.execution, physical, ['quota-1'], []).closed.custodyId, 'old-root')
+
+  // 3. Wrapped retained_execution (9ddafb02 shape: unregistered pending command with ready nativeOutputs)
+  const retained = makeWrapped({
+    state: 'retained_execution',
+    calcStatus: 'pending',
+    unregistered: [{ nativeThreadId: 'open', itemId: 'exec-1', turnId: 't-1', processId: null, status: 'failed', exitCode: -1, descendantStatus: 'unestablished' }],
+  })
+  const resRetained = lostSessionFamily(retained.execution, physical, ['quota-1'], [])
+  assert.equal(resRetained.closed.custodyId, 'old-root')
+  assert.equal(resRetained.proof.maintenance_root_custody_id, null)
+
+  // 4. Unwrapped direct operational readback (af188944 shape: failure.phase='completed', goalStatus='complete', lifecycle='suspended')
+  const direct = {
+    executionId: 'e-direct', participantId: 'pi', workspaceRoot: '/w', nativeThreadId: 'root', nativeCustodyId: 'old-root',
+    closedNativeCustodies: {}, phase: 'suspending', nativeCodeModeCollections: {}, request: { mode: 'goal' },
+    lastNativeState: {
+      threadId: 'root', executionId: 'e-direct', mode: 'goal', freshness: 'fresh', lifecycle: 'suspended',
+      observedAt: when, threadStatus: { type: 'idle' }, latestTurn: { id: 't1', status: 'completed' },
+      activeTurnId: null, pendingOwnerOperations: 0, uncertainInputs: [], readErrors: [],
+      commands: [], commandCoverage: 'connection_lifetime', goalStatus: 'complete',
+      control: { executionId: 'e-direct', custodyId: 'old-root', helpersCoverage: 'current_family_incarnation', helperMembers: [], helperGeneration: 0, held: true },
+    },
+    nativeHelpers: {},
+    failure: {
+      execution_id: 'e-direct', site: 'recover_native_participant', outcome: 'unresolved', error_class: 'Error', phase: 'completed',
+      source_locations: ['codex-thread-core/boundary', 'participant-host', 'participant-host'].map((module, i) => ({ module, line: i + 1, column: 1 })),
+    },
+  } as unknown as ParticipantExecutionRecord
+  const resDirect = lostSessionFamily(direct, physical, ['op-pause', 'quota-1'], [])
+  assert.equal(resDirect.closed.custodyId, 'old-root')
+  assert.equal(resDirect.proof.original_pause_id, 'op-pause')
+  assert.equal(resDirect.proof.maintenance_root_custody_id, null)
+  assert.equal(resDirect.proof.pre_crash_readback_custody_id, 'old-root')
+  assert.deepEqual(lostSessionFamily(direct, physical, ['op-pause', 'quota-1'], []), resDirect)
+
+  // 5. Negative fail-closed mutations
+  const denyWrapped = (mutate: (w: ReturnType<typeof makeWrapped>) => void, pattern: RegExp, checks: JsonObject[] = []) => {
+    const w = makeWrapped()
+    mutate(w)
+    assert.throws(() => lostSessionFamily(w.execution, physical, ['quota-1'], checks), pattern)
+  }
+  denyWrapped(w => { (w.native.control as JsonObject).custodyId = 'other-custody' }, /original_binding/)
+  denyWrapped(w => { w.native.observedAt = '2026-12-02T19:01:00.000Z' }, /pre_crash_session/)
+  denyWrapped(w => { w.native.freshness = 'stale' }, /pre_crash_session/)
+  denyWrapped(w => { w.native.readErrors = ['boom'] }, /pre_crash_session/)
+  denyWrapped(w => { w.native.commandCoverage = 'recovered_partial' }, /pre_crash_session/)
+  denyWrapped(w => { w.nativeOutputs.status = 'pending' }, /output_census/)
+  denyWrapped(w => { (w.nativeOutputs.pending as JsonObject[]).push({ reason: 'x' }) }, /output_census/)
+  denyWrapped(w => { w.calculations.status = 'pending' }, /old_calculation_census/)
+  denyWrapped(w => { (w.calculations.unregistered_pending_commands as JsonObject[]).push({ itemId: 'u1' }) }, /old_calculation_census/)
+  denyWrapped(w => { (w.calculations.unresolved_native_helpers as string[]).push('open') }, /old_calculation_census/)
+  denyWrapped(w => { w.calculations.command_coverage = 'recovered_partial' }, /old_calculation_census/)
+  denyWrapped(w => { ((w.native.control as JsonObject).helperMembers as JsonObject[])[0]!.custodyId = 'wrong' }, /pre_crash_helper/)
+  denyWrapped(w => { ((w.native.control as JsonObject).helperMembers as JsonObject[]).shift() }, /family_membership/)
+  denyWrapped(w => { (w.execution.lastNativeState as JsonObject).pause_operation_id = 'unknown-pause' }, /original_binding/)
+  denyWrapped(() => {}, /extra_calculation_check/, [{ calculation_id: 'extra' }])
+
+  // Negative checks on unwrapped direct readback
+  const badDirectCustody = structuredClone(direct)
+  ;((badDirectCustody.lastNativeState as JsonObject).control as JsonObject).custodyId = 'wrong'
+  assert.throws(() => lostSessionFamily(badDirectCustody, physical, ['op-pause'], []), /pre_crash_session/)
+  assert.throws(() => lostSessionFamily(direct, physical, ['op-pause'], [{ calculation_id: 'c1' }]), /pre_crash_direct_readback/)
+  const badDirectLifecycle = structuredClone(direct)
+  badDirectLifecycle.failure!.phase = 'running'
+  ;(badDirectLifecycle.lastNativeState as JsonObject).lifecycle = 'running'
+  assert.throws(() => lostSessionFamily(badDirectLifecycle, physical, ['op-pause'], []), /original_binding/)
+})
