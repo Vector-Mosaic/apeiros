@@ -19,7 +19,9 @@ interface OriginalCalculation {
 }
 export type LostCalculationProof = OriginalCalculation & (
   {outcome:'completed_by_receipt'; receipt:LostCalculationFile} |
-  {outcome:'interrupted_with_partial_files'; progress:LostCalculationFile}
+  {outcome:'interrupted_with_partial_files'; progress:LostCalculationFile} |
+  {outcome:'failed_without_receipt_before_crash'; receiptAbsent:true} |
+  {outcome:'not_launched_before_crash'; receiptAbsent:true}
 )
 
 function check(value: unknown): asserts value {
@@ -57,15 +59,38 @@ export function matchLostCalculationProof(record: CalculationRecord, ref: Partic
     && row.receipt_path===plan.stateReceiptPath && record.admission.state==='supported'
     && row.plan_sha256===record.admission.planDigest && calculationPlanDigest(plan)===record.admission.planDigest
     && scope.custodyId===launchScope.custodyId && scope.afterCommandSequence===launchScope.afterCommandSequence
-    && row.original_managed_terminal===null && row.original_native_target===null && row.original_native_observation===null
-    && row.registration_sha256===object(row.registration).sha256 && Array.isArray(row.files) && row.files.length>0
+    && record.retainedTerminal==null && row.original_managed_terminal===null
+    && row.registration_sha256===object(row.registration).sha256)
+  const base = {calculationId:plan.calculationId,custodyId:launchScope.custodyId,registrationSha256:sha(row.registration_sha256),
+    recoveryEvidenceSha256:sha(ref.evidence.payloadSha256),operationId:ref.operationId}
+  if (row.outcome==='failed_without_receipt_before_crash') {
+    const obs = record.observation, native = obs?.nativeOutcome, res = native?.result
+    check(record.stop===null && record.retainedTerminal===null && record.target!==null && obs!==null
+      && isDeepStrictEqual(row.original_native_target,record.target)
+      && isDeepStrictEqual(row.original_native_observation,obs)
+      && row.receipt_absent===true && row.receipt_sha256==null
+      && obs.state==='pending' && obs.reason==='calculation_workload_receipt_or_material_missing'
+      && obs.disposition==='unresolved' && obs.receipt===null && obs.settlement?.descendantStatus==='settled'
+      && native?.state==='completed' && native.custodyId===launchScope.custodyId
+      && res?.exited===true && Number.isSafeInteger(res.exitCode) && Number(res.exitCode)>0
+      && res.sourceCommandMatches===true && res.controlApplied===false
+      && res.itemId===record.target.itemId && res.turnId===record.target.turnId && res.processId===record.target.processId)
+    return {...base,files:[],completedUnits:0,totalUnits:0,outcome:'failed_without_receipt_before_crash',receiptAbsent:true}
+  }
+  if (row.outcome==='not_launched_before_crash') {
+    check(record.stop===null && record.retainedTerminal===null && record.target===null && record.observation!==null
+      && row.original_native_target===null && isDeepStrictEqual(row.original_native_observation,record.observation)
+      && row.receipt_absent===true && row.receipt_sha256==null
+      && record.observation.state==='not_launched' && record.observation.reason==='complete_held_interval_without_launch')
+    return {...base,files:[],completedUnits:0,totalUnits:0,outcome:'not_launched_before_crash',receiptAbsent:true}
+  }
+  check(row.original_native_target===null && row.original_native_observation===null
+    && Array.isArray(row.files) && row.files.length>0
     && Number.isSafeInteger(row.completed_units) && Number.isSafeInteger(row.total_units)
     && Number(row.completed_units)>=0 && Number(row.total_units)>=Number(row.completed_units) && Number(row.total_units)>0)
   const files = row.files.map(value=>pin(value,record.workspaceRoot))
   check(new Set(files.map(file=>file.path)).size===files.length)
-  const result = {calculationId:plan.calculationId,custodyId:launchScope.custodyId,registrationSha256:sha(row.registration_sha256),
-    recoveryEvidenceSha256:sha(ref.evidence.payloadSha256),operationId:ref.operationId,files,
-    completedUnits:Number(row.completed_units),totalUnits:Number(row.total_units)}
+  const result = {...base,files,completedUnits:Number(row.completed_units),totalUnits:Number(row.total_units)}
   if (row.outcome==='completed_by_receipt') {
     const receipt = pin(row.receipt,record.workspaceRoot)
     check(receipt.path===plan.stateReceiptPath && receipt.sha256===row.receipt_sha256 && row.receipt_exit_code===0

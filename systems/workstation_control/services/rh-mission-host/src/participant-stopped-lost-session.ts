@@ -36,13 +36,36 @@ function checkCalculation(record: JsonObject, ownerCheck: JsonObject|undefined, 
       && obj(record.settlement).descendantStatus === 'settled', 'calculation_receipt_changed')
     return
   }
+  if (record.state === 'historical_terminal') {
+    const target = obj(record.target)
+    check(!ownerCheck && record.reason === 'historical_terminal_material_unavailable'
+      && obj(record.settlement).descendantStatus === 'settled' && obj(record.nativeOutcome).state === 'completed'
+      && target.executionId === execution.executionId && target.participantId === execution.participantId,
+      'calculation_historical_terminal_changed')
+    return
+  }
+  if (record.state === 'physically_closed') {
+    check(!ownerCheck && record.reason === 'original_process_scope_closed_after_host_crash'
+      && record.target === null && record.nativeOutcome === null
+      && ['completed', 'unresolved'].includes(String(record.disposition)),
+      'calculation_physically_closed_changed')
+    return
+  }
+  if (record.state === 'failed_without_receipt') {
+    const target = obj(record.target), native = obj(record.nativeOutcome), res = obj(native.result)
+    check(!ownerCheck && record.reason === 'calculation_workload_receipt_or_material_missing'
+      && obj(record.settlement).descendantStatus === 'settled' && native.state === 'completed'
+      && res.exited === true && Number.isSafeInteger(res.exitCode) && Number(res.exitCode) > 0
+      && record.receipt === null && target.executionId === execution.executionId && target.participantId === execution.participantId,
+      'calculation_failed_without_receipt_changed')
+    return
+  }
   check(record.state === 'pending' && record.reason === 'original_command_coverage_incomplete'
-    && record.disposition === 'unresolved' && record.target === null && record.settlement === null
+    && record.disposition === 'unresolved' && record.settlement === null
     && record.nativeOutcome === null && record.receipt === null && same(record.files,[])
     && ownerCheck?.execution_id === execution.executionId && ownerCheck.participant_id === execution.participantId
     && ownerCheck.workspace_root === execution.workspaceRoot && ownerCheck.calculation_id === record.calculation_id
     && hash(ownerCheck.registration_sha256) && obj(ownerCheck.registration).sha256 === ownerCheck.registration_sha256
-    && ownerCheck.original_native_target === null && ownerCheck.original_native_observation === null
     && ownerCheck.original_managed_terminal === null, 'calculation_unaccounted')
   const owner = ownerCheck.native_thread_id === execution.nativeThreadId ? execution
     : execution.nativeHelpers?.[text(ownerCheck.native_thread_id)]
@@ -50,6 +73,35 @@ function checkCalculation(record: JsonObject, ownerCheck: JsonObject|undefined, 
   check(owner && (scope.custodyId===owner.nativeCustodyId || Object.hasOwn(owner.closedNativeCustodies,text(scope.custodyId)))
     && Number.isSafeInteger(scope.afterCommandSequence) && Number(scope.afterCommandSequence)>=0,
   'calculation_owner_changed')
+  if (ownerCheck.outcome === 'failed_without_receipt_before_crash') {
+    const target = obj(record.target), obs = obj(ownerCheck.original_native_observation)
+    const native = obj(obs.nativeOutcome), res = obj(native.result)
+    check(record.target !== null && same(record.target, ownerCheck.original_native_target)
+      && target.executionId === execution.executionId && target.participantId === execution.participantId
+      && target.nativeThreadId === ownerCheck.native_thread_id && typeof target.nativeThreadId === 'string' && target.nativeThreadId.length > 0
+      && typeof target.processId === 'string' && target.processId.length > 0
+      && typeof target.itemId === 'string' && target.itemId.length > 0
+      && typeof target.turnId === 'string' && target.turnId.length > 0
+      && ownerCheck.receipt_absent === true && ownerCheck.receipt_sha256 == null
+      && obs.state === 'pending' && obs.reason === 'calculation_workload_receipt_or_material_missing'
+      && obj(obs.settlement).descendantStatus === 'settled'
+      && native.state === 'completed' && native.custodyId === scope.custodyId
+      && res.exited === true && Number.isSafeInteger(res.exitCode) && Number(res.exitCode) > 0
+      && res.sourceCommandMatches === true && res.controlApplied === false
+      && res.itemId === target.itemId && res.turnId === target.turnId && res.processId === target.processId,
+      'calculation_failed_before_crash_evidence_missing')
+    return
+  }
+  if (ownerCheck.outcome === 'not_launched_before_crash') {
+    const obs = obj(ownerCheck.original_native_observation)
+    check(record.target === null && ownerCheck.original_native_target === null
+      && ownerCheck.receipt_absent === true && ownerCheck.receipt_sha256 == null
+      && obs.state === 'not_launched' && obs.reason === 'complete_held_interval_without_launch',
+      'calculation_not_launched_evidence_missing')
+    return
+  }
+  check(record.target === null && ownerCheck.original_native_target === null
+    && ownerCheck.original_native_observation === null, 'calculation_unaccounted')
   const files = rows(ownerCheck.files)
   check(files.length > 0 && files.every(file=>hash(file.sha256) && Number.isSafeInteger(file.bytes) && Number(file.bytes)>=0),
     'calculation_file_identity_missing')
@@ -80,9 +132,9 @@ export function lostSessionFamily(execution: ParticipantExecutionRecord, physica
   check(execution.phase === 'suspending' && !execution.pendingStoppedRecovery && !execution.closedNativeCustodies[oldRoot]
     && originalHelpers && Object.values(execution.nativeCodeModeCollections).every(isCollectionSettled)
     && failure.execution_id === execution.executionId && failure.site === 'recover_native_participant' && failure.outcome === 'unresolved'
-    && failure.error_class === 'Error' && failure.phase === 'suspending' && last.state === 'retained_execution'
+    && failure.error_class === 'Error' && ['suspending', 'running', 'completed'].includes(String(failure.phase)) && last.state === 'retained_execution'
     && activePauseIds.includes(text(last.pause_operation_id)) && native.threadId === root && native.mode === execution.request.mode
-    && (native.mode === 'goal' ? (native.goalStatus === 'paused' || native.goalStatus === 'usageLimited')
+    && (native.mode === 'goal' ? ['paused', 'usageLimited', 'complete'].includes(String(native.goalStatus))
       : native.mode === 'turn' && native.goalStatus === null), 'original_binding_changed')
   const source = rows(failure.source_locations)
   check(same(source.map(s=>s.module),['codex-thread-core/boundary','participant-host','participant-host'])

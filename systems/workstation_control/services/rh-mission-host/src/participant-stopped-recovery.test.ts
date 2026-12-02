@@ -17,6 +17,8 @@ import { writeCrashMaintenanceFixture } from './participant-stopped-crash-observ
 import { ParticipantCommunications, participantDigest, participantEffectiveInputOutcome,
   type ParticipantCommunication, type ParticipantCommunicationOwners } from './participant-communications.js'
 import { ParticipantControl, readStoppedParticipantControl } from './participant-control.js'
+import { ParticipantDirectionCustody } from './participant-directions.js'
+import { checkCrashPendingDirections } from './participant-stopped-directions.js'
 import { rebindParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
 import { ParticipantOperationCustody, ParticipantResultCustody } from './participant-results.js'
 import { ParticipantStateStore, participantRequestBindingMetadata, isCollectionSettled,
@@ -1677,4 +1679,224 @@ test('verifyMaintenanceFamilyBefore validates a parked failed_without_receipt fa
     verifyMaintenanceFamilyBefore(ex, row, before, pauseId, pauseId, obligations, undefined, observedAt),
     /failed_calculation_unconfirmed/,
   )
+})
+
+test('checkCrashPendingDirections verifies admitted zero-execution directions and rejects mismatches', async t => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-crash-directions-'))
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true }))
+  const missionId = 'mission.example.bsd.fixture1', maintInv = '5d11078709244b5b95d6ff682ef7db70'
+  const opId = 'dir-op-1', stopOpId = randomUUID(), receiptDigest = hash('pending-directions')
+  const ex = execution(root, randomUUID(), randomUUID(), randomUUID())
+  const directions = new ParticipantDirectionCustody(path.join(root, 'participant-directions'), missionId)
+  await directions.admit({ operation_id: opId, operation: 'assign_work', input: { task: 'check' } }, binding(ex))
+  const planned = await directions.planned(opId, { preflight: { ok: true }, execution_ids: [] })
+  const record: JsonObject = {
+    schema_version: 'workstation_control.rh_stopped_crash_pending_directions.v1',
+    mission_id: missionId,
+    release_sha: release,
+    pause_id: pauseId,
+    invocation_id: maintInv,
+    core_checked_at: '2026-12-02T14:20:00.000Z',
+    directions: [{
+      operation_id: opId, operation: 'assign_work', request_digest: planned.request_digest, core_state: 'no_command_result',
+    }],
+  }
+  const input = {
+    missionId, release, pauseId, operationId: stopOpId, receiptDigest,
+    maintenanceInvocation: maintInv, physicalObservedAt: '2026-12-02T14:15:10.000Z',
+    baselines: [ex], record, directions,
+  }
+  const decisions = await checkCrashPendingDirections(input)
+  assert.equal(decisions.length, 1)
+  assert.equal(decisions[0]!.operationId, opId)
+  assert.equal(decisions[0]!.evidence.noncommit_established, true)
+  assert.equal(decisions[0]!.evidence.closed_writer_invocation, maintInv)
+
+  // Negative checks.
+  for (const mutate of [
+    (r: JsonObject) => { r.schema_version = 'wrong' },
+    (r: JsonObject) => { r.invocation_id = 'a'.repeat(32) },
+    (r: JsonObject) => { r.core_checked_at = '2026-12-02T14:10:00.000Z' },
+    (r: JsonObject) => { r.directions = [] },
+    (r: JsonObject) => { (r.directions as JsonObject[])[0]!.core_state = 'committed' },
+    (r: JsonObject) => { (r.directions as JsonObject[])[0]!.request_digest = '0'.repeat(64) },
+    (r: JsonObject) => { (r.directions as JsonObject[])[0]!.operation = 'grant_maintenance' },
+  ]) {
+    const bad = structuredClone(record); mutate(bad)
+    await assert.rejects(checkCrashPendingDirections({ ...input, record: bad }), /failed_scheduler_or_direction_unestablished/)
+  }
+  await assert.rejects(checkCrashPendingDirections({ ...input, baselines: [] }), /failed_scheduler_or_direction_unestablished/)
+
+  // After markNotCommitted, replay succeeds with empty pending index and rejects mismatched evidence.
+  await directions.markNotCommitted(opId, decisions[0]!.evidence)
+  assert.deepEqual(await directions.readStoppedPendingIds(), [])
+  assert.deepEqual(await checkCrashPendingDirections(input), decisions)
+  await assert.rejects(checkCrashPendingDirections({ ...input, operationId: randomUUID() }), /failed_scheduler_or_direction_unestablished/)
+})
+
+test('cross-boot power-loss crashed_service recovers running/completed executions, operator-only pause, and pending_directions end-to-end', rootLane, async t => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-cross-boot-crash-'))
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true }))
+  const runtime = path.join(root, 'runtime')
+  const donorRelease = '0000000000000000000000000000000000000000'
+  const donorRoot = path.join(root, 'releases', donorRelease)
+  const boundaryFile = path.join(donorRoot, 'systems/workstation_control/packages/codex-thread-core/dist/boundary.js')
+  const hostFile = path.join(donorRoot, 'systems/workstation_control/services/rh-mission-host/dist/participant-host.js')
+  await fs.promises.mkdir(path.dirname(boundaryFile), { recursive: true, mode: 0o755 })
+  await fs.promises.mkdir(path.dirname(hostFile), { recursive: true, mode: 0o755 })
+  await fs.promises.writeFile(boundaryFile, "throw new Error('complete historical custody requires the immediately preceding closed Session and its actual final cut')\n", { mode: 0o644 })
+  await fs.promises.writeFile(hostFile, "this.boundaries.get(executionId)?.restoreClosedManagedCustody(threadId, Object.values(execution.closedNativeCustodies), null)\nconst content = await callbacks.onManagedParticipantIdentityMaterialized(identity)\n", { mode: 0o644 })
+
+  const liveBootUuid = (await fs.promises.readFile('/proc/sys/kernel/random/boot_id', 'utf8')).trim()
+  const liveBoot = liveBootUuid.replaceAll('-', '')
+  const liveMachine = (await fs.promises.readFile('/etc/machine-id', 'utf8')).trim()
+  const originalBoot = liveBoot.startsWith('a') ? 'b' + liveBoot.slice(1) : 'a' + liveBoot.slice(1)
+  const originalInv = 'f19b38bc3e5d4a37b401a40fa8c46306'
+  const maintInv = '5d11078709244b5b95d6ff682ef7db70'
+  const unitName = 'vector-mosaic-rh-mission.service'
+  const cgroupPath = '/system.slice/' + unitName
+  const liveCgroupPath = '/sys/fs/cgroup' + cgroupPath
+  let cgroupDevice = 29, cgroupInode = 999
+  try {
+    const st = await fs.promises.stat(liveCgroupPath)
+    cgroupDevice = st.dev; cgroupInode = st.ino
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+  }
+  const rootPerm = { directory: { uid: 0, gid: 0, mode: 0o555 }, procs: { uid: 0, gid: 0, mode: 0o644 }, threads: { uid: 0, gid: 0, mode: 0o644 } }
+  const observedAt = '2026-12-02T14:15:00.000Z', afterAt = '2026-12-02T14:15:10.000Z'
+  const ev = (boot: string, inv: string, msg: string, mono: number, rt: number, extra: JsonObject = {}): JsonObject => ({
+    _BOOT_ID: boot, _MACHINE_ID: liveMachine, _PID: '1', UNIT: unitName, INVOCATION_ID: inv, MESSAGE_ID: msg,
+    __MONOTONIC_TIMESTAMP: String(mono), __REALTIME_TIMESTAMP: String(rt), ...extra,
+  })
+  const physicalSource: JsonObject = {
+    schema: 'workstation_control.rh_stopped_crash_scope.v1', unit: unitName,
+    original_invocation: originalInv, original_boot_id: originalBoot, original_release_sha: donorRelease,
+    original_events: [
+      ev(originalBoot, originalInv, '7d4958e842da4a758f6c1cdc7b36dcc5', 1_000_000, 1_796_210_000_000_000, { JOB_TYPE: 'start' }),
+      ev(originalBoot, originalInv, '39f53479d3a045ac8e11786248231fbf', 1_500_000, 1_796_210_000_500_000, { JOB_TYPE: 'start', JOB_RESULT: 'done' }),
+    ],
+    maintenance_before: {
+      phase: 'before', machine_id: liveMachine, boot_id: liveBootUuid, monotonic_usec: 20_000_000, observed_at: observedAt,
+      principal_uid: 999, cgroup_path: cgroupPath,
+      migration_permissions: [{ path: '/', ...rootPerm }, { path: '/system.slice', ...rootPerm }, { path: cgroupPath, ...rootPerm }],
+      unit: { Id: unitName, MainPID: '4200', ExecMainPID: '4200', ExecMainStartTimestampMonotonic: '11500000',
+        ActiveState: 'deactivating', InvocationID: maintInv, ControlGroup: cgroupPath, Delegate: 'no', User: 'research-user', KillMode: 'control-group' },
+      hierarchy: { device: cgroupDevice, inode: cgroupInode, populated: 1, nodes: [{ path: cgroupPath, pids: [4200],
+        members: [{ pid: 4200, start_ticks: 1150, uid: [999, 999, 999, 999], effective_caps: '0'.repeat(16), permitted_caps: '0'.repeat(16), ambient_caps: '0'.repeat(16), cgroup: cgroupPath }] }] },
+    },
+    maintenance_after: {
+      phase: 'after', machine_id: liveMachine, boot_id: liveBootUuid, monotonic_usec: 30_000_000, observed_at: afterAt,
+      principal_uid: 999, cgroup_path: cgroupPath,
+      migration_permissions: [{ path: '/', ...rootPerm }, { path: '/system.slice', ...rootPerm }],
+      unit: { Id: unitName, MainPID: '0', ExecMainPID: '4200', ExecMainStartTimestampMonotonic: '11500000',
+        ActiveState: 'failed', InvocationID: maintInv, ControlGroup: '', Delegate: 'no', User: 'research-user', KillMode: 'control-group' },
+      hierarchy: null,
+    },
+    clock_ticks_per_second: 100, machine_id: liveMachine, boot_id: liveBoot,
+    journal_invocations: [maintInv, originalInv],
+    manager_events: [
+      ev(liveBoot, maintInv, '7d4958e842da4a758f6c1cdc7b36dcc5', 10_000_000, 1_796_220_000_000_000, { JOB_TYPE: 'start' }),
+      ev(liveBoot, maintInv, '39f53479d3a045ac8e11786248231fbf', 12_000_000, 1_796_220_002_000_000, { JOB_TYPE: 'start', JOB_RESULT: 'done' }),
+      ev(liveBoot, maintInv, 'de5b426a63be47a7b6ac3eaac82e2f6f', 18_000_000, 1_796_220_008_000_000, { JOB_TYPE: 'stop' }),
+      ev(liveBoot, maintInv, '98e322203f7a4ed290d09fe03c09fe15', 22_000_000, 1_796_220_012_000_000, { COMMAND: 'ExecStart', EXIT_CODE: 'killed', EXIT_STATUS: '9' }),
+      ev(liveBoot, maintInv, 'd9b373ed55a64feb8242e02dbe79a49c', 23_000_000, 1_796_220_013_000_000, { UNIT_RESULT: 'signal' }),
+      ev(liveBoot, maintInv, '9d1aaa27d60140bd96365438aad20286', 24_000_000, 1_796_220_014_000_000, { JOB_TYPE: 'stop', JOB_RESULT: 'done' }),
+    ],
+    journal_observed_monotonic_usec: 31_000_000,
+  }
+  const bound = { mission_id: 'mission.example.bsd.fixture1', workspace_root: path.join(root, 'workspace'), release_sha: donorRelease }
+  const makeRetainedExec = (failurePhase: 'running' | 'completed', goalStatus: 'paused' | 'complete') => {
+    const ex = execution(root, randomUUID(), randomUUID(), randomUUID())
+    ex.nativeHelpers = {}
+    ex.failure = { outcome: 'unresolved', execution_id: ex.executionId, phase: failurePhase, site: 'recover_native_participant', error_class: 'Error',
+      source_locations: [{ module: 'codex-thread-core/boundary', line: 1, column: 1 }, { module: 'participant-host', line: 1, column: 1 }, { module: 'participant-host', line: 2, column: 1 }] }
+    ex.lastNativeState = {
+      state: 'retained_execution', pause_operation_id: pauseId,
+      participant: { executionId: ex.executionId, threadId: ex.nativeThreadId, mode: 'goal', freshness: 'fresh', lifecycle: 'parking', observedAt,
+        threadStatus: { type: 'idle' }, latestTurn: { id: randomUUID(), status: 'completed' }, activeTurnId: null, pendingOwnerOperations: 0,
+        uncertainInputs: [], readErrors: [], commands: [], commandCoverage: 'recovered_partial', internalHelpers: [], goalStatus,
+        control: { executionId: ex.executionId, custodyId: randomUUID(), helpersCoverage: 'current_family_incarnation', helperMembers: [], helperGeneration: 0,
+          held: true, admittedToolCalls: [], unresolvedCodeModeExecutions: [], admittedTools: 0, activeInference: 0, activeOwnerOperations: 0,
+          waitingInference: 0, blockedTools: 0, familyAdmittedTools: 0, familyActiveInference: 0, familyActiveOwnerOperations: 0, familyWaitingInference: 0, commandSequence: 0 } },
+      calculations: { status: 'pending', command_coverage: 'recovered_partial', observed_at: observedAt,
+        unregistered_pending_commands: [], unresolved_native_helpers: [], calculations: [] },
+      nativeOutputs: { status: 'pending', execution_id: ex.executionId, receipts: [], pending: [{ reason: 'native_execution_read_not_current' }] },
+    }
+    return ex
+  }
+  const runningEx = makeRetainedExec('running', 'paused')
+  const completedEx = makeRetainedExec('completed', 'complete')
+
+  // Operator pause ONLY (0 quota pauses).
+  const controlDir = path.join(runtime, 'participant-control')
+  const forbidden = async (): Promise<never> => { throw new Error('staging recovery cannot run a worker') }
+  const control = new ParticipantControl({ directory: controlDir, binding: bound, accountBinding: 'fixture', owners: {
+    stop: async () => ({ state: 'pending', result: { participant_quiescence: null } }), prepareResume: forbidden, prepareRecoverySource: forbidden,
+    reconcileOperation: forbidden, readCapacity: forbidden, readAllowance: forbidden } })
+  t.after(() => control.close())
+  await control.execute({ operation: 'pause', operation_id: pauseId, binding: bound, input: { reason: 'operator', detail: 'Post-outage operator hold' } })
+  const pause = await readStoppedParticipantControl(controlDir, bound, pauseId)
+  const store = new ParticipantStateStore(path.join(runtime, 'participants.json'), bound.mission_id)
+  await store.load()
+  await store.update(state => { state.executions = { [runningEx.executionId]: runningEx, [completedEx.executionId]: completedEx } })
+  await fs.promises.mkdir(path.join(runtime, 'participant-communications'), { mode: 0o700 })
+
+  // One pending zero-execution assign_work direction.
+  const dirOpId = 'pending-dir-' + randomUUID()
+  const directions = new ParticipantDirectionCustody(path.join(runtime, 'participant-directions'), bound.mission_id)
+  await directions.admit({ operation_id: dirOpId, operation: 'assign_work', input: { task: 'uncommitted' } }, binding(runningEx))
+  const plannedDir = await directions.planned(dirOpId, { preflight: { ok: true }, execution_ids: [] })
+
+  const initial = await store.readStoppedRecoveryState()
+  const manifest = await writeCrashMaintenanceFixture(runtime, bound, { boot_id: liveBootUuid, maintenance_invocation: maintInv },
+    [{ epoch_id: runningEx.executionId, thread_id: runningEx.nativeThreadId! }, { epoch_id: completedEx.executionId, thread_id: completedEx.nativeThreadId! }])
+
+  const baseCrash = {
+    ...manifest, source_release_root: donorRoot,
+    physical_scope: await seal(root, 'cross-scope.json', physicalSource),
+    calculation_custody: await seal(root, 'cross-calcs.json', {
+      schema_version: 'workstation_control.rh_stopped_calculation_evidence.v1', mission_id: bound.mission_id, release_sha: bound.release_sha, checks: [],
+    }),
+  }
+  const baseRequest = {
+    schema_version: 'workstation_control.rh_stopped_participant_recovery_request.v1', ...bound,
+    runtime_dir: runtime, operation_id: randomUUID(), participant_index_sha256: initial.participantIndexSha256,
+    anchor_execution_id: runningEx.executionId,
+    original_pause: { operation_id: pauseId, revision: pause.state.revision, state_sha256: pause.stateSha256, operation_sha256: pause.operationSha256 },
+    crashed_service: baseCrash, input_reconciliations: [], collection_reconciliations: [],
+  }
+  // Without pending_directions, pending direction blocks recovery.
+  await assert.rejects(inspectStoppedParticipantRecovery(baseRequest), /crash_direction_or_material_unsettled/)
+
+  const pendingDirRef = await seal(root, 'pending-dirs.json', {
+    schema_version: 'workstation_control.rh_stopped_crash_pending_directions.v1',
+    mission_id: bound.mission_id, release_sha: bound.release_sha, pause_id: pauseId,
+    invocation_id: maintInv, core_checked_at: '2026-12-02T14:20:00.000Z',
+    directions: [{ operation_id: dirOpId, operation: 'assign_work', request_digest: plannedDir.request_digest, core_state: 'no_command_result' }],
+  })
+  const request = { ...baseRequest, crashed_service: { ...baseCrash, pending_directions: pendingDirRef } }
+
+  const inspected = await inspectStoppedParticipantRecovery(request)
+  assert.equal(inspected.status, 'ready')
+  assert.deepEqual(inspected.uncommitted_direction_ids, [dirOpId])
+  assert.deepEqual(await directions.readStoppedPendingIds(), [dirOpId])
+
+  const applied = await applyStoppedParticipantRecovery(request)
+  assert.equal(applied.status, 'completed')
+  assert.deepEqual(asObject(applied.receipt).uncommitted_direction_ids, [dirOpId])
+  const freshDirections = new ParticipantDirectionCustody(path.join(runtime, 'participant-directions'), bound.mission_id)
+  assert.deepEqual(await freshDirections.readStoppedPendingIds(), [])
+  assert.equal((await freshDirections.read(dirOpId)).state, 'not_committed')
+  assert.deepEqual(await readStoppedParticipantRecovery(request), applied)
+  assert.deepEqual(await applyStoppedParticipantRecovery(request), applied)
+
+  const retained = (await store.readStoppedRecoveryState()).state.executions
+  const results = new ParticipantResultCustody(path.join(runtime, 'participant-results'))
+  const operations = new ParticipantOperationCustody(path.join(runtime, 'participant-operations'), results)
+  for (const ex of [runningEx, completedEx]) {
+    const saved = retained[ex.executionId]!
+    assert.equal(saved.closedNativeCustodies[ex.nativeCustodyId!]!.finalCommandSequence, null)
+    await validateParticipantRecoveryReferences(saved, operations, results)
+  }
 })

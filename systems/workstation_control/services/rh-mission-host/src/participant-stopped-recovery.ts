@@ -7,7 +7,7 @@ import { missionPermissionProfileId, RELEASE_CODEX_CLI_RELATIVE_PATH } from './c
 import { ParticipantCommunications, participantDigest, type ParticipantCommunicationOwners } from './participant-communications.js'
 import { readStoppedParticipantControl, type ParticipantControlBinding } from './participant-control.js'
 import { ParticipantDirectionCustody } from './participant-directions.js'
-import { checkFailedScheduler, checkFailedHelperDirections } from './participant-stopped-directions.js'
+import { checkFailedScheduler, checkFailedHelperDirections, checkCrashPendingDirections } from './participant-stopped-directions.js'
 import { ParticipantCalculations, isFailedCalculationWithoutReceipt, matchesFailedCalculationExit, isPriorTerminalMaterialUnavailable, verifyRetainedCompletedCalculation, type CalculationRecord, type CalculationDisposition } from './participant-calculations.js'
 import { verifyPriorRetiredCalculation } from './participant-calculation-retirement.js'
 import { heldFamilyAtReboot, verifyRebootWitness, verifyCurrentReboot } from './participant-stopped-reboot.js'
@@ -77,7 +77,7 @@ export interface StoppedParticipantRecoveryRequest {
   interrupted_output?: InterruptedOutput
   contained_startup_failure?: HeldServiceEvidence & { command: FailedCommandFamily }
   crashed_service?: { physical_scope: Evidence; calculation_custody: Evidence; maintenance_incarnation: string;
-    maintenance_manifest_sha256: string; source_release_root: string }
+    maintenance_manifest_sha256: string; source_release_root: string; pending_directions?: Evidence }
   original_pause: { operation_id: string; revision: number; state_sha256: string; operation_sha256: string }
   evidence: { status: Evidence; processes_before: Evidence; processes_after: Evidence; observations: Evidence; service_scope?: Evidence }
   input_reconciliations: Array<{ executionId: string; messageId: string; deliveryId: string; attemptIndex: number;
@@ -252,14 +252,17 @@ function parseRequest(value: unknown): StoppedParticipantRecoveryRequest {
     for (const key of ['status','processes_before','processes_after','service_scope']) evidenceRef(held[key])
   } else if (request.crashed_service !== undefined) {
     const crash = obj(request.crashed_service)
+    const expectedKeys = ['calculation_custody','maintenance_incarnation','maintenance_manifest_sha256','physical_scope','source_release_root']
+    if (crash.pending_directions !== undefined) expectedKeys.push('pending_directions')
     if (['evidence', 'rebooted_parked', 'failed_command_family', 'contained_helper_command', 'unstarted_turn', 'closed_retired_preflights', 'held_rebind'].some(k => request[k] !== undefined)
         || list(request.input_reconciliations).length || list(request.collection_reconciliations).length
-        || !same(Object.keys(crash).sort(), ['calculation_custody','maintenance_incarnation','maintenance_manifest_sha256','physical_scope','source_release_root'])
+        || !same(Object.keys(crash).sort(), expectedKeys.sort())
         || !/^[a-f0-9-]{36}$/.test(str(crash.maintenance_incarnation))
         || !path.isAbsolute(str(crash.source_release_root)) || path.basename(str(crash.source_release_root)) !== request.release_sha) {
       throw new Error('stopped_recovery_crash_request_invalid')
     }
     evidenceRef(crash.physical_scope); evidenceRef(crash.calculation_custody); sha(crash.maintenance_manifest_sha256)
+    if (crash.pending_directions !== undefined) evidenceRef(crash.pending_directions)
   } else if (request.rebooted_parked !== undefined) {
     const reboot = obj(request.rebooted_parked)
     if (['evidence','failed_command_family','contained_helper_command','unstarted_turn','closed_retired_preflights','held_rebind'].some(k => request[k] !== undefined)
@@ -907,10 +910,21 @@ async function crashEffects(context: Context, baselines: ParticipantExecutionRec
   const pauses = control.state.pauses
   if (control.operation.request.input.reason !== 'operator'
       || !pauses.some(v => v.operation_id === request.original_pause.operation_id && v.reason === 'operator')
-      || stopped.state.materialCustodyFailures.length || (await owned.directions.readStoppedPendingIds()).length) {
+      || stopped.state.materialCustodyFailures.length
+      || (!crash.pending_directions && (await owned.directions.readStoppedPendingIds()).length)) {
     throw new Error('stopped_recovery_crash_direction_or_material_unsettled')
   }
-  const quotaIds = pauses.filter(p=>p.reason==='quota').map(p=>p.operation_id)
+  const activePauseIds = pauses.filter(p => p.reason === 'quota' || p.operation_id === request.original_pause.operation_id).map(p => p.operation_id)
+  const directionNoncommits = crash.pending_directions
+    ? await checkCrashPendingDirections({
+        missionId: request.mission_id, release: request.release_sha,
+        pauseId: request.original_pause.operation_id, operationId: request.operation_id,
+        receiptDigest: crash.pending_directions.sha256,
+        maintenanceInvocation: str(physical.maintenance_invocation),
+        physicalObservedAt: str(physical.observed_at),
+        baselines, record: await evidence(crash.pending_directions), directions: owned.directions,
+      })
+    : []
   const observations = await readCrashMaintenanceObservations(request.runtime_dir, crash, request, physical)
   const checkStack = await readCrashGuardLocations(crash.source_release_root)
   const seen = new Set<string>(), plans: Plan[] = []
@@ -925,18 +939,18 @@ async function crashEffects(context: Context, baselines: ParticipantExecutionRec
     if (row.epoch_id !== execution.executionId || row.thread_id !== execution.nativeThreadId) throw new Error('stopped_recovery_crash_resume_binding_changed')
     checkStack(execution.failure)
     const selected = calculationRows.filter(c=>c.execution_id === execution.executionId)
-    const family = lostSessionFamily(execution,physical,quotaIds,selected)
+    const family = lostSessionFamily(execution,physical,activePauseIds,selected)
     seen.add(execution.executionId)
     plans.push({execution,closed:family.closed,helperClosures:family.helpers,inputs:[],collections:[],originals:[{
       kind:'lost_native_family_after_host_crash', closed:family.closed, helpers:family.helpers, proof:family.proof,
-      scope, maintenance_resume:row, quota_ids:quotaIds, calculation_checks:selected }]})
+      scope, maintenance_resume:row, quota_ids:activePauseIds, calculation_checks:selected }]})
   }
   if (observations.size !== seen.size || !seen.has(request.anchor_execution_id) || calculationRows.some(c=>!seen.has(str(c.execution_id)))) {
     throw new Error('stopped_recovery_crash_inventory_changed')
   }
   const attempts = await owned.communications.readStoppedPreparationsFor(seen)
   if (attempts.some(item=>item.attempt.outcome.state==='uncertain' && !item.attempt.reconciliation)) throw new Error('stopped_recovery_crash_uncertain_presentation')
-  return {plans,heldRebind:null,directionNoncommits:[]}
+  return {plans,heldRebind:null,directionNoncommits}
 }
 
 /** The new Session's counter cannot settle registrations from a physically lost
@@ -970,11 +984,18 @@ async function heldRestartWork(context: Context, execution: ParticipantExecution
           || obj(report.settlement).descendantStatus !== 'settled') throw new Error('stopped_recovery_held_restart_saved_calculation_changed')
       checked.push({calculation_id:id,registration_digest:participantDigest(record),prior_disposition:report.disposition,
         basis:'prior_settled_calculation'})
+    } else if (report.state === 'historical_terminal' || report.state === 'physically_closed' || report.state === 'failed_without_receipt') {
+      checked.push({calculation_id:id,registration_digest:participantDigest(record),prior_disposition:report.disposition,
+        prior_state:report.state,basis:'prior_settled_calculation'})
     } else {
       const result = await ParticipantCalculations.inspectLostServiceCalculation({directory,missionId:request.mission_id,
         executionId:execution.executionId,participantId:execution.participantId,workspaceRoot:execution.workspaceRoot,calculationId:id,
         readLostCalculationProof:r=>readLostCalculationProof(execution,r,owned.operations,owned.results,sourceRoot)})
-      if (result?.state !== 'physically_closed' || result.target !== null || result.nativeOutcome !== null) {
+      const validPhysicallyClosed = result?.state === 'physically_closed' && result.target === null && result.nativeOutcome === null
+      const validFailedBeforeCrash = result?.state === 'failed_without_receipt' && result.target !== null && result.nativeOutcome !== null
+        && obj(result.settlement).source === 'authenticated_stopped_service_recovery'
+        && obj(obj(result.settlement).workload).outcome === 'failed_without_receipt_before_crash'
+      if (!validPhysicallyClosed && !validFailedBeforeCrash) {
         throw new Error('stopped_recovery_held_restart_calculation_unestablished')
       }
       checked.push({calculation_id:id,registration_digest:participantDigest(record),basis:'original_lost_session',result})
@@ -1307,7 +1328,11 @@ async function heldServiceCalculations(context: CalculationContext, execution: P
     const unlaunched = (context.request.contained_startup_failure || context.request.contained_pending_outputs) && report.state === 'not_launched'
     const unavailable = selected.find(c=>c.calculation_id === id)
     const retirement = unavailable?.retirement ? (await evidenceBytes(unavailable.retirement)).toString('base64') : undefined
-    const failedWithoutReceipt = failed.some(c=>c.calculation_id===id) || report.state === 'failed_without_receipt'
+    const lostServiceRecovered = report.state === 'physically_closed'
+      || (report.state === 'failed_without_receipt' && !failed.some(c=>c.calculation_id===id)
+        && report.settlement !== null && typeof report.settlement === 'object' && !Array.isArray(report.settlement)
+        && (report.settlement as JsonObject).source === 'authenticated_stopped_service_recovery')
+    const failedWithoutReceipt = !lostServiceRecovered && (failed.some(c=>c.calculation_id===id) || report.state === 'failed_without_receipt')
     if (failedWithoutReceipt) {
       checks.push(await inspectFailedRegistration(context.request.mission_id,execution,closures,record,report))
       continue
@@ -1318,7 +1343,7 @@ async function heldServiceCalculations(context: CalculationContext, execution: P
         context.owned.results,participantInstructionSourceRoot(execution.request,execution.role)),closures)
     } else if (unlaunched) {
       verifyUnlaunchedCalculation(record,report,context.request.mission_id,execution,closures)
-    } else if (report.state === 'physically_closed') {
+    } else if (lostServiceRecovered) {
       const original = await ParticipantCalculations.inspectLostServiceCalculation({directory,missionId:context.request.mission_id,
         executionId:execution.executionId,participantId:execution.participantId,workspaceRoot:execution.workspaceRoot,calculationId:id,
         readLostCalculationProof:r=>readLostCalculationProof(execution,r,context.owned.operations,context.owned.results,
@@ -1601,7 +1626,9 @@ async function replayHeldServiceSource(request: StoppedParticipantRecoveryReques
     const report=obj(reports.find(r=>r.calculation_id===selected.calculation_id))
     replayFailedRegistration(request.mission_id,baseline,[family.closed,...family.helpers],archived,report)
   }
-  for (const report of reports.filter(r=>r.state === 'failed_without_receipt')) {
+  for (const report of reports.filter(r=>r.state === 'failed_without_receipt'
+      && !(r.settlement !== null && typeof r.settlement === 'object' && !Array.isArray(r.settlement)
+        && (r.settlement as JsonObject).source === 'authenticated_stopped_service_recovery'))) {
     const archived=obj(calculations.find(c=>c.calculation_id===report.calculation_id))
     replayFailedRegistration(request.mission_id,baseline,[family.closed,...family.helpers],archived,report)
   }
@@ -2173,7 +2200,7 @@ export async function readStoppedParticipantRecovery(value: unknown): Promise<Js
   }
   if (request.held_rebind || familyRecovery(request)) {
     const { heldRebind, directionNoncommits } = await validateEffects(context)
-    if (request.closed_retired_preflights?.failed_scheduler || request.contained_pending_outputs?.unloaded?.failed_scheduler) {
+    if (request.closed_retired_preflights?.failed_scheduler || request.contained_pending_outputs?.unloaded?.failed_scheduler || request.crashed_service?.pending_directions) {
       if (!same(receipt.uncommitted_direction_ids, directionNoncommits.map(original => original.operationId).sort())
           || (await owned.directions.readStoppedPendingIds()).length) throw new Error('stopped_recovery_original_direction_unsettled')
       for (const original of directionNoncommits) {
@@ -2369,10 +2396,15 @@ async function validateRecoveryReferences(execution: ParticipantExecutionRecord,
           sha(fact.registration_digest)
           const report = reported.find(r=>r.calculation_id === fact.calculation_id)!
           if (report.state === 'stopped' && fact.basis === 'prior_settled_calculation' && report.disposition === fact.prior_disposition) continue
+          if (['historical_terminal', 'physically_closed', 'failed_without_receipt'].includes(String(report.state))
+              && fact.basis === 'prior_settled_calculation' && fact.prior_state === report.state && report.disposition === fact.prior_disposition) continue
           const originalLoss = verified.checks.find(r=>r.calculation_id === fact.calculation_id)
           const disposition = obj(fact.result), material = obj(obj(disposition.settlement).workload)
-          if (!originalLoss || fact.basis !== 'original_lost_session' || disposition.state !== 'physically_closed'
-              || disposition.target !== null || disposition.nativeOutcome !== null || material.operationId !== previous.operationId
+          const validState = (disposition.state === 'physically_closed' && disposition.target === null && disposition.nativeOutcome === null
+              && ['completed_by_receipt', 'interrupted_with_partial_files', 'not_launched_before_crash'].includes(String(material.outcome)))
+            || (disposition.state === 'failed_without_receipt' && disposition.target !== null && disposition.nativeOutcome !== null
+              && material.outcome === 'failed_without_receipt_before_crash')
+          if (!originalLoss || fact.basis !== 'original_lost_session' || !validState || material.operationId !== previous.operationId
               || material.registrationSha256 !== originalLoss.registration_sha256 || material.outcome !== originalLoss.outcome
               || material.recoveryEvidenceSha256 !== previous.evidence.payloadSha256) {
             throw new Error('stopped_recovery_held_restart_calculation_material_changed')

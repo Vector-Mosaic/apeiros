@@ -4,6 +4,7 @@ import { isDeepStrictEqual as same } from 'node:util'
 import type { JsonObject } from './mission-bridge.js'
 import { ParticipantDirectionCustody } from './participant-directions.js'
 import type { ParticipantOperationCustody } from './participant-results.js'
+import type { ParticipantExecutionRecord } from './participant-state.js'
 
 function check(condition: unknown): asserts condition {
   if (!condition) throw new Error('stopped_recovery_failed_scheduler_or_direction_unestablished')
@@ -153,6 +154,39 @@ export async function checkFailedHelperDirections(input: {
       stop_operation_id: input.operationId, original_pause_id: input.pauseId, closed_writer_invocation: preUnit.InvocationID,
       no_committed_original_evidence_sha256: input.receiptDigest, core_checked_at: final.core_checked_at }
     check((record.state === 'admitted' && pending.includes(id)) || (record.state === 'not_committed' && same(record.application, evidence)))
+    decisions.push({ operationId: id, evidence })
+  }
+  return decisions
+}
+
+export async function checkCrashPendingDirections(input: {
+  missionId: string; release: string; pauseId: string; operationId: string; receiptDigest: string
+  maintenanceInvocation: string; physicalObservedAt: string
+  baselines: readonly Pick<ParticipantExecutionRecord, 'executionId' | 'participantId' | 'nativeThreadId'>[]
+  record: JsonObject; directions: ParticipantDirectionCustody
+}): Promise<Array<{operationId: string; evidence: JsonObject}>> {
+  const { record } = input
+  check(record.schema_version === 'workstation_control.rh_stopped_crash_pending_directions.v1'
+    && record.mission_id === input.missionId && record.release_sha === input.release
+    && record.pause_id === input.pauseId && record.invocation_id === input.maintenanceInvocation
+    && date(record.core_checked_at) >= date(input.physicalObservedAt))
+  const originals = list(record.directions).map(object), ids = originals.map(r => r.operation_id)
+  check(ids.length > 0 && ids.every(id => typeof id === 'string' && id.length > 0) && ids.length === new Set(ids).size)
+  const pending = await input.directions.readStoppedPendingIds()
+  check(pending.every(id => ids.includes(id)))
+  const decisions: Array<{operationId: string; evidence: JsonObject}> = []
+  for (const row of originals) {
+    const id = String(row.operation_id), retained = await input.directions.read(id)
+    check(['assign_work', 'grant_maintenance'].includes(retained.request.operation)
+      && row.operation === retained.request.operation && row.request_digest === retained.request_digest
+      && row.core_state === 'no_command_result' && retained.original_result === null
+      && retained.plan !== null && retained.plan.execution_ids.length === 0 && retained.operation_id === id
+      && input.baselines.some(ex => ex.executionId === retained.binding.executionId
+        && ex.participantId === retained.binding.participantId && ex.nativeThreadId === retained.binding.nativeThreadId))
+    const evidence: JsonObject = { operation_id: id, noncommit_established: true, request_replayed: false,
+      stop_operation_id: input.operationId, original_pause_id: input.pauseId, closed_writer_invocation: record.invocation_id,
+      no_committed_original_evidence_sha256: input.receiptDigest, core_checked_at: record.core_checked_at }
+    check((retained.state === 'admitted' && pending.includes(id)) || (retained.state === 'not_committed' && same(retained.application, evidence)))
     decisions.push({ operationId: id, evidence })
   }
   return decisions

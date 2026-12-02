@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import fs from 'node:fs/promises'
 import type { JsonObject } from './mission-bridge.js'
 import { participantDigest } from './participant-communications.js'
 import { requireCurrentStoppedCommandScope, verifyStoppedCommandScope } from './participant-stopped-physical-closure.js'
@@ -83,9 +84,62 @@ export function verifyStoppedCrashScope(evidence: JsonObject): JsonObject {
   const machine = text(evidence.machine_id), boot = text(evidence.boot_id), original = text(evidence.original_invocation)
   const maintenance = text(unit.InvocationID)
   requireCrash(/^[a-f0-9]{32}$/.test(original) && !/^0+$/.test(original) && maintenance !== original
-    && /^[a-f0-9]{32}$/.test(boot) && machine === before.machine_id && text(before.boot_id).replaceAll('-','') === boot
+    && /^[a-f0-9]{32}$/.test(boot) && !/^0+$/.test(boot) && machine === before.machine_id && text(before.boot_id).replaceAll('-','') === boot
     && unit.Id === UNIT && Array.isArray(evidence.journal_invocations) && evidence.journal_invocations.length === 2
     && evidence.journal_invocations.includes(original) && evidence.journal_invocations.includes(maintenance))
+  if (evidence.original_boot_id !== undefined) {
+    requireCrash(evidence.source_gap === undefined)
+    const originalBoot = text(evidence.original_boot_id), originalRelease = text(evidence.original_release_sha)
+    requireCrash(/^[a-f0-9]{32}$/.test(originalBoot) && !/^0+$/.test(originalBoot) && originalBoot !== boot
+      && /^[a-f0-9]{40}$/.test(originalRelease))
+    const origEvents = records(evidence.original_events), origExpected = [STARTING, STARTED]
+    requireCrash(origEvents.length === origExpected.length)
+    let prevOrig = 0
+    for (let i = 0; i < origEvents.length; i++) {
+      const event = origEvents[i]!, stamp = uint(event.__MONOTONIC_TIMESTAMP)
+      requireCrash(stamp >= prevOrig && event.MESSAGE_ID === origExpected[i] && event.INVOCATION_ID === original
+        && event._PID === '1' && event.UNIT === UNIT && event._MACHINE_ID === machine && event._BOOT_ID === originalBoot)
+      uint(event.__REALTIME_TIMESTAMP)
+      prevOrig = stamp
+    }
+    const [origStarting, origStarted] = origEvents as [JsonObject, JsonObject]
+    requireCrash(origStarting.JOB_TYPE === 'start' && origStarted.JOB_TYPE === 'start' && origStarted.JOB_RESULT === 'done')
+    const events = records(evidence.manager_events)
+    const expected = [STARTING, STARTED, STOPPING, MAIN_EXIT, FAILED, STOPPED]
+    requireCrash(events.length === expected.length)
+    let previous = 0
+    for (let i = 0; i < events.length; i++) {
+      const event = events[i]!, stamp = uint(event.__MONOTONIC_TIMESTAMP)
+      requireCrash(stamp >= previous && event.MESSAGE_ID === expected[i] && event.INVOCATION_ID === maintenance
+        && event._PID === '1' && event.UNIT === UNIT && event._MACHINE_ID === machine && event._BOOT_ID === boot)
+      uint(event.__REALTIME_TIMESTAMP)
+      previous = stamp
+    }
+    const [starting, started, stopping, exited, final, stopped] = events as [JsonObject, JsonObject, JsonObject, JsonObject, JsonObject, JsonObject]
+    requireCrash(starting.JOB_TYPE === 'start' && started.JOB_TYPE === 'start' && started.JOB_RESULT === 'done'
+      && stopping.JOB_TYPE === 'stop' && exited.COMMAND === 'ExecStart' && exited.EXIT_CODE === 'killed' && exited.EXIT_STATUS === '9'
+      && final.UNIT_RESULT === 'signal' && stopped.JOB_TYPE === 'stop' && stopped.JOB_RESULT === 'done')
+    requireCrash(uint(origStarted.__REALTIME_TIMESTAMP) < uint(starting.__REALTIME_TIMESTAMP)
+      && uint(unit.ExecMainStartTimestampMonotonic) <= uint(started.__MONOTONIC_TIMESTAMP)
+      && uint(stopping.__MONOTONIC_TIMESTAMP) <= uint(before.monotonic_usec)
+      && uint(before.monotonic_usec) < uint(exited.__MONOTONIC_TIMESTAMP)
+      && uint(stopped.__MONOTONIC_TIMESTAMP) < uint(after.monotonic_usec)
+      && uint(after.monotonic_usec) <= uint(evidence.journal_observed_monotonic_usec))
+    const members = records(obj(before.hierarchy).nodes).flatMap(node => records(node.members))
+    const ticks = uint(evidence.clock_ticks_per_second)
+    const main = members.find(member => member.pid === Number(unit.MainPID))
+    requireCrash(main)
+    const firstTick = uint(main.start_ticks)
+    const upperTick = Math.floor(uint(started.__MONOTONIC_TIMESTAMP) * ticks / 1_000_000) + ticks
+    requireCrash(firstTick <= upperTick && members.every(member => uint(member.start_ticks) >= firstTick))
+    verifyStoppedCommandScope({ observed_at: before.observed_at, unit: before.unit, processes: members },
+      { observed_at: after.observed_at, unit: after.unit, processes: [] }, scope)
+    return { basis: 'original_service_crash_and_maintenance_scope_closed', original_invocation: original,
+      maintenance_invocation: maintenance, original_boot_id: originalBoot, source_gap_observed_by: 'kernel_boot_change',
+      original_closed_by: new Date(Math.floor(uint(starting.__REALTIME_TIMESTAMP) / 1000)).toISOString(),
+      observed_at: after.observed_at, boot_id: before.boot_id, release_sha: originalRelease, evidence_sha256: participantDigest(evidence) }
+  }
+  requireCrash(evidence.original_release_sha === undefined && evidence.original_events === undefined)
   const gap = retainedGap(evidence), events = records(evidence.manager_events)
   const expected = [MAIN_EXIT, FAILED, STARTING, STARTED, STOPPING, MAIN_EXIT, FAILED, STOPPED]
   requireCrash(events.length === expected.length)
@@ -137,4 +191,8 @@ export function verifyStoppedCrashScope(evidence: JsonObject): JsonObject {
  * verifier above instead, so it never queries a subsequently running service. */
 export async function requireCurrentStoppedCrashScope(evidence: JsonObject): Promise<void> {
   await requireCurrentStoppedCommandScope(maintenanceScope(evidence))
+  const liveBoot = (await fs.readFile('/proc/sys/kernel/random/boot_id', 'utf8')).trim().replaceAll('-', '')
+  const liveMachine = (await fs.readFile('/etc/machine-id', 'utf8')).trim()
+  requireCrash(evidence.boot_id === liveBoot && evidence.machine_id === liveMachine
+    && (evidence.original_boot_id === undefined || evidence.original_boot_id !== liveBoot))
 }

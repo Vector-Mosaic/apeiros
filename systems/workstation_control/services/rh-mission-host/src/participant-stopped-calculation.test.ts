@@ -76,3 +76,66 @@ test('an unlaunched registration requires the exact closed original Session and 
       /unlaunched_calculation_original_changed/)
   }
 })
+
+test('matchLostCalculationProof verifies failed_without_receipt_before_crash and not_launched_before_crash strictly', () => {
+  const f = example()
+  const receiptRef = { operationId: 'original-child', evidence: { payloadSha256: '9'.repeat(64) } } as ParticipantRecoveryReference
+  const target = { executionId: 'execution', participantId: 'participant', nativeThreadId: 'original-thread',
+    turnId: 'turn-1', itemId: 'item-1', processId: 'proc-1' }
+  const failedObs: CalculationRecord['observation'] = {
+    state: 'pending', reason: 'calculation_workload_receipt_or_material_missing', disposition: 'unresolved',
+    target, receipt: null, files: [],
+    settlement: { source: 'original_native_command_owner', descendantStatus: 'settled' },
+    nativeOutcome: {
+      executionId: 'execution', custodyId: 'original-session', operationId: 'poll-1', state: 'completed', reason: null,
+      result: { itemId: 'item-1', turnId: 'turn-1', processId: 'proc-1', totalOutputBytes: 0, omittedOutputBytes: 0,
+        outputScope: 'retained_head_tail_snapshot', outputOwner: 'original_native_operation', exited: true, exitCode: 1,
+        controlApplied: false, descendantStatus: 'settled', error: null, snapshotMode: 'current', sourceCommandMatches: true },
+    },
+  }
+  const failedRecord: CalculationRecord = { ...f.registration, schemaVersion: 'workstation_control.rh_calculation_custody.v1',
+    scopeTransitions: [], target, stop: null, retainedTerminal: null, observation: failedObs }
+  const failedCheck: JsonObject = {
+    ...f.check, outcome: 'failed_without_receipt_before_crash', receipt_absent: true, receipt_sha256: null,
+    original_native_target: target, original_native_observation: failedObs as unknown as JsonObject,
+  }
+  delete failedCheck.files; delete failedCheck.receipt; delete failedCheck.receipt_exit_code
+  delete failedCheck.completed_units; delete failedCheck.total_units
+
+  const matchedFailed = matchLostCalculationProof(failedRecord, receiptRef, { missionId: 'bsd', checks: [failedCheck] })
+  assert.deepEqual(matchedFailed, {
+    calculationId: 'F4', custodyId: 'original-session', registrationSha256: '7'.repeat(64),
+    recoveryEvidenceSha256: '9'.repeat(64), operationId: 'original-child',
+    files: [], completedUnits: 0, totalUnits: 0, outcome: 'failed_without_receipt_before_crash', receiptAbsent: true,
+  })
+  for (const mutate of [
+    (c: JsonObject) => { c.receipt_absent = false },
+    (c: JsonObject) => { c.receipt_sha256 = '1'.repeat(64) },
+    (c: JsonObject) => { c.original_native_target = null },
+    (c: JsonObject) => { (((c.original_native_observation as JsonObject).nativeOutcome as JsonObject).result as JsonObject).exitCode = 0 },
+  ]) {
+    const bad = structuredClone(failedCheck); mutate(bad)
+    assert.throws(() => matchLostCalculationProof(failedRecord, receiptRef, { missionId: 'bsd', checks: [bad] }), /registration_changed/)
+  }
+
+  const unlaunchedObs: CalculationRecord['observation'] = {
+    state: 'not_launched', reason: 'complete_held_interval_without_launch', disposition: 'unresolved',
+    target: null, receipt: null, files: [], settlement: null, nativeOutcome: null,
+  }
+  const unlaunchedRecord: CalculationRecord = { ...f.registration, schemaVersion: 'workstation_control.rh_calculation_custody.v1',
+    scopeTransitions: [], target: null, stop: null, retainedTerminal: null, observation: unlaunchedObs }
+  const unlaunchedCheck: JsonObject = {
+    ...failedCheck, outcome: 'not_launched_before_crash', original_native_target: null,
+    original_native_observation: unlaunchedObs as unknown as JsonObject,
+  }
+  const matchedUnlaunched = matchLostCalculationProof(unlaunchedRecord, receiptRef, { missionId: 'bsd', checks: [unlaunchedCheck] })
+  assert.deepEqual(matchedUnlaunched, {
+    calculationId: 'F4', custodyId: 'original-session', registrationSha256: '7'.repeat(64),
+    recoveryEvidenceSha256: '9'.repeat(64), operationId: 'original-child',
+    files: [], completedUnits: 0, totalUnits: 0, outcome: 'not_launched_before_crash', receiptAbsent: true,
+  })
+  assert.throws(() => matchLostCalculationProof(unlaunchedRecord, receiptRef,
+    { missionId: 'bsd', checks: [{ ...unlaunchedCheck, receipt_absent: false }] }), /registration_changed/)
+  assert.throws(() => matchLostCalculationProof({ ...unlaunchedRecord, target }, receiptRef,
+    { missionId: 'bsd', checks: [unlaunchedCheck] }), /registration_changed/)
+})

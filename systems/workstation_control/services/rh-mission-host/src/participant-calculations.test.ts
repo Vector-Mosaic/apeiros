@@ -13,7 +13,9 @@ import { ParticipantOperationCustody } from './participant-results.js'
 import type { ParticipantPause } from './participant-control.js'
 import type { ParticipantNativeExecution } from './participant-host.js'
 import { createParticipantCalculationStop } from './participant-runtime.js'
-import { participantRequestBindingMetadata, type ParticipantClosedNativeCustody, type ParticipantExecutionRecord } from './participant-state.js'
+import { participantRequestBindingMetadata, type ParticipantClosedNativeCustody, type ParticipantExecutionRecord, type ParticipantRecoveryReference } from './participant-state.js'
+import { matchLostCalculationProof } from './participant-stopped-calculation.js'
+import type { JsonObject } from './mission-bridge.js'
 import { retainedCompletedFamily, stoppedPendingOutputFamily, verifyPeerNativeFiles } from './participant-stopped-family.js'
 import { inspectCompletedFamilyRegistrations, inspectFailedRegistration, replayCompletedFamilyRegistrations, replayFailedRegistration } from './participant-stopped-recovery.js'
 import { exerciseHeldMaintenanceReplay } from './participant-maintenance-replay.fixture.js'
@@ -1343,4 +1345,128 @@ test('actual inline calculation binds qualified saved-work resumption and keeps 
   assert.deepEqual(completed.receipt!.resumedMaterials, localMaterials)
   assert.equal((await f.store.continuation(successor.executionId, actualResume.calculationId)).resume, null)
   assert.equal(interrupts, 2, 'demonstration stop and registered stop only; completed work is not restarted')
+})
+
+test('stoppedByServiceExit settles pre-crash failed_without_receipt and not_launched lost-session calculations while checking receipt absence on disk', async t => {
+  const f = await fixture(t)
+  const sha = (value: string | Buffer) => createHash('sha256').update(value).digest('hex')
+  const regPath = (calculationId: string) => path.join(f.options.directory,
+    sha(JSON.stringify(caller.executionId)), sha(JSON.stringify(calculationId)) + '.json')
+  const ref: ParticipantRecoveryReference = { operationId: 'crash-child-op', requestDigest: sha('req'),
+    evidence: { operationId: 'crash-child-op:evidence', handle: 'h', totalBytes: 256, payloadSha256: sha('ev') } }
+  const checks: JsonObject[] = []
+  f.owners.readLostCalculationProof = async record => matchLostCalculationProof(record, ref, { missionId: 'rh', checks })
+
+  // 1) Pre-crash failed_without_receipt calculation: runs, exits 1 without receipt, then session is physically lost.
+  const failedReg = await f.store.register('reg-pre-failed', caller, f.plan)
+  f.launch()
+  f.finish(1)
+  const preObs = await f.store.stop(caller.executionId, f.plan.calculationId, 'pre-crash-pause')
+  assert.equal(preObs.state, 'pending')
+  assert.equal(preObs.reason, 'calculation_workload_receipt_or_material_missing')
+  const failedRecord = (await f.store.read(caller.executionId, f.plan.calculationId))!
+  assert.ok(failedRecord.target && failedRecord.observation)
+  const failedRegSha = sha(await fs.promises.readFile(regPath(f.plan.calculationId)))
+
+  // 2) Pre-crash not_launched calculation: registered in a held interval, observed not_launched before crash.
+  const unlaunchedToken = randomUUID()
+  const unlaunchedPlan: CalculationPlan = {
+    ...f.plan, calculationId: 'calculation-unlaunched', runToken: unlaunchedToken,
+    command: 'node calculation.cjs ' + unlaunchedToken,
+    progress: { reference: path.join(f.workspace, 'unlaunched.progress'), identity: unlaunchedToken },
+    stateReceiptPath: path.join(f.workspace, 'unlaunched.receipt.json'),
+  }
+  const origFind = f.owners.findOriginal
+  f.owners.findOriginal = async () => ({ fresh: true, complete: true, matches: [],
+    heldInterval: { custodyId: failedReg.launchScope.custodyId, afterCommandSequence: 0, throughCommandSequence: 0 } })
+  await f.store.register('reg-pre-unlaunched', caller, unlaunchedPlan)
+  const unlaunchedObs = await f.store.stop(caller.executionId, unlaunchedPlan.calculationId, 'pre-crash-pause')
+  assert.equal(unlaunchedObs.state, 'not_launched')
+  const unlaunchedRecord = (await f.store.read(caller.executionId, unlaunchedPlan.calculationId))!
+  assert.equal(unlaunchedRecord.target, null)
+  assert.equal(unlaunchedRecord.observation?.state, 'not_launched')
+  const unlaunchedRegSha = sha(await fs.promises.readFile(regPath(unlaunchedPlan.calculationId)))
+  f.owners.findOriginal = origFind
+
+  const failedCheck: JsonObject = {
+    calculation_id: failedRecord.plan.calculationId, execution_id: caller.executionId, participant_id: caller.participantId,
+    native_thread_id: caller.nativeThreadId, workspace_root: f.workspace,
+    registration_operation_id: failedRecord.registrationOperationId, registered_at: failedRecord.createdAt,
+    source_identity: failedRecord.plan.source.identity, source_reference: failedRecord.plan.source.reference,
+    receipt_path: failedRecord.plan.stateReceiptPath, plan_sha256: failedRecord.admission.planDigest,
+    launch_scope: failedRecord.launchScope, registration_sha256: failedRegSha, registration: { sha256: failedRegSha },
+    original_managed_terminal: null, original_native_target: failedRecord.target as unknown as JsonObject,
+    original_native_observation: failedRecord.observation as unknown as JsonObject,
+    outcome: 'failed_without_receipt_before_crash', receipt_absent: true, receipt_sha256: null,
+  }
+  const unlaunchedCheck: JsonObject = {
+    calculation_id: unlaunchedRecord.plan.calculationId, execution_id: caller.executionId, participant_id: caller.participantId,
+    native_thread_id: caller.nativeThreadId, workspace_root: f.workspace,
+    registration_operation_id: unlaunchedRecord.registrationOperationId, registered_at: unlaunchedRecord.createdAt,
+    source_identity: unlaunchedRecord.plan.source.identity, source_reference: unlaunchedRecord.plan.source.reference,
+    receipt_path: unlaunchedRecord.plan.stateReceiptPath, plan_sha256: unlaunchedRecord.admission.planDigest,
+    launch_scope: unlaunchedRecord.launchScope, registration_sha256: unlaunchedRegSha, registration: { sha256: unlaunchedRegSha },
+    original_managed_terminal: null, original_native_target: null,
+    original_native_observation: unlaunchedRecord.observation as unknown as JsonObject,
+    outcome: 'not_launched_before_crash', receipt_absent: true, receipt_sha256: null,
+  }
+  checks.push(failedCheck, unlaunchedCheck)
+
+  const lostClosed: ParticipantClosedNativeCustody = {
+    executionId: caller.executionId, nativeThreadId: caller.nativeThreadId, custodyId: failedRecord.launchScope.custodyId,
+    closedAt: new Date().toISOString(), finalCommandSequence: null, commands: [],
+    lostSession: { basis: 'physical_process_exit', evidenceSha256: ref.evidence.payloadSha256 },
+  }
+
+  const settledFailed = await f.store.stop(caller.executionId, failedRecord.plan.calculationId, 'post-crash-pause', lostClosed)
+  assert.equal(settledFailed.state, 'failed_without_receipt')
+  assert.equal(settledFailed.reason, 'calculation_workload_receipt_or_material_missing')
+  assert.deepEqual(settledFailed.target, failedRecord.target)
+  assert.deepEqual(settledFailed.nativeOutcome, failedRecord.observation.nativeOutcome)
+  assert.equal(settledFailed.settlement?.source, 'authenticated_stopped_service_recovery')
+  assert.equal(settledFailed.settlement?.descendantStatus, 'settled')
+
+  const settledUnlaunched = await f.store.stop(caller.executionId, unlaunchedRecord.plan.calculationId, 'post-crash-pause', lostClosed)
+  assert.equal(settledUnlaunched.state, 'physically_closed')
+  assert.equal(settledUnlaunched.reason, 'original_process_scope_closed_after_host_crash')
+  assert.equal(settledUnlaunched.disposition, 'unresolved')
+  assert.equal(settledUnlaunched.target, null)
+  assert.equal(settledUnlaunched.nativeOutcome, null)
+  assert.equal(settledUnlaunched.settlement?.source, 'authenticated_stopped_service_recovery')
+
+  // reconcileClosedCustody and read-only inspectLostServiceCalculation agree.
+  const reconciled = await f.store.reconcileClosedCustody(caller, lostClosed, [lostClosed], 'post-crash-pause', true)
+  assert.equal(reconciled.status, 'ready')
+  const inspectedFailed = await ParticipantCalculations.inspectLostServiceCalculation({
+    directory: f.options.directory, missionId: 'rh', executionId: caller.executionId, participantId: caller.participantId,
+    workspaceRoot: f.workspace, calculationId: failedRecord.plan.calculationId,
+    readLostCalculationProof: f.owners.readLostCalculationProof!,
+  })
+  assert.deepEqual(inspectedFailed, settledFailed)
+  const inspectedUnlaunched = await ParticipantCalculations.inspectLostServiceCalculation({
+    directory: f.options.directory, missionId: 'rh', executionId: caller.executionId, participantId: caller.participantId,
+    workspaceRoot: f.workspace, calculationId: unlaunchedRecord.plan.calculationId,
+    readLostCalculationProof: f.owners.readLostCalculationProof!,
+  })
+  assert.deepEqual(inspectedUnlaunched, settledUnlaunched)
+
+  // If the receipt path appears on disk, both pre-crash outcomes fail closed!
+  await fs.promises.writeFile(failedRecord.plan.stateReceiptPath, '{}')
+  const presentFailed = await f.store.stop(caller.executionId, failedRecord.plan.calculationId, 'post-crash-pause', lostClosed)
+  assert.equal(presentFailed.state, 'pending')
+  assert.equal(presentFailed.reason, 'physical_closure_receipt_present_or_unverified')
+  assert.equal((await f.store.reconcileClosedCustody(caller, lostClosed, [lostClosed])).status, 'pending')
+  await fs.promises.unlink(failedRecord.plan.stateReceiptPath)
+
+  await fs.promises.writeFile(unlaunchedRecord.plan.stateReceiptPath, '{}')
+  const presentUnlaunched = await f.store.stop(caller.executionId, unlaunchedRecord.plan.calculationId, 'post-crash-pause', lostClosed)
+  assert.equal(presentUnlaunched.state, 'pending')
+  assert.equal(presentUnlaunched.reason, 'physical_closure_receipt_present_or_unverified')
+  await fs.promises.unlink(unlaunchedRecord.plan.stateReceiptPath)
+
+  // Registration digest mismatch fails closed.
+  checks[0] = { ...failedCheck, registration_sha256: '0'.repeat(64), registration: { sha256: '0'.repeat(64) } }
+  const badDigest = await f.store.stop(caller.executionId, failedRecord.plan.calculationId, 'post-crash-pause', lostClosed)
+  assert.equal(badDigest.state, 'pending')
+  assert.equal(badDigest.reason, 'physical_closure_registration_changed')
 })

@@ -625,10 +625,7 @@ export function matchesFailedCalculationExit(record: CalculationRecord, outcome:
     && command.status === 'failed' && command.exitCode === result.exitCode && command.descendantStatus === 'settled'
 }
 
-/** Physical park evidence for a naturally failed registration. Its scientific disposition remains unresolved. */
-export async function isFailedCalculationWithoutReceipt(record: CalculationRecord, outcome: CalculationDisposition,
-  original: CalculationCommandCensus): Promise<boolean> {
-  if (!matchesFailedCalculationExit(record, outcome, original)) return false
+async function isReceiptAbsentOnDisk(record: CalculationRecord): Promise<boolean> {
   // An existing receipt naming missing material is a different outcome. A missing
   // workspace, a symlink or a failed directory read cannot prove the leaf was absent.
   const receipt = record.plan.stateReceiptPath, parent = path.dirname(receipt)
@@ -636,6 +633,13 @@ export async function isFailedCalculationWithoutReceipt(record: CalculationRecor
   try { if (await fs.promises.realpath(parent) !== parent) return false } catch { return false }
   try { await fs.promises.lstat(receipt); return false }
   catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT' }
+}
+
+/** Physical park evidence for a naturally failed registration. Its scientific disposition remains unresolved. */
+export async function isFailedCalculationWithoutReceipt(record: CalculationRecord, outcome: CalculationDisposition,
+  original: CalculationCommandCensus): Promise<boolean> {
+  if (!matchesFailedCalculationExit(record, outcome, original)) return false
+  return isReceiptAbsentOnDisk(record)
 }
 
 /** Current material availability is separate from a previously verified terminal.
@@ -945,7 +949,11 @@ export class ParticipantCalculations {
   }
   private async stoppedByServiceExit(record: CalculationRecord,
     readProof = this.options.owners.readLostCalculationProof): Promise<CalculationDisposition | null> {
-    if (record.target || record.stop || record.observation || record.retainedTerminal || !readProof) return null
+    if (record.stop || record.retainedTerminal || !readProof) return null
+    const preCrashUnbound = !record.target && !record.observation
+    const preCrashFailed = record.target !== null && record.observation?.reason === 'calculation_workload_receipt_or_material_missing'
+    const preCrashNotLaunched = record.target === null && record.observation?.state === 'not_launched'
+    if (!preCrashUnbound && !preCrashFailed && !preCrashNotLaunched) return null
     const proof = await readProof(record)
     if (!proof) return null
     // The private calculation writer stores canonical JSON followed by one newline.
@@ -955,6 +963,20 @@ export class ParticipantCalculations {
     if (proof.calculationId !== record.plan.calculationId || registrationSha256 !== proof.registrationSha256) {
       return pending('physical_closure_registration_changed')
     }
+    if (proof.outcome === 'failed_without_receipt_before_crash') {
+      if (!preCrashFailed) return pending('physical_closure_registration_changed', record.target)
+      if (!(await isReceiptAbsentOnDisk(record))) return pending('physical_closure_receipt_present_or_unverified', record.target)
+      return { ...pending('calculation_workload_receipt_or_material_missing'), state: 'failed_without_receipt',
+        target: record.target, settlement: { source: 'authenticated_stopped_service_recovery', descendantStatus: 'settled', workload: proof },
+        nativeOutcome: record.observation?.nativeOutcome ?? null }
+    }
+    if (proof.outcome === 'not_launched_before_crash') {
+      if (!preCrashNotLaunched) return pending('physical_closure_registration_changed')
+      if (!(await isReceiptAbsentOnDisk(record))) return pending('physical_closure_receipt_present_or_unverified')
+      return { ...pending('original_process_scope_closed_after_host_crash'), state: 'physically_closed',
+        disposition: 'unresolved', settlement: { source: 'authenticated_stopped_service_recovery', workload: proof } }
+    }
+    if (!preCrashUnbound) return pending('physical_closure_registration_changed', record.target)
     return { ...pending('original_process_scope_closed_after_host_crash'), state: 'physically_closed',
       disposition: proof.outcome === 'completed_by_receipt' ? 'completed' : 'unresolved',
       settlement: { source: 'authenticated_stopped_service_recovery', workload: proof } }
