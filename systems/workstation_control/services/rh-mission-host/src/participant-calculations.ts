@@ -185,7 +185,8 @@ export interface CalculationRecord {
   retainedTerminal: { receipt: CalculationStateReceipt; files: CalculationDisposition['files'] } | null
 }
 const RECORD_LIMIT = 1024 * 1024
-const RECEIPT_LIMIT = 64 * 1024
+const DESCRIPTOR_LIMIT = 64 * 1024
+const RECEIPT_LIMIT = RECORD_LIMIT
 const SCHEMA = 'workstation_control.rh_calculation_custody.v1' as const
 const CALCULATION_READ_FIELDS = ['action', 'execution_id', 'calculation_id'] as const
 const LIST_FIELDS = ['action', 'execution_id'] as const
@@ -471,7 +472,7 @@ export function parseCalculationPlan(value: unknown): CalculationPlan {
     stateReceiptPath, resume: { owner: string(resume.owner), instructions: string(resume.instructions), needed: materials(resume.needed) },
   }
   if (plan.resumeMaterials && !plan.resumeFrom) throw new Error('calculation_resume_materials_without_basis')
-  if (Buffer.byteLength(canonical(plan)) > RECEIPT_LIMIT) throw new Error('calculation_descriptor_too_large_use_material_references')
+  if (Buffer.byteLength(canonical(plan)) > DESCRIPTOR_LIMIT) throw new Error('calculation_descriptor_too_large_use_material_references')
   return plan
 }
 // Only stable owner codes cross the participant boundary. An exception may otherwise contain
@@ -947,13 +948,47 @@ export class ParticipantCalculations {
         (outcome.result && (outcome.result.itemId !== record.target?.itemId || outcome.result.processId !== record.target?.processId ||
           outcome.result.turnId !== record.target?.turnId || outcome.result.sourceCommandMatches !== true))) throw new Error('calculation_native_outcome_binding_changed')
   }
+  private async readConfinedFileBytes(filename: string, limit: number, confinementRoot: string): Promise<Buffer> {
+    if (process.platform !== 'linux') throw new Error('calculation_confined_read_requires_linux_owner')
+    const root = await fs.promises.realpath(confinementRoot)
+    const actual = await fs.promises.realpath(filename)
+    if (!inside(root, actual) || actual !== path.resolve(filename)) throw new Error('calculation_receipt_path_changed')
+    const file = await fs.promises.open(actual, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0))
+    try {
+      const openedPath = await fs.promises.realpath('/proc/self/fd/' + file.fd)
+      if (!inside(root, openedPath) || openedPath !== actual) throw new Error('calculation_opened_file_outside_workspace')
+      const before = await file.stat()
+      if (!before.isFile() || before.nlink !== 1 || before.size > limit) throw new Error('calculation_metadata_file_invalid')
+      const buffer = Buffer.alloc(Math.min(limit + 1, before.size + 1))
+      let received = 0
+      while (received < buffer.length) {
+        const part = await file.read(buffer, received, buffer.length - received, received)
+        if (part.bytesRead === 0) break
+        received += part.bytesRead
+      }
+      if (received > limit) throw new Error('calculation_metadata_too_large')
+      const after = await file.stat()
+      if (before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs ||
+          before.size !== received) throw new Error('calculation_metadata_changed_during_read')
+      return buffer.subarray(0, received)
+    } finally { await file.close() }
+  }
   private async stoppedByServiceExit(record: CalculationRecord,
     readProof = this.options.owners.readLostCalculationProof): Promise<CalculationDisposition | null> {
     if (record.stop || record.retainedTerminal || !readProof) return null
     const preCrashUnbound = !record.target && !record.observation
     const preCrashFailed = record.target !== null && record.observation?.reason === 'calculation_workload_receipt_or_material_missing'
     const preCrashNotLaunched = record.target === null && record.observation?.state === 'not_launched'
-    if (!preCrashUnbound && !preCrashFailed && !preCrashNotLaunched) return null
+    const preCrashOversizedReceipt = record.target !== null
+      && record.observation?.reason === 'calculation_metadata_file_invalid'
+      && record.observation.state === 'pending'
+      && record.observation.settlement?.descendantStatus === 'settled'
+      && record.observation.nativeOutcome?.state === 'completed'
+      && record.observation.nativeOutcome.result?.exited === true
+      && record.observation.nativeOutcome.result?.exitCode === 0
+      && record.observation.nativeOutcome.result?.descendantStatus === 'settled'
+      && record.observation.nativeOutcome.result?.sourceCommandMatches === true
+    if (!preCrashUnbound && !preCrashFailed && !preCrashNotLaunched && !preCrashOversizedReceipt) return null
     const proof = await readProof(record)
     if (!proof) return null
     // The private calculation writer stores canonical JSON followed by one newline.
@@ -968,6 +1003,29 @@ export class ParticipantCalculations {
       if (!(await isReceiptAbsentOnDisk(record))) return pending('physical_closure_receipt_present_or_unverified', record.target)
       return { ...pending('calculation_workload_receipt_or_material_missing'), state: 'failed_without_receipt',
         target: record.target, settlement: { source: 'authenticated_stopped_service_recovery', descendantStatus: 'settled', workload: proof },
+        nativeOutcome: record.observation?.nativeOutcome ?? null }
+    }
+    if (proof.outcome === 'completed_by_verified_receipt_before_crash') {
+      if (!preCrashOversizedReceipt) return pending('physical_closure_registration_changed', record.target)
+      try {
+        const bytes = await this.readConfinedFileBytes(record.plan.stateReceiptPath, RECEIPT_LIMIT, record.workspaceRoot)
+        if (proof.receipt.path !== record.plan.stateReceiptPath
+            || bytes.length !== proof.receipt.bytes
+            || createHash('sha256').update(bytes).digest('hex') !== proof.receipt.sha256) {
+          return pending('physical_closure_receipt_unverified', record.target)
+        }
+        const retained = await this.receipt(record)
+        const parsed = object(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)))
+        if (retained.receipt.disposition !== 'completed' || retained.receipt.exitCode !== 0
+            || canonical(parsed) !== canonical(retained.receipt)) {
+          return pending('physical_closure_receipt_unverified', record.target)
+        }
+      } catch {
+        return pending('physical_closure_receipt_unverified', record.target)
+      }
+      return { ...pending('original_process_scope_closed_after_host_crash'), state: 'physically_closed',
+        target: record.target, disposition: 'completed',
+        settlement: { source: 'authenticated_stopped_service_recovery', descendantStatus: 'settled', workload: proof },
         nativeOutcome: record.observation?.nativeOutcome ?? null }
     }
     if (proof.outcome === 'not_launched_before_crash') {

@@ -1025,10 +1025,16 @@ async function verifyHeldRestartLostCalculationFact(
     verifiedCache.set(cacheKey, verified)
   }
   const originalLoss = verified.checks.find(r => r.calculation_id === fact.calculation_id)
+  const validCompletedBeforeCrash = disposition.state === 'physically_closed' && disposition.target !== null && disposition.nativeOutcome !== null
+    && disposition.disposition === 'completed'
+    && obj(disposition.settlement).source === 'authenticated_stopped_service_recovery'
+    && obj(disposition.settlement).descendantStatus === 'settled'
+    && material.outcome === 'completed_by_verified_receipt_before_crash'
   const validState = (disposition.state === 'physically_closed' && disposition.target === null && disposition.nativeOutcome === null
       && ['completed_by_receipt', 'interrupted_with_partial_files', 'not_launched_before_crash'].includes(String(material.outcome)))
     || (disposition.state === 'failed_without_receipt' && disposition.target !== null && disposition.nativeOutcome !== null
       && material.outcome === 'failed_without_receipt_before_crash')
+    || validCompletedBeforeCrash
   if (!originalLoss || !validState || material.operationId !== prov.operationId
       || obj(originalLoss.launch_scope).custodyId !== custodyId
       || material.registrationSha256 !== originalLoss.registration_sha256 || material.outcome !== originalLoss.outcome
@@ -1079,7 +1085,12 @@ async function heldRestartWork(context: Context, execution: ParticipantExecution
         const validFailedBeforeCrash = result?.state === 'failed_without_receipt' && result.target !== null && result.nativeOutcome !== null
           && obj(result.settlement).source === 'authenticated_stopped_service_recovery'
           && obj(obj(result.settlement).workload).outcome === 'failed_without_receipt_before_crash'
-        if (!validPhysicallyClosed && !validFailedBeforeCrash) {
+        const validCompletedBeforeCrash = result?.state === 'physically_closed' && result.target !== null && result.nativeOutcome !== null
+          && result.disposition === 'completed'
+          && obj(result.settlement).source === 'authenticated_stopped_service_recovery'
+          && obj(result.settlement).descendantStatus === 'settled'
+          && obj(obj(result.settlement).workload).outcome === 'completed_by_verified_receipt_before_crash'
+        if (!validPhysicallyClosed && !validFailedBeforeCrash && !validCompletedBeforeCrash) {
           throw new Error('stopped_recovery_held_restart_calculation_unestablished')
         }
         checked.push({calculation_id:id,registration_digest:participantDigest(record),basis:'original_lost_session',result})
@@ -1120,7 +1131,12 @@ async function heldRestartWork(context: Context, execution: ParticipantExecution
         const validFailedBeforeCrash = result?.state === 'failed_without_receipt' && result.target !== null && result.nativeOutcome !== null
           && obj(result.settlement).source === 'authenticated_stopped_service_recovery'
           && obj(obj(result.settlement).workload).outcome === 'failed_without_receipt_before_crash'
-        if (!validPhysicallyClosed && !validFailedBeforeCrash) {
+        const validCompletedBeforeCrash = result?.state === 'physically_closed' && result.target !== null && result.nativeOutcome !== null
+          && result.disposition === 'completed'
+          && obj(result.settlement).source === 'authenticated_stopped_service_recovery'
+          && obj(result.settlement).descendantStatus === 'settled'
+          && obj(obj(result.settlement).workload).outcome === 'completed_by_verified_receipt_before_crash'
+        if (!validPhysicallyClosed && !validFailedBeforeCrash && !validCompletedBeforeCrash) {
           throw new Error('stopped_recovery_held_restart_calculation_unestablished')
         }
         checked.push({calculation_id:id,registration_digest:participantDigest(record),basis:'original_lost_session',result})

@@ -45,9 +45,19 @@ function checkCalculation(record: JsonObject, ownerCheck: JsonObject|undefined, 
     return
   }
   if (record.state === 'physically_closed') {
+    const settlement = record.settlement !== null && typeof record.settlement === 'object' && !Array.isArray(record.settlement)
+      ? record.settlement as JsonObject : null
+    const workload = settlement?.workload !== null && typeof settlement?.workload === 'object' && !Array.isArray(settlement?.workload)
+      ? settlement.workload as JsonObject : null
+    const unboundClosed = record.target === null && record.nativeOutcome === null
+      && ['completed', 'unresolved'].includes(String(record.disposition))
+    const completedBeforeCrash = record.target !== null && record.nativeOutcome !== null
+      && record.disposition === 'completed'
+      && settlement?.source === 'authenticated_stopped_service_recovery'
+      && settlement?.descendantStatus === 'settled'
+      && workload?.outcome === 'completed_by_verified_receipt_before_crash'
     check(!ownerCheck && record.reason === 'original_process_scope_closed_after_host_crash'
-      && record.target === null && record.nativeOutcome === null
-      && ['completed', 'unresolved'].includes(String(record.disposition)),
+      && (unboundClosed || completedBeforeCrash),
       'calculation_physically_closed_changed')
     return
   }
@@ -90,6 +100,31 @@ function checkCalculation(record: JsonObject, ownerCheck: JsonObject|undefined, 
       && res.sourceCommandMatches === true && res.controlApplied === false
       && res.itemId === target.itemId && res.turnId === target.turnId && res.processId === target.processId,
       'calculation_failed_before_crash_evidence_missing')
+    return
+  }
+  if (ownerCheck.outcome === 'completed_by_verified_receipt_before_crash') {
+    const target = obj(record.target), obs = obj(ownerCheck.original_native_observation)
+    const native = obj(obs.nativeOutcome), res = obj(native.result)
+    const files = rows(ownerCheck.files)
+    check(record.target !== null && same(record.target, ownerCheck.original_native_target)
+      && target.executionId === execution.executionId && target.participantId === execution.participantId
+      && target.nativeThreadId === ownerCheck.native_thread_id && typeof target.nativeThreadId === 'string' && target.nativeThreadId.length > 0
+      && typeof target.processId === 'string' && target.processId.length > 0
+      && typeof target.itemId === 'string' && target.itemId.length > 0
+      && typeof target.turnId === 'string' && target.turnId.length > 0
+      && obs.state === 'pending' && obs.reason === 'calculation_metadata_file_invalid'
+      && obs.disposition === 'unresolved' && obs.receipt === null
+      && obj(obs.settlement).descendantStatus === 'settled'
+      && native.state === 'completed' && native.custodyId === scope.custodyId
+      && res.exited === true && res.exitCode === 0
+      && res.sourceCommandMatches === true && res.controlApplied === false
+      && res.itemId === target.itemId && res.turnId === target.turnId && res.processId === target.processId
+      && hash(ownerCheck.receipt_sha256) && obj(ownerCheck.receipt).sha256 === ownerCheck.receipt_sha256
+      && ownerCheck.receipt_exit_code === 0
+      && Number.isSafeInteger(ownerCheck.total_units) && Number(ownerCheck.total_units) > 0
+      && ownerCheck.completed_units === ownerCheck.total_units
+      && files.length > 0 && files.every(file => hash(file.sha256) && Number.isSafeInteger(file.bytes) && Number(file.bytes) >= 0),
+      'calculation_completed_before_crash_evidence_missing')
     return
   }
   if (ownerCheck.outcome === 'not_launched_before_crash') {

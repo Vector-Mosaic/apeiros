@@ -168,3 +168,50 @@ test('matchLostCalculationProof verifies failed_without_receipt_before_crash and
   assert.throws(() => matchLostCalculationProof({ ...f.registration, admission: unverifiedAdmission }, receiptRef,
     { missionId: 'bsd', checks: [interruptedCheck] }), /registration_changed/)
 })
+
+test('matchLostCalculationProof verifies completed_by_verified_receipt_before_crash strictly', () => {
+  const f = example()
+  const receiptRef = { operationId: 'original-child', evidence: { payloadSha256: '9'.repeat(64) } } as ParticipantRecoveryReference
+  const target = { executionId: 'execution', participantId: 'participant', nativeThreadId: 'original-thread',
+    turnId: 'turn-1', itemId: 'item-1', processId: 'proc-1' }
+  const oversizedObs: CalculationRecord['observation'] = {
+    state: 'pending', reason: 'calculation_metadata_file_invalid', disposition: 'unresolved',
+    target, receipt: null, files: [],
+    settlement: { source: 'original_native_command_owner', descendantStatus: 'settled' },
+    nativeOutcome: {
+      executionId: 'execution', custodyId: 'original-session', operationId: 'poll-1', state: 'completed', reason: null,
+      result: { itemId: 'item-1', turnId: 'turn-1', processId: 'proc-1', totalOutputBytes: 0, omittedOutputBytes: 0,
+        outputScope: 'retained_head_tail_snapshot', outputOwner: 'original_native_operation', exited: true, exitCode: 0,
+        controlApplied: false, descendantStatus: 'settled', error: null, snapshotMode: 'current', sourceCommandMatches: true },
+    },
+  }
+  const record: CalculationRecord = { ...f.registration, schemaVersion: 'workstation_control.rh_calculation_custody.v1',
+    scopeTransitions: [], target, stop: null, retainedTerminal: null, observation: oversizedObs }
+  const check: JsonObject = {
+    ...f.check, outcome: 'completed_by_verified_receipt_before_crash',
+    original_native_target: target, original_native_observation: oversizedObs as unknown as JsonObject,
+  }
+  const matched = matchLostCalculationProof(record, receiptRef, { missionId: 'bsd', checks: [check] })
+  assert.deepEqual(matched, {
+    calculationId: 'F4', custodyId: 'original-session', registrationSha256: '7'.repeat(64),
+    recoveryEvidenceSha256: '9'.repeat(64), operationId: 'original-child',
+    files: [{ path: '/workspace/data', bytes: 100, sha256: '8'.repeat(64) }],
+    completedUnits: 12, totalUnits: 12,
+    outcome: 'completed_by_verified_receipt_before_crash',
+    receipt: { path: '/workspace/end', bytes: 100, sha256: '8'.repeat(64) },
+  })
+  for (const mutate of [
+    (c: JsonObject) => { (c.original_native_observation as JsonObject).reason = 'calculation_workload_receipt_or_material_missing' },
+    (c: JsonObject) => { (((c.original_native_observation as JsonObject).nativeOutcome as JsonObject).result as JsonObject).exitCode = 1 },
+    (c: JsonObject) => { (((c.original_native_observation as JsonObject).nativeOutcome as JsonObject).result as JsonObject).controlApplied = true },
+    (c: JsonObject) => { c.receipt_exit_code = 1 },
+    (c: JsonObject) => { c.receipt_sha256 = '0'.repeat(64) },
+    (c: JsonObject) => { c.completed_units = 11 },
+    (c: JsonObject) => { c.files = [] },
+    (c: JsonObject) => { c.files = [{ path: '/workspace/data', bytes: 100, sha256: '8'.repeat(64) }, { path: '/workspace/data', bytes: 100, sha256: '8'.repeat(64) }] },
+    (c: JsonObject) => { c.receipt = { path: '/other/end', bytes: 100, sha256: '8'.repeat(64) } },
+  ]) {
+    const bad = structuredClone(check); mutate(bad)
+    assert.throws(() => matchLostCalculationProof(record, receiptRef, { missionId: 'bsd', checks: [bad] }), /registration_changed/)
+  }
+})

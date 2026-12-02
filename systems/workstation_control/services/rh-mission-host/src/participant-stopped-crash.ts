@@ -139,6 +139,54 @@ export function verifyStoppedCrashScope(evidence: JsonObject): JsonObject {
       original_closed_by: new Date(Math.floor(uint(starting.__REALTIME_TIMESTAMP) / 1000)).toISOString(),
       observed_at: after.observed_at, boot_id: before.boot_id, release_sha: originalRelease, evidence_sha256: participantDigest(evidence) }
   }
+  if (evidence.source_gap === undefined) {
+    requireCrash(evidence.original_events === undefined)
+    const originalRelease = text(evidence.original_release_sha)
+    const maintenanceReleaseDir = text(evidence.maintenance_release_working_directory)
+    const releaseMatch = /^\/opt\/vector-mosaic\/(?:rh-mission|bsd-live-staging)\/releases\/([a-f0-9]{40})$/.exec(maintenanceReleaseDir)
+    requireCrash(/^[a-f0-9]{40}$/.test(originalRelease) && releaseMatch && releaseMatch[1] === originalRelease
+      && unit.KillMode === 'mixed' && unit.Delegate === 'no')
+    const events = records(evidence.manager_events)
+    const expected = [MAIN_EXIT, FAILED, STARTING, STARTED, STOPPING, MAIN_EXIT, FAILED, STOPPED]
+    requireCrash(events.length === expected.length)
+    let previous = 0
+    for (let i = 0; i < events.length; i++) {
+      const event = events[i]!, stamp = uint(event.__MONOTONIC_TIMESTAMP)
+      requireCrash(stamp >= previous && event.MESSAGE_ID === expected[i] && event.INVOCATION_ID === (i < 2 ? original : maintenance)
+        && event._PID === '1' && event.UNIT === UNIT && event._MACHINE_ID === machine && event._BOOT_ID === boot)
+      uint(event.__REALTIME_TIMESTAMP)
+      previous = stamp
+    }
+    const [crash, failed, starting, started, stopping, exited, final, stopped] = events as [
+      JsonObject, JsonObject, JsonObject, JsonObject, JsonObject, JsonObject, JsonObject, JsonObject,
+    ]
+    requireCrash(crash.COMMAND === 'ExecStart' && crash.EXIT_CODE === 'killed' && crash.EXIT_STATUS === '9'
+      && failed.UNIT_RESULT === 'signal'
+      && starting.JOB_TYPE === 'start' && started.JOB_TYPE === 'start' && started.JOB_RESULT === 'done'
+      && stopping.JOB_TYPE === 'stop' && exited.COMMAND === 'ExecStart' && exited.EXIT_CODE === 'killed' && exited.EXIT_STATUS === '9'
+      && final.UNIT_RESULT === 'signal' && stopped.JOB_TYPE === 'stop' && stopped.JOB_RESULT === 'done')
+    requireCrash(uint(failed.__MONOTONIC_TIMESTAMP) < uint(starting.__MONOTONIC_TIMESTAMP)
+      && uint(failed.__MONOTONIC_TIMESTAMP) < uint(unit.ExecMainStartTimestampMonotonic)
+      && uint(unit.ExecMainStartTimestampMonotonic) <= uint(started.__MONOTONIC_TIMESTAMP)
+      && uint(stopping.__MONOTONIC_TIMESTAMP) <= uint(before.monotonic_usec)
+      && uint(before.monotonic_usec) < uint(exited.__MONOTONIC_TIMESTAMP)
+      && uint(stopped.__MONOTONIC_TIMESTAMP) < uint(after.monotonic_usec)
+      && uint(after.monotonic_usec) <= uint(evidence.journal_observed_monotonic_usec))
+    const members = records(obj(before.hierarchy).nodes).flatMap(node => records(node.members))
+    const ticks = uint(evidence.clock_ticks_per_second)
+    const main = members.find(member => member.pid === Number(unit.MainPID))
+    requireCrash(main)
+    const firstTick = uint(main.start_ticks)
+    const lowerTick = Math.floor(uint(failed.__MONOTONIC_TIMESTAMP) * ticks / 1_000_000)
+    const upperTick = Math.floor(uint(started.__MONOTONIC_TIMESTAMP) * ticks / 1_000_000)
+    requireCrash(firstTick >= lowerTick && firstTick <= upperTick && members.every(member => uint(member.start_ticks) >= firstTick))
+    verifyStoppedCommandScope({ observed_at: before.observed_at, unit: before.unit, processes: members },
+      { observed_at: after.observed_at, unit: after.unit, processes: [] }, scope)
+    return { basis: 'original_service_crash_and_maintenance_scope_closed', original_invocation: original,
+      maintenance_invocation: maintenance, source_gap_observed_by: 'systemd_signal_kill_journal',
+      original_closed_by: new Date(Math.floor(uint(failed.__REALTIME_TIMESTAMP) / 1000)).toISOString(),
+      observed_at: after.observed_at, boot_id: before.boot_id, release_sha: originalRelease, evidence_sha256: participantDigest(evidence) }
+  }
   requireCrash(evidence.original_release_sha === undefined && evidence.original_events === undefined)
   const gap = retainedGap(evidence), events = records(evidence.manager_events)
   const abortExpected = [MAIN_EXIT, FAILED, STARTING, STARTED, STOPPING, MAIN_EXIT, FAILED, STOPPED]

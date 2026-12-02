@@ -2212,6 +2212,63 @@ test('held_restart supports multiple lostSession custodies, earlier-crash receip
     outcome: 'not_launched_before_crash', receipt_absent: true, receipt_sha256: null,
   }
 
+  // 4) calc-completed-oversized-before-crash: registered in crash 2 (custody2), exited 0 with >64 KiB receipt rejected before crash.
+  const oversizedPlan = makeCalcPlan(ex.workspaceRoot, 'calc-completed-oversized-before-crash')
+  const oversizedTarget = { ...binding(ex), turnId: 'turn-ov', itemId: 'item-ov', processId: '41099' }
+  const oversizedOutPath = path.join(ex.workspaceRoot, 'oversized-out.json')
+  const oversizedPayload = '{"done":true}\n'
+  await fs.promises.writeFile(oversizedOutPath, oversizedPayload, { mode: 0o600 })
+  const oversizedPayloadSha = hash(oversizedPayload)
+  const oversizedReceiptFiles = [{ path: oversizedOutPath, size: Buffer.byteLength(oversizedPayload), identity: 'sha256:' + oversizedPayloadSha }]
+  const oversizedReceiptBody = {
+    schemaVersion: 'workstation_control.rh_calculation_state.v1',
+    calculationId: oversizedPlan.calculationId, runToken: oversizedPlan.runToken,
+    sourceIdentity: oversizedPlan.source.identity, parameters: oversizedPlan.parameters, inputs: oversizedPlan.inputs,
+    revision: 1, disposition: 'completed', exitCode: 0,
+    progress: { completed: 316, total: 316, padding: 'p'.repeat(70 * 1024) },
+    files: oversizedReceiptFiles, continuation: null, resumedFrom: null, resumedMaterials: null,
+  }
+  const oversizedReceiptBytes = Buffer.from(JSON.stringify(oversizedReceiptBody), 'utf8')
+  assert.ok(oversizedReceiptBytes.length > 64 * 1024)
+  await fs.promises.writeFile(oversizedPlan.stateReceiptPath, oversizedReceiptBytes, { mode: 0o600 })
+  const oversizedReceiptSha = createHash('sha256').update(oversizedReceiptBytes).digest('hex')
+  const oversizedObs: CalculationRecord['observation'] = {
+    state: 'pending', reason: 'calculation_metadata_file_invalid', disposition: 'unresolved',
+    target: oversizedTarget, receipt: null, files: [],
+    settlement: { source: 'original_native_command_owner', descendantStatus: 'settled' },
+    nativeOutcome: {
+      executionId: ex.executionId, custodyId: custody2, operationId: 'poll-ov', state: 'completed', reason: null,
+      result: { itemId: oversizedTarget.itemId, turnId: oversizedTarget.turnId, processId: oversizedTarget.processId,
+        totalOutputBytes: 0, omittedOutputBytes: 0, outputScope: 'retained_head_tail_snapshot',
+        outputOwner: 'original_native_operation', exited: true, exitCode: 0, controlApplied: false,
+        descendantStatus: 'settled', error: null, snapshotMode: 'current', sourceCommandMatches: true },
+    },
+  }
+  const oversizedRecord: CalculationRecord = {
+    schemaVersion: 'workstation_control.rh_calculation_custody.v1', missionId: bound.mission_id,
+    registrationOperationId: 'reg-oversized', registeredBy: binding(ex), workspaceRoot: ex.workspaceRoot,
+    plan: oversizedPlan, launchScope: { custodyId: custody2, afterCommandSequence: 1 }, scopeTransitions: [],
+    target: oversizedTarget, createdAt: '2026-12-02T14:05:00.000Z',
+    admission: { state: 'supported', planDigest: calculationPlanDigest(oversizedPlan), evidence: { owner: 'fixture' } },
+    stop: null, observation: oversizedObs, retainedTerminal: null,
+  }
+  const oversizedRegSha = await writeSealedCalcRecord(calcDir, oversizedRecord)
+  const oversizedCheck: JsonObject = {
+    calculation_id: oversizedPlan.calculationId, execution_id: ex.executionId, participant_id: ex.participantId,
+    native_thread_id: threadId, workspace_root: ex.workspaceRoot,
+    registration_operation_id: oversizedRecord.registrationOperationId, registered_at: oversizedRecord.createdAt,
+    source_identity: oversizedPlan.source.identity, source_reference: oversizedPlan.source.reference,
+    receipt_path: oversizedPlan.stateReceiptPath, plan_sha256: oversizedRecord.admission.planDigest,
+    launch_scope: oversizedRecord.launchScope, registration_sha256: oversizedRegSha, registration: { sha256: oversizedRegSha },
+    original_managed_terminal: null, original_native_target: oversizedTarget as unknown as JsonObject,
+    original_native_observation: oversizedObs as unknown as JsonObject,
+    outcome: 'completed_by_verified_receipt_before_crash',
+    receipt: { path: oversizedPlan.stateReceiptPath, bytes: oversizedReceiptBytes.length, sha256: oversizedReceiptSha },
+    receipt_sha256: oversizedReceiptSha, receipt_exit_code: 0,
+    completed_units: 316, total_units: 316,
+    files: [{ path: oversizedOutPath, bytes: Buffer.byteLength(oversizedPayload), sha256: oversizedPayloadSha }],
+  }
+
   // Helper to build a crashed_service retained_execution lastNativeState.
   const crashLastState = (observedAt: string, calcReports: JsonObject[]): JsonObject => ({
     state: 'retained_execution', pause_operation_id: pauseId,
@@ -2282,6 +2339,7 @@ test('held_restart supports multiple lostSession custodies, earlier-crash receip
       { calculation_id: stoppedPlan.calculationId, ...stoppedObs },
       pendingCalcReport(earlierPlan.calculationId),
       pendingCalcReport(unlaunchedPlan.calculationId),
+      { ...pendingCalcReport(oversizedPlan.calculationId), target: oversizedTarget },
     ])
   })
   const crash2Init = await store2.readStoppedRecoveryState()
@@ -2301,7 +2359,7 @@ test('held_restart supports multiple lostSession custodies, earlier-crash receip
       })),
       calculation_custody: await seal(root, 'crash2-calcs.json', {
         schema_version: 'workstation_control.rh_stopped_calculation_evidence.v1', mission_id: bound.mission_id, release_sha: bound.release_sha,
-        checks: [earlierCheck, unlaunchedCheck],
+        checks: [earlierCheck, unlaunchedCheck, oversizedCheck],
       }),
     },
     input_reconciliations: [], collection_reconciliations: [],
@@ -2394,11 +2452,17 @@ test('held_restart supports multiple lostSession custodies, earlier-crash receip
   const facts = work.calculations as JsonObject[]
   const earlierFact = facts.find(f => f.calculation_id === earlierPlan.calculationId)!
   const unlaunchedFact = facts.find(f => f.calculation_id === unlaunchedPlan.calculationId)!
+  const oversizedFact = facts.find(f => f.calculation_id === oversizedPlan.calculationId)!
   assert.equal(earlierFact.basis, 'original_lost_session')
   assert.equal(asObject(asObject(asObject(earlierFact.result).settlement).workload).operationId, crash1Ref.operationId)
   assert.equal(unlaunchedFact.basis, 'original_lost_session')
   assert.equal(asObject(asObject(asObject(unlaunchedFact.result).settlement).workload).operationId, crash2Ref.operationId)
   assert.equal(asObject(asObject(asObject(unlaunchedFact.result).settlement).workload).outcome, 'not_launched_before_crash')
+  assert.equal(oversizedFact.basis, 'original_lost_session')
+  assert.equal(asObject(oversizedFact.result).state, 'physically_closed')
+  assert.equal(asObject(oversizedFact.result).disposition, 'completed')
+  assert.equal(asObject(asObject(asObject(oversizedFact.result).settlement).workload).operationId, crash2Ref.operationId)
+  assert.equal(asObject(asObject(asObject(oversizedFact.result).settlement).workload).outcome, 'completed_by_verified_receipt_before_crash')
 })
 
 test('held_restart direct_stopped_records fallback verifies mixed calculation states when predecessor baseline lacks calculations through replay', rootLane, async t => {
@@ -2684,6 +2748,63 @@ test('held_restart direct_stopped_records fallback verifies mixed calculation st
     outcome: 'not_launched_before_crash', receipt_absent: true, receipt_sha256: null,
   }
 
+  // 4) calc-completed-oversized-before-crash: registered in crash 2 (custody2), exited 0 with >64 KiB receipt rejected before crash.
+  const oversizedPlan = makeCalcPlan(ex.workspaceRoot, 'calc-completed-oversized-before-crash')
+  const oversizedTarget = { ...binding(ex), turnId: 'turn-ov', itemId: 'item-ov', processId: '41099' }
+  const oversizedOutPath = path.join(ex.workspaceRoot, 'oversized-out.json')
+  const oversizedPayload = '{"done":true}\n'
+  await fs.promises.writeFile(oversizedOutPath, oversizedPayload, { mode: 0o600 })
+  const oversizedPayloadSha = hash(oversizedPayload)
+  const oversizedReceiptFiles = [{ path: oversizedOutPath, size: Buffer.byteLength(oversizedPayload), identity: 'sha256:' + oversizedPayloadSha }]
+  const oversizedReceiptBody = {
+    schemaVersion: 'workstation_control.rh_calculation_state.v1',
+    calculationId: oversizedPlan.calculationId, runToken: oversizedPlan.runToken,
+    sourceIdentity: oversizedPlan.source.identity, parameters: oversizedPlan.parameters, inputs: oversizedPlan.inputs,
+    revision: 1, disposition: 'completed', exitCode: 0,
+    progress: { completed: 316, total: 316, padding: 'p'.repeat(70 * 1024) },
+    files: oversizedReceiptFiles, continuation: null, resumedFrom: null, resumedMaterials: null,
+  }
+  const oversizedReceiptBytes = Buffer.from(JSON.stringify(oversizedReceiptBody), 'utf8')
+  assert.ok(oversizedReceiptBytes.length > 64 * 1024)
+  await fs.promises.writeFile(oversizedPlan.stateReceiptPath, oversizedReceiptBytes, { mode: 0o600 })
+  const oversizedReceiptSha = createHash('sha256').update(oversizedReceiptBytes).digest('hex')
+  const oversizedObs: CalculationRecord['observation'] = {
+    state: 'pending', reason: 'calculation_metadata_file_invalid', disposition: 'unresolved',
+    target: oversizedTarget, receipt: null, files: [],
+    settlement: { source: 'original_native_command_owner', descendantStatus: 'settled' },
+    nativeOutcome: {
+      executionId: ex.executionId, custodyId: custody2, operationId: 'poll-ov', state: 'completed', reason: null,
+      result: { itemId: oversizedTarget.itemId, turnId: oversizedTarget.turnId, processId: oversizedTarget.processId,
+        totalOutputBytes: 0, omittedOutputBytes: 0, outputScope: 'retained_head_tail_snapshot',
+        outputOwner: 'original_native_operation', exited: true, exitCode: 0, controlApplied: false,
+        descendantStatus: 'settled', error: null, snapshotMode: 'current', sourceCommandMatches: true },
+    },
+  }
+  const oversizedRecord: CalculationRecord = {
+    schemaVersion: 'workstation_control.rh_calculation_custody.v1', missionId: bound.mission_id,
+    registrationOperationId: 'reg-oversized', registeredBy: binding(ex), workspaceRoot: ex.workspaceRoot,
+    plan: oversizedPlan, launchScope: { custodyId: custody2, afterCommandSequence: 1 }, scopeTransitions: [],
+    target: oversizedTarget, createdAt: '2026-12-02T14:05:00.000Z',
+    admission: { state: 'supported', planDigest: calculationPlanDigest(oversizedPlan), evidence: { owner: 'fixture' } },
+    stop: null, observation: oversizedObs, retainedTerminal: null,
+  }
+  const oversizedRegSha = await writeSealedCalcRecord(calcDir, oversizedRecord)
+  const oversizedCheck: JsonObject = {
+    calculation_id: oversizedPlan.calculationId, execution_id: ex.executionId, participant_id: ex.participantId,
+    native_thread_id: threadId, workspace_root: ex.workspaceRoot,
+    registration_operation_id: oversizedRecord.registrationOperationId, registered_at: oversizedRecord.createdAt,
+    source_identity: oversizedPlan.source.identity, source_reference: oversizedPlan.source.reference,
+    receipt_path: oversizedPlan.stateReceiptPath, plan_sha256: oversizedRecord.admission.planDigest,
+    launch_scope: oversizedRecord.launchScope, registration_sha256: oversizedRegSha, registration: { sha256: oversizedRegSha },
+    original_managed_terminal: null, original_native_target: oversizedTarget as unknown as JsonObject,
+    original_native_observation: oversizedObs as unknown as JsonObject,
+    outcome: 'completed_by_verified_receipt_before_crash',
+    receipt: { path: oversizedPlan.stateReceiptPath, bytes: oversizedReceiptBytes.length, sha256: oversizedReceiptSha },
+    receipt_sha256: oversizedReceiptSha, receipt_exit_code: 0,
+    completed_units: 316, total_units: 316,
+    files: [{ path: oversizedOutPath, bytes: Buffer.byteLength(oversizedPayload), sha256: oversizedPayloadSha }],
+  }
+
   // Step B: Apply Crash 1 (custody1) and Crash 2 (custody2).
   const crashLastState = (observedAt: string, calcReports: JsonObject[]): JsonObject => ({
     state: 'retained_execution', pause_operation_id: pauseId,
@@ -2705,9 +2826,11 @@ test('held_restart direct_stopped_records fallback verifies mixed calculation st
     target: null, nativeOutcome: null, settlement: null, receipt: null, files: [],
   })
 
-  for (const [custodyId, origInv, maintInv, obsAt, aftAt, checkRow] of [
-    [custody1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '55555555555555555555555555555555', '2026-12-01T14:00:00.000Z', '2026-12-01T14:00:10.000Z', earlierCheck],
-    [custody2, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', '66666666666666666666666666666666', '2026-12-02T14:15:00.000Z', '2026-12-02T14:15:10.000Z', unlaunchedCheck],
+  for (const [custodyId, origInv, maintInv, obsAt, aftAt, checkRows, calcReports] of [
+    [custody1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '55555555555555555555555555555555', '2026-12-01T14:00:00.000Z', '2026-12-01T14:00:10.000Z',
+      [earlierCheck], [pendingCalcReport(String(earlierCheck.calculation_id))]],
+    [custody2, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', '66666666666666666666666666666666', '2026-12-02T14:15:00.000Z', '2026-12-02T14:15:10.000Z',
+      [unlaunchedCheck, oversizedCheck], [pendingCalcReport(String(unlaunchedCheck.calculation_id)), { ...pendingCalcReport(String(oversizedCheck.calculation_id)), target: oversizedTarget }]],
   ] as const) {
     const s = await reloadStore()
     await s.update(state => {
@@ -2716,7 +2839,7 @@ test('held_restart direct_stopped_records fallback verifies mixed calculation st
       cur.phase = 'suspending'
       cur.failure = { outcome: 'unresolved', execution_id: ex.executionId, phase: 'running', site: 'recover_native_participant', error_class: 'Error',
         source_locations: [{ module: 'codex-thread-core/boundary', line: 1, column: 1 }, { module: 'participant-host', line: 1, column: 1 }, { module: 'participant-host', line: 2, column: 1 }] }
-      cur.lastNativeState = crashLastState(obsAt, [pendingCalcReport(String(checkRow.calculation_id))])
+      cur.lastNativeState = crashLastState(obsAt, [...calcReports])
     })
     const init = await s.readStoppedRecoveryState()
     const manifest = await writeCrashMaintenanceFixture(runtime, bound, { boot_id: live.liveBootUuid, maintenance_invocation: maintInv },
@@ -2733,7 +2856,7 @@ test('held_restart direct_stopped_records fallback verifies mixed calculation st
         })),
         calculation_custody: await seal(root, `${custodyId}-calcs.json`, {
           schema_version: 'workstation_control.rh_stopped_calculation_evidence.v1', mission_id: bound.mission_id, release_sha: bound.release_sha,
-          checks: [checkRow],
+          checks: [...checkRows],
         }),
       },
       input_reconciliations: [], collection_reconciliations: [],
@@ -2983,7 +3106,7 @@ test('held_restart direct_stopped_records fallback verifies mixed calculation st
   assert.equal(work.calculation_inventory_mode, 'direct_stopped_records')
   assert.deepEqual(work.prior, unloadedRef)
   const byId = new Map((work.calculations as JsonObject[]).map(f => [String(f.calculation_id), f]))
-  assert.equal(byId.size, 6)
+  assert.equal(byId.size, 7)
   assert.equal(byId.get('calc-stopped')?.basis, 'prior_settled_calculation')
   assert.equal(byId.get('calc-stopped')?.prior_state, 'stopped')
   assert.equal(byId.get('calc-hist')?.basis, 'prior_settled_calculation')
@@ -2997,6 +3120,11 @@ test('held_restart direct_stopped_records fallback verifies mixed calculation st
   assert.equal(byId.get('calc-unverified-not-launched')?.basis, 'original_lost_session')
   assert.equal(asObject(asObject(asObject(byId.get('calc-unverified-not-launched')!.result).settlement).workload).operationId, crash2Ref.operationId)
   assert.equal(asObject(asObject(asObject(byId.get('calc-unverified-not-launched')!.result).settlement).workload).outcome, 'not_launched_before_crash')
+  assert.equal(byId.get('calc-completed-oversized-before-crash')?.basis, 'original_lost_session')
+  assert.equal(asObject(byId.get('calc-completed-oversized-before-crash')!.result).state, 'physically_closed')
+  assert.equal(asObject(byId.get('calc-completed-oversized-before-crash')!.result).disposition, 'completed')
+  assert.equal(asObject(asObject(asObject(byId.get('calc-completed-oversized-before-crash')!.result).settlement).workload).operationId, crash2Ref.operationId)
+  assert.equal(asObject(asObject(asObject(byId.get('calc-completed-oversized-before-crash')!.result).settlement).workload).outcome, 'completed_by_verified_receipt_before_crash')
 
   // Negative replay checks on direct_stopped_records validation.
   const expectReplayReject = async (mutateWork: (w: JsonObject) => void, pattern: RegExp) => {

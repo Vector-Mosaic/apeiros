@@ -7,7 +7,7 @@ import path from 'node:path'
 import test from 'node:test'
 
 import type { ManagedParticipantCommandOutcome } from '../../../packages/codex-thread-core/dist/index.js'
-import { CalculationRegistrationAttempt, ParticipantCalculations, calculationPlanDigest, calculationInlineCommand, calculationSavedBasis, hasUnverifiedLocalExit, isFailedCalculationWithoutReceipt, matchesFailedCalculationExit, verifyCalculationPlanSupport, verifyRetainedCompletedCalculation,
+import { CalculationRegistrationAttempt, ParticipantCalculations, calculationPlanDigest, calculationInlineCommand, calculationSavedBasis, hasUnverifiedLocalExit, isFailedCalculationWithoutReceipt, matchesFailedCalculationExit, parseCalculationPlan, verifyCalculationPlanSupport, verifyRetainedCompletedCalculation,
   type CalculationOwners, type CalculationPlan, type CalculationOriginal, type CalculationTarget, type CalculationDemonstrationWitness, type CalculationDisposition } from './participant-calculations.js'
 import { ParticipantOperationCustody } from './participant-results.js'
 import type { ParticipantPause } from './participant-control.js'
@@ -1619,4 +1619,205 @@ test('reconcileClosedCustody settles retainedTerminal calculation for physically
   assert.equal(missingFileWithPauseOutcomes[0]!.disposition, 'unresolved')
   assert.equal(missingFileWithPauseOutcomes[0]!.reason, 'historical_terminal_material_unavailable')
   assert.equal(missingFileWithPauseOutcomes[0]!.materialIssue, 'calculation_workload_receipt_or_material_missing')
+})
+
+test('receipts over 64 KiB succeed while calculation plan descriptors over 64 KiB remain rejected', async t => {
+  const f = await fixture(t)
+  await f.store.register('reg-large-receipt', caller, f.plan)
+  f.launch()
+  f.finish(0)
+  const files: Array<{ path: string; size: number; identity: string }> = []
+  const payload = '{"ok":true}\n'
+  const payloadIdentity = 'sha256:' + createHash('sha256').update(payload).digest('hex')
+  for (let i = 0; i < 480; i++) {
+    const filename = path.join(f.workspace, `batch-output-record-${String(i).padStart(4, '0')}.json`)
+    await fs.promises.writeFile(filename, payload, { mode: 0o600 })
+    files.push({ path: filename, size: Buffer.byteLength(payload), identity: payloadIdentity })
+  }
+  const receiptJson = JSON.stringify({
+    schemaVersion: 'workstation_control.rh_calculation_state.v1',
+    calculationId: f.plan.calculationId,
+    runToken: f.plan.runToken,
+    sourceIdentity: f.plan.source.identity,
+    parameters: f.plan.parameters,
+    inputs: f.plan.inputs,
+    revision: 1,
+    disposition: 'completed',
+    exitCode: 0,
+    progress: { completed: files.length, total: files.length },
+    files,
+    continuation: null,
+    resumedFrom: null,
+    resumedMaterials: null,
+  })
+  assert.ok(Buffer.byteLength(receiptJson) > 64 * 1024, 'fixture receipt must exceed 64 KiB')
+  await fs.promises.writeFile(f.plan.stateReceiptPath, receiptJson, { mode: 0o600 })
+
+  const stopped = await f.store.stop(caller.executionId, f.plan.calculationId, 'pause-large-receipt')
+  assert.equal(stopped.state, 'stopped')
+  assert.equal(stopped.disposition, 'completed')
+  assert.equal(stopped.files.length, files.length)
+  assert.equal(stopped.receipt?.files.length, files.length)
+
+  assert.throws(
+    () => parseCalculationPlan({ ...f.plan, purpose: 'x'.repeat(65 * 1024) }),
+    /calculation_descriptor_too_large_use_material_references/,
+  )
+})
+
+test('stoppedByServiceExit settles completed_by_verified_receipt_before_crash after verifying receipt on disk and rejects tampering', async t => {
+  const f = await fixture(t)
+  const sha = (value: string | Buffer) => createHash('sha256').update(value).digest('hex')
+  const regPath = path.join(f.options.directory,
+    sha(JSON.stringify(caller.executionId)), sha(JSON.stringify(f.plan.calculationId)) + '.json')
+  const ref: ParticipantRecoveryReference = { operationId: 'crash-child-op', requestDigest: sha('req'),
+    evidence: { operationId: 'crash-child-op:evidence', handle: 'h', totalBytes: 256, payloadSha256: sha('ev') } }
+  const checks: JsonObject[] = []
+  f.owners.readLostCalculationProof = async record => matchLostCalculationProof(record, ref, { missionId: 'rh', checks })
+
+  await f.store.register('reg-pre-completed-oversized', caller, f.plan)
+  f.launch()
+  f.finish(0)
+  const files: Array<{ path: string; size: number; identity: string }> = []
+  const filePins: Array<{ path: string; bytes: number; sha256: string }> = []
+  const payload = '{"unit":1}\n'
+  const payloadSha = sha(payload)
+  for (let i = 0; i < 480; i++) {
+    const filename = path.join(f.workspace, `verified-output-${String(i).padStart(4, '0')}.json`)
+    await fs.promises.writeFile(filename, payload, { mode: 0o600 })
+    files.push({ path: filename, size: Buffer.byteLength(payload), identity: 'sha256:' + payloadSha })
+    filePins.push({ path: filename, bytes: Buffer.byteLength(payload), sha256: payloadSha })
+  }
+  const receiptBody = {
+    schemaVersion: 'workstation_control.rh_calculation_state.v1',
+    calculationId: f.plan.calculationId,
+    runToken: f.plan.runToken,
+    sourceIdentity: f.plan.source.identity,
+    parameters: f.plan.parameters,
+    inputs: f.plan.inputs,
+    revision: 1,
+    disposition: 'completed',
+    exitCode: 0,
+    progress: { completed: files.length, total: files.length },
+    files,
+    continuation: null,
+    resumedFrom: null,
+    resumedMaterials: null,
+  }
+  const receiptBytes = Buffer.from(JSON.stringify(receiptBody), 'utf8')
+  assert.ok(receiptBytes.length > 64 * 1024)
+  await fs.promises.writeFile(f.plan.stateReceiptPath, receiptBytes, { mode: 0o600 })
+
+  // Trigger authentic pre-crash calculation_metadata_file_invalid via temporary hardlink (nlink === 2),
+  // matching the exact stored observation left when the old 64 KiB limit rejected the receipt.
+  const tempHardlink = f.plan.stateReceiptPath + '.nlink'
+  await fs.promises.link(f.plan.stateReceiptPath, tempHardlink)
+  const preObs = await f.store.stop(caller.executionId, f.plan.calculationId, 'pre-crash-pause')
+  await fs.promises.unlink(tempHardlink)
+  assert.equal(preObs.state, 'pending')
+  assert.equal(preObs.reason, 'calculation_metadata_file_invalid')
+  assert.equal(preObs.disposition, 'unresolved')
+  assert.equal(preObs.receipt, null)
+  assert.equal(preObs.settlement?.descendantStatus, 'settled')
+
+  const record = (await f.store.read(caller.executionId, f.plan.calculationId))!
+  assert.ok(record.target && record.observation && record.retainedTerminal === null)
+  const regSha = sha(await fs.promises.readFile(regPath))
+  const receiptSha = sha(receiptBytes)
+  const completedCheck: JsonObject = {
+    calculation_id: record.plan.calculationId, execution_id: caller.executionId, participant_id: caller.participantId,
+    native_thread_id: caller.nativeThreadId, workspace_root: f.workspace,
+    registration_operation_id: record.registrationOperationId, registered_at: record.createdAt,
+    source_identity: record.plan.source.identity, source_reference: record.plan.source.reference,
+    receipt_path: record.plan.stateReceiptPath, plan_sha256: record.admission.planDigest,
+    launch_scope: record.launchScope, registration_sha256: regSha, registration: { sha256: regSha },
+    original_managed_terminal: null, original_native_target: record.target as unknown as JsonObject,
+    original_native_observation: record.observation as unknown as JsonObject,
+    outcome: 'completed_by_verified_receipt_before_crash',
+    receipt: { path: record.plan.stateReceiptPath, bytes: receiptBytes.length, sha256: receiptSha },
+    receipt_sha256: receiptSha, receipt_exit_code: 0,
+    completed_units: files.length, total_units: files.length, files: filePins,
+  }
+  checks.push(completedCheck)
+
+  const lostClosed: ParticipantClosedNativeCustody = {
+    executionId: caller.executionId, nativeThreadId: caller.nativeThreadId, custodyId: record.launchScope.custodyId,
+    closedAt: new Date().toISOString(), finalCommandSequence: null, commands: [],
+    lostSession: { basis: 'physical_process_exit', evidenceSha256: ref.evidence.payloadSha256 },
+  }
+
+  // Positive: stop, reconcileClosedCustody, and inspectLostServiceCalculation all settle cleanly.
+  const settled = await f.store.stop(caller.executionId, record.plan.calculationId, 'post-crash-pause', lostClosed)
+  assert.equal(settled.state, 'physically_closed')
+  assert.equal(settled.reason, 'original_process_scope_closed_after_host_crash')
+  assert.equal(settled.disposition, 'completed')
+  assert.deepEqual(settled.target, record.target)
+  assert.deepEqual(settled.nativeOutcome, record.observation.nativeOutcome)
+  assert.equal(settled.settlement?.source, 'authenticated_stopped_service_recovery')
+  assert.equal(settled.settlement?.descendantStatus, 'settled')
+  assert.equal((settled.settlement?.workload as JsonObject).outcome, 'completed_by_verified_receipt_before_crash')
+
+  const reconciled = await f.store.reconcileClosedCustody(caller, lostClosed, [lostClosed], 'post-crash-pause', true)
+  assert.equal(reconciled.status, 'ready')
+  const inspected = await ParticipantCalculations.inspectLostServiceCalculation({
+    directory: f.options.directory, missionId: 'rh', executionId: caller.executionId, participantId: caller.participantId,
+    workspaceRoot: f.workspace, calculationId: record.plan.calculationId,
+    readLostCalculationProof: f.owners.readLostCalculationProof!,
+  })
+  assert.deepEqual(inspected, settled)
+
+  // Negative 1: tampered receipt bytes on disk fail closed.
+  await fs.promises.writeFile(f.plan.stateReceiptPath, Buffer.concat([receiptBytes, Buffer.from(' ')]), { mode: 0o600 })
+  const badBytes = await f.store.stop(caller.executionId, record.plan.calculationId, 'post-crash-pause', lostClosed)
+  assert.equal(badBytes.state, 'pending')
+  assert.equal(badBytes.reason, 'physical_closure_receipt_unverified')
+  assert.equal((await f.store.reconcileClosedCustody(caller, lostClosed, [lostClosed])).status, 'pending')
+  await fs.promises.writeFile(f.plan.stateReceiptPath, receiptBytes, { mode: 0o600 })
+
+  // Negative 2: receipt sha256 mismatch (same length, different byte) fails closed.
+  const sameLen = Buffer.from(receiptBytes)
+  const idx = sameLen.indexOf('"revision":1')
+  assert.ok(idx >= 0)
+  sameLen[idx + '"revision":'.length] = '2'.charCodeAt(0)
+  await fs.promises.writeFile(f.plan.stateReceiptPath, sameLen, { mode: 0o600 })
+  const badSha = await f.store.stop(caller.executionId, record.plan.calculationId, 'post-crash-pause', lostClosed)
+  assert.equal(badSha.state, 'pending')
+  assert.equal(badSha.reason, 'physical_closure_receipt_unverified')
+  await fs.promises.writeFile(f.plan.stateReceiptPath, receiptBytes, { mode: 0o600 })
+
+  // Negative 3: missing output file listed in receipt fails closed.
+  const firstOutput = files[0]!.path
+  await fs.promises.unlink(firstOutput)
+  const missingOut = await f.store.stop(caller.executionId, record.plan.calculationId, 'post-crash-pause', lostClosed)
+  assert.equal(missingOut.state, 'pending')
+  assert.equal(missingOut.reason, 'physical_closure_receipt_unverified')
+  await fs.promises.writeFile(firstOutput, payload, { mode: 0o600 })
+
+  // Negative 4: receipt with non-zero exitCode fails closed even if proof sha/bytes match the tampered file.
+  const badExitBytes = Buffer.from(JSON.stringify({ ...receiptBody, exitCode: 1 }), 'utf8')
+  const badExitSha = sha(badExitBytes)
+  await fs.promises.writeFile(f.plan.stateReceiptPath, badExitBytes, { mode: 0o600 })
+  const origReader = f.owners.readLostCalculationProof
+  f.owners.readLostCalculationProof = async () => ({
+    calculationId: record.plan.calculationId, custodyId: record.launchScope.custodyId,
+    registrationSha256: regSha, recoveryEvidenceSha256: ref.evidence.payloadSha256,
+    operationId: ref.operationId, files: filePins, completedUnits: files.length, totalUnits: files.length,
+    outcome: 'completed_by_verified_receipt_before_crash',
+    receipt: { path: record.plan.stateReceiptPath, bytes: badExitBytes.length, sha256: badExitSha },
+  })
+  const badExit = await f.store.stop(caller.executionId, record.plan.calculationId, 'post-crash-pause', lostClosed)
+  assert.equal(badExit.state, 'pending')
+  assert.equal(badExit.reason, 'physical_closure_receipt_unverified')
+  f.owners.readLostCalculationProof = origReader
+  await fs.promises.writeFile(f.plan.stateReceiptPath, receiptBytes, { mode: 0o600 })
+
+  // Negative 5: symlinked receipt fails closed.
+  const movedReceipt = f.plan.stateReceiptPath + '.moved'
+  await fs.promises.rename(f.plan.stateReceiptPath, movedReceipt)
+  await fs.promises.symlink(movedReceipt, f.plan.stateReceiptPath)
+  const symlinked = await f.store.stop(caller.executionId, record.plan.calculationId, 'post-crash-pause', lostClosed)
+  assert.equal(symlinked.state, 'pending')
+  assert.equal(symlinked.reason, 'physical_closure_receipt_unverified')
+  await fs.promises.unlink(f.plan.stateReceiptPath)
+  await fs.promises.rename(movedReceipt, f.plan.stateReceiptPath)
 })

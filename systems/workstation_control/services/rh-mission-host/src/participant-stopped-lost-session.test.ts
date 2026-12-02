@@ -345,3 +345,84 @@ test('preserves untouched pre-crash lastNativeState (wrapped parked/retained_exe
   ;(badDirectLifecycle.lastNativeState as JsonObject).lifecycle = 'running'
   assert.throws(() => lostSessionFamily(badDirectLifecycle, physical, ['op-pause'], []), /original_binding/)
 })
+
+test('lostSessionFamily accepts completed_by_verified_receipt_before_crash checks and physically_closed reports while rejecting tampering', () => {
+  const target = { executionId: 'e', participantId: 'pi', nativeThreadId: 'root', turnId: 't1', itemId: 'i1', processId: 'p1' }
+  const nativeOutcome: JsonObject = {
+    state: 'completed', executionId: 'e', custodyId: 'old-root', operationId: 'op-1', reason: null,
+    result: { exited: true, exitCode: 0, sourceCommandMatches: true, controlApplied: false,
+      itemId: target.itemId, turnId: target.turnId, processId: target.processId, descendantStatus: 'settled' },
+  }
+
+  // 1) Already-settled physically_closed report with completed_by_verified_receipt_before_crash requires no ownerCheck and rejects tampering.
+  const settled = fixture()
+  const settledReport: JsonObject = {
+    calculation_id: 'done-pre', state: 'physically_closed', reason: 'original_process_scope_closed_after_host_crash',
+    disposition: 'completed', target, nativeOutcome, receipt: null, files: [],
+    settlement: {
+      source: 'authenticated_stopped_service_recovery', descendantStatus: 'settled',
+      workload: { outcome: 'completed_by_verified_receipt_before_crash' },
+    },
+  }
+  settled.calculations.calculations.push(settledReport)
+  assert.deepEqual(settled.run().proof.calculation_checks, [])
+  for (const mutate of [
+    (r: JsonObject) => { r.disposition = 'unresolved' },
+    (r: JsonObject) => { (r.settlement as JsonObject).descendantStatus = 'unestablished' },
+    (r: JsonObject) => { (r.settlement as JsonObject).source = 'other' },
+    (r: JsonObject) => { ((r.settlement as JsonObject).workload as JsonObject).outcome = 'completed_by_receipt' },
+    (r: JsonObject) => { r.nativeOutcome = null },
+  ]) {
+    const f = fixture()
+    const bad = structuredClone(settledReport); mutate(bad)
+    f.calculations.calculations.push(bad)
+    assert.throws(f.run, /calculation_physically_closed_changed/)
+  }
+  settled.checks.push({ calculation_id: 'done-pre', execution_id: 'e' })
+  assert.throws(settled.run, /calculation_physically_closed_changed/)
+
+  // 2) Pending report paired with completed_by_verified_receipt_before_crash ownerCheck.
+  const f = fixture()
+  const obs: JsonObject = {
+    state: 'pending', reason: 'calculation_metadata_file_invalid', disposition: 'unresolved',
+    target, receipt: null, files: [],
+    settlement: { source: 'original_native_command_owner', descendantStatus: 'settled' },
+    nativeOutcome,
+  }
+  f.calculations.calculations.push({
+    calculation_id: 'done-pre', state: 'pending', disposition: 'unresolved', reason: 'original_command_coverage_incomplete',
+    target, settlement: null, nativeOutcome: null, receipt: null, files: [],
+  })
+  const check: JsonObject = {
+    calculation_id: 'done-pre', execution_id: 'e', participant_id: 'pi', workspace_root: '/w', native_thread_id: 'root',
+    launch_scope: { custodyId: 'old-root', afterCommandSequence: 2 }, registration: { sha256: '1'.repeat(64) },
+    registration_sha256: '1'.repeat(64), original_managed_terminal: null,
+    original_native_target: target, original_native_observation: obs,
+    outcome: 'completed_by_verified_receipt_before_crash',
+    receipt: { path: '/w/receipt.json', bytes: 85000, sha256: '4'.repeat(64) },
+    receipt_sha256: '4'.repeat(64), receipt_exit_code: 0,
+    completed_units: 316, total_units: 316,
+    files: [{ path: '/w/out-0.json', bytes: 120, sha256: '5'.repeat(64) }],
+  }
+  f.checks.push(check)
+  assert.deepEqual(f.run().proof.calculation_checks, [check])
+
+  for (const mutate of [
+    (c: JsonObject) => { (c.original_native_observation as JsonObject).reason = 'calculation_workload_receipt_or_material_missing' },
+    (c: JsonObject) => { (((c.original_native_observation as JsonObject).nativeOutcome as JsonObject).result as JsonObject).exitCode = 1 },
+    (c: JsonObject) => { (((c.original_native_observation as JsonObject).nativeOutcome as JsonObject).result as JsonObject).controlApplied = true },
+    (c: JsonObject) => { ((c.original_native_observation as JsonObject).nativeOutcome as JsonObject).custodyId = 'other' },
+    (c: JsonObject) => { (c.original_native_target as JsonObject).processId = 'wrong' },
+    (c: JsonObject) => { c.receipt_sha256 = '9'.repeat(64) },
+    (c: JsonObject) => { c.receipt_exit_code = 1 },
+    (c: JsonObject) => { c.completed_units = 315 },
+    (c: JsonObject) => { c.total_units = 0; c.completed_units = 0 },
+    (c: JsonObject) => { c.files = [] },
+    (c: JsonObject) => { c.files = [{ path: '/w/out-0.json', bytes: -1, sha256: '5'.repeat(64) }] },
+    (c: JsonObject) => { c.files = [{ path: '/w/out-0.json', bytes: 120, sha256: 'not-a-hash' }] },
+  ]) {
+    const bad = structuredClone(check); mutate(bad)
+    f.checks[0] = bad
+    assert.throws(f.run, /completed_before_crash_evidence_missing/)
+  }
+})
