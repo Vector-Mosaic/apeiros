@@ -953,55 +953,195 @@ async function crashEffects(context: Context, baselines: ParticipantExecutionRec
   return {plans,heldRebind:null,directionNoncommits}
 }
 
+/** Select the unique latest physically lost native custody by closedAt timestamp. */
+export function latestLostSessionCustody(execution: ParticipantExecutionRecord): ParticipantClosedNativeCustody {
+  const lost = Object.values(execution.closedNativeCustodies).filter(closed => closed.lostSession)
+  if (lost.length === 0) throw new Error('stopped_recovery_held_restart_predecessor_ambiguous')
+  let latest: ParticipantClosedNativeCustody | null = null
+  let latestMs = -Infinity
+  let tied = false
+  for (const closed of lost) {
+    const raw = closed.closedAt
+    const parsed = typeof raw === 'string' && raw.trim() === raw && !raw.includes('\0') ? Date.parse(raw) : Number.NaN
+    if (!Number.isFinite(parsed)) throw new Error('stopped_recovery_held_restart_predecessor_ambiguous')
+    if (parsed > latestMs) {
+      latest = closed
+      latestMs = parsed
+      tied = false
+    } else if (parsed === latestMs) {
+      tied = true
+    }
+  }
+  if (!latest || tied) throw new Error('stopped_recovery_held_restart_predecessor_ambiguous')
+  return latest
+}
+
+export function priorCalculationReports(baseline: JsonObject): JsonObject[] | null {
+  const last = baseline.lastNativeState
+  if (!last || typeof last !== 'object' || Array.isArray(last)) return null
+  const calculations = (last as JsonObject).calculations
+  if (!calculations || typeof calculations !== 'object' || Array.isArray(calculations)) return null
+  const reports = (calculations as JsonObject).calculations
+  if (!Array.isArray(reports)) return null
+  return reports.map(v => obj(v))
+}
+
+function resolveLostSessionRecovery(baseline: ParticipantExecutionRecord, custodyId: string): ParticipantRecoveryReference | null {
+  const members = [baseline, ...Object.values(baseline.nativeHelpers ?? {})]
+  const matched = members
+    .map(member => member.closedNativeCustodies[custodyId])
+    .filter((closed): closed is ParticipantClosedNativeCustody => Boolean(closed?.lostSession))
+  if (matched.length !== 1) return null
+  const closed = matched[0]!
+  if (closed.lostSession?.basis !== 'physical_process_exit' || closed.finalCommandSequence !== null
+      || closed.executionId !== baseline.executionId || closed.custodyId !== custodyId) return null
+  const effects = Object.values(baseline.closedNativeCustodies)
+    .filter(root => root.lostSession?.evidenceSha256 === closed.lostSession!.evidenceSha256)
+  if (effects.length !== 1) return null
+  const provenance = baseline.closedNativeCustodyRecovery?.[effects[0]!.custodyId]
+  if (provenance?.kind !== 'external_containment_reconciled') return null
+  return provenance.recovery
+}
+
+async function verifyHeldRestartLostCalculationFact(
+  snapshotBaseline: ParticipantExecutionRecord,
+  fact: JsonObject,
+  operations: ParticipantOperationCustody,
+  results: ParticipantResultCustody,
+  selectedRepoRoot: string | undefined,
+  verifiedCache: Map<string, { missionId: string; checks: JsonObject[] }>,
+): Promise<void> {
+  if (fact.basis !== 'original_lost_session') {
+    throw new Error('stopped_recovery_held_restart_calculation_material_changed')
+  }
+  const disposition = obj(fact.result), material = obj(obj(disposition.settlement).workload)
+  const custodyId = typeof material.custodyId === 'string' && material.custodyId.length > 0 ? material.custodyId : null
+  const prov = custodyId ? resolveLostSessionRecovery(snapshotBaseline, custodyId) : null
+  if (!prov) throw new Error('stopped_recovery_held_restart_calculation_material_changed')
+  const cacheKey = participantDigest(prov)
+  let verified = verifiedCache.get(cacheKey)
+  if (!verified) {
+    verified = await readVerifiedCrashCalculationChecks(snapshotBaseline, prov, operations, results, selectedRepoRoot)
+    verifiedCache.set(cacheKey, verified)
+  }
+  const originalLoss = verified.checks.find(r => r.calculation_id === fact.calculation_id)
+  const validState = (disposition.state === 'physically_closed' && disposition.target === null && disposition.nativeOutcome === null
+      && ['completed_by_receipt', 'interrupted_with_partial_files', 'not_launched_before_crash'].includes(String(material.outcome)))
+    || (disposition.state === 'failed_without_receipt' && disposition.target !== null && disposition.nativeOutcome !== null
+      && material.outcome === 'failed_without_receipt_before_crash')
+  if (!originalLoss || !validState || material.operationId !== prov.operationId
+      || obj(originalLoss.launch_scope).custodyId !== custodyId
+      || material.registrationSha256 !== originalLoss.registration_sha256 || material.outcome !== originalLoss.outcome
+      || material.recoveryEvidenceSha256 !== prov.evidence.payloadSha256) {
+    throw new Error('stopped_recovery_held_restart_calculation_material_changed')
+  }
+}
+
 /** The new Session's counter cannot settle registrations from a physically lost
  * predecessor. Authenticate that predecessor's own stop census and compare the
  * complete present registration inventory under the stopped lease. */
 async function heldRestartWork(context: Context, execution: ParticipantExecutionRecord) {
   const {request,owned} = context
-  const lost = Object.values(execution.closedNativeCustodies).filter(closed => closed.lostSession)
-  if (lost.length !== 1) throw new Error('stopped_recovery_held_restart_predecessor_ambiguous')
-  const prior = execution.closedNativeCustodyRecovery?.[lost[0]!.custodyId]?.recovery
+  const latest = latestLostSessionCustody(execution)
+  const prior = execution.closedNativeCustodyRecovery?.[latest.custodyId]?.recovery
   if (!prior) throw new Error('stopped_recovery_held_restart_predecessor_missing')
   const sourceRoot = participantInstructionSourceRoot(execution.request,execution.role)
-  await readVerifiedCrashCalculationChecks(execution,prior,owned.operations,owned.results,sourceRoot)
   const child = await owned.operations.read(prior.operationId,binding(execution)), priorRequest = obj(child.request)
-  const previous = obj(priorRequest.baseline), reports = list(obj(obj(previous.lastNativeState).calculations).calculations).map(v=>obj(v))
+  const previous = obj(priorRequest.baseline), reports = priorCalculationReports(previous)
   const directory = path.join(request.runtime_dir,'participant-calculations')
   const records = await ParticipantCalculations.listStoppedForExecution(directory,request.mission_id,execution.executionId)
-  if (!same(reports.map(row=>str(row.calculation_id)).sort(), records.map(record=>record.plan.calculationId).sort())) {
-    throw new Error('stopped_recovery_held_restart_calculation_inventory_changed')
-  }
   const checked = []
+  if (reports !== null) {
+    await readVerifiedCrashCalculationChecks(execution,prior,owned.operations,owned.results,sourceRoot)
+    if (!same(reports.map(row=>str(row.calculation_id)).sort(), records.map(record=>record.plan.calculationId).sort())) {
+      throw new Error('stopped_recovery_held_restart_calculation_inventory_changed')
+    }
+    for (const record of records) {
+      const id = record.plan.calculationId, report = reports.find(row=>row.calculation_id === id)!
+      if (record.registeredBy.participantId !== execution.participantId || record.workspaceRoot !== execution.workspaceRoot) {
+        throw new Error('stopped_recovery_held_restart_calculation_binding_changed')
+      }
+      if (report.state === 'stopped') {
+        if (!record.target || !record.retainedTerminal || !same(record.target,report.target)
+            || !same(record.retainedTerminal.receipt,report.receipt) || !same(record.retainedTerminal.files,report.files)
+            || record.retainedTerminal.receipt.calculationId !== id || record.retainedTerminal.receipt.runToken !== record.plan.runToken
+            || obj(report.settlement).descendantStatus !== 'settled') throw new Error('stopped_recovery_held_restart_saved_calculation_changed')
+        checked.push({calculation_id:id,registration_digest:participantDigest(record),prior_disposition:report.disposition,
+          basis:'prior_settled_calculation'})
+      } else if (report.state === 'historical_terminal' || report.state === 'physically_closed' || report.state === 'failed_without_receipt') {
+        checked.push({calculation_id:id,registration_digest:participantDigest(record),prior_disposition:report.disposition,
+          prior_state:report.state,basis:'prior_settled_calculation'})
+      } else {
+        const result = await ParticipantCalculations.inspectLostServiceCalculation({directory,missionId:request.mission_id,
+          executionId:execution.executionId,participantId:execution.participantId,workspaceRoot:execution.workspaceRoot,calculationId:id,
+          readLostCalculationProof:r=>readLostCalculationProof(execution,r,owned.operations,owned.results,sourceRoot)})
+        const validPhysicallyClosed = result?.state === 'physically_closed' && result.target === null && result.nativeOutcome === null
+        const validFailedBeforeCrash = result?.state === 'failed_without_receipt' && result.target !== null && result.nativeOutcome !== null
+          && obj(result.settlement).source === 'authenticated_stopped_service_recovery'
+          && obj(obj(result.settlement).workload).outcome === 'failed_without_receipt_before_crash'
+        if (!validPhysicallyClosed && !validFailedBeforeCrash) {
+          throw new Error('stopped_recovery_held_restart_calculation_unestablished')
+        }
+        checked.push({calculation_id:id,registration_digest:participantDigest(record),basis:'original_lost_session',result})
+      }
+    }
+    return {prior,prior_master_operation_id:str(priorRequest.master_operation_id),calculations:checked}
+  }
+  await validateRecoveryReferences(execution,owned.operations,owned.results,sourceRoot,[prior])
   for (const record of records) {
-    const id = record.plan.calculationId, report = reports.find(row=>row.calculation_id === id)!
-    if (record.registeredBy.participantId !== execution.participantId || record.workspaceRoot !== execution.workspaceRoot) {
+    const id = record.plan.calculationId
+    if (record.registeredBy.executionId !== execution.executionId || record.registeredBy.participantId !== execution.participantId
+        || record.workspaceRoot !== execution.workspaceRoot) {
       throw new Error('stopped_recovery_held_restart_calculation_binding_changed')
     }
-    if (report.state === 'stopped') {
-      if (!record.target || !record.retainedTerminal || !same(record.target,report.target)
-          || !same(record.retainedTerminal.receipt,report.receipt) || !same(record.retainedTerminal.files,report.files)
-          || record.retainedTerminal.receipt.calculationId !== id || record.retainedTerminal.receipt.runToken !== record.plan.runToken
-          || obj(report.settlement).descendantStatus !== 'settled') throw new Error('stopped_recovery_held_restart_saved_calculation_changed')
-      checked.push({calculation_id:id,registration_digest:participantDigest(record),prior_disposition:report.disposition,
-        basis:'prior_settled_calculation'})
-    } else if (report.state === 'historical_terminal' || report.state === 'physically_closed' || report.state === 'failed_without_receipt') {
-      checked.push({calculation_id:id,registration_digest:participantDigest(record),prior_disposition:report.disposition,
-        prior_state:report.state,basis:'prior_settled_calculation'})
-    } else {
-      const result = await ParticipantCalculations.inspectLostServiceCalculation({directory,missionId:request.mission_id,
-        executionId:execution.executionId,participantId:execution.participantId,workspaceRoot:execution.workspaceRoot,calculationId:id,
-        readLostCalculationProof:r=>readLostCalculationProof(execution,r,owned.operations,owned.results,sourceRoot)})
-      const validPhysicallyClosed = result?.state === 'physically_closed' && result.target === null && result.nativeOutcome === null
-      const validFailedBeforeCrash = result?.state === 'failed_without_receipt' && result.target !== null && result.nativeOutcome !== null
-        && obj(result.settlement).source === 'authenticated_stopped_service_recovery'
-        && obj(obj(result.settlement).workload).outcome === 'failed_without_receipt_before_crash'
-      if (!validPhysicallyClosed && !validFailedBeforeCrash) {
-        throw new Error('stopped_recovery_held_restart_calculation_unestablished')
+    if (record.target && record.retainedTerminal && record.observation?.state === 'stopped'
+        && record.observation.settlement?.descendantStatus === 'settled') {
+      if (!same(record.target,record.observation.target)
+          || !same(record.retainedTerminal.receipt,record.observation.receipt)
+          || !same(record.retainedTerminal.files,record.observation.files)
+          || record.retainedTerminal.receipt.calculationId !== id
+          || record.retainedTerminal.receipt.runToken !== record.plan.runToken) {
+        throw new Error('stopped_recovery_held_restart_saved_calculation_changed')
       }
-      checked.push({calculation_id:id,registration_digest:participantDigest(record),basis:'original_lost_session',result})
+      checked.push({calculation_id:id,registration_digest:participantDigest(record),prior_disposition:record.observation.disposition,
+        prior_state:'stopped',basis:'prior_settled_calculation'})
+    } else if (record.observation && ['historical_terminal', 'physically_closed', 'failed_without_receipt'].includes(record.observation.state)) {
+      checked.push({calculation_id:id,registration_digest:participantDigest(record),prior_disposition:record.observation.disposition,
+        prior_state:record.observation.state,basis:'prior_settled_calculation'})
+    } else {
+      const member = record.registeredBy.nativeThreadId === execution.nativeThreadId
+        ? execution : execution.nativeHelpers?.[record.registeredBy.nativeThreadId]
+      const closed = member?.closedNativeCustodies[record.launchScope.custodyId]
+      if (closed?.lostSession) {
+        const result = await ParticipantCalculations.inspectLostServiceCalculation({directory,missionId:request.mission_id,
+          executionId:execution.executionId,participantId:execution.participantId,workspaceRoot:execution.workspaceRoot,calculationId:id,
+          readLostCalculationProof:r=>readLostCalculationProof(execution,r,owned.operations,owned.results,sourceRoot)})
+        const validPhysicallyClosed = result?.state === 'physically_closed' && result.target === null && result.nativeOutcome === null
+        const validFailedBeforeCrash = result?.state === 'failed_without_receipt' && result.target !== null && result.nativeOutcome !== null
+          && obj(result.settlement).source === 'authenticated_stopped_service_recovery'
+          && obj(obj(result.settlement).workload).outcome === 'failed_without_receipt_before_crash'
+        if (!validPhysicallyClosed && !validFailedBeforeCrash) {
+          throw new Error('stopped_recovery_held_restart_calculation_unestablished')
+        }
+        checked.push({calculation_id:id,registration_digest:participantDigest(record),basis:'original_lost_session',result})
+      } else {
+        const retired = record.observation?.state === 'pending'
+          ? await readVerifiedMaterialRetirement(execution,record,owned.operations,owned.results,sourceRoot) : null
+        if (retired?.state === 'historical_terminal') {
+          checked.push({calculation_id:id,registration_digest:participantDigest(record),prior_disposition:retired.disposition,
+            prior_state:'historical_terminal',basis:'verified_material_retirement'})
+        } else if (closed && !closed.lostSession && record.observation
+            && await isFailedCalculationWithoutReceipt(record,record.observation,closed)) {
+          checked.push({calculation_id:id,registration_digest:participantDigest(record),custody_id:closed.custodyId,
+            prior_disposition:'unresolved',prior_state:'failed_without_receipt',basis:'prior_closed_failed_without_receipt'})
+        } else {
+          throw new Error('stopped_recovery_held_restart_calculation_unestablished')
+        }
+      }
     }
   }
-  return {prior,prior_master_operation_id:str(priorRequest.master_operation_id),calculations:checked}
+  return {prior,prior_master_operation_id:str(priorRequest.master_operation_id),
+    calculation_inventory_mode:'direct_stopped_records',calculations:checked}
 }
 
 async function heldRestartEffects(context: Context, baselines: ParticipantExecutionRecord[]) {
@@ -2375,8 +2515,8 @@ async function validateRecoveryReferences(execution: ParticipantExecutionRecord,
       } else if (masterRequest.held_restart) {
         const before = obj(source.before), after = obj(source.after), scope = obj(source.scope)
         const physical = verifyStoppedCommandScope(before,after,scope), family = heldRestartFamily(snapshotBaseline,before,after,physical)
-        const work = obj(source.work), lost = Object.values(snapshotBaseline.closedNativeCustodies).filter(c=>c.lostSession)
-        const previous = lost.length === 1 && snapshotBaseline.closedNativeCustodyRecovery?.[lost[0]!.custodyId]?.recovery
+        const work = obj(source.work), latest = latestLostSessionCustody(snapshotBaseline)
+        const previous = snapshotBaseline.closedNativeCustodyRecovery?.[latest.custodyId]?.recovery
         if (!previous || !same(previous,work.prior) || !same(family.closed,source.closed) || !same(family.proof,source.proof)
             || !same(family.helpers,source.helpers) || !same(family.helpers,receipt.helper_closures)
             || family.helpers.some(h=>!same(execution.nativeHelpers?.[h.nativeThreadId]?.closedNativeCustodies[h.custodyId],h))) {
@@ -2385,29 +2525,62 @@ async function validateRecoveryReferences(execution: ParticipantExecutionRecord,
         // Scientific registrations can advance after restart. Validate the
         // archived disposition against its immutable original crash receipt.
         const prior = await operations.read(previous.operationId,binding(execution)), saved = obj(prior.request)
-        const priorBaseline = obj(saved.baseline), reported = list(obj(obj(priorBaseline.lastNativeState).calculations).calculations).map(v=>obj(v))
+        const priorBaseline = obj(saved.baseline), reported = priorCalculationReports(priorBaseline)
         const checked = list(work.calculations).map(v=>obj(v))
-        if (prior.state !== 'completed' || prior.requestDigest !== previous.requestDigest || work.prior_master_operation_id !== saved.master_operation_id
-            || !same(reported.map(r=>r.calculation_id).sort(),checked.map(r=>r.calculation_id).sort())) {
+        if (prior.state !== 'completed' || prior.requestDigest !== previous.requestDigest || work.prior_master_operation_id !== saved.master_operation_id) {
           throw new Error('stopped_recovery_held_restart_calculation_inventory_changed')
         }
-        const verified = await readVerifiedCrashCalculationChecks(snapshotBaseline,previous,operations,results,selectedRepoRoot)
-        for (const fact of checked) {
-          sha(fact.registration_digest)
-          const report = reported.find(r=>r.calculation_id === fact.calculation_id)!
-          if (report.state === 'stopped' && fact.basis === 'prior_settled_calculation' && report.disposition === fact.prior_disposition) continue
-          if (['historical_terminal', 'physically_closed', 'failed_without_receipt'].includes(String(report.state))
-              && fact.basis === 'prior_settled_calculation' && fact.prior_state === report.state && report.disposition === fact.prior_disposition) continue
-          const originalLoss = verified.checks.find(r=>r.calculation_id === fact.calculation_id)
-          const disposition = obj(fact.result), material = obj(obj(disposition.settlement).workload)
-          const validState = (disposition.state === 'physically_closed' && disposition.target === null && disposition.nativeOutcome === null
-              && ['completed_by_receipt', 'interrupted_with_partial_files', 'not_launched_before_crash'].includes(String(material.outcome)))
-            || (disposition.state === 'failed_without_receipt' && disposition.target !== null && disposition.nativeOutcome !== null
-              && material.outcome === 'failed_without_receipt_before_crash')
-          if (!originalLoss || fact.basis !== 'original_lost_session' || !validState || material.operationId !== previous.operationId
-              || material.registrationSha256 !== originalLoss.registration_sha256 || material.outcome !== originalLoss.outcome
-              || material.recoveryEvidenceSha256 !== previous.evidence.payloadSha256) {
-            throw new Error('stopped_recovery_held_restart_calculation_material_changed')
+        const verifiedCache = new Map<string, { missionId: string; checks: JsonObject[] }>()
+        if (reported !== null) {
+          if (work.calculation_inventory_mode !== undefined
+              || !same(reported.map(r=>r.calculation_id).sort(),checked.map(r=>r.calculation_id).sort())) {
+            throw new Error('stopped_recovery_held_restart_calculation_inventory_changed')
+          }
+          const latestVerified = await readVerifiedCrashCalculationChecks(snapshotBaseline,previous,operations,results,selectedRepoRoot)
+          verifiedCache.set(participantDigest(previous), latestVerified)
+          for (const fact of checked) {
+            sha(fact.registration_digest)
+            const report = reported.find(r=>r.calculation_id === fact.calculation_id)!
+            if (report.state === 'stopped' && fact.basis === 'prior_settled_calculation' && report.disposition === fact.prior_disposition) continue
+            if (['historical_terminal', 'physically_closed', 'failed_without_receipt'].includes(String(report.state))
+                && fact.basis === 'prior_settled_calculation' && fact.prior_state === report.state && report.disposition === fact.prior_disposition) continue
+            await verifyHeldRestartLostCalculationFact(snapshotBaseline,fact,operations,results,selectedRepoRoot,verifiedCache)
+          }
+        } else {
+          if (work.calculation_inventory_mode !== 'direct_stopped_records') {
+            throw new Error('stopped_recovery_held_restart_calculation_inventory_changed')
+          }
+          await validateRecoveryReferences(snapshotBaseline,operations,results,selectedRepoRoot,[previous])
+          const seenIds = new Set<string>()
+          const custodyOwners = [snapshotBaseline, ...Object.values(snapshotBaseline.nativeHelpers ?? {})]
+          for (const fact of checked) {
+            const calcId = str(fact.calculation_id)
+            if (seenIds.has(calcId)) throw new Error('stopped_recovery_held_restart_calculation_inventory_changed')
+            seenIds.add(calcId)
+            sha(fact.registration_digest)
+            if (fact.basis === 'prior_settled_calculation') {
+              if (!['stopped', 'historical_terminal', 'physically_closed', 'failed_without_receipt'].includes(String(fact.prior_state))
+                  || !['completed', 'saved', 'unresolved'].includes(String(fact.prior_disposition))) {
+                throw new Error('stopped_recovery_held_restart_calculation_material_changed')
+              }
+            } else if (fact.basis === 'verified_material_retirement') {
+              if (fact.prior_state !== 'historical_terminal' || fact.prior_disposition !== 'unresolved') {
+                throw new Error('stopped_recovery_held_restart_calculation_material_changed')
+              }
+            } else if (fact.basis === 'prior_closed_failed_without_receipt') {
+              const cid = typeof fact.custody_id === 'string' && fact.custody_id.length > 0 ? fact.custody_id : null
+              const hasNonLost = cid !== null && custodyOwners.some(member => {
+                const closed = member.closedNativeCustodies[cid]
+                return Boolean(closed && !closed.lostSession)
+              })
+              if (fact.prior_state !== 'failed_without_receipt' || fact.prior_disposition !== 'unresolved' || !hasNonLost) {
+                throw new Error('stopped_recovery_held_restart_calculation_material_changed')
+              }
+            } else if (fact.basis === 'original_lost_session') {
+              await verifyHeldRestartLostCalculationFact(snapshotBaseline,fact,operations,results,selectedRepoRoot,verifiedCache)
+            } else {
+              throw new Error('stopped_recovery_held_restart_calculation_material_changed')
+            }
           }
         }
       } else if (masterRequest.crashed_service) {

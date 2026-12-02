@@ -56,7 +56,7 @@ export function matchLostCalculationProof(record: CalculationRecord, ref: Partic
     && row.native_thread_id===registeredBy.nativeThreadId && row.workspace_root===record.workspaceRoot
     && row.registration_operation_id===record.registrationOperationId && row.registered_at===record.createdAt
     && row.source_identity===plan.source.identity && row.source_reference===plan.source.reference
-    && row.receipt_path===plan.stateReceiptPath && record.admission.state==='supported'
+    && row.receipt_path===plan.stateReceiptPath && ['supported','unverified'].includes(record.admission.state)
     && row.plan_sha256===record.admission.planDigest && calculationPlanDigest(plan)===record.admission.planDigest
     && scope.custodyId===launchScope.custodyId && scope.afterCommandSequence===launchScope.afterCommandSequence
     && record.retainedTerminal==null && row.original_managed_terminal===null
@@ -84,7 +84,7 @@ export function matchLostCalculationProof(record: CalculationRecord, ref: Partic
       && record.observation.state==='not_launched' && record.observation.reason==='complete_held_interval_without_launch')
     return {...base,files:[],completedUnits:0,totalUnits:0,outcome:'not_launched_before_crash',receiptAbsent:true}
   }
-  check(row.original_native_target===null && row.original_native_observation===null
+  check(record.admission.state==='supported' && row.original_native_target===null && row.original_native_observation===null
     && Array.isArray(row.files) && row.files.length>0
     && Number.isSafeInteger(row.completed_units) && Number.isSafeInteger(row.total_units)
     && Number(row.completed_units)>=0 && Number(row.total_units)>=Number(row.completed_units) && Number(row.total_units)>0)

@@ -9,8 +9,9 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import type { ManagedParticipantCommandOutcome, ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
+import { missionPermissionProfileId, RELEASE_CODEX_CLI_RELATIVE_PATH } from './config.js'
 import type { JsonObject, ParticipantBinding } from './mission-bridge.js'
-import { ParticipantCalculations, calculationPlanDigest, type CalculationOwners, type CalculationPlan } from './participant-calculations.js'
+import { ParticipantCalculations, calculationPlanDigest, type CalculationOwners, type CalculationPlan, type CalculationRecord } from './participant-calculations.js'
 import { verifyClosedRetiredPreflight } from './participant-stopped-former.js'
 import { verifyStoppedCrashScope } from './participant-stopped-crash.js'
 import { writeCrashMaintenanceFixture } from './participant-stopped-crash-observations.fixture.js'
@@ -22,9 +23,9 @@ import { checkCrashPendingDirections } from './participant-stopped-directions.js
 import { rebindParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
 import { ParticipantOperationCustody, ParticipantResultCustody } from './participant-results.js'
 import { ParticipantStateStore, participantRequestBindingMetadata, isCollectionSettled,
-  type ParticipantExecutionRecord, type ParticipantCodeModeCollection } from './participant-state.js'
-import { applyStoppedParticipantRecovery, inspectStoppedParticipantRecovery, readStoppedParticipantRecovery, role1GoalCorrection,
-  validateParticipantRecoveryReferences, verifyMaintenanceFamilyBefore,
+  type ParticipantClosedNativeCustody, type ParticipantExecutionRecord, type ParticipantCodeModeCollection } from './participant-state.js'
+import { applyStoppedParticipantRecovery, inspectStoppedParticipantRecovery, latestLostSessionCustody, priorCalculationReports,
+  readStoppedParticipantRecovery, role1GoalCorrection, validateParticipantRecoveryReferences, verifyMaintenanceFamilyBefore,
   type MaintenanceObligations, type StoppedParticipantRecoveryRequest, type RebootedParkedRecoveryRequest } from './participant-stopped-recovery.js'
 
 const rootLane = { skip: process.platform !== 'linux' || process.geteuid?.() !== 0
@@ -1899,4 +1900,1145 @@ test('cross-boot power-loss crashed_service recovers running/completed execution
     assert.equal(saved.closedNativeCustodies[ex.nativeCustodyId!]!.finalCommandSequence, null)
     await validateParticipantRecoveryReferences(saved, operations, results)
   }
+})
+
+test('latestLostSessionCustody selects unique latest lostSession and priorCalculationReports distinguishes direct fallback', () => {
+  const mkClosed = (custodyId: string, closedAt: string, lost: boolean): ParticipantClosedNativeCustody => ({
+    executionId: 'ex-1', nativeThreadId: 'thread-1', custodyId, closedAt,
+    finalCommandSequence: lost ? null : 1, commands: [],
+    ...(lost ? { lostSession: { basis: 'physical_process_exit' as const, evidenceSha256: hash(custodyId) } } : {}),
+  })
+  const base = execution('/tmp/rh-sel-test', 'ex-1', 'thread-1', 'live')
+
+  // 0 lost custodies -> ambiguous.
+  base.closedNativeCustodies = { c0: mkClosed('c0', '2026-11-26T10:00:00.000Z', false) }
+  assert.throws(() => latestLostSessionCustody(base), /held_restart_predecessor_ambiguous/)
+
+  // 1 lost custody -> selected.
+  const c1 = mkClosed('c1', '2026-11-26T12:00:00.000Z', true)
+  base.closedNativeCustodies = { c0: mkClosed('c0', '2026-11-26T10:00:00.000Z', false), c1 }
+  assert.deepEqual(latestLostSessionCustody(base), c1)
+
+  // Multiple lost custodies including earlier tie -> unique latest selected.
+  const c1b = mkClosed('c1b', '2026-11-26T12:00:00.000Z', true)
+  const c2 = mkClosed('c2', '2026-12-02T14:31:56.000Z', true)
+  base.closedNativeCustodies = { c1, c1b, c2, c0: mkClosed('c0', '2026-12-03T00:00:00.000Z', false) }
+  assert.deepEqual(latestLostSessionCustody(base), c2)
+
+  // Tie for max timestamp -> ambiguous.
+  const c2Tie = mkClosed('c2-tie', '2026-12-02T14:31:56.000Z', true)
+  base.closedNativeCustodies = { c1, c2, c2Tie }
+  assert.throws(() => latestLostSessionCustody(base), /held_restart_predecessor_ambiguous/)
+
+  // Invalid / NaN closedAt on any lost custody -> ambiguous.
+  const cBad = mkClosed('c-bad', 'not-a-timestamp', true)
+  base.closedNativeCustodies = { cBad, c2 }
+  assert.throws(() => latestLostSessionCustody(base), /held_restart_predecessor_ambiguous/)
+  base.closedNativeCustodies = { cEmpty: mkClosed('c-empty', '', true) }
+  assert.throws(() => latestLostSessionCustody(base), /held_restart_predecessor_ambiguous/)
+
+  // priorCalculationReports returns null when lastNativeState or calculations.calculations is absent.
+  assert.equal(priorCalculationReports({ lastNativeState: null }), null)
+  assert.equal(priorCalculationReports({}), null)
+  assert.equal(priorCalculationReports({ lastNativeState: { threadId: 'thread-1', control: {} } }), null)
+  assert.equal(priorCalculationReports({ lastNativeState: { calculations: { status: 'ready' } } }), null)
+  assert.deepEqual(priorCalculationReports({ lastNativeState: { calculations: { calculations: [{ calculation_id: 'a' }] } } }),
+    [{ calculation_id: 'a' }])
+})
+
+function canonicalCalcJson(value: unknown): string {
+  if (Array.isArray(value)) return '[' + value.map(canonicalCalcJson).join(',') + ']'
+  if (value && typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => a.localeCompare(b))
+    return '{' + entries.map(([k, v]) => JSON.stringify(k) + ':' + canonicalCalcJson(v)).join(',') + '}'
+  }
+  return JSON.stringify(value)
+}
+
+async function writeSealedCalcRecord(calcDir: string, record: CalculationRecord): Promise<string> {
+  const dir = path.join(calcDir, hash(JSON.stringify(record.registeredBy.executionId)))
+  await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 })
+  const raw = canonicalCalcJson(record) + '\n'
+  await fs.promises.writeFile(path.join(dir, hash(JSON.stringify(record.plan.calculationId)) + '.json'), raw, { mode: 0o600 })
+  return hash(raw)
+}
+
+function makeCalcPlan(workspace: string, calculationId: string): CalculationPlan {
+  const runToken = 'run-token-' + calculationId + '-0001'
+  return {
+    calculationId, runToken, purpose: 'Fixture scientific calculation',
+    command: 'node calc.cjs ' + runToken, cwd: workspace,
+    source: { reference: path.join(workspace, 'calc.cjs'), identity: 'src-' + calculationId },
+    parameters: { id: calculationId }, inputs: [],
+    progress: { reference: path.join(workspace, calculationId + '.progress'), identity: runToken },
+    stop: { action: 'interrupt' },
+    qualification: {
+      sourceIdentity: 'src-' + calculationId, evidence: [{ reference: 'fixture', identity: 'fixture' }],
+      stoppingMechanism: 'interrupt', resumptionMechanism: 'receipt', repeatedWorkBound: '1 batch', compatibility: 'same',
+    },
+    stateReceiptPath: path.join(workspace, calculationId + '.receipt.json'),
+    resume: { owner: 'researcher', instructions: 'resume', needed: [] },
+    quotaPolicy: 'finish_local',
+  }
+}
+
+async function makeCommandScopeFixture(input: {
+  liveMachine: string; liveBootUuid: string; cgroupDevice: number; cgroupInode: number
+  inv: string; mainPid: number; processes: JsonObject[]; beforeAt: string; afterAt: string
+}) {
+  const unitName = 'vector-mosaic-rh-mission.service', cgroupPath = '/system.slice/' + unitName
+  const rootPerm = { directory: { uid: 0, gid: 0, mode: 0o555 }, procs: { uid: 0, gid: 0, mode: 0o644 }, threads: { uid: 0, gid: 0, mode: 0o644 } }
+  const physHost = { boot_id: input.liveBootUuid, machine_id_sha256: hash(input.liveMachine), nodename: 'staging.example.invalid' }
+  const before: JsonObject = {
+    observed_at: input.beforeAt, physical_host: physHost,
+    unit: { Id: unitName, ControlGroup: cgroupPath, InvocationID: input.inv, ActiveState: 'active', MainPID: String(input.mainPid) },
+    processes: input.processes,
+  }
+  const after: JsonObject = {
+    observed_at: input.afterAt, physical_host: physHost, original_invocation_id: input.inv,
+    original_control_group: cgroupPath, original_identities_checked: input.processes.length,
+    unit: { Id: unitName, ControlGroup: '', InvocationID: '', ActiveState: 'inactive', MainPID: '0' },
+    processes: [],
+  }
+  const scope: JsonObject = {
+    schema: 'workstation_control.command_scope_closure.v1',
+    before: {
+      phase: 'before', machine_id: input.liveMachine, boot_id: input.liveBootUuid, monotonic_usec: 10_000_000,
+      observed_at: input.beforeAt, principal_uid: 999, cgroup_path: cgroupPath,
+      migration_permissions: [{ path: '/', ...rootPerm }, { path: '/system.slice', ...rootPerm }, { path: cgroupPath, ...rootPerm }],
+      unit: { Id: unitName, ControlGroup: cgroupPath, InvocationID: input.inv, ActiveState: 'active',
+        MainPID: String(input.mainPid), ExecMainPID: String(input.mainPid), Delegate: 'no', User: 'research-user' },
+      hierarchy: { device: input.cgroupDevice, inode: input.cgroupInode, populated: 1, nodes: [{
+        path: cgroupPath, pids: input.processes.map(p => Number(p.pid)),
+        members: input.processes.map(p => ({ pid: Number(p.pid), start_ticks: Number(p.start_ticks), uid: [999, 999, 999, 999],
+          effective_caps: '0'.repeat(16), permitted_caps: '0'.repeat(16), ambient_caps: '0'.repeat(16), cgroup: cgroupPath })),
+      }] },
+    },
+    after: {
+      phase: 'after', machine_id: input.liveMachine, boot_id: input.liveBootUuid, monotonic_usec: 20_000_000,
+      observed_at: input.afterAt, principal_uid: 999, cgroup_path: cgroupPath,
+      migration_permissions: [{ path: '/', ...rootPerm }, { path: '/system.slice', ...rootPerm }],
+      unit: { Id: unitName, ControlGroup: '', InvocationID: '', ActiveState: 'inactive',
+        MainPID: '0', Delegate: 'no', User: 'research-user' },
+      hierarchy: null,
+    },
+  }
+  return { before, after, scope }
+}
+
+async function readLiveCgroupIdentity() {
+  const liveBootUuid = (await fs.promises.readFile('/proc/sys/kernel/random/boot_id', 'utf8')).trim()
+  const liveBoot = liveBootUuid.replaceAll('-', '')
+  const liveMachine = (await fs.promises.readFile('/etc/machine-id', 'utf8')).trim()
+  let cgroupDevice = 29, cgroupInode = 999
+  try {
+    const st = await fs.promises.stat('/sys/fs/cgroup/system.slice/vector-mosaic-rh-mission.service')
+    cgroupDevice = st.dev; cgroupInode = st.ino
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+  }
+  return { liveBootUuid, liveBoot, liveMachine, cgroupDevice, cgroupInode }
+}
+
+function makeCrashScopeSource(input: {
+  liveMachine: string; liveBootUuid: string; liveBoot: string; cgroupDevice: number; cgroupInode: number
+  donorRelease: string; originalInv: string; maintInv: string; observedAt: string; afterAt: string
+}): JsonObject {
+  const unitName = 'vector-mosaic-rh-mission.service', cgroupPath = '/system.slice/' + unitName
+  const originalBoot = input.liveBoot.startsWith('a') ? 'b' + input.liveBoot.slice(1) : 'a' + input.liveBoot.slice(1)
+  const rootPerm = { directory: { uid: 0, gid: 0, mode: 0o555 }, procs: { uid: 0, gid: 0, mode: 0o644 }, threads: { uid: 0, gid: 0, mode: 0o644 } }
+  const ev = (boot: string, inv: string, msg: string, mono: number, rt: number, extra: JsonObject = {}): JsonObject => ({
+    _BOOT_ID: boot, _MACHINE_ID: input.liveMachine, _PID: '1', UNIT: unitName, INVOCATION_ID: inv, MESSAGE_ID: msg,
+    __MONOTONIC_TIMESTAMP: String(mono), __REALTIME_TIMESTAMP: String(rt), ...extra,
+  })
+  return {
+    schema: 'workstation_control.rh_stopped_crash_scope.v1', unit: unitName,
+    original_invocation: input.originalInv, original_boot_id: originalBoot, original_release_sha: input.donorRelease,
+    original_events: [
+      ev(originalBoot, input.originalInv, '7d4958e842da4a758f6c1cdc7b36dcc5', 1_000_000, 1_796_210_000_000_000, { JOB_TYPE: 'start' }),
+      ev(originalBoot, input.originalInv, '39f53479d3a045ac8e11786248231fbf', 1_500_000, 1_796_210_000_500_000, { JOB_TYPE: 'start', JOB_RESULT: 'done' }),
+    ],
+    maintenance_before: {
+      phase: 'before', machine_id: input.liveMachine, boot_id: input.liveBootUuid, monotonic_usec: 20_000_000, observed_at: input.observedAt,
+      principal_uid: 999, cgroup_path: cgroupPath,
+      migration_permissions: [{ path: '/', ...rootPerm }, { path: '/system.slice', ...rootPerm }, { path: cgroupPath, ...rootPerm }],
+      unit: { Id: unitName, MainPID: '4200', ExecMainPID: '4200', ExecMainStartTimestampMonotonic: '11500000',
+        ActiveState: 'deactivating', InvocationID: input.maintInv, ControlGroup: cgroupPath, Delegate: 'no', User: 'research-user', KillMode: 'control-group' },
+      hierarchy: { device: input.cgroupDevice, inode: input.cgroupInode, populated: 1, nodes: [{ path: cgroupPath, pids: [4200],
+        members: [{ pid: 4200, start_ticks: 1150, uid: [999, 999, 999, 999], effective_caps: '0'.repeat(16), permitted_caps: '0'.repeat(16), ambient_caps: '0'.repeat(16), cgroup: cgroupPath }] }] },
+    },
+    maintenance_after: {
+      phase: 'after', machine_id: input.liveMachine, boot_id: input.liveBootUuid, monotonic_usec: 30_000_000, observed_at: input.afterAt,
+      principal_uid: 999, cgroup_path: cgroupPath,
+      migration_permissions: [{ path: '/', ...rootPerm }, { path: '/system.slice', ...rootPerm }],
+      unit: { Id: unitName, MainPID: '0', ExecMainPID: '4200', ExecMainStartTimestampMonotonic: '11500000',
+        ActiveState: 'failed', InvocationID: input.maintInv, ControlGroup: '', Delegate: 'no', User: 'research-user', KillMode: 'control-group' },
+      hierarchy: null,
+    },
+    clock_ticks_per_second: 100, machine_id: input.liveMachine, boot_id: input.liveBoot,
+    journal_invocations: [input.maintInv, input.originalInv],
+    manager_events: [
+      ev(input.liveBoot, input.maintInv, '7d4958e842da4a758f6c1cdc7b36dcc5', 10_000_000, 1_796_220_000_000_000, { JOB_TYPE: 'start' }),
+      ev(input.liveBoot, input.maintInv, '39f53479d3a045ac8e11786248231fbf', 12_000_000, 1_796_220_002_000_000, { JOB_TYPE: 'start', JOB_RESULT: 'done' }),
+      ev(input.liveBoot, input.maintInv, 'de5b426a63be47a7b6ac3eaac82e2f6f', 18_000_000, 1_796_220_008_000_000, { JOB_TYPE: 'stop' }),
+      ev(input.liveBoot, input.maintInv, '98e322203f7a4ed290d09fe03c09fe15', 22_000_000, 1_796_220_012_000_000, { COMMAND: 'ExecStart', EXIT_CODE: 'killed', EXIT_STATUS: '9' }),
+      ev(input.liveBoot, input.maintInv, 'd9b373ed55a64feb8242e02dbe79a49c', 23_000_000, 1_796_220_013_000_000, { UNIT_RESULT: 'signal' }),
+      ev(input.liveBoot, input.maintInv, '9d1aaa27d60140bd96365438aad20286', 24_000_000, 1_796_220_014_000_000, { JOB_TYPE: 'stop', JOB_RESULT: 'done' }),
+    ],
+    journal_observed_monotonic_usec: 31_000_000,
+  }
+}
+
+test('held_restart supports multiple lostSession custodies, earlier-crash receipts, and unverified not_launched_before_crash through replay', rootLane, async t => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-held-restart-multi-'))
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true }))
+  const runtime = path.join(root, 'runtime')
+  const donorRelease = '0000000000000000000000000000000000000000'
+  const donorRoot = path.join(root, 'releases', donorRelease)
+  const boundaryFile = path.join(donorRoot, 'systems/workstation_control/packages/codex-thread-core/dist/boundary.js')
+  const hostFile = path.join(donorRoot, 'systems/workstation_control/services/rh-mission-host/dist/participant-host.js')
+  await fs.promises.mkdir(path.dirname(boundaryFile), { recursive: true, mode: 0o755 })
+  await fs.promises.mkdir(path.dirname(hostFile), { recursive: true, mode: 0o755 })
+  await fs.promises.writeFile(boundaryFile, "throw new Error('complete historical custody requires the immediately preceding closed Session and its actual final cut')\n", { mode: 0o644 })
+  await fs.promises.writeFile(hostFile, "this.boundaries.get(executionId)?.restoreClosedManagedCustody(threadId, Object.values(execution.closedNativeCustodies), null)\nconst content = await callbacks.onManagedParticipantIdentityMaterialized(identity)\n", { mode: 0o644 })
+
+  const live = await readLiveCgroupIdentity()
+  const bound = { mission_id: 'mission.example.bsd.fixture1', workspace_root: path.join(root, 'workspace'), release_sha: donorRelease }
+  const execId = randomUUID(), threadId = randomUUID()
+  const custody1 = 'custody-crash-1', custody2 = 'custody-crash-2', custody3 = 'custody-held-3'
+  const ex = execution(root, execId, threadId, custody1)
+  ex.nativeHelpers = {}
+  const instrOwner = path.join(donorRoot, 'docs', 'systems', 'mathematical_research', 'Instructions')
+  await fs.promises.mkdir(instrOwner, { recursive: true })
+  for (const name of ['AGENTS.md', 'Researcher.md']) {
+    await fs.promises.writeFile(path.join(instrOwner, name), 'Canonical fixture source: ' + name)
+  }
+  const instructions = resolveParticipantInstructions(donorRoot, ex.role)
+  ex.request = { ...ex.request, instructionHierarchy: instructions.instructionHierarchy,
+    developerInstructions: [...instructions.roleInstructions, ex.request.developerInstructions].join('\n') }
+  await fs.promises.mkdir(ex.workspaceRoot, { recursive: true, mode: 0o755 })
+  await fs.promises.mkdir(path.join(runtime, 'participant-communications'), { recursive: true, mode: 0o700 })
+  await new ParticipantDirectionCustody(path.join(runtime, 'participant-directions'), bound.mission_id).pending()
+
+  const controlDir = path.join(runtime, 'participant-control')
+  const forbidden = async (): Promise<never> => { throw new Error('staging recovery cannot run a worker') }
+  const control = new ParticipantControl({ directory: controlDir, binding: bound, accountBinding: 'fixture', owners: {
+    stop: async () => ({ state: 'pending', result: { participant_quiescence: null } }), prepareResume: forbidden, prepareRecoverySource: forbidden,
+    reconcileOperation: forbidden, readCapacity: forbidden, readAllowance: forbidden } })
+  t.after(() => control.close())
+  await control.execute({ operation: 'pause', operation_id: pauseId, binding: bound, input: { reason: 'operator', detail: 'Operator hold' } })
+  const pause = await readStoppedParticipantControl(controlDir, bound, pauseId)
+  const calcDir = path.join(runtime, 'participant-calculations')
+
+  // Write calculations:
+  // 1) calc-earlier-lost: registered in crash 1 (custody1), completed_by_receipt in crash 1.
+  const earlierPlan = makeCalcPlan(ex.workspaceRoot, 'calc-earlier-lost')
+  const earlierRecord: CalculationRecord = {
+    schemaVersion: 'workstation_control.rh_calculation_custody.v1', missionId: bound.mission_id,
+    registrationOperationId: 'reg-earlier', registeredBy: binding(ex), workspaceRoot: ex.workspaceRoot,
+    plan: earlierPlan, launchScope: { custodyId: custody1, afterCommandSequence: 0 }, scopeTransitions: [],
+    target: null, createdAt: '2026-12-01T13:00:00.000Z',
+    admission: { state: 'supported', planDigest: calculationPlanDigest(earlierPlan), evidence: { owner: 'fixture' } },
+    stop: null, observation: null, retainedTerminal: null,
+  }
+  const earlierRegSha = await writeSealedCalcRecord(calcDir, earlierRecord)
+  const earlierCheck: JsonObject = {
+    calculation_id: earlierPlan.calculationId, execution_id: ex.executionId, participant_id: ex.participantId,
+    native_thread_id: threadId, workspace_root: ex.workspaceRoot,
+    registration_operation_id: earlierRecord.registrationOperationId, registered_at: earlierRecord.createdAt,
+    source_identity: earlierPlan.source.identity, source_reference: earlierPlan.source.reference,
+    receipt_path: earlierPlan.stateReceiptPath, plan_sha256: earlierRecord.admission.planDigest,
+    launch_scope: earlierRecord.launchScope, registration_sha256: earlierRegSha, registration: { sha256: earlierRegSha },
+    original_managed_terminal: null, original_native_target: null, original_native_observation: null,
+    outcome: 'completed_by_receipt',
+    files: [{ path: path.join(ex.workspaceRoot, 'earlier.out'), bytes: 42, sha256: hash('earlier-out') }],
+    receipt: { path: earlierPlan.stateReceiptPath, bytes: 88, sha256: hash('earlier-receipt') },
+    receipt_sha256: hash('earlier-receipt'), receipt_exit_code: 0, completed_units: 4, total_units: 4,
+  }
+
+  // 2) calc-stopped: retainedTerminal stopped calculation.
+  const stoppedPlan = makeCalcPlan(ex.workspaceRoot, 'calc-stopped')
+  const stoppedTarget = { ...binding(ex), turnId: 'turn-s', itemId: 'item-s', processId: '41001' }
+  const stoppedFiles = [{ path: path.join(ex.workspaceRoot, 'stopped.out'), size: 12, identity: hash('stopped-out') }]
+  const stoppedFilePins = stoppedFiles.map(f => ({ ...f, dev: 1, ino: 1001, mtimeMs: 1700000000000, ctimeMs: 1700000000000 }))
+  const stoppedReceipt = {
+    schemaVersion: 'workstation_control.rh_calculation_state.v1' as const,
+    calculationId: stoppedPlan.calculationId, runToken: stoppedPlan.runToken,
+    sourceIdentity: stoppedPlan.source.identity, parameters: stoppedPlan.parameters, inputs: [],
+    revision: 1, disposition: 'completed' as const, exitCode: 0, progress: { done: 1 },
+    files: stoppedFiles, continuation: null, resumedFrom: null, resumedMaterials: null,
+  }
+  const stoppedObs: CalculationRecord['observation'] = {
+    state: 'stopped', reason: 'terminal_workload_state_verified', disposition: 'completed',
+    target: stoppedTarget, receipt: stoppedReceipt, files: stoppedFilePins, nativeOutcome: null,
+    settlement: { source: 'original_native_command_owner', descendantStatus: 'settled' },
+  }
+  const stoppedRecord: CalculationRecord = {
+    schemaVersion: 'workstation_control.rh_calculation_custody.v1', missionId: bound.mission_id,
+    registrationOperationId: 'reg-stopped', registeredBy: binding(ex), workspaceRoot: ex.workspaceRoot,
+    plan: stoppedPlan, launchScope: { custodyId: custody1, afterCommandSequence: 0 }, scopeTransitions: [],
+    target: stoppedTarget, createdAt: '2026-12-01T13:05:00.000Z',
+    admission: { state: 'supported', planDigest: calculationPlanDigest(stoppedPlan), evidence: { owner: 'fixture' } },
+    stop: null, observation: stoppedObs, retainedTerminal: { receipt: stoppedReceipt, files: stoppedFilePins },
+  }
+  await writeSealedCalcRecord(calcDir, stoppedRecord)
+
+  // 3) calc-unverified-not-launched: registered in crash 2 (custody2) with admission.state === 'unverified'.
+  const unlaunchedPlan = makeCalcPlan(ex.workspaceRoot, 'calc-unverified-not-launched')
+  const unlaunchedObs: CalculationRecord['observation'] = {
+    state: 'not_launched', reason: 'complete_held_interval_without_launch', disposition: 'unresolved',
+    target: null, receipt: null, files: [], settlement: null, nativeOutcome: null,
+  }
+  const unlaunchedRecord: CalculationRecord = {
+    schemaVersion: 'workstation_control.rh_calculation_custody.v1', missionId: bound.mission_id,
+    registrationOperationId: 'reg-unverified', registeredBy: binding(ex), workspaceRoot: ex.workspaceRoot,
+    plan: unlaunchedPlan, launchScope: { custodyId: custody2, afterCommandSequence: 0 }, scopeTransitions: [],
+    target: null, createdAt: '2026-12-02T14:00:00.000Z',
+    admission: { state: 'unverified', planDigest: calculationPlanDigest(unlaunchedPlan), evidence: { reason: 'actual_demonstration_original_unavailable' } },
+    stop: null, observation: unlaunchedObs, retainedTerminal: null,
+  }
+  const unlaunchedRegSha = await writeSealedCalcRecord(calcDir, unlaunchedRecord)
+  const unlaunchedCheck: JsonObject = {
+    calculation_id: unlaunchedPlan.calculationId, execution_id: ex.executionId, participant_id: ex.participantId,
+    native_thread_id: threadId, workspace_root: ex.workspaceRoot,
+    registration_operation_id: unlaunchedRecord.registrationOperationId, registered_at: unlaunchedRecord.createdAt,
+    source_identity: unlaunchedPlan.source.identity, source_reference: unlaunchedPlan.source.reference,
+    receipt_path: unlaunchedPlan.stateReceiptPath, plan_sha256: unlaunchedRecord.admission.planDigest,
+    launch_scope: unlaunchedRecord.launchScope, registration_sha256: unlaunchedRegSha, registration: { sha256: unlaunchedRegSha },
+    original_managed_terminal: null, original_native_target: null,
+    original_native_observation: unlaunchedObs as unknown as JsonObject,
+    outcome: 'not_launched_before_crash', receipt_absent: true, receipt_sha256: null,
+  }
+
+  // Helper to build a crashed_service retained_execution lastNativeState.
+  const crashLastState = (observedAt: string, calcReports: JsonObject[]): JsonObject => ({
+    state: 'retained_execution', pause_operation_id: pauseId,
+    participant: {
+      executionId: ex.executionId, threadId, mode: 'goal', freshness: 'fresh', lifecycle: 'parking', observedAt,
+      threadStatus: { type: 'idle' }, latestTurn: { id: randomUUID(), status: 'completed' }, activeTurnId: null,
+      pendingOwnerOperations: 0, uncertainInputs: [], readErrors: [], commands: [], commandCoverage: 'recovered_partial',
+      internalHelpers: [], goalStatus: 'paused',
+      control: { executionId: ex.executionId, custodyId: randomUUID(), helpersCoverage: 'current_family_incarnation', helperMembers: [], helperGeneration: 0,
+        held: true, admittedToolCalls: [], unresolvedCodeModeExecutions: [], admittedTools: 0, activeInference: 0, activeOwnerOperations: 0,
+        waitingInference: 0, blockedTools: 0, familyAdmittedTools: 0, familyActiveInference: 0, familyActiveOwnerOperations: 0, familyWaitingInference: 0, commandSequence: 0 },
+    },
+    calculations: { status: 'pending', command_coverage: 'recovered_partial', observed_at: observedAt,
+      unregistered_pending_commands: [], unresolved_native_helpers: [], calculations: calcReports },
+    nativeOutputs: { status: 'pending', execution_id: ex.executionId, receipts: [], pending: [{ reason: 'native_execution_read_not_current' }] },
+  })
+  const pendingCalcReport = (calculationId: string): JsonObject => ({
+    calculation_id: calculationId, state: 'pending', reason: 'original_command_coverage_incomplete', disposition: 'unresolved',
+    target: null, nativeOutcome: null, settlement: null, receipt: null, files: [],
+  })
+
+  // Apply Crash 1 (2026-12-01T14:00:10Z) covering calc-earlier-lost + calc-stopped.
+  const reloadStore = async () => {
+    const s = new ParticipantStateStore(path.join(runtime, 'participants.json'), bound.mission_id)
+    await s.load()
+    return s
+  }
+  const store = await reloadStore()
+  ex.failure = { outcome: 'unresolved', execution_id: ex.executionId, phase: 'running', site: 'recover_native_participant', error_class: 'Error',
+    source_locations: [{ module: 'codex-thread-core/boundary', line: 1, column: 1 }, { module: 'participant-host', line: 1, column: 1 }, { module: 'participant-host', line: 2, column: 1 }] }
+  ex.lastNativeState = crashLastState('2026-12-01T14:00:00.000Z', [
+    { calculation_id: stoppedPlan.calculationId, ...stoppedObs },
+    pendingCalcReport(earlierPlan.calculationId),
+  ])
+  await store.update(state => { state.executions = { [ex.executionId]: ex } })
+
+  const crash1Init = await store.readStoppedRecoveryState()
+  const crash1MaintInv = '11111111111111111111111111111111'
+  const crash1Manifest = await writeCrashMaintenanceFixture(runtime, bound, { boot_id: live.liveBootUuid, maintenance_invocation: crash1MaintInv },
+    [{ epoch_id: ex.executionId, thread_id: threadId }])
+  const crash1Res = await applyStoppedParticipantRecovery({
+    schema_version: 'workstation_control.rh_stopped_participant_recovery_request.v1', ...bound,
+    runtime_dir: runtime, operation_id: randomUUID(), participant_index_sha256: crash1Init.participantIndexSha256,
+    anchor_execution_id: ex.executionId,
+    original_pause: { operation_id: pauseId, revision: pause.state.revision, state_sha256: pause.stateSha256, operation_sha256: pause.operationSha256 },
+    crashed_service: {
+      ...crash1Manifest, source_release_root: donorRoot,
+      physical_scope: await seal(root, 'crash1-scope.json', makeCrashScopeSource({
+        ...live, donorRelease, originalInv: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', maintInv: crash1MaintInv,
+        observedAt: '2026-12-01T14:00:00.000Z', afterAt: '2026-12-01T14:00:10.000Z',
+      })),
+      calculation_custody: await seal(root, 'crash1-calcs.json', {
+        schema_version: 'workstation_control.rh_stopped_calculation_evidence.v1', mission_id: bound.mission_id, release_sha: bound.release_sha,
+        checks: [earlierCheck],
+      }),
+    },
+    input_reconciliations: [], collection_reconciliations: [],
+  })
+  assert.equal(crash1Res.status, 'completed')
+
+  // Advance execution to custody2 and apply Crash 2 (2026-12-02T14:15:10Z) covering calc-stopped, calc-earlier-lost (pending, from crash1!), and calc-unverified-not-launched (from crash2!).
+  const store2 = await reloadStore()
+  await store2.update(state => {
+    const cur = state.executions[ex.executionId]!
+    cur.nativeCustodyId = custody2
+    cur.phase = 'suspending'
+    cur.lastNativeState = crashLastState('2026-12-02T14:15:00.000Z', [
+      { calculation_id: stoppedPlan.calculationId, ...stoppedObs },
+      pendingCalcReport(earlierPlan.calculationId),
+      pendingCalcReport(unlaunchedPlan.calculationId),
+    ])
+  })
+  const crash2Init = await store2.readStoppedRecoveryState()
+  const crash2MaintInv = '22222222222222222222222222222222'
+  const crash2Manifest = await writeCrashMaintenanceFixture(runtime, bound, { boot_id: live.liveBootUuid, maintenance_invocation: crash2MaintInv },
+    [{ epoch_id: ex.executionId, thread_id: threadId }])
+  const crash2Res = await applyStoppedParticipantRecovery({
+    schema_version: 'workstation_control.rh_stopped_participant_recovery_request.v1', ...bound,
+    runtime_dir: runtime, operation_id: randomUUID(), participant_index_sha256: crash2Init.participantIndexSha256,
+    anchor_execution_id: ex.executionId,
+    original_pause: { operation_id: pauseId, revision: pause.state.revision, state_sha256: pause.stateSha256, operation_sha256: pause.operationSha256 },
+    crashed_service: {
+      ...crash2Manifest, source_release_root: donorRoot,
+      physical_scope: await seal(root, 'crash2-scope.json', makeCrashScopeSource({
+        ...live, donorRelease, originalInv: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', maintInv: crash2MaintInv,
+        observedAt: '2026-12-02T14:15:00.000Z', afterAt: '2026-12-02T14:15:10.000Z',
+      })),
+      calculation_custody: await seal(root, 'crash2-calcs.json', {
+        schema_version: 'workstation_control.rh_stopped_calculation_evidence.v1', mission_id: bound.mission_id, release_sha: bound.release_sha,
+        checks: [earlierCheck, unlaunchedCheck],
+      }),
+    },
+    input_reconciliations: [], collection_reconciliations: [],
+  })
+  assert.equal(crash2Res.status, 'completed')
+
+  // Now advance execution to custody3 (held zero-command restart on 00000000) with BOTH lostSession custodies present!
+  const rolloutPath = path.join(root, `rollout-2026-12-02T14-35-00-${threadId}.jsonl`)
+  await fs.promises.writeFile(rolloutPath, JSON.stringify({ type: 'session_meta', payload: { id: threadId } }) + '\n', { mode: 0o644 })
+  const rolloutStat = await fs.promises.stat(rolloutPath)
+  const heldObservedAt = '2026-12-02T14:38:00.000Z', heldBeforeAt = '2026-12-02T14:39:00.000Z', heldAfterAt = '2026-12-02T14:40:00.000Z'
+  const store3 = await reloadStore()
+  await store3.update(state => {
+    const cur = state.executions[ex.executionId]!
+    cur.nativeCustodyId = custody3
+    cur.phase = 'suspended'
+    cur.failure = null
+    cur.lastNativeState = {
+      state: 'parked', pause_operation_id: pauseId,
+      participant: {
+        executionId: ex.executionId, threadId, mode: 'goal', freshness: 'fresh', lifecycle: 'suspended', observedAt: heldObservedAt,
+        threadStatus: { type: 'idle' }, latestTurn: { id: randomUUID(), status: 'completed' }, activeTurnId: null,
+        pendingOwnerOperations: 0, uncertainInputs: [], readErrors: [], commands: [], commandCoverage: 'connection_lifetime',
+        internalHelpers: [], goalStatus: 'paused',
+        control: { executionId: ex.executionId, custodyId: custody3, helpersCoverage: 'current_family_incarnation', helperMembers: [], helperGeneration: 0,
+          held: true, admittedToolCalls: [], unresolvedCodeModeExecutions: [], admittedTools: 0, activeInference: 0, activeOwnerOperations: 0,
+          waitingInference: 0, blockedTools: 0, familyAdmittedTools: 0, familyActiveInference: 0, familyActiveOwnerOperations: 0, familyWaitingInference: 0, commandSequence: 0 },
+      },
+    }
+  })
+
+  const heldInit = await store3.readStoppedRecoveryState()
+  const mainPid = 5100
+  const heldProcesses: JsonObject[] = [
+    { pid: mainPid, ppid: 1, uid: 999, exe: '/usr/bin/node', cwd: donorRoot, start_ticks: 1000, canonical_fds: [] },
+    { pid: mainPid + 1, ppid: mainPid, uid: 999, exe: '/usr/bin/python3', cwd: donorRoot, start_ticks: 1010, canonical_fds: [],
+      bridge_binding: { script: path.join(donorRoot, 'scripts/tools/rh_mission.py'), operation: 'host-bridge-worker',
+        parent_pid: mainPid, mission_id: bound.mission_id, workspace_root: bound.workspace_root, runtime_dir: runtime, project_id: 'bsd' } },
+    { pid: mainPid + 2, ppid: mainPid, uid: 999, exe: path.join(donorRoot, RELEASE_CODEX_CLI_RELATIVE_PATH), cwd: runtime,
+      start_ticks: 1020, start_unix_ms: Date.parse('2026-12-02T14:35:00.000Z'),
+      permission_profile_id: missionPermissionProfileId(bound.mission_id, bound.release_sha), workspace_root: ex.workspaceRoot,
+      canonical_fds: [{ fd: 3, path: rolloutPath, device: rolloutStat.dev, inode: rolloutStat.ino, bytes: rolloutStat.size }] },
+  ]
+  const heldScope = await makeCommandScopeFixture({
+    ...live, inv: '33333333333333333333333333333333', mainPid, processes: heldProcesses, beforeAt: heldBeforeAt, afterAt: heldAfterAt,
+  })
+  const heldStatus: JsonObject = {
+    result: {
+      binding: bound, state: { pauses: pause.state.pauses, revision: pause.state.revision },
+      host: { recovery: { status: 'ready' }, retained_readers: [],
+        participants: { restriction_active: true, pending_direction_operations: [], executions: [{ executionId: ex.executionId }] } },
+    },
+  }
+  const heldRequest = {
+    schema_version: 'workstation_control.rh_stopped_participant_recovery_request.v1', ...bound,
+    runtime_dir: runtime, operation_id: randomUUID(), participant_index_sha256: heldInit.participantIndexSha256,
+    anchor_execution_id: ex.executionId,
+    original_pause: { operation_id: pauseId, revision: pause.state.revision, state_sha256: pause.stateSha256, operation_sha256: pause.operationSha256 },
+    held_restart: {
+      hold_release_sha: bound.release_sha,
+      status: await seal(root, 'held-status.json', heldStatus),
+      processes_before: await seal(root, 'held-before.json', heldScope.before),
+      processes_after: await seal(root, 'held-after.json', heldScope.after),
+      service_scope: await seal(root, 'held-scope.json', heldScope.scope),
+    },
+    input_reconciliations: [], collection_reconciliations: [],
+  }
+
+  const inspected = await inspectStoppedParticipantRecovery(heldRequest)
+  assert.equal(inspected.status, 'ready')
+  const applied = await applyStoppedParticipantRecovery(heldRequest)
+  assert.equal(applied.status, 'completed')
+  assert.deepEqual(await readStoppedParticipantRecovery(heldRequest), applied)
+  assert.deepEqual(await applyStoppedParticipantRecovery(heldRequest), applied)
+
+  const retained = (await store.readStoppedRecoveryState()).state.executions[ex.executionId]!
+  assert.equal(Object.values(retained.closedNativeCustodies).filter(c => c.lostSession).length, 2)
+  const results = new ParticipantResultCustody(path.join(runtime, 'participant-results'))
+  const operations = new ParticipantOperationCustody(path.join(runtime, 'participant-operations'), results)
+  await validateParticipantRecoveryReferences(retained, operations, results)
+
+  // Verify the archived work facts resolved calc-earlier-lost against crash1 and calc-unverified-not-launched against crash2!
+  const heldRef = retained.closedNativeCustodyRecovery![custody3]!.recovery
+  const crash1Ref = retained.closedNativeCustodyRecovery![custody1]!.recovery
+  const crash2Ref = retained.closedNativeCustodyRecovery![custody2]!.recovery
+  const heldEvidence = await results.readComplete(heldRef.evidence.handle, binding(retained), heldRef.evidence.payloadSha256)
+  const work = asObject(asObject((heldEvidence.originals as JsonObject[])[0]!).work)
+  assert.equal(work.calculation_inventory_mode, undefined)
+  assert.deepEqual(work.prior, crash2Ref)
+  const facts = work.calculations as JsonObject[]
+  const earlierFact = facts.find(f => f.calculation_id === earlierPlan.calculationId)!
+  const unlaunchedFact = facts.find(f => f.calculation_id === unlaunchedPlan.calculationId)!
+  assert.equal(earlierFact.basis, 'original_lost_session')
+  assert.equal(asObject(asObject(asObject(earlierFact.result).settlement).workload).operationId, crash1Ref.operationId)
+  assert.equal(unlaunchedFact.basis, 'original_lost_session')
+  assert.equal(asObject(asObject(asObject(unlaunchedFact.result).settlement).workload).operationId, crash2Ref.operationId)
+  assert.equal(asObject(asObject(asObject(unlaunchedFact.result).settlement).workload).outcome, 'not_launched_before_crash')
+})
+
+test('held_restart direct_stopped_records fallback verifies mixed calculation states when predecessor baseline lacks calculations through replay', rootLane, async t => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-held-restart-direct-'))
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true }))
+  // Note: unloadedNativeFamily derives codex-home as path.join(path.dirname(path.dirname(runtime_dir)), 'codex-home').
+  const runtime = path.join(root, 'mission', 'runtime')
+  const donorRelease = '0000000000000000000000000000000000000000'
+  const donorRoot = path.join(root, 'releases', donorRelease)
+  const boundaryFile = path.join(donorRoot, 'systems/workstation_control/packages/codex-thread-core/dist/boundary.js')
+  const hostFile = path.join(donorRoot, 'systems/workstation_control/services/rh-mission-host/dist/participant-host.js')
+  await fs.promises.mkdir(path.dirname(boundaryFile), { recursive: true, mode: 0o755 })
+  await fs.promises.mkdir(path.dirname(hostFile), { recursive: true, mode: 0o755 })
+  await fs.promises.writeFile(boundaryFile, "throw new Error('complete historical custody requires the immediately preceding closed Session and its actual final cut')\n", { mode: 0o644 })
+  await fs.promises.writeFile(hostFile, "this.boundaries.get(executionId)?.restoreClosedManagedCustody(threadId, Object.values(execution.closedNativeCustodies), null)\nconst content = await callbacks.onManagedParticipantIdentityMaterialized(identity)\n", { mode: 0o644 })
+
+  const live = await readLiveCgroupIdentity()
+  const bound = { mission_id: 'mission.example.bsd.fixture1', workspace_root: path.join(root, 'workspace'), release_sha: donorRelease }
+  const execId = randomUUID(), threadId = randomUUID()
+  const custody0 = 'custody-closed-0', custody1 = 'custody-crash-1', custody2 = 'custody-crash-2', custody3 = 'custody-unloaded-3', custody4 = 'custody-held-4'
+  const ex = execution(root, execId, threadId, custody0)
+  ex.nativeHelpers = {}
+  const instrOwner = path.join(donorRoot, 'docs', 'systems', 'mathematical_research', 'Instructions')
+  await fs.promises.mkdir(instrOwner, { recursive: true })
+  for (const name of ['AGENTS.md', 'Researcher.md']) {
+    await fs.promises.writeFile(path.join(instrOwner, name), 'Canonical fixture source: ' + name)
+  }
+  const instructions = resolveParticipantInstructions(donorRoot, ex.role)
+  ex.request = { ...ex.request, instructionHierarchy: instructions.instructionHierarchy,
+    developerInstructions: [...instructions.roleInstructions, ex.request.developerInstructions].join('\n') }
+  await fs.promises.mkdir(ex.workspaceRoot, { recursive: true, mode: 0o755 })
+  await fs.promises.mkdir(path.join(runtime, 'participant-communications'), { recursive: true, mode: 0o700 })
+  await new ParticipantDirectionCustody(path.join(runtime, 'participant-directions'), bound.mission_id).pending()
+
+  const controlDir = path.join(runtime, 'participant-control')
+  const forbidden = async (): Promise<never> => { throw new Error('staging recovery cannot run a worker') }
+  const unloadedFailure = { outcome: 'unresolved', execution_id: ex.executionId, phase: 'suspending', site: 'hold_native', error_class: 'JsonRpcResponseError' }
+  const control = new ParticipantControl({ directory: controlDir, binding: bound, accountBinding: 'fixture', owners: {
+    stop: async () => ({ state: 'pending', result: { participant_quiescence: null, participants: { failure: unloadedFailure } } }),
+    prepareResume: forbidden, prepareRecoverySource: forbidden,
+    reconcileOperation: forbidden, readCapacity: forbidden, readAllowance: forbidden } })
+  t.after(() => control.close())
+  await control.execute({ operation: 'pause', operation_id: pauseId, binding: bound, input: { reason: 'operator', detail: 'Operator hold' } })
+  const pause = await readStoppedParticipantControl(controlDir, bound, pauseId)
+  const calcDir = path.join(runtime, 'participant-calculations')
+
+  // 1) calc-retired: retired via c0 contained_pending_outputs unavailable_calculations -> verified_material_retirement!
+  const retiredPlan = makeCalcPlan(ex.workspaceRoot, 'calc-retired')
+  const retiredTarget = { ...binding(ex), turnId: 'turn-ret', itemId: 'item-ret', processId: '61001' }
+  const retiredFiles = [{ path: path.join(ex.workspaceRoot, 'retired.out'), size: 16, identity: hash('retired-out') }]
+  const retiredFilePins = retiredFiles.map(f => ({ ...f, dev: 1, ino: 1002, mtimeMs: 1700000000000, ctimeMs: 1700000000000 }))
+  const retiredReceipt = {
+    schemaVersion: 'workstation_control.rh_calculation_state.v1' as const,
+    calculationId: retiredPlan.calculationId, runToken: retiredPlan.runToken,
+    sourceIdentity: retiredPlan.source.identity, parameters: retiredPlan.parameters, inputs: [],
+    revision: 1, disposition: 'completed' as const, exitCode: 0, progress: { done: 1 },
+    files: retiredFiles, continuation: null, resumedFrom: null, resumedMaterials: null,
+  }
+  const retiredObs: CalculationRecord['observation'] = {
+    state: 'pending', reason: 'calculation_workload_receipt_or_material_missing', disposition: 'unresolved',
+    target: retiredTarget, receipt: null, files: [],
+    settlement: { source: 'original_native_command_owner', descendantStatus: 'settled' },
+    nativeOutcome: {
+      executionId: ex.executionId, custodyId: custody0, operationId: 'poll-ret', state: 'completed', reason: null,
+      result: { itemId: retiredTarget.itemId, turnId: retiredTarget.turnId, processId: retiredTarget.processId,
+        totalOutputBytes: 0, omittedOutputBytes: 0, outputScope: 'retained_head_tail_snapshot',
+        outputOwner: 'original_native_operation', exited: true, exitCode: 0, controlApplied: false,
+        descendantStatus: 'settled', error: null, snapshotMode: 'current', sourceCommandMatches: true },
+    },
+  }
+  const retiredRecord: CalculationRecord = {
+    schemaVersion: 'workstation_control.rh_calculation_custody.v1', missionId: bound.mission_id,
+    registrationOperationId: 'reg-retired', registeredBy: binding(ex), workspaceRoot: ex.workspaceRoot,
+    plan: retiredPlan, launchScope: { custodyId: custody0, afterCommandSequence: 0 }, scopeTransitions: [],
+    target: retiredTarget, createdAt: '2026-11-30T09:00:00.000Z',
+    admission: { state: 'supported', planDigest: calculationPlanDigest(retiredPlan), evidence: { owner: 'fixture' } },
+    stop: null, observation: retiredObs, retainedTerminal: { receipt: retiredReceipt, files: retiredFilePins },
+  }
+  await writeSealedCalcRecord(calcDir, retiredRecord)
+
+  // Step A: Apply c0 (non-lost contained_pending_outputs with unavailable_calculations: ['calc-retired'] and a failed command in custody0).
+  const c0Rollout = path.join(root, `rollout-2026-11-30T09-30-00-${threadId}.jsonl`)
+  await fs.promises.writeFile(c0Rollout, JSON.stringify({ type: 'session_meta', payload: { id: threadId } }) + '\n', { mode: 0o644 })
+  const c0RolloutStat = await fs.promises.stat(c0Rollout)
+  const c0ObsAt = '2026-11-30T09:50:00.000Z', c0BeforeAt = '2026-11-30T09:55:00.000Z', c0AfterAt = '2026-11-30T10:00:00.000Z'
+  const c0Native: JsonObject = {
+    executionId: ex.executionId, threadId, mode: 'goal', freshness: 'fresh', lifecycle: 'suspended', observedAt: c0ObsAt,
+    threadStatus: { type: 'idle' }, latestTurn: { id: 'turn-ret', status: 'completed' }, activeTurnId: null,
+    pendingOwnerOperations: 0, uncertainInputs: [], readErrors: [], commandCoverage: 'connection_lifetime',
+    commands: [
+      { itemId: retiredTarget.itemId, turnId: retiredTarget.turnId, processId: retiredTarget.processId, status: 'completed', exitCode: 0, descendantStatus: 'settled' },
+      { itemId: 'item-closed-fail', turnId: 'turn-closed-fail', processId: '61002', status: 'failed', exitCode: 2, descendantStatus: 'settled' },
+    ],
+    internalHelpers: [], goalStatus: 'paused',
+    control: { executionId: ex.executionId, custodyId: custody0, helpersCoverage: 'current_family_incarnation', helperMembers: [], helperGeneration: 0,
+      held: true, admittedToolCalls: [], unresolvedCodeModeExecutions: [], admittedTools: 0, activeInference: 0, activeOwnerOperations: 0,
+      waitingInference: 0, blockedTools: 0, familyAdmittedTools: 0, familyActiveInference: 0, familyActiveOwnerOperations: 0, familyWaitingInference: 0, commandSequence: 2 },
+  }
+  ex.phase = 'suspending'
+  ex.lastNativeState = {
+    state: 'parked', pause_operation_id: pauseId, participant: c0Native,
+    calculations: { status: 'pending', command_coverage: 'connection_lifetime', observed_at: c0ObsAt,
+      unregistered_pending_commands: [], unresolved_native_helpers: [],
+      calculations: [{ calculation_id: retiredPlan.calculationId, ...retiredObs }] },
+    nativeOutputs: { status: 'ready', execution_id: ex.executionId, receipts: [], pending: [] },
+  }
+  const reloadStore = async () => {
+    const s = new ParticipantStateStore(path.join(runtime, 'participants.json'), bound.mission_id)
+    await s.load()
+    return s
+  }
+  const store = await reloadStore()
+  await store.update(state => { state.executions = { [ex.executionId]: ex } })
+  const c0Init = await store.readStoppedRecoveryState()
+  const c0MainPid = 5200
+  const c0Processes: JsonObject[] = [
+    { pid: c0MainPid, ppid: 1, uid: 999, exe: '/usr/bin/node', cwd: donorRoot, start_ticks: 1000, canonical_fds: [] },
+    { pid: c0MainPid + 1, ppid: c0MainPid, uid: 999, exe: '/usr/bin/python3', cwd: donorRoot, start_ticks: 1010, canonical_fds: [],
+      bridge_binding: { script: path.join(donorRoot, 'scripts/tools/rh_mission.py'), operation: 'host-bridge-worker',
+        parent_pid: c0MainPid, mission_id: bound.mission_id, workspace_root: bound.workspace_root, runtime_dir: runtime, project_id: 'bsd' } },
+    { pid: c0MainPid + 2, ppid: c0MainPid, uid: 999, exe: path.join(donorRoot, RELEASE_CODEX_CLI_RELATIVE_PATH), cwd: runtime,
+      start_ticks: 1020, start_unix_ms: Date.parse('2026-11-30T09:00:00.000Z'),
+      permission_profile_id: missionPermissionProfileId(bound.mission_id, bound.release_sha), workspace_root: ex.workspaceRoot,
+      canonical_fds: [{ fd: 3, path: c0Rollout, device: c0RolloutStat.dev, inode: c0RolloutStat.ino, bytes: c0RolloutStat.size }] },
+  ]
+  const c0Scope = await makeCommandScopeFixture({
+    ...live, inv: '44444444444444444444444444444444', mainPid: c0MainPid, processes: c0Processes, beforeAt: c0BeforeAt, afterAt: c0AfterAt,
+  })
+  const c0Row: JsonObject = {
+    ...ex, lastNativeState: structuredClone(ex.lastNativeState),
+    requestBindingMetadata: participantRequestBindingMetadata(ex.request),
+    pending_native_output_collections: [], native_helpers: [],
+  }
+  const c0Status: JsonObject = {
+    result: {
+      binding: bound, state: { pauses: pause.state.pauses, revision: pause.state.revision },
+      host: { recovery: { status: 'ready' }, retained_readers: [],
+        participants: { restriction_active: true, stopping: true, unresolved_material_custody: [],
+          pending_direction_operations: [], executions: [c0Row] } },
+    },
+  }
+  const c0Res = await applyStoppedParticipantRecovery({
+    schema_version: 'workstation_control.rh_stopped_participant_recovery_request.v1', ...bound,
+    runtime_dir: runtime, operation_id: randomUUID(), participant_index_sha256: c0Init.participantIndexSha256,
+    anchor_execution_id: ex.executionId,
+    original_pause: { operation_id: pauseId, revision: pause.state.revision, state_sha256: pause.stateSha256, operation_sha256: pause.operationSha256 },
+    contained_pending_outputs: {
+      status: await seal(root, 'c0-status.json', c0Status),
+      processes_before: await seal(root, 'c0-before.json', c0Scope.before),
+      processes_after: await seal(root, 'c0-after.json', c0Scope.after),
+      service_scope: await seal(root, 'c0-scope.json', c0Scope.scope),
+      cells: [],
+      unavailable_calculations: [{ execution_id: ex.executionId, calculation_id: retiredPlan.calculationId }],
+    },
+    input_reconciliations: [], collection_reconciliations: [],
+  })
+  assert.equal(c0Res.status, 'completed')
+
+  // Write remaining calculations for all fallback branches:
+  // 2) calc-stopped: stopped with retainedTerminal.
+  const stoppedPlan = makeCalcPlan(ex.workspaceRoot, 'calc-stopped')
+  const stoppedTarget = { ...binding(ex), turnId: 'turn-s', itemId: 'item-s', processId: '61003' }
+  const stoppedFiles = [{ path: path.join(ex.workspaceRoot, 'stopped.out'), size: 12, identity: hash('stopped-out') }]
+  const stoppedFilePins = stoppedFiles.map(f => ({ ...f, dev: 1, ino: 1003, mtimeMs: 1700000000000, ctimeMs: 1700000000000 }))
+  const stoppedReceipt = {
+    schemaVersion: 'workstation_control.rh_calculation_state.v1' as const,
+    calculationId: stoppedPlan.calculationId, runToken: stoppedPlan.runToken,
+    sourceIdentity: stoppedPlan.source.identity, parameters: stoppedPlan.parameters, inputs: [],
+    revision: 1, disposition: 'completed' as const, exitCode: 0, progress: { done: 1 },
+    files: stoppedFiles, continuation: null, resumedFrom: null, resumedMaterials: null,
+  }
+  const stoppedObs: CalculationRecord['observation'] = {
+    state: 'stopped', reason: 'terminal_workload_state_verified', disposition: 'completed',
+    target: stoppedTarget, receipt: stoppedReceipt, files: stoppedFilePins, nativeOutcome: null,
+    settlement: { source: 'original_native_command_owner', descendantStatus: 'settled' },
+  }
+  await writeSealedCalcRecord(calcDir, {
+    schemaVersion: 'workstation_control.rh_calculation_custody.v1', missionId: bound.mission_id,
+    registrationOperationId: 'reg-stopped', registeredBy: binding(ex), workspaceRoot: ex.workspaceRoot,
+    plan: stoppedPlan, launchScope: { custodyId: custody0, afterCommandSequence: 0 }, scopeTransitions: [],
+    target: stoppedTarget, createdAt: '2026-11-30T09:05:00.000Z',
+    admission: { state: 'supported', planDigest: calculationPlanDigest(stoppedPlan), evidence: { owner: 'fixture' } },
+    stop: null, observation: stoppedObs, retainedTerminal: { receipt: stoppedReceipt, files: stoppedFilePins },
+  })
+
+  // 3) calc-hist: already observed historical_terminal.
+  const histPlan = makeCalcPlan(ex.workspaceRoot, 'calc-hist')
+  const histTarget = { ...binding(ex), turnId: 'turn-h', itemId: 'item-h', processId: '61004' }
+  const histObs: CalculationRecord['observation'] = {
+    state: 'historical_terminal', reason: 'historical_terminal_material_unavailable', disposition: 'unresolved',
+    target: histTarget, receipt: null, files: [],
+    settlement: { source: 'original_native_command_owner', descendantStatus: 'settled' },
+    nativeOutcome: {
+      executionId: ex.executionId, custodyId: custody0, operationId: 'poll-hist', state: 'completed', reason: null,
+      result: { itemId: histTarget.itemId, turnId: histTarget.turnId, processId: histTarget.processId,
+        totalOutputBytes: 0, omittedOutputBytes: 0, outputScope: 'retained_head_tail_snapshot',
+        outputOwner: 'original_native_operation', exited: true, exitCode: 0, controlApplied: false,
+        descendantStatus: 'settled', error: null, snapshotMode: 'current', sourceCommandMatches: true },
+    },
+  }
+  await writeSealedCalcRecord(calcDir, {
+    schemaVersion: 'workstation_control.rh_calculation_custody.v1', missionId: bound.mission_id,
+    registrationOperationId: 'reg-hist', registeredBy: binding(ex), workspaceRoot: ex.workspaceRoot,
+    plan: histPlan, launchScope: { custodyId: custody0, afterCommandSequence: 0 }, scopeTransitions: [],
+    target: histTarget, createdAt: '2026-11-30T09:06:00.000Z',
+    admission: { state: 'supported', planDigest: calculationPlanDigest(histPlan), evidence: { owner: 'fixture' } },
+    stop: null, observation: histObs, retainedTerminal: null,
+  })
+
+  // 4) calc-closed-failed: failed_without_receipt in non-lost closed custody0 -> prior_closed_failed_without_receipt!
+  const closedFailedPlan = makeCalcPlan(ex.workspaceRoot, 'calc-closed-failed')
+  const closedFailedTarget = { ...binding(ex), turnId: 'turn-closed-fail', itemId: 'item-closed-fail', processId: '61002' }
+  const closedFailedObs: CalculationRecord['observation'] = {
+    state: 'pending', reason: 'calculation_workload_receipt_or_material_missing', disposition: 'unresolved',
+    target: closedFailedTarget, receipt: null, files: [],
+    settlement: { source: 'original_native_command_owner', descendantStatus: 'settled' },
+    nativeOutcome: {
+      executionId: ex.executionId, custodyId: custody0, operationId: 'poll-closed-fail', state: 'completed', reason: null,
+      result: { itemId: closedFailedTarget.itemId, turnId: closedFailedTarget.turnId, processId: closedFailedTarget.processId,
+        totalOutputBytes: 0, omittedOutputBytes: 0, outputScope: 'retained_head_tail_snapshot',
+        outputOwner: 'original_native_operation', exited: true, exitCode: 2, controlApplied: false,
+        descendantStatus: 'settled', error: null, snapshotMode: 'current', sourceCommandMatches: true },
+    },
+  }
+  await writeSealedCalcRecord(calcDir, {
+    schemaVersion: 'workstation_control.rh_calculation_custody.v1', missionId: bound.mission_id,
+    registrationOperationId: 'reg-closed-failed', registeredBy: binding(ex), workspaceRoot: ex.workspaceRoot,
+    plan: closedFailedPlan, launchScope: { custodyId: custody0, afterCommandSequence: 0 }, scopeTransitions: [],
+    target: closedFailedTarget, createdAt: '2026-11-30T09:07:00.000Z',
+    admission: { state: 'supported', planDigest: calculationPlanDigest(closedFailedPlan), evidence: { owner: 'fixture' } },
+    stop: null, observation: closedFailedObs, retainedTerminal: null,
+  })
+
+  // 5) calc-earlier-lost: completed_by_receipt in crash 1 (custody1).
+  const earlierPlan = makeCalcPlan(ex.workspaceRoot, 'calc-earlier-lost')
+  const earlierRecord: CalculationRecord = {
+    schemaVersion: 'workstation_control.rh_calculation_custody.v1', missionId: bound.mission_id,
+    registrationOperationId: 'reg-earlier', registeredBy: binding(ex), workspaceRoot: ex.workspaceRoot,
+    plan: earlierPlan, launchScope: { custodyId: custody1, afterCommandSequence: 0 }, scopeTransitions: [],
+    target: null, createdAt: '2026-12-01T13:00:00.000Z',
+    admission: { state: 'supported', planDigest: calculationPlanDigest(earlierPlan), evidence: { owner: 'fixture' } },
+    stop: null, observation: null, retainedTerminal: null,
+  }
+  const earlierRegSha = await writeSealedCalcRecord(calcDir, earlierRecord)
+  const earlierCheck: JsonObject = {
+    calculation_id: earlierPlan.calculationId, execution_id: ex.executionId, participant_id: ex.participantId,
+    native_thread_id: threadId, workspace_root: ex.workspaceRoot,
+    registration_operation_id: earlierRecord.registrationOperationId, registered_at: earlierRecord.createdAt,
+    source_identity: earlierPlan.source.identity, source_reference: earlierPlan.source.reference,
+    receipt_path: earlierPlan.stateReceiptPath, plan_sha256: earlierRecord.admission.planDigest,
+    launch_scope: earlierRecord.launchScope, registration_sha256: earlierRegSha, registration: { sha256: earlierRegSha },
+    original_managed_terminal: null, original_native_target: null, original_native_observation: null,
+    outcome: 'completed_by_receipt',
+    files: [{ path: path.join(ex.workspaceRoot, 'earlier.out'), bytes: 42, sha256: hash('earlier-out') }],
+    receipt: { path: earlierPlan.stateReceiptPath, bytes: 88, sha256: hash('earlier-receipt') },
+    receipt_sha256: hash('earlier-receipt'), receipt_exit_code: 0, completed_units: 4, total_units: 4,
+  }
+
+  // 6) calc-unverified-not-launched: not_launched_before_crash with admission.state === 'unverified' in crash 2 (custody2).
+  const unlaunchedPlan = makeCalcPlan(ex.workspaceRoot, 'calc-unverified-not-launched')
+  const unlaunchedObs: CalculationRecord['observation'] = {
+    state: 'not_launched', reason: 'complete_held_interval_without_launch', disposition: 'unresolved',
+    target: null, receipt: null, files: [], settlement: null, nativeOutcome: null,
+  }
+  const unlaunchedRecord: CalculationRecord = {
+    schemaVersion: 'workstation_control.rh_calculation_custody.v1', missionId: bound.mission_id,
+    registrationOperationId: 'reg-unverified', registeredBy: binding(ex), workspaceRoot: ex.workspaceRoot,
+    plan: unlaunchedPlan, launchScope: { custodyId: custody2, afterCommandSequence: 0 }, scopeTransitions: [],
+    target: null, createdAt: '2026-12-02T14:00:00.000Z',
+    admission: { state: 'unverified', planDigest: calculationPlanDigest(unlaunchedPlan), evidence: { reason: 'actual_demonstration_original_unavailable' } },
+    stop: null, observation: unlaunchedObs, retainedTerminal: null,
+  }
+  const unlaunchedRegSha = await writeSealedCalcRecord(calcDir, unlaunchedRecord)
+  const unlaunchedCheck: JsonObject = {
+    calculation_id: unlaunchedPlan.calculationId, execution_id: ex.executionId, participant_id: ex.participantId,
+    native_thread_id: threadId, workspace_root: ex.workspaceRoot,
+    registration_operation_id: unlaunchedRecord.registrationOperationId, registered_at: unlaunchedRecord.createdAt,
+    source_identity: unlaunchedPlan.source.identity, source_reference: unlaunchedPlan.source.reference,
+    receipt_path: unlaunchedPlan.stateReceiptPath, plan_sha256: unlaunchedRecord.admission.planDigest,
+    launch_scope: unlaunchedRecord.launchScope, registration_sha256: unlaunchedRegSha, registration: { sha256: unlaunchedRegSha },
+    original_managed_terminal: null, original_native_target: null,
+    original_native_observation: unlaunchedObs as unknown as JsonObject,
+    outcome: 'not_launched_before_crash', receipt_absent: true, receipt_sha256: null,
+  }
+
+  // Step B: Apply Crash 1 (custody1) and Crash 2 (custody2).
+  const crashLastState = (observedAt: string, calcReports: JsonObject[]): JsonObject => ({
+    state: 'retained_execution', pause_operation_id: pauseId,
+    participant: {
+      executionId: ex.executionId, threadId, mode: 'goal', freshness: 'fresh', lifecycle: 'parking', observedAt,
+      threadStatus: { type: 'idle' }, latestTurn: { id: randomUUID(), status: 'completed' }, activeTurnId: null,
+      pendingOwnerOperations: 0, uncertainInputs: [], readErrors: [], commands: [], commandCoverage: 'recovered_partial',
+      internalHelpers: [], goalStatus: 'paused',
+      control: { executionId: ex.executionId, custodyId: randomUUID(), helpersCoverage: 'current_family_incarnation', helperMembers: [], helperGeneration: 0,
+        held: true, admittedToolCalls: [], unresolvedCodeModeExecutions: [], admittedTools: 0, activeInference: 0, activeOwnerOperations: 0,
+        waitingInference: 0, blockedTools: 0, familyAdmittedTools: 0, familyActiveInference: 0, familyActiveOwnerOperations: 0, familyWaitingInference: 0, commandSequence: 0 },
+    },
+    calculations: { status: 'pending', command_coverage: 'recovered_partial', observed_at: observedAt,
+      unregistered_pending_commands: [], unresolved_native_helpers: [], calculations: calcReports },
+    nativeOutputs: { status: 'pending', execution_id: ex.executionId, receipts: [], pending: [{ reason: 'native_execution_read_not_current' }] },
+  })
+  const pendingCalcReport = (calculationId: string): JsonObject => ({
+    calculation_id: calculationId, state: 'pending', reason: 'original_command_coverage_incomplete', disposition: 'unresolved',
+    target: null, nativeOutcome: null, settlement: null, receipt: null, files: [],
+  })
+
+  for (const [custodyId, origInv, maintInv, obsAt, aftAt, checkRow] of [
+    [custody1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '55555555555555555555555555555555', '2026-12-01T14:00:00.000Z', '2026-12-01T14:00:10.000Z', earlierCheck],
+    [custody2, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', '66666666666666666666666666666666', '2026-12-02T14:15:00.000Z', '2026-12-02T14:15:10.000Z', unlaunchedCheck],
+  ] as const) {
+    const s = await reloadStore()
+    await s.update(state => {
+      const cur = state.executions[ex.executionId]!
+      cur.nativeCustodyId = custodyId
+      cur.phase = 'suspending'
+      cur.failure = { outcome: 'unresolved', execution_id: ex.executionId, phase: 'running', site: 'recover_native_participant', error_class: 'Error',
+        source_locations: [{ module: 'codex-thread-core/boundary', line: 1, column: 1 }, { module: 'participant-host', line: 1, column: 1 }, { module: 'participant-host', line: 2, column: 1 }] }
+      cur.lastNativeState = crashLastState(obsAt, [pendingCalcReport(String(checkRow.calculation_id))])
+    })
+    const init = await s.readStoppedRecoveryState()
+    const manifest = await writeCrashMaintenanceFixture(runtime, bound, { boot_id: live.liveBootUuid, maintenance_invocation: maintInv },
+      [{ epoch_id: ex.executionId, thread_id: threadId }])
+    const res = await applyStoppedParticipantRecovery({
+      schema_version: 'workstation_control.rh_stopped_participant_recovery_request.v1', ...bound,
+      runtime_dir: runtime, operation_id: randomUUID(), participant_index_sha256: init.participantIndexSha256,
+      anchor_execution_id: ex.executionId,
+      original_pause: { operation_id: pauseId, revision: pause.state.revision, state_sha256: pause.stateSha256, operation_sha256: pause.operationSha256 },
+      crashed_service: {
+        ...manifest, source_release_root: donorRoot,
+        physical_scope: await seal(root, `${custodyId}-scope.json`, makeCrashScopeSource({
+          ...live, donorRelease, originalInv: origInv, maintInv, observedAt: obsAt, afterAt: aftAt,
+        })),
+        calculation_custody: await seal(root, `${custodyId}-calcs.json`, {
+          schema_version: 'workstation_control.rh_stopped_calculation_evidence.v1', mission_id: bound.mission_id, release_sha: bound.release_sha,
+          checks: [checkRow],
+        }),
+      },
+      input_reconciliations: [], collection_reconciliations: [],
+    })
+    assert.equal(res.status, 'completed')
+  }
+
+  // Step C: Apply c3 (unloaded contained_pending_outputs) -> creates latest lostSession custody3 whose baseline.lastNativeState has NO .calculations!
+  const uStartMs = Date.parse('2026-12-02T14:20:00.000Z')
+  const uLastObsAt = '2026-12-02T14:22:00.000Z', uEventAt = '2026-12-02T14:23:00.000Z', uSentAt = '2026-12-02T14:24:00.000Z'
+  const uRejAt = '2026-12-02T14:24:05.000Z', uBeforeAt = '2026-12-02T14:25:00.000Z', uAfterAt = '2026-12-02T14:30:00.000Z'
+  const uIncarnation = randomUUID()
+  const uObsDir = path.join(runtime, 'observations', uIncarnation)
+  await fs.promises.mkdir(uObsDir, { recursive: true, mode: 0o700 })
+  const uErrBytes = Buffer.from('thread not found: ' + threadId, 'utf8')
+  const uErrSha = hash(uErrBytes)
+  const uContentId = hash('err-content-1')
+  const uErrPath = path.join(uObsDir, `content.${uContentId}.2.0-${uErrBytes.length}.txt`)
+  await fs.promises.writeFile(uErrPath, uErrBytes, { mode: 0o600 })
+  const uSentRow = Buffer.from(JSON.stringify({
+    sequence: 1, incarnation: uIncarnation, source_method: 'thread/managed/control', phase: 'received', received_at: uSentAt,
+    identity: { thread_id: threadId, epoch_id: ex.executionId, mission_id: bound.mission_id, operation_id: 'req-1' },
+    details: { stage: 'request_dispatch' },
+  }) + '\n', 'utf8')
+  const uRejRow = Buffer.from(JSON.stringify({
+    sequence: 2, incarnation: uIncarnation, source_method: 'thread/managed/control', phase: 'rejected', received_at: uRejAt,
+    identity: { thread_id: threadId, epoch_id: ex.executionId, mission_id: bound.mission_id, operation_id: 'req-1' },
+    caused_by: { incarnation: uIncarnation, sequence: 1 },
+    details: { code: 'native_request_failed', actual: -32600 },
+    content: [{ field: 'error', complete: true, incarnation: uIncarnation, revision: 2, start_byte: 0, end_byte: uErrBytes.length,
+      total_bytes: uErrBytes.length, sha256: uErrSha, content_id: uContentId }],
+  }) + '\n', 'utf8')
+  const uSegBytes = Buffer.concat([uSentRow, uRejRow])
+  const uSegPath = path.join(uObsDir, 'segment.1.2.jsonl')
+  await fs.promises.writeFile(uSegPath, uSegBytes, { mode: 0o600 })
+  const uSegSha = hash(uSegBytes)
+
+  const uRolloutDir = path.join(root, 'codex-home', 'sessions', '2026', '12', '02')
+  await fs.promises.mkdir(uRolloutDir, { recursive: true, mode: 0o755 })
+  const uRolloutPath = path.join(uRolloutDir, `rollout-2026-12-02T14-20-00-${threadId}.jsonl`)
+  const uRolloutLines = [
+    JSON.stringify({ timestamp: '2026-12-02T14:20:00.000Z', type: 'session_meta', payload: { id: threadId, parent_thread_id: null } }) + '\n',
+    JSON.stringify({ timestamp: uEventAt, type: 'event_msg', payload: { type: 'thread_goal_updated', threadId, goal: { threadId, status: 'active', objective: ex.request.objective } } }) + '\n',
+    JSON.stringify({ timestamp: uEventAt, type: 'event_msg', payload: { type: 'task_started', turn_id: 'u-turn-1' } }) + '\n',
+    JSON.stringify({ timestamp: uEventAt, type: 'event_msg', payload: { type: 'task_complete', turn_id: 'u-turn-1' } }) + '\n',
+    JSON.stringify({ timestamp: uEventAt, type: 'event_msg', payload: { type: 'thread_goal_updated', threadId, goal: { threadId, status: 'paused', objective: ex.request.objective } } }) + '\n',
+  ]
+  const uRolloutBuf = Buffer.concat(uRolloutLines.map(l => Buffer.from(l, 'utf8')))
+  await fs.promises.writeFile(uRolloutPath, uRolloutBuf, { mode: 0o644 })
+  const uRolloutStat = await fs.promises.stat(uRolloutPath)
+  let pos = 0
+  const uProjected = [
+    { type: 'session_meta', at: '2026-12-02T14:20:00.000Z', thread_id: threadId, parent_thread_id: null },
+    { type: 'thread_goal_updated', at: uEventAt, thread_id: threadId, goal_status: 'active', objective_sha256: hash(ex.request.objective!) },
+    { type: 'task_started', at: uEventAt, turn_id: 'u-turn-1' },
+    { type: 'task_complete', at: uEventAt, turn_id: 'u-turn-1' },
+    { type: 'thread_goal_updated', at: uEventAt, thread_id: threadId, goal_status: 'paused', objective_sha256: hash(ex.request.objective!) },
+  ].map((rec, idx) => {
+    const lineBuf = Buffer.from(uRolloutLines[idx]!, 'utf8')
+    const out = { start_byte: pos, end_byte: pos + lineBuf.length, sha256: hash(lineBuf), ...rec }
+    pos += lineBuf.length
+    return out
+  })
+
+  const uStore = await reloadStore()
+  await uStore.update(state => {
+    const cur = state.executions[ex.executionId]!
+    cur.nativeCustodyId = custody3
+    cur.phase = 'suspending'
+    cur.failure = { outcome: 'unresolved', execution_id: ex.executionId, phase: 'suspending', site: 'hold_native', error_class: 'JsonRpcResponseError' }
+    // Unloaded baseline has raw native snapshot and NO .calculations property!
+    cur.lastNativeState = {
+      executionId: ex.executionId, threadId, mode: 'goal', lifecycle: 'active', observedAt: uLastObsAt,
+      commandCoverage: 'connection_lifetime', pendingOwnerOperations: 0, uncertainInputs: [], readErrors: [],
+      control: { executionId: ex.executionId, custodyId: custody3, helpersCoverage: 'current_family_incarnation',
+        admittedTools: 0, activeInference: 0, activeOwnerOperations: 0,
+        familyAdmittedTools: 0, familyActiveInference: 0, familyActiveOwnerOperations: 0 },
+    }
+  })
+  const uInit = await uStore.readStoppedRecoveryState()
+  const uSavedEx = uInit.state.executions[ex.executionId]!
+  const uMainPid = 5300, uNativePid = 5302, uCodeModePid = 5303
+  const uNativeExe = path.join(donorRoot, RELEASE_CODEX_CLI_RELATIVE_PATH)
+  const uProcesses: JsonObject[] = [
+    { pid: uMainPid, ppid: 1, uid: 999, exe: '/usr/bin/node', cwd: donorRoot, start_ticks: 1000, canonical_fds: [] },
+    { pid: uMainPid + 1, ppid: uMainPid, uid: 999, exe: '/usr/bin/python3', cwd: donorRoot, start_ticks: 1010, canonical_fds: [],
+      bridge_binding: { script: path.join(donorRoot, 'scripts/tools/rh_mission.py'), operation: 'host-bridge-worker',
+        parent_pid: uMainPid, mission_id: bound.mission_id, workspace_root: bound.workspace_root, runtime_dir: runtime, project_id: 'bsd' } },
+    { pid: uNativePid, ppid: uMainPid, uid: 999, exe: uNativeExe, cwd: runtime, start_ticks: 1020, start_unix_ms: uStartMs,
+      permission_profile_id: missionPermissionProfileId(bound.mission_id, bound.release_sha), workspace_root: ex.workspaceRoot,
+      canonical_fds: [],
+      native_control_stdio: [
+        { fd: 0, host_pid: uMainPid, host_fd: 10, inode: 70001, host_inode: 70002 },
+        { fd: 1, host_pid: uMainPid, host_fd: 11, inode: 70003, host_inode: 70004 },
+        { fd: 2, host_pid: uMainPid, host_fd: 12, inode: 70005, host_inode: 70006 },
+      ] },
+    { pid: uCodeModePid, ppid: uNativePid, uid: 999, exe: path.join(path.dirname(uNativeExe), 'codex-code-mode-host'), cwd: runtime,
+      start_ticks: 1030, canonical_fds: [],
+      code_mode_parent: { pid: uNativePid, start_ticks: 1020, workspace_root: ex.workspaceRoot, stdio: [
+        { fd: 0, parent_fd: 20, inode: 71001 }, { fd: 1, parent_fd: 21, inode: 71002 }, { fd: 2, parent_fd: 22, inode: 71003 },
+      ] } },
+  ]
+  const uScope = await makeCommandScopeFixture({
+    ...live, inv: '77777777777777777777777777777777', mainPid: uMainPid, processes: uProcesses, beforeAt: uBeforeAt, afterAt: uAfterAt,
+  })
+  const uRow: JsonObject = {
+    ...uSavedEx, lastNativeState: structuredClone(uSavedEx.lastNativeState),
+    requestBindingMetadata: participantRequestBindingMetadata(uSavedEx.request),
+    pending_native_output_collections: [], native_helpers: [],
+  }
+  const uStatusRef = await seal(root, 'u-status.json', {
+    result: {
+      binding: bound, state: { pauses: pause.state.pauses, revision: pause.state.revision },
+      host: { recovery: { status: 'ready' }, retained_readers: [],
+        participants: { restriction_active: true, stopping: true, unresolved_material_custody: [],
+          pending_direction_operations: [], executions: [uRow] } },
+    },
+  })
+  const uEvidenceRef = await seal(root, 'u-evidence.json', {
+    schema_version: 'workstation_control.unloaded_native_family.v1',
+    binding: bound, status_sha256: uStatusRef.sha256, original_pause_id: pauseId,
+    execution_id: ex.executionId, native_thread_id: threadId, custody_id: custody3,
+    native_pid: uNativePid, start_ticks: 1020,
+    hold_failure: {
+      incarnation: uIncarnation, operation_id: 'req-1',
+      request: { ref: { path: uSegPath, sha256: uSegSha }, range: { start_byte: 0, end_byte: uSentRow.length, sha256: hash(uSentRow) }, row: uSentRow.toString('base64') },
+      rejection: { ref: { path: uSegPath, sha256: uSegSha }, range: { start_byte: uSentRow.length, end_byte: uSegBytes.length, sha256: hash(uRejRow) }, row: uRejRow.toString('base64') },
+      error: { ref: { path: uErrPath, sha256: uErrSha }, bytes_hex: uErrBytes.toString('hex') },
+    },
+    members: [{
+      thread_id: threadId, parent_thread_id: null, custody_id: custody3, current_turns: ['u-turn-1'],
+      rollout: { path: uRolloutPath, device: uRolloutStat.dev, inode: uRolloutStat.ino, bytes: uRolloutBuf.length, sha256: hash(uRolloutBuf) },
+      records: uProjected,
+    }],
+  })
+  const calcDirBak = calcDir + '.bak'
+  await fs.promises.rename(calcDir, calcDirBak)
+  await fs.promises.mkdir(calcDir, { mode: 0o700 })
+  let uRes: JsonObject
+  try {
+    uRes = await applyStoppedParticipantRecovery({
+      schema_version: 'workstation_control.rh_stopped_participant_recovery_request.v1', ...bound,
+      runtime_dir: runtime, operation_id: randomUUID(), participant_index_sha256: uInit.participantIndexSha256,
+      anchor_execution_id: ex.executionId,
+      original_pause: { operation_id: pauseId, revision: pause.state.revision, state_sha256: pause.stateSha256, operation_sha256: pause.operationSha256 },
+      contained_pending_outputs: {
+        status: uStatusRef,
+        processes_before: await seal(root, 'u-before.json', uScope.before),
+        processes_after: await seal(root, 'u-after.json', uScope.after),
+        service_scope: await seal(root, 'u-scope.json', uScope.scope),
+        cells: [],
+        unloaded: {
+          execution_id: ex.executionId, native_thread_id: threadId, custody_id: custody3,
+          native_pid: uNativePid, start_ticks: 1020, native_evidence: uEvidenceRef,
+        },
+      },
+      input_reconciliations: [], collection_reconciliations: [],
+    })
+  } finally {
+    await fs.promises.rm(calcDir, { recursive: true, force: true })
+    await fs.promises.rename(calcDirBak, calcDir)
+  }
+  assert.equal(uRes.status, 'completed')
+
+  // Step D: Advance execution to custody4 (held zero-command restart) and run held_restart!
+  // Predecessor custody3 has NO .calculations in its baseline.lastNativeState -> triggers direct_stopped_records fallback!
+  const heldRollout = path.join(root, `rollout-2026-12-02T14-35-00-${threadId}.jsonl`)
+  await fs.promises.writeFile(heldRollout, JSON.stringify({ type: 'session_meta', payload: { id: threadId } }) + '\n', { mode: 0o644 })
+  const heldRolloutStat = await fs.promises.stat(heldRollout)
+  const hObsAt = '2026-12-02T14:40:00.000Z', hBeforeAt = '2026-12-02T14:42:00.000Z', hAfterAt = '2026-12-02T14:45:00.000Z'
+  const hStore = await reloadStore()
+  await hStore.update(state => {
+    const cur = state.executions[ex.executionId]!
+    cur.nativeCustodyId = custody4
+    cur.phase = 'suspended'
+    cur.failure = null
+    cur.lastNativeState = {
+      state: 'parked', pause_operation_id: pauseId,
+      participant: {
+        executionId: ex.executionId, threadId, mode: 'goal', freshness: 'fresh', lifecycle: 'suspended', observedAt: hObsAt,
+        threadStatus: { type: 'idle' }, latestTurn: { id: randomUUID(), status: 'completed' }, activeTurnId: null,
+        pendingOwnerOperations: 0, uncertainInputs: [], readErrors: [], commands: [], commandCoverage: 'connection_lifetime',
+        internalHelpers: [], goalStatus: 'paused',
+        control: { executionId: ex.executionId, custodyId: custody4, helpersCoverage: 'current_family_incarnation', helperMembers: [], helperGeneration: 0,
+          held: true, admittedToolCalls: [], unresolvedCodeModeExecutions: [], admittedTools: 0, activeInference: 0, activeOwnerOperations: 0,
+          waitingInference: 0, blockedTools: 0, familyAdmittedTools: 0, familyActiveInference: 0, familyActiveOwnerOperations: 0, familyWaitingInference: 0, commandSequence: 0 },
+      },
+    }
+  })
+
+  const heldInit = await hStore.readStoppedRecoveryState()
+  const hMainPid = 5400
+  const hProcesses: JsonObject[] = [
+    { pid: hMainPid, ppid: 1, uid: 999, exe: '/usr/bin/node', cwd: donorRoot, start_ticks: 1000, canonical_fds: [] },
+    { pid: hMainPid + 1, ppid: hMainPid, uid: 999, exe: '/usr/bin/python3', cwd: donorRoot, start_ticks: 1010, canonical_fds: [],
+      bridge_binding: { script: path.join(donorRoot, 'scripts/tools/rh_mission.py'), operation: 'host-bridge-worker',
+        parent_pid: hMainPid, mission_id: bound.mission_id, workspace_root: bound.workspace_root, runtime_dir: runtime, project_id: 'bsd' } },
+    { pid: hMainPid + 2, ppid: hMainPid, uid: 999, exe: uNativeExe, cwd: runtime,
+      start_ticks: 1020, start_unix_ms: Date.parse('2026-12-02T14:35:00.000Z'),
+      permission_profile_id: missionPermissionProfileId(bound.mission_id, bound.release_sha), workspace_root: ex.workspaceRoot,
+      canonical_fds: [{ fd: 3, path: heldRollout, device: heldRolloutStat.dev, inode: heldRolloutStat.ino, bytes: heldRolloutStat.size }] },
+  ]
+  const hScope = await makeCommandScopeFixture({
+    ...live, inv: '88888888888888888888888888888888', mainPid: hMainPid, processes: hProcesses, beforeAt: hBeforeAt, afterAt: hAfterAt,
+  })
+  const heldRequest = {
+    schema_version: 'workstation_control.rh_stopped_participant_recovery_request.v1', ...bound,
+    runtime_dir: runtime, operation_id: randomUUID(), participant_index_sha256: heldInit.participantIndexSha256,
+    anchor_execution_id: ex.executionId,
+    original_pause: { operation_id: pauseId, revision: pause.state.revision, state_sha256: pause.stateSha256, operation_sha256: pause.operationSha256 },
+    held_restart: {
+      hold_release_sha: bound.release_sha,
+      status: await seal(root, 'h-status.json', {
+        result: {
+          binding: bound, state: { pauses: pause.state.pauses, revision: pause.state.revision },
+          host: { recovery: { status: 'ready' }, retained_readers: [],
+            participants: { restriction_active: true, pending_direction_operations: [], executions: [{ executionId: ex.executionId }] } },
+        },
+      }),
+      processes_before: await seal(root, 'h-before.json', hScope.before),
+      processes_after: await seal(root, 'h-after.json', hScope.after),
+      service_scope: await seal(root, 'h-scope.json', hScope.scope),
+    },
+    input_reconciliations: [], collection_reconciliations: [],
+  }
+
+  const inspected = await inspectStoppedParticipantRecovery(heldRequest)
+  assert.equal(inspected.status, 'ready')
+  const applied = await applyStoppedParticipantRecovery(heldRequest)
+  assert.equal(applied.status, 'completed')
+  assert.deepEqual(await readStoppedParticipantRecovery(heldRequest), applied)
+  assert.deepEqual(await applyStoppedParticipantRecovery(heldRequest), applied)
+
+  const retained = (await store.readStoppedRecoveryState()).state.executions[ex.executionId]!
+  assert.equal(Object.values(retained.closedNativeCustodies).filter(c => c.lostSession).length, 3)
+  const results = new ParticipantResultCustody(path.join(runtime, 'participant-results'))
+  const operations = new ParticipantOperationCustody(path.join(runtime, 'participant-operations'), results)
+  await validateParticipantRecoveryReferences(retained, operations, results)
+
+  // Verify every calculation basis in the archived held_restart work evidence.
+  const heldRef = retained.closedNativeCustodyRecovery![custody4]!.recovery
+  const crash1Ref = retained.closedNativeCustodyRecovery![custody1]!.recovery
+  const crash2Ref = retained.closedNativeCustodyRecovery![custody2]!.recovery
+  const unloadedRef = retained.closedNativeCustodyRecovery![custody3]!.recovery
+  const heldEvidence = await results.readComplete(heldRef.evidence.handle, binding(retained), heldRef.evidence.payloadSha256)
+  const work = asObject(asObject((heldEvidence.originals as JsonObject[])[0]!).work)
+  assert.equal(work.calculation_inventory_mode, 'direct_stopped_records')
+  assert.deepEqual(work.prior, unloadedRef)
+  const byId = new Map((work.calculations as JsonObject[]).map(f => [String(f.calculation_id), f]))
+  assert.equal(byId.size, 6)
+  assert.equal(byId.get('calc-stopped')?.basis, 'prior_settled_calculation')
+  assert.equal(byId.get('calc-stopped')?.prior_state, 'stopped')
+  assert.equal(byId.get('calc-hist')?.basis, 'prior_settled_calculation')
+  assert.equal(byId.get('calc-hist')?.prior_state, 'historical_terminal')
+  assert.equal(byId.get('calc-retired')?.basis, 'verified_material_retirement')
+  assert.equal(byId.get('calc-retired')?.prior_state, 'historical_terminal')
+  assert.equal(byId.get('calc-closed-failed')?.basis, 'prior_closed_failed_without_receipt')
+  assert.equal(byId.get('calc-closed-failed')?.custody_id, custody0)
+  assert.equal(byId.get('calc-earlier-lost')?.basis, 'original_lost_session')
+  assert.equal(asObject(asObject(asObject(byId.get('calc-earlier-lost')!.result).settlement).workload).operationId, crash1Ref.operationId)
+  assert.equal(byId.get('calc-unverified-not-launched')?.basis, 'original_lost_session')
+  assert.equal(asObject(asObject(asObject(byId.get('calc-unverified-not-launched')!.result).settlement).workload).operationId, crash2Ref.operationId)
+  assert.equal(asObject(asObject(asObject(byId.get('calc-unverified-not-launched')!.result).settlement).workload).outcome, 'not_launched_before_crash')
+
+  // Negative replay checks on direct_stopped_records validation.
+  const expectReplayReject = async (mutateWork: (w: JsonObject) => void, pattern: RegExp) => {
+    const mutated = structuredClone(heldEvidence)
+    mutateWork(asObject(asObject((mutated.originals as JsonObject[])[0]!).work))
+    const newBytes = Buffer.byteLength(JSON.stringify(mutated))
+    const patchedRef = { ...heldRef, evidence: { ...heldRef.evidence, totalBytes: newBytes } }
+    const patchedRetained: ParticipantExecutionRecord = {
+      ...retained,
+      closedNativeCustodyRecovery: { ...retained.closedNativeCustodyRecovery, [custody4]: { kind: 'external_containment_reconciled', recovery: patchedRef } },
+    }
+    const origOp = await operations.read(heldRef.operationId, binding(retained))
+    const fakeOps = Object.assign(Object.create(Object.getPrototypeOf(operations)), operations, {
+      async read(id: string, caller: ParticipantBinding) {
+        if (id === heldRef.operationId) return { ...origOp, response: { ...asObject(origOp.response), recovery: patchedRef } }
+        return operations.read(id, caller)
+      },
+    }) as ParticipantOperationCustody
+    const fakeResults = Object.assign(Object.create(Object.getPrototypeOf(results)), results, {
+      async readComplete(handle: string, caller: ParticipantBinding, digest: string) {
+        if (handle === heldRef.evidence.handle) return mutated
+        return results.readComplete(handle, caller, digest)
+      },
+    }) as ParticipantResultCustody
+    await assert.rejects(validateParticipantRecoveryReferences(patchedRetained, fakeOps, fakeResults), pattern)
+  }
+  await expectReplayReject(w => { delete w.calculation_inventory_mode }, /calculation_inventory_changed/)
+  await expectReplayReject(w => { const c = w.calculations as JsonObject[]; c.push(structuredClone(c[0]!)) }, /calculation_inventory_changed/)
+  await expectReplayReject(w => {
+    const f = (w.calculations as JsonObject[]).find(x => x.calculation_id === 'calc-stopped')!
+    f.prior_state = 'pending'
+  }, /calculation_material_changed/)
+  await expectReplayReject(w => {
+    const f = (w.calculations as JsonObject[]).find(x => x.calculation_id === 'calc-retired')!
+    f.prior_disposition = 'completed'
+  }, /calculation_material_changed/)
+  await expectReplayReject(w => {
+    const f = (w.calculations as JsonObject[]).find(x => x.calculation_id === 'calc-closed-failed')!
+    f.custody_id = custody1 // points to a lostSession custody, not a non-lost custody
+  }, /calculation_material_changed/)
+  await expectReplayReject(w => {
+    const f = (w.calculations as JsonObject[]).find(x => x.calculation_id === 'calc-earlier-lost')!
+    asObject(asObject(asObject(f.result).settlement).workload).operationId = crash2Ref.operationId
+  }, /calculation_material_changed/)
 })

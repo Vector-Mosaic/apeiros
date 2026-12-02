@@ -138,4 +138,33 @@ test('matchLostCalculationProof verifies failed_without_receipt_before_crash and
     { missionId: 'bsd', checks: [{ ...unlaunchedCheck, receipt_absent: false }] }), /registration_changed/)
   assert.throws(() => matchLostCalculationProof({ ...unlaunchedRecord, target }, receiptRef,
     { missionId: 'bsd', checks: [unlaunchedCheck] }), /registration_changed/)
+
+  // Pre-crash not_launched and failed_without_receipt accept admission.state === 'unverified',
+  // reject invalid admission states, while unbound crash outcomes still require 'supported'.
+  const unverifiedAdmission = { ...f.registration.admission, state: 'unverified' as const,
+    evidence: { reason: 'actual_demonstration_original_unavailable' } }
+  const matchedUnverifiedUnlaunched = matchLostCalculationProof(
+    { ...unlaunchedRecord, admission: unverifiedAdmission }, receiptRef, { missionId: 'bsd', checks: [unlaunchedCheck] })
+  assert.deepEqual(matchedUnverifiedUnlaunched, matchedUnlaunched)
+  const matchedUnverifiedFailed = matchLostCalculationProof(
+    { ...failedRecord, admission: unverifiedAdmission }, receiptRef, { missionId: 'bsd', checks: [failedCheck] })
+  assert.deepEqual(matchedUnverifiedFailed, matchedFailed)
+
+  const bogusAdmission = { ...f.registration.admission, state: 'rejected' as unknown as 'supported' }
+  assert.throws(() => matchLostCalculationProof({ ...unlaunchedRecord, admission: bogusAdmission }, receiptRef,
+    { missionId: 'bsd', checks: [unlaunchedCheck] }), /registration_changed/)
+  assert.throws(() => matchLostCalculationProof({ ...failedRecord, admission: bogusAdmission }, receiptRef,
+    { missionId: 'bsd', checks: [failedCheck] }), /registration_changed/)
+
+  // Unbound completed_by_receipt and interrupted_with_partial_files still reject 'unverified'.
+  assert.throws(() => matchLostCalculationProof({ ...f.registration, admission: unverifiedAdmission }, receiptRef,
+    { missionId: 'bsd', checks: [f.check] }), /registration_changed/)
+  const interruptedCheck: JsonObject = {
+    ...f.check, outcome: 'interrupted_with_partial_files',
+    progress: { path: '/workspace/progress', bytes: 20, sha256: '6'.repeat(64) },
+    progress_sha256: '6'.repeat(64), completed_units: 3, total_units: 12,
+  }
+  delete interruptedCheck.receipt_sha256; delete interruptedCheck.receipt; delete interruptedCheck.receipt_exit_code
+  assert.throws(() => matchLostCalculationProof({ ...f.registration, admission: unverifiedAdmission }, receiptRef,
+    { missionId: 'bsd', checks: [interruptedCheck] }), /registration_changed/)
 })

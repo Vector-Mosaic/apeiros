@@ -1469,4 +1469,51 @@ test('stoppedByServiceExit settles pre-crash failed_without_receipt and not_laun
   const badDigest = await f.store.stop(caller.executionId, failedRecord.plan.calculationId, 'post-crash-pause', lostClosed)
   assert.equal(badDigest.state, 'pending')
   assert.equal(badDigest.reason, 'physical_closure_registration_changed')
+
+  // 3) Pre-crash not_launched calculation with admission.state === 'unverified' settles cleanly.
+  const unverifiedToken = randomUUID()
+  const unverifiedPlan: CalculationPlan = {
+    ...f.plan, calculationId: 'calculation-unverified-unlaunched', runToken: unverifiedToken,
+    command: 'node calculation.cjs ' + unverifiedToken,
+    progress: { reference: path.join(f.workspace, 'unverified.progress'), identity: unverifiedToken },
+    stateReceiptPath: path.join(f.workspace, 'unverified.receipt.json'),
+  }
+  const origSupport = f.owners.readPlanSupport
+  f.owners.readPlanSupport = async (_c, plan) => ({
+    state: 'unverified', planDigest: calculationPlanDigest(plan),
+    evidence: { reason: 'actual_demonstration_original_unavailable' },
+  })
+  f.owners.findOriginal = async () => ({ fresh: true, complete: true, matches: [],
+    heldInterval: { custodyId: failedReg.launchScope.custodyId, afterCommandSequence: 0, throughCommandSequence: 0 } })
+  await f.store.register('reg-pre-unverified', caller, unverifiedPlan)
+  const unverifiedPreObs = await f.store.stop(caller.executionId, unverifiedPlan.calculationId, 'pre-crash-pause')
+  assert.equal(unverifiedPreObs.state, 'not_launched')
+  const unverifiedRecord = (await f.store.read(caller.executionId, unverifiedPlan.calculationId))!
+  assert.equal(unverifiedRecord.admission.state, 'unverified')
+  const unverifiedRegSha = sha(await fs.promises.readFile(regPath(unverifiedPlan.calculationId)))
+  f.owners.readPlanSupport = origSupport
+  f.owners.findOriginal = origFind
+
+  checks.push({
+    calculation_id: unverifiedRecord.plan.calculationId, execution_id: caller.executionId, participant_id: caller.participantId,
+    native_thread_id: caller.nativeThreadId, workspace_root: f.workspace,
+    registration_operation_id: unverifiedRecord.registrationOperationId, registered_at: unverifiedRecord.createdAt,
+    source_identity: unverifiedRecord.plan.source.identity, source_reference: unverifiedRecord.plan.source.reference,
+    receipt_path: unverifiedRecord.plan.stateReceiptPath, plan_sha256: unverifiedRecord.admission.planDigest,
+    launch_scope: unverifiedRecord.launchScope, registration_sha256: unverifiedRegSha, registration: { sha256: unverifiedRegSha },
+    original_managed_terminal: null, original_native_target: null,
+    original_native_observation: unverifiedRecord.observation as unknown as JsonObject,
+    outcome: 'not_launched_before_crash', receipt_absent: true, receipt_sha256: null,
+  })
+  const settledUnverified = await f.store.stop(caller.executionId, unverifiedRecord.plan.calculationId, 'post-crash-pause', lostClosed)
+  assert.equal(settledUnverified.state, 'physically_closed')
+  assert.equal(settledUnverified.disposition, 'unresolved')
+  assert.equal(settledUnverified.target, null)
+  assert.equal(settledUnverified.nativeOutcome, null)
+  const inspectedUnverified = await ParticipantCalculations.inspectLostServiceCalculation({
+    directory: f.options.directory, missionId: 'rh', executionId: caller.executionId, participantId: caller.participantId,
+    workspaceRoot: f.workspace, calculationId: unverifiedRecord.plan.calculationId,
+    readLostCalculationProof: f.owners.readLostCalculationProof!,
+  })
+  assert.deepEqual(inspectedUnverified, settledUnverified)
 })
