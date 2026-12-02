@@ -93,8 +93,8 @@ test('preserves an unbound calculation as originally pending while documenting e
   assert.throws(f.run,/extra_calculation_check/)
 })
 
-test('power-loss recovery accepts running/completed failure phases, complete goals, already-settled reports, and pre-crash failed/unlaunched checks',()=>{
-  for (const phase of ['running', 'completed', 'suspending']) {
+test('power-loss recovery accepts running/completed/suspended failure phases, complete goals, already-settled reports, and pre-crash failed/unlaunched checks',()=>{
+  for (const phase of ['running', 'completed', 'suspending', 'suspended']) {
     const f = fixture()
     f.execution.failure!.phase = phase as never
     f.native.goalStatus = phase === 'completed' ? 'complete' : 'paused'

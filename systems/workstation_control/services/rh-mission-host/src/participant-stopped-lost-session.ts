@@ -132,7 +132,7 @@ export function lostSessionFamily(execution: ParticipantExecutionRecord, physica
   check(execution.phase === 'suspending' && !execution.pendingStoppedRecovery && !execution.closedNativeCustodies[oldRoot]
     && originalHelpers && Object.values(execution.nativeCodeModeCollections).every(isCollectionSettled)
     && failure.execution_id === execution.executionId && failure.site === 'recover_native_participant' && failure.outcome === 'unresolved'
-    && failure.error_class === 'Error' && ['suspending', 'running', 'completed'].includes(String(failure.phase)) && last.state === 'retained_execution'
+    && failure.error_class === 'Error' && ['suspending', 'suspended', 'running', 'completed'].includes(String(failure.phase)) && last.state === 'retained_execution'
     && activePauseIds.includes(text(last.pause_operation_id)) && native.threadId === root && native.mode === execution.request.mode
     && (native.mode === 'goal' ? ['paused', 'usageLimited', 'complete'].includes(String(native.goalStatus))
       : native.mode === 'turn' && native.goalStatus === null), 'original_binding_changed')

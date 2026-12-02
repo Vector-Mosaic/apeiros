@@ -629,6 +629,7 @@ export class ParticipantMissionHost {
     boundaryClosed: boolean; originalCustodyParked: boolean;
   }>()
   private readonly nativeChanged = new Set<string>()
+  private readonly suspendRecheckBackoff = new Map<string, { dueAt: number; delayMs: number; key: string }>()
   private readonly deferredRunningReports = new Set<string>()
   private readonly checkingHelperNotices = new Set<string>()
   /** Pending retirement survives an ordinary poll without a native notification.
@@ -2935,8 +2936,12 @@ export class ParticipantMissionHost {
       // The pause still settles every independent owner. A verified terminal
       // family has no cognitive work to suspend or later resume.
       site = 'confirm_parked_completion'
-      if (settled && completedBeforePark && await this.recordNativeCompletion(this.lookupExecution(execution.executionId)!, parked.participant)) return outcome
+      if (settled && completedBeforePark && await this.recordNativeCompletion(this.lookupExecution(execution.executionId)!, parked.participant)) {
+        this.suspendRecheckBackoff.delete(execution.executionId)
+        return outcome
+      }
       const phase = settled ? 'suspended' : 'suspending'
+      if (settled || inferenceHeld) this.suspendRecheckBackoff.delete(execution.executionId)
       await this.updateExecution(execution.executionId, { phase, lastNativeState: outcome })
       site = 'report_suspended'
       if (settled || inferenceHeld) await this.reportExecution(execution, 'suspended')
@@ -3282,6 +3287,7 @@ export class ParticipantMissionHost {
       if (this.boundaries.get(id) === boundary) {
         this.boundaries.delete(id)
         this.boundAssignmentInstructions.delete(id)
+        this.suspendRecheckBackoff.delete(id)
       }
     })().finally(() => { if (this.completedReleases.get(id) === release) this.completedReleases.delete(id) })
     this.completedReleases.set(id, release)
@@ -3306,6 +3312,7 @@ export class ParticipantMissionHost {
       return
     }
     if (disposition === 'stop') {
+      this.suspendRecheckBackoff.delete(execution.executionId)
       if (!boundary || execution.nativeThreadId === null) return
       await this.updateExecution(execution.executionId, { phase: 'retiring' })
       await boundary.holdManagedParticipant(execution.nativeThreadId)
@@ -3335,14 +3342,39 @@ export class ParticipantMissionHost {
         const reason = this.automaticParkReason(execution)
         // The original workload persists its receipt. A release reads that command,
         // and an independent stronger pause always takes the full physical stop.
-        if (this.heldForQuota(execution) && reason === 'usage_limited') return
+        if (this.heldForQuota(execution) && reason === 'usage_limited') {
+          this.suspendRecheckBackoff.delete(execution.executionId)
+          return
+        }
         const pauseId = await this.executionStopIdentity(execution)
         const deliberateStop = reason === 'operator_stop' && (this.stopping || this.closing
           || disposition === 'suspend' || this.requireControl().isPlannedPause(pauseId))
+        const recheckKey = JSON.stringify([execution.nativeCustodyId, reason, pauseId, deliberateStop, disposition])
+        const priorBackoff = this.suspendRecheckBackoff.get(execution.executionId)
+        const nativeChanged = this.nativeChanged.delete(execution.executionId)
+        if (execution.phase === 'suspending' && !nativeChanged && priorBackoff && priorBackoff.key === recheckKey
+            && Date.now() < priorBackoff.dueAt) {
+          return
+        }
         await this.parkExecution(execution, boundary, reason, pauseId, true, deliberateStop)
+        const after = this.lookupExecution(execution.executionId)
+        if (after?.phase === 'suspending' && !(this.heldForQuota(after) && reason === 'usage_limited')
+            && !this.nativeChanged.has(execution.executionId)) {
+          const base = Math.max(this.config.pollIntervalMs, 1)
+          const cap = Math.min(Math.max(base * 30, base), 60_000)
+          const nextDelay = priorBackoff && priorBackoff.key === recheckKey && !nativeChanged
+            ? Math.min(priorBackoff.delayMs * 2, cap)
+            : base
+          this.suspendRecheckBackoff.set(execution.executionId, {
+            dueAt: Date.now() + nextDelay, delayMs: nextDelay, key: recheckKey,
+          })
+        } else {
+          this.suspendRecheckBackoff.delete(execution.executionId)
+        }
       }
       return
     }
+    this.suspendRecheckBackoff.delete(execution.executionId)
     if (this.directionBlocks(execution) || this.calculationRegistrationHolds.has(execution.executionId)) return
     const recheckActive = hasPartialActiveRead(execution)
     // A bounded successor can take its first turn during preparation. Once it
@@ -3555,6 +3587,7 @@ export class ParticipantMissionHost {
       if (this.boundaries.get(id) === boundary) {
         this.boundaries.delete(id)
         this.boundAssignmentInstructions.delete(id)
+        this.suspendRecheckBackoff.delete(id)
       }
     }))
     await this.bridge.close?.()

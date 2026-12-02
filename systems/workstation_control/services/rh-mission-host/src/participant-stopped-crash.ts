@@ -47,7 +47,7 @@ function retainedGap(evidence: JsonObject) {
     const release = /^\/opt\/vector-mosaic\/(?:rh-mission|bsd-live-staging)\/releases\/([a-f0-9]{40})$/.exec(text(gap.release_working_directory))
     requireCrash(release && snapshot.phase === 'after' && snapshot.hierarchy === null && owner.Id === UNIT
       && (owner.InvocationID === '' || owner.InvocationID === evidence.original_invocation)
-      && owner.ActiveState === 'failed' && owner.MainPID === '0' && owner.Delegate === 'no'
+      && (owner.ActiveState === 'failed' || owner.ActiveState === 'inactive') && owner.MainPID === '0' && owner.Delegate === 'no'
       && snapshot.cgroup_path === '/system.slice/' + UNIT && (owner.ControlGroup === '' || owner.ControlGroup === snapshot.cgroup_path)
       && snapshot.boot_id === maintenance.boot_id && snapshot.machine_id === maintenance.machine_id
       && owner.User === obj(maintenance.unit).User && snapshot.principal_uid === maintenance.principal_uid)
@@ -141,24 +141,39 @@ export function verifyStoppedCrashScope(evidence: JsonObject): JsonObject {
   }
   requireCrash(evidence.original_release_sha === undefined && evidence.original_events === undefined)
   const gap = retainedGap(evidence), events = records(evidence.manager_events)
-  const expected = [MAIN_EXIT, FAILED, STARTING, STARTED, STOPPING, MAIN_EXIT, FAILED, STOPPED]
+  const abortExpected = [MAIN_EXIT, FAILED, STARTING, STARTED, STOPPING, MAIN_EXIT, FAILED, STOPPED]
+  const forcedStopExpected = [MAIN_EXIT, FAILED, STOPPED, STARTING, STARTED, STOPPING, MAIN_EXIT, FAILED, STOPPED]
+  const forcedStop = events.length === forcedStopExpected.length
+  const expected = forcedStop ? forcedStopExpected : abortExpected
+  const originalCount = forcedStop ? 3 : 2
   requireCrash(events.length === expected.length)
   let previous = 0
   for (let i = 0; i < events.length; i++) {
     const event = events[i]!, stamp = uint(event.__MONOTONIC_TIMESTAMP)
-    requireCrash(stamp >= previous && event.MESSAGE_ID === expected[i] && event.INVOCATION_ID === (i < 2 ? original : maintenance)
+    requireCrash(stamp >= previous && event.MESSAGE_ID === expected[i] && event.INVOCATION_ID === (i < originalCount ? original : maintenance)
       && event._PID === '1' && event.UNIT === UNIT && event._MACHINE_ID === machine && event._BOOT_ID === boot)
     uint(event.__REALTIME_TIMESTAMP)
     previous = stamp
   }
-  const [crash, failed, starting, started, stopping, exited, final, stopped] = events as [JsonObject,JsonObject,JsonObject,JsonObject,JsonObject,JsonObject,JsonObject,JsonObject]
-  requireCrash(crash.COMMAND === 'ExecStart' && crash.EXIT_CODE === 'dumped' && crash.EXIT_STATUS === '6' && failed.UNIT_RESULT === 'core-dump'
-    && starting.JOB_TYPE === 'start' && started.JOB_TYPE === 'start' && started.JOB_RESULT === 'done'
+  let origEnd: JsonObject
+  if (forcedStop) {
+    const [crash, failed, origStopped] = events as [JsonObject, JsonObject, JsonObject]
+    requireCrash(gap.monotonic !== undefined
+      && crash.COMMAND === 'ExecStart' && crash.EXIT_CODE === 'killed' && crash.EXIT_STATUS === '9'
+      && failed.UNIT_RESULT === 'signal' && origStopped.JOB_TYPE === 'stop' && origStopped.JOB_RESULT === 'done')
+    origEnd = origStopped
+  } else {
+    const [crash, failed] = events as [JsonObject, JsonObject]
+    requireCrash(crash.COMMAND === 'ExecStart' && crash.EXIT_CODE === 'dumped' && crash.EXIT_STATUS === '6' && failed.UNIT_RESULT === 'core-dump')
+    origEnd = failed
+  }
+  const [starting, started, stopping, exited, final, stopped] = events.slice(originalCount) as [JsonObject,JsonObject,JsonObject,JsonObject,JsonObject,JsonObject]
+  requireCrash(starting.JOB_TYPE === 'start' && started.JOB_TYPE === 'start' && started.JOB_RESULT === 'done'
     && stopping.JOB_TYPE === 'stop' && stopped.JOB_TYPE === 'stop' && stopped.JOB_RESULT === 'done'
     && exited.COMMAND === 'ExecStart' && exited.EXIT_CODE === 'killed' && exited.EXIT_STATUS === '9' && final.UNIT_RESULT === 'signal')
-  requireCrash(uint(failed.__REALTIME_TIMESTAMP) / 1000 < gap.first && gap.last < uint(starting.__REALTIME_TIMESTAMP) / 1000
-    && (gap.monotonic === undefined || (uint(failed.__MONOTONIC_TIMESTAMP) < gap.monotonic && gap.monotonic < uint(starting.__MONOTONIC_TIMESTAMP)))
-    && uint(failed.__MONOTONIC_TIMESTAMP) < uint(unit.ExecMainStartTimestampMonotonic)
+  requireCrash(uint(origEnd.__REALTIME_TIMESTAMP) / 1000 < gap.first && gap.last < uint(starting.__REALTIME_TIMESTAMP) / 1000
+    && (gap.monotonic === undefined || (uint(origEnd.__MONOTONIC_TIMESTAMP) < gap.monotonic && gap.monotonic < uint(starting.__MONOTONIC_TIMESTAMP)))
+    && uint(origEnd.__MONOTONIC_TIMESTAMP) < uint(unit.ExecMainStartTimestampMonotonic)
     && (gap.monotonic === undefined || gap.monotonic < uint(unit.ExecMainStartTimestampMonotonic))
     && uint(unit.ExecMainStartTimestampMonotonic) <= uint(started.__MONOTONIC_TIMESTAMP)
     && uint(stopping.__MONOTONIC_TIMESTAMP) <= uint(before.monotonic_usec)
@@ -174,7 +189,7 @@ export function verifyStoppedCrashScope(evidence: JsonObject): JsonObject {
   // The manager still owns the same MainPID at the frozen census. Bound the
   // birth by the actual previous closure and by the successful startup.
   const firstTick = uint(main.start_ticks)
-  const lowerTick = Math.floor((gap.monotonic ?? uint(failed.__MONOTONIC_TIMESTAMP)) * ticks / 1_000_000)
+  const lowerTick = Math.floor((gap.monotonic ?? uint(origEnd.__MONOTONIC_TIMESTAMP)) * ticks / 1_000_000)
   const upperTick = Math.floor(uint(started.__MONOTONIC_TIMESTAMP) * ticks / 1_000_000)
   requireCrash(firstTick >= lowerTick && firstTick <= upperTick && members.every(member => uint(member.start_ticks) >= firstTick))
   // This capture's /proc PID/start pairs and kernel populated bit are collected
