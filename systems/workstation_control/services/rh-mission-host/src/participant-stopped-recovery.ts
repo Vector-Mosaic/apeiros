@@ -914,7 +914,7 @@ async function crashEffects(context: Context, baselines: ParticipantExecutionRec
       || (!crash.pending_directions && (await owned.directions.readStoppedPendingIds()).length)) {
     throw new Error('stopped_recovery_crash_direction_or_material_unsettled')
   }
-  const activePauseIds = pauses.filter(p => p.reason === 'quota' || p.operation_id === request.original_pause.operation_id).map(p => p.operation_id)
+  const activePauseIds = pauses.filter(p => p.reason === 'quota' || p.reason === 'maintenance' || p.operation_id === request.original_pause.operation_id).map(p => p.operation_id)
   const directionNoncommits = crash.pending_directions
     ? await checkCrashPendingDirections({
         missionId: request.mission_id, release: request.release_sha,
