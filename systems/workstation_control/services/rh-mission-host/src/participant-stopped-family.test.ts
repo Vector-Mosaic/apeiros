@@ -755,3 +755,114 @@ test('a parked researcher keeps its waiting turn and original commands across a 
   f.native.control.familyActiveOwnerOperations = 1
   assert.throws(()=>run(['first','second']),/family_work_unresolved/)
 })
+
+test('stoppedPendingOutputFamily and inspectMaintenanceFamily compose a root pending cell with a contained helper command on a cleanly completed helper', async t => {
+  const f = await fixture(t, true)
+  const child = f.native.internalHelpers[0]!
+  const rootCell = { turnId: 'root-quota-turn', callId: 'call-86', cellId: '86' }
+  const rootOutput = { nativeThreadId: 'root', custodyId: 'root-session', cells: [rootCell] }
+  f.execution.role = f.row.role = 'researcher'
+  f.execution.phase = f.row.phase = 'suspending'
+  f.execution.nativeCodeModeCollections['col-86'] = {
+    ...rootCell, custodyId: 'root-session', ordinal: 4, pendingOperationId: null,
+    lastRetainedOperationId: 'poll-86', collected: false,
+  }
+  Object.assign(f.native, {
+    lifecycle: 'parking', goalStatus: 'usageLimited', activeTurnId: null,
+    threadStatus: { type: 'systemError' }, latestTurn: { id: 'root-quota-turn', status: 'failed', quotaFailure: true },
+  })
+  Object.assign(f.native.control, {
+    unresolvedCodeModeExecutions: [rootCell], familyWaitingInference: 0, waitingInference: 0, blockedTools: 1,
+  })
+  const opaque = { itemId: 'exec-2efef24a', turnId: 'helper-done-turn', processId: '62613', status: 'failed', exitCode: 137, descendantStatus: 'unestablished' }
+  Object.assign(child, {
+    lifecycle: 'parking', activeTurnId: null,
+    threadStatus: { type: 'idle' }, latestTurn: { id: 'helper-done-turn', status: 'completed' },
+    commands: [command, opaque],
+  })
+  Object.assign(child.control, {
+    commandSequence: 2, familyWaitingInference: 0, waitingInference: 0, blockedTools: 0,
+  })
+  const terminal = {
+    type: 'CommandExecution', id: opaque.itemId, source: 'unified_exec_startup', process_id: opaque.processId,
+    status: 'failed', exit_code: -1, cwd: f.execution.workspaceRoot, duration: { secs: 1, nanos: 250 },
+    command: ['/bin/sh', '-c', 'curl blocked'], aggregated_output: 'network denied',
+  }
+  const event = {
+    type: 'event_msg', payload: {
+      type: 'item_completed', thread_id: 'helper', turn_id: opaque.turnId,
+      started_at_ms: Date.parse(observedAt) - 2000, completed_at_ms: Date.parse(observedAt) - 1000, item: terminal,
+    },
+  }
+  const helperFile = f.files[1]!, line = JSON.stringify(event) + '\n'
+  await fs.writeFile(helperFile.path, line)
+  helperFile.bytes = Buffer.byteLength(line)
+  Object.assign(f.before.processes[0]!, {
+    native_runtime: {
+      version: '0.169.0',
+      sha256: '8e597746918f3d6c1964e3533a48464a6100f1dcac0dcfc3a33e975d9d87660b',
+      approval_policy: 'never',
+      environment: 'local',
+    },
+  })
+  const target = {
+    execution_id: 'execution', native_thread_id: 'helper', custody_id: 'helper-session',
+    turn_id: opaque.turnId, item_id: opaque.itemId, process_id: opaque.processId,
+    canonical_item: { path: helperFile.path, start_byte: 0, end_byte: helperFile.bytes, sha256: createHash('sha256').update(line).digest('hex') },
+  }
+  const last = {
+    state: 'retained_execution', pause_operation_id: 'quota-pause', participant: f.native,
+    calculations: {
+      status: 'pending', command_coverage: f.native.commandCoverage,
+      calculations: [{ calculation_id: 'settled-calc', state: 'stopped' }],
+      unregistered_pending_commands: [{ nativeThreadId: 'helper', ...opaque }],
+      unresolved_native_helpers: [],
+    },
+    nativeOutputs: {
+      status: 'pending', execution_id: 'execution',
+      pending: [{ collection_key: 'col-86', operation_id: 'poll-86', reason: 'native_cell_continues_after_retained_output' }],
+    },
+  }
+  f.execution.lastNativeState = last
+  f.row.lastNativeState = last
+  f.row.pending_native_output_collections = ['col-86']
+  f.row.native_helpers = [{ nativeThreadId: 'helper', nativeCustodyId: 'helper-session', pending_native_output_collections: [] }]
+
+  const original = await readContainedHelperCommandOriginal(target, f.execution, f.before)
+  const preflight = inspectMaintenanceFamily(f.execution, f.row, f.before, 'quota-pause', 'operator-stop', [], [], undefined, observedAt, undefined, false, [rootOutput], { target, original })
+  assert.equal(Object.hasOwn(preflight.root, 'closedAt'), false)
+  assert.deepEqual(preflight.helpers[0]!.commands, [command, { ...opaque, descendantStatus: 'settled', canonicalStartupFailureSha256: target.canonical_item.sha256 }])
+  assert.deepEqual(preflight.proof.pending_output_members, [rootOutput])
+
+  const physical = { basis: 'verified_service_cgroup_closure', observed_at: stoppedAt, evidence_sha256: '4'.repeat(64) }
+  const close = (withContained: { target: typeof target; original: JsonObject } | null = { target, original }) =>
+    stoppedPendingOutputFamily(f.execution, f.row, f.before, f.after, 'quota-pause', physical, 'operator-stop', [rootOutput], [], undefined, [], undefined, false, withContained ?? undefined)
+  const closed = close()
+  assert.equal(closed.closed.closedAt, stoppedAt)
+  assert.deepEqual(closed.helpers[0]!.commands, [command, { ...opaque, descendantStatus: 'settled', canonicalStartupFailureSha256: target.canonical_item.sha256 }])
+  assert.deepEqual(closed.proof.pending_output_members, [rootOutput])
+  assert.deepEqual(closed.proof.original_command, opaque)
+
+  // Repeated stop: persisted state updated pause_operation_id to operator-stop while status row kept quota-pause.
+  f.row.lastNativeState = structuredClone(last)
+  last.pause_operation_id = 'operator-stop'
+  const repeated = close()
+  assert.equal(repeated.proof.original_family_pause, 'quota-pause')
+  assert.equal(repeated.proof.repeated_operator_stop, 'operator-stop')
+  last.pause_operation_id = 'quota-pause'
+  f.row.lastNativeState = last
+
+  // Negative cases fail closed.
+  assert.throws(() => close(null), /original_pause_incomplete/)
+  assert.throws(() => close({ target: { ...target, process_id: '99999' }, original }), /canonical_terminal_changed/)
+  child.threadStatus = { type: 'active' }
+  child.latestTurn = { id: 'helper-done-turn', status: 'inProgress' }
+  assert.throws(() => close(), /helper_command_owner_state_changed/)
+  child.threadStatus = { type: 'idle' }
+  child.latestTurn = { id: 'helper-done-turn', status: 'completed' }
+  child.control.blockedTools = 1
+  assert.throws(() => close(), /helper_command_owner_state_changed/)
+  child.control.blockedTools = 0
+  opaque.exitCode = 0
+  assert.throws(() => close(), /failed_command_status_changed/)
+})
