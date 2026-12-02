@@ -341,7 +341,7 @@ async function evidenceBytes(value: unknown): Promise<Buffer> {
   const file = await fs.promises.open(ref.path, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0))
   try {
     const before = await file.stat()
-    if (!before.isFile() || before.nlink !== 1 || before.size <= 0 || before.size > 32 * 1024 * 1024
+    if (!before.isFile() || before.nlink !== 1 || before.size <= 0 || before.size > 128 * 1024 * 1024
         || (process.platform !== 'win32' && (before.uid !== 0 || (before.mode & 0o022) !== 0))) throw new Error('stopped_recovery_evidence_file_invalid')
     const raw = await file.readFile(), after = await file.stat()
     if (before.dev !== after.dev || before.ino !== after.ino || before.size !== raw.length || after.size !== raw.length
@@ -874,7 +874,7 @@ async function readCrashGuardLocations(releaseRoot: string) {
     const handle = await fs.promises.open(filename, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
     try {
       const st = await handle.stat()
-      if (!st.isFile() || st.uid !== 0 || (st.mode & 0o022) !== 0 || st.size > 32 * 1024 * 1024) throw new Error('stopped_recovery_crash_source_unprotected')
+      if (!st.isFile() || st.uid !== 0 || (st.mode & 0o022) !== 0 || st.size > 128 * 1024 * 1024) throw new Error('stopped_recovery_crash_source_unprotected')
       modules.set(module,(await handle.readFile('utf8')).split('\n'))
     } finally { await handle.close() }
   }
