@@ -8,8 +8,9 @@ import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import type { ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
+import type { ManagedParticipantCommandOutcome, ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
 import type { JsonObject, ParticipantBinding } from './mission-bridge.js'
+import { ParticipantCalculations, calculationPlanDigest, type CalculationOwners, type CalculationPlan } from './participant-calculations.js'
 import { verifyClosedRetiredPreflight } from './participant-stopped-former.js'
 import { verifyStoppedCrashScope } from './participant-stopped-crash.js'
 import { writeCrashMaintenanceFixture } from './participant-stopped-crash-observations.fixture.js'
@@ -21,7 +22,8 @@ import { ParticipantOperationCustody, ParticipantResultCustody } from './partici
 import { ParticipantStateStore, participantRequestBindingMetadata, isCollectionSettled,
   type ParticipantExecutionRecord, type ParticipantCodeModeCollection } from './participant-state.js'
 import { applyStoppedParticipantRecovery, inspectStoppedParticipantRecovery, readStoppedParticipantRecovery, role1GoalCorrection,
-  validateParticipantRecoveryReferences, type StoppedParticipantRecoveryRequest, type RebootedParkedRecoveryRequest } from './participant-stopped-recovery.js'
+  validateParticipantRecoveryReferences, verifyMaintenanceFamilyBefore,
+  type MaintenanceObligations, type StoppedParticipantRecoveryRequest, type RebootedParkedRecoveryRequest } from './participant-stopped-recovery.js'
 
 const rootLane = { skip: process.platform !== 'linux' || process.geteuid?.() !== 0
   ? 'Stopped-recovery evidence is root sealed; this module runs in the staging root fixture lane.' : false }
@@ -1528,4 +1530,151 @@ test('stopped Host crash recovery preserves original dispatch and unknown cut th
   assert.equal(retained.closedNativeCustodies[ex.nativeCustodyId!]!.finalCommandSequence,null)
   assert.equal(retained.closedNativeCustodies[ex.nativeCustodyId!]!.lostSession?.evidenceSha256,physical.evidence_sha256)
   assert.equal((await readStoppedParticipantControl(controlDir,bound,pauseId)).stateSha256,pause.stateSha256)
+})
+
+test('verifyMaintenanceFamilyBefore validates a parked failed_without_receipt family with empty failed_calculations and rejects tampering', async t => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-parked-failed-preflight-'))
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true }))
+  const runtimeDir = path.join(root, 'runtime')
+  const missionId = 'mission.example.bsd.fixture1'
+  const observedAt = '2026-12-01T21:15:00.000Z'
+  const execId = randomUUID(), threadId = randomUUID(), custodyId = 'custody-' + randomUUID()
+  const ex = execution(root, execId, threadId, custodyId)
+  ex.phase = 'suspended'
+  ex.nativeHelpers = {}
+  await fs.promises.mkdir(ex.workspaceRoot, { recursive: true, mode: 0o755 })
+  const rollout = path.join(root, `rollout-2026-12-01T21-00-00-${threadId}.jsonl`)
+  await fs.promises.writeFile(rollout, JSON.stringify({ type: 'session_meta', payload: { id: threadId } }) + '\n', { mode: 0o644 })
+  const rolloutStat = await fs.promises.stat(rollout)
+
+  const runToken = randomUUID(), turnId = 'turn-' + randomUUID(), itemId = 'item-' + randomUUID(), procId = '51001'
+  const plan: CalculationPlan = {
+    calculationId: 'failed-without-receipt-one', runToken, purpose: 'Finite local verification',
+    command: 'node calc.cjs ' + runToken, cwd: ex.workspaceRoot,
+    source: { reference: path.join(ex.workspaceRoot, 'calc.cjs'), identity: 'src-1' },
+    parameters: { n: 1 }, inputs: [],
+    progress: { reference: path.join(ex.workspaceRoot, 'progress.log'), identity: runToken },
+    stop: { action: 'interrupt' },
+    qualification: {
+      sourceIdentity: 'src-1', evidence: [{ reference: 'fixture', identity: 'fixture' }],
+      stoppingMechanism: 'interrupt', resumptionMechanism: 'receipt', repeatedWorkBound: '1 batch', compatibility: 'same',
+    },
+    stateReceiptPath: path.join(ex.workspaceRoot, 'receipt.json'),
+    resume: { owner: 'researcher', instructions: 'resume', needed: [] },
+    quotaPolicy: 'finish_local',
+  }
+  const calcDir = path.join(runtimeDir, 'participant-calculations')
+  let launched = false
+  const owners: CalculationOwners = {
+    async authorizeRegistration() {},
+    async readPlanSupport(_c, actualPlan) {
+      return { state: 'supported', planDigest: calculationPlanDigest(actualPlan), evidence: { owner: 'fixture' } }
+    },
+    workspaceRoot: () => ex.workspaceRoot,
+    async captureLaunchScope() { return { custodyId, afterCommandSequence: 0 } },
+    async authorizeDelivery() {},
+    async publishDelivery(_a, _b, publish) { await publish() },
+    async findOriginal(actual) {
+      return {
+        fresh: true, complete: true,
+        matches: launched ? [{ target: { ...actual, turnId, itemId, processId: procId }, cwd: ex.workspaceRoot, command: plan.command, sourceCommandMatches: true }] : [],
+      }
+    },
+    async admissionHeld() { return true },
+    async publishRegistration(_a, _b, publish) { await publish() },
+    async control(_target, operation): Promise<ManagedParticipantCommandOutcome> {
+      return {
+        executionId: execId, custodyId, operationId: operation.operationId, state: 'completed', reason: null,
+        result: {
+          itemId, processId: procId, turnId, output: '', totalOutputBytes: 0, omittedOutputBytes: 0,
+          outputScope: 'retained_head_tail_snapshot', exited: true, exitCode: 1, controlApplied: false,
+          descendantStatus: 'settled', error: null, snapshotMode: 'current', sourceCommandMatches: true,
+        },
+      }
+    },
+  }
+  const calculations = new ParticipantCalculations({ directory: calcDir, missionId, owners })
+  const caller = binding(ex)
+  await calculations.register('reg-failed-one', caller, plan)
+  launched = true
+  const observed = await calculations.stop(execId, plan.calculationId, pauseId)
+  assert.equal(observed.state, 'pending')
+  const record = (await calculations.read(execId, plan.calculationId))!
+  assert.equal(record.observation?.state, 'pending')
+
+  const report = { calculation_id: plan.calculationId, ...record.observation!, state: 'failed_without_receipt' as const }
+  const native = {
+    executionId: execId, threadId, mode: 'goal', observedAt, freshness: 'fresh', lifecycle: 'suspended',
+    goalStatus: 'paused', activeTurnId: null, threadStatus: { type: 'idle' }, latestTurn: { id: turnId, status: 'completed' },
+    pendingOwnerOperations: 0, uncertainInputs: [], readErrors: [], commandCoverage: 'connection_lifetime',
+    commands: [{ itemId, turnId, processId: procId, status: 'failed', exitCode: 1, descendantStatus: 'settled' }],
+    internalHelpers: [],
+    control: {
+      executionId: execId, custodyId, held: true, helpersCoverage: 'current_family_incarnation', helperGeneration: 0,
+      helperMembers: [], familyAdmittedTools: 0, familyActiveInference: 0, familyWaitingInference: 0,
+      familyActiveOwnerOperations: 0, admittedTools: 0, blockedTools: 0, waitingInference: 0, activeInference: 0,
+      activeOwnerOperations: 0, admittedToolCalls: [], unresolvedCodeModeExecutions: [], commandSequence: 1,
+    },
+  }
+  ex.lastNativeState = {
+    state: 'parked', pause_operation_id: pauseId, participant: native,
+    calculations: {
+      observed_at: observedAt, command_coverage: 'connection_lifetime', status: 'ready',
+      calculations: [report], unregistered_pending_commands: [], unresolved_native_helpers: [],
+    },
+    nativeOutputs: { execution_id: execId, status: 'ready', receipts: [], pending: [] },
+  }
+  const row: JsonObject = {
+    ...ex, lastNativeState: structuredClone(ex.lastNativeState),
+    requestBindingMetadata: participantRequestBindingMetadata(ex.request),
+    pending_native_output_collections: [], native_helpers: [],
+  }
+  const before = {
+    observed_at: observedAt, unit: { MainPID: '100' },
+    processes: [{
+      pid: 201, ppid: 100, start_ticks: 777, workspace_root: ex.workspaceRoot,
+      canonical_fds: [{ fd: 9, path: rollout, device: rolloutStat.dev, inode: rolloutStat.ino, bytes: rolloutStat.size }],
+    }],
+  }
+  const obligations: MaintenanceObligations = {
+    mission_id: missionId, release_sha: release, workspace_root: path.join(root, 'science'), runtime_dir: runtimeDir,
+    original_pause: { operation_id: pauseId },
+    startup_refusals: [], failed_calculations: [], unavailable_calculations: [],
+  }
+
+  const verified = await verifyMaintenanceFamilyBefore(ex, row, before, pauseId, pauseId, obligations, undefined, observedAt)
+  assert.deepEqual(verified.open_native_threads, [threadId])
+
+  // A fresh read-only terminal poll UUID in row.lastNativeState still verifies cleanly.
+  const repolledRow = structuredClone(row)
+  const rowReport = ((asObject(asObject(repolledRow.lastNativeState).calculations).calculations) as JsonObject[])[0]!
+  asObject(rowReport.nativeOutcome).operationId = randomUUID()
+  const repolledVerified = await verifyMaintenanceFamilyBefore(ex, repolledRow, before, pauseId, pauseId, obligations, undefined, observedAt)
+  assert.deepEqual(repolledVerified.open_native_threads, [threadId])
+
+  // Listing an already-parked failed_without_receipt calculation in failed_calculations fails closed.
+  await assert.rejects(
+    verifyMaintenanceFamilyBefore(ex, row, before, pauseId, pauseId,
+      { ...obligations, failed_calculations: [{ execution_id: execId, calculation_id: plan.calculationId }] }, undefined, observedAt),
+    /original_calculation_obligation_changed/,
+  )
+
+  // Tampering record.observation.state on disk fails closed.
+  const recordPath = path.join(calcDir, participantDigest(execId), participantDigest(plan.calculationId) + '.json')
+  const originalRaw = await fs.promises.readFile(recordPath, 'utf8')
+  const tampered = JSON.parse(originalRaw)
+  tampered.observation.state = 'failed_without_receipt'
+  await fs.promises.writeFile(recordPath, JSON.stringify(tampered))
+  await assert.rejects(
+    verifyMaintenanceFamilyBefore(ex, row, before, pauseId, pauseId, obligations, undefined, observedAt),
+    /failed_calculation_unconfirmed/,
+  )
+  await fs.promises.writeFile(recordPath, originalRaw)
+
+  // A present receipt on disk fails closed.
+  await fs.promises.writeFile(plan.stateReceiptPath, '{}')
+  await assert.rejects(
+    verifyMaintenanceFamilyBefore(ex, row, before, pauseId, pauseId, obligations, undefined, observedAt),
+    /failed_calculation_unconfirmed/,
+  )
 })

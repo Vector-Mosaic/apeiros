@@ -8,8 +8,11 @@ import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { gunzipSync } from 'node:zlib'
+import type { ManagedParticipantCommandOutcome } from '../../../packages/codex-thread-core/dist/index.js'
 import { missionPermissionProfileId, RELEASE_CODEX_CLI_RELATIVE_PATH } from './config.js'
 import type { JsonObject, ParticipantBinding } from './mission-bridge.js'
+import { ParticipantCalculations, calculationPlanDigest, type CalculationOwners, type CalculationPlan } from './participant-calculations.js'
+import { participantDigest } from './participant-communications.js'
 import { ParticipantControl, readStoppedParticipantControl } from './participant-control.js'
 import { ParticipantDirectionCustody } from './participant-directions.js'
 import { normalizePendingOutputRevision } from './participant-maintenance-preflight.js'
@@ -621,6 +624,429 @@ test('combined pending Code Mode cell on root and contained helper command on co
     assert.equal(resolvedCollection.resolution?.kind, 'interrupted_by_service_closure')
 
     await validateParticipantRecoveryReferences(closedState, m.operations, m.results)
+  } finally {
+    try { await fs.writeFile(finishFile, ''); systemctl('stop', unit) }
+    finally { await fs.unlink(unitPath).catch(() => {}); systemctl('daemon-reload'); await control.close() }
+  }
+})
+
+test('suspended parked peer with failed_without_receipt passes live preflight, archives failed_registration, and replays cleanly on read', rootStagingLane, async t => {
+  const unit = 'vector-mosaic-rh-mission.service'
+  const systemctl = (...args: string[]) => execFileSync('/usr/bin/systemctl', args, { encoding: 'utf8', timeout: 20000 }).trim()
+  assert.equal(systemctl('show', unit, '-p', 'LoadState', '--value'), 'not-found')
+  const collector = fileURLToPath(new URL('../../../ops/rh_stopped_command_scope.py', import.meta.url))
+  const collectScope = (phase: string): JsonObject => JSON.parse(execFileSync('/usr/bin/python3', ['-I', '-B', collector, phase, '--unit', unit], { encoding: 'utf8' }))
+
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'rh-parked-failed-cutover-'))
+  t.after(() => fs.rm(root, { recursive: true, force: true }))
+  await fs.chmod(root, 0o755)
+  const runtimeDir = path.join(root, 'runtime')
+  const proofDir = path.join(root, 'proof')
+  const settingsDir = path.join(root, 'etc')
+  const observedAt = new Date().toISOString()
+  const m = await combinedMaterial(root, runtimeDir, observedAt)
+
+  const peerExecId = 'feedface-35de-427f-84a4-d79874af6850'
+  const peerParticipantId = 'participant-' + peerExecId
+  const peerThread = 'feedface-8a04-72e4-bb54-c253e1736a75'
+  const peerCustody = 'peer-custody-' + peerExecId
+  const peerWorkspace = path.join(root, 'workspaces', peerExecId)
+  await fs.mkdir(peerWorkspace, { recursive: true, mode: 0o755 })
+  const peerRollout = path.join(root, `rollout-2026-12-01T00-00-02-${peerThread}.jsonl`)
+  await fs.writeFile(peerRollout, JSON.stringify({ type: 'session_meta', payload: { id: peerThread } }) + '\n', { mode: 0o644 })
+
+  const runToken = randomUUID(), peerTurn = 'peer-turn-1', peerItem = 'peer-calc-item', peerProcId = '62999'
+  const calcPlan: CalculationPlan = {
+    calculationId: 'parked-failed-calc-1', runToken, purpose: 'Finite local calculation without receipt',
+    command: 'node calc.cjs ' + runToken, cwd: peerWorkspace,
+    source: { reference: path.join(peerWorkspace, 'calc.cjs'), identity: 'peer-src-1' },
+    parameters: { k: 7 }, inputs: [],
+    progress: { reference: path.join(peerWorkspace, 'progress.log'), identity: runToken },
+    stop: { action: 'interrupt' },
+    qualification: {
+      sourceIdentity: 'peer-src-1', evidence: [{ reference: 'fixture', identity: 'fixture' }],
+      stoppingMechanism: 'interrupt', resumptionMechanism: 'receipt', repeatedWorkBound: '1 batch', compatibility: 'same',
+    },
+    stateReceiptPath: path.join(peerWorkspace, 'receipt.json'),
+    resume: { owner: 'researcher', instructions: 'resume', needed: [] },
+    quotaPolicy: 'finish_local',
+  }
+  let peerLaunched = false
+  const calcOwners: CalculationOwners = {
+    async authorizeRegistration() {},
+    async readPlanSupport(_c, actualPlan) {
+      return { state: 'supported', planDigest: calculationPlanDigest(actualPlan), evidence: { owner: 'fixture' } }
+    },
+    workspaceRoot: () => peerWorkspace,
+    async captureLaunchScope() { return { custodyId: peerCustody, afterCommandSequence: 0 } },
+    async authorizeDelivery() {},
+    async publishDelivery(_a, _b, publish) { await publish() },
+    async findOriginal(actual) {
+      return {
+        fresh: true, complete: true,
+        matches: peerLaunched ? [{ target: { ...actual, turnId: peerTurn, itemId: peerItem, processId: peerProcId }, cwd: peerWorkspace, command: calcPlan.command, sourceCommandMatches: true }] : [],
+      }
+    },
+    async admissionHeld() { return true },
+    async publishRegistration(_a, _b, publish) { await publish() },
+    async control(_target, operation): Promise<ManagedParticipantCommandOutcome> {
+      return {
+        executionId: peerExecId, custodyId: peerCustody, operationId: operation.operationId, state: 'completed', reason: null,
+        result: {
+          itemId: peerItem, processId: peerProcId, turnId: peerTurn, output: '', totalOutputBytes: 0, omittedOutputBytes: 0,
+          outputScope: 'retained_head_tail_snapshot', exited: true, exitCode: 1, controlApplied: false,
+          descendantStatus: 'settled', error: null, snapshotMode: 'current', sourceCommandMatches: true,
+        },
+      }
+    },
+  }
+  const calcStore = new ParticipantCalculations({
+    directory: path.join(runtimeDir, 'participant-calculations'),
+    missionId: m.missionId, owners: calcOwners,
+  })
+  const peerCaller: ParticipantBinding = { participantId: peerParticipantId, executionId: peerExecId, nativeThreadId: peerThread }
+  await calcStore.register('reg-peer-failed', peerCaller, calcPlan)
+  peerLaunched = true
+
+  const releaseRoot = path.join(root, 'releases', m.releaseSha)
+  const cliPath = path.join(releaseRoot, RELEASE_CODEX_CLI_RELATIVE_PATH)
+  const bridgePath = path.join(releaseRoot, 'scripts', 'tools', 'rh_mission.py')
+  const profileId = missionPermissionProfileId(m.missionId, m.releaseSha)
+  for (const dir of [path.dirname(cliPath), path.dirname(bridgePath), proofDir, path.join(settingsDir, 'account-selector')]) {
+    await fs.mkdir(dir, { recursive: true, mode: 0o755 })
+  }
+  await fs.copyFile(process.execPath, cliPath, constants.COPYFILE_FICLONE)
+  await fs.chmod(cliPath, 0o755)
+  await fs.writeFile(bridgePath, 'import signal\nsignal.pause()\n', { mode: 0o444 })
+  const scientificStore = path.join(m.storeRoot, 'workspace.sqlite3')
+  execFileSync('/usr/bin/python3', ['-c', 'import sqlite3,sys; db=sqlite3.connect(sys.argv[1]); db.execute("pragma user_version=1"); db.close()', scientificStore])
+  const storeStat = await fs.stat(scientificStore)
+
+  const finishFile = path.join(root, 'finish')
+  const cfgPath = path.join(root, 'cfg.json')
+  const launcherPath = path.join(root, 'host.mjs')
+  await fs.writeFile(cfgPath, JSON.stringify({
+    native: cliPath, bridge: bridgePath, storeRoot: m.storeRoot, missionId: m.missionId,
+    runtimeDir, finish: finishFile,
+    families: [
+      { workspace: m.workspaceRoot, files: [m.rootRollout, m.helperRollout] },
+      { workspace: peerWorkspace, files: [peerRollout] },
+    ],
+  }), { mode: 0o444 })
+  await fs.writeFile(launcherPath, [
+    "import fs from 'node:fs'; import { spawn } from 'node:child_process';",
+    "const cfg=JSON.parse(fs.readFileSync(process.argv[2]));",
+    "process.on('SIGTERM',()=>{const t=setInterval(()=>{if(fs.existsSync(cfg.finish)){clearInterval(t);process.exit(0)}},20)});",
+    "spawn('/usr/bin/python3',['-I','-B',cfg.bridge,'--workspace-root',cfg.storeRoot,'host-bridge-worker','--mission-id',cfg.missionId],{stdio:'ignore'});",
+    "for (const fam of cfg.families) {",
+    "  const fds=fam.files.map(f=>fs.openSync(f,'r'));",
+    "  spawn(cfg.native,['-e','setInterval(()=>{},60000)'],{cwd:cfg.runtimeDir,stdio:['ignore','ignore','ignore',...fds]});",
+    "  for(const fd of fds) fs.closeSync(fd);",
+    "}",
+  ].join('\n'), { mode: 0o444 })
+
+  const seal = async (dir: string, name: string, value: unknown) => {
+    const target = path.join(dir, name)
+    const raw = JSON.stringify(value) + '\n'
+    await fs.writeFile(target, raw, { mode: 0o600, flag: 'wx' })
+    return { path: target, sha256: digest(raw) }
+  }
+
+  const binding = { mission_id: m.missionId, workspace_root: m.storeRoot, release_sha: m.releaseSha }
+  const fullBinding = { ...binding, runtime_dir: runtimeDir }
+  const pauseId = 'operator-hold-' + randomUUID()
+  const shutdownPauseId = 'operator-shutdown-' + randomUUID()
+  const controlDir = path.join(runtimeDir, 'participant-control')
+  const forbidden = async (): Promise<never> => { throw new Error('unexpected live call') }
+  const control = new ParticipantControl({
+    directory: controlDir, binding, accountBinding: 'fixture-account',
+    owners: {
+      stop: async () => ({ state: 'pending', result: { participant_quiescence: null } }),
+      prepareResume: forbidden, prepareRecoverySource: forbidden,
+      reconcileOperation: forbidden, readCapacity: forbidden, readAllowance: forbidden,
+    },
+  })
+  const unitPath = path.join('/run/systemd/system', unit)
+  await fs.writeFile(unitPath, [
+    '[Service]', 'Type=exec', 'User=build-user', 'NoNewPrivileges=yes', 'CapabilityBoundingSet=',
+    'PrivateNetwork=yes', 'Delegate=no', 'KillMode=mixed', 'TimeoutStopSec=30',
+    'WorkingDirectory=' + releaseRoot, 'ExecStart=' + process.execPath + ' ' + launcherPath + ' ' + cfgPath,
+  ].join('\n') + '\n', { flag: 'wx', mode: 0o644 })
+
+  try {
+    systemctl('daemon-reload')
+    systemctl('start', unit)
+    const mainPid = Number(systemctl('show', unit, '-p', 'MainPID', '--value'))
+    const readProcesses = async () => {
+      const wanted = new Set([m.rootRollout, m.helperRollout, peerRollout])
+      const processes: JsonObject[] = []
+      const deadline = Date.now() + 10_000
+      const boot = Number((await fs.readFile('/proc/stat', 'utf8')).match(/^btime (\d+)$/m)![1])
+      const hz = Number(execFileSync('getconf', ['CLK_TCK'], { encoding: 'utf8' }))
+      do {
+        processes.length = 0
+        const kids = (await fs.readFile(`/proc/${mainPid}/task/${mainPid}/children`, 'utf8')).trim()
+        for (const pid of [mainPid, ...(kids ? kids.split(/\s+/).map(Number) : [])]) {
+          const base = `/proc/${pid}`
+          const exe = await fs.readlink(base + '/exe')
+          const cwd = await fs.readlink(base + '/cwd')
+          const raw = await fs.readFile(base + '/stat', 'utf8')
+          const st = raw.slice(raw.lastIndexOf(')') + 2).split(' ')
+          const row: JsonObject = {
+            pid, exe, cwd, ppid: Number(st[1]), start_ticks: Number(st[19]),
+            start_unix_ms: boot * 1000 + Math.floor(Number(st[19]) * 1000 / hz),
+            uid: (await fs.stat(base)).uid, canonical_fds: [],
+          }
+          if (pid !== mainPid && exe === cliPath) {
+            for (const fd of await fs.readdir(base + '/fd')) {
+              const target = await fs.readlink(`${base}/fd/${fd}`).catch(() => null)
+              if (target !== m.rootRollout && target !== m.helperRollout && target !== peerRollout) continue
+              const fstat = await fs.stat(`${base}/fd/${fd}`)
+              ;(row.canonical_fds as JsonObject[]).push({ fd: Number(fd), path: target, device: fstat.dev, inode: fstat.ino, bytes: fstat.size })
+              wanted.delete(target)
+            }
+            const fds = row.canonical_fds as JsonObject[]
+            row.workspace_root = fds.some(f => f.path === peerRollout) ? peerWorkspace : m.workspaceRoot
+            row.permission_profile_id = profileId
+            row.native_runtime = {
+              version: '0.169.0', sha256: '8e597746918f3d6c1964e3533a48464a6100f1dcac0dcfc3a33e975d9d87660b',
+              approval_policy: 'never', environment: 'local',
+            }
+          } else if (pid !== mainPid) {
+            row.bridge_binding = {
+              script: bridgePath, operation: 'host-bridge-worker', workspace_root: m.storeRoot,
+              mission_id: m.missionId, project_id: 'project.fixture', runtime_dir: runtimeDir, parent_pid: mainPid,
+            }
+          }
+          processes.push(row)
+        }
+        if (wanted.size) await delay(30)
+      } while (wanted.size && Date.now() < deadline)
+      assert.deepEqual([...wanted], [])
+      assert.equal(processes.length, 4)
+      return processes
+    }
+
+    await control.recordQuotaSuspension({
+      operation_id: m.quotaId, detail: 'Usage limit active.',
+      evidence: { account_binding: 'fixture-account', observation_id: randomUUID(), observed_at: observedAt, fresh: true, availability: 'unavailable', reset_at: null },
+    })
+    await control.execute({
+      operation: 'pause', operation_id: pauseId, binding,
+      input: { reason: 'operator', detail: 'Hold before cutover.' },
+    })
+    const pause = await readStoppedParticipantControl(controlDir, binding, pauseId)
+    await delay(5)
+    const peerObservedAt = new Date().toISOString()
+    const firstCalcObs = await calcStore.stop(peerExecId, calcPlan.calculationId, pauseId)
+    assert.equal(firstCalcObs.state, 'pending')
+    const peerReport1: JsonObject = { calculation_id: calcPlan.calculationId, ...firstCalcObs, state: 'failed_without_receipt' }
+    const makePeerNative = (when: string) => ({
+      executionId: peerExecId, threadId: peerThread, mode: 'goal', observedAt: when, freshness: 'fresh', lifecycle: 'suspended',
+      goalStatus: 'paused', activeTurnId: null, threadStatus: { type: 'idle' }, latestTurn: { id: peerTurn, status: 'completed' },
+      pendingOwnerOperations: 0, uncertainInputs: [], readErrors: [], commandCoverage: 'connection_lifetime',
+      commands: [{ itemId: peerItem, turnId: peerTurn, processId: peerProcId, status: 'failed', exitCode: 1, descendantStatus: 'settled' }],
+      internalHelpers: [],
+      control: {
+        executionId: peerExecId, custodyId: peerCustody, held: true, helpersCoverage: 'current_family_incarnation',
+        helperGeneration: 0, helperMembers: [], familyAdmittedTools: 0, familyActiveInference: 0,
+        familyWaitingInference: 0, familyActiveOwnerOperations: 0, admittedTools: 0, blockedTools: 0,
+        waitingInference: 0, activeInference: 0, activeOwnerOperations: 0, admittedToolCalls: [],
+        unresolvedCodeModeExecutions: [], commandSequence: 1,
+      },
+    })
+    const peerExecution: ParticipantExecutionRecord = {
+      participantId: peerParticipantId, executionId: peerExecId, nativeThreadId: peerThread, nativeCustodyId: peerCustody,
+      workspaceRoot: peerWorkspace, role: 'researcher', phase: 'suspended', launchId: 'launch-' + peerExecId,
+      dispatchId: 'dispatch-' + peerExecId, originalOperationId: 'orig-' + peerExecId, disposition: 'continue',
+      assignmentId: null, responsibilityId: m.missionId + '.researcher',
+      nativeHelpers: {}, nativeCodeModeCollections: {}, closedNativeCustodies: {},
+      dispatchRequest: {}, formalGrant: null, failure: null,
+      lastNativeState: {
+        state: 'parked', pause_operation_id: pauseId, participant: makePeerNative(peerObservedAt),
+        calculations: {
+          observed_at: peerObservedAt, command_coverage: 'connection_lifetime', status: 'ready',
+          calculations: [peerReport1], unregistered_pending_commands: [], unresolved_native_helpers: [],
+        },
+        nativeOutputs: { execution_id: peerExecId, status: 'ready', receipts: [], pending: [] },
+      },
+      observationIncarnations: [randomUUID()], openingPortions: [],
+      request: {
+        executionId: peerExecId, mode: 'goal', objective: 'Preserve failed-without-receipt peer.',
+        developerInstructions: 'Follow exact evidence.', dynamicTools: [],
+        environments: [{ environmentId: 'local', cwd: peerWorkspace }],
+      },
+      createdAt: peerObservedAt, updatedAt: peerObservedAt,
+    }
+    const peerStatusRow: JsonObject = {
+      ...peerExecution, lastNativeState: structuredClone(peerExecution.lastNativeState),
+      requestBindingMetadata: participantRequestBindingMetadata(peerExecution.request),
+      pending_native_output_collections: [], native_helpers: [],
+    }
+
+    const activeProcesses = await readProcesses()
+    const stateStore = new ParticipantStateStore(path.join(runtimeDir, 'participants.json'), m.missionId)
+    await stateStore.load()
+    await stateStore.update(s => { s.executions = { [m.execId]: m.execution, [peerExecId]: peerExecution } })
+    await fs.mkdir(path.join(runtimeDir, 'participant-communications'), { mode: 0o700 })
+    await new ParticipantDirectionCustody(path.join(runtimeDir, 'participant-directions'), m.missionId).pending()
+
+    const originScope = collectScope('before')
+    const physicalHost = { boot_id: originScope.boot_id, nodename: os.hostname(), machine_id_sha256: digest(String(originScope.machine_id)) }
+    const activeBefore = { observed_at: new Date().toISOString(), physical_host: physicalHost, unit: originScope.unit, processes: activeProcesses, mission_id: m.missionId }
+    const accountSel = { registration_id: 'saved-account', native_account_id: 'fixture-account', selection_revision: 3 }
+    await seal(settingsDir, 'active-mission.json', fullBinding)
+    await seal(path.join(settingsDir, 'account-selector'), 'selection.json', {
+      pending: null, selected_account_id: accountSel.registration_id,
+      revision: accountSel.selection_revision, observation: { account_id: accountSel.native_account_id },
+    })
+    const statusPayload = {
+      result: {
+        state: pause.state, binding,
+        host: {
+          initialized: true, closed: false, recovery: { status: 'ready' }, retained_readers: [],
+          participants: {
+            mission_id: m.missionId, restriction_active: true, unresolved_material_custody: [],
+            pending_direction_operations: [], executions: [m.statusRow, peerStatusRow],
+          },
+        },
+      },
+    }
+    const statusRef = await seal(proofDir, 'status.json', statusPayload)
+    const beforeRef = await seal(proofDir, 'before.json', activeBefore)
+    const scopeBeforeRef = await seal(proofDir, 'scope-before.json', originScope)
+    const obligationsRef = await seal(proofDir, 'obligations.json', {
+      startup_refusals: [], failed_calculations: [],
+      cells: [m.cell], contained_helper_commands: [m.containedHelper],
+    })
+    const captureRef = await seal(proofDir, 'capture.json', {
+      schema: 'rh.maintenance_held_before_cut.v1', binding: fullBinding, original_pause: pauseId,
+      invocation: (originScope.unit as JsonObject).InvocationID, source_selection: accountSel, role1_goal: 'goal-1',
+      scientific: { store_device: storeStat.dev, store_inode: storeStat.ino, role1_holder: m.participantId, holder_generation: 1, role1_thread: m.rootThread, role1_goal: 'goal-1' },
+      cohort: {
+        workers: [
+          { identity: { executionId: m.execId, nativeThreadId: m.rootThread, launchId: m.execution.launchId, participantId: m.participantId, responsibilityId: m.execution.responsibilityId, assignmentId: null, role: 'role1' } },
+          { identity: { executionId: peerExecId, nativeThreadId: peerThread, launchId: peerExecution.launchId, participantId: peerParticipantId, responsibilityId: peerExecution.responsibilityId, assignmentId: null, role: 'researcher' } },
+        ],
+      },
+      evidence: { status: statusRef, processes_before: beforeRef, scope_before: scopeBeforeRef, obligations: obligationsRef },
+    })
+
+    // Phase A: Live preflight CLI passes with failed_calculations: [] for the suspended/parked failed_without_receipt peer.
+    const preflightCli = fileURLToPath(new URL('./participant-maintenance-preflight.js', import.meta.url))
+    const preflightOut = spawnSync('bwrap', [
+      '--die-with-parent', '--ro-bind', '/', '/', '--tmpfs', '/etc',
+      '--ro-bind', '/etc/machine-id', '/etc/machine-id',
+      '--ro-bind', settingsDir, '/etc/vector-mosaic/rh-mission',
+      '--', process.execPath, preflightCli, captureRef.path, captureRef.sha256,
+    ], { encoding: 'utf8' })
+    assert.ifError(preflightOut.error)
+    assert.equal(preflightOut.status, 0, preflightOut.stdout + preflightOut.stderr)
+    const preflightReply = JSON.parse(preflightOut.stdout)
+    assert.equal(preflightReply.status, 'held_before_verified')
+    assert.equal(preflightReply.open_families, 2)
+    assert.equal(preflightReply.original_threads, 3)
+
+    // Phase B: Simulate shutdown repolling the parked peer under repeatedStop with a fresh poll UUID.
+    await delay(10)
+    await control.execute({
+      operation: 'pause', operation_id: shutdownPauseId, binding,
+      input: { reason: 'operator', detail: 'Native operator requested this Host to stop.' },
+    })
+    await delay(10)
+    const repolledCalcObs = await calcStore.stop(peerExecId, calcPlan.calculationId, shutdownPauseId)
+    assert.equal(repolledCalcObs.state, 'pending')
+    assert.notEqual(repolledCalcObs.nativeOutcome!.operationId, firstCalcObs.nativeOutcome!.operationId)
+    const peerRecordOnDisk = (await calcStore.read(peerExecId, calcPlan.calculationId))!
+    assert.equal(peerRecordOnDisk.observation?.state, 'pending')
+    const peerRepolledAt = new Date().toISOString()
+    const peerReport2: JsonObject = { calculation_id: calcPlan.calculationId, ...repolledCalcObs, state: 'failed_without_receipt' }
+    await stateStore.update(s => {
+      s.executions[peerExecId]!.lastNativeState = {
+        state: 'parked', pause_operation_id: shutdownPauseId, participant: makePeerNative(peerRepolledAt),
+        calculations: {
+          observed_at: peerRepolledAt, command_coverage: 'connection_lifetime', status: 'ready',
+          calculations: [peerReport2], unregistered_pending_commands: [], unresolved_native_helpers: [],
+        },
+        nativeOutputs: { execution_id: peerExecId, status: 'ready', receipts: [], pending: [] },
+      }
+      s.executions[peerExecId]!.updatedAt = peerRepolledAt
+    })
+    const pauseAfterShutdown = await readStoppedParticipantControl(controlDir, binding, pauseId)
+    const shutdownStatusRef = await seal(proofDir, 'shutdown-status.json', {
+      result: {
+        ...statusPayload.result,
+        state: pauseAfterShutdown.state,
+      },
+    })
+    const beforeIndex = await stateStore.readStoppedRecoveryState()
+
+    systemctl('stop', '--no-block', unit)
+    const stopDeadline = Date.now() + 3000
+    while (systemctl('show', unit, '-p', 'ActiveState', '--value') === 'active' && Date.now() < stopDeadline) await delay(20)
+    await delay(10)
+    const stoppingScope = collectScope('before')
+    const stoppingBefore = { observed_at: new Date().toISOString(), physical_host: physicalHost, unit: stoppingScope.unit, processes: await readProcesses(), mission_id: m.missionId }
+    await fs.writeFile(finishFile, '')
+    systemctl('stop', unit)
+    const afterScope = collectScope('after')
+    const afterCensus = {
+      observed_at: new Date().toISOString(), unit: afterScope.unit, processes: [], physical_host: physicalHost,
+      original_invocation_id: (stoppingScope.unit as JsonObject).InvocationID,
+      original_control_group: (stoppingScope.unit as JsonObject).ControlGroup,
+      original_identities_checked: stoppingBefore.processes.length,
+    }
+    const stoppingBeforeRef = await seal(proofDir, 'stopping-before.json', stoppingBefore)
+    const afterRef = await seal(proofDir, 'after.json', afterCensus)
+    const serviceScopeRef = await seal(proofDir, 'service-scope.json', {
+      schema: 'workstation_control.command_scope_closure.v1', before: stoppingScope, after: afterScope,
+    })
+
+    const request: Omit<StoppedParticipantRecoveryRequest, 'evidence'> = {
+      schema_version: 'workstation_control.rh_stopped_participant_recovery_request.v1',
+      ...fullBinding, operation_id: 'recover-' + randomUUID(),
+      anchor_execution_id: m.execId, participant_index_sha256: beforeIndex.participantIndexSha256,
+      original_pause: {
+        operation_id: pauseId, revision: pauseAfterShutdown.state.revision,
+        state_sha256: pauseAfterShutdown.stateSha256, operation_sha256: pauseAfterShutdown.operationSha256,
+      },
+      input_reconciliations: [], collection_reconciliations: [],
+      contained_pending_outputs: {
+        cells: [m.cell],
+        contained_helper_commands: [m.containedHelper],
+        status: shutdownStatusRef, processes_before: stoppingBeforeRef, processes_after: afterRef, service_scope: serviceScopeRef,
+      },
+    }
+
+    // Negative check before apply: present receipt file rejects inspection.
+    await fs.writeFile(calcPlan.stateReceiptPath, '{}')
+    await assert.rejects(inspectStoppedParticipantRecovery(request), /failed_calculation_unconfirmed/)
+    await fs.unlink(calcPlan.stateReceiptPath)
+
+    const inspected = await inspectStoppedParticipantRecovery(request)
+    assert.equal(inspected.status, 'ready')
+    assert.deepEqual(inspected.recovered_execution_ids, [m.execId, peerExecId].sort())
+
+    const applied = await applyStoppedParticipantRecovery(request)
+    assert.equal(applied.status, 'completed')
+    assert.deepEqual(await readStoppedParticipantRecovery(request), applied)
+    assert.deepEqual(await applyStoppedParticipantRecovery(request), applied)
+
+    const closedPeer = (await stateStore.readStoppedRecoveryState()).state.executions[peerExecId]!
+    const peerRecoveryRef = closedPeer.closedNativeCustodyRecovery![peerCustody]!.recovery
+    const peerEvidence = await m.results.readComplete(peerRecoveryRef.evidence.handle, peerCaller, peerRecoveryRef.evidence.payloadSha256)
+    const peerOriginal = (peerEvidence.originals as JsonObject[])[0]!
+    const peerCalcs = peerOriginal.calculations as JsonObject[]
+    assert.equal(peerCalcs.length, 1)
+    assert.equal(peerCalcs[0]!.calculation_id, calcPlan.calculationId)
+    assert.equal(peerCalcs[0]!.absent_receipt_path, calcPlan.stateReceiptPath)
+    assert.equal(peerCalcs[0]!.registration_sha256, participantDigest(peerRecordOnDisk))
+    assert.equal(peerCalcs[0]!.report_sha256, participantDigest(peerReport2))
+    assert.deepEqual(peerCalcs[0]!.failed_registration, peerRecordOnDisk)
+
+    // Post-restart admission replay remains invariant even if a receipt file later appears on disk.
+    await fs.writeFile(calcPlan.stateReceiptPath, '{"later":true}')
+    await validateParticipantRecoveryReferences(closedPeer, m.operations, m.results)
   } finally {
     try { await fs.writeFile(finishFile, ''); systemctl('stop', unit) }
     finally { await fs.unlink(unitPath).catch(() => {}); systemctl('daemon-reload'); await control.close() }

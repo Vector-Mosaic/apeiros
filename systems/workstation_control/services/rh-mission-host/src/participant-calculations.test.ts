@@ -778,6 +778,64 @@ test('a planned park acknowledges an exact failed command and preserves the orig
   assert.ok(f.calls.every(call => call === 'poll'))
 })
 
+test('inspectFailedRegistration and replayFailedRegistration verify parked failed_without_receipt reports while keeping hasUnverifiedLocalExit strict', async t => {
+  const f = await fixture(t)
+  await f.store.register('registered', caller, f.plan)
+  f.launch()
+  f.finish(1)
+  const command: ParticipantClosedNativeCustody['commands'][number] = { turnId: f.target.turnId, itemId: f.target.itemId,
+    processId: f.target.processId, status: 'failed', exitCode: 1, descendantStatus: 'settled' }
+  const { closed, execution } = closedStop(f, 1, [command])
+  execution.workspaceRoot = f.workspace
+  execution.closedNativeCustodies = {}
+  const observed = await f.store.stop(caller.executionId, f.plan.calculationId, 'operator-hold')
+  assert.equal(observed.state, 'pending')
+  const record = (await f.store.read(caller.executionId, f.plan.calculationId))!, original = record.observation!
+  assert.equal(original.state, 'pending')
+  assert.equal(hasUnverifiedLocalExit(record, original), true)
+  assert.equal(hasUnverifiedLocalExit(record, { ...original, state: 'failed_without_receipt' }), false)
+
+  const parkedReport = { ...original, state: 'failed_without_receipt' as const, calculation_id: record.plan.calculationId }
+  const archived = await inspectFailedRegistration(record.missionId, execution, [closed], record, parkedReport)
+  assert.equal(archived.calculation_id, record.plan.calculationId)
+  assert.equal(archived.absent_receipt_path, record.plan.stateReceiptPath)
+  assert.deepEqual(archived.failed_registration, record)
+  replayFailedRegistration(record.missionId, execution, [closed], archived, parkedReport)
+
+  // A fresh read-only terminal poll UUID in the parked report still matches the persisted pending observation.
+  const repolledReport = { ...parkedReport, nativeOutcome: { ...parkedReport.nativeOutcome!, operationId: randomUUID() } }
+  const repolledArchived = await inspectFailedRegistration(record.missionId, execution, [closed], record, repolledReport)
+  replayFailedRegistration(record.missionId, execution, [closed], repolledArchived, repolledReport)
+
+  // Wrong record.observation state, wrong report state, or tampered fields fail closed.
+  await assert.rejects(inspectFailedRegistration(record.missionId, execution, [closed],
+    { ...record, observation: null }, parkedReport), /unconfirmed/)
+  for (const badState of ['failed_without_receipt', 'stopped', 'not_launched'] as const) {
+    const tamperedRecord = { ...record, observation: { ...original, state: badState } }
+    await assert.rejects(inspectFailedRegistration(record.missionId, execution, [closed], tamperedRecord, parkedReport), /unconfirmed/)
+    assert.throws(() => replayFailedRegistration(record.missionId, execution, [closed],
+      { ...archived, failed_registration: tamperedRecord }, parkedReport), /original_changed/)
+  }
+  for (const badReportState of ['stopped', 'not_launched', 'continuing'] as const) {
+    await assert.rejects(inspectFailedRegistration(record.missionId, execution, [closed], record,
+      { ...parkedReport, state: badReportState }), /unconfirmed/)
+  }
+  await assert.rejects(inspectFailedRegistration(record.missionId, execution, [closed], record,
+    { ...parkedReport, reason: 'calculation_state_readback_failed' }), /unconfirmed/)
+  const pendingReport = { ...original, calculation_id: record.plan.calculationId }
+  assert.throws(() => replayFailedRegistration(record.missionId, execution, [closed], archived, pendingReport), /original_changed/)
+  for (const change of [{ absent_receipt_path: 'another-receipt' }, { calculation_id: 'another-registration' },
+    { registration_sha256: '0'.repeat(64) }, { report_sha256: '0'.repeat(64) }]) {
+    assert.throws(() => replayFailedRegistration(record.missionId, execution, [closed], { ...archived, ...change }, parkedReport), /original_changed/)
+  }
+
+  // A present receipt rejects live inspection while replay of already-archived failure stays invariant.
+  await f.receipt('saved')
+  await fs.promises.unlink(path.join(f.workspace, 'state.json'))
+  await assert.rejects(inspectFailedRegistration(record.missionId, execution, [closed], record, parkedReport), /unconfirmed/)
+  replayFailedRegistration(record.missionId, execution, [closed], archived, parkedReport)
+})
+
 test('new registrations default to finish_local, retain explicit checkpoint, and require matching support', async t => {
   const f = await fixture(t)
   await assert.rejects(f.store.register('bad-policy', caller, { ...f.plan, quotaPolicy: 'anything' }), /calculation_quota_policy_invalid/)

@@ -199,15 +199,15 @@ export function withoutTerminalPollId(report: JsonObject): JsonObject {
   return value
 }
 
-function withoutObservationTimes(readback: JsonObject, checkedOutput = false, unavailable: string[] = []): JsonObject {
+function withoutObservationTimes(readback: JsonObject, checkedOutput = false, unavailable: string[] = [], allowFailedPoll = false): JsonObject {
   const value = structuredClone(readback), member = object(value.participant ?? value)
   delete member.observedAt
   for (const helper of rows(member.internalHelpers)) delete helper.observedAt
   if (value.calculations) {
     const calculations = object(value.calculations)
     delete calculations.observed_at
-    if (unavailable.length) calculations.calculations = rows(calculations.calculations).map(r=>
-      unavailable.includes(text(r.calculation_id)) ? withoutTerminalPollId(r) : r)
+    if (unavailable.length || (allowFailedPoll && Array.isArray(calculations.calculations))) calculations.calculations = rows(calculations.calculations).map(r=>
+      unavailable.includes(text(r.calculation_id)) || (allowFailedPoll && r.state === 'failed_without_receipt') ? withoutTerminalPollId(r) : r)
   }
   if (checkedOutput) delete value.nativeOutputs
   return value
@@ -462,7 +462,8 @@ function inspectFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
     'disposition','launchId','dispatchId','dispatchRequest','formalGrant','originalOperationId'] as const) {
     requireFact(same(row[key],execution[key]), 'execution_binding_changed')
   }
-  const originalCut = withoutObservationTimes(last,hasOutput,unavailable), retainedCut = withoutObservationTimes(persisted,hasOutput,unavailable)
+  const allowFailedPoll = Boolean(serviceStop?.quotaOutput)
+  const originalCut = withoutObservationTimes(last,hasOutput,unavailable,allowFailedPoll), retainedCut = withoutObservationTimes(persisted,hasOutput,unavailable,allowFailedPoll)
   // A later pass of this same operator stop can record a family already parked
   // by quota. Bind both original identities and compare all other custody facts.
   const repeatedStop = serviceStop?.operatorStopId && (last.state === 'parked' || ((contained !== undefined || physicalStartup || (serviceStop.quotaOutput && (hasOutput || hasRefusal))) && last.state === 'retained_execution')) && persisted.state === last.state
@@ -505,7 +506,7 @@ function inspectFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
       requireFact(calculations.command_coverage === native.commandCoverage
         && new Set(reports.map(report=>text(report.calculation_id))).size === reports.length
         && same(reports.filter(report=>report.state === 'pending').map(report=>text(report.calculation_id)).sort(),[...unavailable].sort())
-        && reports.every(report=>report.state === 'pending' || ['stopped','historical_terminal','physically_closed','not_launched'].includes(String(report.state))),
+        && reports.every(report=>report.state === 'pending' || ['stopped','historical_terminal','physically_closed','not_launched','failed_without_receipt'].includes(String(report.state))),
       'original_calculation_obligation_changed')
     }
     if (contained) {

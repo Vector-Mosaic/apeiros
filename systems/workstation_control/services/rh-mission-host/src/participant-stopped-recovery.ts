@@ -1307,7 +1307,7 @@ async function heldServiceCalculations(context: CalculationContext, execution: P
     const unlaunched = (context.request.contained_startup_failure || context.request.contained_pending_outputs) && report.state === 'not_launched'
     const unavailable = selected.find(c=>c.calculation_id === id)
     const retirement = unavailable?.retirement ? (await evidenceBytes(unavailable.retirement)).toString('base64') : undefined
-    const failedWithoutReceipt = failed.some(c=>c.calculation_id===id)
+    const failedWithoutReceipt = failed.some(c=>c.calculation_id===id) || report.state === 'failed_without_receipt'
     if (failedWithoutReceipt) {
       checks.push(await inspectFailedRegistration(context.request.mission_id,execution,closures,record,report))
       continue
@@ -1343,19 +1343,27 @@ function calculationCommandSource(execution:ParticipantExecutionRecord,record:Ca
   return member?.closedNativeCustodies[record.launchScope.custodyId] ?? inventories.find(c=>c.nativeThreadId===record.registeredBy.nativeThreadId && c.custodyId===record.launchScope.custodyId)
 }
 
+function failedRegistrationOutcome(report:JsonObject): CalculationDisposition {
+  return (report.state === 'failed_without_receipt' ? {...report,state:'pending'} : report) as unknown as CalculationDisposition
+}
+
 function failedRegistrationSource(missionId:string, execution:ParticipantExecutionRecord, inventories:readonly HeldCommandInventory[],
   record:CalculationRecord, report:JsonObject) {
   if (record.missionId !== missionId || record.registeredBy.executionId !== execution.executionId ||
       record.registeredBy.participantId !== execution.participantId || record.workspaceRoot !== execution.workspaceRoot ||
-      report.calculation_id !== record.plan.calculationId ||
-      !same(withoutTerminalPollId({...record.observation,calculation_id:record.plan.calculationId}),withoutTerminalPollId(report))) return null
+      report.calculation_id !== record.plan.calculationId || record.observation?.state !== 'pending' ||
+      (report.state !== 'pending' && report.state !== 'failed_without_receipt')) return null
+  const expected = report.state === 'failed_without_receipt'
+    ? {...record.observation,state:'failed_without_receipt',calculation_id:record.plan.calculationId}
+    : {...record.observation,calculation_id:record.plan.calculationId}
+  if (!same(withoutTerminalPollId(expected),withoutTerminalPollId(report))) return null
   return calculationCommandSource(execution,record,inventories)
 }
 
 export async function inspectFailedRegistration(missionId:string, execution:ParticipantExecutionRecord, inventories:readonly HeldCommandInventory[],
   record:CalculationRecord, report:JsonObject) {
   const source=failedRegistrationSource(missionId,execution,inventories,record,report)
-  if (!source || !await isFailedCalculationWithoutReceipt(record,report as unknown as CalculationDisposition,source)) {
+  if (!source || !await isFailedCalculationWithoutReceipt(record,failedRegistrationOutcome(report),source)) {
     throw new Error('stopped_recovery_failed_calculation_unconfirmed')
   }
   return {calculation_id:record.plan.calculationId,registration_sha256:participantDigest(record),report_sha256:participantDigest(report),
@@ -1368,7 +1376,7 @@ export function replayFailedRegistration(missionId:string, execution:Participant
   const source=failedRegistrationSource(missionId,execution,inventories,record,report)
   if (!source || archived.calculation_id!==report.calculation_id || archived.report_sha256!==participantDigest(report)
       || archived.registration_sha256!==participantDigest(record) || archived.absent_receipt_path!==record.plan.stateReceiptPath
-      || !matchesFailedCalculationExit(record,report as unknown as CalculationDisposition,source)) {
+      || !matchesFailedCalculationExit(record,failedRegistrationOutcome(report),source)) {
     throw new Error('stopped_recovery_failed_calculation_original_changed')
   }
 }
@@ -1591,6 +1599,10 @@ async function replayHeldServiceSource(request: StoppedParticipantRecoveryReques
   for (const selected of failedCalculations(request,baseline.executionId)) {
     const archived=obj(calculations.find(c=>c.calculation_id===selected.calculation_id))
     const report=obj(reports.find(r=>r.calculation_id===selected.calculation_id))
+    replayFailedRegistration(request.mission_id,baseline,[family.closed,...family.helpers],archived,report)
+  }
+  for (const report of reports.filter(r=>r.state === 'failed_without_receipt')) {
+    const archived=obj(calculations.find(c=>c.calculation_id===report.calculation_id))
     replayFailedRegistration(request.mission_id,baseline,[family.closed,...family.helpers],archived,report)
   }
   for (const selected of selectedUnavailable(request,baseline.executionId)) {

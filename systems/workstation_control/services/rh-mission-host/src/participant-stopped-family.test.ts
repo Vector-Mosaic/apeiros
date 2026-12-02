@@ -866,3 +866,62 @@ test('stoppedPendingOutputFamily and inspectMaintenanceFamily compose a root pen
   opaque.exitCode = 0
   assert.throws(() => close(), /failed_command_status_changed/)
 })
+
+test('inspectMaintenanceFamily and stoppedPendingOutputFamily accept parked failed_without_receipt reports without pending selectors', async t => {
+  const f = await fixture(t, true)
+  f.row.native_helpers = [{ nativeThreadId: 'helper', nativeCustodyId: 'helper-session', pending_native_output_collections: [] }]
+  const last = f.execution.lastNativeState as JsonObject
+  const observed = {
+    operationId: 'feedface-6c06-47ce-8362-e4aa43c5bea4', state: 'completed',
+    result: {
+      snapshotMode: 'current', controlApplied: false, error: null,
+      sourceCommandMatches: true, exited: true, descendantStatus: 'settled', exitCode: 1,
+    },
+  }
+  const report = {
+    calculation_id: 'failed-one', state: 'failed_without_receipt', disposition: 'unresolved',
+    reason: 'calculation_workload_receipt_or_material_missing', nativeOutcome: observed, receipt: null, files: [],
+  }
+  Object.assign(last.calculations as JsonObject, {
+    status: 'ready', command_coverage: f.native.commandCoverage,
+    calculations: [report], unregistered_pending_commands: [], unresolved_native_helpers: [],
+  })
+  const receipt = { basis: 'verified_service_cgroup_closure', observed_at: stoppedAt, evidence_sha256: '6'.repeat(64) }
+
+  const preflight = inspectMaintenanceFamily(f.execution, f.row, f.before, 'pause', 'pause', [], [], undefined, observedAt)
+  assert.equal(Object.hasOwn(preflight.root, 'closedAt'), false)
+  assert.equal(preflight.proof.basis, 'parked_original_goal')
+
+  const closed = stoppedPendingOutputFamily(f.execution, f.row, f.before, f.after, 'pause', receipt, 'pause', [], [])
+  assert.equal(closed.closed.closedAt, stoppedAt)
+  assert.equal(closed.proof.basis, 'parked_original_goal')
+
+  // Repeated operator shutdown repolls the settled failed calculation with a fresh UUID.
+  const earlier = structuredClone(last)
+  f.row.lastNativeState = earlier
+  last.pause_operation_id = 'operator-stop'
+  const persistedReport = ((last.calculations as JsonObject).calculations as JsonObject[])[0]!
+  const persistedOutcome = persistedReport.nativeOutcome as typeof observed
+  persistedOutcome.operationId = 'feedface-9a30-47a6-b0a4-735f7b424b6b'
+  const repeated = stoppedPendingOutputFamily(f.execution, f.row, f.before, f.after, 'pause', receipt, 'operator-stop', [], [])
+  assert.equal(repeated.proof.original_family_pause, 'pause')
+  assert.equal(repeated.proof.repeated_operator_stop, 'operator-stop')
+
+  persistedOutcome.result.exitCode = 2
+  assert.throws(() => stoppedPendingOutputFamily(f.execution, f.row, f.before, f.after, 'pause', receipt, 'operator-stop', [], []), /original_binding_changed/)
+  persistedOutcome.result.exitCode = 1
+  persistedOutcome.result.controlApplied = true
+  assert.throws(() => stoppedPendingOutputFamily(f.execution, f.row, f.before, f.after, 'pause', receipt, 'operator-stop', [], []), /original_binding_changed/)
+  persistedOutcome.result.controlApplied = false
+  persistedReport.state = 'pending'
+  assert.throws(() => stoppedPendingOutputFamily(f.execution, f.row, f.before, f.after, 'pause', receipt, 'operator-stop', [], []), /original_binding_changed/)
+  persistedReport.state = 'failed_without_receipt'
+  last.pause_operation_id = 'pause'
+  persistedOutcome.operationId = observed.operationId
+  f.row.lastNativeState = last
+
+  // An already-parked failed_without_receipt calculation cannot be selected in pending selectors, and unknown states still reject.
+  assert.throws(() => stoppedPendingOutputFamily(f.execution, f.row, f.before, f.after, 'pause', receipt, 'pause', [], ['failed-one']), /original_calculation_obligation_changed/)
+  persistedReport.state = 'continuing'
+  assert.throws(() => stoppedPendingOutputFamily(f.execution, f.row, f.before, f.after, 'pause', receipt, 'pause', [], []), /original_calculation_obligation_changed/)
+})
