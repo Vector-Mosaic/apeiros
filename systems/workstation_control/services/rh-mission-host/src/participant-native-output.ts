@@ -36,7 +36,7 @@ function outputMember(execution: ParticipantExecutionRecord, nativeThreadId: str
 /** Retains native output through the existing operation owner before release.
  * A Goal's completion is neither output collection nor scientific completion. */
 export class ParticipantNativeOutputCustody {
-  private readonly active = new Map<string, Promise<JsonObject>>()
+  private readonly active = new Map<string, { promise: Promise<JsonObject>; terminateContinuing: boolean }>()
   private readonly neverDispatched = new Set<string>()
 
   constructor(
@@ -45,14 +45,24 @@ export class ParticipantNativeOutputCustody {
     private readonly boundary: (executionId: string) => ParticipantNativeExecution | undefined,
   ) {}
 
-  collect(executionId: string): Promise<JsonObject> {
+  collect(executionId: string, options?: { terminateContinuing?: boolean }): Promise<JsonObject> {
+    const terminateContinuing = options?.terminateContinuing === true
     const existing = this.active.get(executionId)
-    if (existing) return existing
-    const running = this.collectExecution(executionId).finally(() => {
-      if (this.active.get(executionId) === running) this.active.delete(executionId)
+    if (existing) {
+      if (terminateContinuing && !existing.terminateContinuing) {
+        return existing.promise.then(
+          () => this.collect(executionId, options),
+          () => this.collect(executionId, options),
+        )
+      }
+      return existing.promise
+    }
+    const entry = { promise: null as unknown as Promise<JsonObject>, terminateContinuing }
+    entry.promise = this.collectExecution(executionId, terminateContinuing).finally(() => {
+      if (this.active.get(executionId) === entry) this.active.delete(executionId)
     })
-    this.active.set(executionId, running)
-    return running
+    this.active.set(executionId, entry)
+    return entry.promise
   }
 
   /** The stopped recovery owner has validated and retained the exact negative poll and canonical
@@ -112,7 +122,11 @@ export class ParticipantNativeOutputCustody {
       const original = tail && head.pendingOperationId === null
         ? await this.operations.readIfAdmitted(id, caller) : await this.operations.read(id, caller)
       if (original === null) break
-      if (original.nativeSource !== undefined || !sameJSON(original.request, this.request(member, head, id))
+      const expectedAction = tail ? (head.pendingAction ?? 'poll') : 'poll'
+      const requestMatches = sameJSON(original.request, this.request(member, head, id, expectedAction))
+        || (tail && head.pendingOperationId === null && original.state === 'pending'
+          && sameJSON(original.request, this.request(member, head, id, 'terminate')))
+      if (original.nativeSource !== undefined || !requestMatches
           || (tail && head.pendingOperationId !== null && head.pendingOperationId !== id)) {
         throw new Error('participant_interrupted_output_poll_changed')
       }
@@ -177,7 +191,9 @@ export class ParticipantNativeOutputCustody {
           || current.pendingOperationId !== expected.pendingOperationId || current.collected !== expected.collected) {
         throw new Error('participant_native_output_collection_changed')
       }
-      owner!.nativeCodeModeCollections[key] = { ...current, ...changes }
+      const next: ParticipantCodeModeCollection = { ...current, ...changes }
+      if (next.pendingOperationId === null && changes.pendingAction === undefined) delete next.pendingAction
+      owner!.nativeCodeModeCollections[key] = next
       execution.updatedAt = new Date().toISOString()
     })
   }
@@ -224,12 +240,12 @@ export class ParticipantNativeOutputCustody {
   }
 
   private request(execution: Pick<NativeOutputMember, 'executionId' | 'nativeThreadId'> & Partial<Pick<NativeOutputMember, 'rootThreadId' | 'parentThreadId'>>,
-    head: ParticipantCodeModeCollection, originalId: string): JsonObject {
+    head: ParticipantCodeModeCollection, originalId: string, action: 'poll' | 'terminate' = head.pendingAction ?? 'poll'): JsonObject {
     return { tool: 'host_code_mode_collection', source: { kind: 'host_native_execution_observation',
       execution_id: execution.executionId, native_thread_id: execution.nativeThreadId, custody_id: head.custodyId,
       ...(execution.parentThreadId == null ? {} : { root_native_thread_id: execution.rootThreadId,
         parent_native_thread_id: execution.parentThreadId }) },
-    operation: { operationId: originalId, action: 'poll', custodyId: head.custodyId,
+    operation: { operationId: originalId, action, custodyId: head.custodyId,
       turnId: head.turnId, callId: head.callId, cellId: head.cellId } }
   }
 
@@ -241,20 +257,20 @@ export class ParticipantNativeOutputCustody {
         && outcome.result.cellId === head.cellId))
   }
 
-  private async collectExecution(executionId: string): Promise<JsonObject> {
-    const root = await this.collectMember(executionId)
+  private async collectExecution(executionId: string, terminateContinuing: boolean): Promise<JsonObject> {
+    const root = await this.collectMember(executionId, undefined, terminateContinuing)
     const receipts = root.receipts as JsonObject[], pending = root.pending as JsonObject[]
     for (const helper of Object.values(this.execution(executionId).nativeHelpers ?? {})) {
       if (helper.closedNativeCustodies[helper.nativeCustodyId]
           && Object.values(helper.nativeCodeModeCollections).every(isCollectionSettled)) continue
-      const member = await this.collectMember(executionId, helper.nativeThreadId)
+      const member = await this.collectMember(executionId, helper.nativeThreadId, terminateContinuing)
       for (const receipt of member.receipts as JsonObject[]) receipts.push({ ...receipt, native_thread_id: helper.nativeThreadId })
       for (const reason of member.pending as JsonObject[]) pending.push({ ...reason, native_thread_id: helper.nativeThreadId })
     }
     return { ...root, status: pending.length === 0 ? 'ready' : 'pending', receipts, pending }
   }
 
-  private async collectMember(executionId: string, memberThreadId?: string): Promise<JsonObject> {
+  private async collectMember(executionId: string, memberThreadId?: string, terminateContinuing = false): Promise<JsonObject> {
     const receipts: JsonObject[] = [], pending: JsonObject[] = []
     const result = (): JsonObject => ({ status: pending.length === 0 ? 'ready' : 'pending', execution_id: executionId, receipts, pending })
     const execution = this.member(executionId, memberThreadId)
@@ -307,44 +323,34 @@ export class ParticipantNativeOutputCustody {
     const binding: ParticipantBinding = { participantId: execution.participantId, executionId, nativeThreadId: execution.nativeThreadId }
     // One pass per actual cell. A yielded response advances its head, but the
     // next poll belongs to a later ordinary wake, not a busy collection loop.
-    const heads = this.member(executionId, memberThreadId).nativeCodeModeCollections
-    for (const [key, retainedHead] of Object.entries(heads)) {
-      if (isCollectionSettled(retainedHead)) {
-        if (collectionKey(retainedHead) !== key) throw new Error('participant_native_output_collection_binding_invalid')
-        continue
-      }
-      let head = this.currentHead(executionId, key, memberThreadId)
-      if (isCollectionSettled(head)) continue
-      if (head.custodyId !== actual.control!.custodyId) {
-        pending.push({ collection_key: key, reason: 'original_native_session_unavailable' }); continue
-      }
-      if (head.cellId === null) {
-        pending.push({ collection_key: key, reason: 'native_cell_identity_unestablished' }); continue
-      }
-      if (head.pendingOperationId === null && !actual.control!.unresolvedCodeModeExecutions.some(cell =>
-        cell.turnId === head.turnId && cell.callId === head.callId && cell.cellId === head.cellId)) {
-        pending.push({ collection_key: key, reason: 'native_cell_presence_unestablished' }); continue
-      }
+    const runStep = async (
+      key: string,
+      initialHead: ParticipantCodeModeCollection,
+      action: 'poll' | 'terminate',
+    ): Promise<{ outcome: 'settled' | 'continued' | 'pending'; head: ParticipantCodeModeCollection; operationId: string }> => {
+      let head = initialHead
       const originalId = operationId(executionId, key, head.ordinal)
       if (head.pendingOperationId !== null && head.pendingOperationId !== originalId) {
         throw new Error('participant_native_output_original_operation_changed')
       }
-      const request = this.request(execution, head, originalId)
+      const request = this.request(execution, head, originalId, action)
       const admitted = await this.operations.begin(originalId, binding, request)
       if (head.pendingOperationId === null) {
-        await this.changeHead(executionId, key, head, { pendingOperationId: originalId }, memberThreadId)
+        await this.changeHead(executionId, key, head, action === 'terminate'
+          ? { pendingOperationId: originalId, pendingAction: 'terminate' }
+          : { pendingOperationId: originalId }, memberThreadId)
         head = this.currentHead(executionId, key, memberThreadId)
         // Only this process remembers an admission it has never dispatched.
         // A retained pending request after restart is not that knowledge.
         if (admitted.state === 'new') this.neverDispatched.add(originalId)
       }
-      const poll = this.neverDispatched.delete(originalId)
+      const dispatchFresh = this.neverDispatched.delete(originalId)
       const operation: ManagedParticipantCodeModeOperation = { operationId: originalId,
-        action: poll ? 'poll' : 'readOperation', custodyId: head.custodyId,
+        action: dispatchFresh ? action : 'readOperation', custodyId: head.custodyId,
         turnId: head.turnId, callId: head.callId, cellId: head.cellId! }
       let observed: ManagedParticipantCodeModeOutcome
-      try { observed = await native.controlManagedCodeMode(execution.nativeThreadId, operation) }
-      catch { pending.push({ collection_key: key, operation_id: originalId, reason: 'native_collection_reply_unknown' }); continue }
+      try { observed = await native.controlManagedCodeMode(execution.nativeThreadId!, operation) }
+      catch { pending.push({ collection_key: key, operation_id: originalId, reason: 'native_collection_reply_unknown' }); return { outcome: 'pending', head, operationId: originalId } }
       const hasOutput = observed.result !== null && record(observed.result.runtimeResponse)
       let retained = admitted.state === 'completed' ? admitted : null
       if (hasOutput && retained === null) {
@@ -357,37 +363,68 @@ export class ParticipantNativeOutputCustody {
         operation_id: originalId, reference: `participant-operation:${executionId}#${originalId}`,
         identity: `sha256:${retained.requestDigest}`, request_digest: retained.requestDigest, source: 'host_native_execution_observation' })
       if (!this.matches(observed, execution, head, originalId)) {
-        pending.push({ collection_key: key, operation_id: originalId, reason: 'native_collection_response_binding_mismatch' }); continue
+        pending.push({ collection_key: key, operation_id: originalId, reason: 'native_collection_response_binding_mismatch' }); return { outcome: 'pending', head, operationId: originalId }
       }
       if (observed.state !== 'completed' || !hasOutput || observed.result!.source !== 'live' || retained?.state !== 'completed') {
         pending.push({ collection_key: key, operation_id: originalId, reason: observed.state === 'absent'
-          ? 'original_collection_outcome_unknown' : 'native_collection_not_resolved' }); continue
+          ? 'original_collection_outcome_unknown' : 'native_collection_not_resolved' }); return { outcome: 'pending', head, operationId: originalId }
       }
       const original = retained.response as unknown as ManagedParticipantCodeModeOutcome
       if (!this.matches(original, execution, head, originalId) || !original.result
           || original.result.source !== 'live' || original.result.terminal !== observed.result!.terminal
           || !sameJSON(original.result.runtimeResponse, observed.result!.runtimeResponse)) {
-        pending.push({ collection_key: key, operation_id: originalId, reason: 'retained_native_output_differs' }); continue
+        pending.push({ collection_key: key, operation_id: originalId, reason: 'retained_native_output_differs' }); return { outcome: 'pending', head, operationId: originalId }
       }
       await this.changeHead(executionId, key, head, { lastRetainedOperationId: originalId }, memberThreadId)
       head = this.currentHead(executionId, key, memberThreadId)
       let acknowledged = observed
       if (!observed.result!.acknowledged) {
-        try { acknowledged = await native.controlManagedCodeMode(execution.nativeThreadId, { ...operation, action: 'acknowledge' }) }
-        catch { pending.push({ collection_key: key, operation_id: originalId, reason: 'native_collection_acknowledgement_unknown' }); continue }
+        try { acknowledged = await native.controlManagedCodeMode(execution.nativeThreadId!, { ...operation, action: 'acknowledge' }) }
+        catch { pending.push({ collection_key: key, operation_id: originalId, reason: 'native_collection_acknowledgement_unknown' }); return { outcome: 'pending', head, operationId: originalId } }
       }
       if (!this.matches(acknowledged, execution, head, originalId) || acknowledged.state !== 'completed'
           || acknowledged.result?.acknowledged !== true || acknowledged.result.source !== 'live'
           || acknowledged.result.terminal !== original.result.terminal
           || !sameJSON(acknowledged.result.runtimeResponse, original.result.runtimeResponse)) {
-        pending.push({ collection_key: key, operation_id: originalId, reason: 'native_collection_acknowledgement_not_resolved' }); continue
+        pending.push({ collection_key: key, operation_id: originalId, reason: 'native_collection_acknowledgement_not_resolved' }); return { outcome: 'pending', head, operationId: originalId }
       }
       if (original.result.terminal) {
         await this.changeHead(executionId, key, head, { collected: true, pendingOperationId: null }, memberThreadId)
-      } else {
-        if (!Number.isSafeInteger(head.ordinal + 1)) throw new Error('participant_native_output_ordinal_exhausted')
-        await this.changeHead(executionId, key, head, { ordinal: head.ordinal + 1, pendingOperationId: null }, memberThreadId)
-        pending.push({ collection_key: key, operation_id: originalId, reason: 'native_cell_continues_after_retained_output' })
+        return { outcome: 'settled', head: this.currentHead(executionId, key, memberThreadId), operationId: originalId }
+      }
+      if (!Number.isSafeInteger(head.ordinal + 1)) throw new Error('participant_native_output_ordinal_exhausted')
+      await this.changeHead(executionId, key, head, { ordinal: head.ordinal + 1, pendingOperationId: null }, memberThreadId)
+      return { outcome: 'continued', head: this.currentHead(executionId, key, memberThreadId), operationId: originalId }
+    }
+    const heads = this.member(executionId, memberThreadId).nativeCodeModeCollections
+    for (const [key, retainedHead] of Object.entries(heads)) {
+      if (isCollectionSettled(retainedHead)) {
+        if (collectionKey(retainedHead) !== key) throw new Error('participant_native_output_collection_binding_invalid')
+        continue
+      }
+      const head = this.currentHead(executionId, key, memberThreadId)
+      if (isCollectionSettled(head)) continue
+      if (head.custodyId !== actual.control!.custodyId) {
+        pending.push({ collection_key: key, reason: 'original_native_session_unavailable' }); continue
+      }
+      if (head.cellId === null) {
+        pending.push({ collection_key: key, reason: 'native_cell_identity_unestablished' }); continue
+      }
+      if (head.pendingOperationId === null && !actual.control!.unresolvedCodeModeExecutions.some(cell =>
+        cell.turnId === head.turnId && cell.callId === head.callId && cell.cellId === head.cellId)) {
+        pending.push({ collection_key: key, reason: 'native_cell_presence_unestablished' }); continue
+      }
+      const initialAction: 'poll' | 'terminate' = head.pendingOperationId !== null ? (head.pendingAction ?? 'poll') : 'poll'
+      const first = await runStep(key, head, initialAction)
+      if (first.outcome === 'continued') {
+        if (terminateContinuing && initialAction === 'poll') {
+          const terminated = await runStep(key, first.head, 'terminate')
+          if (terminated.outcome === 'continued') {
+            pending.push({ collection_key: key, operation_id: terminated.operationId, reason: 'native_cell_continues_after_retained_output' })
+          }
+        } else {
+          pending.push({ collection_key: key, operation_id: first.operationId, reason: 'native_cell_continues_after_retained_output' })
+        }
       }
     }
     // Confirm current native custody after acknowledgements. Old heads remain

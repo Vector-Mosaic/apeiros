@@ -1,5 +1,5 @@
 diff --git a/codex-rs/app-server-protocol/src/protocol/common.rs b/codex-rs/app-server-protocol/src/protocol/common.rs
-index 52ed76c60687defce3f3405148ff15b44769d433..6c5c9f690bf43d1b824b16b5df9824e1e177fad7 100644
+index 52ed76c..6c5c9f6 100644
 --- a/codex-rs/app-server-protocol/src/protocol/common.rs
 +++ b/codex-rs/app-server-protocol/src/protocol/common.rs
 @@ -806,6 +806,36 @@ client_request_definitions! {
@@ -40,7 +40,7 @@ index 52ed76c60687defce3f3405148ff15b44769d433..6c5c9f690bf43d1b824b16b5df9824e1
          params: v2::ThreadRevertParams,
          serialization: thread_id(params.thread_id),
 diff --git a/codex-rs/app-server-protocol/src/protocol/v1.rs b/codex-rs/app-server-protocol/src/protocol/v1.rs
-index cdf6ca20a48c9c23447cf17311f0762c846d9281..bae19c10c006e5d2f2ba49645ee30ad9ef65c88d 100644
+index cdf6ca2..bae19c1 100644
 --- a/codex-rs/app-server-protocol/src/protocol/v1.rs
 +++ b/codex-rs/app-server-protocol/src/protocol/v1.rs
 @@ -76,6 +76,14 @@ pub struct InitializeCapabilities {
@@ -59,7 +59,7 @@ index cdf6ca20a48c9c23447cf17311f0762c846d9281..bae19c10c006e5d2f2ba49645ee30ad9
      /// Absolute path to the server's $CODEX_HOME directory.
      pub codex_home: AbsolutePathBuf,
 diff --git a/codex-rs/app-server-protocol/src/protocol/v2/thread.rs b/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
-index dca33cb61170ca49b56befc98709832f3c98a2fc..2e6adcbc9ef67f715c6cf9b314355b6284874a18 100644
+index dca33cb..1cd0e49 100644
 --- a/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
 +++ b/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
 @@ -1263,6 +1263,410 @@ pub struct ThreadApproveGuardianDeniedActionParams {
@@ -319,7 +319,7 @@ index dca33cb61170ca49b56befc98709832f3c98a2fc..2e6adcbc9ef67f715c6cf9b314355b62
 +    pub execution_id: String,
 +    pub custody_id: String,
 +    pub operation_id: String,
-+    /// poll, write, interrupt, terminate, or readOperation.
++    /// poll, write, interrupt, sigterm, terminate, or readOperation.
 +    pub action: String,
 +    #[ts(optional = nullable)]
 +    pub item_id: Option<String>,
@@ -430,7 +430,7 @@ index dca33cb61170ca49b56befc98709832f3c98a2fc..2e6adcbc9ef67f715c6cf9b314355b62
 +    pub execution_id: String,
 +    pub custody_id: String,
 +    pub operation_id: String,
-+    /// poll, readOperation, or acknowledge. No script or termination input.
++    /// poll, terminate, readOperation, or acknowledge. No script input.
 +    pub action: String,
 +    #[ts(optional = nullable)]
 +    pub turn_id: Option<String>,
@@ -494,7 +494,7 @@ index dca33cb61170ca49b56befc98709832f3c98a2fc..2e6adcbc9ef67f715c6cf9b314355b62
  
  #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 diff --git a/codex-rs/app-server-transport/src/transport/mod.rs b/codex-rs/app-server-transport/src/transport/mod.rs
-index cd7557810bd82a77af16e7e9ba5ad29122b07b3a..7c3ce2c7fea6441c174e8969f29fec7e31fb5b7d 100644
+index cd75578..7c3ce2c 100644
 --- a/codex-rs/app-server-transport/src/transport/mod.rs
 +++ b/codex-rs/app-server-transport/src/transport/mod.rs
 @@ -382,6 +382,9 @@ mod tests {
@@ -508,7 +508,7 @@ index cd7557810bd82a77af16e7e9ba5ad29122b07b3a..7c3ce2c7fea6441c174e8969f29fec7e
                      codex_home,
                      platform_family: "unix".to_string(),
 diff --git a/codex-rs/app-server-transport/src/transport/remote_control/segment_tests.rs b/codex-rs/app-server-transport/src/transport/remote_control/segment_tests.rs
-index 3b2406b6f12bfb63249d921bee06c8b140957b7c..4774f549f803bfcef68d851910954bcdfa1069ab 100644
+index 3b2406b..4774f54 100644
 --- a/codex-rs/app-server-transport/src/transport/remote_control/segment_tests.rs
 +++ b/codex-rs/app-server-transport/src/transport/remote_control/segment_tests.rs
 @@ -136,6 +136,9 @@ fn invalid_response_becomes_remote_control_jsonrpc_error() {
@@ -522,7 +522,7 @@ index 3b2406b6f12bfb63249d921bee06c8b140957b7c..4774f549f803bfcef68d851910954bcd
                      codex_home,
                      platform_family: "unix".to_string(),
 diff --git a/codex-rs/app-server-transport/src/transport/remote_control/tests.rs b/codex-rs/app-server-transport/src/transport/remote_control/tests.rs
-index d00207853e6a474765b26d13141ddeed73f4f32a..c331686951480f6fcbda4c0999b814471637ac67 100644
+index d002078..c331686 100644
 --- a/codex-rs/app-server-transport/src/transport/remote_control/tests.rs
 +++ b/codex-rs/app-server-transport/src/transport/remote_control/tests.rs
 @@ -1901,6 +1901,9 @@ async fn remote_control_http_mode_enrolls_before_connecting() {
@@ -536,7 +536,7 @@ index d00207853e6a474765b26d13141ddeed73f4f32a..c331686951480f6fcbda4c0999b81447
                              codex_home: codex_home.path().abs(),
                              platform_family: "test-family".to_string(),
 diff --git a/codex-rs/app-server/src/message_processor.rs b/codex-rs/app-server/src/message_processor.rs
-index 4bf10fc6ccd2c95824020ae2a09300977df41d4e..1221a357e863c99e2e2fa0e6f606feb3046fc2ba 100644
+index 4bf10fc..1221a35 100644
 --- a/codex-rs/app-server/src/message_processor.rs
 +++ b/codex-rs/app-server/src/message_processor.rs
 @@ -1572,6 +1572,26 @@ impl MessageProcessor {
@@ -567,7 +567,7 @@ index 4bf10fc6ccd2c95824020ae2a09300977df41d4e..1221a357e863c99e2e2fa0e6f606feb3
                  self.thread_processor
                      .thread_revert(
 diff --git a/codex-rs/app-server/src/request_processors/initialize_processor.rs b/codex-rs/app-server/src/request_processors/initialize_processor.rs
-index f6b282e7e107b4bfed3604b22cb2b372885c212b..2b5366ee7ecb90808f8008f90049f61f93b7dc4b 100644
+index f6b282e..2b5366e 100644
 --- a/codex-rs/app-server/src/request_processors/initialize_processor.rs
 +++ b/codex-rs/app-server/src/request_processors/initialize_processor.rs
 @@ -69,6 +69,9 @@ impl InitializeRequestProcessor {
@@ -591,7 +591,7 @@ index f6b282e7e107b4bfed3604b22cb2b372885c212b..2b5366ee7ecb90808f8008f90049f61f
              codex_home,
              platform_family: std::env::consts::FAMILY.to_string(),
 diff --git a/codex-rs/app-server/src/request_processors/thread_goal_processor.rs b/codex-rs/app-server/src/request_processors/thread_goal_processor.rs
-index bada44de510d3fb2e22b5d8fa5ba25a1aa6896ea..233f99c59ac50b1150aaa16e3159c9411b4a7a3d 100644
+index bada44d..233f99c 100644
 --- a/codex-rs/app-server/src/request_processors/thread_goal_processor.rs
 +++ b/codex-rs/app-server/src/request_processors/thread_goal_processor.rs
 @@ -1,6 +1,7 @@
@@ -662,7 +662,7 @@ index bada44de510d3fb2e22b5d8fa5ba25a1aa6896ea..233f99c59ac50b1150aaa16e3159c941
                      .await
                      .map_err(|err| {
 diff --git a/codex-rs/app-server/src/request_processors/thread_processor.rs b/codex-rs/app-server/src/request_processors/thread_processor.rs
-index 75761a2527db17af3ff9f2d9ed180e631c6ed280..d01062a781b0143de3750475518d40a8a59ff774 100644
+index 75761a2..d01062a 100644
 --- a/codex-rs/app-server/src/request_processors/thread_processor.rs
 +++ b/codex-rs/app-server/src/request_processors/thread_processor.rs
 @@ -30,6 +30,18 @@ use codex_app_server_protocol::ThreadItemOutputDeferral;
@@ -823,7 +823,7 @@ index 75761a2527db17af3ff9f2d9ed180e631c6ed280..d01062a781b0143de3750475518d40a8
          if command.is_empty() {
              return Err(invalid_request("command must not be empty"));
 diff --git a/codex-rs/app-server/src/request_processors/turn_processor.rs b/codex-rs/app-server/src/request_processors/turn_processor.rs
-index 6a69cc899d59ad4a9da2cfb5092338185c1f547f..3bf1410279d627dc9e85b7357189e6eb63a7a69d 100644
+index 6a69cc8..3bf1410 100644
 --- a/codex-rs/app-server/src/request_processors/turn_processor.rs
 +++ b/codex-rs/app-server/src/request_processors/turn_processor.rs
 @@ -1,4 +1,5 @@
@@ -879,7 +879,7 @@ index 6a69cc899d59ad4a9da2cfb5092338185c1f547f..3bf1410279d627dc9e85b7357189e6eb
      }
  
 diff --git a/codex-rs/app-server/tests/suite/v2/initialize.rs b/codex-rs/app-server/tests/suite/v2/initialize.rs
-index 2d181de6483be20f9005322cedef33f124710604..15cc931a44961cda1e6b29be9fb922fb3527865a 100644
+index 2d181de..15cc931 100644
 --- a/codex-rs/app-server/tests/suite/v2/initialize.rs
 +++ b/codex-rs/app-server/tests/suite/v2/initialize.rs
 @@ -59,6 +59,7 @@ async fn initialize_uses_client_info_name_as_originator() -> Result<()> {
@@ -899,7 +899,7 @@ index 2d181de6483be20f9005322cedef33f124710604..15cc931a44961cda1e6b29be9fb922fb
  
      assert!(user_agent.starts_with("codex_originator_via_env_var/"));
 diff --git a/codex-rs/app-server/tests/suite/v2/thread_inject_items.rs b/codex-rs/app-server/tests/suite/v2/thread_inject_items.rs
-index 384137b95a9589075b2bac961c8956fbe6d7c9c6..9674b2ef853418fd6d93aa2b322ebf7606bc4943 100644
+index 384137b..9674b2e 100644
 --- a/codex-rs/app-server/tests/suite/v2/thread_inject_items.rs
 +++ b/codex-rs/app-server/tests/suite/v2/thread_inject_items.rs
 @@ -124,6 +124,7 @@ async fn thread_inject_items_adds_raw_response_items_to_thread_history(
@@ -935,7 +935,7 @@ index 384137b95a9589075b2bac961c8956fbe6d7c9c6..9674b2ef853418fd6d93aa2b322ebf76
              items: vec![json!({
                  "type": "function_call", "name": "exec_command", "call_id": "recorded",
 diff --git a/codex-rs/app-server/tests/suite/v2/turn_start.rs b/codex-rs/app-server/tests/suite/v2/turn_start.rs
-index 44014ab340cf46f83fb815a308fc94df3a809ecc..1b030eb067d28d821e279e6733662d9f76730919 100644
+index 44014ab..1b030eb 100644
 --- a/codex-rs/app-server/tests/suite/v2/turn_start.rs
 +++ b/codex-rs/app-server/tests/suite/v2/turn_start.rs
 @@ -4765,6 +4765,7 @@ async fn direct_input_to_multi_agent_v2_subagent_is_rejected(
@@ -946,8 +946,157 @@ index 44014ab340cf46f83fb815a308fc94df3a809ecc..1b030eb067d28d821e279e6733662d9f
              thread_id: child_thread_id.clone(),
              items: vec![json!({
                  "type": "message",
+diff --git a/codex-rs/cli/src/doctor.rs b/codex-rs/cli/src/doctor.rs
+index ab43884..1b7a8fc 100644
+--- a/codex-rs/cli/src/doctor.rs
++++ b/codex-rs/cli/src/doctor.rs
+@@ -2506,7 +2506,9 @@ fn websocket_error_detail(err: &ApiError) -> String {
+             format!("handshake transport error: {detail}")
+         }
+         ApiError::Api { status, .. } => format!("handshake API error: {status} [redacted]"),
+-        ApiError::Stream(_) => "handshake stream error: [redacted]".to_string(),
++        ApiError::Stream(_) | ApiError::ResponseBodyNetwork(_) => {
++            "handshake stream error: [redacted]".to_string()
++        }
+         ApiError::ResponseIncomplete(_) => {
+             "handshake error: incomplete response: [redacted]".to_string()
+         }
+diff --git a/codex-rs/code-mode-protocol/src/description.rs b/codex-rs/code-mode-protocol/src/description.rs
+index 4e48588..2821bfd 100644
+--- a/codex-rs/code-mode-protocol/src/description.rs
++++ b/codex-rs/code-mode-protocol/src/description.rs
+@@ -48,7 +48,7 @@ const EXEC_DESCRIPTION_TEMPLATE: &str = r#"Run JavaScript code to orchestrate/co
+ - `yield_control()`: yields the accumulated output to the model immediately while the script keeps running."#;
+ const WAIT_DESCRIPTION_TEMPLATE: &str = r#"- Use `wait` only after `exec` returns `Script running with cell ID ...`.
+ - `cell_id` identifies the running `exec` cell to resume.
+-- `yield_time_ms` controls how long to wait for more output before yielding again. Defaults to 10000 ms.
++- `yield_time_ms` sets a timed yield when you have other useful work. In a managed Mission, omit it to wait for output, completion, failure, or new input. Other sessions default to 10000 ms.
+ - `max_tokens` limits how much new output this wait call returns. Defaults to 10000 tokens.
+ - `terminate: true` stops the running cell; false or omitted waits for output.
+ - `wait` returns only the new output since the last yield, or the final completion or termination result for that cell.
+diff --git a/codex-rs/codex-api/src/api_bridge.rs b/codex-rs/codex-api/src/api_bridge.rs
+index 07958ed..2a96135 100644
+--- a/codex-rs/codex-api/src/api_bridge.rs
++++ b/codex-rs/codex-api/src/api_bridge.rs
+@@ -30,6 +30,7 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
+         ApiError::Transport(_)
+         | ApiError::Api { .. }
+         | ApiError::Stream(_)
++        | ApiError::ResponseBodyNetwork(_)
+         | ApiError::ContentFilter
+         | ApiError::ResponseIncomplete(_)
+         | ApiError::ContextWindowExceeded
+@@ -67,6 +68,7 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
+             CodexErr::new(CodexErrorDetails::RateLimitExceeded(message))
+         }
+         ApiError::Stream(msg) => CodexErr::Stream(msg),
++        ApiError::ResponseBodyNetwork(msg) => CodexErr::response_body_network(msg),
+         ApiError::ContentFilter => CodexErr::new(CodexErrorDetails::ContentFilter),
+         ApiError::ResponseIncomplete(incomplete) => {
+             CodexErr::new(CodexErrorDetails::ResponseIncomplete(incomplete))
+diff --git a/codex-rs/codex-api/src/error.rs b/codex-rs/codex-api/src/error.rs
+index 2793335..d3cf7a9 100644
+--- a/codex-rs/codex-api/src/error.rs
++++ b/codex-rs/codex-api/src/error.rs
+@@ -15,6 +15,9 @@ pub enum ApiError {
+     Api { status: StatusCode, message: String },
+     #[error("stream error: {0}")]
+     Stream(String),
++    /// The SSE response body reader returned a network error after HTTP admission.
++    #[error("stream error: {0}")]
++    ResponseBodyNetwork(String),
+     #[error("stream error: Incomplete response returned, reason: content_filter")]
+     ContentFilter,
+     #[error(transparent)]
+diff --git a/codex-rs/codex-api/src/sse/responses.rs b/codex-rs/codex-api/src/sse/responses.rs
+index 9c12aae..3081eca 100644
+--- a/codex-rs/codex-api/src/sse/responses.rs
++++ b/codex-rs/codex-api/src/sse/responses.rs
+@@ -608,6 +608,11 @@ async fn process_sse_with_treatment(
+                     eventsource_stream::EventStreamError::Transport(
+                         error @ codex_client::TransportError::Policy(_),
+                     ) => ApiError::Transport(error),
++                    error @ eventsource_stream::EventStreamError::Transport(
++                        codex_client::TransportError::Network(_),
++                    ) if response_error.is_none() => {
++                        ApiError::ResponseBodyNetwork(error.to_string())
++                    }
+                     error => ApiError::Stream(error.to_string()),
+                 };
+                 let _ = tx_event.send(Err(error)).await;
+@@ -723,6 +728,70 @@ mod tests {
+     use tokio_test::io::Builder as IoBuilder;
+     use tokio_util::io::ReaderStream;
+ 
++    #[tokio::test]
++    async fn response_body_network_provenance_survives_without_matching_diagnostic_text() {
++        let stream = stream::iter([Err(TransportError::Network("fixture decode".into()))]);
++        let (tx, mut rx) = mpsc::channel(1);
++        process_sse(Box::pin(stream), tx, idle_timeout(), None).await;
++        let body_error = rx.recv().await.expect("SSE error").unwrap_err();
++        assert_matches!(&body_error, ApiError::ResponseBodyNetwork(_));
++        let plain = match &body_error {
++            ApiError::ResponseBodyNetwork(message) => ApiError::Stream(message.clone()),
++            _ => unreachable!(),
++        };
++        let mapped = crate::api_bridge::map_api_error(body_error);
++        let generic = crate::api_bridge::map_api_error(plain);
++        assert_eq!(mapped.to_string(), generic.to_string());
++        assert_eq!(
++            mapped.to_codex_protocol_error(),
++            generic.to_codex_protocol_error()
++        );
++        assert_eq!(
++            mapped
++                .with_exhausted_sampling_gateway(Some(503))
++                .exhausted_sampling_gateway_status(),
++            Some(503)
++        );
++        assert_eq!(
++            generic
++                .with_exhausted_sampling_gateway(Some(503))
++                .exhausted_sampling_gateway_status(),
++            None
++        );
++    }
++
++    #[tokio::test]
++    async fn response_body_network_does_not_mask_an_intervening_provider_failure() {
++        let data = Bytes::from_static(
++            b"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"rate_limit_exceeded\"}}}\n\n",
++        );
++        let stream = stream::iter([Ok(data), Err(TransportError::Network("fixture".into()))]);
++        let (tx, mut rx) = mpsc::channel(2);
++        process_sse(Box::pin(stream), tx, idle_timeout(), None).await;
++        let error = rx.recv().await.expect("terminal SSE error").unwrap_err();
++        // Keep the ordinary terminal diagnostic. Earlier provider failure makes
++        // the later network symptom insufficient to grant Goal recovery.
++        assert_matches!(error, ApiError::Stream(_));
++
++        let denied = TransportError::Policy(codex_http_client::NetworkPolicyDenied::Revoked);
++        let (tx, mut rx) = mpsc::channel(1);
++        process_sse(
++            Box::pin(stream::iter([Err(denied)])),
++            tx,
++            idle_timeout(),
++            None,
++        )
++        .await;
++        let error = rx.recv().await.expect("revoked transport").unwrap_err();
++        assert_matches!(&error, ApiError::Transport(TransportError::Policy(_)));
++        assert_eq!(
++            crate::map_api_error(error)
++                .with_exhausted_sampling_gateway(Some(503))
++                .exhausted_sampling_gateway_status(),
++            None,
++        );
++    }
++
+     async fn collect_events(chunks: &[&[u8]]) -> Vec<Result<ResponseEvent, ApiError>> {
+         let mut builder = IoBuilder::new();
+         for chunk in chunks {
 diff --git a/codex-rs/core/src/codex_thread.rs b/codex-rs/core/src/codex_thread.rs
-index 3b694fccf463e22471152a5120ecc3fa9b6aa827..8505ab91c01ec8dbde00e2091823f2fa84c9e621 100644
+index 3b694fc..8505ab9 100644
 --- a/codex-rs/core/src/codex_thread.rs
 +++ b/codex-rs/core/src/codex_thread.rs
 @@ -736,6 +736,191 @@ impl CodexThread {
@@ -1204,7 +1353,7 @@ index 3b694fccf463e22471152a5120ecc3fa9b6aa827..8505ab91c01ec8dbde00e2091823f2fa
      pub async fn inject_response_items(&self, items: Vec<ResponseItem>) -> CodexResult<()> {
          self.inject_response_items_for_turn(items).await?;
 diff --git a/codex-rs/core/src/hook_runtime.rs b/codex-rs/core/src/hook_runtime.rs
-index 09235da17db6ce0c513515a2aac2919da35375e4..bedca909aef0303cbd78f629a7c4b4817f819205 100644
+index 09235da..bedca90 100644
 --- a/codex-rs/core/src/hook_runtime.rs
 +++ b/codex-rs/core/src/hook_runtime.rs
 @@ -352,6 +352,28 @@ pub(crate) async fn run_post_tool_use_hooks(
@@ -1237,7 +1386,7 @@ index 09235da17db6ce0c513515a2aac2919da35375e4..bedca909aef0303cbd78f629a7c4b481
      step_context: Option<&StepContext>,
      turn_context: &TurnContext,
 diff --git a/codex-rs/core/src/lib.rs b/codex-rs/core/src/lib.rs
-index d684b394260d8ed7a6df59f665b3be98be9bd0b9..929842e45f28e4a4e6a6805efec3a9bf2c1033d6 100644
+index d684b39..929842e 100644
 --- a/codex-rs/core/src/lib.rs
 +++ b/codex-rs/core/src/lib.rs
 @@ -108,6 +108,9 @@ mod hook_environment_executor;
@@ -1252,10 +1401,10 @@ index d684b394260d8ed7a6df59f665b3be98be9bd0b9..929842e45f28e4a4e6a6805efec3a9bf
  mod mcp_tool_approval_templates;
 diff --git a/codex-rs/core/src/managed_code_mode.rs b/codex-rs/core/src/managed_code_mode.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..106fdce07abc53a53aa24ebb91489f196b2473a1
+index 0000000..3f26b0e
 --- /dev/null
 +++ b/codex-rs/core/src/managed_code_mode.rs
-@@ -0,0 +1,252 @@
+@@ -0,0 +1,283 @@
 +//! Collection of original code-mode cells while managed admission is held.
 +//!
 +//! A collection consumes runtime output. Its operation is therefore reserved
@@ -1267,6 +1416,7 @@ index 0000000000000000000000000000000000000000..106fdce07abc53a53aa24ebb91489f19
 +
 +use codex_code_mode::CellId;
 +use codex_code_mode::RuntimeResponse;
++use codex_code_mode::TerminateRequest;
 +use codex_code_mode::WaitOutcome;
 +use codex_code_mode::WaitRequest;
 +use serde_json::Value;
@@ -1287,6 +1437,7 @@ index 0000000000000000000000000000000000000000..106fdce07abc53a53aa24ebb91489f19
 +
 +struct CollectionOperation {
 +    operands: CollectionOperands,
++    action: String,
 +    response: Value,
 +    terminal: Option<bool>,
 +    acknowledged: bool,
@@ -1338,7 +1489,7 @@ index 0000000000000000000000000000000000000000..106fdce07abc53a53aa24ebb91489f19
 +                    })
 +                }));
 +        }
-+        if !matches!(action, "poll" | "acknowledge") {
++        if !matches!(action, "poll" | "terminate" | "acknowledge") {
 +            return Err("unsupported managed code-mode action".to_string());
 +        }
 +        let turn_id = required_selector(turn_id, "turnId")?;
@@ -1361,6 +1512,12 @@ index 0000000000000000000000000000000000000000..106fdce07abc53a53aa24ebb91489f19
 +                        "operationId already names different exact cell operands".to_string()
 +                    );
 +                }
++                if action != "acknowledge" && operation.action != action {
++                    return Err(
++                        "operationId already names a different managed code-mode action"
++                            .to_string(),
++                    );
++                }
 +                if action == "acknowledge" && !operation.acknowledged {
 +                    let terminal = operation.terminal.ok_or_else(|| {
 +                        "code-mode collection has no completed response to acknowledge".to_string()
@@ -1376,10 +1533,16 @@ index 0000000000000000000000000000000000000000..106fdce07abc53a53aa24ebb91489f19
 +                            operation_id,
 +                            terminal,
 +                        )?;
++                    if terminal {
++                        session
++                            .services
++                            .code_mode_service
++                            .finish_cell_dispatch(&CellId::new(cell_id.to_string()));
++                    }
 +                    operation.acknowledged = true;
 +                    operation.response["result"]["acknowledged"] = json!(true);
 +                }
-+                // A repeated poll never consumes the cell's output again.
++                // A repeated poll or terminate never consumes the cell's output again.
 +                return Ok(operation.response.clone());
 +            }
 +            if action == "acknowledge" {
@@ -1396,6 +1559,7 @@ index 0000000000000000000000000000000000000000..106fdce07abc53a53aa24ebb91489f19
 +                operation_id.to_string(),
 +                CollectionOperation {
 +                    operands: operands.clone(),
++                    action: action.to_string(),
 +                    response: json!({
 +                        "executionId": execution_id,
 +                        "custodyId": custody_id,
@@ -1413,12 +1577,13 @@ index 0000000000000000000000000000000000000000..106fdce07abc53a53aa24ebb91489f19
 +        // process loss remains distinguishable by its changed custody identity.
 +        let session = Arc::clone(session);
 +        let operation_id = operation_id.to_string();
++        let terminate = action == "terminate";
 +        let (reply_tx, reply_rx) = oneshot::channel();
 +        tokio::spawn(async move {
 +            let _owner_guard = owner_guard;
 +            let response = session
 +                .managed_code_mode
-+                .collect_original_cell(&session, &operands, &operation_id)
++                .collect_original_cell(&session, &operands, &operation_id, terminate)
 +                .await;
 +            let _ = reply_tx.send(response);
 +        });
@@ -1432,19 +1597,34 @@ index 0000000000000000000000000000000000000000..106fdce07abc53a53aa24ebb91489f19
 +        session: &Arc<Session>,
 +        operands: &CollectionOperands,
 +        operation_id: &str,
++        terminate: bool,
 +    ) -> Value {
 +        // This is the existing original-cell owner, not a new turn or scheduler.
 +        // Keep owner admission through the effect, but never hold the store lock
 +        // while waiting on the runtime. A failed observation stays non-replayable.
-+        let outcome = session
-+            .services
-+            .code_mode_service
-+            .wait(WaitRequest {
-+                cell_id: CellId::new(operands.cell_id.clone()),
-+                yield_time_ms: 0,
-+                max_output_tokens: None,
-+            }, None)
-+            .await;
++        let outcome = if terminate {
++            session
++                .services
++                .code_mode_service
++                .terminate(TerminateRequest {
++                    cell_id: CellId::new(operands.cell_id.clone()),
++                    max_output_tokens: None,
++                })
++                .await
++        } else {
++            session
++                .services
++                .code_mode_service
++                .wait(
++                    WaitRequest {
++                        cell_id: CellId::new(operands.cell_id.clone()),
++                        yield_time_ms: 0,
++                        max_output_tokens: None,
++                    },
++                    None,
++                )
++                .await
++        };
 +        let (source, terminal, runtime_response) = match outcome {
 +            Ok(WaitOutcome::LiveCell(response)) => {
 +                let terminal = matches!(
@@ -1510,7 +1690,7 @@ index 0000000000000000000000000000000000000000..106fdce07abc53a53aa24ebb91489f19
 +}
 diff --git a/codex-rs/core/src/managed_participant.rs b/codex-rs/core/src/managed_participant.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..deecbf7a2a61a28a56308dbbc510101fa8644c0d
+index 0000000..deecbf7
 --- /dev/null
 +++ b/codex-rs/core/src/managed_participant.rs
 @@ -0,0 +1,1979 @@
@@ -3493,8 +3673,205 @@ index 0000000000000000000000000000000000000000..deecbf7a2a61a28a56308dbbc510101f
 +        );
 +    }
 +}
+diff --git a/codex-rs/core/src/responses_retry.rs b/codex-rs/core/src/responses_retry.rs
+index 6a42146..221c7c4 100644
+--- a/codex-rs/core/src/responses_retry.rs
++++ b/codex-rs/core/src/responses_retry.rs
+@@ -33,6 +33,8 @@ pub(crate) struct ResponsesStreamRetryState {
+     retries: u64,
+     connection_retries: u64,
+     connection_retry_delay: Duration,
++    // Only consecutive attempts of this individual provider request can corroborate each other.
++    last_gateway_status: Option<u16>,
+ }
+ 
+ impl Default for ResponsesStreamRetryState {
+@@ -41,6 +43,7 @@ impl Default for ResponsesStreamRetryState {
+             retries: 0,
+             connection_retries: 0,
+             connection_retry_delay: INITIAL_CONNECTION_RETRY_DELAY,
++            last_gateway_status: None,
+         }
+     }
+ }
+@@ -85,9 +88,17 @@ pub(crate) async fn handle_response_stream_error(
+         ResponsesStreamRequest::Sampling => RetryOperation::Sampling,
+         ResponsesStreamRequest::RemoteCompactionV2 => RetryOperation::RemoteCompactionV2,
+     };
++    let preceding_gateway = retry_state.last_gateway_status;
++    retry_state.last_gateway_status = err.sampling_gateway_status(preceding_gateway);
++    let terminal_error = |error: CodexErr| match request {
++        ResponsesStreamRequest::Sampling => {
++            error.with_exhausted_sampling_gateway(preceding_gateway)
++        }
++        ResponsesStreamRequest::RemoteCompactionV2 => error,
++    };
+     let retry_count = retry_state.retries.saturating_add(1);
+     let Some(delay) = err.retry_delay(retry_count) else {
+-        return Err(err);
++        return Err(terminal_error(err));
+     };
+     let retry_after = err.retry_after();
+ 
+@@ -173,7 +184,7 @@ pub(crate) async fn handle_response_stream_error(
+             turn_id: turn_context.sub_id.clone(),
+             retry_at: retry_after.map(RetryAfter::deadline),
+         });
+-    Err(err)
++    Err(terminal_error(err))
+ }
+ 
+ fn log_retry(
+diff --git a/codex-rs/core/src/responses_retry_tests.rs b/codex-rs/core/src/responses_retry_tests.rs
+index 65aa293..2b648db 100644
+--- a/codex-rs/core/src/responses_retry_tests.rs
++++ b/codex-rs/core/src/responses_retry_tests.rs
+@@ -7,6 +7,7 @@ use crate::session::step_context::StepContext;
+ use crate::session::tests::make_session_and_context;
+ use codex_http_client::RetryAfter;
+ use codex_protocol::error::CodexErr;
++use codex_protocol::error::UnexpectedResponseError;
+ use std::sync::Arc;
+ use std::time::Duration;
+ use tokio::sync::Mutex;
+@@ -98,3 +99,135 @@ async fn stream_retry_preserves_deadline_across_delayed_notification() {
+         "retry resumed at {resumed_at:?}, expected {advice:?}"
+     );
+ }
++
++#[tokio::test]
++async fn sampling_exhaustion_requires_transport_evidence_from_the_same_request() {
++    fn http_error(status: u16) -> CodexErr {
++        CodexErr::UnexpectedStatus(UnexpectedResponseError {
++            status: http::StatusCode::from_u16(status).unwrap(),
++            body: String::new(),
++            user_message: None,
++            url: None,
++            cf_ray: None,
++            request_id: None,
++            identity_authorization_error: None,
++            identity_error_code: None,
++        })
++    }
++    let body_error = || CodexErr::response_body_network("same visible diagnostic".into());
++    let plain_stream = || CodexErr::Stream("same visible diagnostic".into());
++    let sample = ResponsesStreamRequest::Sampling;
++    let compact = ResponsesStreamRequest::RemoteCompactionV2;
++    let (session, turn_context) = make_session_and_context().await;
++    let step_context = StepContext::for_test(Arc::new(turn_context));
++    let mut client = session.services.model_client.new_session();
++    client.try_switch_fallback_transport(
++        &step_context.turn.session_telemetry,
++        step_context.turn.model_info(),
++    );
++    tokio::time::pause();
++
++    for (name, request, attempts, expected) in [
++        ("direct 502", sample, vec![http_error(502)], Some(502)),
++        ("direct 503", sample, vec![http_error(503)], Some(503)),
++        ("direct 504", sample, vec![http_error(504)], Some(504)),
++        ("uncorroborated decode", sample, vec![body_error()], None),
++        (
++            "decode on retry",
++            sample,
++            vec![http_error(503), body_error()],
++            Some(503),
++        ),
++        (
++            "consecutive body failures on one gateway retry sequence",
++            sample,
++            vec![http_error(503), body_error(), body_error()],
++            Some(503),
++        ),
++        (
++            "uncorroborated body failures on a new sampling request",
++            sample,
++            vec![body_error(), body_error()],
++            None,
++        ),
++        (
++            "authorization interrupts a corroborated body-failure sequence",
++            sample,
++            vec![http_error(503), body_error(), http_error(401), body_error()],
++            None,
++        ),
++        (
++            "different HTTP failure interrupts the sequence",
++            sample,
++            vec![http_error(503), body_error(), http_error(500), body_error()],
++            None,
++        ),
++        (
++            "network policy denial ends the transport sequence",
++            sample,
++            vec![
++                http_error(503),
++                body_error(),
++                CodexErr::Fatal("network policy".into()),
++            ],
++            None,
++        ),
++        (
++            "intervening unrelated retry",
++            sample,
++            vec![http_error(503), plain_stream(), body_error()],
++            None,
++        ),
++        (
++            "generic stream on retry",
++            sample,
++            vec![http_error(503), plain_stream()],
++            None,
++        ),
++        (
++            "quota after retry",
++            sample,
++            vec![http_error(503), CodexErr::QuotaExceeded],
++            None,
++        ),
++        (
++            "cancel after retry",
++            sample,
++            vec![http_error(503), CodexErr::TurnAborted],
++            None,
++        ),
++        ("authorization", sample, vec![http_error(401)], None),
++        ("rate limit", sample, vec![http_error(429)], None),
++        ("other server failure", sample, vec![http_error(500)], None),
++        (
++            "compaction",
++            compact,
++            vec![http_error(503), body_error()],
++            None,
++        ),
++    ] {
++        let mut state = ResponsesStreamRetryState::default();
++        let max_retries = attempts.len() - 1;
++        for (index, error) in attempts.into_iter().enumerate() {
++            let result = handle_response_stream_error(
++                &mut state,
++                max_retries as u64,
++                error,
++                &mut client,
++                &session,
++                &step_context,
++                request,
++            )
++            .await;
++            if index == max_retries {
++                assert_eq!(
++                    result.expect_err(name).exhausted_sampling_gateway_status(),
++                    expected,
++                    "{name}"
++                );
++            } else {
++                result.expect(name);
++            }
++        }
++    }
++}
 diff --git a/codex-rs/core/src/session/mod.rs b/codex-rs/core/src/session/mod.rs
-index ce93060cd4ff271a2a85ef31f33f2f4bcd72a305..27c1f063d7e724fdd34fabd0a233052638f42060 100644
+index ce93060..27c1f06 100644
 --- a/codex-rs/core/src/session/mod.rs
 +++ b/codex-rs/core/src/session/mod.rs
 @@ -619,6 +619,10 @@ impl Session {
@@ -3657,7 +4034,7 @@ index ce93060cd4ff271a2a85ef31f33f2f4bcd72a305..27c1f063d7e724fdd34fabd0a2330526
  
      pub(crate) async fn record_inter_agent_communication(
 diff --git a/codex-rs/core/src/session/session.rs b/codex-rs/core/src/session/session.rs
-index fba4ce19ccfe577d3f4d750d94fabf0e553a70fb..abe9b26afa0d001d105ce720ac1ab23a1d933790 100644
+index fba4ce1..abe9b26 100644
 --- a/codex-rs/core/src/session/session.rs
 +++ b/codex-rs/core/src/session/session.rs
 @@ -110,6 +110,9 @@ pub(crate) struct Session {
@@ -3711,9 +4088,10 @@ index fba4ce19ccfe577d3f4d750d94fabf0e553a70fb..abe9b26afa0d001d105ce720ac1ab23a
                  let mut guard = network_policy_decider_session.write().await;
                  *guard = Arc::downgrade(&sess);
 diff --git a/codex-rs/core/src/session/turn.rs b/codex-rs/core/src/session/turn.rs
+index d775099..610b4d0 100644
 --- a/codex-rs/core/src/session/turn.rs
 +++ b/codex-rs/core/src/session/turn.rs
-@@ -638,19 +638,12 @@
+@@ -638,19 +638,12 @@ pub(crate) async fn run_turn(
              sess.record_reasoning_effort_override(step_context.as_ref())
                  .await;
  
@@ -3733,7 +4111,7 @@ diff --git a/codex-rs/core/src/session/turn.rs b/codex-rs/core/src/session/turn.
                  cancellation_token.child_token(),
              )
              .await
-@@ -981,8 +974,9 @@
+@@ -981,8 +974,9 @@ pub(crate) async fn run_turn(
                      sess.conversation.retire_handoffs_for_misalignment().await;
                  }
                  let error = e.to_codex_protocol_error();
@@ -3745,7 +4123,7 @@ diff --git a/codex-rs/core/src/session/turn.rs b/codex-rs/core/src/session/turn.
                  sess.track_turn_codex_error(turn_context.as_ref(), &e);
                  let mut error_event = e.to_error_event(/*message_prefix*/ None);
                  if let Some(rejected) = turn_context
-@@ -1894,7 +1888,6 @@
+@@ -1894,7 +1888,6 @@ async fn run_sampling_request(
      turn_store: Arc<codex_extension_api::ExtensionData>,
      turn_diff_tracker: SharedTurnDiffTracker,
      client_session: &mut ModelClientSession,
@@ -3753,7 +4131,7 @@ diff --git a/codex-rs/core/src/session/turn.rs b/codex-rs/core/src/session/turn.
      cancellation_token: CancellationToken,
  ) -> CodexResult<(SamplingRequestResult, Vec<String>)> {
      let turn_context = Arc::clone(&step_context.turn);
-@@ -1928,18 +1921,26 @@
+@@ -1928,18 +1921,26 @@ async fn run_sampling_request(
          incremental_tools,
      );
      let mut retry_state = ResponsesStreamRetryState::default();
@@ -3787,7 +4165,7 @@ diff --git a/codex-rs/core/src/session/turn.rs b/codex-rs/core/src/session/turn.
          let input_item_count = history.raw_items().len();
          let sampling_step_context = Arc::new(StepContext {
              sampled_through_sequence: Some(history.input_sequence()),
-@@ -1975,6 +1976,7 @@
+@@ -1975,6 +1976,7 @@ async fn run_sampling_request(
          if first_attempt && turn_context.config.notify.is_some() {
              notify_messages = legacy_notify_input_messages(&prompt.input);
          }
@@ -3795,7 +4173,7 @@ diff --git a/codex-rs/core/src/session/turn.rs b/codex-rs/core/src/session/turn.
          let _native_search = crate::model_search::SearchOwner::reserve_server_fallback(
              &step_context.extension_data,
              &sess.services.thread_extension_data,
-@@ -2016,6 +2018,7 @@
+@@ -2016,6 +2018,7 @@ async fn run_sampling_request(
              prompt,
              pending_audio,
              input_item_count,
@@ -3803,7 +4181,7 @@ diff --git a/codex-rs/core/src/session/turn.rs b/codex-rs/core/src/session/turn.
              cancellation_token.child_token(),
              &mut draining_for_mailbox,
          )
-@@ -2898,6 +2901,7 @@
+@@ -2898,6 +2901,7 @@ async fn try_run_sampling_request(
      prompt: Prompt,
      mut pending_audio: Option<codex_history::AcceptedFileAudio>,
      input_item_count: usize,
@@ -3811,7 +4189,7 @@ diff --git a/codex-rs/core/src/session/turn.rs b/codex-rs/core/src/session/turn.
      cancellation_token: CancellationToken,
      draining_for_mailbox: &mut bool,
  ) -> CodexResult<SamplingRequestResult> {
-@@ -3780,6 +3784,9 @@
+@@ -3780,6 +3784,9 @@ async fn try_run_sampling_request(
          })
          .await;
      }
@@ -3821,8 +4199,41 @@ diff --git a/codex-rs/core/src/session/turn.rs b/codex-rs/core/src/session/turn.
      flush_assistant_text_segments_all(
          &sess,
          &turn_context,
+diff --git a/codex-rs/core/src/tasks/lifecycle.rs b/codex-rs/core/src/tasks/lifecycle.rs
+index 9fab93c..3c49b3d 100644
+--- a/codex-rs/core/src/tasks/lifecycle.rs
++++ b/codex-rs/core/src/tasks/lifecycle.rs
+@@ -110,11 +110,28 @@ impl Session {
+         error: CodexErrorInfo,
+         error_details: &CodexErrorDetails,
+     ) {
++        self.emit_turn_error_with_gateway_status(turn_context, error, error_details, None)
++            .await;
++    }
++
++    pub(crate) async fn emit_turn_error_with_gateway_status(
++        &self,
++        turn_context: &TurnContext,
++        error: CodexErrorInfo,
++        error_details: &CodexErrorDetails,
++        provider_gateway_status: Option<u16>,
++    ) {
++        let managed_gateway_failure = provider_gateway_status.filter(|_| {
++            self.managed_participant.is_bound()
++                && self.managed_participant.is_root_member()
++                && self.managed_participant.ensure_unheld().is_ok()
++        });
+         for contributor in self.services.extensions.turn_lifecycle_contributors() {
+             contributor
+                 .on_turn_error(codex_extension_api::TurnErrorInput {
+                     turn_id: turn_context.sub_id.as_str(),
+                     error: error.clone(),
++                    managed_gateway_failure,
+                     error_details,
+                     session_store: &self.services.session_extension_data,
+                     thread_store: &self.services.thread_extension_data,
 diff --git a/codex-rs/core/src/tools/code_mode/execute_handler.rs b/codex-rs/core/src/tools/code_mode/execute_handler.rs
-index 756c8057d88d5f8bcd91d9cd02be07612c283bfa..7707016477e00d4d316168455ca4fd9d1bc834ca 100644
+index 756c805..7707016 100644
 --- a/codex-rs/core/src/tools/code_mode/execute_handler.rs
 +++ b/codex-rs/core/src/tools/code_mode/execute_handler.rs
 @@ -77,6 +77,9 @@ impl CodeModeExecuteHandler {
@@ -3875,10 +4286,10 @@ index 756c8057d88d5f8bcd91d9cd02be07612c283bfa..7707016477e00d4d316168455ca4fd9d
          matches!(payload, ToolPayload::Custom { .. })
      }
 diff --git a/codex-rs/core/src/tools/code_mode/wait_handler.rs b/codex-rs/core/src/tools/code_mode/wait_handler.rs
-index 1d3bc5643fda40e07863269b32c6654def871609..4ab2e528f15b15da17f370e326537a4a2b4fc4f2 100644
+index 1d3bc56..4ab2e52 100644
 --- a/codex-rs/core/src/tools/code_mode/wait_handler.rs
 +++ b/codex-rs/core/src/tools/code_mode/wait_handler.rs
-@@ -10,9 +10,12 @@
+@@ -10,9 +10,12 @@ use crate::tools::registry::PostToolUsePayload;
  use crate::tools::registry::PreToolUsePayload;
  use crate::tools::registry::ToolExecutor;
  use codex_code_mode::RuntimeResponse;
@@ -3888,10 +4299,10 @@ index 1d3bc5643fda40e07863269b32c6654def871609..4ab2e528f15b15da17f370e326537a4a
  use codex_tools::ToolName;
  use codex_tools::ToolSpec;
 +use tokio_util::sync::CancellationToken;
-
+ 
  use super::DEFAULT_WAIT_YIELD_TIME_MS;
  use super::ExecContext;
-@@ -29,16 +32,54 @@
+@@ -29,16 +32,54 @@ pub struct CodeModeWaitHandler {
  #[derive(Debug, Deserialize)]
  struct ExecWaitArgs {
      cell_id: String,
@@ -3903,7 +4314,7 @@ index 1d3bc5643fda40e07863269b32c6654def871609..4ab2e528f15b15da17f370e326537a4a
      #[serde(default)]
      terminate: bool,
  }
-
+ 
 -fn default_wait_yield_time_ms() -> u64 {
 -    DEFAULT_WAIT_YIELD_TIME_MS
 +// A bounded observation belongs to the Code Mode transport. An empty timer result
@@ -3948,9 +4359,9 @@ index 1d3bc5643fda40e07863269b32c6654def871609..4ab2e528f15b15da17f370e326537a4a
 +    wake.cancel();
 +    observe.await
  }
-
+ 
  fn parse_arguments<T>(arguments: &str) -> Result<T, FunctionCallError>
-@@ -126,6 +167,9 @@
+@@ -126,6 +167,9 @@ impl CodeModeWaitHandler {
                  let started_at = std::time::Instant::now();
                  telemetry.cell_id = Some(args.cell_id.clone());
                  let cell_id = codex_code_mode::CellId::new(args.cell_id);
@@ -3960,7 +4371,7 @@ index 1d3bc5643fda40e07863269b32c6654def871609..4ab2e528f15b15da17f370e326537a4a
                  let wait_response = if args.terminate {
                      exec.session
                          .services
-@@ -136,18 +180,20 @@
+@@ -136,18 +180,20 @@ impl CodeModeWaitHandler {
                          })
                          .await
                  } else {
@@ -3993,17 +4404,17 @@ index 1d3bc5643fda40e07863269b32c6654def871609..4ab2e528f15b15da17f370e326537a4a
                  }
                  .map_err(|error| {
                      telemetry.finish(/*success*/ false);
-@@ -183,6 +229,9 @@
+@@ -182,6 +228,9 @@ impl CodeModeWaitHandler {
+                                 runtime_cell_id.as_str(),
                              )
                              .record_ended(response);
-                         exec.session
++                        exec.session
 +                            .managed_participant
 +                            .finish_code_mode_execution(runtime_cell_id.as_str());
-+                        exec.session
+                         exec.session
                              .services
                              .code_mode_service
-                             .finish_cell_dispatch(runtime_cell_id);
-@@ -203,9 +252,10 @@
+@@ -203,9 +252,10 @@ impl CodeModeWaitHandler {
                  if let Some(code_mode_host_duration) = wait_response.code_mode_host_duration() {
                      telemetry.record_code_mode_host_duration(code_mode_host_duration);
                  }
@@ -4016,9 +4427,9 @@ index 1d3bc5643fda40e07863269b32c6654def871609..4ab2e528f15b15da17f370e326537a4a
                      .unwrap_or_else(|| started_at.elapsed());
                  Ok(boxed_tool_output(handle_runtime_response(
                      &step_context.settings.model_info,
-@@ -230,6 +280,21 @@
+@@ -230,6 +280,21 @@ impl CodeModeWaitHandler {
  }
-
+ 
  impl CoreToolRuntime for CodeModeWaitHandler {
 +    fn managed_tool_details(
 +        &self,
@@ -4038,8 +4449,30 @@ index 1d3bc5643fda40e07863269b32c6654def871609..4ab2e528f15b15da17f370e326537a4a
      fn pre_tool_use_payload(&self, _invocation: &ToolInvocation) -> Option<PreToolUsePayload> {
          // Code-mode `wait` is runtime control for an existing code cell, not a
          // standalone user action. Tool calls made from code mode still flow
+diff --git a/codex-rs/core/src/tools/code_mode/wait_spec.rs b/codex-rs/core/src/tools/code_mode/wait_spec.rs
+index b1ec01f..60d769f 100644
+--- a/codex-rs/core/src/tools/code_mode/wait_spec.rs
++++ b/codex-rs/core/src/tools/code_mode/wait_spec.rs
+@@ -15,7 +15,7 @@ pub(crate) fn create_wait_tool(
+         (
+             "yield_time_ms".to_string(),
+             JsonSchema::number(Some(
+-                "Wait before yielding more output. Defaults to 10000 ms.".to_string(),
++                "Set a timed yield to do other work. Omit to wait for an event in a managed Mission, or for 10000 ms otherwise.".to_string(),
+             )),
+         ),
+         (
+@@ -111,7 +111,7 @@ mod tests {
+                         (
+                             "yield_time_ms".to_string(),
+                             JsonSchema::number(Some(
+-                                "Wait before yielding more output. Defaults to 10000 ms."
++                                "Set a timed yield to do other work. Omit to wait for an event in a managed Mission, or for 10000 ms otherwise."
+                                     .to_string(),
+                             )),
+                         ),
 diff --git a/codex-rs/core/src/tools/registry.rs b/codex-rs/core/src/tools/registry.rs
-index 1976726bdc735d5cec716a1892a3396f088eeb49..98e5091514efddff1c7286797c92d7ac62bfa021 100644
+index 1976726..98e5091 100644
 --- a/codex-rs/core/src/tools/registry.rs
 +++ b/codex-rs/core/src/tools/registry.rs
 @@ -67,6 +67,15 @@ pub(crate) trait CoreToolRuntime: ToolExecutor<ToolInvocation> {
@@ -4103,7 +4536,7 @@ index 1976726bdc735d5cec716a1892a3396f088eeb49..98e5091514efddff1c7286797c92d7ac
              None => {
                  let message = unsupported_tool_call_message(&invocation.payload, &tool_name);
 diff --git a/codex-rs/core/src/unified_exec/mod.rs b/codex-rs/core/src/unified_exec/mod.rs
-index 466af4bd86ab188cd0afa2d30a794257a2067f53..0ed5eef24657554ebf16bf6cebce07ccf2d40051 100644
+index 466af4b..0ed5eef 100644
 --- a/codex-rs/core/src/unified_exec/mod.rs
 +++ b/codex-rs/core/src/unified_exec/mod.rs
 @@ -23,6 +23,7 @@
@@ -4183,7 +4616,7 @@ index 466af4bd86ab188cd0afa2d30a794257a2067f53..0ed5eef24657554ebf16bf6cebce07cc
      process: Arc<UnifiedExecProcess>,
      plugin_metrics_sidecar: Option<SharedPluginMetricsSidecar>,
 diff --git a/codex-rs/core/src/unified_exec/process.rs b/codex-rs/core/src/unified_exec/process.rs
-index f9afaaa41d5349e519ca45585bcd05954655dd4d..cd7112805176845631fd1909715afccbafc4dd50 100644
+index f9afaaa..9ba48ff 100644
 --- a/codex-rs/core/src/unified_exec/process.rs
 +++ b/codex-rs/core/src/unified_exec/process.rs
 @@ -107,6 +107,8 @@ pub(crate) struct UnifiedExecProcess {
@@ -4223,8 +4656,68 @@ index f9afaaa41d5349e519ca45585bcd05954655dd4d..cd7112805176845631fd1909715afccb
      pub(super) fn mark_timed_out(&self) {
          self.timed_out.store(true, Ordering::Release);
      }
+@@ -281,6 +297,21 @@ impl UnifiedExecProcess {
+         }
+     }
+ 
++    /// Forward SIGTERM to the original process group without aborting output or
++    /// wait tasks so the Linux sandbox supervisor can reap bwrap and emit its
++    /// trusted settlement receipt.
++    pub(super) async fn sigterm(&self) -> Result<(), UnifiedExecError> {
++        match &self.process_handle {
++            ProcessHandle::Local(process_handle) => process_handle
++                .signal(PtyProcessSignal::Terminate)
++                .map_err(|err| UnifiedExecError::process_failed(err.to_string())),
++            ProcessHandle::ExecServer(process_handle) => process_handle
++                .signal(ExecServerProcessSignal::Terminate)
++                .await
++                .map_err(|err| UnifiedExecError::process_failed(err.to_string())),
++        }
++    }
++
+     pub(super) fn fail_and_terminate(&self, message: String) {
+         let state = self.state_rx.borrow().clone();
+         if state.failure_message.is_none() {
+@@ -289,6 +320,37 @@ impl UnifiedExecProcess {
+         self.terminate();
+     }
+ 
++    /// On Linux managed-custody commands, attempt graceful SIGTERM settlement
++    /// before escalating to SIGKILL so network denials preserve trusted
++    /// descendant settlement instead of stranding unestablished commands.
++    pub(super) async fn fail_and_terminate_for_network_denial(&self, message: String) {
++        let state = self.state_rx.borrow().clone();
++        if state.failure_message.is_none() {
++            let _ = self.state_tx.send_replace(state.failed(message));
++        }
++        #[cfg(target_os = "linux")]
++        if let (ProcessHandle::Local(process_handle), Some(_)) =
++            (&self.process_handle, &self.managed_custody)
++        {
++            if !process_handle.has_exited() {
++                let _ = self.sigterm().await;
++            }
++            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
++            loop {
++                if process_handle.has_exited() && self.descendant_status() == "settled" {
++                    self.finish_termination();
++                    return;
++                }
++                let now = tokio::time::Instant::now();
++                if now >= deadline {
++                    break;
++                }
++                tokio::time::sleep((deadline - now).min(Duration::from_millis(25))).await;
++            }
++        }
++        self.terminate();
++    }
++
+     async fn snapshot_output(&self) -> Vec<u8> {
+         let guard = self.output.output_buffer.lock().await;
+         guard.pending.to_bytes()
 diff --git a/codex-rs/core/src/unified_exec/process_manager.rs b/codex-rs/core/src/unified_exec/process_manager.rs
-index 315dbee40276aa415982ec7ec00689526eceba43..4b6a758342f14ec0587efd7852a40268968d73ac 100644
+index 315dbee..416ac4a 100644
 --- a/codex-rs/core/src/unified_exec/process_manager.rs
 +++ b/codex-rs/core/src/unified_exec/process_manager.rs
 @@ -48,6 +48,8 @@ use crate::unified_exec::MAX_UNIFIED_EXEC_PROCESSES;
@@ -4357,7 +4850,34 @@ index 315dbee40276aa415982ec7ec00689526eceba43..4b6a758342f14ec0587efd7852a40268
  /// Test-only override for deterministic unified exec process IDs.
  ///
  /// In production builds this value should remain at its default (`false`) and
-@@ -445,6 +561,508 @@ fn terminate_process_on_network_denial(
+@@ -375,13 +491,13 @@ async fn finish_deferred_network_approval_after_process_exit_for_session(
+     finish_deferred_network_approval_for_session(session, deferred).await
+ }
+ 
+-fn fail_process_with_message(process: &UnifiedExecProcess, message: String) -> UnifiedExecError {
+-    if let Some(message) = process.failure_message() {
+-        process.terminate();
+-        return UnifiedExecError::process_failed(message);
+-    }
+-
+-    process.fail_and_terminate(message.clone());
++async fn fail_process_with_message(
++    process: &UnifiedExecProcess,
++    message: String,
++) -> UnifiedExecError {
++    process
++        .fail_and_terminate_for_network_denial(message.clone())
++        .await;
+     UnifiedExecError::process_failed(process.failure_message().unwrap_or(message))
+ }
+ 
+@@ -440,11 +556,514 @@ fn terminate_process_on_network_denial(
+         }
+         let session = session.upgrade();
+         let message = network_denial_message_for_session(session.as_ref(), Some(deferred)).await;
+-        process.fail_and_terminate(message);
++        process.fail_and_terminate_for_network_denial(message).await;
+     })
  }
  
  impl UnifiedExecProcessManager {
@@ -4431,7 +4951,7 @@ index 315dbee40276aa415982ec7ec00689526eceba43..4b6a758342f14ec0587efd7852a40268
 +                }
 +            });
 +        }
-+        if !matches!(action, "poll" | "write" | "interrupt" | "terminate") {
++        if !matches!(action, "poll" | "write" | "interrupt" | "sigterm" | "terminate") {
 +            return Err("unsupported managed command action".into());
 +        }
 +        // Polling is a non-draining observation of this retained original
@@ -4593,6 +5113,7 @@ index 315dbee40276aa415982ec7ec00689526eceba43..4b6a758342f14ec0587efd7852a40268
 +                                    .await
 +                            }
 +                            "interrupt" => retained.process.interrupt().await,
++                            "sigterm" => retained.process.sigterm().await,
 +                            "terminate" => retained.process.terminate_confirmed().await,
 +                            _ => unreachable!("validated action"),
 +                        };
@@ -4866,7 +5387,7 @@ index 315dbee40276aa415982ec7ec00689526eceba43..4b6a758342f14ec0587efd7852a40268
      pub(crate) async fn allocate_process_id(&self) -> i32 {
          loop {
              let mut store = self.process_store.lock().await;
-@@ -565,6 +1183,34 @@ impl UnifiedExecProcessManager {
+@@ -565,6 +1184,34 @@ impl UnifiedExecProcessManager {
              )
          });
  
@@ -4901,7 +5422,43 @@ index 315dbee40276aa415982ec7ec00689526eceba43..4b6a758342f14ec0587efd7852a40268
          let output_buffer = Arc::clone(&process.output_handles().output_buffer);
          let model_context = context.step_context.model_context();
          let mut event_ctx = ToolEventCtx::new(
-@@ -913,78 +1559,8 @@ impl UnifiedExecProcessManager {
+@@ -703,7 +1350,7 @@ impl UnifiedExecProcessManager {
+             )
+             .await;
+             self.release_process_id(request.process_id).await;
+-            return Err(fail_process_with_message(process.as_ref(), message));
++            return Err(fail_process_with_message(process.as_ref(), message).await);
+         }
+         if let Some(message) = process.failure_message() {
+             let finish_result = finish_deferred_network_approval_for_session(
+@@ -726,7 +1373,7 @@ impl UnifiedExecProcessManager {
+             .await;
+             self.release_process_id(request.process_id).await;
+             if let Err(message) = finish_result {
+-                return Err(fail_process_with_message(process.as_ref(), message));
++                return Err(fail_process_with_message(process.as_ref(), message).await);
+             }
+             return Err(UnifiedExecError::process_failed(message));
+         }
+@@ -755,7 +1402,7 @@ impl UnifiedExecProcessManager {
+                         )
+                         .await
+                     {
+-                        return Err(fail_process_with_message(entry.process.as_ref(), message));
++                        return Err(fail_process_with_message(entry.process.as_ref(), message).await);
+                     }
+                     if !completion
+                         .as_ref()
+@@ -813,7 +1460,7 @@ impl UnifiedExecProcessManager {
+                 )
+                 .await;
+                 self.release_process_id(request.process_id).await;
+-                return Err(fail_process_with_message(process.as_ref(), message));
++                return Err(fail_process_with_message(process.as_ref(), message).await);
+             }
+             let exit_code = process.exit_code();
+             let exit = exit_code.unwrap_or(-1);
+@@ -913,78 +1560,8 @@ impl UnifiedExecProcessManager {
          }
          // Serialize writes and polls on the original terminal.
          let _interaction_guard = locked_process.interaction_lock().lock_owned().await;
@@ -4982,7 +5539,34 @@ index 315dbee40276aa415982ec7ec00689526eceba43..4b6a758342f14ec0587efd7852a40268
  
          // Revalidate the identity after approval: a removed process ID can be reused.
          let PreparedProcessHandles {
-@@ -1149,6 +1725,88 @@ impl UnifiedExecProcessManager {
+@@ -1071,7 +1648,7 @@ impl UnifiedExecProcessManager {
+                 network_denial_message_for_session(session.as_ref(), network_approval.clone())
+                     .await;
+             self.release_process(process_id, Some(locked_process)).await;
+-            return Err(fail_process_with_message(process.as_ref(), message));
++            return Err(fail_process_with_message(process.as_ref(), message).await);
+         }
+         if let Some(message) = process.failure_message() {
+             let finish_result = finish_deferred_network_approval_for_session(
+@@ -1081,7 +1658,7 @@ impl UnifiedExecProcessManager {
+             .await;
+             self.release_process(process_id, Some(locked_process)).await;
+             if let Err(message) = finish_result {
+-                return Err(fail_process_with_message(process.as_ref(), message));
++                return Err(fail_process_with_message(process.as_ref(), message).await);
+             }
+             return Err(UnifiedExecError::process_failed(message));
+         }
+@@ -1102,7 +1679,7 @@ impl UnifiedExecProcessManager {
+                 if let Err(message) =
+                     finish_network_approval_after_process_exit_for_entry(&entry).await
+                 {
+-                    return Err(fail_process_with_message(entry.process.as_ref(), message));
++                    return Err(fail_process_with_message(entry.process.as_ref(), message).await);
+                 }
+                 (None, exit_code, call_id)
+             }
+@@ -1149,6 +1726,88 @@ impl UnifiedExecProcessManager {
          Ok(response)
      }
  
@@ -5071,7 +5655,7 @@ index 315dbee40276aa415982ec7ec00689526eceba43..4b6a758342f14ec0587efd7852a40268
      async fn refresh_process_state(
          &self,
          process_id: i32,
-@@ -1262,6 +1920,7 @@ impl UnifiedExecProcessManager {
+@@ -1262,6 +1921,7 @@ impl UnifiedExecProcessManager {
      ) {
          let plugin_metrics_sidecar =
              metrics_sidecar.map(|sidecar| Arc::new(std::sync::Mutex::new(Some(sidecar))));
@@ -5079,7 +5663,7 @@ index 315dbee40276aa415982ec7ec00689526eceba43..4b6a758342f14ec0587efd7852a40268
          let entry = ProcessEntry {
              process: Arc::clone(&process),
              plugin_metrics_sidecar: plugin_metrics_sidecar.clone(),
-@@ -1279,7 +1938,13 @@ impl UnifiedExecProcessManager {
+@@ -1279,7 +1939,13 @@ impl UnifiedExecProcessManager {
          };
          let pruned_entry = {
              let mut store = self.process_store.lock().await;
@@ -5094,7 +5678,7 @@ index 315dbee40276aa415982ec7ec00689526eceba43..4b6a758342f14ec0587efd7852a40268
              store.processes.insert(process_id, entry);
              pruned_entry
          };
-@@ -1409,6 +2074,47 @@ impl UnifiedExecProcessManager {
+@@ -1409,6 +2075,47 @@ impl UnifiedExecProcessManager {
          if request.command.is_empty() {
              return Err(UnifiedExecError::MissingCommandLine);
          }
@@ -5142,7 +5726,7 @@ index 315dbee40276aa415982ec7ec00689526eceba43..4b6a758342f14ec0587efd7852a40268
          let network_proxy_restricting_sid = {
              #[cfg(target_os = "windows")]
              {
-@@ -1453,7 +2159,7 @@ impl UnifiedExecProcessManager {
+@@ -1453,7 +2160,7 @@ impl UnifiedExecProcessManager {
                  None
              };
          let spawn_result = codex_sandboxing::spawn_process(codex_sandboxing::SpawnRequest {
@@ -5151,7 +5735,7 @@ index 315dbee40276aa415982ec7ec00689526eceba43..4b6a758342f14ec0587efd7852a40268
              cwd: native_cwd.as_path(),
              env: &request.env,
              arg0: &request.arg0,
-@@ -1461,12 +2167,22 @@ impl UnifiedExecProcessManager {
+@@ -1461,12 +2168,22 @@ impl UnifiedExecProcessManager {
              windows_sandbox,
              tty,
              stdin_open: tty,
@@ -5176,92 +5760,35 @@ index 315dbee40276aa415982ec7ec00689526eceba43..4b6a758342f14ec0587efd7852a40268
      }
  
      #[tracing::instrument(
-diff --git a/codex-rs/hooks/src/registry.rs b/codex-rs/hooks/src/registry.rs
-index 244ef754313b297515062922c31a68eae6ebca19..a448c5c14cc9a33e8f34e9b756d4dd472b7638f3 100644
---- a/codex-rs/hooks/src/registry.rs
-+++ b/codex-rs/hooks/src/registry.rs
-@@ -72,6 +72,13 @@ pub struct Hooks {
+diff --git a/codex-rs/exec-server-protocol/src/protocol.rs b/codex-rs/exec-server-protocol/src/protocol.rs
+index 5ff06e0..c641f18 100644
+--- a/codex-rs/exec-server-protocol/src/protocol.rs
++++ b/codex-rs/exec-server-protocol/src/protocol.rs
+@@ -576,6 +576,7 @@ pub struct WriteResponse {
+ #[serde(rename_all = "camelCase")]
+ pub enum ProcessSignal {
+     Interrupt,
++    Terminate,
  }
  
- impl Hooks {
-+    /// Whether this captured runtime can execute configured or legacy hooks.
-+    /// Used by managed hosts whose retained-process custody does not include
-+    /// detached native hook jobs. No configured hook is silently disabled.
-+    pub fn has_configured_handlers(&self) -> bool {
-+        !self.after_agent.is_empty() || !self.engine.handlers.is_empty()
-+    }
-+
-     /// Bind this session's hook runtime and output files to its thread, rejecting unloadable
-     /// required managed hooks.
-     pub fn new(
-diff --git a/codex-rs/tui/src/app_server_session.rs b/codex-rs/tui/src/app_server_session.rs
-index 7a026d04c51d6a46283bf1e00abfa94bea04f12d..44a3fc383b74c08f7a596cfa622dde200a33de88 100644
---- a/codex-rs/tui/src/app_server_session.rs
-+++ b/codex-rs/tui/src/app_server_session.rs
-@@ -1825,6 +1825,7 @@ impl AppServerSession {
-             .request_typed(ClientRequest::ThreadInjectItems {
-                 request_id,
-                 params: ThreadInjectItemsParams {
-+                    managed_context: None,
-                     thread_id: thread_id.to_string(),
-                     items,
-                 },
-diff --git a/codex-rs/network-proxy/src/certs.rs b/codex-rs/network-proxy/src/certs.rs
---- a/codex-rs/network-proxy/src/certs.rs
-+++ b/codex-rs/network-proxy/src/certs.rs
-@@ -303,4 +303,16 @@
- fn managed_ca_dir() -> Result<PathBuf> {
-+    // The RH Host masks its entire credential home. Store public proxy CA
-+    // artifacts and their lifecycle locks in its private runtime instead, so
-+    // the sandbox can mount only the current content-addressed public bundle.
-+    // The process-local signing key remains in memory.
-+    if let Some(dir) = std::env::var_os("CODEX_RH_MANAGED_PROXY_CA_DIR") {
-+        let dir = PathBuf::from(dir);
-+        anyhow::ensure!(
-+            dir.is_absolute(),
-+            "RH managed proxy certificate directory must be absolute"
-+        );
-+        return Ok(dir);
-+    }
-     let codex_home =
-         find_codex_home().context("failed to resolve CODEX_HOME for managed MITM CA")?;
-     Ok(codex_home.join(MANAGED_MITM_CA_DIR).to_path_buf())
-diff --git a/codex-rs/core/src/tasks/lifecycle.rs b/codex-rs/core/src/tasks/lifecycle.rs
---- a/codex-rs/core/src/tasks/lifecycle.rs
-+++ b/codex-rs/core/src/tasks/lifecycle.rs
-@@ -110,11 +110,28 @@
-         error: CodexErrorInfo,
-         error_details: &CodexErrorDetails,
-     ) {
-+        self.emit_turn_error_with_gateway_status(turn_context, error, error_details, None)
-+            .await;
-+    }
-+
-+    pub(crate) async fn emit_turn_error_with_gateway_status(
-+        &self,
-+        turn_context: &TurnContext,
-+        error: CodexErrorInfo,
-+        error_details: &CodexErrorDetails,
-+        provider_gateway_status: Option<u16>,
-+    ) {
-+        let managed_gateway_failure = provider_gateway_status.filter(|_| {
-+            self.managed_participant.is_bound()
-+                && self.managed_participant.is_root_member()
-+                && self.managed_participant.ensure_unheld().is_ok()
-+        });
-         for contributor in self.services.extensions.turn_lifecycle_contributors() {
-             contributor
-                 .on_turn_error(codex_extension_api::TurnErrorInput {
-                     turn_id: turn_context.sub_id.as_str(),
-                     error: error.clone(),
-+                    managed_gateway_failure,
-                     error_details,
-                     session_store: &self.services.session_extension_data,
-                     thread_store: &self.services.thread_extension_data,
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+diff --git a/codex-rs/exec-server/src/local_process.rs b/codex-rs/exec-server/src/local_process.rs
+index e0f0a81..6338c84 100644
+--- a/codex-rs/exec-server/src/local_process.rs
++++ b/codex-rs/exec-server/src/local_process.rs
+@@ -996,6 +996,7 @@ impl LocalProcess {
+ fn pty_process_signal(signal: ProcessSignal) -> PtyProcessSignal {
+     match signal {
+         ProcessSignal::Interrupt => PtyProcessSignal::Interrupt,
++        ProcessSignal::Terminate => PtyProcessSignal::Terminate,
+     }
+ }
+ 
 diff --git a/codex-rs/ext/extension-api/src/contributors/turn_lifecycle.rs b/codex-rs/ext/extension-api/src/contributors/turn_lifecycle.rs
+index c6c7571..6ee1c49 100644
 --- a/codex-rs/ext/extension-api/src/contributors/turn_lifecycle.rs
 +++ b/codex-rs/ext/extension-api/src/contributors/turn_lifecycle.rs
-@@ -70,6 +70,8 @@
+@@ -70,6 +70,8 @@ pub struct TurnErrorInput<'a> {
      pub turn_id: &'a str,
      /// Error surfaced by the host for this turn.
      pub error: CodexErrorInfo,
@@ -5271,9 +5798,10 @@ diff --git a/codex-rs/ext/extension-api/src/contributors/turn_lifecycle.rs b/cod
      pub error_details: &'a CodexErrorDetails,
      /// Store scoped to the host session runtime.
 diff --git a/codex-rs/ext/goal/Cargo.toml b/codex-rs/ext/goal/Cargo.toml
+index 3939da1..4113dc5 100644
 --- a/codex-rs/ext/goal/Cargo.toml
 +++ b/codex-rs/ext/goal/Cargo.toml
-@@ -26,7 +26,7 @@
+@@ -26,7 +26,7 @@ codex-tools = { workspace = true }
  codex-utils-template = { workspace = true }
  serde = { workspace = true, features = ["derive"] }
  serde_json = { workspace = true }
@@ -5283,9 +5811,10 @@ diff --git a/codex-rs/ext/goal/Cargo.toml b/codex-rs/ext/goal/Cargo.toml
  
  [dev-dependencies]
 diff --git a/codex-rs/ext/goal/src/extension.rs b/codex-rs/ext/goal/src/extension.rs
+index 0f2f07f..42071ac 100644
 --- a/codex-rs/ext/goal/src/extension.rs
 +++ b/codex-rs/ext/goal/src/extension.rs
-@@ -205,6 +205,7 @@
+@@ -205,6 +205,7 @@ where
      fn on_thread_stop<'a>(&'a self, input: ThreadStopInput<'a>) -> ExtensionFuture<'a, ()> {
          Box::pin(async move {
              if let Some(runtime) = goal_runtime_handle(input.thread_store) {
@@ -5293,7 +5822,7 @@ diff --git a/codex-rs/ext/goal/src/extension.rs b/codex-rs/ext/goal/src/extensio
                  self.goal_service.unregister_runtime(&runtime);
              }
          })
-@@ -321,6 +322,12 @@
+@@ -321,6 +322,12 @@ where
              }
  
              let turn_id = input.turn_store.level_id();
@@ -5306,7 +5835,7 @@ diff --git a/codex-rs/ext/goal/src/extension.rs b/codex-rs/ext/goal/src/extensio
              if let Some(expected_goal_id) =
                  runtime.accounting_state().execution_failure_goal(turn_id)
                  && let Err(err) = runtime
-@@ -426,8 +433,11 @@
+@@ -426,8 +433,11 @@ where
                  return;
              };
  
@@ -5321,6 +5850,7 @@ diff --git a/codex-rs/ext/goal/src/extension.rs b/codex-rs/ext/goal/src/extensio
                  // retries were exhausted. Block the goal to prevent automatic
                  // continuation from looping and consuming tokens, as can happen
 diff --git a/codex-rs/ext/goal/src/runtime.rs b/codex-rs/ext/goal/src/runtime.rs
+index e966119..777628a 100644
 --- a/codex-rs/ext/goal/src/runtime.rs
 +++ b/codex-rs/ext/goal/src/runtime.rs
 @@ -1,7 +1,10 @@
@@ -5334,7 +5864,7 @@ diff --git a/codex-rs/ext/goal/src/runtime.rs b/codex-rs/ext/goal/src/runtime.rs
  
  use codex_core::StartIfIdleSubmission;
  use codex_core::ThreadManager;
-@@ -37,9 +40,17 @@
+@@ -37,11 +40,19 @@ pub(crate) struct GoalRuntimeConfig {
  
  pub(crate) enum ActiveGoalStopReason {
      TurnError,
@@ -5342,17 +5872,19 @@ diff --git a/codex-rs/ext/goal/src/runtime.rs b/codex-rs/ext/goal/src/runtime.rs
      UsageLimit,
      ExecutionUnavailable { expected_goal_id: String },
      EmptyResponse,
-+}
-+
+ }
+ 
 +struct ProviderCooldown {
 +    goal_id: String,
 +    turn_id: String,
 +    consecutive: u32,
 +    eligible_at: tokio::time::Instant,
- }
- 
++}
++
  struct GoalRuntimeInner {
-@@ -55,6 +66,7 @@
+     thread_id: ThreadId,
+     state_dbs: Arc<codex_state::StateRuntime>,
+@@ -55,6 +66,7 @@ struct GoalRuntimeInner {
      tools_available_for_thread: bool,
      tools_visible_for_thread: bool,
      goal_state_lock: Semaphore,
@@ -5360,7 +5892,7 @@ diff --git a/codex-rs/ext/goal/src/runtime.rs b/codex-rs/ext/goal/src/runtime.rs
  }
  
  pub(crate) struct AccountedGoalProgress {
-@@ -109,6 +121,7 @@
+@@ -109,6 +121,7 @@ impl GoalRuntimeHandle {
                  tools_available_for_thread: config.tools_available_for_thread,
                  tools_visible_for_thread: config.tools_visible_for_thread,
                  goal_state_lock: Semaphore::new(/*permits*/ 1),
@@ -5368,7 +5900,7 @@ diff --git a/codex-rs/ext/goal/src/runtime.rs b/codex-rs/ext/goal/src/runtime.rs
              }),
          }
      }
-@@ -195,6 +208,7 @@
+@@ -195,6 +208,7 @@ impl GoalRuntimeHandle {
              return Ok(());
          }
  
@@ -5376,7 +5908,7 @@ diff --git a/codex-rs/ext/goal/src/runtime.rs b/codex-rs/ext/goal/src/runtime.rs
          self.inner.accounting_state.reset_empty_responses();
          let replaced_existing_goal = previous_goal
              .as_ref()
-@@ -261,6 +275,7 @@
+@@ -261,6 +275,7 @@ impl GoalRuntimeHandle {
              return Ok(());
          }
  
@@ -5384,7 +5916,7 @@ diff --git a/codex-rs/ext/goal/src/runtime.rs b/codex-rs/ext/goal/src/runtime.rs
          self.inner.analytics.cleared(&goal);
          self.inner.accounting_state.clear_active_goal();
          Ok(())
-@@ -310,7 +325,16 @@
+@@ -310,7 +325,16 @@ impl GoalRuntimeHandle {
              return Ok(());
          }
  
@@ -5401,7 +5933,7 @@ diff --git a/codex-rs/ext/goal/src/runtime.rs b/codex-rs/ext/goal/src/runtime.rs
              ActiveGoalStopReason::TurnError => {
                  ("turn-error", codex_state::ThreadGoalStatus::Blocked, None)
              }
-@@ -370,6 +394,13 @@
+@@ -370,6 +394,13 @@ impl GoalRuntimeHandle {
              self.inner.accounting_state.clear_active_goal();
              return Ok(());
          }
@@ -5415,7 +5947,7 @@ diff --git a/codex-rs/ext/goal/src/runtime.rs b/codex-rs/ext/goal/src/runtime.rs
          let previous_status = Some(active_goal.status);
          let Some(goal) = self
              .inner
-@@ -431,7 +462,87 @@
+@@ -431,7 +462,87 @@ impl GoalRuntimeHandle {
          Ok(())
      }
  
@@ -5503,7 +6035,7 @@ diff --git a/codex-rs/ext/goal/src/runtime.rs b/codex-rs/ext/goal/src/runtime.rs
          if !self.tools_available() {
              self.inner.accounting_state.clear_active_goal();
              return Ok(());
-@@ -459,6 +570,14 @@
+@@ -459,6 +570,14 @@ impl GoalRuntimeHandle {
              tracing::debug!("skipping goal continuation because live thread is unavailable");
              return Ok(());
          };
@@ -5518,11 +6050,10 @@ diff --git a/codex-rs/ext/goal/src/runtime.rs b/codex-rs/ext/goal/src/runtime.rs
  
          let Some(goal) = self
              .inner
-@@ -474,6 +593,22 @@
-         if goal.status != codex_state::ThreadGoalStatus::Active {
+@@ -475,6 +594,22 @@ impl GoalRuntimeHandle {
              self.inner.accounting_state.clear_active_goal();
              return Ok(());
-+        }
+         }
 +        {
 +            let cooldown = self
 +                .inner
@@ -5538,19 +6069,18 @@ diff --git a/codex-rs/ext/goal/src/runtime.rs b/codex-rs/ext/goal/src/runtime.rs
 +            {
 +                return Ok(());
 +            }
-         }
++        }
          let start_options = thread
              .thread_extension_data()
+             .get::<TurnStartOptions>()
 diff --git a/codex-rs/ext/goal/tests/goal_extension_backend.rs b/codex-rs/ext/goal/tests/goal_extension_backend.rs
+index 8faa045..ced06a8 100644
 --- a/codex-rs/ext/goal/tests/goal_extension_backend.rs
 +++ b/codex-rs/ext/goal/tests/goal_extension_backend.rs
-@@ -867,6 +867,62 @@
-         .await?
-         .ok_or_else(|| anyhow::anyhow!("goal should exist"))?;
-     assert_eq!(codex_state::ThreadGoalStatus::Blocked, goal.status);
-+    Ok(())
-+}
-+
+@@ -870,6 +870,62 @@ async fn turn_error_blocks_goal() -> anyhow::Result<()> {
+     Ok(())
+ }
+ 
 +#[tokio::test]
 +async fn managed_gateway_error_preserves_only_its_existing_active_goal() -> anyhow::Result<()> {
 +    use codex_state::ThreadGoalStatus as Status;
@@ -5604,10 +6134,13 @@ diff --git a/codex-rs/ext/goal/tests/goal_extension_backend.rs b/codex-rs/ext/go
 +        assert_eq!(before.objective, after.objective);
 +        assert_eq!(expected, after.status);
 +    }
-     Ok(())
- }
- 
-@@ -1926,12 +1982,22 @@
++    Ok(())
++}
++
+ #[tokio::test]
+ async fn failed_execution_turns_block_goal_unless_a_tool_succeeds() -> anyhow::Result<()> {
+     for (recovery_turn, status_only_turn, blocking_turn) in
+@@ -1926,12 +1982,22 @@ impl GoalExtensionHarness {
      }
  
      async fn notify_turn_error(&self, turn_id: &str, error: CodexErr) {
@@ -5630,337 +6163,11 @@ diff --git a/codex-rs/ext/goal/tests/goal_extension_backend.rs b/codex-rs/ext/go
                      error_details: error.details(),
                      session_store: &self.session_store,
                      thread_store: &self.thread_store,
-diff --git a/codex-rs/cli/src/doctor.rs b/codex-rs/cli/src/doctor.rs
---- a/codex-rs/cli/src/doctor.rs
-+++ b/codex-rs/cli/src/doctor.rs
-@@ -2506,7 +2506,9 @@
-             format!("handshake transport error: {detail}")
-         }
-         ApiError::Api { status, .. } => format!("handshake API error: {status} [redacted]"),
--        ApiError::Stream(_) => "handshake stream error: [redacted]".to_string(),
-+        ApiError::Stream(_) | ApiError::ResponseBodyNetwork(_) => {
-+            "handshake stream error: [redacted]".to_string()
-+        }
-         ApiError::ResponseIncomplete(_) => {
-             "handshake error: incomplete response: [redacted]".to_string()
-         }
-diff --git a/codex-rs/codex-api/src/api_bridge.rs b/codex-rs/codex-api/src/api_bridge.rs
---- a/codex-rs/codex-api/src/api_bridge.rs
-+++ b/codex-rs/codex-api/src/api_bridge.rs
-@@ -30,6 +30,7 @@
-         ApiError::Transport(_)
-         | ApiError::Api { .. }
-         | ApiError::Stream(_)
-+        | ApiError::ResponseBodyNetwork(_)
-         | ApiError::ContentFilter
-         | ApiError::ResponseIncomplete(_)
-         | ApiError::ContextWindowExceeded
-@@ -67,6 +68,7 @@
-             CodexErr::new(CodexErrorDetails::RateLimitExceeded(message))
-         }
-         ApiError::Stream(msg) => CodexErr::Stream(msg),
-+        ApiError::ResponseBodyNetwork(msg) => CodexErr::response_body_network(msg),
-         ApiError::ContentFilter => CodexErr::new(CodexErrorDetails::ContentFilter),
-         ApiError::ResponseIncomplete(incomplete) => {
-             CodexErr::new(CodexErrorDetails::ResponseIncomplete(incomplete))
-diff --git a/codex-rs/codex-api/src/error.rs b/codex-rs/codex-api/src/error.rs
---- a/codex-rs/codex-api/src/error.rs
-+++ b/codex-rs/codex-api/src/error.rs
-@@ -15,6 +15,9 @@
-     Api { status: StatusCode, message: String },
-     #[error("stream error: {0}")]
-     Stream(String),
-+    /// The SSE response body reader returned a network error after HTTP admission.
-+    #[error("stream error: {0}")]
-+    ResponseBodyNetwork(String),
-     #[error("stream error: Incomplete response returned, reason: content_filter")]
-     ContentFilter,
-     #[error(transparent)]
-diff --git a/codex-rs/codex-api/src/sse/responses.rs b/codex-rs/codex-api/src/sse/responses.rs
---- a/codex-rs/codex-api/src/sse/responses.rs
-+++ b/codex-rs/codex-api/src/sse/responses.rs
-@@ -608,6 +608,11 @@
-                     eventsource_stream::EventStreamError::Transport(
-                         error @ codex_client::TransportError::Policy(_),
-                     ) => ApiError::Transport(error),
-+                    error @ eventsource_stream::EventStreamError::Transport(
-+                        codex_client::TransportError::Network(_),
-+                    ) if response_error.is_none() => {
-+                        ApiError::ResponseBodyNetwork(error.to_string())
-+                    }
-                     error => ApiError::Stream(error.to_string()),
-                 };
-                 let _ = tx_event.send(Err(error)).await;
-@@ -722,6 +727,70 @@
-     use tokio::sync::mpsc;
-     use tokio_test::io::Builder as IoBuilder;
-     use tokio_util::io::ReaderStream;
-+
-+    #[tokio::test]
-+    async fn response_body_network_provenance_survives_without_matching_diagnostic_text() {
-+        let stream = stream::iter([Err(TransportError::Network("fixture decode".into()))]);
-+        let (tx, mut rx) = mpsc::channel(1);
-+        process_sse(Box::pin(stream), tx, idle_timeout(), None).await;
-+        let body_error = rx.recv().await.expect("SSE error").unwrap_err();
-+        assert_matches!(&body_error, ApiError::ResponseBodyNetwork(_));
-+        let plain = match &body_error {
-+            ApiError::ResponseBodyNetwork(message) => ApiError::Stream(message.clone()),
-+            _ => unreachable!(),
-+        };
-+        let mapped = crate::api_bridge::map_api_error(body_error);
-+        let generic = crate::api_bridge::map_api_error(plain);
-+        assert_eq!(mapped.to_string(), generic.to_string());
-+        assert_eq!(
-+            mapped.to_codex_protocol_error(),
-+            generic.to_codex_protocol_error()
-+        );
-+        assert_eq!(
-+            mapped
-+                .with_exhausted_sampling_gateway(Some(503))
-+                .exhausted_sampling_gateway_status(),
-+            Some(503)
-+        );
-+        assert_eq!(
-+            generic
-+                .with_exhausted_sampling_gateway(Some(503))
-+                .exhausted_sampling_gateway_status(),
-+            None
-+        );
-+    }
-+
-+    #[tokio::test]
-+    async fn response_body_network_does_not_mask_an_intervening_provider_failure() {
-+        let data = Bytes::from_static(
-+            b"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"rate_limit_exceeded\"}}}\n\n",
-+        );
-+        let stream = stream::iter([Ok(data), Err(TransportError::Network("fixture".into()))]);
-+        let (tx, mut rx) = mpsc::channel(2);
-+        process_sse(Box::pin(stream), tx, idle_timeout(), None).await;
-+        let error = rx.recv().await.expect("terminal SSE error").unwrap_err();
-+        // Keep the ordinary terminal diagnostic. Earlier provider failure makes
-+        // the later network symptom insufficient to grant Goal recovery.
-+        assert_matches!(error, ApiError::Stream(_));
-+
-+        let denied = TransportError::Policy(codex_http_client::NetworkPolicyDenied::Revoked);
-+        let (tx, mut rx) = mpsc::channel(1);
-+        process_sse(
-+            Box::pin(stream::iter([Err(denied)])),
-+            tx,
-+            idle_timeout(),
-+            None,
-+        )
-+        .await;
-+        let error = rx.recv().await.expect("revoked transport").unwrap_err();
-+        assert_matches!(&error, ApiError::Transport(TransportError::Policy(_)));
-+        assert_eq!(
-+            crate::map_api_error(error)
-+                .with_exhausted_sampling_gateway(Some(503))
-+                .exhausted_sampling_gateway_status(),
-+            None,
-+        );
-+    }
- 
-     async fn collect_events(chunks: &[&[u8]]) -> Vec<Result<ResponseEvent, ApiError>> {
-         let mut builder = IoBuilder::new();
-diff --git a/codex-rs/core/src/responses_retry.rs b/codex-rs/core/src/responses_retry.rs
---- a/codex-rs/core/src/responses_retry.rs
-+++ b/codex-rs/core/src/responses_retry.rs
-@@ -33,6 +33,8 @@
-     retries: u64,
-     connection_retries: u64,
-     connection_retry_delay: Duration,
-+    // Only consecutive attempts of this individual provider request can corroborate each other.
-+    last_gateway_status: Option<u16>,
- }
- 
- impl Default for ResponsesStreamRetryState {
-@@ -41,6 +43,7 @@
-             retries: 0,
-             connection_retries: 0,
-             connection_retry_delay: INITIAL_CONNECTION_RETRY_DELAY,
-+            last_gateway_status: None,
-         }
-     }
- }
-@@ -85,9 +88,17 @@
-         ResponsesStreamRequest::Sampling => RetryOperation::Sampling,
-         ResponsesStreamRequest::RemoteCompactionV2 => RetryOperation::RemoteCompactionV2,
-     };
-+    let preceding_gateway = retry_state.last_gateway_status;
-+    retry_state.last_gateway_status = err.sampling_gateway_status(preceding_gateway);
-+    let terminal_error = |error: CodexErr| match request {
-+        ResponsesStreamRequest::Sampling => {
-+            error.with_exhausted_sampling_gateway(preceding_gateway)
-+        }
-+        ResponsesStreamRequest::RemoteCompactionV2 => error,
-+    };
-     let retry_count = retry_state.retries.saturating_add(1);
-     let Some(delay) = err.retry_delay(retry_count) else {
--        return Err(err);
-+        return Err(terminal_error(err));
-     };
-     let retry_after = err.retry_after();
- 
-@@ -173,7 +184,7 @@
-             turn_id: turn_context.sub_id.clone(),
-             retry_at: retry_after.map(RetryAfter::deadline),
-         });
--    Err(err)
-+    Err(terminal_error(err))
- }
- 
- fn log_retry(
-diff --git a/codex-rs/core/src/responses_retry_tests.rs b/codex-rs/core/src/responses_retry_tests.rs
---- a/codex-rs/core/src/responses_retry_tests.rs
-+++ b/codex-rs/core/src/responses_retry_tests.rs
-@@ -7,6 +7,7 @@
- use crate::session::tests::make_session_and_context;
- use codex_http_client::RetryAfter;
- use codex_protocol::error::CodexErr;
-+use codex_protocol::error::UnexpectedResponseError;
- use std::sync::Arc;
- use std::time::Duration;
- use tokio::sync::Mutex;
-@@ -98,3 +99,135 @@
-         "retry resumed at {resumed_at:?}, expected {advice:?}"
-     );
- }
-+
-+#[tokio::test]
-+async fn sampling_exhaustion_requires_transport_evidence_from_the_same_request() {
-+    fn http_error(status: u16) -> CodexErr {
-+        CodexErr::UnexpectedStatus(UnexpectedResponseError {
-+            status: http::StatusCode::from_u16(status).unwrap(),
-+            body: String::new(),
-+            user_message: None,
-+            url: None,
-+            cf_ray: None,
-+            request_id: None,
-+            identity_authorization_error: None,
-+            identity_error_code: None,
-+        })
-+    }
-+    let body_error = || CodexErr::response_body_network("same visible diagnostic".into());
-+    let plain_stream = || CodexErr::Stream("same visible diagnostic".into());
-+    let sample = ResponsesStreamRequest::Sampling;
-+    let compact = ResponsesStreamRequest::RemoteCompactionV2;
-+    let (session, turn_context) = make_session_and_context().await;
-+    let step_context = StepContext::for_test(Arc::new(turn_context));
-+    let mut client = session.services.model_client.new_session();
-+    client.try_switch_fallback_transport(
-+        &step_context.turn.session_telemetry,
-+        step_context.turn.model_info(),
-+    );
-+    tokio::time::pause();
-+
-+    for (name, request, attempts, expected) in [
-+        ("direct 502", sample, vec![http_error(502)], Some(502)),
-+        ("direct 503", sample, vec![http_error(503)], Some(503)),
-+        ("direct 504", sample, vec![http_error(504)], Some(504)),
-+        ("uncorroborated decode", sample, vec![body_error()], None),
-+        (
-+            "decode on retry",
-+            sample,
-+            vec![http_error(503), body_error()],
-+            Some(503),
-+        ),
-+        (
-+            "consecutive body failures on one gateway retry sequence",
-+            sample,
-+            vec![http_error(503), body_error(), body_error()],
-+            Some(503),
-+        ),
-+        (
-+            "uncorroborated body failures on a new sampling request",
-+            sample,
-+            vec![body_error(), body_error()],
-+            None,
-+        ),
-+        (
-+            "authorization interrupts a corroborated body-failure sequence",
-+            sample,
-+            vec![http_error(503), body_error(), http_error(401), body_error()],
-+            None,
-+        ),
-+        (
-+            "different HTTP failure interrupts the sequence",
-+            sample,
-+            vec![http_error(503), body_error(), http_error(500), body_error()],
-+            None,
-+        ),
-+        (
-+            "network policy denial ends the transport sequence",
-+            sample,
-+            vec![
-+                http_error(503),
-+                body_error(),
-+                CodexErr::Fatal("network policy".into()),
-+            ],
-+            None,
-+        ),
-+        (
-+            "intervening unrelated retry",
-+            sample,
-+            vec![http_error(503), plain_stream(), body_error()],
-+            None,
-+        ),
-+        (
-+            "generic stream on retry",
-+            sample,
-+            vec![http_error(503), plain_stream()],
-+            None,
-+        ),
-+        (
-+            "quota after retry",
-+            sample,
-+            vec![http_error(503), CodexErr::QuotaExceeded],
-+            None,
-+        ),
-+        (
-+            "cancel after retry",
-+            sample,
-+            vec![http_error(503), CodexErr::TurnAborted],
-+            None,
-+        ),
-+        ("authorization", sample, vec![http_error(401)], None),
-+        ("rate limit", sample, vec![http_error(429)], None),
-+        ("other server failure", sample, vec![http_error(500)], None),
-+        (
-+            "compaction",
-+            compact,
-+            vec![http_error(503), body_error()],
-+            None,
-+        ),
-+    ] {
-+        let mut state = ResponsesStreamRetryState::default();
-+        let max_retries = attempts.len() - 1;
-+        for (index, error) in attempts.into_iter().enumerate() {
-+            let result = handle_response_stream_error(
-+                &mut state,
-+                max_retries as u64,
-+                error,
-+                &mut client,
-+                &session,
-+                &step_context,
-+                request,
-+            )
-+            .await;
-+            if index == max_retries {
-+                assert_eq!(
-+                    result.expect_err(name).exhausted_sampling_gateway_status(),
-+                    expected,
-+                    "{name}"
-+                );
-+            } else {
-+                result.expect(name);
-+            }
-+        }
-+    }
-+}
 diff --git a/codex-rs/ext/guardian-v2/src/async_scorer/metrics.rs b/codex-rs/ext/guardian-v2/src/async_scorer/metrics.rs
+index a92217b..9338968 100644
 --- a/codex-rs/ext/guardian-v2/src/async_scorer/metrics.rs
 +++ b/codex-rs/ext/guardian-v2/src/async_scorer/metrics.rs
-@@ -45,7 +45,9 @@
+@@ -45,7 +45,9 @@ pub(super) fn sampler_failure_reason(error: &LunaSamplerError) -> &'static str {
              ApiError::Transport(TransportError::Build(_)) => "request_build_error",
              ApiError::Transport(TransportError::ResponseTooLarge { .. }) => "response_too_large",
              ApiError::Transport(TransportError::Policy(_)) => "network_policy_denied",
@@ -5972,9 +6179,10 @@ diff --git a/codex-rs/ext/guardian-v2/src/async_scorer/metrics.rs b/codex-rs/ext
              ApiError::ContextWindowExceeded => "context_window_exceeded",
              ApiError::QuotaExceeded => "quota_exceeded",
 diff --git a/codex-rs/ext/guardian-v2/src/async_scorer/sampler/execution.rs b/codex-rs/ext/guardian-v2/src/async_scorer/sampler/execution.rs
+index b6bcd4d..101f6b0 100644
 --- a/codex-rs/ext/guardian-v2/src/async_scorer/sampler/execution.rs
 +++ b/codex-rs/ext/guardian-v2/src/async_scorer/sampler/execution.rs
-@@ -114,6 +114,7 @@
+@@ -114,6 +114,7 @@ impl SamplingExecution {
                  ApiError::Retryable { .. }
                  | ApiError::RateLimitExceeded { .. }
                  | ApiError::Stream(_)
@@ -5982,10 +6190,52 @@ diff --git a/codex-rs/ext/guardian-v2/src/async_scorer/sampler/execution.rs b/co
                  | ApiError::ContentFilter
                  | ApiError::ServerOverloaded { .. }
                  | ApiError::PolicyCapacityUnavailable { .. }
+diff --git a/codex-rs/hooks/src/registry.rs b/codex-rs/hooks/src/registry.rs
+index 244ef75..a448c5c 100644
+--- a/codex-rs/hooks/src/registry.rs
++++ b/codex-rs/hooks/src/registry.rs
+@@ -72,6 +72,13 @@ pub struct Hooks {
+ }
+ 
+ impl Hooks {
++    /// Whether this captured runtime can execute configured or legacy hooks.
++    /// Used by managed hosts whose retained-process custody does not include
++    /// detached native hook jobs. No configured hook is silently disabled.
++    pub fn has_configured_handlers(&self) -> bool {
++        !self.after_agent.is_empty() || !self.engine.handlers.is_empty()
++    }
++
+     /// Bind this session's hook runtime and output files to its thread, rejecting unloadable
+     /// required managed hooks.
+     pub fn new(
+diff --git a/codex-rs/network-proxy/src/certs.rs b/codex-rs/network-proxy/src/certs.rs
+index 80730ec..44fa8bb 100644
+--- a/codex-rs/network-proxy/src/certs.rs
++++ b/codex-rs/network-proxy/src/certs.rs
+@@ -301,6 +301,18 @@ pub(crate) struct ManagedMitmCaTrustBundle {
+ }
+ 
+ fn managed_ca_dir() -> Result<PathBuf> {
++    // The RH Host masks its entire credential home. Store public proxy CA
++    // artifacts and their lifecycle locks in its private runtime instead, so
++    // the sandbox can mount only the current content-addressed public bundle.
++    // The process-local signing key remains in memory.
++    if let Some(dir) = std::env::var_os("CODEX_RH_MANAGED_PROXY_CA_DIR") {
++        let dir = PathBuf::from(dir);
++        anyhow::ensure!(
++            dir.is_absolute(),
++            "RH managed proxy certificate directory must be absolute"
++        );
++        return Ok(dir);
++    }
+     let codex_home =
+         find_codex_home().context("failed to resolve CODEX_HOME for managed MITM CA")?;
+     Ok(codex_home.join(MANAGED_MITM_CA_DIR).to_path_buf())
 diff --git a/codex-rs/protocol/src/error.rs b/codex-rs/protocol/src/error.rs
+index ec0292b..016acaf 100644
 --- a/codex-rs/protocol/src/error.rs
 +++ b/codex-rs/protocol/src/error.rs
-@@ -79,6 +79,13 @@
+@@ -79,6 +79,13 @@ pub struct CodexErr {
      details: CodexErrorDetails,
      retry_after: Option<RetryAfter>,
      agent_context: Option<AgentErrorContext>,
@@ -5999,7 +6249,7 @@ diff --git a/codex-rs/protocol/src/error.rs b/codex-rs/protocol/src/error.rs
  }
  
  /// A terminal response that stopped before the model finished, with any reported usage.
-@@ -294,6 +301,7 @@
+@@ -294,6 +301,7 @@ impl From<CodexErrorDetails> for CodexErr {
              details,
              retry_after: None,
              agent_context: None,
@@ -6007,7 +6257,7 @@ diff --git a/codex-rs/protocol/src/error.rs b/codex-rs/protocol/src/error.rs
          }
      }
  }
-@@ -359,6 +367,7 @@
+@@ -359,6 +367,7 @@ macro_rules! codex_err_unit_constructors {
                  details: CodexErrorDetails::$variant,
                  retry_after: None,
                  agent_context: None,
@@ -6015,7 +6265,7 @@ diff --git a/codex-rs/protocol/src/error.rs b/codex-rs/protocol/src/error.rs
              };
          )*
      };
-@@ -510,6 +519,47 @@
+@@ -510,6 +519,47 @@ impl CodexErr {
          }
      }
  
@@ -6064,9 +6314,10 @@ diff --git a/codex-rs/protocol/src/error.rs b/codex-rs/protocol/src/error.rs
      pub fn retry_after(&self) -> Option<RetryAfter> {
          self.retry_after
 diff --git a/codex-rs/response-debug-context/src/lib.rs b/codex-rs/response-debug-context/src/lib.rs
+index f80feb4..6107671 100644
 --- a/codex-rs/response-debug-context/src/lib.rs
 +++ b/codex-rs/response-debug-context/src/lib.rs
-@@ -80,7 +80,7 @@
+@@ -80,7 +80,7 @@ pub fn telemetry_api_error_message(error: &ApiError) -> String {
      match error {
          ApiError::Transport(transport) => telemetry_transport_error_message(transport),
          ApiError::Api { status, .. } => format!("api error {}", status.as_u16()),
@@ -6075,38 +6326,95 @@ diff --git a/codex-rs/response-debug-context/src/lib.rs b/codex-rs/response-debu
          ApiError::ContentFilter => {
              "Incomplete response returned, reason: content_filter".to_string()
          }
-diff --git a/codex-rs/core/src/tools/code_mode/wait_spec.rs b/codex-rs/core/src/tools/code_mode/wait_spec.rs
-index b1ec01f1779e4fbe65a34bbb578216b3ce47c01a..60d769f547ac57d62f7da34b68106fc63fc38a9f 100644
---- a/codex-rs/core/src/tools/code_mode/wait_spec.rs
-+++ b/codex-rs/core/src/tools/code_mode/wait_spec.rs
-@@ -15,7 +15,7 @@
-         (
-             "yield_time_ms".to_string(),
-             JsonSchema::number(Some(
--                "Wait before yielding more output. Defaults to 10000 ms.".to_string(),
-+                "Set a timed yield to do other work. Omit to wait for an event in a managed Mission, or for 10000 ms otherwise.".to_string(),
-             )),
+diff --git a/codex-rs/tui/src/app_server_session.rs b/codex-rs/tui/src/app_server_session.rs
+index 7a026d0..44a3fc3 100644
+--- a/codex-rs/tui/src/app_server_session.rs
++++ b/codex-rs/tui/src/app_server_session.rs
+@@ -1825,6 +1825,7 @@ impl AppServerSession {
+             .request_typed(ClientRequest::ThreadInjectItems {
+                 request_id,
+                 params: ThreadInjectItemsParams {
++                    managed_context: None,
+                     thread_id: thread_id.to_string(),
+                     items,
+                 },
+diff --git a/codex-rs/utils/pty/src/pipe.rs b/codex-rs/utils/pty/src/pipe.rs
+index 152a3a8..c2c6767 100644
+--- a/codex-rs/utils/pty/src/pipe.rs
++++ b/codex-rs/utils/pty/src/pipe.rs
+@@ -58,6 +58,22 @@ impl ChildTerminator for PipeChildTerminator {
+                     self.kill()
+                 }
+ 
++                #[cfg(not(any(unix, windows)))]
++                {
++                    Err(crate::process::unsupported_signal(signal))
++                }
++            }
++            ProcessSignal::Terminate => {
++                #[cfg(unix)]
++                {
++                    crate::process_group::terminate_process_group(self.process_group_id).map(|_| ())
++                }
++
++                #[cfg(windows)]
++                {
++                    self.kill()
++                }
++
+                 #[cfg(not(any(unix, windows)))]
+                 {
+                     Err(crate::process::unsupported_signal(signal))
+diff --git a/codex-rs/utils/pty/src/process.rs b/codex-rs/utils/pty/src/process.rs
+index be77b1a..af22ba0 100644
+--- a/codex-rs/utils/pty/src/process.rs
++++ b/codex-rs/utils/pty/src/process.rs
+@@ -21,6 +21,7 @@ use tokio::task::JoinHandle;
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum ProcessSignal {
+     Interrupt,
++    Terminate,
+ }
+ 
+ pub(crate) fn unsupported_signal(signal: ProcessSignal) -> io::Error {
+@@ -29,6 +30,10 @@ pub(crate) fn unsupported_signal(signal: ProcessSignal) -> io::Error {
+             io::ErrorKind::Unsupported,
+             "process interrupt is not supported by this process backend",
          ),
-         (
-@@ -111,7 +111,7 @@
-                         (
-                             "yield_time_ms".to_string(),
-                             JsonSchema::number(Some(
--                                "Wait before yielding more output. Defaults to 10000 ms."
-+                                "Set a timed yield to do other work. Omit to wait for an event in a managed Mission, or for 10000 ms otherwise."
-                                     .to_string(),
-                             )),
-                         ),
-diff --git a/codex-rs/code-mode-protocol/src/description.rs b/codex-rs/code-mode-protocol/src/description.rs
-index 4e485889c0f6dd4252c2e1c2f4d57031aa8ec0f5..2821bfddad37be923c21cdd792d0aaed1e01f2ce 100644
---- a/codex-rs/code-mode-protocol/src/description.rs
-+++ b/codex-rs/code-mode-protocol/src/description.rs
-@@ -48,7 +48,7 @@
- - `yield_control()`: yields the accumulated output to the model immediately while the script keeps running."#;
- const WAIT_DESCRIPTION_TEMPLATE: &str = r#"- Use `wait` only after `exec` returns `Script running with cell ID ...`.
- - `cell_id` identifies the running `exec` cell to resume.
--- `yield_time_ms` controls how long to wait for more output before yielding again. Defaults to 10000 ms.
-+- `yield_time_ms` sets a timed yield when you have other useful work. In a managed Mission, omit it to wait for output, completion, failure, or new input. Other sessions default to 10000 ms.
- - `max_tokens` limits how much new output this wait call returns. Defaults to 10000 tokens.
- - `terminate: true` stops the running cell; false or omitted waits for output.
- - `wait` returns only the new output since the last yield, or the final completion or termination result for that cell.
++        ProcessSignal::Terminate => io::Error::new(
++            io::ErrorKind::Unsupported,
++            "process terminate is not supported by this process backend",
++        ),
+     }
+ }
+ 
+diff --git a/codex-rs/utils/pty/src/pty.rs b/codex-rs/utils/pty/src/pty.rs
+index 5bc7fb2..427e5d8 100644
+--- a/codex-rs/utils/pty/src/pty.rs
++++ b/codex-rs/utils/pty/src/pty.rs
+@@ -85,6 +85,15 @@ impl ChildTerminator for PtyChildTerminator {
+                     return crate::process_group::interrupt_process_group(process_group_id);
+                 }
+ 
++                Err(crate::process::unsupported_signal(signal))
++            }
++            ProcessSignal::Terminate => {
++                #[cfg(unix)]
++                if let Some(process_group_id) = self.process_group_id {
++                    return crate::process_group::terminate_process_group(process_group_id)
++                        .map(|_| ());
++                }
++
+                 Err(crate::process::unsupported_signal(signal))
+             }
+         }
+@@ -122,6 +131,9 @@ impl ChildTerminator for RawPidTerminator {
+             ProcessSignal::Interrupt => {
+                 crate::process_group::interrupt_process_group(self.process_group_id)
+             }
++            ProcessSignal::Terminate => {
++                crate::process_group::terminate_process_group(self.process_group_id).map(|_| ())
++            }
+         }
+     }
+ 

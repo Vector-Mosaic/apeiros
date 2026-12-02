@@ -5731,11 +5731,11 @@ export class CodexAppServerBoundary
         if (managed.commands.get(operation.itemId)?.processId !== operation.processId) throw new Error('command has no registration in the current Session after physical exit')
       }
     }
-    if (!['poll', 'write', 'interrupt', 'terminate', 'readOperation'].includes(operation.action)) throw new Error('invalid managed command action')
+    if (!['poll', 'write', 'interrupt', 'sigterm', 'terminate', 'readOperation'].includes(operation.action)) throw new Error('invalid managed command action')
     if (operation.action === 'write' && (typeof operation.chars !== 'string' || operation.chars === '')) throw new Error('managed command write requires explicit nonempty chars')
     if (operation.action !== 'write' && operation.chars !== undefined) throw new Error('chars are only valid for managed command write')
     if (operation.expectedSourceCommand !== undefined) requireNonEmpty(operation.expectedSourceCommand, 'expectedSourceCommand')
-    if (['write', 'interrupt', 'terminate'].includes(operation.action)) requireNonEmpty(operation.custodyId, 'custodyId')
+    if (['write', 'interrupt', 'sigterm', 'terminate'].includes(operation.action)) requireNonEmpty(operation.custodyId, 'custodyId')
     const custodyId = operation.custodyId ?? managed.custodyId
     if (!custodyId) throw new Error('managed command requires a bound native Session')
     const identity = { executionId: managed.identity.executionId, custodyId, operationId: operation.operationId }
@@ -5804,7 +5804,7 @@ export class CodexAppServerBoundary
     const managed = this.managedParticipant(threadId)
     for (const [name, value] of Object.entries({ operationId: operation.operationId, custodyId: operation.custodyId,
       turnId: operation.turnId, callId: operation.callId, cellId: operation.cellId })) requireNonEmpty(value, name)
-    if (!['poll', 'readOperation', 'acknowledge'].includes(operation.action)) throw new Error('invalid managed code-mode action')
+    if (!['poll', 'terminate', 'readOperation', 'acknowledge'].includes(operation.action)) throw new Error('invalid managed code-mode action')
     const identity = { executionId: managed.identity.executionId, custodyId: operation.custodyId, operationId: operation.operationId }
     return this.serializeManagedControl(managed, async () => {
       const pendingKey = 'managed-code-mode:' + operation.operationId

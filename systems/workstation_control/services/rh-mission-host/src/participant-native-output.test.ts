@@ -104,8 +104,8 @@ class ControlledNativeOutput {
           state: 'absent', reason: 'No retained native original outcome.', result: null,
         }
       }
-      if (operation.action === 'poll') {
-        const result = this.onPoll ? await this.onPoll(operation) : nativeOutcome(operation, this.terminals.shift() ?? true)
+      if (operation.action === 'poll' || operation.action === 'terminate') {
+        const result = this.onPoll ? await this.onPoll(operation) : nativeOutcome(operation, operation.action === 'terminate' ? true : (this.terminals.shift() ?? true))
         this.originals.set(operation.operationId, result)
         return result
       }
@@ -708,4 +708,89 @@ test('interrupted root rejects a poll admitted with helper provenance', async co
     source: { ...object(request.source), root_native_thread_id: binding.nativeThreadId, parent_native_thread_id: 'other-thread' } })
   await assert.rejects(h.output.readInterruptedYields(h.state.snapshot().executions[binding.executionId]!,
     binding.nativeThreadId, collectionKey), /poll_changed/)
+})
+
+test('terminateContinuing retains yielded output first then terminates and acknowledges the continuing cell', async context => {
+  const h = await fixture(context)
+  h.native.onPoll = async operation => operation.action === 'terminate'
+    ? { ...nativeOutcome(operation, true), result: { ...nativeOutcome(operation, true).result!,
+      runtimeResponse: { Terminated: { cell_id: operation.cellId, content_items: [{ type: 'input_text', text: 'final terminated output' }] } } } }
+    : nativeYield(operation)
+  const outcome = await h.output.collect(binding.executionId, { terminateContinuing: true })
+  assert.equal(outcome.status, 'ready')
+  assert.deepEqual(h.native.calls.map(call => [call.action, call.operationId]), [
+    ['poll', operationId(0)],
+    ['acknowledge', operationId(0)],
+    ['terminate', operationId(1)],
+    ['acknowledge', operationId(1)],
+  ])
+  const head = h.state.snapshot().executions[binding.executionId]!.nativeCodeModeCollections[collectionKey]!
+  assert.equal(head.collected, true)
+  assert.equal(head.pendingOperationId, null)
+  assert.equal(head.pendingAction, undefined)
+  assert.equal(head.ordinal, 1)
+  assert.equal(head.lastRetainedOperationId, operationId(1))
+  assert.equal(h.native.cells.length, 0)
+  const op0 = await h.operations.read(operationId(0), binding)
+  const op1 = await h.operations.read(operationId(1), binding)
+  assert.equal(object(object(op0.request).operation).action, 'poll')
+  assert.equal(object(object(op1.request).operation).action, 'terminate')
+  assert.equal(object(op1.response!.result).terminal, true)
+})
+
+test('lost terminate reply persists pendingAction and recovers cleanly via readOperation after restart', async context => {
+  const h = await fixture(context)
+  let terminateCount = 0
+  h.native.onPoll = async operation => {
+    if (operation.action === 'poll') return nativeYield(operation)
+    terminateCount += 1
+    const terminated = { ...nativeOutcome(operation, true), result: { ...nativeOutcome(operation, true).result!,
+      runtimeResponse: { Terminated: { cell_id: operation.cellId, content_items: [{ type: 'input_text', text: 'terminated before disconnect' }] } } } }
+    h.native.originals.set(operation.operationId, terminated)
+    throw new Error('Reply lost after native terminate accepted')
+  }
+  assertPending(await h.output.collect(binding.executionId, { terminateContinuing: true }))
+  assert.equal(terminateCount, 1)
+  const pendingHead = h.state.snapshot().executions[binding.executionId]!.nativeCodeModeCollections[collectionKey]!
+  assert.equal(pendingHead.ordinal, 1)
+  assert.equal(pendingHead.pendingOperationId, operationId(1))
+  assert.equal(pendingHead.pendingAction, 'terminate')
+  assert.equal(pendingHead.collected, false)
+  // validateStoppedCollection matches the persisted pending terminate request without error.
+  const validated = await h.output.validateStoppedCollection(
+    h.state.snapshot().executions[binding.executionId]!, collectionKey, pendingHead)
+  assert.equal(validated.state, 'pending')
+  assert.equal(object(object(validated.request).operation).action, 'terminate')
+
+  const restarted = await h.restart()
+  const recovered = await restarted.output.collect(binding.executionId, { terminateContinuing: true })
+  assert.equal(recovered.status, 'ready')
+  assert.equal(terminateCount, 1, 'must recover pending terminate via readOperation, never issue a second terminate')
+  assert.deepEqual(h.native.calls.slice(3).map(call => [call.action, call.operationId]), [
+    ['readOperation', operationId(1)],
+    ['acknowledge', operationId(1)],
+  ])
+  const settledHead = restarted.state.snapshot().executions[binding.executionId]!.nativeCodeModeCollections[collectionKey]!
+  assert.equal(settledHead.collected, true)
+  assert.equal(settledHead.pendingOperationId, null)
+  assert.equal(settledHead.pendingAction, undefined)
+})
+
+test('terminateContinuing arriving during an in-flight non-terminating collect runs a terminating follow-up pass', async context => {
+  const h = await fixture(context)
+  const entered = pendingGate(), release = pendingGate()
+  context.after(() => release.release())
+  h.native.onPoll = async operation => {
+    if (operation.action === 'poll') { entered.release(); await release.promise; return nativeYield(operation) }
+    return { ...nativeOutcome(operation, true), result: { ...nativeOutcome(operation, true).result!,
+      runtimeResponse: { Terminated: { cell_id: operation.cellId, content_items: [] } } } }
+  }
+  const normal = h.output.collect(binding.executionId)
+  await entered.promise
+  const terminating = h.output.collect(binding.executionId, { terminateContinuing: true })
+  release.release()
+  const [first, second] = await Promise.all([normal, terminating])
+  assert.equal(first.status, 'pending')
+  assert.equal(second.status, 'ready')
+  assert.deepEqual(h.native.calls.map(call => call.action), ['poll', 'acknowledge', 'poll', 'acknowledge', 'terminate', 'acknowledge'])
 })

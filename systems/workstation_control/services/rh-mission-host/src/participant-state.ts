@@ -45,6 +45,7 @@ export interface ParticipantCodeModeCollection {
   cellId: string | null
   ordinal: number
   pendingOperationId: string | null
+  pendingAction?: 'poll' | 'terminate'
   lastRetainedOperationId: string | null
   collected: boolean
   /** Stopped recovery disposition. Original collection and acknowledgement history stays in this head. */
@@ -336,11 +337,14 @@ function validateCodeModeCollections(value: unknown): void {
   for (const [key, head] of Object.entries(value)) {
     // The Host owns the key derivation and collection transitions. This owner
     // validates the stored shape without inventing a cell or an acknowledgement.
-    if (!/^[0-9a-f]{64}$/.test(key) || !record(head) || Object.keys(head).some(field => !fields.includes(field) && field !== 'resolution') ||
+    if (!/^[0-9a-f]{64}$/.test(key) || !record(head) || Object.keys(head).some(field => !fields.includes(field) && field !== 'resolution' && field !== 'pendingAction') ||
         fields.some(field => !Object.hasOwn(head, field))) throw new Error('Invalid native code-mode collection head')
     for (const field of ['custodyId', 'turnId', 'callId']) required(head[field], `native code-mode ${field}`)
     for (const field of ['cellId', 'pendingOperationId', 'lastRetainedOperationId']) {
       if (head[field] !== null) required(head[field], `native code-mode ${field}`)
+    }
+    if (Object.hasOwn(head, 'pendingAction') && (head.pendingOperationId === null || (head.pendingAction !== 'poll' && head.pendingAction !== 'terminate'))) {
+      throw new Error('Invalid native code-mode pending action')
     }
     if (!Number.isSafeInteger(head.ordinal) || (head.ordinal as number) < 0 || typeof head.collected !== 'boolean') {
       throw new Error('Invalid native code-mode collection ordinal or acknowledgement')

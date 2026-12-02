@@ -1922,3 +1922,253 @@ RH_NATIVE_SAVED_WORK
     }
   }
 })
+
+test('native managed sigterm settles live commands and code-mode terminate settles continuing cells', {
+  skip: process.env.RH_MANAGED_NATIVE_CODEX ? false : 'requires the closed staging managed-native runtime selector',
+  timeout: 120_000,
+}, async t => {
+  let root: string | null = null
+  let server: http.Server | null = null
+  let priorHome: string | undefined
+  let homeChanged = false
+  let providerFailure: Error | null = null
+  let passed = false
+  const boundaries: CodexAppServerBoundary[] = []
+  const identities: Array<{ boundary: CodexAppServerBoundary; threadId: string }> = []
+  const checkProvider = (): void => { if (providerFailure) throw providerFailure }
+  const until = (predicate: () => boolean | Promise<boolean>, timeout = 20_000): Promise<void> =>
+    untilNativeObservation(predicate, checkProvider, t.signal, timeout)
+  try {
+    assert.equal(process.platform, 'linux')
+    const native = requiredPath('RH_MANAGED_NATIVE_CODEX')
+    const catalog = requiredPath('RH_MANAGED_NATIVE_MODEL_CATALOG')
+    const parent = requiredPath('RH_MANAGED_NATIVE_FIXTURE_ROOT')
+    const repo = fs.realpathSync(path.resolve(path.dirname(catalog), '../../../../..'))
+    const authorityRoot = path.join(repo, 'docs/systems/mathematical_research/Instructions')
+    root = fs.mkdtempSync(path.join(parent, 'managed-native-stop-plumbing-'))
+    const codexHome = path.join(root, 'codex-home')
+    fs.mkdirSync(codexHome, { mode: 0o700 })
+    const cmdWorkspace = path.join(root, 'cmd-workspace')
+    const cellWorkspace = path.join(root, 'cell-workspace')
+    const cmdAppCwd = path.join(root, 'cmd-app-server')
+    const cellAppCwd = path.join(root, 'cell-app-server')
+    for (const dir of [cmdWorkspace, cellWorkspace, cmdAppCwd, cellAppCwd]) fs.mkdirSync(dir)
+
+    const scriptPath = path.join(cmdWorkspace, 'sigterm-probe.sh')
+    fs.writeFileSync(scriptPath, [
+      '#!/bin/sh', 'set -eu',
+      "trap 'printf sigterm-observed > sigterm-observed; printf \"SIGTERM_PROBE_CLEAN_EXIT\\n\"; exit 77' TERM",
+      'printf "SIGTERM_PROBE_STARTED\\n"',
+      'i=0; while [ "$i" -lt 1200 ]; do i=$((i + 1)); sleep 0.05; done',
+      'exit 98', '',
+    ].join('\n'), { flag: 'wx', mode: 0o700 })
+
+    let cmdReqCount = 0
+    let cellReqCount = 0
+    let observedCellId: string | null = null
+    server = http.createServer(async (request, response) => {
+      try {
+        const chunks: Buffer[] = []
+        for await (const chunk of request) chunks.push(Buffer.from(chunk))
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as WireObject
+        const serialized = JSON.stringify(body.input)
+        if (serialized.includes('STOP_PLUMBING_CMD_ACTOR')) {
+          const seq = ++cmdReqCount
+          if (seq === 1) {
+            writeResponse(response, custom('cmd-sigterm-call',
+              `text(await tools.exec_command(${JSON.stringify({ cmd: 'exec /bin/sh ./sigterm-probe.sh',
+                workdir: cmdWorkspace, shell: '/bin/sh', login: false, yield_time_ms: 1000, max_output_tokens: 1000 })}));`), `cmd-${seq}`)
+            return
+          }
+          assert.equal(seq, 2)
+          writeResponse(response, message('cmd-actor-done'), `cmd-${seq}`)
+          return
+        }
+        assert.ok(serialized.includes('STOP_PLUMBING_CELL_ACTOR'))
+        const seq = ++cellReqCount
+        if (seq === 1) {
+          writeResponse(response, custom('cell-terminate-call',
+            '// @exec: {"yield_time_ms": 10000, "max_output_tokens": 200}\n'
+            + 'text("CELL_TERMINATE_STARTED");\n'
+            + 'yield_control();\n'
+            + 'await new Promise(resolve => setTimeout(resolve, 60000));\n'
+            + 'text("CELL_TERMINATE_UNEXPECTED_FINISH");'), `cell-${seq}`)
+          return
+        }
+        assert.equal(seq, 2)
+        const out = outputFor(body, 'cell-terminate-call', 'custom_tool_call_output')
+        const cellId = /^Script running with cell ID ([^\r\n]+)\r?\n/m.exec(out)?.[1]
+        assert.ok(cellId, 'cell did not yield')
+        observedCellId = cellId
+        writeResponse(response, message('cell-actor-done'), `cell-${seq}`)
+      } catch (error) {
+        providerFailure ??= closedFailure('stop_plumbing_provider', error)
+        if (!response.headersSent) response.writeHead(500, { 'Content-Length': 0 })
+        response.end()
+      }
+    })
+    server.on('upgrade', (_req, socket) => {
+      socket.end('HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+    })
+    await new Promise<void>((resolve, reject) => {
+      server!.once('error', reject)
+      server!.listen(0, '127.0.0.1', resolve)
+    })
+    const address = server.address()
+    assert.ok(address && typeof address !== 'string')
+    fs.writeFileSync(path.join(codexHome, 'config.toml'), [
+      `model = "${MODEL}"`, 'model_provider = "openai"', 'cli_auth_credentials_store = "file"',
+      'project_root_markers = []', `openai_base_url = "http://127.0.0.1:${address.port}/v1"`, '',
+    ].join('\n'), { flag: 'wx', mode: 0o600 })
+    priorHome = process.env.CODEX_HOME
+    process.env.CODEX_HOME = codexHome
+    homeChanged = true
+
+    const startTurnActor = async (executionId: string, marker: string, workspace: string, appServerCwd: string) => {
+      let identity: ManagedParticipantMaterializedIdentity | null = null
+      const boundary = new CodexAppServerBoundary(native, workspace, {
+        restartOnUnexpectedExit: false,
+        goalPolicy: { permissionProfileId: 'managed-native-fixture', expectedCliVersion: CLI_VERSION,
+          expectedModelProvider: 'openai', expectedModel: MODEL, reasoningEffort: 'ultra', modelCatalogPath: catalog,
+          appServerCwd, protectedRoot: codexHome, readOnlyRoots: [repo, path.dirname(native)], networkAccess: false },
+        trustedMcpServerIds: [], trustedAppIds: [],
+        onGoalTermination: async () => undefined,
+        onMissionFence: async () => undefined,
+        async onManagedParticipantIdentityMaterialized(id) { identity = id },
+        async dynamicToolHandler() { return { success: true, contentItems: [] } },
+      })
+      boundaries.push(boundary)
+      await boundary.start(t.signal)
+      await boundary.startManagedParticipant({
+        executionId, mode: 'turn',
+        objective: `${marker}: bounded native stop-plumbing fixture.`,
+        developerInstructions: `${marker}. Credentialless native fixture only. ${HISTORICAL_MODEL_POLICY}`,
+        instructionHierarchy: { authorityRoot, targetPath: authorityRoot },
+        initialContextText: `${marker}: initial context.`,
+        dynamicTools: [],
+        initialInput: { deliveryId: `${executionId}-initial`, text: `${marker}: run fixture.` },
+      }, t.signal)
+      assert.ok(identity)
+      const bound: ManagedParticipantMaterializedIdentity = identity
+      identities.push({ boundary, threadId: bound.threadId })
+      return { boundary, identity: bound }
+    }
+
+    // 1. Live sandboxed command stopped cleanly with action: 'sigterm' -> exited + descendantStatus: 'settled'
+    const cmdActor = await startTurnActor('stop-plumbing-cmd', 'STOP_PLUMBING_CMD_ACTOR', cmdWorkspace, cmdAppCwd)
+    await until(async () => {
+      const s = await cmdActor.boundary.readManagedParticipantState(cmdActor.identity.threadId, t.signal)
+      assertFreshFixtureState(s)
+      return s.activeTurnId === null && s.control?.activeInference === 0 && s.control?.admittedTools === 0
+        && s.commands.some(c => c.status === 'inProgress' && typeof c.processId === 'string')
+    })
+    await cmdActor.boundary.holdManagedParticipant(cmdActor.identity.threadId)
+    const beforeSigterm = await cmdActor.boundary.readManagedParticipantState(cmdActor.identity.threadId, t.signal)
+    assertFreshFixtureState(beforeSigterm)
+    const liveCmd = beforeSigterm.commands.find(c => c.status === 'inProgress' && typeof c.processId === 'string')
+    assert.ok(liveCmd && liveCmd.processId)
+    const sigtermOutcome = await cmdActor.boundary.controlManagedCommand(cmdActor.identity.threadId, {
+      operationId: 'native-sigterm-op-1', custodyId: cmdActor.identity.custodyId,
+      itemId: liveCmd.itemId, processId: liveCmd.processId, action: 'sigterm',
+    })
+    assert.equal(sigtermOutcome.state, 'completed')
+    assert.equal(sigtermOutcome.reason, null)
+    assert.equal(sigtermOutcome.result?.controlApplied, true)
+    let pollSeq = 0
+    let settledOutcome: ManagedParticipantCommandOutcome | null = null
+    await until(async () => {
+      const polled = await cmdActor.boundary.controlManagedCommand(cmdActor.identity.threadId, {
+        operationId: `native-sigterm-poll-${++pollSeq}`, custodyId: cmdActor.identity.custodyId,
+        itemId: liveCmd.itemId, processId: liveCmd.processId!, action: 'poll',
+      })
+      if (polled.state === 'completed' && polled.result?.exited && polled.result.descendantStatus === 'settled') {
+        settledOutcome = polled
+        return true
+      }
+      return false
+    })
+    assert.ok(settledOutcome)
+    assert.equal((settledOutcome as ManagedParticipantCommandOutcome).result!.exitCode, 77)
+    assert.equal((settledOutcome as ManagedParticipantCommandOutcome).result!.descendantStatus, 'settled')
+    assert.ok((settledOutcome as ManagedParticipantCommandOutcome).result!.output.includes('SIGTERM_PROBE_CLEAN_EXIT'))
+    assert.equal(fs.readFileSync(path.join(cmdWorkspace, 'sigterm-observed'), 'utf8'), 'sigterm-observed')
+    assert.equal((await cmdActor.boundary.retireManagedParticipant(cmdActor.identity.threadId)).state, 'retired')
+
+    // 2. Live yielded Code Mode cell stopped cleanly with action: 'terminate' -> Terminated + acknowledged + retired
+    const cellActor = await startTurnActor('stop-plumbing-cell', 'STOP_PLUMBING_CELL_ACTOR', cellWorkspace, cellAppCwd)
+    await until(async () => {
+      const s = await cellActor.boundary.readManagedParticipantState(cellActor.identity.threadId, t.signal)
+      assertFreshFixtureState(s)
+      return observedCellId !== null && s.activeTurnId === null && s.control?.activeInference === 0
+        && s.control?.admittedTools === 0 && s.control?.unresolvedCodeModeExecutions.length === 1
+    })
+    await cellActor.boundary.holdManagedParticipant(cellActor.identity.threadId)
+    const beforeCell = await cellActor.boundary.readManagedParticipantState(cellActor.identity.threadId, t.signal)
+    assertFreshFixtureState(beforeCell)
+    const unresolved = beforeCell.control!.unresolvedCodeModeExecutions[0]!
+    assert.equal(unresolved.cellId, observedCellId)
+    const selector = { custodyId: cellActor.identity.custodyId, turnId: unresolved.turnId,
+      callId: unresolved.callId, cellId: unresolved.cellId! }
+
+    const polled = await cellActor.boundary.controlManagedCodeMode(cellActor.identity.threadId, {
+      ...selector, operationId: 'native-cell-poll-0', action: 'poll',
+    })
+    assert.equal(polled.state, 'completed')
+    assert.equal(polled.result?.source, 'live')
+    assert.equal(polled.result?.terminal, false)
+    assert.ok(Object.hasOwn(polled.result!.runtimeResponse, 'Yielded'))
+    const pollAck = await cellActor.boundary.controlManagedCodeMode(cellActor.identity.threadId, {
+      ...selector, operationId: 'native-cell-poll-0', action: 'acknowledge',
+    })
+    assert.equal(pollAck.result?.acknowledged, true)
+    assert.equal((await cellActor.boundary.readManagedParticipantState(cellActor.identity.threadId, t.signal))
+      .control!.unresolvedCodeModeExecutions.length, 1)
+
+    const terminated = await cellActor.boundary.controlManagedCodeMode(cellActor.identity.threadId, {
+      ...selector, operationId: 'native-cell-term-1', action: 'terminate',
+    })
+    assert.equal(terminated.state, 'completed')
+    assert.equal(terminated.reason, null)
+    assert.equal(terminated.result?.source, 'live')
+    assert.equal(terminated.result?.terminal, true)
+    assert.equal(terminated.result?.acknowledged, false)
+    assert.ok(Object.hasOwn(terminated.result!.runtimeResponse, 'Terminated'))
+    const replayed = await cellActor.boundary.controlManagedCodeMode(cellActor.identity.threadId, {
+      ...selector, operationId: 'native-cell-term-1', action: 'readOperation',
+    })
+    assert.deepEqual(replayed, terminated)
+    const mismatchedAction = await cellActor.boundary.controlManagedCodeMode(cellActor.identity.threadId, {
+      ...selector, operationId: 'native-cell-term-1', action: 'poll',
+    })
+    assert.equal(mismatchedAction.state, 'uncertain')
+    const termAck = await cellActor.boundary.controlManagedCodeMode(cellActor.identity.threadId, {
+      ...selector, operationId: 'native-cell-term-1', action: 'acknowledge',
+    })
+    assert.equal(termAck.state, 'completed')
+    assert.equal(termAck.result?.acknowledged, true)
+    assert.equal(termAck.result?.terminal, true)
+    const afterCell = await cellActor.boundary.readManagedParticipantState(cellActor.identity.threadId, t.signal)
+    assertFreshFixtureState(afterCell)
+    assert.deepEqual(afterCell.control!.unresolvedCodeModeExecutions, [])
+    assert.equal((await cellActor.boundary.retireManagedParticipant(cellActor.identity.threadId)).state, 'retired')
+    checkProvider()
+    passed = true
+  } finally {
+    await Promise.allSettled(identities.map(async ({ boundary, threadId }) => {
+      if (boundary.isReady()) {
+        await boundary.holdManagedParticipant(threadId).catch(() => undefined)
+        await boundary.retireManagedParticipant(threadId, { interrupt: !passed }).catch(() => undefined)
+      }
+    }))
+    await Promise.allSettled(boundaries.map(boundary => boundary.stop()))
+    if (homeChanged) {
+      if (priorHome === undefined) delete process.env.CODEX_HOME
+      else process.env.CODEX_HOME = priorHome
+    }
+    if (server) {
+      server.closeAllConnections()
+      await new Promise<void>(resolve => server!.close(() => resolve()))
+    }
+    if (passed && root) fs.rmSync(root, { recursive: true })
+  }
+})

@@ -244,7 +244,7 @@ export type ManagedParticipantCodeModeExecution = Readonly<{
 }>
 export type ManagedParticipantCodeModeOperation = Readonly<{
   operationId: string
-  action: 'poll' | 'readOperation' | 'acknowledge'
+  action: 'poll' | 'terminate' | 'readOperation' | 'acknowledge'
   custodyId: string
   turnId: string
   callId: string
@@ -309,7 +309,7 @@ export type ManagedParticipantCommandOperation = Readonly<{
   /** Exact expected source; native compares its privately retained effective command. */
   expectedSourceCommand?: string
 }> & (Readonly<{ action: 'poll' | 'readOperation'; custodyId?: string }> |
-  Readonly<{ action: 'write' | 'interrupt' | 'terminate'; custodyId: string }>)
+  Readonly<{ action: 'write' | 'interrupt' | 'sigterm' | 'terminate'; custodyId: string }>)
 export type ManagedParticipantCommandOutcome = Readonly<{
   executionId: string
   custodyId: string

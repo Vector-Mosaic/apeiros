@@ -104,7 +104,8 @@ export interface ParticipantToolOwners {
   calculation(request: unknown, caller: ParticipantBinding, operationId: string): Promise<JsonObject>
   /** Closed custody is supplied only after failed recovery is proved unbound and
    * physically closed; an absent boundary is not itself that authorization. */
-  stopCalculations(executionId: string, pauseOperationId: string, closedCustodyId?: string, quotaOnly?: boolean): Promise<JsonObject>
+  stopCalculations(executionId: string, pauseOperationId: string, closedCustodyId?: string, quotaOnly?: boolean,
+    options?: { stopUnregisteredCommands?: boolean }): Promise<JsonObject>
   calculationMaterials(executionId: string): Promise<JsonObject[]>
   /** Existing exact independent-review and formal owners, with participant authority. */
   formal(tool: string, request: unknown, caller: ParticipantBinding, signal: AbortSignal, operationId: string, nativeCallerThreadId?: string): Promise<JsonObject>
@@ -1662,7 +1663,11 @@ export class ParticipantMissionHost {
         return
       }
       if (actual.lifecycle === 'parking' || actual.lifecycle === 'suspended' || this.requireControl().blocked()) {
-        await this.parkExecution(current, boundary, this.automaticParkReason(current), await this.executionStopIdentity(current))
+        const reason = this.automaticParkReason(current)
+        const pauseId = await this.executionStopIdentity(current)
+        const deliberateStop = reason === 'operator_stop' && (this.stopping || this.closing
+          || ['stop', 'suspend'].includes(this.disposition(current)) || this.requireControl().isPlannedPause(pauseId))
+        await this.parkExecution(current, boundary, reason, pauseId, false, deliberateStop)
         return
       }
       if (current.request.mode === 'turn') {
@@ -2864,7 +2869,8 @@ export class ParticipantMissionHost {
   }
 
   private async parkExecution(execution: ParticipantExecutionRecord, boundary: ParticipantNativeExecution,
-    reason: 'usage_limited' | 'operator_stop', pauseId: string, schedulerRecheck = false): Promise<JsonObject> {
+    reason: 'usage_limited' | 'operator_stop', pauseId: string, schedulerRecheck = false,
+    deliberateStop = reason === 'operator_stop'): Promise<JsonObject> {
     const id=execution.executionId, prior=this.parks.get(id)
     const park=async()=>{
       const current=this.lookupExecution(id)
@@ -2875,7 +2881,7 @@ export class ParticipantMissionHost {
       // inside the worker lane before issuing another native park.
       if (schedulerRecheck && current.lastNativeState && (current.phase === 'suspended' ||
           (current.phase === 'completed' && current.lastNativeState.lifecycle === 'suspended'))) return current.lastNativeState
-      return this.parkCurrentExecution(current,boundary,reason,pauseId)
+      return this.parkCurrentExecution(current,boundary,reason,pauseId,deliberateStop)
     }
     const active=prior ? prior.then(park,park) : park()
     this.parks.set(id,active)
@@ -2884,7 +2890,7 @@ export class ParticipantMissionHost {
   }
 
   private async parkCurrentExecution(execution: ParticipantExecutionRecord, boundary: ParticipantNativeExecution,
-    reason:'usage_limited'|'operator_stop',pauseId:string):Promise<JsonObject> {
+    reason:'usage_limited'|'operator_stop',pauseId:string,deliberateStop:boolean):Promise<JsonObject> {
     let site = 'start_parking'
     try {
       const threadId = text(execution.nativeThreadId, 'park identity')
@@ -2898,9 +2904,12 @@ export class ParticipantMissionHost {
       await this.requireTools().reconcileInput(execution.executionId)
       site = 'stop_calculations'
       const quotaOnly = reason === 'usage_limited' && this.automaticParkReason(execution) === 'usage_limited'
-      const calculations = await this.requireTools().stopCalculations(execution.executionId, pauseId, undefined, quotaOnly)
+      const stopDeliberately = !quotaOnly && deliberateStop
+      const calculations = await this.requireTools().stopCalculations(execution.executionId, pauseId, undefined, quotaOnly,
+        stopDeliberately ? { stopUnregisteredCommands: true } : undefined)
       site = 'collect_native_outputs'
-      const nativeOutputs = await this.nativeOutputs.collect(execution.executionId)
+      const nativeOutputs = await this.nativeOutputs.collect(execution.executionId,
+        stopDeliberately ? { terminateContinuing: true } : undefined)
       site = 'read_held_participant'
       const held = await boundary.readManagedParticipantState(threadId)
       const completedBeforePark = held.control?.held === true && drainedNativeCompletion(this.lookupExecution(execution.executionId)!, held)
@@ -3301,9 +3310,10 @@ export class ParticipantMissionHost {
       await this.updateExecution(execution.executionId, { phase: 'retiring' })
       await boundary.holdManagedParticipant(execution.nativeThreadId)
       await this.requireTools().reconcileInput(execution.executionId)
-      const calculations = await this.requireTools().stopCalculations(execution.executionId, await this.executionStopIdentity(execution))
+      const calculations = await this.requireTools().stopCalculations(execution.executionId, await this.executionStopIdentity(execution),
+        undefined, false, { stopUnregisteredCommands: true })
       const materials = await this.requireTools().calculationMaterials(execution.executionId)
-      const nativeOutputs = await this.nativeOutputs.collect(execution.executionId)
+      const nativeOutputs = await this.nativeOutputs.collect(execution.executionId, { terminateContinuing: true })
       const retirement = await boundary.retireManagedParticipant(execution.nativeThreadId, { interrupt: false })
       const outcome: JsonObject = { state: retirement.state, participant: operationalNativeReadback(retirement.participant), calculations, nativeOutputs, retained_calculation_materials: materials }
       if (retirement.state === 'retired' && calculations.status === 'ready' && nativeOutputs.status === 'ready') {
@@ -3326,7 +3336,10 @@ export class ParticipantMissionHost {
         // The original workload persists its receipt. A release reads that command,
         // and an independent stronger pause always takes the full physical stop.
         if (this.heldForQuota(execution) && reason === 'usage_limited') return
-        await this.parkExecution(execution, boundary, reason, await this.executionStopIdentity(execution), true)
+        const pauseId = await this.executionStopIdentity(execution)
+        const deliberateStop = reason === 'operator_stop' && (this.stopping || this.closing
+          || disposition === 'suspend' || this.requireControl().isPlannedPause(pauseId))
+        await this.parkExecution(execution, boundary, reason, pauseId, true, deliberateStop)
       }
       return
     }
