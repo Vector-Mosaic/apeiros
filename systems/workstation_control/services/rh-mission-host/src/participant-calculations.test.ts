@@ -1517,3 +1517,106 @@ test('stoppedByServiceExit settles pre-crash failed_without_receipt and not_laun
   })
   assert.deepEqual(inspectedUnverified, settledUnverified)
 })
+
+test('reconcileClosedCustody settles retainedTerminal calculation for physically lost closed custody while failing closed on mismatches or missing files', async t => {
+  const f = await fixture(t)
+  const sha = (value: string | Buffer) => createHash('sha256').update(value).digest('hex')
+  const regPath = path.join(f.options.directory,
+    sha(JSON.stringify(caller.executionId)), sha(JSON.stringify(f.plan.calculationId)) + '.json')
+
+  const reg = await f.store.register('reg-lost-retained', caller, f.plan)
+  f.launch()
+  f.finish(0)
+  await f.receipt('completed', 1)
+  const preStop = await f.store.stop(caller.executionId, f.plan.calculationId, 'pre-outage-pause')
+  assert.equal(preStop.state, 'stopped')
+  assert.equal(preStop.disposition, 'completed')
+  assert.equal(preStop.settlement?.source, 'original_native_command_owner')
+  assert.equal(preStop.settlement?.descendantStatus, 'settled')
+
+  const lostClosed: ParticipantClosedNativeCustody = {
+    executionId: caller.executionId, nativeThreadId: caller.nativeThreadId, custodyId: reg.launchScope.custodyId,
+    closedAt: new Date().toISOString(), finalCommandSequence: null, commands: [],
+    lostSession: { basis: 'physical_process_exit', evidenceSha256: sha('lost-scope') },
+  }
+
+  // 1) Positive: retained terminal calculation in a physically lost closed custody settles and re-verifies receipt + files on disk.
+  const settled = await f.store.reconcileClosedCustody(caller, lostClosed, [lostClosed], 'post-outage-pause')
+  assert.equal(settled.status, 'ready')
+  const settledOutcomes = settled.calculations as JsonObject[]
+  assert.equal(settledOutcomes.length, 1)
+  assert.equal(settledOutcomes[0]!.calculation_id, f.plan.calculationId)
+  assert.equal(settledOutcomes[0]!.state, 'stopped')
+  assert.equal(settledOutcomes[0]!.disposition, 'completed')
+  assert.equal(settledOutcomes[0]!.reason, 'closed_native_terminal_workload_state_retained')
+
+  // 2) Negative: non-lostSession closed custody with empty commands stays pending.
+  const nonLostClosed: ParticipantClosedNativeCustody = {
+    executionId: caller.executionId, nativeThreadId: caller.nativeThreadId, custodyId: reg.launchScope.custodyId,
+    closedAt: new Date().toISOString(), finalCommandSequence: 0, commands: [],
+  }
+  const nonLostResult = await f.store.reconcileClosedCustody(caller, nonLostClosed, [nonLostClosed], 'post-outage-pause')
+  assert.equal(nonLostResult.status, 'pending')
+  const nonLostOutcomes = nonLostResult.calculations as JsonObject[]
+  assert.equal(nonLostOutcomes[0]!.state, 'pending')
+  assert.equal(nonLostOutcomes[0]!.reason, 'closed_calculation_material_not_reconciled')
+
+  // 3) Negative: mismatched launchScope.custodyId stays pending.
+  const originalJson = await fs.promises.readFile(regPath, 'utf8')
+  const wrongScope = JSON.parse(originalJson) as Record<string, unknown>
+  wrongScope.launchScope = { custodyId: 'different-native-session', afterCommandSequence: 0 }
+  await fs.promises.writeFile(regPath, JSON.stringify(wrongScope), { mode: 0o600 })
+  const wrongScopeResult = await f.store.reconcileClosedCustody(caller, lostClosed, [lostClosed], 'post-outage-pause')
+  assert.equal(wrongScopeResult.status, 'pending')
+  const wrongScopeOutcomes = wrongScopeResult.calculations as JsonObject[]
+  assert.equal(wrongScopeOutcomes[0]!.state, 'pending')
+  assert.equal(wrongScopeOutcomes[0]!.reason, 'closed_calculation_material_not_reconciled')
+
+  // 4) Negative: mismatched exitCode stays pending.
+  const wrongExit = JSON.parse(originalJson) as { observation: { nativeOutcome: { result: { exitCode: number } } } }
+  wrongExit.observation.nativeOutcome.result.exitCode = 1
+  await fs.promises.writeFile(regPath, JSON.stringify(wrongExit), { mode: 0o600 })
+  const wrongExitResult = await f.store.reconcileClosedCustody(caller, lostClosed, [lostClosed], 'post-outage-pause')
+  assert.equal(wrongExitResult.status, 'pending')
+  const wrongExitOutcomes = wrongExitResult.calculations as JsonObject[]
+  assert.equal(wrongExitOutcomes[0]!.state, 'pending')
+  assert.equal(wrongExitOutcomes[0]!.reason, 'closed_calculation_material_not_reconciled')
+
+  await fs.promises.writeFile(regPath, originalJson, { mode: 0o600 })
+
+  // 5) Negative: missing receipt on disk degrades via unavailableTerminal instead of falsely claiming stopped.
+  const receiptBackup = f.plan.stateReceiptPath + '.bak'
+  await fs.promises.rename(f.plan.stateReceiptPath, receiptBackup)
+  const missingReceiptNoPause = await f.store.reconcileClosedCustody(caller, lostClosed, [lostClosed])
+  assert.equal(missingReceiptNoPause.status, 'pending')
+  const missingReceiptNoPauseOutcomes = missingReceiptNoPause.calculations as JsonObject[]
+  assert.equal(missingReceiptNoPauseOutcomes[0]!.state, 'pending')
+  assert.equal(missingReceiptNoPauseOutcomes[0]!.disposition, 'unresolved')
+  assert.equal(missingReceiptNoPauseOutcomes[0]!.reason, 'calculation_workload_receipt_or_material_missing')
+
+  const missingReceiptWithPause = await f.store.reconcileClosedCustody(caller, lostClosed, [lostClosed], 'post-outage-pause')
+  assert.equal(missingReceiptWithPause.status, 'ready')
+  const missingReceiptWithPauseOutcomes = missingReceiptWithPause.calculations as JsonObject[]
+  assert.equal(missingReceiptWithPauseOutcomes[0]!.state, 'historical_terminal')
+  assert.equal(missingReceiptWithPauseOutcomes[0]!.disposition, 'unresolved')
+  assert.equal(missingReceiptWithPauseOutcomes[0]!.reason, 'historical_terminal_material_unavailable')
+  assert.equal(missingReceiptWithPauseOutcomes[0]!.materialIssue, 'calculation_workload_receipt_or_material_missing')
+  await fs.promises.rename(receiptBackup, f.plan.stateReceiptPath)
+
+  // 6) Negative: missing saved material file on disk also degrades via unavailableTerminal instead of falsely claiming stopped.
+  await fs.promises.unlink(path.join(f.workspace, 'state.json'))
+  const missingFileNoPause = await f.store.reconcileClosedCustody(caller, lostClosed, [lostClosed])
+  assert.equal(missingFileNoPause.status, 'pending')
+  const missingFileNoPauseOutcomes = missingFileNoPause.calculations as JsonObject[]
+  assert.equal(missingFileNoPauseOutcomes[0]!.state, 'pending')
+  assert.equal(missingFileNoPauseOutcomes[0]!.disposition, 'unresolved')
+  assert.equal(missingFileNoPauseOutcomes[0]!.reason, 'calculation_workload_receipt_or_material_missing')
+
+  const missingFileWithPause = await f.store.reconcileClosedCustody(caller, lostClosed, [lostClosed], 'post-outage-pause')
+  assert.equal(missingFileWithPause.status, 'ready')
+  const missingFileWithPauseOutcomes = missingFileWithPause.calculations as JsonObject[]
+  assert.equal(missingFileWithPauseOutcomes[0]!.state, 'historical_terminal')
+  assert.equal(missingFileWithPauseOutcomes[0]!.disposition, 'unresolved')
+  assert.equal(missingFileWithPauseOutcomes[0]!.reason, 'historical_terminal_material_unavailable')
+  assert.equal(missingFileWithPauseOutcomes[0]!.materialIssue, 'calculation_workload_receipt_or_material_missing')
+})

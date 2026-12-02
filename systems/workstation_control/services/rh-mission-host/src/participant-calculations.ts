@@ -1341,13 +1341,20 @@ export class ParticipantCalculations {
           const original = closedCustodies.find(closed => closed.custodyId === native?.custodyId)
           const command = original?.commands.find(command => command.itemId === record.target!.itemId
             && command.turnId === record.target!.turnId && command.processId === record.target!.processId)
+          const settledClosedCommand = Boolean(command?.descendantStatus === 'settled'
+            && ['completed', 'failed'].includes(command.status) && command.exitCode === native?.result?.exitCode
+            && command.exitCode === record.retainedTerminal.receipt.exitCode)
+          const settledLostSession = Boolean(original?.lostSession?.basis === 'physical_process_exit'
+            && original.finalCommandSequence === null && original.commands.length === 0
+            && original.custodyId === record.launchScope.custodyId
+            && record.observation.settlement?.source === 'original_native_command_owner'
+            && Number.isSafeInteger(native?.result?.exitCode)
+            && native?.result?.exitCode === record.retainedTerminal.receipt.exitCode)
           if (native?.state === 'completed' && native.executionId === caller.executionId
               && native.result?.error === null && native.result.snapshotMode === 'current'
               && native.result.exited && native.result.descendantStatus === 'settled' && native.result.sourceCommandMatches === true
               && native.result.itemId === record.target.itemId && native.result.turnId === record.target.turnId
-              && native.result.processId === record.target.processId && command?.descendantStatus === 'settled'
-              && ['completed', 'failed'].includes(command.status) && command.exitCode === native.result.exitCode
-              && command.exitCode === record.retainedTerminal.receipt.exitCode) {
+              && native.result.processId === record.target.processId && (settledClosedCommand || settledLostSession)) {
             try {
               const retained = await this.receipt(record)
               outcome = availableTerminal(record.observation, retained, 'closed_native_terminal_workload_state_retained')
