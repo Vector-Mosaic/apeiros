@@ -1707,7 +1707,13 @@ async function replayHeldServiceSource(request: StoppedParticipantRecoveryReques
   const before = obj(source.before), after = obj(source.after), scope = obj(source.scope), row = obj(source.held_status_execution)
   if (source.prior_completed) {
     const original=checkedPriorCompletedRow(request.contained_pending_outputs?.prior_completed_cut,baseline,obj(source.closing_status_execution),before,obj(source.prior_completed))
-    if (!same(original,row) || execution.phase!=='completed' || receipt.restored_completed_phase!==(baseline.phase==='suspending' ? true : undefined)) throw new Error('stopped_recovery_prior_completed_receipt_changed')
+    // A prior_completed recovery preserved/restored 'completed' for that custody.
+    // Later owner retirement (disposition === 'stop') legally advances the execution
+    // from 'completed' through retiring/execution_custody to 'retired' while
+    // retaining the historical recovery receipt.
+    const validPriorCompletedPhase = execution.phase === 'completed'
+      || (execution.disposition === 'stop' && ['retiring', 'execution_custody', 'retired'].includes(execution.phase))
+    if (!same(original,row) || !validPriorCompletedPhase || receipt.restored_completed_phase!==(baseline.phase==='suspending' ? true : undefined)) throw new Error('stopped_recovery_prior_completed_receipt_changed')
   } else if (receipt.restored_completed_phase!==undefined) throw new Error('stopped_recovery_prior_completed_receipt_changed')
   const anchor = request.anchor_execution_id === execution.executionId
   const unloaded = request.contained_pending_outputs?.unloaded
