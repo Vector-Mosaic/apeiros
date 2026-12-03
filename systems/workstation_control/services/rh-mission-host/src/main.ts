@@ -698,7 +698,7 @@ export async function runMissionHostProcess(
   if (shutdownOperationId !== null) {
     while (true) {
       try {
-        const participants = await runtime.host.pause('operator_stop', shutdownOperationId)
+        const participants = await runtime.host.pause('operator_stop')
         const current = await runtime.control.execute({ operation_id: randomUUID(), operation: 'status', binding, input: {} })
         if (participants.status === 'stopped'
             && (current.host as { recovery?: { status?: string } } | undefined)?.recovery?.status === 'ready') break

@@ -417,6 +417,20 @@ function retainedClosedParkedCustody(execution: ParticipantExecutionRecord): boo
     && Object.values(execution.nativeCodeModeCollections).every(isCollectionSettled)
 }
 
+function settledClosedParkedExecution(execution: ParticipantExecutionRecord): boolean {
+  if (execution.phase !== 'suspended' || execution.pendingStoppedRecovery || !retainedClosedParkedCustody(execution)) {
+    return false
+  }
+  const stopped = execution.lastNativeState
+  const participant = stopped?.participant !== null && typeof stopped?.participant === 'object'
+    && !Array.isArray(stopped?.participant) ? stopped.participant as JsonObject : null
+  if (participant === null || participant.goalStatus === 'complete') return false
+  const latestTurn = participant.latestTurn !== null && typeof participant.latestTurn === 'object'
+    && !Array.isArray(participant.latestTurn) ? participant.latestTurn as JsonObject : null
+  if (execution.request.mode === 'turn' && latestTurn?.status === 'completed') return false
+  return true
+}
+
 function operationalNativeReadback(value: ManagedParticipantState): JsonObject {
   return { threadId: value.threadId, executionId: value.executionId, mode: value.mode,
     freshness: value.freshness, observedAt: value.observedAt, readErrors: value.readErrors,
@@ -448,6 +462,12 @@ type QuotaParkReceipt = {
 function noCalculationWork(result: JsonObject): boolean {
   return result.status === 'ready' && Array.isArray(result.calculations) && result.calculations.length === 0
     && Array.isArray(result.unregistered_pending_commands) && result.unregistered_pending_commands.length === 0
+}
+
+function settledCalculationsForOperatorReuse(result: JsonObject): boolean {
+  return result.status === 'ready'
+    && (!Array.isArray(result.unregistered_pending_commands) || result.unregistered_pending_commands.length === 0)
+    && (!Array.isArray(result.unresolved_native_helpers) || result.unresolved_native_helpers.length === 0)
 }
 
 function hasPartialActiveRead(execution: ParticipantExecutionRecord): boolean {
@@ -618,6 +638,7 @@ export class ParticipantMissionHost {
   private pauseTail:Promise<void>=Promise.resolve()
   private readonly parks=new Map<string,Promise<JsonObject>>()
   private quotaParkReceipts: Map<string, QuotaParkReceipt> | null = null
+  private readonly operatorParkReceipts = new Map<string, QuotaParkReceipt>()
   // Current native binding, not a historical thread/custody ID. A pause may
   // park a bound startup before its first turn, but must not address an unbound
   // fresh recovery. Reserve this signal before the first startup await.
@@ -1546,6 +1567,7 @@ export class ParticipantMissionHost {
   }
 
   private startExecution(execution: ParticipantExecutionRecord, recovery: boolean, inert = false): Promise<void> {
+    this.operatorParkReceipts.delete(execution.executionId)
     if (this.recoveryPreflightFailures.has(execution.executionId)) return Promise.resolve()
     const existing = this.starts.get(execution.executionId)
     if (existing) return existing
@@ -1737,6 +1759,7 @@ export class ParticipantMissionHost {
   }
 
   private resumeExistingExecution(execution: ParticipantExecutionRecord, boundary: ParticipantNativeExecution): Promise<void> {
+    this.operatorParkReceipts.delete(execution.executionId)
     const existing = this.starts.get(execution.executionId)
     if (existing) return existing
     const resuming = Promise.resolve().then(async () => {
@@ -2735,6 +2758,7 @@ export class ParticipantMissionHost {
   }
 
   private async closeNativeExecution(executionId: string, boundary: ParticipantNativeExecution): Promise<void> {
+    this.operatorParkReceipts.delete(executionId)
     const execution = this.lookupExecution(executionId)
     if (!execution) throw new Error('Native close has no retained execution')
     if (execution.nativeThreadId === null) { await boundary.stop(); return }
@@ -2970,11 +2994,18 @@ export class ParticipantMissionHost {
         mission_continuation: this.missionTerminal.mission_continuation,
       })))
     if (pauseId === null) return { status: 'pending', reason: 'original_pause_identity_unavailable' }
-    const receipts = reason === 'usage_limited' && this.requireControl().quotaOnlyBlocked?.()
+    const quotaReceipts = reason === 'usage_limited' && this.requireControl().quotaOnlyBlocked?.()
       ? this.quotaParkReceipts : null
+    const receipts = quotaReceipts ?? (reason === 'operator_stop' ? this.operatorParkReceipts : null)
+    const canCacheCalculations = (calculations: JsonObject) => quotaReceipts !== null
+      ? noCalculationWork(calculations)
+      : settledCalculationsForOperatorReuse(calculations)
     const reused = new Map<string, QuotaParkReceipt>()
-    const sameReceipt = (id: string, prior: QuotaParkReceipt) => receipts === this.quotaParkReceipts
-      && this.requireControl().quotaOnlyBlocked?.() === true && prior.revision === this.state.executionRevision(id)
+    const sameReceipt = (id: string, prior: QuotaParkReceipt) => (
+      quotaReceipts !== null
+        ? receipts === this.quotaParkReceipts && this.requireControl().quotaOnlyBlocked?.() === true
+        : receipts === this.operatorParkReceipts && prior.operationId === pauseId
+    ) && prior.revision === this.state.executionRevision(id)
       && (this.boundaries.get(id) ?? null) === prior.boundary && !this.starts.has(id)
       && !this.completedReleases.has(id) && !this.recoveryPreflightFailures.has(id)
     const pauseOne = async (id: string): Promise<JsonObject> => {
@@ -3012,13 +3043,25 @@ export class ParticipantMissionHost {
         const calculations = await this.requireTools().stopCalculations(execution.executionId, pauseId, execution.nativeCustodyId!)
         const stillClosed=revision!==null && revision===this.state.executionRevision(id) && !this.boundaries.has(id)
         const outcome = { execution_id:id, status:calculations.status==='ready' && stillClosed ? 'closed_completed':'pending',calculations }
-        if (receipts && revision && revision === this.state.executionRevision(id) && noCalculationWork(calculations)) {
+        if (receipts && revision && revision === this.state.executionRevision(id) && canCacheCalculations(calculations)) {
           receipts.set(id, { revision, boundary: null, operationId: pauseId, outcome })
         }
         return outcome
       }
       if (!boundary && this.closing && execution.phase === 'suspended') {
         return { execution_id: execution.executionId, status: 'already_closed_native_owner' }
+      }
+      if (!boundary && settledClosedParkedExecution(execution)) {
+        const revision = this.state.executionRevision(id)
+        await this.requireTools().reconcileInput(execution.executionId)
+        const calculations = await this.requireTools().stopCalculations(execution.executionId, pauseId, execution.nativeCustodyId!)
+        const stillClosed = revision !== null && revision === this.state.executionRevision(id) && !this.boundaries.has(id)
+          && settledClosedParkedExecution(this.lookupExecution(id)!)
+        const outcome = { execution_id: id, status: calculations.status === 'ready' && stillClosed ? 'already_closed_native_owner' : 'pending', calculations }
+        if (receipts && revision && revision === this.state.executionRevision(id) && canCacheCalculations(calculations)) {
+          receipts.set(id, { revision, boundary: null, operationId: pauseId, outcome })
+        }
+        return outcome
       }
       if (!boundary && ['dispatch_prepared', 'dispatch_authorized'].includes(execution.phase)) {
         return { execution_id: execution.executionId, status: 'no_active_execution' }
@@ -3053,7 +3096,7 @@ export class ParticipantMissionHost {
       }
       if (execution.nativeCustodyId !== null) parkedThisPass?.set(boundary, execution.nativeCustodyId)
       const row: JsonObject = { execution_id: id, ...outcome }
-      if (receipts && outcome.state === 'parked' && noCalculationWork(object(outcome.calculations, 'calculations'))
+      if (receipts && outcome.state === 'parked' && canCacheCalculations(object(outcome.calculations, 'calculations'))
           && object(outcome.nativeOutputs, 'native outputs').status === 'ready') {
         const current = this.lookupExecution(id)!
         const revision = this.state.executionRevision(id)
@@ -3075,8 +3118,8 @@ export class ParticipantMissionHost {
         return row
       } catch(error) {
         this.recordFailureSite(error,this.lookupExecution(id)!,'pause_execution')
-        if (!receipts) throw error
-        receipts.delete(id)
+        receipts?.delete(id)
+        if (!quotaReceipts) throw error
         return {execution_id:id,status:'pending',failure:this.describeFailure(error)} as JsonObject
       }
     }))
@@ -3089,9 +3132,9 @@ export class ParticipantMissionHost {
       let why:string|null=null
       if (prior && !sameReceipt(id,prior)) {
         receipts?.delete(id);reused.delete(id)
-        row.status='pending';row.reason='quota_parking_evidence_changed'
+        row.status='pending';row.reason=quotaReceipts ? 'quota_parking_evidence_changed' : 'operator_parking_evidence_changed'
         delete row.verified_by_pause_operation_id
-        why='quota_parking_evidence_changed'
+        why=String(row.reason)
       } else if (!cut || cut.revision!==this.state.executionRevision(id) || cut.boundary!==this.boundaries.get(id)) {
         why='participant_changed_during_stop'
       } else {
@@ -3109,7 +3152,7 @@ export class ParticipantMissionHost {
       }
     }
     return {status:unresolved.length ? 'pending' : continuing ? 'inference_held' : 'stopped',participants:outcomes,
-      unresolved_execution_ids:unresolved,...(receipts ? {reused_quota_parking_results:reused.size} : {})}
+      unresolved_execution_ids:unresolved,...(quotaReceipts ? {reused_quota_parking_results:reused.size} : {})}
   }
 
   /** Both this operation's original owner outcomes and the current same-custody state must support stopping. */
@@ -3122,7 +3165,8 @@ export class ParticipantMissionHost {
       && row.original_native_helper_custody_closed===true && row.native_output_settled===true && object(row.calculations,'closed calculations').status==='ready' ? 'stopped' : 'pending'
     const execution=this.lookupExecution(id)
     if (row.status==='already_closed_native_owner') return execution && phase==='suspended' && !this.boundaries.has(id)
-      && retainedClosedParkedCustody(execution) ? 'stopped' : 'pending'
+      && retainedClosedParkedCustody(execution)
+      && (row.calculations === undefined || object(row.calculations, 'closed calculations').status === 'ready') ? 'stopped' : 'pending'
     if (!execution || row.status==='pending' || !['parked','inference_held_with_local_compute','inference_held_with_unverified_result'].includes(String(row.state))
         || !row.participant || !row.calculations || !row.nativeOutputs) return 'pending'
     const participant=object(row.participant,'parked participant')
@@ -3171,6 +3215,7 @@ export class ParticipantMissionHost {
   }
 
   async prepareResume(): Promise<JsonObject> {
+    this.operatorParkReceipts.clear()
     // Refresh relevant current authority after pauses; a retained request is not
     // authority to resurrect a withdrawn assignment or former holder.
     await this.reloadOrganization()
@@ -3307,6 +3352,10 @@ export class ParticipantMissionHost {
     if (this.recoveryPreflightFailures.has(execution.executionId)) return
     const boundary = this.boundaries.get(execution.executionId)
     if (!boundary && disposition !== 'stop' && closedCompletedCustody(execution)) return
+    if (!boundary && disposition !== 'stop' && (disposition === 'suspend' || this.requireControl().blocked() || this.stopping)
+        && settledClosedParkedExecution(execution)) {
+      return
+    }
     if (!boundary && execution.nativeThreadId !== null && (disposition === 'stop' || disposition === 'suspend' || this.requireControl().blocked() || this.stopping)) {
       await this.startExecution(execution, true, true)
       return
@@ -3572,6 +3621,7 @@ export class ParticipantMissionHost {
   async close(): Promise<void> {
     this.closing = true
     this.stopping = true
+    this.operatorParkReceipts.clear()
     this.wake()
     await Promise.all([...this.work.values()])
     await this.a1Archive.refresh()
