@@ -16,6 +16,7 @@ import {
   acquireMissionStartupLock,
   consumePendingForceStop,
   consumePendingSingleEpochCanary,
+  createShutdownWaitDiagnosticLogger,
   errorClassForLog,
   jsonRpcErrorFieldsForLog,
   parseMissionHostInvocation,
@@ -23,6 +24,7 @@ import {
   probeMissionSandbox,
   MissionSandboxProbeError,
   serializeErrorForLog,
+  SHUTDOWN_WAIT_DIAGNOSTIC_INTERVAL_MS,
 } from './main.js'
 import {
   CheckpointCommittedSourceHandoffBridgeError,
@@ -819,4 +821,118 @@ test('single-epoch canary cancellation that wins the consume race remains a beni
     fs.promises.unlink = originalUnlink
     await fs.promises.rm(root, { recursive: true, force: true })
   }
+})
+
+test('createShutdownWaitDiagnosticLogger emits structured bounded diagnostics, deduplicates within interval, and re-logs on change or interval', () => {
+  let clock = 0
+  const lines: string[] = []
+  const logger = createShutdownWaitDiagnosticLogger({
+    subsystem: 'participant_shutdown',
+    operationId: 'shutdown-op-1',
+    write: line => { lines.push(line) },
+    now: () => clock,
+    describeFailure: () => ({ error_class: 'Error', outcome: 'unresolved', execution_id: 'exec-1', site: 'pause_execution' }),
+  })
+
+  const pendingPassA = {
+    status: 'pending',
+    unresolved_execution_ids: ['exec-b', 'exec-a'],
+    participants: [
+      { execution_id: 'exec-b', state: 'retained_execution', stop_check: 'participant_stop_not_established',
+        calculations: { status: 'pending' }, nativeOutputs: { status: 'ready' }, secret_blob: 'PRIVATE_LEAK' },
+      { execution_id: 'exec-a', status: 'pending', reason: 'operator_parking_evidence_changed',
+        stop_check: 'operator_parking_evidence_changed' },
+      { execution_id: 'exec-settled', state: 'parked', calculations: { status: 'ready' }, nativeOutputs: { status: 'ready' } },
+    ],
+  }
+  const statusReady = { host: { recovery: { status: 'ready', operations: [] } } }
+
+  // First non-settled pass logs immediately.
+  assert.equal(logger.recordPending(pendingPassA, statusReady), true)
+  assert.equal(lines.length, 1)
+  assert.doesNotMatch(lines[0]!, /PRIVATE_LEAK/)
+  assert.deepEqual(JSON.parse(lines[0]!), {
+    status: 'pending',
+    subsystem: 'participant_shutdown',
+    operation_id: 'shutdown-op-1',
+    participants_status: 'pending',
+    recovery_status: 'ready',
+    unresolved_count: 2,
+    unresolved_execution_ids: ['exec-a', 'exec-b'],
+    stop_checks: [
+      { execution_id: 'exec-a', stop_check: 'operator_parking_evidence_changed', status: 'pending', reason: 'operator_parking_evidence_changed' },
+      { execution_id: 'exec-b', stop_check: 'participant_stop_not_established', state: 'retained_execution', calculations_status: 'pending', native_outputs_status: 'ready' },
+    ],
+  })
+
+  // Identical state (even with different input row ordering) is suppressed within interval.
+  clock = 5_000
+  const pendingPassAReordered = {
+    status: 'pending',
+    unresolved_execution_ids: ['exec-a', 'exec-b'],
+    participants: [...pendingPassA.participants].reverse(),
+  }
+  assert.equal(logger.recordPending(pendingPassAReordered, statusReady), false)
+  clock = 29_999
+  assert.equal(logger.recordPending(pendingPassA, statusReady), false)
+  assert.equal(lines.length, 1)
+
+  // Once interval elapses, re-emits with suppressed_polls count.
+  clock = SHUTDOWN_WAIT_DIAGNOSTIC_INTERVAL_MS
+  assert.equal(logger.recordPending(pendingPassA, statusReady), true)
+  assert.equal(lines.length, 2)
+  assert.equal(JSON.parse(lines[1]!).suppressed_polls, 2)
+
+  // State/reason change logs immediately without waiting for interval.
+  clock += 1_000
+  assert.equal(logger.recordPending(
+    { status: 'stopped', unresolved_execution_ids: [], participants: [] },
+    { host: { recovery: { status: 'pending', operations: [{ operation_id: 'src-1' }] } } },
+  ), true)
+  assert.equal(lines.length, 3)
+  assert.deepEqual(JSON.parse(lines[2]!), {
+    status: 'pending',
+    subsystem: 'participant_shutdown',
+    operation_id: 'shutdown-op-1',
+    participants_status: 'stopped',
+    recovery_status: 'pending',
+    pending_recovery_operations: 1,
+    unresolved_count: 0,
+    unresolved_execution_ids: [],
+    stop_checks: [],
+  })
+
+  // Caught errors log structured safe projections without leaking raw messages and deduplicate repeats.
+  clock += 1_000
+  assert.equal(logger.recordError(new Error('PRIVATE_SECRET_PATH /tmp/secret')), true)
+  assert.equal(logger.recordError(new Error('ANOTHER_PRIVATE_MESSAGE')), false)
+  assert.equal(lines.length, 4)
+  assert.doesNotMatch(lines[3]!, /PRIVATE_SECRET_PATH/)
+  assert.deepEqual(JSON.parse(lines[3]!), {
+    status: 'error',
+    subsystem: 'participant_shutdown',
+    operation_id: 'shutdown-op-1',
+    failure: { error_class: 'Error', outcome: 'unresolved', execution_id: 'exec-1', site: 'pause_execution' },
+    error: { type: 'Error' },
+  })
+
+  // Bounds large unresolved sets to 32 while reporting exact unresolved_count.
+  const closeLines: string[] = []
+  const closeLogger = createShutdownWaitDiagnosticLogger({
+    subsystem: 'participant_close_wait',
+    operationId: null,
+    write: line => { closeLines.push(line) },
+    now: () => 0,
+  })
+  const manyIds = Array.from({ length: 40 }, (_, idx) => `exec-${String(idx).padStart(2, '0')}`)
+  assert.equal(closeLogger.recordPending({
+    status: 'pending',
+    unresolved_execution_ids: manyIds,
+    participants: manyIds.map(id => ({ execution_id: id, stop_check: 'participant_stop_not_established' })),
+  }, statusReady), true)
+  const bounded = JSON.parse(closeLines[0]!)
+  assert.equal(bounded.subsystem, 'participant_close_wait')
+  assert.equal(bounded.unresolved_count, 40)
+  assert.equal(bounded.unresolved_execution_ids.length, 32)
+  assert.equal(bounded.stop_checks.length, 32)
 })

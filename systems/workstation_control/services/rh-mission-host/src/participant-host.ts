@@ -81,6 +81,7 @@ export interface ParticipantOperationalControl {
   admit<T>(admission: () => Promise<T>, order?: 'ordered' | 'scientific_material'): Promise<T>
   settle<T>(settlement: () => Promise<T>, order?: 'ordered' | 'scientific_material' | 'materialization'): Promise<T>
   blocked(): boolean
+  isShuttingDown?(): boolean
   quotaOnlyBlocked?(): boolean
   quotaSuspended(evidence: JsonObject): Promise<void>
   refreshCapacity?(): Promise<void>
@@ -1193,6 +1194,9 @@ export class ParticipantMissionHost {
     if (this.work.has(key)) return
     const promise = action().catch(error => {
       if (error instanceof Error && error.message === 'participant_execution_paused') return
+      if (error instanceof ParticipantAdmissionDeniedError
+          && error.code === 'participant_control_admission_closed'
+          && (this.stopping || this.closing || this.control?.isShuttingDown?.())) return
       if (key.startsWith('execution:')) {
         const execution = this.lookupExecution(key.slice('execution:'.length))
         if (execution) this.recordFailureSite(error, execution, 'reconcile_execution')
@@ -3047,8 +3051,8 @@ export class ParticipantMissionHost {
         const calculations = await this.requireTools().stopCalculations(execution.executionId, pauseId, execution.nativeCustodyId!)
         const stillClosed=revision!==null && revision===this.state.executionRevision(id) && !this.boundaries.has(id)
         const outcome = { execution_id:id, status:calculations.status==='ready' && stillClosed ? 'closed_completed':'pending',calculations }
-        if (receipts && revision && revision === this.state.executionRevision(id) && canCacheCalculations(calculations)) {
-          receipts.set(id, { revision, boundary: null, operationId: pauseId, outcome })
+        if (receipts && revision !== null && stillClosed && outcome.status === 'closed_completed' && canCacheCalculations(calculations)) {
+          receipts.set(id, { revision, boundary: null, operationId: pauseId, outcome: { ...outcome } })
         }
         return outcome
       }
@@ -3062,8 +3066,8 @@ export class ParticipantMissionHost {
         const stillClosed = revision !== null && revision === this.state.executionRevision(id) && !this.boundaries.has(id)
           && settledClosedParkedExecution(this.lookupExecution(id)!)
         const outcome = { execution_id: id, status: calculations.status === 'ready' && stillClosed ? 'already_closed_native_owner' : 'pending', calculations }
-        if (receipts && revision && revision === this.state.executionRevision(id) && canCacheCalculations(calculations)) {
-          receipts.set(id, { revision, boundary: null, operationId: pauseId, outcome })
+        if (receipts && revision !== null && stillClosed && outcome.status === 'already_closed_native_owner' && canCacheCalculations(calculations)) {
+          receipts.set(id, { revision, boundary: null, operationId: pauseId, outcome: { ...outcome } })
         }
         return outcome
       }
@@ -3106,8 +3110,9 @@ export class ParticipantMissionHost {
         const revision = this.state.executionRevision(id)
         if (revision && current.phase === 'suspended' && current.nativeCustodyId === execution.nativeCustodyId
             && current.nativeThreadId === execution.nativeThreadId && this.boundaries.get(id) === boundary
-            && !current.pendingStoppedRecovery && nativeOutputCollections(current).every(isCollectionSettled)) {
-          receipts.set(id, { revision, boundary, operationId: pauseId, outcome: row })
+            && !current.pendingStoppedRecovery && nativeOutputCollections(current).every(isCollectionSettled)
+            && this.stopRowState(row, current.phase, reason) === 'stopped') {
+          receipts.set(id, { revision, boundary, operationId: pauseId, outcome: { ...row } })
         }
       }
       return row
@@ -3146,11 +3151,12 @@ export class ParticipantMissionHost {
         if (state==='pending') why='participant_stop_not_established'
         if (state==='inference_held') continuing=true
       }
-      if (why) { unresolved.push(id);row.stop_check=why }
+      if (why) { receipts?.delete(id); unresolved.push(id); row.stop_check=why }
     }
     const seen=new Set(outcomes.map(row=>row.execution_id))
     for (const [id,phase] of phases) {
       if (!seen.has(id) && (!initial.has(id) || (phase!=='retired' && phase!=='failed'))) {
+        receipts?.delete(id)
         unresolved.push(id)
         outcomes.push({execution_id:id,status:'pending',stop_check:'participant_added_during_stop'})
       }

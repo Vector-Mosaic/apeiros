@@ -76,6 +76,8 @@ const CHECKPOINT_STOP_PENDING_FILE = 'checkpoint-stop.pending'
 const SINGLE_EPOCH_CANARY_PENDING_FILE = 'single-epoch-canary.pending'
 const MAX_LOGGED_ERROR_NODES = 32
 const MAX_LOGGED_ERROR_DEPTH = 8
+export const SHUTDOWN_WAIT_DIAGNOSTIC_INTERVAL_MS = 30_000
+const MAX_SHUTDOWN_DIAGNOSTIC_EXECUTIONS = 32
 const SAFE_SCIENTIFIC_CONTENT_FIELDS = new Set([
   'treatment.question',
   'treatment.account',
@@ -356,6 +358,131 @@ export function jsonRpcErrorFieldsForLog(error: unknown): Record<string, unknown
     ...(typeof method === 'string' && SAFE_JSON_RPC_METHODS.has(method)
       ? { json_rpc_method: method }
       : {}),
+  }
+}
+
+function safeDiagnosticCode(value: unknown): string | undefined {
+  return typeof value === 'string' && /^[a-z][a-z0-9_]{0,95}$/.test(value) ? value : undefined
+}
+
+function safeDiagnosticId(value: unknown): string | undefined {
+  return typeof value === 'string' && /^[A-Za-z0-9._:-]{1,128}$/.test(value) ? value : undefined
+}
+
+function summarizePendingShutdownWait(
+  subsystem: 'participant_shutdown' | 'participant_close_wait',
+  operationId: string | null,
+  participants: Record<string, unknown>,
+  currentStatus: Record<string, unknown>,
+): Record<string, unknown> {
+  const participantsStatus = safeDiagnosticCode(participants.status) ?? 'unknown'
+  const participantsReason = safeDiagnosticCode(participants.reason)
+  const hostStatus = currentStatus.host && typeof currentStatus.host === 'object' && !Array.isArray(currentStatus.host)
+    ? currentStatus.host as Record<string, unknown>
+    : null
+  const recovery = hostStatus?.recovery && typeof hostStatus.recovery === 'object' && !Array.isArray(hostStatus.recovery)
+    ? hostStatus.recovery as Record<string, unknown>
+    : null
+  const recoveryStatus = safeDiagnosticCode(recovery?.status) ?? 'unknown'
+  const pendingRecoveryOperations = Array.isArray(recovery?.operations) ? recovery.operations.length : undefined
+  const rawUnresolved = Array.isArray(participants.unresolved_execution_ids) ? participants.unresolved_execution_ids : []
+  const unresolvedIds = [...new Set(rawUnresolved.flatMap(value => {
+    const id = safeDiagnosticId(value)
+    return id ? [id] : []
+  }))].sort()
+  const unresolvedSet = new Set(unresolvedIds)
+  const rawRows = Array.isArray(participants.participants) ? participants.participants : []
+  const stopChecks: Record<string, unknown>[] = []
+  for (const item of rawRows) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const row = item as Record<string, unknown>
+    const executionId = safeDiagnosticId(row.execution_id)
+    if (!executionId) continue
+    const stopCheck = safeDiagnosticCode(row.stop_check)
+    if (unresolvedSet.size > 0 ? !unresolvedSet.has(executionId) : !stopCheck) continue
+    const status = safeDiagnosticCode(row.status)
+    const state = safeDiagnosticCode(row.state)
+    const reason = safeDiagnosticCode(row.reason)
+    const calculations = row.calculations && typeof row.calculations === 'object' && !Array.isArray(row.calculations)
+      ? row.calculations as Record<string, unknown> : null
+    const nativeOutputs = row.nativeOutputs && typeof row.nativeOutputs === 'object' && !Array.isArray(row.nativeOutputs)
+      ? row.nativeOutputs as Record<string, unknown> : null
+    const calculationsStatus = safeDiagnosticCode(calculations?.status)
+    const nativeOutputsStatus = safeDiagnosticCode(nativeOutputs?.status)
+    stopChecks.push({
+      execution_id: executionId,
+      ...(stopCheck ? { stop_check: stopCheck } : {}),
+      ...(status ? { status } : {}),
+      ...(state ? { state } : {}),
+      ...(reason ? { reason } : {}),
+      ...(calculationsStatus ? { calculations_status: calculationsStatus } : {}),
+      ...(nativeOutputsStatus ? { native_outputs_status: nativeOutputsStatus } : {}),
+    })
+  }
+  stopChecks.sort((a, b) => String(a.execution_id).localeCompare(String(b.execution_id)))
+  return {
+    status: 'pending',
+    subsystem,
+    operation_id: operationId,
+    participants_status: participantsStatus,
+    ...(participantsReason ? { participants_reason: participantsReason } : {}),
+    recovery_status: recoveryStatus,
+    ...(recoveryStatus !== 'ready' && pendingRecoveryOperations !== undefined
+      ? { pending_recovery_operations: pendingRecoveryOperations }
+      : {}),
+    unresolved_count: unresolvedIds.length,
+    unresolved_execution_ids: unresolvedIds.slice(0, MAX_SHUTDOWN_DIAGNOSTIC_EXECUTIONS),
+    stop_checks: stopChecks.slice(0, MAX_SHUTDOWN_DIAGNOSTIC_EXECUTIONS),
+  }
+}
+
+export function createShutdownWaitDiagnosticLogger(options: Readonly<{
+  subsystem: 'participant_shutdown' | 'participant_close_wait'
+  operationId: string | null
+  write?: (line: string) => void
+  now?: () => number
+  intervalMs?: number
+  describeFailure?: (error: unknown) => Record<string, unknown>
+}>): {
+  recordPending: (participants: Record<string, unknown>, currentStatus: Record<string, unknown>) => boolean
+  recordError: (error: unknown) => boolean
+} {
+  const write = options.write ?? ((line: string) => { process.stderr.write(line) })
+  const now = options.now ?? (() => Date.now())
+  const intervalMs = options.intervalMs ?? SHUTDOWN_WAIT_DIAGNOSTIC_INTERVAL_MS
+  let lastKey: string | null = null
+  let lastLoggedAt = 0
+  let suppressedPolls = 0
+  const emit = (payload: Record<string, unknown>): boolean => {
+    const key = JSON.stringify(payload)
+    const timestamp = now()
+    if (lastKey !== null && key === lastKey && timestamp - lastLoggedAt < intervalMs) {
+      suppressedPolls += 1
+      return false
+    }
+    const record = suppressedPolls > 0 ? { ...payload, suppressed_polls: suppressedPolls } : payload
+    try { write(`${JSON.stringify(record)}\n`) } catch { /* Diagnostic logging cannot interrupt shutdown settlement. */ }
+    lastKey = key
+    lastLoggedAt = timestamp
+    suppressedPolls = 0
+    return true
+  }
+  return {
+    recordPending: (participants, currentStatus) =>
+      emit(summarizePendingShutdownWait(options.subsystem, options.operationId, participants, currentStatus)),
+    recordError: (error) => {
+      let failure: Record<string, unknown> | undefined
+      if (options.describeFailure) {
+        try { failure = options.describeFailure(error) } catch { /* Fall back to closed error projection. */ }
+      }
+      return emit({
+        status: 'error',
+        subsystem: options.subsystem,
+        operation_id: options.operationId,
+        ...(failure ? { failure } : {}),
+        error: serializeErrorForLog(error),
+      })
+    },
   }
 }
 
@@ -699,13 +826,22 @@ export async function runMissionHostProcess(
     }
   }
   if (shutdownOperationId !== null) {
+    const shutdownDiagnostics = createShutdownWaitDiagnosticLogger({
+      subsystem: 'participant_shutdown',
+      operationId: shutdownOperationId,
+      describeFailure: error => runtime.host.describeFailure(error),
+    })
     while (true) {
       try {
         const participants = await runtime.host.pause('operator_stop')
         const current = await runtime.control.execute({ operation_id: randomUUID(), operation: 'status', binding, input: {} })
         if (participants.status === 'stopped'
             && (current.host as { recovery?: { status?: string } } | undefined)?.recovery?.status === 'ready') break
-      } catch { /* Keep the socket and lease until participants and recovery settle. */ }
+        shutdownDiagnostics.recordPending(participants, current)
+      } catch (error) {
+        shutdownDiagnostics.recordError(error)
+        /* Keep the socket and lease until participants and recovery settle. */
+      }
       await new Promise<void>(resolve => setTimeout(resolve, config.pollIntervalMs))
     }
   }
@@ -715,6 +851,11 @@ export async function runMissionHostProcess(
     stoppedStatus = await runtime.control.execute({ operation_id: randomUUID(), operation: 'status', binding, input: {} })
   }
   let firstCloseFailure: unknown = null
+  const closeWaitDiagnostics = createShutdownWaitDiagnosticLogger({
+    subsystem: 'participant_close_wait',
+    operationId: shutdownOperationId ?? legacyStopOperationId ?? null,
+    describeFailure: error => runtime.host.describeFailure(error),
+  })
   while (true) {
     try { await runtime.close(); break }
     catch (error) {
@@ -735,7 +876,11 @@ export async function runMissionHostProcess(
         stoppedStatus = await runtime.control.execute({ operation_id: randomUUID(), operation: 'status', binding, input: {} })
         if (participants.status === 'stopped'
             && (stoppedStatus.host as { recovery?: { status?: string } } | undefined)?.recovery?.status === 'ready') break
-      } catch { /* The affected owner remains unresolved and visible through control. */ }
+        closeWaitDiagnostics.recordPending(participants, stoppedStatus)
+      } catch (error) {
+        closeWaitDiagnostics.recordError(error)
+        /* The affected owner remains unresolved and visible through control. */
+      }
     }
   }
   // The socket has now stopped accepting operations and its accepted work has

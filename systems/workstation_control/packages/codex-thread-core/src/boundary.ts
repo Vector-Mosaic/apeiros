@@ -6382,7 +6382,24 @@ export class CodexAppServerBoundary
     // that current owner after an in-place resume or during failed activation.
     // The legacy suspended maps remain for runtimes that were actually removed.
     managed.lifecycle = 'suspended'
-    return { state: 'parked', participant: { ...participant, lifecycle: 'suspended' } }
+    for (const member of this.managedParticipants.values()) {
+      if (member.internalHelperParentThreadId && member.identity.executionId === managed.identity.executionId
+          && !member.internalHelperClosed && member.lifecycle !== 'retired') {
+        member.lifecycle = 'suspended'
+      }
+    }
+    const internalHelpers = participant.internalHelpers?.map(helper =>
+      helper.internalHelperClosed || helper.lifecycle === 'retired'
+        ? helper
+        : { ...helper, lifecycle: 'suspended' as const })
+    return {
+      state: 'parked',
+      participant: {
+        ...participant,
+        lifecycle: 'suspended',
+        ...(internalHelpers ? { internalHelpers } : {}),
+      },
+    }
   }
 
   async retireManagedParticipant(threadId: string, options: Readonly<{ interrupt?: boolean }> = {}): Promise<ManagedParticipantRetirement> {
