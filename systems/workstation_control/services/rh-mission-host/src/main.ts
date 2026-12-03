@@ -598,8 +598,6 @@ export async function runMissionHostProcess(
       await fs.promises.lstat(path.join(config.runtimeDir, SINGLE_EPOCH_CANARY_PENDING_FILE))
       throw new Error('An unresolved legacy single-epoch canary requires its original operator reconciliation before independent participant activation')
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
-    try { await fs.promises.unlink(quiescencePath) }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
     const participantBoundaries: ParticipantBoundaryFactory = overrides.participantBoundaries ?? {
       create(workspaceRoot, callbacks, exclusions) {
         return new CodexAppServerBoundary(config.codexCliPath, workspaceRoot, {
@@ -633,6 +631,11 @@ export async function runMissionHostProcess(
         control.beginShutdown(shutdownOperationId!)
         if (!abortController.signal.aborted) abortController.abort('operator_stop')
       }
+    }, {
+      onBeforeAdmission: async () => {
+        try { await fs.promises.unlink(quiescencePath) }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+      },
     })
     await runtime.server.start()
   } catch (error) {

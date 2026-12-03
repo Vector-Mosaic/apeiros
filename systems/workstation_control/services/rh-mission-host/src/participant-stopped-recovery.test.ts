@@ -26,6 +26,7 @@ import { ParticipantStateStore, participantRequestBindingMetadata, isCollectionS
   type ParticipantClosedNativeCustody, type ParticipantExecutionRecord, type ParticipantCodeModeCollection } from './participant-state.js'
 import { applyStoppedParticipantRecovery, inspectStoppedParticipantRecovery, latestLostSessionCustody, priorCalculationReports,
   readStoppedParticipantRecovery, role1GoalCorrection, validateParticipantRecoveryReferences, verifyMaintenanceFamilyBefore,
+  verifyStoppedClosedCustody,
   type MaintenanceObligations, type StoppedParticipantRecoveryRequest, type RebootedParkedRecoveryRequest } from './participant-stopped-recovery.js'
 
 const rootLane = { skip: process.platform !== 'linux' || process.geteuid?.() !== 0
@@ -3261,4 +3262,61 @@ test('crashed_service accepts an active maintenance pause as lastNativeState.pau
   assert.equal(asObject(original.proof).original_pause_id, maintPauseId)
   assert.ok((original.quota_ids as string[]).includes(maintPauseId))
   assert.ok((original.quota_ids as string[]).includes(pauseId))
+})
+
+test('verifyStoppedClosedCustody accepts cleanly closed cohort with empty pauses and rejects open custody or present quiescence', async context => {
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'vm-closed-custody-'))
+  context.after(() => fs.promises.rm(dir, { recursive: true, force: true }))
+  const runtimeDir = path.join(dir, 'runtime'), workspaceRoot = path.join(dir, 'workspace'), selectedRoot = path.join(dir, 'release')
+  await fs.promises.mkdir(path.join(runtimeDir, 'participant-control'), { recursive: true, mode: 0o700 })
+  await fs.promises.mkdir(workspaceRoot, { recursive: true, mode: 0o700 })
+  await fs.promises.mkdir(selectedRoot, { recursive: true, mode: 0o700 })
+  const missionId = 'mission.bsd.closed.fixture', execId = 'exec-closed-1', threadId = 'thread-closed-1', custodyId = 'custody-closed-1'
+  const store = new ParticipantStateStore(path.join(runtimeDir, 'participants.json'), missionId)
+  await store.load()
+  const base = execution(dir, execId, threadId, custodyId)
+  const closedExec: ParticipantExecutionRecord = {
+    ...base, phase: 'suspended',
+    closedNativeCustodies: {
+      [custodyId]: {
+        executionId: execId, nativeThreadId: threadId, custodyId,
+        finalCommandSequence: 0, commands: [], closedAt: '2026-12-03T06:11:53.000Z',
+      },
+    },
+  }
+  await store.update(state => { state.executions = { [execId]: closedExec } })
+  await store.drain()
+  const controlState = { schema_version: 1, mission_id: missionId, workspace_root: workspaceRoot, revision: 10, pauses: [] }
+  await fs.promises.writeFile(path.join(runtimeDir, 'participant-control', 'state.json'), JSON.stringify(controlState), { mode: 0o600 })
+  const stopped = await store.readStoppedRecoveryState()
+  const request = {
+    schema_version: 'workstation_control.rh_stopped_closed_custody_check.v1',
+    mission_id: missionId, release_sha: release, workspace_root: workspaceRoot,
+    runtime_dir: runtimeDir, participant_index_sha256: stopped.participantIndexSha256,
+    selected_repo_root: selectedRoot,
+  }
+  const verified = await verifyStoppedClosedCustody(request)
+  assert.equal(verified.status, 'closed_custody_verified')
+  assert.equal(verified.execution_count, 1)
+  assert.equal(verified.pause_count, 0)
+  assert.equal(verified.participant_quiescence, null)
+  // Must refuse to bypass a present participant-quiescence.json.
+  const proofPath = path.join(runtimeDir, 'participant-quiescence.json')
+  await fs.promises.writeFile(proofPath, '{"status":"invalid"}', { mode: 0o600 })
+  await assert.rejects(() => verifyStoppedClosedCustody(request), /stopped_recovery_quiescence_present/)
+  await fs.promises.unlink(proofPath)
+  // Must reject non-quiescent phase or open custody.
+  await store.update(state => { state.executions[execId]!.phase = 'running' })
+  await store.drain()
+  const runningState = await store.readStoppedRecoveryState()
+  await assert.rejects(() => verifyStoppedClosedCustody({ ...request, participant_index_sha256: runningState.participantIndexSha256 }),
+    /stopped_recovery_execution_not_quiescent/)
+  await store.update(state => {
+    state.executions[execId]!.phase = 'suspended'
+    state.executions[execId]!.nativeCustodyId = 'custody-open-2'
+  })
+  await store.drain()
+  const openState = await store.readStoppedRecoveryState()
+  await assert.rejects(() => verifyStoppedClosedCustody({ ...request, participant_index_sha256: openState.participantIndexSha256 }),
+    /stopped_recovery_open_native_custody/)
 })

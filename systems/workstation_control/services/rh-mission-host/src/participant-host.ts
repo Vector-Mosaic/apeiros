@@ -962,7 +962,7 @@ export class ParticipantMissionHost {
     return output
   }
 
-  async initialize(): Promise<void> {
+  async initialize(onBeforeAdmission?: () => Promise<void>): Promise<void> {
     if (this.initialized) return
     if (this.toolOwners === null || this.control === null) throw new Error('Participant owners must be installed before execution')
     await this.state.load()
@@ -985,6 +985,10 @@ export class ParticipantMissionHost {
       // Rebind's stopped-source owner already established whole-Host closure.
       // A later explicit start retains those roots without resuming their work.
     }
+    // Invalidate any prior achieved quiescence receipt only immediately before
+    // runtime admission mutates Core or activates any native participant, so
+    // read-only pre-admission validation failures preserve valid stop proofs.
+    await onBeforeAdmission?.()
     // Restore the semantic writer through its lifecycle owner, including on a
     // restart with existing organization. This does not resume research or
     // release maintenance, usage or participant admission fences.

@@ -2375,6 +2375,107 @@ export async function readStoppedParticipantRecovery(value: unknown): Promise<Js
   return { ...base, status: 'completed', receipt_sha256: hash(JSON.stringify(receipt)), receipt }
 }
 
+const SAFE_CLOSED_PHASES = new Set(['completed', 'suspended', 'retired', 'failed', 'dispatch_prepared', 'dispatch_authorized'])
+
+/** Strictly read-only verification that every retained participant execution and
+ * helper already holds closed native custody, settled collections, zero pending
+ * directions, and valid recovery references — used when a pre-admission failure
+ * invalidated participant-quiescence.json without starting any native work. */
+export async function verifyStoppedClosedCustody(value: unknown): Promise<JsonObject> {
+  const request = obj(value, 'closed_custody_request')
+  const expectedKeys = ['mission_id', 'participant_index_sha256', 'release_sha', 'runtime_dir', 'schema_version', 'selected_repo_root', 'workspace_root']
+  if (request.schema_version !== 'workstation_control.rh_stopped_closed_custody_check.v1'
+      || !same(Object.keys(request).sort(), expectedKeys)) {
+    throw new Error('stopped_recovery_closed_custody_request_invalid')
+  }
+  const missionId = str(request.mission_id, 'mission_id')
+  const releaseSha = str(request.release_sha, 'release_sha')
+  if (!/^[a-f0-9]{40}$/.test(releaseSha)) throw new Error('stopped_recovery_release_sha_invalid')
+  const workspaceRoot = str(request.workspace_root, 'workspace_root')
+  const runtimeDir = str(request.runtime_dir, 'runtime_dir')
+  const selectedRepoRoot = str(request.selected_repo_root, 'selected_repo_root')
+  if (!path.isAbsolute(workspaceRoot) || !path.isAbsolute(runtimeDir) || !path.isAbsolute(selectedRepoRoot)) {
+    throw new Error('stopped_recovery_path_invalid')
+  }
+  const expectedIndexSha = sha(request.participant_index_sha256)
+  const quiescencePath = path.join(runtimeDir, 'participant-quiescence.json')
+  const assertNoQuiescence = async () => {
+    try {
+      await fs.promises.lstat(quiescencePath)
+      throw new Error('stopped_recovery_quiescence_present')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    }
+  }
+  await assertNoQuiescence()
+  const owned = owners({ runtime_dir: runtimeDir, mission_id: missionId })
+  const stopped = await owned.state.readStoppedRecoveryState()
+  if (stopped.state.missionId !== missionId
+      || stopped.participantIndexSha256 !== expectedIndexSha
+      || stopped.state.materialCustodyFailures.some(item => obj(item).source !== 'retained_legacy_host_custody')) {
+    throw new Error('stopped_recovery_mission_or_material_custody_changed')
+  }
+  const controlStatePath = path.join(runtimeDir, 'participant-control', 'state.json')
+  const controlHandle = await fs.promises.open(controlStatePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0))
+  let pauseCount = 0
+  try {
+    const stat = await controlHandle.stat()
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size <= 0 || stat.size > 16 * 1024 * 1024) {
+      throw new Error('stopped_recovery_control_state_invalid')
+    }
+    const controlRaw = await controlHandle.readFile('utf8')
+    const controlState = obj(JSON.parse(controlRaw), 'control_state')
+    if (controlState.schema_version !== 1 || controlState.mission_id !== missionId
+        || controlState.workspace_root !== workspaceRoot || !Array.isArray(controlState.pauses)) {
+      throw new Error('stopped_recovery_control_state_invalid')
+    }
+    pauseCount = controlState.pauses.length
+  } finally {
+    await controlHandle.close()
+  }
+  let pendingDirections: string[] = []
+  try {
+    await fs.promises.lstat(path.join(runtimeDir, 'participant-directions'))
+    pendingDirections = await owned.directions.readStoppedPendingIds()
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+  if (pendingDirections.length !== 0) throw new Error('stopped_recovery_original_direction_unsettled')
+  const executions = Object.values(stopped.state.executions)
+  for (const execution of executions) {
+    if (!SAFE_CLOSED_PHASES.has(execution.phase)) throw new Error('stopped_recovery_execution_not_quiescent')
+    if (execution.pendingStoppedRecovery !== undefined) throw new Error('stopped_recovery_application_pending')
+    for (const member of [execution, ...Object.values(execution.nativeHelpers ?? {})]) {
+      if (member.nativeCustodyId !== null) {
+        const closed = member.closedNativeCustodies[member.nativeCustodyId]
+        if (!closed || closed.executionId !== execution.executionId
+            || closed.nativeThreadId !== member.nativeThreadId || closed.custodyId !== member.nativeCustodyId) {
+          throw new Error('stopped_recovery_open_native_custody')
+        }
+      }
+      for (const head of Object.values(member.nativeCodeModeCollections)) {
+        if (!isCollectionSettled(head)) throw new Error('stopped_recovery_collection_unsettled')
+      }
+    }
+    await validateParticipantRecoveryReferences(execution, owned.operations, owned.results, selectedRepoRoot)
+  }
+  await assertNoQuiescence()
+  const after = await owned.state.readStoppedRecoveryState()
+  if (after.participantIndexSha256 !== expectedIndexSha) throw new Error('stopped_recovery_initial_index_changed')
+  return {
+    schema_version: 'workstation_control.rh_stopped_closed_custody_result.v1',
+    status: 'closed_custody_verified',
+    mission_id: missionId,
+    release_sha: releaseSha,
+    workspace_root: workspaceRoot,
+    runtime_dir: runtimeDir,
+    participant_index_sha256: expectedIndexSha,
+    execution_count: executions.length,
+    pause_count: pauseCount,
+    participant_quiescence: null,
+  }
+}
+
 /** Called by the Host before native recovery, not merely by the deployment
  * selector. Partial cross-owner publication is an admission barrier. */
 export async function validateParticipantRecoveryReferences(execution: ParticipantExecutionRecord, operations: ParticipantOperationCustody,
