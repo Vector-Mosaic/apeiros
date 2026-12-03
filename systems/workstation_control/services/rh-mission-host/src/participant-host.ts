@@ -1710,7 +1710,7 @@ export class ParticipantMissionHost {
           failure: { reason: 'native_goal_not_active_after_materialization', actual_goal_status: actual.goal?.status ?? null } })
         return
       }
-      await this.updateExecution(execution.executionId, { phase: 'running', failure: null })
+      await this.updateExecution(execution.executionId, { phase: 'running', lastNativeState: operationalNativeReadback(actual), failure: null })
       await this.reportExecution(current, 'running')
     } catch (error) {
       const current = this.lookupExecution(execution.executionId)!
