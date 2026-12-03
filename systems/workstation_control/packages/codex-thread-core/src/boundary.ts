@@ -6012,7 +6012,26 @@ export class CodexAppServerBoundary
       && control?.helpersCoverage === 'current_family_incarnation' ? [] : undefined
     if (internalHelpers && control) {
       const family = control
-      for (const member of family.helperMembers!) internalHelpers.push(await this.readManagedParticipantState(member.threadId, signal))
+      const members = family.helperMembers!
+      if (members.length > 0) {
+        const results = new Array<ManagedParticipantState>(members.length)
+        const concurrency = Math.min(8, members.length)
+        let nextIndex = 0
+        let failed = false
+        await Promise.all(Array.from({ length: concurrency }, async () => {
+          while (!failed) {
+            const index = nextIndex++
+            if (index >= members.length) return
+            try {
+              results[index] = await this.readManagedParticipantState(members[index]!.threadId, signal)
+            } catch (error) {
+              failed = true
+              throw error
+            }
+          }
+        }))
+        internalHelpers.push(...results)
+      }
       try {
         const after = await this.nativeManagedControl(managed, 'read', signal)
         if (after.helperGeneration !== family.helperGeneration || stableJson(after.helperMembers) !== stableJson(family.helperMembers)) {

@@ -1190,3 +1190,112 @@ test('a pending A1 reviewer message at first delivery to the new Role1 carries C
   assert.equal(handoff.subsequent_formal_outcome.candidate_handle, 'candidate:candidate.complete-bsd@7')
   assert.deepEqual(handoff.prior_attention, [])
 })
+
+test('list uses per-target index after cold rebuild without reading unrelated records, preserves pagination, sees new writes, and excludes held_author', async t => {
+  const f = await fixture(t)
+  const targetA = { kind: 'responsibility' as const, id: 'responsibility.target-a' }
+  const targetB = { kind: 'participant' as const, id: 'participant-unrelated-b' }
+  const targetC = { kind: 'responsibility' as const, id: 'responsibility.target-c' }
+  const personTarget = { kind: 'participant' as const, id: 'participant-mixed-person' }
+  const expectedA: string[] = []
+  const expectedPerson: string[] = []
+  const unrelatedIds = new Set<string>()
+
+  for (let i = 0; i < 7; i++) {
+    const res = await f.instance.execute({ operation: 'send', operation_id: `a-${i}`, target: targetA, body: `Target A message ${i}` }, caller)
+    expectedA.push((res.communication as ParticipantCommunication).message_id)
+  }
+  for (let i = 0; i < 20; i++) {
+    const res = await f.instance.execute({ operation: 'send', operation_id: `b-${i}`, target: targetB, body: `Unrelated B message ${i}` }, caller)
+    unrelatedIds.add((res.communication as ParticipantCommunication).message_id)
+  }
+  for (let i = 0; i < 3; i++) {
+    const res = await f.instance.execute({ operation: 'send', operation_id: `c-${i}`, target: targetC, body: `Unrelated C message ${i}` }, caller)
+    unrelatedIds.add((res.communication as ParticipantCommunication).message_id)
+  }
+  for (let i = 0; i < 2; i++) {
+    const res = await f.instance.execute({ operation: 'send', operation_id: `person-${i}`, target: personTarget, body: `Direct message ${i}` }, caller)
+    expectedPerson.push((res.communication as ParticipantCommunication).message_id)
+  }
+  for (let i = 0; i < 2; i++) {
+    await f.instance.queueStoppedScientificCall({
+      recipient: { participantId: personTarget.id, executionId: 'exec-mixed', nativeThreadId: `helper-${i}` },
+      operationId: `held-stop-${i}`,
+      body: 'Private stopped scientific call',
+      references: [{ tool: 'rh_mission_organization', arguments: { operation: 'original_operation', input: { operation_id: `held-stop-${i}` } } }],
+    })
+  }
+  expectedA.sort()
+  expectedPerson.sort()
+
+  const open = fs.open.bind(fs)
+  const mkdir = fs.mkdir.bind(fs)
+  const openedIds: string[] = []
+  let mkdirCalls = 0
+  t.mock.method(fs, 'open', async (...args: Parameters<typeof fs.open>) => {
+    const match = /^communication\.([a-f0-9]{64})\.json$/.exec(path.basename(String(args[0])))
+    if (path.dirname(String(args[0])) === f.directory && match) openedIds.push(match[1]!)
+    return open(...args)
+  })
+  t.mock.method(fs, 'mkdir', async (...args: Parameters<typeof fs.mkdir>) => {
+    if (String(args[0]) === f.directory) mkdirCalls++
+    return mkdir(...args)
+  })
+
+  // Cold start: rebuilds index once from disk (34 records) with minimal directory preparation, then loads only page 1 (limit + 1 = 4).
+  const restarted = new ParticipantCommunications(f.directory, f.owners)
+  const page1 = await restarted.execute({ operation: 'list', target: targetA, limit: 3 }, caller)
+  const p1Items = page1.communications as ParticipantCommunication[]
+  assert.deepEqual(p1Items.map(m => m.message_id), expectedA.slice(0, 3))
+  assert.equal(page1.has_more, true)
+  assert.equal(page1.next_cursor, expectedA[2])
+  assert.equal(openedIds.length, 34 + 4, 'cold init reads each record once plus the 4-record page probe')
+  assert.ok(mkdirCalls <= 4, `expected batched directory preparation, got ${mkdirCalls} mkdir calls`)
+
+  // Warm paginated reads: ONLY matching target records are opened (zero unrelated files).
+  openedIds.length = 0
+  mkdirCalls = 0
+  const page2 = await restarted.execute({ operation: 'list', target: targetA, after: page1.next_cursor, limit: 3 }, caller)
+  const p2Items = page2.communications as ParticipantCommunication[]
+  assert.deepEqual(p2Items.map(m => m.message_id), expectedA.slice(3, 6))
+  assert.equal(page2.has_more, true)
+  assert.equal(page2.next_cursor, expectedA[5])
+  assert.equal(openedIds.length, 4)
+  assert.equal(openedIds.some(id => unrelatedIds.has(id)), false)
+  assert.equal(mkdirCalls, 1)
+
+  openedIds.length = 0
+  const page3 = await restarted.execute({ operation: 'list', target: targetA, after: page2.next_cursor, limit: 3 }, caller)
+  const p3Items = page3.communications as ParticipantCommunication[]
+  assert.deepEqual(p3Items.map(m => m.message_id), expectedA.slice(6))
+  assert.equal(page3.has_more, false)
+  assert.equal(page3.next_cursor, null)
+  assert.equal(openedIds.length, 1)
+  assert.equal(openedIds.some(id => unrelatedIds.has(id)), false)
+
+  // Absent target opens zero communication files on a warm index.
+  openedIds.length = 0
+  const empty = await restarted.execute({ operation: 'list', target: { kind: 'responsibility', id: 'responsibility.absent' } }, caller)
+  assert.deepEqual(empty.communications, [])
+  assert.equal(empty.has_more, false)
+  assert.equal(empty.next_cursor, null)
+  assert.equal(openedIds.length, 0)
+
+  // held_author records targeting the same participant are excluded and not read on list.
+  openedIds.length = 0
+  const personList = await restarted.execute({ operation: 'list', target: personTarget }, caller)
+  assert.deepEqual((personList.communications as ParticipantCommunication[]).map(m => m.message_id), expectedPerson)
+  assert.equal(openedIds.length, 2)
+
+  // Newly saved message is immediately visible in sorted order without scanning unrelated targets.
+  const sentNew = await restarted.execute({ operation: 'send', operation_id: 'a-new', target: targetA, body: 'Fresh Target A message' }, caller)
+  expectedA.push((sentNew.communication as ParticipantCommunication).message_id)
+  expectedA.sort()
+  openedIds.length = 0
+  const afterSend = await restarted.execute({ operation: 'list', target: targetA, limit: 20 }, caller)
+  assert.deepEqual((afterSend.communications as ParticipantCommunication[]).map(m => m.message_id), expectedA)
+  assert.equal(afterSend.has_more, false)
+  assert.equal(afterSend.next_cursor, null)
+  assert.equal(openedIds.length, expectedA.length)
+  assert.equal(openedIds.some(id => unrelatedIds.has(id)), false)
+})

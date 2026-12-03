@@ -181,10 +181,55 @@ export class ParticipantRecordDirectory<T> {
     return this.readRecord(id)
   }
 
+  /** Prepare once before reading a bounded batch with controlled concurrency. */
+  async loadMany(ids: readonly string[], concurrency = 24): Promise<Array<{ id: string; value: T | null }>> {
+    await this.prepare()
+    return this.readRecordsBatch(ids, concurrency)
+  }
+
+  /** Verify/prepare once and visit records in exact input order in bounded-memory chunks. */
+  async visitMany(
+    ids: readonly string[],
+    visitor: (id: string, value: T | null) => void | Promise<void>,
+    options: { existingOnly?: boolean; concurrency?: number; chunkSize?: number } = {},
+  ): Promise<void> {
+    if (options.existingOnly) await this.verifyDirectory()
+    else await this.prepare()
+    if (ids.length === 0) return
+    const chunkSize = Math.max(1, Math.trunc(options.chunkSize ?? 256))
+    const concurrency = Math.max(1, Math.trunc(options.concurrency ?? 24))
+    for (let start = 0; start < ids.length; start += chunkSize) {
+      const batch = await this.readRecordsBatch(ids.slice(start, start + chunkSize), concurrency)
+      for (const entry of batch) await visitor(entry.id, entry.value)
+    }
+  }
+
   /** Stopped inspection must not create or repair the custody directory. */
   async readExisting(id: string): Promise<T | null> {
     await this.verifyDirectory()
     return this.readRecord(id)
+  }
+
+  private async readRecordsBatch(ids: readonly string[], concurrency: number): Promise<Array<{ id: string; value: T | null }>> {
+    if (ids.length === 0) return []
+    const workerCount = Math.min(Math.max(1, Math.trunc(concurrency)), ids.length)
+    const results = new Array<{ id: string; value: T | null }>(ids.length)
+    let nextIndex = 0
+    let failed = false
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+      while (!failed) {
+        const index = nextIndex++
+        if (index >= ids.length) return
+        const id = ids[index]!
+        try {
+          results[index] = { id, value: await this.readRecord(id) }
+        } catch (error) {
+          failed = true
+          throw error
+        }
+      }
+    }))
+    return results
   }
 
   private async readRecord(id: string): Promise<T | null> {
@@ -509,6 +554,7 @@ export class ParticipantCommunications {
   private queue: Promise<void> = Promise.resolve()
   private readonly records: ParticipantRecordDirectory<ParticipantCommunication>
   private initialized = false
+  private readonly messagesByTarget = new Map<string, Set<string>>()
   private readonly pendingByTarget = new CommunicationIndex()
   private readonly uncertainByExecution = new CommunicationIndex()
   private readonly continuingByResponsibility = new CommunicationIndex()
@@ -520,21 +566,30 @@ export class ParticipantCommunications {
     private readonly now: () => string = () => new Date().toISOString(),
   ) { this.records = new ParticipantRecordDirectory(directory, 'communication') }
 
+  private async ensureInitialized(): Promise<void> {
+    if (this.initialized) return
+    await this.serial(async () => undefined)
+  }
+
   private serial<T>(work: () => Promise<T>): Promise<T> {
     const next = this.queue.then(async () => {
       if (!this.initialized) {
         // Reconstruct once from the owner records after restart. Ordinary input
-        // opportunities never rescan every historical correspondence file.
-        const ids = new Set(await this.records.ids())
+        // opportunities and target listings never rescan every historical correspondence file.
+        const ids = await this.records.ids()
+        const idSet = new Set(ids)
         const missing = new Map<string, OwnerMessageInput>()
-        for (const id of ids) {
-          const msg = await this.load(id)
-          this.remember(msg)
-          if (msg.held_author && msg.quota_helper_evidence) {
-            const handoff = quotaHandoffMessage(msg.held_author, msg.quota_helper_evidence, msg.references)
-            const parentId = participantDigest({ owner: handoff.owner, operation_id: handoff.operation_id })
-            if (!ids.has(parentId)) missing.set(parentId, handoff)
-          }
+        if (ids.length > 0) {
+          await this.records.visitMany(ids, (id, msg) => {
+            if (!msg) throw new Error('participant_communication_unavailable')
+            assertMessage(msg, id)
+            this.remember(msg)
+            if (msg.held_author && msg.quota_helper_evidence) {
+              const handoff = quotaHandoffMessage(msg.held_author, msg.quota_helper_evidence, msg.references)
+              const parentId = participantDigest({ owner: handoff.owner, operation_id: handoff.operation_id })
+              if (!idSet.has(parentId)) missing.set(parentId, handoff)
+            }
+          })
         }
         // Recover an interruption between the private original and its deferred parent notice.
         for (const handoff of missing.values()) await this.recordOwnerMessage(handoff, 'normal')
@@ -562,6 +617,13 @@ export class ParticipantCommunications {
         !!latest && (naturalRoot || latest.active_helper_turn !== undefined) && participantEffectiveInputOutcome(latest).state === 'uncertain')
       return
     }
+    const targetKey = `${message.target.kind}:${message.target.id}`
+    let byTarget = this.messagesByTarget.get(targetKey)
+    if (!byTarget) {
+      byTarget = new Set()
+      this.messagesByTarget.set(targetKey, byTarget)
+    }
+    byTarget.add(message.message_id)
     const uncertain = new Set(message.deliveries.filter(delivery => participantEffectiveInputOutcome(delivery).state === 'uncertain')
       .map(delivery => delivery.target.executionId))
     for (const delivery of message.deliveries) {
@@ -654,15 +716,25 @@ export class ParticipantCommunications {
       const limit = request.limit ?? 50
       if (!Number.isSafeInteger(limit) || Number(limit) < 1 || Number(limit) > 200) throw new Error('participant_page_limit_invalid')
       const after = request.after === undefined || request.after === null ? null : text(request.after)
+      await this.ensureInitialized()
+      const indexed = this.messagesByTarget.get(`${destination.kind}:${destination.id}`)
+      const candidateIds = indexed
+        ? [...indexed].filter(id => after === null || id > after).sort()
+        : []
+      const pageLimit = Number(limit)
       const messages: ParticipantCommunication[] = []
       let consumed = after
       let hasMore = false
-      for (const id of await this.records.ids()) {
-        if (after !== null && id <= after) continue
-        const message = await this.load(id)
-        if (message.held_author || message.target.kind !== destination.kind || message.target.id !== destination.id) continue
-        if (messages.length >= Number(limit)) { hasMore = true; break }
-        messages.push(participantMessage(message, authority?.personal_recipient)); consumed = id
+      const batchSize = pageLimit + 1
+      for (let offset = 0; offset < candidateIds.length && !hasMore; offset += batchSize) {
+        const loaded = await this.records.loadMany(candidateIds.slice(offset, offset + batchSize))
+        for (const { id, value: message } of loaded) {
+          if (!message) throw new Error('participant_communication_unavailable')
+          assertMessage(message, id)
+          if (message.held_author || message.target.kind !== destination.kind || message.target.id !== destination.id) continue
+          if (messages.length >= pageLimit) { hasMore = true; break }
+          messages.push(participantMessage(message, authority?.personal_recipient)); consumed = id
+        }
       }
       return { operation, communications: messages, next_cursor: hasMore ? consumed : null, has_more: hasMore,
         coverage: 'Retained communication inventory in message-id order; this is not a chronological activity cursor.' }
@@ -1018,15 +1090,16 @@ export class ParticipantCommunications {
     attemptIndex: number; attempt: ParticipantCommunication['deliveries'][number] }>> {
     const attempts: Array<{ messageId: string; deliveryId: string; attemptIndex: number;
       attempt: ParticipantCommunication['deliveries'][number] }> = []
-    for (const messageId of await this.records.idsExisting()) {
-      const message = await this.records.readExisting(messageId)
+    const ids = await this.records.idsExisting()
+    if (ids.length === 0) return attempts
+    await this.records.visitMany(ids, (messageId, message) => {
       if (!message) throw new Error('participant_communication_changed_during_stopped_read')
       assertMessage(message, messageId)
       for (const [attemptIndex, attempt] of message.deliveries.entries()) {
         if (executionIds.has(attempt.target.executionId)) attempts.push({ messageId, deliveryId: attempt.delivery_id,
           attemptIndex, attempt: structuredClone(attempt) })
       }
-    }
+    }, { existingOnly: true })
     return attempts
   }
 
