@@ -1083,6 +1083,32 @@ export class ParticipantCalculations {
       throw new Error('calculation_nonzero_completion_exit')
     }
     const files: CalculationDisposition['files'] = []
+    let workspaceInodeCounts: Map<string, number> | null = null
+    let workspaceDev: number | null = null
+    const countWorkspaceInodeLinks = async (workspaceRoot: string, expectedDev: number): Promise<Map<string, number>> => {
+      const counts = new Map<string, number>()
+      const stack = [workspaceRoot]
+      while (stack.length > 0) {
+        const dir = stack.pop()!
+        let entries: fs.Dirent[]
+        try { entries = await fs.promises.readdir(dir, { withFileTypes: true }) }
+        catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; throw error }
+        for (const dirent of entries) {
+          if (dirent.isSymbolicLink()) continue
+          const full = path.join(dir, dirent.name)
+          let entryStat: fs.Stats
+          try { entryStat = await fs.promises.lstat(full) }
+          catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; throw error }
+          if (entryStat.isSymbolicLink() || entryStat.dev !== expectedDev) continue
+          if (entryStat.isDirectory()) stack.push(full)
+          else if (entryStat.isFile()) {
+            const key = `${entryStat.dev}:${entryStat.ino}`
+            counts.set(key, (counts.get(key) ?? 0) + 1)
+          }
+        }
+      }
+      return counts
+    }
     for (const raw of value.files) {
       const entry = object(raw)
       keys(entry, ['path', 'size', 'identity'])
@@ -1096,7 +1122,22 @@ export class ParticipantCalculations {
         const openedPath = await fs.promises.realpath('/proc/self/fd/' + file.fd)
         if (!inside(root, openedPath) || openedPath !== resolved) throw new Error('calculation_saved_file_outside_workspace')
         stat = await file.stat()
-        if (!stat.isFile() || stat.nlink !== 1 || stat.size !== entry.size) throw new Error('calculation_saved_file_unavailable')
+        if (!stat.isFile() || stat.size !== entry.size) throw new Error('calculation_saved_file_unavailable')
+        if (stat.nlink !== 1) {
+          if (workspaceInodeCounts === null) {
+            const rootStat = await fs.promises.lstat(root)
+            workspaceDev = rootStat.dev
+            workspaceInodeCounts = await countWorkspaceInodeLinks(root, rootStat.dev)
+          }
+          if (stat.dev !== workspaceDev || workspaceInodeCounts.get(`${stat.dev}:${stat.ino}`) !== stat.nlink) {
+            throw new Error('calculation_saved_file_unavailable')
+          }
+          const rechecked = await file.stat()
+          if (!rechecked.isFile() || rechecked.dev !== stat.dev || rechecked.ino !== stat.ino
+              || rechecked.nlink !== stat.nlink || rechecked.size !== stat.size || rechecked.ctimeMs !== stat.ctimeMs) {
+            throw new Error('calculation_saved_file_unavailable')
+          }
+        }
       } finally { await file.close() }
       const identity = string(entry.identity)
       const prior = record.retainedTerminal?.files.find(file => file.path === filename)

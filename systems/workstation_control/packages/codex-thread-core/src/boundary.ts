@@ -17,8 +17,10 @@ import {
   hasQualifiedCanonicalStartupFailure,
   managedInitialTurnDigest,
   isManagedParticipantLostSession,
+  isNativePreExecStartupRefusal,
   isQualifiedNativeArgumentListStartupRefusal,
   isNativeMissingPathStartupRefusal,
+  NATIVE_PRE_EXEC_STARTUP_REFUSAL_EXECUTABLE_SHA256,
   NATIVE_STARTUP_REFUSAL_EXECUTABLE_SHA256,
   projectManagedCapacity,
   type CodexManagedParticipantBoundary,
@@ -202,6 +204,8 @@ export type GoalProcessConfig = {
   expectedCliVersion: string
   /** From the release owner's verified native executable identity. */
   nativeExecutableSha256?: string
+  /** True when the release owner verified the pinned patched Linux Codex runtime. */
+  nativeStartupRefusalQualified?: boolean
   expectedModelProvider: 'openai'
   expectedModel: string
   reasoningEffort: string
@@ -1681,6 +1685,7 @@ function normalizeGoalProcessConfig(config: GoalProcessConfig, workspaceRoot: st
     permissionProfileId,
     expectedCliVersion,
     nativeExecutableSha256: config.nativeExecutableSha256,
+    nativeStartupRefusalQualified: config.nativeStartupRefusalQualified,
     expectedModelProvider: 'openai',
     expectedModel,
     reasoningEffort,
@@ -5136,7 +5141,9 @@ export class CodexAppServerBoundary
     // establishes the pre-exec refusal here.
     const producer = this.options.goalPolicy?.nativeExecutableSha256
     const refusedBeforeExec = origin === 'nativeCompletion' && record.custodyId !== null && process.platform === 'linux' &&
-      (isQualifiedNativeArgumentListStartupRefusal(producer, item) ||
+      ((this.options.goalPolicy?.nativeStartupRefusalQualified === true && isNativePreExecStartupRefusal(item)) ||
+        (producer === NATIVE_PRE_EXEC_STARTUP_REFUSAL_EXECUTABLE_SHA256 && isNativePreExecStartupRefusal(item)) ||
+        isQualifiedNativeArgumentListStartupRefusal(producer, item) ||
         (producer === NATIVE_STARTUP_REFUSAL_EXECUTABLE_SHA256 && isNativeMissingPathStartupRefusal(item)))
     const previouslyFailedWithoutProcess = prior?.processId === null && prior.status === 'failed' && prior.descendantStatus === 'settled'
     const differentProcess = prior && typeof item.processId === 'string' &&

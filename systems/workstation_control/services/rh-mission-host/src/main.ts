@@ -556,30 +556,25 @@ export async function runMissionHostProcess(
   const binding = { mission_id: config.missionId, release_sha: config.releaseSha, workspace_root: config.missionWorkspaceRoot }
   const abortController = new AbortController()
   let participantControl: ParticipantControl | null = null
-  let stopRequested = false
-  let stopOperationId: string | null = null
-  let stopPromise: Promise<void> | null = null
-  const requestStop = () => {
-    stopRequested = true
-    stopOperationId ??= randomUUID()
-    if (stopPromise !== null || participantControl === null) return
-    stopPromise = participantControl.execute({ operation_id: stopOperationId, operation: 'pause', binding,
-      input: { reason: 'operator', detail: 'Native operator requested this Host to stop.' } }).then(() => {
-      abortController.abort('operator_stop')
-    })
-    void stopPromise.catch(error => {
-      process.stderr.write(`${JSON.stringify({ status: 'error', subsystem: 'participant_stop', error: serializeErrorForLog(error) })}\n`)
-    })
+  let runtime: Awaited<ReturnType<typeof createParticipantRuntime>> | null = null
+  let shutdownRequested = false
+  let shutdownOperationId: string | null = null
+  const requestShutdown = () => {
+    shutdownRequested = true
+    shutdownOperationId ??= randomUUID()
+    if (runtime !== null) runtime.beginShutdown(shutdownOperationId)
+    else participantControl?.beginShutdown(shutdownOperationId)
+    if (!abortController.signal.aborted) abortController.abort('operator_stop')
   }
-  // Capture an explicit stop during ownership reconstruction too. The control
-  // owner persists it as soon as its ledger is ready, before any native launch.
-  process.on('SIGINT', requestStop)
-  process.on('SIGTERM', requestStop)
+  // Capture a process shutdown signal during ownership reconstruction too. The
+  // in-process shutdown barrier fences admission without persisting an operator pause.
+  process.on('SIGINT', requestShutdown)
+  process.on('SIGTERM', requestShutdown)
   const rejectOldForceStop = () => process.stderr.write(`${JSON.stringify({ status: 'rejected', reason: 'Use exact participant control; singleton force-stop is retired.' })}\n`)
   process.on('SIGUSR2', rejectOldForceStop)
   const removeSignalHandlers = () => {
-    process.off('SIGINT', requestStop)
-    process.off('SIGTERM', requestStop)
+    process.off('SIGINT', requestShutdown)
+    process.off('SIGTERM', requestShutdown)
     process.off('SIGUSR2', rejectOldForceStop)
   }
   try {
@@ -591,7 +586,6 @@ export async function runMissionHostProcess(
       mission_id: config.missionId, state: 'degraded', error_code: 'initialization_failed',
     })
   }
-  let runtime: Awaited<ReturnType<typeof createParticipantRuntime>> | null = null
   let participantBridge: PythonMissionBridge | null = null
   const notifications = new ParticipantNotifications(config.missionId, notificationSink, undefined, config.projectId)
   // The singleton class is reachable only above for exact historical stopped
@@ -635,17 +629,17 @@ export async function runMissionHostProcess(
     // until host.run below, so this failure path has no created native work.
     runtime = await createParticipantRuntime(config, participantBridge, participantBoundaries, executionObserver, notifications, async control => {
       participantControl = control
-      if (stopRequested) { requestStop(); await stopPromise }
+      if (shutdownRequested) {
+        control.beginShutdown(shutdownOperationId!)
+        if (!abortController.signal.aborted) abortController.abort('operator_stop')
+      }
     })
     await runtime.server.start()
   } catch (error) {
     const failures: unknown[] = [error]
-    // Initialization is no longer accepting signals. Join any already accepted
-    // pause before closing its durable owner or releasing this process's lease.
+    // Initialization is no longer accepting signals. Close initialized owners
+    // before releasing this process's runtime lease.
     removeSignalHandlers()
-    if (stopPromise !== null) {
-      try { await stopPromise } catch (stopError) { failures.push(stopError) }
-    }
     let closed = false
     try {
       if (runtime !== null) await runtime.close()
@@ -665,16 +659,19 @@ export async function runMissionHostProcess(
   }
   let failure: unknown
   let failed = false
+  let legacyStopOperationId: string | null = null
   try {
-    if (stopRequested) { requestStop(); await stopPromise }
+    if (shutdownRequested) requestShutdown()
     const oldCheckpointMarker = path.join(config.runtimeDir, CHECKPOINT_STOP_PENDING_FILE)
     try {
       const marker = await fs.promises.lstat(oldCheckpointMarker)
       if (!marker.isFile() || marker.isSymbolicLink() || marker.size !== 0) throw new Error('Legacy stop marker is not an empty regular file')
       // Preserve an already-issued explicit stop across the deployment transition;
       // do not wait for or manufacture a scientific terminal checkpoint.
-      requestStop()
-      await stopPromise
+      legacyStopOperationId = randomUUID()
+      await runtime.control.execute({ operation_id: legacyStopOperationId, operation: 'pause', binding,
+        input: { reason: 'operator', detail: 'Native operator requested this Host to stop.' } })
+      if (!abortController.signal.aborted) abortController.abort('operator_stop')
       await fs.promises.unlink(oldCheckpointMarker)
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
     const result = await runtime.host.run(abortController.signal)
@@ -682,23 +679,30 @@ export async function runMissionHostProcess(
   } catch (error) {
     failed = true
     failure = error
-    requestStop()
-    process.stderr.write(`${JSON.stringify({ status: 'error', subsystem: 'participant_run', operation_id: stopOperationId,
+    requestShutdown()
+    process.stderr.write(`${JSON.stringify({ status: 'error', subsystem: 'participant_run', operation_id: shutdownOperationId,
       failure: runtime.host.describeFailure(error) })}\n`)
-    if (stopOperationId !== null) notifications.hostFailure(stopOperationId, error)
-  }
-  if (stopPromise !== null) {
-    try { await stopPromise }
-    catch (error) { failure = failed ? new AggregateError([failure, error], 'Participant Host failure and stop restriction failure') : error; failed = true }
+    if (shutdownOperationId !== null) notifications.hostFailure(shutdownOperationId, error)
   }
   // Keep the control socket and runtime lease while any calculation, source
   // finalizer or unknown original operation prevents an actual stopping point.
   // Operator readback exposes the pending reason; elapsed time is not containment.
-  if (stopOperationId !== null) {
+  if (legacyStopOperationId !== null) {
     while (true) {
-      const original = await runtime.control.execute({ operation_id: randomUUID(), operation: 'operation', binding, input: { operation_id: stopOperationId } })
+      const original = await runtime.control.execute({ operation_id: randomUUID(), operation: 'operation', binding, input: { operation_id: legacyStopOperationId } })
       const operation = original.operation as Record<string, unknown> | undefined
       if (operation?.state === 'completed') break
+      await new Promise<void>(resolve => setTimeout(resolve, config.pollIntervalMs))
+    }
+  }
+  if (shutdownOperationId !== null) {
+    while (true) {
+      try {
+        const participants = await runtime.host.pause('operator_stop', shutdownOperationId)
+        const current = await runtime.control.execute({ operation_id: randomUUID(), operation: 'status', binding, input: {} })
+        if (participants.status === 'stopped'
+            && (current.host as { recovery?: { status?: string } } | undefined)?.recovery?.status === 'ready') break
+      } catch { /* Keep the socket and lease until participants and recovery settle. */ }
       await new Promise<void>(resolve => setTimeout(resolve, config.pollIntervalMs))
     }
   }
@@ -724,7 +728,7 @@ export async function runMissionHostProcess(
     while (true) {
       await new Promise<void>(resolve => setTimeout(resolve, config.pollIntervalMs))
       try {
-        const participants = await runtime.host.pause('operator_stop', stopOperationId ?? undefined)
+        const participants = await runtime.host.pause('operator_stop', shutdownOperationId ?? legacyStopOperationId ?? undefined)
         stoppedStatus = await runtime.control.execute({ operation_id: randomUUID(), operation: 'status', binding, input: {} })
         if (participants.status === 'stopped'
             && (stoppedStatus.host as { recovery?: { status?: string } } | undefined)?.recovery?.status === 'ready') break
