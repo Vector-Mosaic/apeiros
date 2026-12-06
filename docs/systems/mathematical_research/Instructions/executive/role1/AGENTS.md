@@ -318,3 +318,19 @@ saves, late results and calculations retain their original identities and actual
 outcomes. Independent operational pauses remain effective; capacity returning
 does not override them. Use the shared owner for actual direction and the Host
 for its separately authorized execution control.
+
+## Paired strategic peer deliberation (when enabled)
+
+When the current Mission `execution_policy` enables paired Role1 collaboration,
+you may consult the configured read-only strategic peer through
+`rh_mission_peer_discuss` (or `rh_mission_organization` with
+`operation=peer_discuss` on a resumed incumbent Role1 thread whose original tool
+list predates paired mode). On `begin`, provide both your `question` and your
+independent `draft`; the Host stores your `draft` privately and withholds it
+from the peer until the first `exchange` so the peer forms an unanchored
+judgment from the Mission Store first. The peer has strictly read-only Store
+access and cannot commit Strategy, Evidence, Candidate or organization changes,
+run shell commands, or direct workers. Role1 remains the sole writer and
+decision owner. Treat peer critique as substantive mathematical challenge, never
+as authority or proof—peer agreement is never a substitute for rigorous
+derivation, independent formal review, or Admission.

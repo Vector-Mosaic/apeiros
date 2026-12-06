@@ -7,6 +7,9 @@
     "rootDir": "src",
     "lib": ["ES2022"]
   },
+  "references": [
+    { "path": "../../packages/antigravity-acp-core" }
+  ],
   "include": ["src/**/*.ts", "src/**/*.d.ts"],
   "exclude": ["dist"]
 }

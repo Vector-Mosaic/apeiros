@@ -1247,11 +1247,19 @@ def _validated_direct_mission_genesis_seed(
         raise ValueError("direct Mission genesis Mission has the wrong closed shape")
     if mission.get("scientific_context_id") is not None:
         raise ValueError("direct Mission genesis scientific Context must be unbound")
+    policy = mission.get("execution_policy")
+    policy_version = policy.get("schema_version") if isinstance(policy, Mapping) else None
     if project_id in CHARTER_PATHS:
-        if not isinstance(mission.get("execution_policy"), Mapping) or mission["execution_policy"].get("schema_version") != 3:
-            raise ValueError("new project genesis requires an explicit model, root and helper effort")
-    elif isinstance(mission.get("execution_policy"), Mapping) and "schema_version" in mission["execution_policy"]:
-        raise ValueError("direct Mission genesis retains its unversioned model selection; v2 requires an explicit stopped transition")
+        if not isinstance(policy, Mapping) or type(policy_version) is not int or policy_version not in {3, 4}:
+            raise ValueError(
+                "new project genesis requires execution_policy schema_version 3 or 4 with explicit model, root and helper effort"
+            )
+    elif isinstance(policy, Mapping) and "schema_version" in policy and (
+        type(policy_version) is not int or policy_version != 4
+    ):
+        raise ValueError(
+            "direct Mission genesis retains its unversioned model selection or explicit schema_version 4; v2/v3 require an explicit stopped transition"
+        )
     contract = successor_mission_contract(
         {
             "purpose": mission["purpose"],
@@ -40295,7 +40303,12 @@ class WorkspaceStore:
                 _validate_stopped_mission_transition_source(connection, project_id=self.project_id, source=source,
                     commit_no=int(semantic["expected_store_cut"]["project_commit"]) + 1, require_current=True)
                 schema_name = _STOPPED_MISSION_TRANSITIONS[command_kind]
-                version = "v2" if target_selection and "helper_reasoning_effort" in target_selection else "v1"
+                if target_selection and "role1_collaboration" in target_selection:
+                    version = "v3"
+                elif target_selection and "helper_reasoning_effort" in target_selection:
+                    version = "v2"
+                else:
+                    version = "v1"
                 return {
                     "schema_version": f"mathematical_research.mission_{schema_name}_validation.{version}",
                     "status": "eligible", "command_id": command_id, "writes": False,

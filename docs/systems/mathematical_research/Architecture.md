@@ -498,9 +498,20 @@ for dedicated roles and organic helpers. Historical two-field model-only
 transitions retain their original effort-preserving meaning. An explicit
 three-field target selects model, dedicated-role effort and organic-helper effort
 under execution policy v3; it may change effort without changing the model.
-This is configuration support, not selection of a different effort. It adds no
-model router, automatic upgrade, fallback or authority to change provider,
-account, budget, concurrency, scientific purpose or proof standards.
+Execution policy v4 adds an explicit closed provider/runtime binding
+(`openai`/`codex` or `antigravity`/`agy_acp`) and toggleable Role1 collaboration
+(`solo` or `paired` with closed peer provider/runtime/model/effort, bounded
+`max_rounds` in `1..6`, and explicit unavailability handling). Fresh
+`owner-genesis` retains its existing defaults when unconfigured and emits v4
+when an explicit `execution_policy_selection` is supplied. A four-field stopped
+transition can toggle or revise `role1_collaboration` on the same provider and
+runtime (preserving v4 fields across later two-field or three-field switches).
+Cross-provider or cross-runtime primary migration on an existing Mission is
+refused (`mission_provider_migration_unsupported`); running another primary
+provider requires creating a new Mission.
+This is configuration support, not selection of a different effort or provider.
+It adds no model router, automatic upgrade, fallback or authority to change
+provider, account, budget, concurrency, scientific purpose or proof standards.
 
 The transition uses the existing immutable Mission revision and command
 journal. Exact source head, Store cut, canonical authority and stable-principal

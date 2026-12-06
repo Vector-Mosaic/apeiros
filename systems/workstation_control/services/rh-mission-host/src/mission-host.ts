@@ -36,7 +36,12 @@ import {
   resolveGoalEpochInstructions,
 } from '../../../packages/codex-thread-core/dist/index.js'
 
-import type { MissionHostConfig } from './config.js'
+import {
+  SUPPORTED_MODEL_PROVIDER_RUNTIMES,
+  type MissionHostConfig,
+  type ModelProvider,
+  type Role1CollaborationPolicy,
+} from './config.js'
 import type { MissionExecutionObserver } from './execution-observer.js'
 import type { RhObservationPosition } from '../../../packages/codex-remote-core/dist/rh-observation.js'
 import { measureMissionLaunchCompatibility } from './launch-compatibility.js'
@@ -431,9 +436,10 @@ function decodeUtf8Page(
   }
 }
 
-type MissionLaunchContract = Readonly<{
+export type MissionLaunchContract = Readonly<{
   objective: string
   selectedCapabilities: NonNullable<BoundedGoalEpochRequest['selectedCapabilities']>
+  role1Collaboration?: Role1CollaborationPolicy
 }>
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -2850,6 +2856,65 @@ function missionIsFenced(reconstruction: JsonObject): boolean {
     summary.effective === false && summary.fence_reason === 'revoked'
 }
 
+function parseRole1CollaborationPolicy(value: unknown): Role1CollaborationPolicy {
+  if (!isRecord(value)) {
+    throw new Error('current Mission execution policy is incompatible with the fixed Host boundary')
+  }
+  if (value.mode === 'solo') {
+    if (!exactKeys(value, ['mode'])) {
+      throw new Error('current Mission execution policy is incompatible with the fixed Host boundary')
+    }
+    return { mode: 'solo' }
+  }
+  if (value.mode === 'paired') {
+    if (
+      !exactKeys(value, [
+        'mode',
+        'peer_provider',
+        'peer_runtime',
+        'peer_model',
+        'peer_reasoning_effort',
+        'max_rounds',
+        'on_peer_unavailable',
+      ])
+    ) {
+      throw new Error('current Mission execution policy is incompatible with the fixed Host boundary')
+    }
+    const peerProvider = value.peer_provider
+    if (peerProvider !== 'openai' && peerProvider !== 'antigravity') {
+      throw new Error('current Mission execution policy is incompatible with the fixed Host boundary')
+    }
+    const expectedPeerRuntime = SUPPORTED_MODEL_PROVIDER_RUNTIMES[peerProvider]
+    if (
+      value.peer_runtime !== expectedPeerRuntime ||
+      typeof value.peer_model !== 'string' ||
+      !value.peer_model ||
+      value.peer_model.trim() !== value.peer_model ||
+      typeof value.peer_reasoning_effort !== 'string' ||
+      !value.peer_reasoning_effort ||
+      value.peer_reasoning_effort.trim() !== value.peer_reasoning_effort ||
+      typeof value.max_rounds !== 'number' ||
+      !Number.isSafeInteger(value.max_rounds) ||
+      value.max_rounds < 1 ||
+      value.max_rounds > 6 ||
+      (value.on_peer_unavailable !== 'pause_role1' &&
+        value.on_peer_unavailable !== 'degrade_to_solo_with_notice')
+    ) {
+      throw new Error('current Mission execution policy is incompatible with the fixed Host boundary')
+    }
+    return {
+      mode: 'paired',
+      peer_provider: peerProvider,
+      peer_runtime: expectedPeerRuntime,
+      peer_model: value.peer_model,
+      peer_reasoning_effort: value.peer_reasoning_effort,
+      max_rounds: value.max_rounds,
+      on_peer_unavailable: value.on_peer_unavailable,
+    }
+  }
+  throw new Error('current Mission execution policy is incompatible with the fixed Host boundary')
+}
+
 export function missionLaunchContract(
   reconstruction: JsonObject,
   config: MissionHostConfig,
@@ -2873,10 +2938,15 @@ export function missionLaunchContract(
   const objective = requiredText(purpose.objective, 'Mission purpose objective')
   requiredText(purpose.proof_standard, 'Mission purpose proof_standard')
   requiredText(purpose.closeout_conditions.semantic_effect, 'Mission closeout semantic_effect')
+  const isV4 = policy.schema_version === 4
+  const expectedRuntime =
+    config.expectedModelRuntime ??
+    SUPPORTED_MODEL_PROVIDER_RUNTIMES[config.expectedModelProvider as ModelProvider]
   if (
     !exactKeys(policy, [
-      ...(policy.schema_version === 2 || policy.schema_version === 3 ? ['schema_version'] : []),
-      ...(policy.schema_version === 3 ? ['helper_reasoning_effort'] : []),
+      ...(policy.schema_version === 2 || policy.schema_version === 3 || isV4 ? ['schema_version'] : []),
+      ...(policy.schema_version === 3 || isV4 ? ['helper_reasoning_effort'] : []),
+      ...(isV4 ? ['runtime', 'role1_collaboration'] : []),
       'provider',
       'model',
       'reasoning_effort',
@@ -2887,11 +2957,17 @@ export function missionLaunchContract(
       'filesystem',
       'automatic_installation',
     ]) ||
+    (!isV4 && policy.provider !== 'openai') ||
+    (isV4 && (
+      (policy.provider !== 'openai' && policy.provider !== 'antigravity') ||
+      policy.runtime !== SUPPORTED_MODEL_PROVIDER_RUNTIMES[policy.provider as ModelProvider] ||
+      policy.runtime !== expectedRuntime
+    )) ||
     (policy.schema_version === undefined && (!['gpt-5.6-sol', 'gpt-6-astra'].includes(String(policy.model)) || policy.reasoning_effort !== 'ultra')) ||
     policy.provider !== config.expectedModelProvider ||
     policy.model !== config.expectedModel ||
     policy.reasoning_effort !== config.reasoningEffort ||
-    (policy.schema_version === 3 ? policy.helper_reasoning_effort : policy.reasoning_effort)
+    ((policy.schema_version === 3 || isV4) ? policy.helper_reasoning_effort : policy.reasoning_effort)
       !== (config.helperReasoningEffort ?? config.reasoningEffort) ||
     policy.model_fallback !== false ||
     policy.automatic_installation !== false ||
@@ -2933,6 +3009,7 @@ export function missionLaunchContract(
   ) {
     throw new Error('current Mission execution policy is incompatible with the fixed Host boundary')
   }
+  const role1Collaboration = isV4 ? parseRole1CollaborationPolicy(policy.role1_collaboration) : undefined
   const capabilitySelection = policy.selected_capabilities
   const localRootSelections = capabilitySelection.local_roots as unknown[]
   const mcpServerSelections = capabilitySelection.mcp_servers as unknown[]
@@ -3038,6 +3115,7 @@ export function missionLaunchContract(
         ? null
         : { mode: 'isolated_ephemeral_unauthenticated' },
     },
+    ...(role1Collaboration ? { role1Collaboration } : {}),
   }
 }
 

@@ -1831,18 +1831,33 @@ remain distinct effects.
 
 [Private operational or separate-project material omitted.]
 
+Execution policy `schema_version: 4` extends v3 with a closed provider/runtime
+registry (`openai` -> `codex`, `antigravity` -> `agy_acp`), explicit `runtime`,
+and closed `role1_collaboration`: either `{"mode": "solo"}` or
+`{"mode": "paired", "peer_provider", "peer_runtime", "peer_model",
+"peer_reasoning_effort", "max_rounds", "on_peer_unavailable"}` with integer
+`max_rounds` in `1..6` and `on_peer_unavailable` in
+`{"pause_role1", "degrade_to_solo_with_notice"}`. Persisted unversioned, v2 and
+v3 contracts remain strictly `openai` with no `runtime` or
+`role1_collaboration` fields.
+
 The separate owner-only model transition derives one immutable revision of the
 same Mission. Historical two-field target selections (`model`,
 `reasoning_effort`) keep their exact model-only meaning: the target must name a
-different model with the same root effort, and any explicit helper effort is
-preserved. The resulting policy carries `schema_version: 2` unless its source
-already has v3 helper policy. An explicit three-field selection also includes
-`helper_reasoning_effort`; it may change the model, dedicated-participant effort
-or organic-helper effort while preserving the other policies. It writes
-`schema_version: 3`. The target must differ in at least one effective selected
-value; adding a format marker alone is not a transition.
+different model with the same root effort, and any explicit helper effort and
+v4 provider/runtime/collaboration fields are preserved. The resulting policy
+carries `schema_version: 2` unless its source already has v3 or v4 policy. An
+explicit three-field selection also includes `helper_reasoning_effort`; it may
+change the model, dedicated-participant effort or organic-helper effort while
+preserving the other policies (writing `schema_version: 3`, or preserving
+`schema_version: 4` on a v4 source). An explicit four-field selection also
+includes `role1_collaboration`, allowing Role1 collaboration to be toggled
+between `solo` and `paired` or revised on the same provider and writing
+`schema_version: 4`. The target must differ in at least one effective selected
+value (treating omitted `role1_collaboration` on older policies as
+`{"mode": "solo"}`); adding a format marker alone is not a transition.
 
-Persisted v2/v3 selectors remain readable independently of the installed model
+Persisted v2/v3/v4 selectors remain readable independently of the installed model
 catalog. A historical policy without a helper field means its helper selection
 follows its root effort; this interpretation does not rewrite original bytes
 or certify the old runtime's behavior. Current catalog/native support and exact
@@ -1850,14 +1865,18 @@ request enforcement belong to runtime admission. The settings are exact
 requirements, not preferences: unsupported selection or a mismatch must fail
 before inference, with no lower-effort or model fallback.
 
-Provider remains OpenAI. The operator supplies a selection, not a replacement
-policy, and cannot use this operation to change purpose, capabilities,
-authorization, containment, fallback, scientific state, account, budget or
-concurrency semantics, or to un-fence the Mission. Dedicated RH roles—including
-continuing delegates—use the root setting; their organic internal assistants use
-the helper setting. Neither setting confers a different role or permission.
-The successor changes only selected model/reasoning fields, policy-format marker
-and control revision;
+Existing Missions are bound to their genesis provider and runtime: any
+cross-provider or cross-runtime primary migration attempt on an existing
+Mission is refused fail-closed (`mission_provider_migration_unsupported`);
+using another primary provider requires creating a new Mission. The operator
+supplies a selection, not a replacement policy, and cannot use this operation
+to change provider, runtime, purpose, capabilities, authorization, containment,
+fallback, scientific state, account, budget or concurrency semantics, or to
+un-fence the Mission. Dedicated roles—including continuing delegates—use the
+root setting; their organic internal assistants use the helper setting. Neither
+setting confers a different role or permission. The successor changes only
+selected model/reasoning/collaboration fields, policy-format marker (plus
+derived `runtime` when promoting to v4) and control revision;
 under the existing Mission successor convention, a historical absent
 `scientific_context_id` also becomes explicit `null`, preserving its unbound
 meaning rather than creating a Context binding. A model choice is not
@@ -1902,8 +1921,17 @@ owns the fenced apply-or-verify and verify-only recovery procedure; no provider
 call, service start or research resume is part of the semantic transition.
 Historical two-field request/result/verification v1 shapes remain unchanged.
 Explicit helper selections use v2 request/result/verification shapes and retain
-both effective source and target settings. Exact replay and current-target
-verification remain different operations in both versions.
+both effective source and target settings. Explicit Role1 collaboration
+selections use v3 request/validation/result/verification shapes, retain
+effective source/target `role1_collaboration`, and report `runtime` alongside
+`provider` when present on the target policy. `owner-transition-model-policy`
+also accepts `workstation_control.rh_model_runtime_profile.v3` (binding
+`openai`/`codex` catalog inputs or `antigravity`/`agy_acp` CLI inputs, v3
+effort set including `minimal`, and optional closed `peer_runtime`), verifies
+the installed profile provider matches the source Mission's provider, and fails
+closed when `paired` Role1 collaboration is requested or preserved without a
+matching installed v3 `peer_runtime`. Exact replay and current-target
+verification remain different operations across v1, v2 and v3.
 
 The Host checks the actual current Mission policy against its release before
 retained participant admission or native recovery. Continued native requests

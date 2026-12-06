@@ -1,10 +1,34 @@
 import type { ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
 import { BSD_PROJECT_ID, RH_PROJECT_ID, scientificProject } from './scientific-project.js'
-import type { MissionHostConfig } from './config.js'
+import type { MissionHostConfig, Role1CollaborationPolicy } from './config.js'
+import type { ParticipantRole } from './participant-state.js'
 import { participantRuntimeHelperAuthorityText, participantRuntimeAssignmentText } from './participant-runtime-policy.js'
 
 export type ParticipantModelPolicy = Readonly<Pick<MissionHostConfig,
-  'expectedModelProvider' | 'expectedModel' | 'reasoningEffort' | 'helperReasoningEffort'> & { projectId?: string }>
+  'expectedModelProvider' | 'expectedModel' | 'reasoningEffort' | 'helperReasoningEffort'> & {
+  projectId?: string
+  role?: ParticipantRole
+  role1Collaboration?: Role1CollaborationPolicy
+}>
+
+/** Role1-only paired peer collaboration instructions; returns null in solo mode or for non-Role1 roles. */
+export function participantRole1CollaborationText(policy: ParticipantModelPolicy): string | null {
+  if (policy.role !== 'role1' || policy.role1Collaboration?.mode !== 'paired') return null
+  const collab = policy.role1Collaboration
+  return [
+    'Role1 paired strategic peer collaboration is ENABLED for this Mission continuation:',
+    JSON.stringify({
+      mode: collab.mode,
+      peer_provider: collab.peer_provider,
+      peer_runtime: collab.peer_runtime,
+      peer_model: collab.peer_model,
+      peer_reasoning_effort: collab.peer_reasoning_effort,
+      max_rounds: collab.max_rounds,
+      on_peer_unavailable: collab.on_peer_unavailable,
+    }),
+    'Use rh_mission_peer_discuss (or rh_mission_organization with operation="peer_discuss" on a resumed incumbent Role1 thread whose original tool list predates paired mode) for independent-first strategic peer deliberation (usage, begin, exchange, close). On begin, supply your question and independent draft; the Host withholds your draft from the read-only peer until the first exchange so the peer reasons independently from the Mission Store first. The peer has strictly read-only Store access and no write authority. Role1 remains the sole writer and decision owner; peer agreement is never mathematical proof.',
+  ].join('\n')
+}
 
 const POLICY_HEADING = 'Current owner-selected model and reasoning policy for this native continuation:'
 const EARLIER_POLICY_HEADING = 'Current owner-selected model policy for this native continuation:'
@@ -49,6 +73,7 @@ export function effectiveParticipantModelRequest(
       throw new Error('Current participant model policy requires exact nonempty selections')
     }
   }
+  const role1Collaboration = participantRole1CollaborationText(policy)
   const clarification = [
     POLICY_HEADING,
     JSON.stringify({ provider: policy.expectedModelProvider, model: policy.expectedModel,
@@ -56,6 +81,7 @@ export function effectiveParticipantModelRequest(
     `The reasoning_effort applies to this independently hosted ${shortName} participant. The helper_reasoning_effort applies to its organic native subagents. Continuing research delegates are independently hosted participants, not organic helpers; they retain their own assignments and the participant reasoning setting.`,
     ...retainedReaderCorrection(original, projectId),
     participantRuntimeHelperAuthorityText(original.allowInternalHelpers !== false, policy.projectId),
+    ...(role1Collaboration ? [role1Collaboration] : []),
     ...(assignmentInstructions ? [participantRuntimeAssignmentText(assignmentInstructions, policy.projectId)] : []),
     'This current policy was checked against the current Mission revision and this Host release before runtime admission. It governs this continuation; earlier statements that the model is unchanged describe the earlier opening and do not override this current selection.',
     POLICY_CUSTODY,

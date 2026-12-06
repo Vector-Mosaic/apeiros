@@ -6,8 +6,10 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { CodexAppServerBoundary } from '../../../packages/codex-thread-core/dist/index.js'
+import { AntigravityAcpBoundary } from '../../../packages/antigravity-acp-core/dist/index.js'
 
 import {
+  RESEARCH_LEAN_PIN_RELATIVE_PATH,
   acquireRuntimeLock,
   assertSelectedAccountAvailable,
   readMissionHostConfigFromEnvironment,
@@ -542,7 +544,8 @@ export async function reconcileStoppedEpochAndReleaseLock(
   return result
 }
 
-type StartupConfig = Pick<MissionHostConfig, 'lockPath' | 'releaseSha' | 'codexHome' | 'codexCliPath' | 'repoRoot'>
+type StartupConfig = Pick<MissionHostConfig, 'lockPath' | 'releaseSha' | 'codexHome' | 'codexCliPath' | 'repoRoot'> &
+  Partial<Pick<MissionHostConfig, 'expectedModelProvider' | 'agyCliPath' | 'agyHome' | 'agyAuthMode'>>
 
 export class MissionSandboxProbeError extends Error {
   constructor(readonly exitCode: number | null, readonly terminationSignal: NodeJS.Signals | null) {
@@ -597,9 +600,26 @@ export async function acquireMissionStartupLock(
 ): Promise<RuntimeLock> {
   const lock = await acquireRuntimeLock(config.lockPath, config.releaseSha)
   try {
-    const checkAccount = checks.account ?? assertSelectedAccountAvailable
-    checkAccount(config.codexHome)
-    if (runSandboxProbe) await (checks.sandbox ?? probeMissionSandbox)(config)
+    if (config.expectedModelProvider === 'antigravity') {
+      if (!config.agyCliPath) {
+        throw new Error('Antigravity provider startup requires a verified agyCliPath')
+      }
+      const cliStat = fs.statSync(config.agyCliPath)
+      if (!cliStat.isFile()) {
+        throw new Error(`Antigravity CLI is not a regular file: ${config.agyCliPath}`)
+      }
+      fs.accessSync(config.agyCliPath, fs.constants.X_OK)
+      if (config.agyAuthMode !== 'gemini_api_key' && config.agyHome) {
+        const homeStat = fs.statSync(config.agyHome)
+        if (!homeStat.isDirectory()) {
+          throw new Error(`Antigravity isolated home is not a directory: ${config.agyHome}`)
+        }
+      }
+    } else {
+      const checkAccount = checks.account ?? assertSelectedAccountAvailable
+      checkAccount(config.codexHome)
+      if (runSandboxProbe) await (checks.sandbox ?? probeMissionSandbox)(config)
+    }
   } catch (error) {
     try {
       await lock.release()
@@ -727,6 +747,53 @@ export async function runMissionHostProcess(
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
     const participantBoundaries: ParticipantBoundaryFactory = overrides.participantBoundaries ?? {
       create(workspaceRoot, callbacks, exclusions) {
+        if (config.expectedModelProvider === 'antigravity') {
+          if (!config.agyCliPath) {
+            throw new Error('Antigravity provider requires config.agyCliPath')
+          }
+          const readOnlyRoots: string[] = [config.repoRoot]
+          let shellBinPath: string | undefined
+          try {
+            const lean = JSON.parse(
+              fs.readFileSync(path.join(config.repoRoot, RESEARCH_LEAN_PIN_RELATIVE_PATH), 'utf8'),
+            ) as { install_root?: unknown }
+            if (typeof lean.install_root === 'string' && path.isAbsolute(lean.install_root)) {
+              readOnlyRoots.push(lean.install_root)
+              shellBinPath = path.join(lean.install_root, 'bin')
+            }
+          } catch {
+            // Optional Lean pin on non-Lean test fixtures.
+          }
+          return new AntigravityAcpBoundary(config.agyCliPath, workspaceRoot, {
+            expectedBinarySha256: config.agyCliSha256,
+            expectedModel: config.expectedModel,
+            reasoningEffort: config.reasoningEffort,
+            helperReasoningEffort: config.helperReasoningEffort,
+            authMode: config.agyAuthMode ?? 'oauth_personal',
+            agyHome: config.agyHome,
+            geminiApiKey: config.agyGeminiApiKey,
+            geminiBaseUrl: config.agyGeminiBaseUrl,
+            readOnlyRoots,
+            shellBinPath,
+            pythonModulePath: path.join(config.repoRoot, 'native', 'research-python'),
+            ...(exclusions ? { managedDynamicToolExclusions: exclusions } : {}),
+            dynamicToolHandler: callbacks.onDynamicToolCall,
+            onManagedToolParkedBeforeDispatch: callbacks.onManagedToolParkedBeforeDispatch,
+            prepareManagedHelperTool: callbacks.prepareManagedHelperTool,
+            preflightDynamicToolCall: callbacks.preflightDynamicToolCall,
+            isIndependentDynamicToolRead: callbacks.isIndependentDynamicToolRead,
+            onGoalEpochDiagnostic: callbacks.onGoalEpochDiagnostic,
+            onExecutionObservation: callbacks.onExecutionObservation,
+            onNativeMaterialObserved: callbacks.onNativeMaterialObserved,
+            onGoalTermination: callbacks.onGoalTermination,
+            onMissionFence: callbacks.onMissionFence,
+            onManagedParticipantIdentityMaterialized: callbacks.onManagedParticipantIdentityMaterialized,
+            onManagedParticipantBeforeRelease: callbacks.onManagedParticipantBeforeRelease,
+            mayReleaseManagedParticipant: callbacks.mayReleaseManagedParticipant,
+            onParticipantInputOpportunity: callbacks.onParticipantInputOpportunity,
+            onManagedHelperInputOpportunity: callbacks.onManagedHelperInputOpportunity,
+          })
+        }
         return new CodexAppServerBoundary(config.codexCliPath, workspaceRoot, {
           restartOnUnexpectedExit: false,
           ...(exclusions ? { managedDynamicToolExclusions: exclusions } : {}),

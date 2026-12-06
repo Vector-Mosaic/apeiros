@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import Enum
+from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
 from .json_support import canonical_json_bytes
@@ -173,6 +174,24 @@ _PURPOSE_KEYS = {
     "closeout_conditions",
 }
 _CLOSEOUT_KEYS = {"strategy_mission_continuation", "semantic_effect"}
+SUPPORTED_EXECUTION_PROVIDERS = MappingProxyType({
+    "openai": "codex",
+    "antigravity": "agy_acp",
+})
+_SUPPORTED_PEER_UNAVAILABLE_POLICIES = frozenset({
+    "pause_role1",
+    "degrade_to_solo_with_notice",
+})
+_ROLE1_COLLABORATION_SOLO_KEYS = {"mode"}
+_ROLE1_COLLABORATION_PAIRED_KEYS = {
+    "mode",
+    "peer_provider",
+    "peer_runtime",
+    "peer_model",
+    "peer_reasoning_effort",
+    "max_rounds",
+    "on_peer_unavailable",
+}
 _EXECUTION_POLICY_KEYS = {
     "provider",
     "model",
@@ -184,8 +203,28 @@ _EXECUTION_POLICY_KEYS = {
     "filesystem",
     "automatic_installation",
 }
+_EXECUTION_POLICY_V4_KEYS = _EXECUTION_POLICY_KEYS | {
+    "schema_version",
+    "runtime",
+    "helper_reasoning_effort",
+    "role1_collaboration",
+}
+_EXECUTION_POLICY_SELECTION_KEYS = {
+    "provider",
+    "runtime",
+    "model",
+    "reasoning_effort",
+    "helper_reasoning_effort",
+    "role1_collaboration",
+}
+_EXECUTION_POLICY_SELECTION_REQUIRED_KEYS = {
+    "provider",
+    "model",
+    "reasoning_effort",
+}
 _MODEL_SELECTION_KEYS = {"model", "reasoning_effort"}
 _REASONING_SELECTION_KEYS = _MODEL_SELECTION_KEYS | {"helper_reasoning_effort"}
+_COLLABORATION_SELECTION_KEYS = _REASONING_SELECTION_KEYS | {"role1_collaboration"}
 _NETWORK_KEYS = {
     "public_egress",
     "secretless",
@@ -309,29 +348,154 @@ def _model_selection_text(value: Any, location: str) -> str:
     return text
 
 
+def validate_role1_collaboration(value: Any, location: str) -> Mapping[str, Any]:
+    """Validate and normalize Role1 collaboration policy for execution_policy v4."""
+
+    collab = _mapping(value, location)
+    mode = collab.get("mode")
+    if not isinstance(mode, str) or mode not in {"solo", "paired"}:
+        raise _error(
+            "successor_mission_contract_invalid",
+            f"{location}.mode",
+            "role1_collaboration.mode must be 'solo' or 'paired'",
+        )
+    if mode == "solo":
+        _exact(collab, _ROLE1_COLLABORATION_SOLO_KEYS, location)
+        return {"mode": "solo"}
+    _exact(collab, _ROLE1_COLLABORATION_PAIRED_KEYS, location)
+    raw_peer_provider = collab["peer_provider"]
+    if (
+        not isinstance(raw_peer_provider, str)
+        or raw_peer_provider not in SUPPORTED_EXECUTION_PROVIDERS
+    ):
+        raise _error(
+            "successor_mission_contract_invalid",
+            f"{location}.peer_provider",
+            f"unsupported peer_provider {raw_peer_provider!r}",
+        )
+    expected_peer_runtime = SUPPORTED_EXECUTION_PROVIDERS[raw_peer_provider]
+    raw_peer_runtime = collab["peer_runtime"]
+    if not isinstance(raw_peer_runtime, str) or raw_peer_runtime != expected_peer_runtime:
+        raise _error(
+            "successor_mission_contract_invalid",
+            f"{location}.peer_runtime",
+            f"peer_runtime must be {expected_peer_runtime!r} for peer_provider {raw_peer_provider!r}",
+        )
+    peer_model = _model_selection_text(collab["peer_model"], f"{location}.peer_model")
+    peer_reasoning_effort = _model_selection_text(
+        collab["peer_reasoning_effort"], f"{location}.peer_reasoning_effort"
+    )
+    max_rounds = collab["max_rounds"]
+    if type(max_rounds) is not int or max_rounds < 1 or max_rounds > 6:
+        raise _error(
+            "successor_mission_contract_invalid",
+            f"{location}.max_rounds",
+            "max_rounds must be an integer between 1 and 6",
+        )
+    on_peer_unavailable = collab["on_peer_unavailable"]
+    if (
+        not isinstance(on_peer_unavailable, str)
+        or on_peer_unavailable not in _SUPPORTED_PEER_UNAVAILABLE_POLICIES
+    ):
+        raise _error(
+            "successor_mission_contract_invalid",
+            f"{location}.on_peer_unavailable",
+            "on_peer_unavailable must be 'pause_role1' or 'degrade_to_solo_with_notice'",
+        )
+    return {
+        "mode": "paired",
+        "peer_provider": raw_peer_provider,
+        "peer_runtime": raw_peer_runtime,
+        "peer_model": peer_model,
+        "peer_reasoning_effort": peer_reasoning_effort,
+        "max_rounds": max_rounds,
+        "on_peer_unavailable": on_peer_unavailable,
+    }
+
+
 def successor_mission_contract(
     contract: Mapping[str, Any] | None = None,
     *,
     project_id: str = "project.riemann_hypothesis",
     selected_capabilities: Mapping[str, Any] | None = None,
+    execution_policy_selection: Mapping[str, Any] | None = None,
 ) -> Mapping[str, Any]:
     """Build the current default or validate an exact current or historical contract.
 
     Unversioned policies retain their historical closed selections. Version 2
     records explicit model and root effort; version 3 also records the organic
-    helper effort. Validation is not model availability or runtime admission.
+    helper effort; version 4 adds explicit provider/runtime selection and Role1
+    collaboration policy. Validation is not model availability or runtime admission.
     """
 
     charter = project_id in _CHARTER_PURPOSES
     expected_purpose = _CHARTER_PURPOSES.get(project_id, CURRENT_MISSION_PURPOSE)
-    policy_version = None
+    provider = "openai"
+    runtime: str | None = None
+    policy_version: int | None = None
     reasoning_effort = "ultra"
-    helper_reasoning_effort = None
+    helper_reasoning_effort: str | None = None
+    role1_collaboration: Mapping[str, Any] | None = None
     if contract is None:
-        model = "gpt-6.2-astra" if charter else _CURRENT_MODEL
-        if charter:
-            policy_version = 3
-            helper_reasoning_effort = reasoning_effort
+        if execution_policy_selection is None:
+            model = "gpt-6.2-astra" if charter else _CURRENT_MODEL
+            if charter:
+                policy_version = 3
+                helper_reasoning_effort = reasoning_effort
+        else:
+            sel = _mapping(execution_policy_selection, "execution_policy_selection")
+            missing = sorted(_EXECUTION_POLICY_SELECTION_REQUIRED_KEYS - set(sel))
+            extra = sorted(set(sel) - _EXECUTION_POLICY_SELECTION_KEYS)
+            if missing or extra:
+                raise _error(
+                    "successor_mission_contract_invalid",
+                    "execution_policy_selection",
+                    f"closed selection mismatch; missing={missing}, extra={extra}",
+                )
+            raw_provider = sel["provider"]
+            if (
+                not isinstance(raw_provider, str)
+                or raw_provider not in SUPPORTED_EXECUTION_PROVIDERS
+            ):
+                raise _error(
+                    "successor_mission_contract_invalid",
+                    "execution_policy_selection.provider",
+                    f"unsupported execution provider {raw_provider!r}",
+                )
+            provider = raw_provider
+            expected_runtime = SUPPORTED_EXECUTION_PROVIDERS[provider]
+            if "runtime" in sel:
+                raw_runtime = sel["runtime"]
+                if not isinstance(raw_runtime, str) or raw_runtime != expected_runtime:
+                    raise _error(
+                        "successor_mission_contract_invalid",
+                        "execution_policy_selection.runtime",
+                        f"runtime must be {expected_runtime!r} for provider {provider!r}",
+                    )
+                runtime = raw_runtime
+            else:
+                runtime = expected_runtime
+            model = _model_selection_text(
+                sel["model"], "execution_policy_selection.model"
+            )
+            reasoning_effort = _model_selection_text(
+                sel["reasoning_effort"], "execution_policy_selection.reasoning_effort"
+            )
+            if "helper_reasoning_effort" in sel:
+                helper_reasoning_effort = _model_selection_text(
+                    sel["helper_reasoning_effort"],
+                    "execution_policy_selection.helper_reasoning_effort",
+                )
+            else:
+                helper_reasoning_effort = reasoning_effort
+            if "role1_collaboration" in sel:
+                role1_collaboration = validate_role1_collaboration(
+                    sel["role1_collaboration"],
+                    "execution_policy_selection.role1_collaboration",
+                )
+            else:
+                role1_collaboration = {"mode": "solo"}
+            policy_version = 4
         selections_input: Any = (
             selected_capabilities
             if selected_capabilities is not None
@@ -349,6 +513,12 @@ def successor_mission_contract(
                 "successor_mission_contract_invalid",
                 "selected_capabilities",
                 "cannot override selections while validating a persisted contract",
+            )
+        if execution_policy_selection is not None:
+            raise _error(
+                "successor_mission_contract_invalid",
+                "execution_policy_selection",
+                "cannot override execution policy while validating a persisted contract",
             )
         persisted = _mapping(contract, "successor_mission_contract")
         _exact(persisted, _CONTRACT_KEYS, "successor_mission_contract")
@@ -374,28 +544,74 @@ def successor_mission_contract(
             "successor_mission_contract.execution_policy",
         )
         if "schema_version" in policy:
-            if type(policy["schema_version"]) is not int or policy["schema_version"] not in {2, 3}:
+            if type(policy["schema_version"]) is not int or policy["schema_version"] not in {2, 3, 4}:
                 raise _error(
                     "successor_mission_contract_invalid",
                     "successor_mission_contract.execution_policy.schema_version",
-                    "explicit execution policy schema_version must be 2 or 3",
+                    "explicit execution policy schema_version must be 2, 3, or 4",
                 )
             policy_version = policy["schema_version"]
-            _exact(policy, _EXECUTION_POLICY_KEYS | {"schema_version"}
-                   | ({"helper_reasoning_effort"} if policy_version == 3 else set()),
-                   "successor_mission_contract.execution_policy")
-            model = _model_selection_text(
-                policy["model"], "successor_mission_contract.execution_policy.model"
-            )
-            reasoning_effort = _model_selection_text(
-                policy["reasoning_effort"],
-                "successor_mission_contract.execution_policy.reasoning_effort",
-            )
-            if policy_version == 3:
+            if policy_version == 4:
+                _exact(
+                    policy,
+                    _EXECUTION_POLICY_V4_KEYS,
+                    "successor_mission_contract.execution_policy",
+                )
+                raw_provider = policy["provider"]
+                if (
+                    not isinstance(raw_provider, str)
+                    or raw_provider not in SUPPORTED_EXECUTION_PROVIDERS
+                ):
+                    raise _error(
+                        "successor_mission_contract_invalid",
+                        "successor_mission_contract.execution_policy.provider",
+                        f"unsupported execution provider {raw_provider!r}",
+                    )
+                provider = raw_provider
+                expected_runtime = SUPPORTED_EXECUTION_PROVIDERS[provider]
+                raw_runtime = policy["runtime"]
+                if not isinstance(raw_runtime, str) or raw_runtime != expected_runtime:
+                    raise _error(
+                        "successor_mission_contract_invalid",
+                        "successor_mission_contract.execution_policy.runtime",
+                        f"runtime must be {expected_runtime!r} for provider {provider!r}",
+                    )
+                runtime = raw_runtime
+                model = _model_selection_text(
+                    policy["model"], "successor_mission_contract.execution_policy.model"
+                )
+                reasoning_effort = _model_selection_text(
+                    policy["reasoning_effort"],
+                    "successor_mission_contract.execution_policy.reasoning_effort",
+                )
                 helper_reasoning_effort = _model_selection_text(
                     policy["helper_reasoning_effort"],
                     "successor_mission_contract.execution_policy.helper_reasoning_effort",
                 )
+                role1_collaboration = validate_role1_collaboration(
+                    policy["role1_collaboration"],
+                    "successor_mission_contract.execution_policy.role1_collaboration",
+                )
+            else:
+                _exact(
+                    policy,
+                    _EXECUTION_POLICY_KEYS
+                    | {"schema_version"}
+                    | ({"helper_reasoning_effort"} if policy_version == 3 else set()),
+                    "successor_mission_contract.execution_policy",
+                )
+                model = _model_selection_text(
+                    policy["model"], "successor_mission_contract.execution_policy.model"
+                )
+                reasoning_effort = _model_selection_text(
+                    policy["reasoning_effort"],
+                    "successor_mission_contract.execution_policy.reasoning_effort",
+                )
+                if policy_version == 3:
+                    helper_reasoning_effort = _model_selection_text(
+                        policy["helper_reasoning_effort"],
+                        "successor_mission_contract.execution_policy.helper_reasoning_effort",
+                    )
         else:
             _exact(policy, _EXECUTION_POLICY_KEYS,
                    "successor_mission_contract.execution_policy")
@@ -564,7 +780,7 @@ def successor_mission_contract(
     expected = {
         "purpose": expected_purpose,
         "execution_policy": {
-            "provider": "openai",
+            "provider": provider,
             "model": model,
             "reasoning_effort": reasoning_effort,
             "model_fallback": False,
@@ -601,8 +817,11 @@ def successor_mission_contract(
     }
     if policy_version is not None:
         expected["execution_policy"]["schema_version"] = policy_version
-    if policy_version == 3:
+    if policy_version in {3, 4}:
         expected["execution_policy"]["helper_reasoning_effort"] = helper_reasoning_effort
+    if policy_version == 4:
+        expected["execution_policy"]["runtime"] = runtime
+        expected["execution_policy"]["role1_collaboration"] = role1_collaboration
     if persisted is not None and canonical_json_bytes(
         persisted
     ) != canonical_json_bytes(expected):
@@ -767,12 +986,14 @@ def direct_mission_purpose_successor(mission: Mapping[str, Any]) -> Mapping[str,
 def direct_mission_model_policy_successor(
     mission: Mapping[str, Any], *, target_selection: Mapping[str, Any],
 ) -> Mapping[str, Any]:
-    """Derive an explicitly selected model/root/helper reasoning successor.
+    """Derive an explicitly selected model/root/helper/collaboration successor.
 
     The stopped-owner transaction owns custody, exact preimages and replay;
     the installed-runtime boundary owns admission of the supplied selection.
     The historical two-field request remains model-only. A three-field request
-    deliberately selects both efforts; neither form selects an implicit default.
+    deliberately selects both efforts; a four-field request additionally sets
+    Role1 collaboration under execution_policy v4. Cross-provider or
+    cross-runtime primary migration on an existing Mission is unsupported.
     """
     record = _direct_mission_lifecycle_source(mission)
     if (
@@ -787,40 +1008,103 @@ def direct_mission_model_policy_successor(
             "model switch requires one current effective unfenced Mission",
         )
     selection = _mapping(target_selection, "target_selection")
-    explicit_helper = "helper_reasoning_effort" in selection
-    _exact(selection, _REASONING_SELECTION_KEYS if explicit_helper else _MODEL_SELECTION_KEYS,
-           "target_selection")
+    policy = record["execution_policy"]
+    current_provider = policy["provider"]
+    current_runtime = policy.get("runtime", SUPPORTED_EXECUTION_PROVIDERS[current_provider])
+    if "provider" in selection and selection["provider"] != current_provider:
+        raise _error(
+            "mission_provider_migration_unsupported",
+            "target_selection.provider",
+            "cross-provider primary runtime migration on an existing Mission is unsupported; create a new Mission for another provider",
+        )
+    if "runtime" in selection and selection["runtime"] != current_runtime:
+        raise _error(
+            "mission_provider_migration_unsupported",
+            "target_selection.runtime",
+            "cross-runtime primary migration on an existing Mission is unsupported; create a new Mission for another runtime",
+        )
+    explicit_collaboration = "role1_collaboration" in selection
+    explicit_helper = explicit_collaboration or ("helper_reasoning_effort" in selection)
+    if explicit_collaboration:
+        allowed_keys = _COLLABORATION_SELECTION_KEYS
+    elif "helper_reasoning_effort" in selection:
+        allowed_keys = _REASONING_SELECTION_KEYS
+    else:
+        allowed_keys = _MODEL_SELECTION_KEYS
+    _exact(selection, allowed_keys, "target_selection")
     model = _model_selection_text(selection["model"], "target_selection.model")
     effort = _model_selection_text(
         selection["reasoning_effort"], "target_selection.reasoning_effort"
     )
-    policy = record["execution_policy"]
     previous_helper = policy.get("helper_reasoning_effort", policy["reasoning_effort"])
-    helper_effort = (_model_selection_text(selection["helper_reasoning_effort"],
-                     "target_selection.helper_reasoning_effort") if explicit_helper else previous_helper)
+    helper_effort = (
+        _model_selection_text(
+            selection["helper_reasoning_effort"],
+            "target_selection.helper_reasoning_effort",
+        )
+        if explicit_helper
+        else previous_helper
+    )
+    previous_collab: Mapping[str, Any] = (
+        deep_thaw(policy["role1_collaboration"])
+        if "role1_collaboration" in policy
+        else {"mode": "solo"}
+    )
+    collab: Mapping[str, Any] = (
+        validate_role1_collaboration(
+            selection["role1_collaboration"], "target_selection.role1_collaboration"
+        )
+        if explicit_collaboration
+        else previous_collab
+    )
     if not explicit_helper and effort != policy["reasoning_effort"]:
         raise _error(
             "mission_model_policy_selection_invalid",
             "target_selection.reasoning_effort",
             "model switch must preserve the exact existing reasoning effort",
         )
-    if (model == policy["model"] and effort == policy["reasoning_effort"]
-            and helper_effort == previous_helper):
+    if (
+        model == policy["model"]
+        and effort == policy["reasoning_effort"]
+        and helper_effort == previous_helper
+        and canonical_json_bytes(collab) == canonical_json_bytes(previous_collab)
+    ):
         raise _error(
             "mission_model_policy_selection_invalid",
             "target_selection",
             "model switch requires a different selection, not a format-only revision",
         )
+    existing_version = policy.get("schema_version")
+    if explicit_collaboration or existing_version == 4:
+        target_version = 4
+    elif explicit_helper or existing_version == 3:
+        target_version = 3
+    else:
+        target_version = 2
     successor = _mission_successor_document(record, preserve_historical_shape=False)
     successor["execution_policy"].update(
-        {"schema_version": 3 if explicit_helper or policy.get("schema_version") == 3 else 2,
-         "model": model, "reasoning_effort": effort}
+        {
+            "schema_version": target_version,
+            "model": model,
+            "reasoning_effort": effort,
+        }
     )
     if explicit_helper:
         successor["execution_policy"]["helper_reasoning_effort"] = helper_effort
+    if target_version == 4:
+        successor["execution_policy"]["runtime"] = current_runtime
+        successor["execution_policy"]["helper_reasoning_effort"] = helper_effort
+        successor["execution_policy"]["role1_collaboration"] = collab
     successor["control_revision"] = _positive_int(
         record["control_revision"], "mission.control_revision"
     ) + 1
+    successor_mission_contract(
+        {
+            "purpose": successor["purpose"],
+            "execution_policy": successor["execution_policy"],
+        },
+        project_id=successor["project_id"],
+    )
     return deep_freeze(successor)
 
 
@@ -908,6 +1192,7 @@ def direct_mission_fence_successor(
 __all__ = [
     "MissionFenceReason",
     "MissionOwnerError",
+    "SUPPORTED_EXECUTION_PROVIDERS",
     "CURRENT_MISSION_PURPOSE",
     "BSD_MISSION_PURPOSE",
     "BSD_EXHIBITED_CURVE_MISSION_PURPOSE",
@@ -921,4 +1206,5 @@ __all__ = [
     "direct_mission_reauthorization_successor",
     "direct_mission_scientific_context_successor",
     "successor_mission_contract",
+    "validate_role1_collaboration",
 ]

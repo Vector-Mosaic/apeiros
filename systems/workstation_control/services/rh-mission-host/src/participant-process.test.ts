@@ -1049,7 +1049,7 @@ test('researcher sends to the current Role1 responsibility and Role1 reads the o
       return new CodexAppServerBoundary(native, workspace, {
         restartOnUnexpectedExit: false, managedDynamicToolExclusions: exclusions,
         goalPolicy: { permissionProfileId: config.permissionProfileId, expectedCliVersion: config.expectedCliVersion,
-          expectedModelProvider: config.expectedModelProvider, expectedModel: config.expectedModel, reasoningEffort: config.reasoningEffort,
+          expectedModelProvider: 'openai', expectedModel: config.expectedModel, reasoningEffort: config.reasoningEffort,
           modelCatalogPath: config.modelCatalogPath, appServerCwd: config.runtimeDir, protectedRoot: config.codexHome,
           readOnlyRoots: [config.repoRoot], networkAccess: false }, trustedMcpServerIds: [], trustedAppIds: [],
         ...cb, dynamicToolHandler: async (nativeCall, binding) => {

@@ -16,10 +16,17 @@ import type {
 import type { RhObservationPosition } from '../../../packages/codex-remote-core/dist/rh-observation.js'
 import { scrubObservationValue } from '../../../packages/codex-remote-core/dist/observation-content.js'
 import { createLogger } from '../../../packages/codex-thread-core/dist/logger.js'
-import type { MissionHostConfig } from './config.js'
+import type { MissionHostConfig, Role1CollaborationPolicy } from './config.js'
 import type { MissionExecutionObserver } from './execution-observer.js'
 import type { JsonObject, ParticipantBinding, ParticipantMissionOwnerBridge } from './mission-bridge.js'
 import { MissionBridgeError } from './mission-bridge.js'
+import {
+  PEER_DISCUSS_ORGANIZATION_GUIDE,
+  PEER_DISCUSS_ORGANIZATION_OPERATION,
+  PEER_DISCUSS_TOOL_NAME,
+  PEER_DISCUSS_TOOL_SPEC,
+  type Role1PeerDeliberationOwner,
+} from './participant-peer-discuss.js'
 import { commissionReviewGuide, commissionReviewOperation, ParticipantReviewCommission } from './participant-review-commission.js'
 import { exactOwnerRetrievalHandle, intermediateCaseKindRefusal, intermediateSecondJudgmentUnneeded, missionLaunchContract, modelMissionCall, modelMissionUsage, participantFormalGrantRefusal, participantRequestCorrection, participantResearchReadCorrection, participantShapeRejectedBeforeDispatch, requireMissionHostSnapshot } from './mission-host.js'
 import { openingMissionHandle, planOpeningDelivery } from './opening-delivery.js'
@@ -30,7 +37,7 @@ import { readLostCalculationProof } from './participant-stopped-calculation.js'
 import { ParticipantA1Archive, a1ArchiveIntent, type A1ArchiveInputs, type A1ScientificSource } from './participant-a1-archive.js'
 import { role1ProofNotices, type Role1ProofNotice } from './participant-proof-attention.js'
 import { ParticipantInstructionBindingError, effectiveParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
-import { effectiveParticipantModelRequest } from './participant-model-policy.js'
+import { effectiveParticipantModelRequest, type ParticipantModelPolicy } from './participant-model-policy.js'
 import { deliverCurrentMissionPurpose, deliverParticipantRuntimePolicy, deliverHeldCalculationUpdate } from './participant-runtime-policy.js'
 import type { ParticipantNotifications } from './participant-notifications.js'
 import { ParticipantDirectionCustody, type ParticipantDirectionRecord } from './participant-directions.js'
@@ -112,6 +119,8 @@ export interface ParticipantToolOwners {
   formal(tool: string, request: unknown, caller: ParticipantBinding, signal: AbortSignal, operationId: string, nativeCallerThreadId?: string): Promise<JsonObject>
   formalTools(role: ParticipantRole): readonly DynamicToolSpec[]
   excludedFormalToolNames(role: ParticipantRole): readonly string[]
+  /** Optional toggleable Phase 2 Role1 paired strategic peer deliberation owner. */
+  peerDiscuss?: Role1PeerDeliberationOwner
 }
 
 function object(value: unknown, label: string): JsonObject {
@@ -541,7 +550,7 @@ function participantMissionProjection(source: MissionHostConfig['missionModelPro
 function helperRequiresParent(call: DynamicToolCall): boolean {
   const input = call.arguments !== null && typeof call.arguments === 'object' && !Array.isArray(call.arguments)
     ? call.arguments as JsonObject : {}
-  return ['rh_mission_formal_grant', 'rh_mission_admission_open'].includes(call.tool)
+  return ['rh_mission_formal_grant', 'rh_mission_admission_open', PEER_DISCUSS_TOOL_NAME].includes(call.tool)
     || (['rh_mission_a1_review', 'rh_mission_admission'].includes(call.tool) && !['usage', 'retrieve'].includes(String(input.mode)))
     || (call.tool === 'rh_mission_organization' && !['usage', 'read', 'list', 'original_operation'].includes(String(input.operation)))
 }
@@ -614,6 +623,7 @@ export class ParticipantMissionHost {
   private closeoutProjection: MissionHostConfig['missionModelProjection'] | null = null
   private closeoutAssignmentId: string | null = null
   private role1MandateTransition: { original: string; current: string } | null = null
+  private currentRole1Collaboration: Role1CollaborationPolicy = { mode: 'solo' }
   private readonly state: ParticipantStateStore
   private readonly pages: ParticipantResultCustody
   private readonly operations: ParticipantOperationCustody
@@ -757,14 +767,22 @@ export class ParticipantMissionHost {
     return null
   }
 
-  private async organizationUsage(input: JsonObject, binding: ParticipantBinding, signal: AbortSignal, guide: JsonObject | null, mayCommission: boolean): Promise<JsonObject> {
+  private modelPolicyFor(role: ParticipantRole): ParticipantModelPolicy {
+    if (role === 'role1' && this.currentRole1Collaboration.mode === 'paired') {
+      return { ...this.config, role, role1Collaboration: this.currentRole1Collaboration }
+    }
+    return this.config
+  }
+
+  private async organizationUsage(input: JsonObject, binding: ParticipantBinding, signal: AbortSignal, guide: JsonObject | null, mayCommission: boolean, allowPeerDiscuss = false): Promise<JsonObject> {
     const target = input.for_operation
     const full = Object.keys(input).length === 0
     const targeted = Object.keys(input).length === 1 && typeof target === 'string'
     const original = target === 'original_operation'
     const selected = guide !== null && target === guide.operation
     const commission = mayCommission && target === commissionReviewOperation
-    if (targeted && !original && !selected && !commission) {
+    const peerDiscuss = allowPeerDiscuss && target === PEER_DISCUSS_ORGANIZATION_OPERATION
+    if (targeted && !original && !selected && !commission && !peerDiscuss) {
       return this.bridge.readOrganization({ mode: 'usage', for_operation: target }, binding, signal)
     }
     // The Host-only entries and syntax corrections require the same current
@@ -779,8 +797,10 @@ export class ParticipantMissionHost {
       meaning: 'Recover the original scientific, organization or Host tool outcome without reissuing it. This is not the calculation readOperation action, which addresses an exact native command operation.' }
     if (original) return originalGuide
     if (commission) return commissionReviewGuide
+    if (peerDiscuss) return PEER_DISCUSS_ORGANIZATION_GUIDE
     const guides: JsonObject = { ...index, original_operation_read: originalGuide }
     if (mayCommission) guides[commissionReviewOperation] = commissionReviewGuide
+    if (allowPeerDiscuss) guides[PEER_DISCUSS_ORGANIZATION_OPERATION] = PEER_DISCUSS_ORGANIZATION_GUIDE
     if (guide) {
       if (selected) return guide
       guides[guide.operation === 'open_intermediate_admission_case' ? 'intermediate_admission_case' : 'intermediate_review_submission'] = guide
@@ -974,7 +994,8 @@ export class ParticipantMissionHost {
     // Retained organization also needs current Core/Host policy agreement before
     // acquiring the semantic writer or opening any participant's native state.
     const snapshot = requireMissionHostSnapshot(await this.bridge.hostSnapshot(), this.config)
-    missionLaunchContract(snapshot.current_state as unknown as JsonObject, this.config)
+    const initContract = missionLaunchContract(snapshot.current_state as unknown as JsonObject, this.config)
+    this.currentRole1Collaboration = initContract.role1Collaboration ?? { mode: 'solo' }
     const mission = await this.bridge.readOrganization({ mode: 'mission_execution' })
     if (mission.mission_id !== this.config.missionId) throw new Error('Runtime admission read belongs to another Mission')
     const closeout = mission.admitted_result !== null && mission.admitted_result !== undefined
@@ -1223,6 +1244,7 @@ export class ParticipantMissionHost {
     const instruction = text(assignmentId === null ? target.mandate : target.instructions, 'assigned scientific purpose')
     const snapshot = requireMissionHostSnapshot(await this.bridge.hostSnapshot(), this.config)
     const contract = missionLaunchContract(snapshot.current_state as unknown as JsonObject, this.config)
+    this.currentRole1Collaboration = contract.role1Collaboration ?? { mode: 'solo' }
     const continuity = {
       schema_version: 'workstation_control.rh_participant_continuity.v1',
       participant_id: participant.record_id, execution_id: executionId, role,
@@ -1259,6 +1281,7 @@ export class ParticipantMissionHost {
       { type: 'function', name: 'rh_mission_inspect', description: 'Inspect authorized responsibilities, participants, expressed activity and exact retained content. Begin with mode=usage. Projections and messages are evidence with stated coverage; absence is not a conclusion about hidden reasoning or unseen work.', inputSchema: { type: 'object', additionalProperties: true } },
       { type: 'function', name: 'rh_mission_message', description: 'Communicate with an exact participant or a continuing responsibility. Use pack_files and unpack_files to share exact research files. Begin with operation=usage; mode also works. For a personal send, display delivery_receipt (state and any alternative.target). A message ID alone confirms storage. Only the sender chooses a new addressee. Delivery does not establish comprehension or resolution.', inputSchema: { type: 'object', additionalProperties: true } },
       ...(this.toolOwners?.formalTools(role) ?? []),
+      ...(role === 'role1' && this.currentRole1Collaboration.mode === 'paired' ? [PEER_DISCUSS_TOOL_SPEC] : []),
     ]
     if (closeout) tools = tools.filter(tool => ['rh_mission', 'rh_mission_page', 'rh_mission_research_read', 'rh_mission_research_read_page'].includes(tool.name)).concat({
       ...ORGANIZATION_TOOL, description: 'Read one exact original operation outcome after an uncertain reply. End-stage assignment has no organization-writing authority.',
@@ -1290,7 +1313,7 @@ export class ParticipantMissionHost {
           : opening.initialContextText,
         ...(mode === 'turn' ? { initialInput: { deliveryId: `initial-${executionId}`, text: instruction } } : {}),
         dynamicTools: tools, environments: [{ environmentId: 'local', cwd: workspaceRoot }], selectedCapabilities: contract.selectedCapabilities,
-      }, this.config, instruction),
+      }, this.modelPolicyFor(role), instruction),
     }
   }
 
@@ -1536,17 +1559,19 @@ export class ParticipantMissionHost {
         || identity.executionId !== executionId) throw new Error('Runtime policy delivery has no exact held parent custody')
     const snapshot = requireMissionHostSnapshot(await this.bridge.hostSnapshot(), this.config)
     const mission = object(snapshot.current_state.mission, 'current runtime policy Mission')
-    missionLaunchContract(snapshot.current_state as unknown as JsonObject, this.config)
+    const contract = missionLaunchContract(snapshot.current_state as unknown as JsonObject, this.config)
+    this.currentRole1Collaboration = contract.role1Collaboration ?? { mode: 'solo' }
     const reference = object(mission.reference, 'current runtime policy reference')
     const assignmentInstructions = this.currentAssignmentInstructions(execution)
+    const modelPolicy = this.modelPolicyFor(execution.role)
     // Derive current role and assignment instructions even when the native
     // request was already retained in this process. Explicit held input reaches
     // context deltas that can omit an ordinary developer-configuration change.
     const current = effectiveParticipantModelRequest({
       ...effectiveParticipantInstructions(execution.request, execution.role, this.config.repoRoot, this.config.projectId), allowInternalHelpers: true,
-    }, this.config, assignmentInstructions)
+    }, modelPolicy, assignmentInstructions)
     const { developerInstructions } = resolveGoalEpochInstructions(current, [this.config.repoRoot])
-    const policy = { ...this.config, policyRevision: `${text(reference.identity, 'Mission identity')}@${String(reference.revision)}:${text(reference.payload_sha256, 'Mission payload digest')}`,
+    const policy = { ...modelPolicy, policyRevision: `${text(reference.identity, 'Mission identity')}@${String(reference.revision)}:${text(reference.payload_sha256, 'Mission payload digest')}`,
       allowInternalHelpers: true, assignmentInstructions, developerInstructions }
     const actual = await boundary.readManagedParticipantState(identity.threadId)
     if (actual.freshness !== 'fresh' || actual.control?.custodyId !== identity.custodyId || !actual.control.held) {
@@ -2044,7 +2069,10 @@ export class ParticipantMissionHost {
       }
       messageRequest = { ...fields, operation: mode }
     }
+    const isPeerDiscussCall = call.tool === PEER_DISCUSS_TOOL_NAME
+      || (call.tool === 'rh_mission_organization' && String(argumentsObject.operation) === PEER_DISCUSS_ORGANIZATION_OPERATION)
     const readOnly = ['rh_mission_page', 'rh_mission_research_read_page', 'rh_mission_research_read', 'rh_mission_inspect'].includes(call.tool)
+      || isPeerDiscussCall
       || (call.tool === 'rh_mission' && ['usage', 'orient', 'retrieve'].includes(String(argumentsObject.operation)))
       || (call.tool === 'rh_mission_organization' && ['usage', 'read', 'list', 'original_operation'].includes(String(argumentsObject.operation)))
       || (call.tool === 'rh_mission_message' && ['usage', 'read', 'list'].includes(String(messageRequest.operation)))
@@ -2164,12 +2192,16 @@ export class ParticipantMissionHost {
           }
           calculationReadReturned = true
         } finally { this.activeToolCalls.delete(originalId) }
+      } else if (call.tool === PEER_DISCUSS_TOOL_NAME) {
+        output = await this.executeRole1PeerDiscuss(execution, binding, call, call.arguments, helper, context.signal)
       } else if (call.tool === 'rh_mission_organization') {
         const request = object(call.arguments, 'organization request')
         const operation = text(request.operation, 'organization operation')
         const input = object(request.input, 'organization operation input')
         if (operation === 'usage') {
-          output = await this.organizationUsage(input, binding, context.signal, helper ? null : this.retainedAdmissionGuide(execution), !helper && execution.role === 'role1')
+          output = await this.organizationUsage(input, binding, context.signal, helper ? null : this.retainedAdmissionGuide(execution), !helper && execution.role === 'role1', !helper && execution.role === 'role1' && this.currentRole1Collaboration.mode === 'paired')
+        } else if (operation === PEER_DISCUSS_ORGANIZATION_OPERATION) {
+          output = await this.executeRole1PeerDiscuss(execution, binding, call, input, helper, context.signal)
         } else if (operation === 'read' || operation === 'list') {
           output = await this.bridge.readOrganization({ ...input, mode: operation }, binding, context.signal)
         } else if (operation === commissionReviewOperation) {
@@ -2283,6 +2315,23 @@ export class ParticipantMissionHost {
         custody_reference: { reference: `participant-operation:${executionId}#${originalId}`, identity: `sha256:${admittedRequestDigest}` } }
       const success = output.error === null || output.error === undefined
       if (!readOnly) { await this.operations.complete(originalId, binding, originalRequest, output, success); responseRecorded = true }
+      if (success && !helper && execution.role === 'role1' && this.toolOwners?.peerDiscuss) {
+        const opName = String(argumentsObject.operation ?? '')
+        const isRole1ConsequentialWrite =
+          (call.tool === 'rh_mission' && opName === 'record_strategy') ||
+          (call.tool === 'rh_mission_organization' && participantOrganizationWrites.has(opName))
+        if (isRole1ConsequentialWrite) {
+          await this.toolOwners.peerDiscuss.recordConsequentialWrite({
+            executionId,
+            holderGeneration: execution.participantId,
+            turnId: call.turnId,
+            tool: call.tool,
+            operation: opName,
+            operationId: originalId,
+            policy: this.currentRole1Collaboration,
+          })
+        }
+      }
       if (a1ArchiveIntent(call.tool, argumentsObject, execution.formalGrant)) { void this.a1Archive.refresh(); this.wake() }
       if (call.tool === 'rh_mission') this.notifications?.observeSemanticResult(output)
       const delivery = call.tool === 'rh_mission_research_read' || (call.tool === 'rh_mission' && argumentsObject.operation === 'retrieve')
@@ -2984,9 +3033,67 @@ export class ParticipantMissionHost {
     }
   }
 
+  private async executeRole1PeerDiscuss(
+    execution: ParticipantExecutionRecord,
+    binding: ParticipantBinding,
+    call: DynamicToolCall,
+    rawArgs: unknown,
+    helper: boolean,
+    signal: AbortSignal,
+  ): Promise<JsonObject> {
+    if (helper || execution.role !== 'role1') {
+      return {
+        status: 'error',
+        error: {
+          code: 'mission_operation_not_allowed',
+          message: 'Only the authenticated current Role1 holder may invoke paired strategic peer deliberation.',
+        },
+      }
+    }
+    const snapshot = requireMissionHostSnapshot(await this.bridge.hostSnapshot(), this.config)
+    const contract = missionLaunchContract(snapshot.current_state as unknown as JsonObject, this.config)
+    this.currentRole1Collaboration = contract.role1Collaboration ?? { mode: 'solo' }
+    const peerOwner = this.toolOwners?.peerDiscuss
+    if (!peerOwner) {
+      return {
+        status: 'disabled',
+        mode: this.currentRole1Collaboration.mode,
+        provenance: this.currentRole1Collaboration.mode === 'paired' ? 'peer_unavailable' : 'solo_selected',
+        meaning: 'Role1 peer deliberation owner is not configured on this Host.',
+      }
+    }
+    const currentState = snapshot.current_state as unknown as JsonObject
+    const missionRec = currentState.mission && typeof currentState.mission === 'object' ? (currentState.mission as JsonObject) : null
+    const strategyRec = currentState.strategy && typeof currentState.strategy === 'object' ? (currentState.strategy as JsonObject) : null
+    const storeCut: JsonObject = {
+      authorization_cut: snapshot.authorization_cut as unknown as JsonObject,
+      mission_reference: (missionRec?.reference ?? null) as JsonObject | null,
+      strategy_reference: (strategyRec?.reference ?? null) as JsonObject | null,
+    }
+    return peerOwner.execute(rawArgs, {
+      caller: binding,
+      turnId: call.turnId,
+      holderGeneration: execution.participantId,
+      policy: this.currentRole1Collaboration,
+      storeCut,
+      signal,
+      onPauseRole1Required: async (reason, detail) => {
+        if (peerOwner.requestPause) {
+          await peerOwner.requestPause(reason, detail)
+        }
+        const boundary = this.boundaries.get(execution.executionId)
+        if (boundary && execution.nativeThreadId) {
+          await boundary.holdManagedParticipant(execution.nativeThreadId).catch(() => undefined)
+        }
+        this.wake()
+      },
+    })
+  }
+
   /** Requested pause is distinct from the achieved, read-back stopping point. */
   async pause(reason: 'usage_limited' | 'operator_stop', originalPauseId?: string,
     parkedThisPass?: Map<ParticipantNativeExecution, string>): Promise<JsonObject> {
+    await this.toolOwners?.peerDiscuss?.pause().catch(() => undefined)
     const run=()=>this.pauseFleet(reason,originalPauseId,parkedThisPass)
     const pass=this.pauseTail.then(run)
     this.pauseTail=pass.then(()=>undefined,()=>undefined)
@@ -3650,6 +3757,7 @@ export class ParticipantMissionHost {
         this.suspendRecheckBackoff.delete(id)
       }
     }))
+    await this.toolOwners?.peerDiscuss?.close().catch(() => undefined)
     await this.bridge.close?.()
   }
 }

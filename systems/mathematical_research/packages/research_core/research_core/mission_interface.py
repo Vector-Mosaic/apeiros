@@ -2809,10 +2809,14 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
         target_selection: Mapping[str, Any],
     ) -> Mapping[str, Any]:
         attestation = attest_current_principal()
+        if isinstance(target_selection, Mapping) and "role1_collaboration" in target_selection:
+            version = "v3"
+        elif isinstance(target_selection, Mapping) and "helper_reasoning_effort" in target_selection:
+            version = "v2"
+        else:
+            version = "v1"
         basis = {
-            "schema_version": "mathematical_research.mission_model_policy_transition_request."
-                              + ("v2" if isinstance(target_selection, Mapping)
-                                 and "helper_reasoning_effort" in target_selection else "v1"),
+            "schema_version": "mathematical_research.mission_model_policy_transition_request." + version,
             "project_id": self._store.project_id, "mission_id": self._mission_id,
             "expected_mission_revision": expected_mission_revision,
             "expected_mission_payload_sha256": expected_mission_payload_sha256,
@@ -2837,22 +2841,32 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
         if (source is None or target is None or outcome.changed_heads != (target.reference,)
             or source.payload_digest != arguments["expected_head_payload_digest"]):
             raise WorkspaceIntegrityError("model policy transition lost its exact source or committed target")
-        explicit_helper = "helper_reasoning_effort" in arguments["target_selection"]
+        raw_target_selection = arguments["target_selection"]
+        explicit_collaboration = isinstance(raw_target_selection, Mapping) and "role1_collaboration" in raw_target_selection
+        explicit_helper = explicit_collaboration or (
+            isinstance(raw_target_selection, Mapping) and "helper_reasoning_effort" in raw_target_selection
+        )
+        version = "v3" if explicit_collaboration else ("v2" if explicit_helper else "v1")
         def select(record: Any) -> Mapping[str, Any]:
             policy = record.payload["execution_policy"]
-            selected = {name: policy[name] for name in ("model", "reasoning_effort")}
+            selected: dict[str, Any] = {name: policy[name] for name in ("model", "reasoning_effort")}
             if explicit_helper:
                 selected["helper_reasoning_effort"] = policy.get("helper_reasoning_effort", policy["reasoning_effort"])
+            if explicit_collaboration:
+                selected["role1_collaboration"] = deep_thaw(
+                    policy.get("role1_collaboration", {"mode": "solo"})
+                )
             return selected
+        target_policy = target.payload["execution_policy"]
         return {
-            "schema_version": "mathematical_research.mission_model_policy_transition_result."
-                              + ("v2" if explicit_helper else "v1"),
+            "schema_version": "mathematical_research.mission_model_policy_transition_result." + version,
             "project_id": self._store.project_id, "mission_id": self._mission_id,
             "command_id": outcome.command_id, "replayed": outcome.replayed,
             "source_mission_ref": {"revision": source.reference.revision, "payload_sha256": source.payload_digest},
             "source_selection": select(source),
             "target_mission_ref": {"revision": target.reference.revision, "payload_sha256": target.payload_digest},
-            "target_selection": select(target), "provider": target.payload["execution_policy"]["provider"],
+            "target_selection": select(target), "provider": target_policy["provider"],
+            **({"runtime": target_policy["runtime"]} if "runtime" in target_policy else {}),
             "committed_store_cut": {
                 "project_commit": outcome.project_commit, "current_root_digest": outcome.root_digest,
                 "transition_head_digest": outcome.transition_digest,
@@ -2909,9 +2923,15 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
             expected_store_cut=expected_store_cut, target_selection=target_selection)
         outcome = self._store.verify_mission_model_policy_transition(
             **arguments, actor="rh-mission-owner-model-policy-transition")
+        version = (
+            "v3"
+            if isinstance(target_selection, Mapping) and "role1_collaboration" in target_selection
+            else "v2"
+            if isinstance(target_selection, Mapping) and "helper_reasoning_effort" in target_selection
+            else "v1"
+        )
         return {**self._model_policy_transition_result(outcome, arguments),
-                "schema_version": "mathematical_research.mission_model_policy_transition_verification."
-                                  + ("v2" if "helper_reasoning_effort" in target_selection else "v1"),
+                "schema_version": "mathematical_research.mission_model_policy_transition_verification." + version,
                 "status": "verified", "current_target_verified": True, "writes": False}
 
     def migrate_model_policy_from_owner(

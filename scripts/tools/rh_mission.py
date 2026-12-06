@@ -162,7 +162,12 @@ from research_core.workspace_store import (  # noqa: E402
     WorkspaceStoreError,
     mission_fence_diagnostic_stage,
 )
-from research_core.mission_owner import MissionOwnerError  # noqa: E402
+from research_core.mission_owner import (  # noqa: E402
+    MissionOwnerError,
+    SUPPORTED_EXECUTION_PROVIDERS,
+    successor_mission_contract,
+    validate_role1_collaboration,
+)
 from research_attempt_adapter import CodexReleaseModelBinding, ResearchAttemptAdapterError  # noqa: E402
 
 
@@ -3103,10 +3108,17 @@ def _run_owner_genesis(
     workspace_root, project_id, mission_id = _require_workspace_options(options)
     request = _read_request(arguments.request)
     request_keys = {"schema_version", "mission_id", "workspace_root", "source_commit"}
-    if set(request) != request_keys:
+    optional_request_keys = {"execution_policy_selection"}
+    if not (request_keys <= set(request) <= (request_keys | optional_request_keys)):
         raise ValueError("owner genesis request has the wrong closed shape")
     if request["schema_version"] != MISSION_OWNER_GENESIS_REQUEST_SCHEMA_VERSION:
         raise ValueError("owner genesis request schema is not current")
+    selection = None
+    if "execution_policy_selection" in request:
+        raw_selection = request["execution_policy_selection"]
+        if not isinstance(raw_selection, Mapping):
+            raise ValueError("request.execution_policy_selection must be an object")
+        selection = raw_selection
     requested_mission_id = _require_exact_text(
         request["mission_id"], location="request.mission_id"
     )
@@ -3147,6 +3159,20 @@ def _run_owner_genesis(
         seed = loads_strict_json_object(seed_raw)
     except (TypeError, ValueError, UnicodeError) as exc:
         raise ValueError(f"owner Mission seed is not strict UTF-8 JSON: {exc}") from exc
+    owner_command_id = f"owner-genesis:{source_commit}:{mission_id}"
+    if selection is not None:
+        try:
+            contract = successor_mission_contract(
+                project_id=project_id,
+                execution_policy_selection=selection,
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"owner genesis execution_policy_selection is invalid: {exc}") from exc
+        if not isinstance(seed.get("mission"), dict):
+            raise ValueError("owner Mission seed is missing its mission object")
+        seed["mission"]["execution_policy"] = deep_thaw(contract["execution_policy"])
+        selection_sha = hashlib.sha256(canonical_json_bytes(selection)).hexdigest()
+        owner_command_id = f"owner-genesis:{source_commit}:{mission_id}:{selection_sha[:16]}"
     try:
         genesis_seed = WorkspaceStore.validate_direct_mission_genesis_seed(
             seed,
@@ -3158,7 +3184,6 @@ def _run_owner_genesis(
 
     from research_core.native_store_readiness import read_native_index_readiness
 
-    owner_command_id = f"owner-genesis:{source_commit}:{mission_id}"
     interface = MissionInterface.initialize_from_owner(
         selected_root,
         project_id=project_id,
@@ -3220,6 +3245,12 @@ def _run_owner_model_migration(
     )
 
 
+def _is_strictly_relative_release_path(path_text: str) -> bool:
+    if not path_text or path_text.startswith("/") or "\\" in path_text:
+        return False
+    return not any(part in {"", ".", ".."} for part in path_text.split("/"))
+
+
 def _read_owner_model_profile() -> Mapping[str, Any]:
     """Reuse the installed Host's actual profile/native/catalog validator.
 
@@ -3238,13 +3269,119 @@ def _read_owner_model_profile() -> Mapping[str, Any]:
     if completed.returncode or len(completed.stdout) > (1 << 20):
         raise ValueError("installed Host model profile validation failed; inspect its release-owned profile/catalog/native receipt")
     value = loads_strict_json_object(completed.stdout)
+    raw_profile = value.get("profile")
+    profile_version = raw_profile.get("schema_version") if isinstance(raw_profile, Mapping) else None
+    host_root = REPO_ROOT / "systems/workstation_control/services/rh-mission-host"
+    if profile_version == "workstation_control.rh_model_runtime_profile.v3":
+        if not isinstance(raw_profile, Mapping):
+            raise ValueError("model profile reader returned an invalid v3 profile")
+        provider = raw_profile.get("provider")
+        if not isinstance(provider, str) or provider not in SUPPORTED_EXECUTION_PROVIDERS:
+            raise ValueError("model profile reader returned an unsupported v3 provider")
+        outer_keys = {
+            "schema_version", "release_root", "release_sha", "profile_path",
+            "profile_sha256", "profile", "native_runtime", "scope",
+        }
+        if provider == "openai" or "catalog" in value:
+            outer_keys.add("catalog")
+        _require_closed_mapping(value, outer_keys, location="Host profile read")
+        if (value.get("schema_version") != "workstation_control.rh_model_runtime_profile_read.v1"
+                or value.get("release_root") != str(REPO_ROOT)
+                or value.get("release_sha") != _read_owner_release_commit()):
+            raise ValueError("model profile reader returned another installed release")
+        expected_runtime = SUPPORTED_EXECUTION_PROVIDERS[provider]
+        base_profile_keys = {
+            "schema_version", "provider", "runtime", "model",
+            "reasoning_effort", "helper_reasoning_effort", "native_cli_version",
+        }
+        provider_profile_keys = (
+            {"catalog_relative_path", "catalog_sha256"}
+            if provider == "openai"
+            else {"agy_cli_relative_path", "agy_cli_sha256"}
+        )
+        optional_profile_keys = {"peer_runtime"} if "peer_runtime" in raw_profile else set()
+        profile = _require_closed_mapping(
+            raw_profile,
+            base_profile_keys | provider_profile_keys | optional_profile_keys,
+            location="Host profile read.profile",
+        )
+        native = _require_closed_mapping(
+            value["native_runtime"],
+            {"cli_path", "version", "receipt_path", "receipt_sha256"},
+            location="Host profile read.native_runtime",
+        )
+        rel_path_key = "catalog_relative_path" if provider == "openai" else "agy_cli_relative_path"
+        for key in ("provider", "runtime", "model", "reasoning_effort",
+                    "helper_reasoning_effort", "native_cli_version", rel_path_key):
+            _require_exact_text(profile[key], location="Host profile read.profile." + key)
+        if not _is_strictly_relative_release_path(profile[rel_path_key]):
+            raise ValueError("model profile reader returned an unsafe release-relative path")
+        _require_store_root6_digest(value["profile_sha256"], location="Host profile read digest")
+        _require_store_root6_digest(native["receipt_sha256"], location="Host profile read digest")
+        supported_efforts_v3 = {"minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
+        if (profile["runtime"] != expected_runtime
+                or profile["reasoning_effort"] not in supported_efforts_v3
+                or profile["helper_reasoning_effort"] not in supported_efforts_v3
+                or value["scope"] != "immutable_release_inputs_and_runtime_receipt_not_model_acceptance"
+                or value["profile_path"] != str(host_root / "assets/model-runtime-profile.v3.json")
+                or native["version"] != profile["native_cli_version"]):
+            raise ValueError("model profile reader returned inconsistent release-owned input identities")
+        if provider == "openai":
+            catalog = _require_closed_mapping(value["catalog"], {"path", "sha256"}, location="Host profile read.catalog")
+            _require_store_root6_digest(profile["catalog_sha256"], location="Host profile read digest")
+            _require_store_root6_digest(catalog["sha256"], location="Host profile read digest")
+            if (catalog["path"] != str(REPO_ROOT / profile["catalog_relative_path"])
+                    or catalog["sha256"] != profile["catalog_sha256"]
+                    or native["cli_path"] != str(host_root / "runtime/codex")
+                    or native["receipt_path"] != str(host_root / "runtime/runtime-identity.json")):
+                raise ValueError("model profile reader returned inconsistent release-owned input identities")
+        else:
+            if "catalog" in value and value["catalog"] is not None:
+                raise ValueError("model profile reader returned inconsistent release-owned input identities")
+            _require_store_root6_digest(profile["agy_cli_sha256"], location="Host profile read digest")
+            expected_agy_cli = REPO_ROOT / profile["agy_cli_relative_path"]
+            expected_receipts = {
+                str(expected_agy_cli.parent / "runtime-identity.json"),
+                str(host_root / "runtime/runtime-identity.json"),
+            }
+            if (native["cli_path"] != str(expected_agy_cli)
+                    or native["receipt_path"] not in expected_receipts):
+                raise ValueError("model profile reader returned inconsistent release-owned input identities")
+        if "peer_runtime" in profile:
+            raw_peer = profile["peer_runtime"]
+            if not isinstance(raw_peer, Mapping):
+                raise ValueError("model profile reader returned an invalid peer_runtime object")
+            peer_provider = raw_peer.get("provider")
+            if not isinstance(peer_provider, str) or peer_provider not in SUPPORTED_EXECUTION_PROVIDERS:
+                raise ValueError("model profile reader returned an unsupported peer_runtime provider")
+            peer_base_keys = {"provider", "runtime", "model", "reasoning_effort", "native_cli_version"}
+            peer_provider_keys = (
+                {"catalog_relative_path", "catalog_sha256"}
+                if peer_provider == "openai"
+                else {"agy_cli_relative_path", "agy_cli_sha256"}
+            )
+            peer = _require_closed_mapping(
+                raw_peer,
+                peer_base_keys | peer_provider_keys,
+                location="Host profile read.profile.peer_runtime",
+            )
+            peer_rel_key = "catalog_relative_path" if peer_provider == "openai" else "agy_cli_relative_path"
+            peer_sha_key = "catalog_sha256" if peer_provider == "openai" else "agy_cli_sha256"
+            for key in ("provider", "runtime", "model", "reasoning_effort", "native_cli_version", peer_rel_key):
+                _require_exact_text(peer[key], location="Host profile read.profile.peer_runtime." + key)
+            _require_store_root6_digest(peer[peer_sha_key], location="Host profile read peer digest")
+            if (peer["runtime"] != SUPPORTED_EXECUTION_PROVIDERS[peer_provider]
+                    or peer["reasoning_effort"] not in supported_efforts_v3
+                    or not _is_strictly_relative_release_path(peer[peer_rel_key])):
+                raise ValueError("model profile reader returned inconsistent peer_runtime identities")
+        return value
+
     _require_closed_mapping(value, {"schema_version", "release_root", "release_sha", "profile_path",
         "profile_sha256", "profile", "catalog", "native_runtime", "scope"}, location="Host profile read")
     if (value.get("schema_version") != "workstation_control.rh_model_runtime_profile_read.v1"
             or value.get("release_root") != str(REPO_ROOT)
             or value.get("release_sha") != _read_owner_release_commit()):
         raise ValueError("model profile reader returned another installed release")
-    profile_version = value["profile"].get("schema_version") if isinstance(value["profile"], Mapping) else None
     explicit_helper = profile_version == "workstation_control.rh_model_runtime_profile.v2"
     profile = _require_closed_mapping(value["profile"], {"schema_version", "provider", "model", "reasoning_effort",
         "native_cli_version", "catalog_relative_path", "catalog_sha256"}
@@ -3257,7 +3394,6 @@ def _read_owner_model_profile() -> Mapping[str, Any]:
         _require_exact_text(profile[key], location="Host profile read.profile." + key)
     for digest in (value["profile_sha256"], profile["catalog_sha256"], catalog["sha256"], native["receipt_sha256"]):
         _require_store_root6_digest(digest, location="Host profile read digest")
-    host_root = REPO_ROOT / "systems/workstation_control/services/rh-mission-host"
     supported_efforts = {"low", "medium", "high", "xhigh", "max", "ultra"}
     if (profile["schema_version"] not in {"workstation_control.rh_model_runtime_profile.v1", "workstation_control.rh_model_runtime_profile.v2"}
             or profile["reasoning_effort"] not in supported_efforts
@@ -3335,33 +3471,69 @@ def _run_owner_model_transition(
     mission_id = transition["mission_id"]
     mode = request["mode"]
     revision = transition["expected_mission_revision"]
+    raw_target = transition["target_selection"]
     selection_keys = {"model", "reasoning_effort"}
-    if isinstance(transition["target_selection"], Mapping) and "helper_reasoning_effort" in transition["target_selection"]:
+    if isinstance(raw_target, Mapping) and "role1_collaboration" in raw_target:
+        selection_keys |= {"helper_reasoning_effort", "role1_collaboration"}
+    elif isinstance(raw_target, Mapping) and "helper_reasoning_effort" in raw_target:
         selection_keys.add("helper_reasoning_effort")
-    target = _require_closed_mapping(transition["target_selection"], selection_keys,
+    target = _require_closed_mapping(raw_target, selection_keys,
                                      location="transition.target_selection")
+    target_collaboration = (
+        validate_role1_collaboration(
+            target["role1_collaboration"], "transition.target_selection.role1_collaboration"
+        )
+        if "role1_collaboration" in target
+        else None
+    )
     profile_read = _read_owner_model_profile()
     profile = profile_read["profile"]
     if (profile_read["profile_sha256"] != transition["target_profile_sha256"]
-            or profile["provider"] != "openai"
+            or profile.get("provider") not in SUPPORTED_EXECUTION_PROVIDERS
             or any(target[key] != profile[key] for key in ("model", "reasoning_effort"))
             or ("helper_reasoning_effort" in target
                 and target["helper_reasoning_effort"] != profile.get("helper_reasoning_effort", profile["reasoning_effort"]))):
         raise ValueError("model policy target differs from the exact installed release profile")
+    if target_collaboration is not None and target_collaboration["mode"] == "paired":
+        peer_profile = profile.get("peer_runtime")
+        if (profile.get("schema_version") != "workstation_control.rh_model_runtime_profile.v3"
+                or not isinstance(peer_profile, Mapping)):
+            raise ValueError("paired role1_collaboration requires an installed v3 release profile with matching peer_runtime")
+        if (target_collaboration["peer_provider"] != peer_profile.get("provider")
+                or target_collaboration["peer_runtime"] != peer_profile.get("runtime")
+                or target_collaboration["peer_model"] != peer_profile.get("model")
+                or target_collaboration["peer_reasoning_effort"] != peer_profile.get("reasoning_effort")):
+            raise ValueError("model policy target peer collaboration differs from the exact installed release peer_runtime")
     store, lease = _stopped_owner_store(options, request, label="model policy transition")
     if lease.uid != os.geteuid():
         raise ValueError("model policy owner must execute as the actual Host lease principal")
+    source = store.get_revision(RevisionRef(TypedWorkspaceId(IdentityKind.MISSION, mission_id), revision))
+    if source is None or source.payload_digest != transition["expected_mission_payload_sha256"]:
+        raise ValueError("model policy transition original Mission preimage is absent or changed")
+    source_policy = source.payload["execution_policy"]
+    source_provider = source_policy.get("provider")
+    if source_provider not in SUPPORTED_EXECUTION_PROVIDERS or profile["provider"] != source_provider:
+        raise ValueError("model policy target provider differs from the source Mission provider; cross-provider migration is unsupported")
+    if "runtime" in profile and "runtime" in source_policy and profile["runtime"] != source_policy["runtime"]:
+        raise ValueError("model policy target runtime differs from the source Mission runtime; cross-runtime migration is unsupported")
     if "helper_reasoning_effort" not in target:
         # The legacy model-only shape preserves the original helper policy. In
-        # v3 that can differ from root effort; never infer it from the new model
+        # v3/v4 that can differ from root effort; never infer it from the new model
         # or quietly select the installed profile's helper setting instead.
-        source = store.get_revision(RevisionRef(TypedWorkspaceId(IdentityKind.MISSION, mission_id), revision))
-        if source is None or source.payload_digest != transition["expected_mission_payload_sha256"]:
-            raise ValueError("model policy transition original Mission preimage is absent or changed")
-        source_policy = source.payload["execution_policy"]
         preserved_helper = source_policy.get("helper_reasoning_effort", source_policy["reasoning_effort"])
         if preserved_helper != profile.get("helper_reasoning_effort", profile["reasoning_effort"]):
             raise ValueError("model policy target differs from the exact installed release profile helper effort")
+    if "role1_collaboration" not in target:
+        preserved_collab = source_policy.get("role1_collaboration")
+        if isinstance(preserved_collab, Mapping) and preserved_collab.get("mode") == "paired":
+            peer_profile = profile.get("peer_runtime")
+            if (profile.get("schema_version") != "workstation_control.rh_model_runtime_profile.v3"
+                    or not isinstance(peer_profile, Mapping)
+                    or preserved_collab.get("peer_provider") != peer_profile.get("provider")
+                    or preserved_collab.get("peer_runtime") != peer_profile.get("runtime")
+                    or preserved_collab.get("peer_model") != peer_profile.get("model")
+                    or preserved_collab.get("peer_reasoning_effort") != peer_profile.get("reasoning_effort")):
+                raise ValueError("model policy target preserves paired role1_collaboration without a matching installed release peer_runtime")
     interface = MissionInterface(store=store, cas=EvidenceCAS(store.paths), expected_mission_id=mission_id)
     inputs = {key: transition[key] for key in ("expected_mission_revision", "expected_mission_payload_sha256",
         "expected_canonical_authority_digest", "expected_store_cut", "target_selection")}

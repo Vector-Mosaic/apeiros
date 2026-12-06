@@ -273,7 +273,7 @@ test('current participant delivers exact original page through native and code m
       const boundary = new CodexAppServerBoundary(native, workspace, {
         restartOnUnexpectedExit: false,
         goalPolicy: { permissionProfileId: config.permissionProfileId, expectedCliVersion: config.expectedCliVersion,
-          expectedModelProvider: config.expectedModelProvider, expectedModel: config.expectedModel,
+          expectedModelProvider: 'openai', expectedModel: config.expectedModel,
           reasoningEffort: config.reasoningEffort, modelCatalogPath: config.modelCatalogPath,
           appServerCwd: config.runtimeDir, protectedRoot: config.codexHome, readOnlyRoots: [config.repoRoot], networkAccess: false },
         trustedMcpServerIds: [], trustedAppIds: [], dynamicToolHandler: callbacks.onDynamicToolCall,

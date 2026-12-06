@@ -70,7 +70,7 @@ class ModelPolicyTransitionCliTests(unittest.TestCase):
         self.request = {"schema_version": OWNER_SCHEMA, "mode": "validate", "target_release_sha": RELEASE,
             "runtime_lease": {"path": "/run/fixture-runtime.lock", "identity": [1, 2], "sha256": "2" * 64,
                 "pid": 1234, "start_ticks": 5678, "uid": 997}, "transition_request": self.transition}
-        self.source_policy = {"model": "fixture-original-model", "reasoning_effort": "ultra"}
+        self.source_policy = {"provider": "openai", "model": "fixture-original-model", "reasoning_effort": "ultra"}
         self.source = SimpleNamespace(payload={"execution_policy": self.source_policy}, payload_digest="1" * 64)
         self.store = SimpleNamespace(paths=object(), get_revision=Mock(return_value=self.source))
         self.lease = SimpleNamespace(uid=997, assert_held=Mock(name="assert_held"))
@@ -208,7 +208,8 @@ class ModelPolicyTransitionCliTests(unittest.TestCase):
         self.interface.transition_model_policy_from_owner.assert_called_once_with(**self.inputs())
         self.interface.verify_model_policy_transition_from_owner.assert_called_once_with(**self.inputs())
         self.assertEqual(result["model_runtime_profile"]["profile"]["helper_reasoning_effort"], "max")
-        self.store.get_revision.assert_not_called()
+        self.store.get_revision.assert_called_once_with(TOOL.RevisionRef(
+            TOOL.TypedWorkspaceId(TOOL.IdentityKind.MISSION, TOOL.DOT6_MISSION_ID), 8))
 
     def test_explicit_wrong_helper_policy_is_rejected_before_opening_store(self) -> None:
         self.transition["target_selection"]["helper_reasoning_effort"] = "max"

@@ -1,0 +1,25 @@
+{
+  "name": "@workstation-control/antigravity-acp-core",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b --force ../codex-remote-core/tsconfig.json ../codex-thread-core/tsconfig.json tsconfig.json",
+    "test": "pnpm run build && node ../../ops/run_node_tests.mjs run dist"
+  },
+  "dependencies": {
+    "@workstation-control/codex-thread-core": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^24.3.0",
+    "typescript": "~5.8.3"
+  }
+}
