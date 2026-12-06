@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
 import sqlite3
 import sys
+from types import SimpleNamespace
 import unittest
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
@@ -17,12 +19,23 @@ for candidate in (PACKAGE_ROOT, TEST_ROOT):
 
 from current_participant_admission_fixture import _assign_formal, _evidence_ref
 import test_bsd_mission_genesis_cli as bsd_genesis
-from test_bsd_opening_science import BSDOpeningScienceTests
+import test_bsd_opening_science as bsd_opening
+from test_mission_organization import OrganizationHarness
 from research_core.executive_orientation import strategy_field_last_changed_revisions
+from research_core.json_support import canonical_json_bytes
+from research_core.mission_interface import MissionInterface
 from research_core.mission_operation_contract import (
     MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
+    MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
+    RECORD_STRATEGY,
+    RETRIEVE,
+    project_model_usage,
+    validate_semantic_request,
     validate_semantic_result,
 )
+from research_core.mission_retrieval import _exact_read
+from research_core.participant_authority import issue_participant_authority
+from research_core.participant_interface import ParticipantMissionInterfaceMixin
 from research_core.research_model import deep_thaw
 from research_core.scientific_target import BSD
 
@@ -92,6 +105,612 @@ class StrategyFieldFreshnessNormalizationTests(unittest.TestCase):
         )
 
 
+class _OrgSummaryFacade(ParticipantMissionInterfaceMixin):
+    def __init__(self, mission_id: str, connection: sqlite3.Connection) -> None:
+        self._mission_id = mission_id
+        self._store = _SqliteSnapshotStore(connection)
+
+
+class _StrategyReadFacade:
+    def __init__(self, mission_id: str, strategy_id: str, revision: int, document: dict) -> None:
+        self._mission_id = mission_id
+        self._strategy_id = strategy_id
+        self._revision = revision
+        self._document = document
+        self._store = SimpleNamespace()
+
+    def _parse_retrieval_id(self, requested: str):
+        kind, rest = requested.split(":", 1)
+        identity, rev_text = rest.split("@", 1)
+        return kind, identity, int(rev_text)
+
+    def _read_historical_strategy(self, identity: str, revision: int | None):
+        assert identity == self._strategy_id
+        assert revision in (None, self._revision)
+        return self._document, self._revision, json.dumps({"formal_requests": []})
+
+    def _historical_strategy_scientific_document(self, identity: str, document, indexed_content: str):
+        return MissionInterface._historical_strategy_scientific_document(
+            self, identity, document, indexed_content
+        )
+
+    def _record_id(self, kind: str, identity: str) -> str:
+        return f"{kind}:{identity}"
+
+
+class AuditRemediationPurePythonTests(unittest.TestCase):
+    def _wrap_strategy_result(
+        self,
+        *,
+        revision: int,
+        committed_changes: list[str],
+        selected_bets_changes: dict,
+        carried_forward_revisions: dict,
+        summary: str,
+    ) -> dict:
+        payload = {
+            "schema_version": MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
+            "operation": RECORD_STRATEGY,
+            "status": "completed",
+            "result": {
+                "record_id": "strategy:strategy.bsd",
+                "revision": revision,
+                "semantic_summary": summary,
+                "committed_changes": committed_changes,
+                "selected_bets_changes": selected_bets_changes,
+                "carried_forward_revisions": carried_forward_revisions,
+                "formal_requests": [],
+            },
+            "error": None,
+        }
+        validate_semantic_result(RECORD_STRATEGY, payload)
+        return payload
+
+    def test_selected_bets_changes_selective_edit_noop_and_whole_list_replacement(self) -> None:
+        ref = {
+            "kind": "context",
+            "identity": "context.bsd.scientific",
+            "revision": 1,
+            "payload_sha256": "a" * 64,
+        }
+        base_bets = [
+            {"bet": "Bet 0", "discriminator": "Disc 0", "owner_refs": [ref]},
+            {"bet": "Bet 1", "discriminator": "Disc 1", "owner_refs": []},
+            {"bet": "Bet 2", "discriminator": "Disc 2", "owner_refs": []},
+            {"bet": "Bet 3", "discriminator": "Disc 3", "owner_refs": []},
+        ]
+        # 1. Selective edit: remove row 2, update row 0 discriminator, add Bet 4.
+        # Untouched shifted row (base 3 -> committed 2) must NOT appear in updated!
+        committed_selective = [
+            {"bet": "Bet 0", "discriminator": "Disc 0 updated", "owner_refs": [ref]},
+            {"bet": "Bet 1", "discriminator": "Disc 1", "owner_refs": []},
+            {"bet": "Bet 3", "discriminator": "Disc 3", "owner_refs": []},
+            {"bet": "Bet 4", "owner_refs": []},
+        ]
+        selective = MissionInterface._compute_selected_bets_changes(
+            changed_heads=True,
+            revision=3,
+            base_bets=base_bets,
+            committed_bets=committed_selective,
+            semantic_input={
+                "base_strategy": "strategy:strategy.bsd@2",
+                "bet_edits": [
+                    {"remove_at": 2},
+                    {"at": 0, "set": {"discriminator": "Disc 0 updated"}},
+                    {"add": {"bet": "Bet 4"}},
+                ],
+            },
+        )
+        self.assertEqual(
+            selective,
+            {
+                "mode": "selective_edit",
+                "removed_base_indices": [2],
+                "added_committed_indices": [3],
+                "updated": [
+                    {
+                        "base_index": 0,
+                        "committed_index": 0,
+                        "changed_fields": ["discriminator"],
+                    }
+                ],
+            },
+        )
+        cf = {
+            "integrated_comparison": {"revision": 2, "carried_forward": True},
+            "serious_opportunities": {"revision": 2, "carried_forward": True},
+            "reconsideration_conditions": {"revision": 2, "carried_forward": True},
+        }
+        self._wrap_strategy_result(
+            revision=3,
+            committed_changes=["selected_bets"],
+            selected_bets_changes=selective,
+            carried_forward_revisions=cf,
+            summary="Committed Strategy revision 3 (updated: selected_bets (updated 1, added 1, removed 1)).",
+        )
+
+        # 2. Semantic no-op and identical selected_bets return {"mode": "unchanged"}.
+        noop = MissionInterface._compute_selected_bets_changes(
+            changed_heads=False,
+            revision=3,
+            base_bets=base_bets,
+            committed_bets=committed_selective,
+            semantic_input={"base_strategy": "strategy:strategy.bsd@3"},
+        )
+        self.assertEqual(noop, {"mode": "unchanged"})
+        self._wrap_strategy_result(
+            revision=3,
+            committed_changes=[],
+            selected_bets_changes=noop,
+            carried_forward_revisions=cf,
+            summary="Strategy revision 3 unchanged.",
+        )
+        rev1_empty = MissionInterface._compute_selected_bets_changes(
+            changed_heads=True,
+            revision=1,
+            base_bets=None,
+            committed_bets=[],
+            semantic_input={"selected_bets": []},
+        )
+        self.assertEqual(rev1_empty, {"mode": "unchanged"})
+
+        # 3. Whole-list replacement compares positionally without fabricating identities
+        # across reordered or duplicate rows.
+        reordered_with_duplicate = [
+            {"bet": "Bet 1", "discriminator": "Disc 1", "owner_refs": []},
+            {"bet": "Bet 1", "discriminator": "Disc 1", "owner_refs": []},
+        ]
+        replaced = MissionInterface._compute_selected_bets_changes(
+            changed_heads=True,
+            revision=4,
+            base_bets=base_bets,
+            committed_bets=reordered_with_duplicate,
+            semantic_input={"selected_bets": reordered_with_duplicate},
+        )
+        self.assertEqual(
+            replaced,
+            {
+                "mode": "whole_list_replacement",
+                "base_count": 4,
+                "committed_count": 2,
+                "updated_positions": [
+                    {"index": 0, "changed_fields": ["bet", "discriminator", "owner_refs"]},
+                ],
+                "added_positions": [],
+                "removed_positions": [2, 3],
+            },
+        )
+        self._wrap_strategy_result(
+            revision=4,
+            committed_changes=["selected_bets"],
+            selected_bets_changes=replaced,
+            carried_forward_revisions=cf,
+            summary="Committed Strategy revision 4 (updated: selected_bets (replaced 4->2)).",
+        )
+
+        rev1_nonempty = MissionInterface._compute_selected_bets_changes(
+            changed_heads=True,
+            revision=1,
+            base_bets=None,
+            committed_bets=base_bets[:2],
+            semantic_input={"selected_bets": base_bets[:2]},
+        )
+        self.assertEqual(
+            rev1_nonempty,
+            {
+                "mode": "whole_list_replacement",
+                "base_count": 0,
+                "committed_count": 2,
+                "updated_positions": [],
+                "added_positions": [0, 1],
+                "removed_positions": [],
+            },
+        )
+
+    def test_selective_bet_edits_exact_under_canonical_resort(self) -> None:
+        from research_core.mission_frontier import _selected_bets
+
+        ref = {
+            "kind": "context",
+            "identity": "context.bsd.scientific",
+            "revision": 1,
+            "payload_sha256": "a" * 64,
+        }
+        base_bets = list(
+            _selected_bets(
+                [
+                    {"bet": "Bet 1", "discriminator": "Disc 1", "owner_refs": [ref]},
+                    {"bet": "Bet 2", "discriminator": "Disc 2", "owner_refs": []},
+                    {"bet": "Bet 3", "discriminator": "Disc 3", "owner_refs": []},
+                    {"bet": "Bet 4", "discriminator": "Disc 4", "owner_refs": []},
+                    {"bet": "Bet 5", "discriminator": "Disc 5", "owner_refs": []},
+                ]
+            )
+        )
+        self.assertEqual(
+            [row["bet"] for row in base_bets],
+            ["Bet 1", "Bet 2", "Bet 3", "Bet 4", "Bet 5"],
+        )
+
+        # Simultaneous selective bet_edits:
+        # - add "Alpha bet" (sorts ahead of every existing bet to committed_index 0)
+        # - add "Mid bet" (sorts between "Bet 5" and "Zeta bet" to committed_index 4)
+        # - remove_at 2 ("Bet 3")
+        # - edit base 0 ("Bet 1" -> "Zeta bet", moving forward from 0 to 5)
+        # - edit base 3 ("Bet 4" -> "Apex bet", moving backward from 3 to 1)
+        # - no-op edit on base 1 ("Bet 2", shifted from 1 to 2, must NOT appear in updated)
+        # - untouched base 4 ("Bet 5", shifted from 4 to 3, must NOT appear in updated)
+        edited_base0 = _selected_bets(
+            [{"bet": "Zeta bet", "discriminator": "Disc 1", "owner_refs": [ref]}]
+        )[0]
+        edited_base1_noop = _selected_bets(
+            [{"bet": "Bet 2", "discriminator": "Disc 2", "owner_refs": []}]
+        )[0]
+        edited_base3 = _selected_bets(
+            [
+                {
+                    "bet": "Apex bet",
+                    "discriminator": "Moves ahead of Bet 2.",
+                    "owner_refs": [],
+                }
+            ]
+        )[0]
+        added_alpha = _selected_bets(
+            [
+                {
+                    "bet": "Alpha bet",
+                    "discriminator": "Sorts first.",
+                    "owner_refs": [],
+                }
+            ]
+        )[0]
+        added_mid = _selected_bets(
+            [
+                {
+                    "bet": "Mid bet",
+                    "discriminator": "Sorts between Bet 5 and Zeta.",
+                    "owner_refs": [],
+                }
+            ]
+        )[0]
+        committed_bets = list(
+            _selected_bets(
+                [
+                    edited_base0,
+                    edited_base1_noop,
+                    edited_base3,
+                    base_bets[4],
+                    added_alpha,
+                    added_mid,
+                ]
+            )
+        )
+        self.assertEqual(
+            [row["bet"] for row in committed_bets],
+            ["Alpha bet", "Apex bet", "Bet 2", "Bet 5", "Mid bet", "Zeta bet"],
+        )
+
+        semantic_input = {
+            "base_strategy": "strategy:strategy.bsd@2",
+            "bet_edits": [
+                {"add": {"bet": "Alpha bet", "discriminator": "Sorts first."}},
+                {"add": {"bet": "Mid bet", "discriminator": "Sorts between Bet 5 and Zeta."}},
+                {"remove_at": 2},
+                {"at": 0, "set": {"bet": "Zeta bet"}},
+                {"at": 3, "set": {"bet": "Apex bet", "discriminator": "Moves ahead of Bet 2."}},
+                {"at": 1, "set": {"discriminator": "Disc 2"}},
+            ],
+        }
+        trace = {
+            "removed_base_indices": [2],
+            "edited_survivors": {
+                0: (base_bets[0], edited_base0),
+                1: (base_bets[1], edited_base1_noop),
+                3: (base_bets[3], edited_base3),
+            },
+            "added_rows": [added_alpha, added_mid],
+        }
+        expected = {
+            "mode": "selective_edit",
+            "removed_base_indices": [2],
+            "added_committed_indices": [0, 4],
+            "updated": [
+                {
+                    "base_index": 0,
+                    "committed_index": 5,
+                    "changed_fields": ["bet"],
+                },
+                {
+                    "base_index": 3,
+                    "committed_index": 1,
+                    "changed_fields": ["bet", "discriminator"],
+                },
+            ],
+        }
+
+        with_trace = MissionInterface._compute_selected_bets_changes(
+            changed_heads=True,
+            revision=3,
+            base_bets=base_bets,
+            committed_bets=committed_bets,
+            semantic_input=semantic_input,
+            bet_edit_trace=trace,
+        )
+        self.assertEqual(with_trace, expected)
+
+        without_trace = MissionInterface._compute_selected_bets_changes(
+            changed_heads=True,
+            revision=3,
+            base_bets=base_bets,
+            committed_bets=committed_bets,
+            semantic_input=semantic_input,
+        )
+        self.assertEqual(without_trace, expected)
+
+        cf = {
+            "integrated_comparison": {"revision": 2, "carried_forward": True},
+            "serious_opportunities": {"revision": 2, "carried_forward": True},
+            "reconsideration_conditions": {"revision": 2, "carried_forward": True},
+        }
+        self._wrap_strategy_result(
+            revision=3,
+            committed_changes=["selected_bets"],
+            selected_bets_changes=with_trace,
+            carried_forward_revisions=cf,
+            summary="Committed Strategy revision 3 (updated: selected_bets (updated 2, added 2, removed 1)).",
+        )
+
+    def test_strategy_retrieve_portfolio_metrics_and_usage_discovery(self) -> None:
+        top_ref = {
+            "kind": "context",
+            "identity": "context.bsd.scientific",
+            "revision": 1,
+            "payload_sha256": "a" * 64,
+        }
+        bet16_refs = [
+            {
+                "kind": "evidence",
+                "identity": f"evidence.fixture.{i:03d}",
+                "revision": 1,
+                "payload_sha256": hashlib.sha256(f"ref-{i}".encode("utf-8")).hexdigest(),
+            }
+            for i in range(296)
+        ]
+        selected_bets = [
+            {"bet": f"Bet {i}", "discriminator": f"Check {i}.", "owner_refs": []}
+            for i in range(16)
+        ] + [
+            {"bet": "Bet 16 dense anchor row", "discriminator": "Dense check.", "owner_refs": bet16_refs}
+        ]
+        document = {
+            "schema_version": 2,
+            "kind": "mission_strategy",
+            "project_id": BSD.project_id,
+            "mission_id": "mission.bsd.fixture",
+            "strategy_id": "strategy.bsd",
+            "mission_continuation": "continue",
+            "integrated_comparison": "Fixture comparison.",
+            "causal_inputs": [
+                {"source_ref": top_ref, "decision_consequence": "Ground the current Strategy."}
+            ],
+            "serious_opportunities": [],
+            "selected_bets": selected_bets,
+            "attention_actions": [],
+            "context_treatment": [],
+            "creativity_treatment": [],
+            "reconsideration_conditions": [{"condition": "Reconsider if falsified.", "owner_refs": []}],
+            "reversal_conditions": [],
+            "revival_conditions": [],
+            "owner_refs": [top_ref],
+        }
+        facade = _StrategyReadFacade("mission.bsd.fixture", "strategy.bsd", 2, document)
+        exact = _exact_read(facade, "strategy:strategy.bsd@2")
+        self.assertEqual(exact["status"], "readable")
+        parsed = json.loads(exact["readable_content"])
+        metrics = parsed["portfolio_metrics"]
+        self.assertEqual(metrics["top_level_owner_refs"], 1)
+        self.assertEqual(metrics["causal_inputs"], 1)
+        self.assertEqual(metrics["selected_bet_count"], 17)
+        self.assertEqual(metrics["total_bet_owner_refs"], 296)
+        self.assertEqual(len(metrics["selected_bets"]), 17)
+        self.assertEqual(metrics["selected_bets"][16]["index"], 16)
+        self.assertEqual(metrics["selected_bets"][16]["owner_refs"], 296)
+        self.assertEqual(
+            metrics["selected_bets"][16]["utf8_bytes"],
+            len(canonical_json_bytes(parsed["selected_bets"][16])),
+        )
+        for idx, bet_metric in enumerate(metrics["selected_bets"]):
+            self.assertEqual(bet_metric["index"], idx)
+            self.assertEqual(
+                bet_metric["utf8_bytes"],
+                len(canonical_json_bytes(parsed["selected_bets"][idx])),
+            )
+
+        # Verify retrieve usage explicitly documents reading a Strategy for portfolio_metrics.
+        usage = project_model_usage(for_operation=RETRIEVE)
+        matching = [
+            ex
+            for ex in usage["examples"]
+            if "portfolio_metrics" in ex["label"]
+            and ex["call"]["input"]["mode"] == "read"
+            and any(item.startswith("strategy:") for item in ex["call"]["input"]["ids"])
+        ]
+        self.assertEqual(len(matching), 1)
+        validate_semantic_request(
+            {
+                "schema_version": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
+                **matching[0]["call"],
+            }
+        )
+
+    def test_organization_summary_governed_researchers_marked_moduli_shape(self) -> None:
+        connection = sqlite3.connect(":memory:")
+        self.addCleanup(connection.close)
+        connection.executescript(
+            """
+            CREATE TABLE mission_organization_head (
+                mission_id TEXT NOT NULL,
+                record_kind TEXT NOT NULL,
+                record_id TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                PRIMARY KEY (mission_id, record_kind, record_id)
+            );
+            CREATE TABLE mission_organization_revision (
+                mission_id TEXT NOT NULL,
+                record_kind TEXT NOT NULL,
+                record_id TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                document_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (mission_id, record_kind, record_id, revision)
+            );
+            """
+        )
+        mission_id = "mission.bsd.marked-moduli"
+
+        def put(kind: str, record_id: str, doc: dict, created_at: str) -> None:
+            connection.execute(
+                "INSERT INTO mission_organization_head VALUES (?, ?, ?, 1)",
+                (mission_id, kind, record_id),
+            )
+            connection.execute(
+                "INSERT INTO mission_organization_revision VALUES (?, ?, ?, 1, ?, ?)",
+                (mission_id, kind, record_id, json.dumps(doc), created_at),
+            )
+
+        put(
+            "responsibility",
+            mission_id + ".role1",
+            {
+                "role": "role1",
+                "parent_responsibility_id": None,
+                "lifecycle": "active",
+                "current_holder_participant_id": "p.role1",
+            },
+            "2026-12-01T00:00:00Z",
+        )
+        put("participant", "p.role1", {"execution_state": "running"}, "2026-12-01T00:00:00Z")
+        put(
+            "responsibility",
+            "investigation.marked-moduli",
+            {
+                "role": "investigation",
+                "parent_responsibility_id": mission_id + ".role1",
+                "lifecycle": "active",
+                "current_holder_participant_id": "p.exec.mm",
+            },
+            "2026-12-01T00:01:00Z",
+        )
+        put("participant", "p.exec.mm", {"execution_state": "running"}, "2026-12-01T00:01:00Z")
+        # 4 active running researchers + 1 active running helper under investigation.marked-moduli.
+        for idx in range(4):
+            aid = f"asgn.mm.researcher.{idx}"
+            pid = f"p.mm.researcher.{idx}"
+            put(
+                "assignment",
+                aid,
+                {
+                    "responsibility_id": "investigation.marked-moduli",
+                    "role": "researcher",
+                    "lifecycle": "active",
+                    "current_holder_participant_id": pid,
+                },
+                f"2026-12-01T00:02:0{idx}Z",
+            )
+            put("participant", pid, {"execution_state": "running"}, f"2026-12-01T00:02:0{idx}Z")
+        put(
+            "assignment",
+            "asgn.mm.helper.0",
+            {
+                "responsibility_id": "investigation.marked-moduli",
+                "role": "helper",
+                "lifecycle": "active",
+                "current_holder_participant_id": "p.mm.helper.0",
+            },
+            "2026-12-01T00:02:09Z",
+        )
+        put("participant", "p.mm.helper.0", {"execution_state": "running"}, "2026-12-01T00:02:09Z")
+
+        facade = _OrgSummaryFacade(mission_id, connection)
+        role1_auth = issue_participant_authority(
+            project_id=BSD.project_id,
+            root_identity="root.1",
+            canonical_authority_digest="a" * 64,
+            mission_id=mission_id,
+            binding={
+                "participant_id": "p.role1",
+                "execution_id": "exec.role1",
+                "native_thread_id": "thread.role1",
+            },
+            authorization={
+                "role": "role1",
+                "responsibility_id": mission_id + ".role1",
+                "assignment_id": None,
+            },
+        )
+        summary = facade._organization_summary_in_snapshot(role1_auth)
+        self.assertIsNotNone(summary)
+        by_resp = {row["responsibility_id"]: row for row in summary["responsibilities"]}
+        mm = by_resp["investigation.marked-moduli"]
+        self.assertEqual(
+            mm["governed_assignments"],
+            {
+                "active_by_holder_state": {"running": 5, "suspended": 0, "stopped": 0, "other": 0},
+                "suspended": 0,
+                "completed": 0,
+                "withdrawn": 0,
+            },
+        )
+        self.assertEqual(
+            mm["governed_researchers"],
+            {
+                "active_by_holder_state": {"running": 4, "suspended": 0, "stopped": 0, "other": 0},
+                "suspended": 0,
+                "completed": 0,
+                "withdrawn": 0,
+            },
+        )
+        self.assertEqual(summary["assignments_by_role"]["researcher"]["active_by_holder_state"]["running"], 4)
+        self.assertEqual(summary["assignments_by_role"]["helper"]["active_by_holder_state"]["running"], 1)
+
+    def test_r5_organization_lifecycle_set_work_state_vs_revise_and_succession(self) -> None:
+        harness = OrganizationHarness()
+        role1 = harness.bootstrap()
+        exec_holder = harness.investigation(role1, identity="investigation.r5")
+        harness.apply("report_execution", {**exec_holder, "execution_state": "stopped"}, host=True)
+
+        # revise_investigation only updates mandate text; lifecycle stays active.
+        harness.apply(
+            "revise_investigation",
+            {
+                "investigation_id": "investigation.r5",
+                **harness.expected("responsibility", "investigation.r5"),
+                "mandate": "Updated mandate text only.",
+                "reason": "Clarify investigative scope.",
+            },
+            role1,
+        )
+        after_revise = harness.state.read("responsibility", "investigation.r5")["document"]
+        self.assertEqual(after_revise["lifecycle"], "active")
+        self.assertEqual(after_revise["mandate"], "Updated mandate text only.")
+        self.assertEqual(after_revise["holder_generation"], 1)
+
+        # set_work_state transitions lifecycle to suspended and flags execution reconciliation.
+        suspended_result = harness.change_state(role1, "responsibility", "investigation.r5", "suspended")
+        self.assertEqual(suspended_result["state"], "suspended")
+        self.assertTrue(suspended_result["execution_reconciliation_required"])
+        after_suspend = harness.state.read("responsibility", "investigation.r5")["document"]
+        self.assertEqual(after_suspend["lifecycle"], "suspended")
+
+        # Re-activate and hand off via prepare_successor -> transfer_responsibility.
+        harness.change_state(role1, "responsibility", "investigation.r5", "active")
+        successor = harness.successor(role1, "responsibility", "investigation.r5", suffix="r5.gen2", transfer=True)
+        after_transfer = harness.state.read("responsibility", "investigation.r5")["document"]
+        self.assertEqual(after_transfer["lifecycle"], "active")
+        self.assertEqual(after_transfer["holder_generation"], 2)
+        self.assertEqual(after_transfer["current_holder_participant_id"], successor["participant_id"])
+
+
 @unittest.skipUnless(
     os.name == "posix"
     and os.environ.get("RH_NATIVE_INDEX_LIBRARY")
@@ -104,7 +723,7 @@ class BsdRedesignVisibilityTests(unittest.TestCase):
     def setUp(self) -> None:
         bsd_genesis.BSDMissionGenesisCliTests.setUp(self)
         self.interface, self.h = bsd_genesis.BSDMissionGenesisCliTests.open_organization(self)
-        BSDOpeningScienceTests.initialize(self)
+        bsd_opening.BSDOpeningScienceTests.initialize(self)
         self.interface.admit_participant_runtime()
         self.h.lease = self.interface._writer_lease()
         self.role1 = self.h.bootstrap(
@@ -260,11 +879,13 @@ class BsdRedesignVisibilityTests(unittest.TestCase):
                     }
                 ],
                 "selected_bets": [
-                    {"bet": "Bet Alpha", "discriminator": "Alpha check.", "owner_refs": [context]},
-                    {"bet": "Bet Beta", "discriminator": "Beta check."},
+                    {"bet": "Bet 0", "discriminator": "Bet 0 check.", "owner_refs": [context]},
+                    {"bet": "Bet 1", "discriminator": "Bet 1 check."},
+                    {"bet": "Bet 2", "discriminator": "Bet 2 check."},
+                    {"bet": "Bet 3", "discriminator": "Bet 3 check."},
                 ],
                 "reconsideration_conditions": [
-                    {"condition": "Reconsider if Alpha check fails.", "owner_refs": [context]}
+                    {"condition": "Reconsider if Bet 0 check fails.", "owner_refs": [context]}
                 ],
                 "owner_refs": [context],
             },
@@ -274,6 +895,8 @@ class BsdRedesignVisibilityTests(unittest.TestCase):
         self.assertIn("serious_opportunities", rev2["committed_changes"])
         self.assertIn("reconsideration_conditions", rev2["committed_changes"])
         self.assertIn("selected_bets", rev2["committed_changes"])
+        self.assertEqual(rev2["selected_bets_changes"]["mode"], "whole_list_replacement")
+        self.assertEqual(rev2["selected_bets_changes"]["committed_count"], 4)
         self.assertEqual(
             rev2["carried_forward_revisions"],
             {
@@ -296,23 +919,41 @@ class BsdRedesignVisibilityTests(unittest.TestCase):
         )
         self.assertEqual(
             orient2["portfolio_counts"],
-            {"selected_bets": 2, "causal_inputs": 1, "owner_refs": 1},
+            {"selected_bets": 4, "causal_inputs": 1, "owner_refs": 1},
         )
 
-        # Selective bet_edits at rev 3 carries forward integrated_comparison,
-        # serious_opportunities, and reconsideration_conditions from rev 2.
+        # Selective bet_edits at rev 3 deletes row 2, updates row 0, and adds Bet 4,
+        # carrying forward integrated_comparison, serious_opportunities, and
+        # reconsideration_conditions from rev 2. Shifted untouched row (base 3 -> committed 2)
+        # must NOT appear in updated.
         rev3 = self._record_strategy(
             "vis-strategy-rev3-bet-edits",
             {
                 "base_strategy": orient2["handle"],
                 "bet_edits": [
-                    {"at": 0, "set": {"discriminator": "Sharper Alpha check."}},
-                    {"add": {"bet": "Bet Gamma"}},
+                    {"remove_at": 2},
+                    {"at": 0, "set": {"discriminator": "Sharper Bet 0 check."}},
+                    {"add": {"bet": "Bet 4"}},
                 ],
             },
         )
         self.assertEqual(rev3["revision"], 3)
         self.assertEqual(rev3["committed_changes"], ["selected_bets"])
+        self.assertEqual(
+            rev3["selected_bets_changes"],
+            {
+                "mode": "selective_edit",
+                "removed_base_indices": [2],
+                "added_committed_indices": [3],
+                "updated": [
+                    {
+                        "base_index": 0,
+                        "committed_index": 0,
+                        "changed_fields": ["discriminator"],
+                    }
+                ],
+            },
+        )
         self.assertEqual(
             rev3["carried_forward_revisions"],
             {
@@ -323,7 +964,7 @@ class BsdRedesignVisibilityTests(unittest.TestCase):
         )
         self.assertEqual(
             rev3["semantic_summary"],
-            "Committed Strategy revision 3 (updated: selected_bets; carried forward: "
+            "Committed Strategy revision 3 (updated: selected_bets (updated 1, added 1, removed 1); carried forward: "
             "integrated_comparison@2, serious_opportunities@2, reconsideration_conditions@2).",
         )
         self.assertNotIn(sentinel, rev3["semantic_summary"])
@@ -339,10 +980,10 @@ class BsdRedesignVisibilityTests(unittest.TestCase):
         )
         self.assertEqual(
             orient3["portfolio_counts"],
-            {"selected_bets": 3, "causal_inputs": 1, "owner_refs": 1},
+            {"selected_bets": 4, "causal_inputs": 1, "owner_refs": 1},
         )
 
-        # Partial update of integrated_comparison only at rev 4.
+        # Partial update of integrated_comparison only at rev 4 leaves selected_bets unchanged.
         rev4 = self._record_strategy(
             "vis-strategy-rev4-partial-ic",
             {
@@ -352,6 +993,7 @@ class BsdRedesignVisibilityTests(unittest.TestCase):
         )
         self.assertEqual(rev4["revision"], 4)
         self.assertEqual(rev4["committed_changes"], ["integrated_comparison"])
+        self.assertEqual(rev4["selected_bets_changes"], {"mode": "unchanged"})
         self.assertEqual(
             rev4["carried_forward_revisions"],
             {
@@ -387,6 +1029,7 @@ class BsdRedesignVisibilityTests(unittest.TestCase):
         )
         self.assertEqual(noop["revision"], 4)
         self.assertEqual(noop["committed_changes"], [])
+        self.assertEqual(noop["selected_bets_changes"], {"mode": "unchanged"})
         self.assertEqual(
             noop["carried_forward_revisions"],
             {
@@ -399,6 +1042,153 @@ class BsdRedesignVisibilityTests(unittest.TestCase):
             noop["semantic_summary"],
             "Strategy revision 4 unchanged (carried forward: "
             "serious_opportunities@2, reconsideration_conditions@2).",
+        )
+
+        # Whole-list replacement at rev 5 reports exact positional changes without fabricated identity matching.
+        rev5 = self._record_strategy(
+            "vis-strategy-rev5-whole-replace",
+            {
+                "base_strategy": orient4["handle"],
+                "selected_bets": [
+                    {"bet": "Bet 1", "discriminator": "Bet 1 check."},
+                    {"bet": "Bet 3", "discriminator": "Bet 3 check."},
+                ],
+            },
+        )
+        self.assertEqual(rev5["revision"], 5)
+        self.assertEqual(rev5["committed_changes"], ["selected_bets"])
+        self.assertEqual(
+            rev5["selected_bets_changes"],
+            {
+                "mode": "whole_list_replacement",
+                "base_count": 4,
+                "committed_count": 2,
+                "updated_positions": [
+                    {"index": 0, "changed_fields": ["bet", "discriminator", "owner_refs"]},
+                    {"index": 1, "changed_fields": ["bet", "discriminator"]},
+                ],
+                "added_positions": [],
+                "removed_positions": [2, 3],
+            },
+        )
+
+        # On-demand retrieve(mode="read") on Strategy exposes portfolio_metrics.
+        retrieved = self.interface.execute_participant_semantic_operation(
+            {
+                "schema_version": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
+                "operation": "retrieve",
+                "input": {
+                    "mode": "read",
+                    "purpose": "Inspect live Strategy portfolio_metrics.",
+                    "ids": [orient4["handle"]],
+                },
+            },
+            binding=self.role1,
+            participant_query_context={"cursor_mac_key": "cd" * 32},
+        )
+        self.assertEqual(retrieved["status"], "completed", retrieved)
+        validate_semantic_result(RETRIEVE, retrieved)
+        read_doc = json.loads(retrieved["result"]["items"][0]["readable_content"])
+        self.assertEqual(read_doc["portfolio_metrics"]["top_level_owner_refs"], 1)
+        self.assertEqual(read_doc["portfolio_metrics"]["causal_inputs"], 1)
+        self.assertEqual(read_doc["portfolio_metrics"]["selected_bet_count"], 4)
+        self.assertEqual(read_doc["portfolio_metrics"]["total_bet_owner_refs"], 1)
+        self.assertEqual(read_doc["portfolio_metrics"]["selected_bets"][0]["owner_refs"], 1)
+        self.assertEqual(
+            read_doc["portfolio_metrics"]["selected_bets"][0]["utf8_bytes"],
+            len(canonical_json_bytes(read_doc["selected_bets"][0])),
+        )
+
+    def test_record_strategy_selective_bet_edits_exact_under_canonical_resort(self) -> None:
+        initial = self._orient(self.role1)["scientific_inheritance"]["current_strategy"]
+        context = {"id": "context:context.bsd.scientific"}
+        rev2 = self._record_strategy(
+            "vis-resort-strategy-rev2",
+            {
+                "base_strategy": initial["handle"],
+                "integrated_comparison": "Base portfolio for canonical re-sort selective bet_edits check.",
+                "causal_inputs": [
+                    {"source": context, "decision_consequence": "Anchor Strategy to the scientific Context."}
+                ],
+                "serious_opportunities": [
+                    {
+                        "relationship": "alternative",
+                        "opportunity": context,
+                        "qualitative_opportunity_cost": "Deferring direct comparison slows pruning.",
+                    }
+                ],
+                "selected_bets": [
+                    {"bet": "Bet 1", "discriminator": "Bet 1 check.", "owner_refs": [context]},
+                    {"bet": "Bet 2", "discriminator": "Bet 2 check."},
+                    {"bet": "Bet 3", "discriminator": "Bet 3 check."},
+                    {"bet": "Bet 4", "discriminator": "Bet 4 check."},
+                    {"bet": "Bet 5", "discriminator": "Bet 5 check."},
+                ],
+                "reconsideration_conditions": [
+                    {"condition": "Reconsider if Bet 1 check fails.", "owner_refs": [context]}
+                ],
+                "owner_refs": [context],
+            },
+        )
+        self.assertEqual(rev2["revision"], 2)
+        orient2 = self._orient(self.role1)["scientific_inheritance"]["current_strategy"]
+        self.assertEqual(
+            [row["bet"] for row in orient2["selected_bets"]],
+            ["Bet 1", "Bet 2", "Bet 3", "Bet 4", "Bet 5"],
+        )
+
+        # Simultaneous bet_edits that trigger canonical re-sorting:
+        # - add "Alpha bet" -> sorts to committed_index 0 ahead of every surviving bet
+        # - remove_at 2 ("Bet 3")
+        # - update base 0 ("Bet 1" -> "Zeta bet") -> moves forward from 0 to 4
+        # - update base 3 ("Bet 4" -> "Apex bet") -> moves backward from 3 to 1
+        # - no-op update on base 1 ("Bet 2", shifted 1 -> 2) -> must NOT appear in updated
+        # - untouched survivor base 4 ("Bet 5", shifted 4 -> 3) -> must NOT appear in updated
+        rev3 = self._record_strategy(
+            "vis-resort-strategy-rev3",
+            {
+                "base_strategy": orient2["handle"],
+                "bet_edits": [
+                    {"add": {"bet": "Alpha bet", "discriminator": "Sorts first."}},
+                    {"remove_at": 2},
+                    {"at": 0, "set": {"bet": "Zeta bet"}},
+                    {"at": 3, "set": {"bet": "Apex bet", "discriminator": "Moves ahead of Bet 2."}},
+                    {"at": 1, "set": {"discriminator": "Bet 2 check."}},
+                ],
+            },
+        )
+        self.assertEqual(rev3["revision"], 3)
+        self.assertEqual(rev3["committed_changes"], ["selected_bets"])
+        self.assertEqual(
+            rev3["selected_bets_changes"],
+            {
+                "mode": "selective_edit",
+                "removed_base_indices": [2],
+                "added_committed_indices": [0],
+                "updated": [
+                    {
+                        "base_index": 0,
+                        "committed_index": 4,
+                        "changed_fields": ["bet"],
+                    },
+                    {
+                        "base_index": 3,
+                        "committed_index": 1,
+                        "changed_fields": ["bet", "discriminator"],
+                    },
+                ],
+            },
+        )
+        self.assertEqual(
+            rev3["semantic_summary"],
+            "Committed Strategy revision 3 (updated: selected_bets (updated 2, added 1, removed 1); "
+            "carried forward: integrated_comparison@2, serious_opportunities@2, "
+            "reconsideration_conditions@2).",
+        )
+        orient3 = self._orient(self.role1)["scientific_inheritance"]["current_strategy"]
+        self.assertEqual(
+            [row["bet"] for row in orient3["selected_bets"]],
+            ["Alpha bet", "Apex bet", "Bet 2", "Bet 5", "Zeta bet"],
         )
 
     def test_scientific_context_activity_since_root_and_exposed_child_heads(self) -> None:
@@ -724,6 +1514,24 @@ class BsdRedesignVisibilityTests(unittest.TestCase):
                 "suspended": 1,
                 "completed": 1,
                 "withdrawn": 1,
+            },
+        )
+        self.assertEqual(
+            resps["investigation.alpha"]["governed_researchers"],
+            {
+                "active_by_holder_state": {"running": 1, "suspended": 1, "stopped": 1, "other": 0},
+                "suspended": 1,
+                "completed": 1,
+                "withdrawn": 0,
+            },
+        )
+        self.assertEqual(
+            resps["investigation.beta"]["governed_researchers"],
+            {
+                "active_by_holder_state": {"running": 1, "suspended": 0, "stopped": 0, "other": 0},
+                "suspended": 0,
+                "completed": 0,
+                "withdrawn": 0,
             },
         )
         self.assertEqual(

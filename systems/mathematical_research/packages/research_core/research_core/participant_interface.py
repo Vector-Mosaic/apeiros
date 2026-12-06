@@ -552,6 +552,7 @@ class ParticipantMissionInterfaceMixin:
                 bucket[lifecycle] += 1
 
         resp_counts: dict[str, dict[str, Any]] = {rid: empty_counts() for rid in scoped_rids}
+        resp_researcher_counts: dict[str, dict[str, Any]] = {rid: empty_counts() for rid in scoped_rids}
         assignments_by_role: dict[str, dict[str, Any]] = {}
         active_non_stopped: list[dict[str, Any]] = []
         active_stopped_count = 0
@@ -568,6 +569,8 @@ class ParticipantMissionInterfaceMixin:
             holder_exec_state = None if raw_exec_state is None else str(raw_exec_state)
             if resp_id in resp_counts:
                 record_assignment(resp_counts[resp_id], lifecycle, holder_exec_state)
+                if role == "researcher":
+                    record_assignment(resp_researcher_counts[resp_id], lifecycle, holder_exec_state)
             if role:
                 role_bucket = assignments_by_role.setdefault(role, empty_counts())
                 record_assignment(role_bucket, lifecycle, holder_exec_state)
@@ -598,6 +601,7 @@ class ParticipantMissionInterfaceMixin:
                 "holder_participant_id": holder_id,
                 "holder_execution_state": holder_exec_state,
                 "governed_assignments": resp_counts[rid],
+                "governed_researchers": resp_researcher_counts[rid],
             })
         return {
             "scope": "mission" if is_role1 else "responsibility",

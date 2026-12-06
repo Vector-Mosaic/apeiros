@@ -35,6 +35,7 @@ import { deliverCurrentMissionPurpose, deliverParticipantRuntimePolicy, particip
 import { PARTICIPANT_RESULT_PAGE_BYTES, ParticipantOperationCustody, ParticipantResultCustody } from './participant-results.js'
 import { ParticipantCommunications, participantDigest, type ParticipantCommunication } from './participant-communications.js'
 import { participantGoalObjective } from './participant-host.js'
+import { BSD_PROJECT_ID, projectGuidePath } from './scientific-project.js'
 
 const MODEL = 'gpt-6.2-astra'
 const CLI_VERSION = '0.169.0'
@@ -1297,6 +1298,348 @@ test('first native requests after held recovery carry complete current Role1 ins
     if (failure || cleanup.length) throw new Error('Retained instruction family fixture failed: ' + JSON.stringify({ phase,
       causes: failure ? failureCauses(failure) : [], cleanup, requests: calls.map(call => ({ sequence: call.sequence,
         actor: call.threadId === rootId ? 'root' : 'helper', answered: call.answered })) }))
+  }
+})
+
+test('retained BSD Role1 thread delivers updated Role1 and BSD project guides once per request with purpose and assignment unchanged', {
+  skip: process.env.RH_MANAGED_NATIVE_CODEX ? false : 'requires the closed staging managed-native runtime selector',
+  timeout: 90_000,
+}, async t => {
+  let phase = 'setup'
+  let root: string | null = null
+  let server: http.Server | null = null
+  let boundary: InstructionFamilyBoundary | null = null
+  let identity: ManagedParticipantMaterializedIdentity | null = null
+  let priorHome: string | undefined
+  let homeChanged = false
+  let failure: unknown = null
+  let passed = false
+  let physicallyClosed = 0
+  let rootId = ''
+  let currentPolicyText = ''
+  let currentDeveloperInstructions = ''
+  const calls: FamilyProviderCall[] = []
+  const counts = new Map<string, number>()
+  const originalPolicyIds = new Set<string>()
+  const sockets = new Set<Duplex>()
+  let originalHistory: ManagedParticipantItemPage['data'] = []
+  let originalRollout: { file: string; bytes: Buffer } | null = null
+  let closedProof: ManagedParticipantClosedCustody | null = null
+  const rootContext = 'RETAINED_BSD_DUAL_GUIDE_ROLE1_CONTEXT'
+  const until = async (predicate: () => boolean | Promise<boolean>): Promise<void> => {
+    const deadline = Date.now() + 10_000
+    while (!await predicate()) {
+      if (failure) throw failure
+      t.signal.throwIfAborted()
+      assert.ok(Date.now() < deadline, 'bounded BSD dual-guide fixture did not settle')
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+  }
+  const settled = async (): Promise<boolean> => {
+    const state = await boundary!.readManagedParticipantState(rootId)
+    return state.freshness === 'fresh' && state.activeTurnId === null && state.control?.held === true
+      && state.control.activeInference === 0 && state.control.admittedTools === 0
+      && state.control.waitingInference === 0 && state.control.activeOwnerOperations === 0
+      && state.pendingOwnerOperations === 0
+  }
+  try {
+    assert.equal(process.platform, 'linux')
+    for (const key of ['OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_ACCESS_TOKEN']) assert.equal(Boolean(process.env[key]), false)
+    const native = requiredPath('RH_MANAGED_NATIVE_CODEX')
+    const catalog = requiredPath('RH_MANAGED_NATIVE_MODEL_CATALOG')
+    const parent = requiredPath('RH_MANAGED_NATIVE_FIXTURE_ROOT')
+    assert.deepEqual(fs.readdirSync(parent), [])
+    const repo = fs.realpathSync(path.resolve(path.dirname(catalog), '../../../../..'))
+    assert.equal(catalog, path.join(repo, CATALOG))
+    const selectedRuntime = { native, catalog, model: MODEL, version: CLI_VERSION }
+    const modelBase = (() => {
+      const models = object(JSON.parse(fs.readFileSync(selectedRuntime.catalog, 'utf8'))).models
+      const entries = models.filter((model: Record<string, any>) => model.slug === selectedRuntime.model)
+      assert.equal(entries.length, 1)
+      return String(entries[0].model_messages.instructions_template)
+    })()
+    root = fs.mkdtempSync(path.join(parent, 'bsd-dual-guide-'))
+    const codexHome = path.join(root, 'codex-home')
+    const workspace = path.join(root, 'participant-workspace')
+    const appServerCwd = path.join(root, 'app-server')
+    const releaseA = path.join(root, 'release-a')
+    const releaseB = path.join(root, 'release-b')
+    const commonSource = path.join(INSTRUCTIONS, 'AGENTS.md')
+    const execSource = path.join(INSTRUCTIONS, 'executive', 'AGENTS.md')
+    const role1Source = path.join(INSTRUCTIONS, 'executive', 'role1', 'AGENTS.md')
+    const bsdGuideSource = projectGuidePath(BSD_PROJECT_ID)
+    assert.ok(bsdGuideSource, 'BSD project guide path must be configured')
+    const currentRole1Body = fs.readFileSync(path.join(repo, role1Source), 'utf8')
+    const currentBsdBody = fs.readFileSync(path.join(repo, bsdGuideSource), 'utf8')
+    const role1Update = currentRole1Body.split('\n\n').find(p => p.includes('Changing a responsibility\'s lifecycle') && p.includes('`set_work_state`'))
+    const bsdUpdate = currentBsdBody.split('\n\n').find(p => p.includes('Before committing a substantial further attempt on a live rank question'))
+    assert.ok(role1Update, 'current Role1 guide must carry the lifecycle reconciliation guidance')
+    assert.ok(bsdUpdate, 'current BSD project guide must carry the arithmetic and analytic discipline guidance')
+    for (const directory of [codexHome, workspace, appServerCwd]) fs.mkdirSync(directory, { mode: 0o700 })
+    for (const relative of [commonSource, execSource, role1Source, bsdGuideSource]) {
+      const original = path.join(repo, relative)
+      assert.ok(fs.lstatSync(original).isFile() && !fs.lstatSync(original).isSymbolicLink())
+      for (const release of [releaseA, releaseB]) {
+        const destination = path.join(release, relative)
+        fs.mkdirSync(path.dirname(destination), { recursive: true, mode: 0o700 })
+        let content: Buffer | string = fs.readFileSync(original)
+        if (release === releaseA && relative === role1Source) content = currentRole1Body.replace(role1Update, '')
+        if (release === releaseA && relative === bsdGuideSource) content = currentBsdBody.replace(bsdUpdate, '')
+        fs.writeFileSync(destination, content, { flag: 'wx', mode: 0o400 })
+      }
+    }
+    for (const release of [releaseA, releaseB]) {
+      const destination = path.join(release, path.basename(selectedRuntime.catalog))
+      fs.copyFileSync(selectedRuntime.catalog, destination, fs.constants.COPYFILE_EXCL)
+      fs.chmodSync(destination, 0o400)
+    }
+    const originalAssignment = 'Credentialless BSD dual-guide fixture; keep Mission purpose and assignment unchanged.'
+    const runtimeSelection = {
+      projectId: BSD_PROJECT_ID,
+      expectedModelProvider: 'openai',
+      expectedModel: selectedRuntime.model,
+      reasoningEffort: 'ultra',
+      helperReasoningEffort: 'ultra',
+    } as const
+    const openingA = resolveParticipantInstructions(releaseA, 'role1', BSD_PROJECT_ID)
+    assert.equal(openingA.roleInstructions.length, 1)
+    const originalRequest = effectiveParticipantModelRequest({
+      executionId: 'retained-bsd-dual-guide',
+      mode: 'goal',
+      objective: originalAssignment,
+      developerInstructions: [...openingA.roleInstructions, 'Isolated scripted BSD engineering fixture.'].join('\n'),
+      instructionHierarchy: openingA.instructionHierarchy,
+      initialContextText: rootContext,
+      allowInternalHelpers: true,
+      dynamicTools: [],
+      environments: [{ environmentId: 'local', cwd: workspace }],
+      selectedCapabilities: { localRoots: [], mcpServers: [], apps: [], browser: null },
+    }, runtimeSelection, originalAssignment)
+    const originalRequestBytes = JSON.stringify(originalRequest)
+    const originalDeveloperInstructions = resolveGoalEpochInstructions(originalRequest, [releaseA]).developerInstructions
+    assert.equal(originalDeveloperInstructions.includes(role1Update), false)
+    assert.equal(originalDeveloperInstructions.includes(bsdUpdate), false)
+    const operations = new ParticipantOperationCustody(path.join(root, 'policy-operations'))
+    const originalPolicy = {
+      ...runtimeSelection,
+      assignmentInstructions: originalAssignment,
+      policyRevision: 'bsd-mission@2:unchanged-mission-selection',
+      allowInternalHelpers: true,
+      developerInstructions: originalDeveloperInstructions,
+    } as const
+    server = http.createServer((request, response) => {
+      void (async () => {
+        assert.equal(request.method, 'POST')
+        assert.equal(request.url, '/v1/responses')
+        assert.equal(request.headers.authorization, undefined)
+        const chunks: Buffer[] = []
+        let size = 0
+        for await (const chunk of request) {
+          size += chunk.length
+          assert.ok(size < 8 * 1024 * 1024)
+          chunks.push(Buffer.from(chunk))
+        }
+        const body = object(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+        const threadId = request.headers['thread-id']
+        assert.equal(typeof threadId, 'string')
+        assert.ok(identity && threadId === rootId)
+        const sequence = (counts.get(threadId as string) ?? 0) + 1
+        counts.set(threadId as string, sequence)
+        const call: FamilyProviderCall = { threadId: threadId as string, sequence, body, response, answered: false }
+        calls.push(call)
+        const developerMessages = body.input.filter((item: Record<string, any>) => item.type === 'message' && item.role === 'developer')
+          .map((item: Record<string, any>) => item.content.map((part: Record<string, any>) => part.text ?? '').join('\n'))
+        const developerText = developerMessages.join('\n')
+        if (phase === 'seed_original_family') {
+          assert.equal(sequence, 1)
+          assert.equal(developerText.split(originalDeveloperInstructions).length - 1, 1)
+          assert.equal(developerText.includes(role1Update), false)
+          assert.equal(developerText.includes(bsdUpdate), false)
+          const seedPolicy = body.input.filter((item: Record<string, any>) => item.type === 'message' && item.role === 'developer'
+            && item.content.some((part: Record<string, any>) => part.text?.startsWith('<rh_current_runtime_policy>')))
+          assert.equal(seedPolicy.length, 1)
+          originalPolicyIds.add(seedPolicy[0].id)
+          return
+        }
+        assert.equal(phase, 'first_updated_requests', 'inference escaped held recovery boundary')
+        assert.equal(sequence, 2)
+        assert.equal(developerText.split(currentDeveloperInstructions).length - 1, 1,
+          'first resumed BSD Role1 request must contain one complete copy of the updated developer instructions')
+        assert.equal(developerText.split(role1Update).length - 1, 1,
+          'updated Role1 guide must be delivered exactly once per request')
+        assert.equal(developerText.split(bsdUpdate).length - 1, 1,
+          'updated BSD project guide must be delivered exactly once per request')
+        const equivalentPolicy = currentPolicyText.replace(currentDeveloperInstructions,
+          'Use the identical developer instructions already supplied above.')
+        const newPolicyMessages = body.input.filter((item: Record<string, any>) => item.type === 'message' && item.role === 'developer'
+          && !originalPolicyIds.has(item.id) && item.content.some((part: Record<string, any>) =>
+            part.text === currentPolicyText || part.text === equivalentPolicy))
+        assert.equal(newPolicyMessages.length, 1, 'updated dual-guide policy must appear once')
+        assert.equal(body.input.some((item: Record<string, any>) => item.type === 'message' && item.role === 'user'
+          && item.content.some((part: Record<string, any>) => part.text?.includes('Current Mission purpose from the Mission Store'))), false,
+          'unchanged Mission purpose must not inject a purpose update')
+        assert.equal(JSON.stringify(body).split(rootContext).length - 1, 1,
+          'original scientific context must be preserved once without replay')
+      })().catch(error => {
+        failure ??= error
+        if (!response.headersSent) response.writeHead(503, { 'Content-Length': 0 })
+        response.end()
+      })
+    })
+    server.on('upgrade', (_request, socket) => {
+      sockets.add(socket)
+      socket.once('close', () => sockets.delete(socket))
+      socket.once('error', () => socket.destroy())
+      socket.end('HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n', () => socket.destroy())
+    })
+    await new Promise<void>((resolve, reject) => { server!.once('error', reject); server!.listen(0, '127.0.0.1', resolve) })
+    const address = server.address()
+    assert.ok(address && typeof address !== 'string')
+    fs.writeFileSync(path.join(codexHome, 'config.toml'), [`model = "${selectedRuntime.model}"`, 'model_provider = "openai"',
+      'cli_auth_credentials_store = "file"', 'project_root_markers = []',
+      `openai_base_url = "http://127.0.0.1:${address.port}/v1"`, ''].join('\n'), { flag: 'wx', mode: 0o600 })
+    priorHome = process.env.CODEX_HOME
+    process.env.CODEX_HOME = codexHome
+    homeChanged = true
+    const make = (release: string) => new InstructionFamilyBoundary(selectedRuntime.native, workspace, {
+      restartOnUnexpectedExit: false,
+      goalPolicy: {
+        permissionProfileId: 'managed-native-bsd-dual-guide',
+        expectedCliVersion: selectedRuntime.version,
+        expectedModelProvider: 'openai',
+        expectedModel: selectedRuntime.model,
+        reasoningEffort: 'ultra',
+        organicHelperReasoningEffort: 'ultra',
+        modelCatalogPath: path.join(release, path.basename(selectedRuntime.catalog)),
+        appServerCwd,
+        protectedRoot: codexHome,
+        readOnlyRoots: [release, path.dirname(selectedRuntime.native)],
+        networkAccess: false,
+      },
+      trustedMcpServerIds: [],
+      trustedAppIds: [],
+      onGoalTermination: async () => undefined,
+      onMissionFence: async () => undefined,
+      onManagedParticipantIdentityMaterialized: async value => {
+        identity = value
+        assert.equal(value.executionId, originalRequest.executionId)
+        if (value.activation === 'initial') rootId = value.threadId
+        else {
+          assert.equal(value.threadId, rootId)
+          if (value.activation === 'recover') {
+            assert.ok(closedProof)
+            boundary!.restoreClosedManagedCustody(rootId, [closedProof], closedProof.custodyId)
+          }
+        }
+      },
+      onManagedParticipantBeforeRelease: async ({ threadId }) => {
+        if (phase === 'seed_original_family') {
+          await deliverParticipantRuntimePolicy({
+            boundary: boundary!,
+            operations,
+            binding: { participantId: 'fixture-bsd-role1', executionId: originalRequest.executionId, nativeThreadId: threadId },
+            policy: originalPolicy,
+          })
+        }
+      },
+      onExecutionObservation: event => { if (event.source_method === 'core/native_process/close') physicallyClosed++ },
+    })
+    phase = 'seed_original_family'
+    boundary = make(releaseA)
+    await boundary.startManagedParticipant(originalRequest, t.signal)
+    await until(() => calls.some(call => call.threadId === rootId && call.sequence === 1))
+    await boundary.parkManagedParticipant(rootId, 'operator_stop')
+    for (const call of calls.filter(call => !call.answered)) answerFamily(call, 'Original BSD fixture turn finished; retain history.')
+    await until(settled)
+    assert.equal((await boundary.parkManagedParticipant(rootId, 'operator_stop')).state, 'parked')
+    const originalState = await boundary.readManagedParticipantState(rootId)
+    assert.ok(originalState.control)
+    const rolloutFile = await boundary.originalRollout(rootId, codexHome, selectedRuntime.model, modelBase)
+    originalRollout = { file: rolloutFile, bytes: fs.readFileSync(rolloutFile) }
+    originalHistory = await history(boundary, rootId, t.signal)
+    phase = 'closed_instruction_update'
+    await boundary.stop()
+    await until(() => physicallyClosed === 1)
+    closedProof = {
+      custodyId: originalState.control.custodyId,
+      nativeThreadId: rootId,
+      executionId: originalRequest.executionId,
+      closedAt: new Date().toISOString(),
+      finalCommandSequence: originalState.control.commandSequence,
+      commands: originalState.commands,
+    }
+    // Rebind both Role1 and BSD project guides to releaseB while keeping Mission purpose and assignment unchanged.
+    const effective = effectiveParticipantModelRequest(
+      effectiveParticipantInstructions(originalRequest, 'role1', releaseB, BSD_PROJECT_ID),
+      runtimeSelection,
+      originalAssignment,
+    )
+    const rendered = resolveGoalEpochInstructions(effective, [releaseB])
+    assert.equal(rendered.instructionSources.length, 3)
+    assert.equal(rendered.developerInstructions.split(role1Update).length - 1, 1)
+    assert.equal(rendered.developerInstructions.split(bsdUpdate).length - 1, 1)
+    const updatedPolicy = {
+      ...runtimeSelection,
+      assignmentInstructions: originalAssignment,
+      policyRevision: originalPolicy.policyRevision,
+      allowInternalHelpers: true,
+      developerInstructions: rendered.developerInstructions,
+    } as const
+    currentDeveloperInstructions = rendered.developerInstructions
+    currentPolicyText = participantRuntimePolicyText(updatedPolicy)
+    assert.ok(currentPolicyText.includes(JSON.stringify({ instructions: originalAssignment })))
+    const requestsBeforeRecovery = calls.length
+    boundary = make(releaseB)
+    const recovered = await boundary.recoverManagedParticipant(rootId, effective, t.signal)
+    assert.equal(recovered.threadId, rootId)
+    assert.equal(calls.length, requestsBeforeRecovery)
+    assert.equal(await settled(), true)
+    assertOriginalNativeItems(await history(boundary, rootId, t.signal), originalHistory)
+    // Deliver updated policy twice to confirm idempotency with unchanged Mission purpose and assignment.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await deliverParticipantRuntimePolicy({
+        boundary,
+        operations,
+        binding: { participantId: 'fixture-bsd-role1', executionId: originalRequest.executionId, nativeThreadId: rootId },
+        policy: updatedPolicy,
+      })
+    }
+    assert.equal(calls.length, requestsBeforeRecovery, 'policy delivery must not admit inference')
+    phase = 'first_updated_requests'
+    await boundary.resumeManagedParticipant(rootId, effective, t.signal)
+    await until(() => calls.some(call => call.threadId === rootId && call.sequence === 2))
+    await boundary.parkManagedParticipant(rootId, 'operator_stop')
+    for (const call of calls.filter(call => !call.answered)) answerFamily(call, 'Resumed BSD dual-guide turn finished.')
+    await until(settled)
+    assert.equal(JSON.stringify(originalRequest), originalRequestBytes)
+    const finalHistory = await history(boundary, rootId, t.signal)
+    assertOriginalNativeItems(finalHistory.slice(0, originalHistory.length), originalHistory)
+    assert.ok(fs.readFileSync(originalRollout.file).subarray(0, originalRollout.bytes.length).equals(originalRollout.bytes),
+      'retained native rollout prefix bytes changed during BSD dual-guide transition')
+    await boundary.stop()
+    await until(() => physicallyClosed === 2)
+    passed = true
+  } catch (error) {
+    failure ??= error
+    if (root) fs.writeFileSync(path.join(root, 'failure.json'), JSON.stringify({ phase, causes: failureCauses(failure) }), { mode: 0o600 })
+  } finally {
+    const cleanup: unknown[] = []
+    if (boundary?.isReady()) {
+      try {
+        if (rootId) await boundary.retireManagedParticipant(rootId, { interrupt: true })
+        await boundary.stop()
+      } catch (error) { cleanup.push(failureCauses(error)) }
+    }
+    if (homeChanged) { if (priorHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = priorHome }
+    if (server) {
+      for (const socket of sockets) socket.destroy()
+      server.closeAllConnections()
+      await new Promise<void>(resolve => server!.close(() => resolve()))
+    }
+    if (passed && cleanup.length === 0 && root) fs.rmSync(root, { recursive: true })
+    if (failure || cleanup.length) throw new Error('BSD dual-guide transition fixture failed: ' + JSON.stringify({
+      phase, causes: failure ? failureCauses(failure) : [], cleanup,
+    }))
   }
 })
 

@@ -1265,6 +1265,14 @@ _MODEL_INPUT_EXAMPLES: Mapping[str, Sequence[Mapping[str, Any]]] = {
                 "ids": ["capture-artifact:raw-capture:" + ("a" * 48) + "#0"],
             },
         },
+        {
+            "label": "Read one Strategy revision to inspect per-bet UTF-8 byte sizes and owner_refs counts via portfolio_metrics",
+            "input": {
+                "mode": "read",
+                "purpose": "Inspect the Strategy's portfolio_metrics (per-bet UTF-8 byte sizes and owner_refs counts).",
+                "ids": ["strategy:mission-wide@2"],
+            },
+        },
         {"label": "Discover current owner handles without loading their bodies", "input": {"mode": "inventory", "purpose": "Select exact current owner material.", "page_size": 25}},
         {"label": "Read exact checkpoint closure selectors", "input": {"mode": "checkpoint", "purpose": "Select retained checkpoint ground.", "section": "transitive_owner_refs", "page_size": 25}},
         {"label": "Discover factual changes across owner kinds since checkpoint", "input": {"mode": "changes_since_checkpoint", "purpose": "Inspect exact changed identities across owner kinds.", "page_size": 25}},
@@ -2142,6 +2150,7 @@ _ORGANIZATION_SUMMARY = _closed({
         "holder_participant_id": _TEXT,
         "holder_execution_state": _nullable(_TEXT),
         "governed_assignments": _ORGANIZATION_ASSIGNMENT_COUNTS,
+        "governed_researchers": _ORGANIZATION_ASSIGNMENT_COUNTS,
     })),
     "assignments_by_role": _closed({
         role: _ORGANIZATION_ASSIGNMENT_COUNTS
@@ -2229,12 +2238,51 @@ _STRATEGY_CARRIED_FORWARD_FIELD = _closed(
         "carried_forward": {"type": "boolean"},
     }
 )
+_SELECTED_BETS_CHANGES = {
+    "oneOf": [
+        _closed({"mode": {"const": "unchanged"}}),
+        _closed(
+            {
+                "mode": {"const": "selective_edit"},
+                "removed_base_indices": _array({"type": "integer", "minimum": 0}),
+                "added_committed_indices": _array({"type": "integer", "minimum": 0}),
+                "updated": _array(
+                    _closed(
+                        {
+                            "base_index": {"type": "integer", "minimum": 0},
+                            "committed_index": {"type": "integer", "minimum": 0},
+                            "changed_fields": _array(_TEXT, nonempty=True),
+                        }
+                    )
+                ),
+            }
+        ),
+        _closed(
+            {
+                "mode": {"const": "whole_list_replacement"},
+                "base_count": {"type": "integer", "minimum": 0},
+                "committed_count": {"type": "integer", "minimum": 0},
+                "updated_positions": _array(
+                    _closed(
+                        {
+                            "index": {"type": "integer", "minimum": 0},
+                            "changed_fields": _array(_TEXT, nonempty=True),
+                        }
+                    )
+                ),
+                "added_positions": _array({"type": "integer", "minimum": 0}),
+                "removed_positions": _array({"type": "integer", "minimum": 0}),
+            }
+        ),
+    ]
+}
 _STRATEGY_WRITE_RESULT = _closed(
     {
         "record_id": _TEXT,
         "revision": {"type": "integer", "minimum": 1},
         "semantic_summary": _TEXT,
         "committed_changes": _array(_TEXT),
+        "selected_bets_changes": _SELECTED_BETS_CHANGES,
         "carried_forward_revisions": _closed(
             {
                 "integrated_comparison": _STRATEGY_CARRIED_FORWARD_FIELD,

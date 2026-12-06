@@ -3781,6 +3781,23 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
             }
         else:
             projected = semantic_owner_document("strategy", document)
+            selected_bets = projected.get("selected_bets", ())
+            projected["portfolio_metrics"] = {
+                "top_level_owner_refs": len(projected.get("owner_refs", ())),
+                "causal_inputs": len(projected.get("causal_inputs", ())),
+                "selected_bet_count": len(selected_bets),
+                "total_bet_owner_refs": sum(
+                    len(bet.get("owner_refs", ())) for bet in selected_bets
+                ),
+                "selected_bets": [
+                    {
+                        "index": idx,
+                        "utf8_bytes": len(canonical_json_bytes(bet)),
+                        "owner_refs": len(bet.get("owner_refs", ())),
+                    }
+                    for idx, bet in enumerate(selected_bets)
+                ],
+            }
         projected["formal_requests"] = loads_strict_json(indexed_content)["formal_requests"]
         return projected
 
@@ -6365,7 +6382,11 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
 
     def _prepare_semantic_strategy(
         self, parsed: Mapping[str, Any], authority: Any
-    ) -> tuple[PreparedStrategyRevision, dict[str, tuple[int, str]]]:
+    ) -> tuple[
+        PreparedStrategyRevision,
+        dict[str, tuple[int, str]],
+        dict[str, Any] | None,
+    ]:
         from .executive_orientation import retrieval_handle
 
         semantic_input = parsed["input"]
@@ -6476,12 +6497,15 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
             revival_conditions=with_refs(semantic_input.get("revival_conditions", ())),
             owner_refs=owner_refs,
         )
+        bet_edit_trace: dict[str, Any] | None = None
         if selective:
             fields = {key: value if key in semantic_input else base[key] for key, value in fields.items()}
             if "bet_edits" in semantic_input:
                 # Indices always address the observed base, even after removals.
                 bets = deep_thaw(base["selected_bets"])
                 touched: set[int] = set()
+                removed_base_indices: list[int] = []
+                edited_survivors: dict[int, tuple[Mapping[str, Any], Mapping[str, Any]]] = {}
                 additions = []
                 for edit in semantic_input["bet_edits"]:
                     if "add" in edit:
@@ -6493,13 +6517,23 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
                     touched.add(index)
                     if "remove_at" in edit:
                         bets[index] = None
+                        removed_base_indices.append(int(index))
                     else:
                         changes = edit["set"]
                         bets[index].update(with_refs([changes], partial=True)[0])
                         for optional in ("formal_request", "discriminator"):
                             if optional in changes and changes[optional] is None:
                                 bets[index].pop(optional, None)
+                        edited_survivors[int(index)] = (
+                            base["selected_bets"][index],
+                            bets[index],
+                        )
                 fields["selected_bets"] = [bet for bet in bets if bet is not None] + additions
+                bet_edit_trace = {
+                    "removed_base_indices": sorted(removed_base_indices),
+                    "edited_survivors": edited_survivors,
+                    "added_rows": additions,
+                }
 
         prepared = strategy_preparer(
             self._store, project_id=self._store.project_id, mission_id=self._mission_id,
@@ -6507,7 +6541,142 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
             base=current,
             **fields,
         )
-        return prepared, dependencies
+        if bet_edit_trace is not None:
+            from .mission_frontier import _selected_bets
+
+            bet_edit_trace = {
+                "removed_base_indices": bet_edit_trace["removed_base_indices"],
+                "edited_survivors": {
+                    base_idx: (base_row, _selected_bets([post_row])[0])
+                    for base_idx, (base_row, post_row) in sorted(
+                        bet_edit_trace["edited_survivors"].items()
+                    )
+                },
+                "added_rows": [
+                    _selected_bets([row])[0] for row in bet_edit_trace["added_rows"]
+                ],
+            }
+        return prepared, dependencies, bet_edit_trace
+
+    @staticmethod
+    def _row_changed_fields(
+        base_row: Mapping[str, Any], new_row: Mapping[str, Any]
+    ) -> list[str]:
+        changed: list[str] = []
+        for field in sorted(set(base_row) | set(new_row)):
+            if (field in base_row) != (field in new_row) or canonical_json_bytes(
+                base_row.get(field)
+            ) != canonical_json_bytes(new_row.get(field)):
+                changed.append(str(field))
+        return changed
+
+    @classmethod
+    def _compute_selected_bets_changes(
+        cls,
+        *,
+        changed_heads: bool,
+        revision: int,
+        base_bets: Sequence[Mapping[str, Any]] | None,
+        committed_bets: Sequence[Mapping[str, Any]],
+        semantic_input: Mapping[str, Any],
+        bet_edit_trace: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if not changed_heads:
+            return {"mode": "unchanged"}
+        if revision == 1:
+            if not committed_bets:
+                return {"mode": "unchanged"}
+            return {
+                "mode": "whole_list_replacement",
+                "base_count": 0,
+                "committed_count": len(committed_bets),
+                "updated_positions": [],
+                "added_positions": list(range(len(committed_bets))),
+                "removed_positions": [],
+            }
+        prior = () if base_bets is None else base_bets
+        if canonical_json_bytes(prior) == canonical_json_bytes(committed_bets):
+            return {"mode": "unchanged"}
+        if "bet_edits" in semantic_input:
+            committed_index_by_bytes = {
+                canonical_json_bytes(row): idx
+                for idx, row in enumerate(committed_bets)
+            }
+            if bet_edit_trace is None:
+                from .mission_frontier import _selected_bets
+
+                removed_list: list[int] = []
+                edited_map: dict[int, tuple[Mapping[str, Any], Mapping[str, Any]]] = {}
+                added_list: list[Mapping[str, Any]] = []
+                for edit in semantic_input["bet_edits"]:
+                    if "remove_at" in edit:
+                        removed_list.append(int(edit["remove_at"]))
+                    elif "at" in edit:
+                        idx = int(edit["at"])
+                        base_row = prior[idx]
+                        merged = deep_thaw(base_row)
+                        changes = edit["set"]
+                        merged.update(deep_thaw(changes))
+                        for optional in ("formal_request", "discriminator"):
+                            if optional in changes and changes[optional] is None:
+                                merged.pop(optional, None)
+                        edited_map[idx] = (base_row, _selected_bets([merged])[0])
+                    elif "add" in edit:
+                        added = deep_thaw(edit["add"])
+                        added.setdefault("owner_refs", [])
+                        added_list.append(_selected_bets([added])[0])
+                bet_edit_trace = {
+                    "removed_base_indices": sorted(set(removed_list)),
+                    "edited_survivors": edited_map,
+                    "added_rows": added_list,
+                }
+            removed_base_indices = sorted(
+                {int(idx) for idx in bet_edit_trace.get("removed_base_indices", ())}
+            )
+            updated: list[dict[str, Any]] = []
+            edited_survivors = bet_edit_trace.get("edited_survivors", {})
+            for base_idx in sorted(edited_survivors):
+                base_row, normalized_edited_row = edited_survivors[base_idx]
+                changed_fields = cls._row_changed_fields(
+                    base_row, normalized_edited_row
+                )
+                if changed_fields:
+                    committed_idx = committed_index_by_bytes[
+                        canonical_json_bytes(normalized_edited_row)
+                    ]
+                    updated.append(
+                        {
+                            "base_index": int(base_idx),
+                            "committed_index": committed_idx,
+                            "changed_fields": changed_fields,
+                        }
+                    )
+            added_committed_indices = sorted(
+                committed_index_by_bytes[canonical_json_bytes(row)]
+                for row in bet_edit_trace.get("added_rows", ())
+            )
+            return {
+                "mode": "selective_edit",
+                "removed_base_indices": removed_base_indices,
+                "added_committed_indices": added_committed_indices,
+                "updated": updated,
+            }
+        base_count = len(prior)
+        committed_count = len(committed_bets)
+        shared = min(base_count, committed_count)
+        updated_positions: list[dict[str, Any]] = []
+        for idx in range(shared):
+            changed_fields = cls._row_changed_fields(prior[idx], committed_bets[idx])
+            if changed_fields:
+                updated_positions.append({"index": idx, "changed_fields": changed_fields})
+        return {
+            "mode": "whole_list_replacement",
+            "base_count": base_count,
+            "committed_count": committed_count,
+            "updated_positions": updated_positions,
+            "added_positions": list(range(base_count, committed_count)),
+            "removed_positions": list(range(committed_count, base_count)),
+        }
 
     def _execute_semantic_strategy(
         self, parsed: Mapping[str, Any], authority: Any
@@ -6515,7 +6684,9 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
         # Resolve the base and all source heads at one authenticated cut. The
         # writer independently checks the base and dependencies in its transaction.
         with self._store.direct_recovery_read_scope():
-            prepared, dependencies = self._prepare_semantic_strategy(parsed, authority)
+            prepared, dependencies, bet_edit_trace = self._prepare_semantic_strategy(
+                parsed, authority
+            )
         outcome = commit_strategy_revision(
             self._store,
             authority=authority,
@@ -6540,6 +6711,7 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
             if outcome.changed_heads
             else prepared.expected_head_revision
         )
+        predecessor = None
         with self._store.direct_recovery_read_scope():
             persisted = read_strategy_revision(
                 self._store,
@@ -6573,6 +6745,16 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
                     if canonical_json_bytes(persisted.record.document.get(field))
                     != canonical_json_bytes(predecessor.record.document.get(field))
                 ]
+        selected_bets_changes = self._compute_selected_bets_changes(
+            changed_heads=bool(outcome.changed_heads),
+            revision=persisted.revision,
+            base_bets=None
+            if predecessor is None
+            else predecessor.record.document.get("selected_bets", ()),
+            committed_bets=persisted.record.document.get("selected_bets", ()),
+            semantic_input=parsed["input"],
+            bet_edit_trace=bet_edit_trace,
+        )
         carried_forward_revisions = {
             field: {"revision": rev, "carried_forward": rev < persisted.revision}
             for field, rev in field_revs.items()
@@ -6582,8 +6764,30 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
             for field, info in carried_forward_revisions.items()
             if info["carried_forward"]
         ]
+
+        def _format_changed_field(field: str) -> str:
+            if field != "selected_bets" or selected_bets_changes["mode"] == "unchanged":
+                return field
+            if selected_bets_changes["mode"] == "selective_edit":
+                parts: list[str] = []
+                if selected_bets_changes["updated"]:
+                    parts.append(f"updated {len(selected_bets_changes['updated'])}")
+                if selected_bets_changes["added_committed_indices"]:
+                    parts.append(
+                        f"added {len(selected_bets_changes['added_committed_indices'])}"
+                    )
+                if selected_bets_changes["removed_base_indices"]:
+                    parts.append(
+                        f"removed {len(selected_bets_changes['removed_base_indices'])}"
+                    )
+                return f"selected_bets ({', '.join(parts)})" if parts else field
+            return (
+                f"selected_bets (replaced {selected_bets_changes['base_count']}"
+                f"->{selected_bets_changes['committed_count']})"
+            )
+
         if committed_changes:
-            updated = ", ".join(committed_changes)
+            updated = ", ".join(_format_changed_field(field) for field in committed_changes)
             if carried_forward_parts:
                 cf = ", ".join(carried_forward_parts)
                 semantic_summary = (
@@ -6613,6 +6817,7 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
                 "revision": persisted.revision,
                 "semantic_summary": semantic_summary,
                 "committed_changes": committed_changes,
+                "selected_bets_changes": selected_bets_changes,
                 "carried_forward_revisions": carried_forward_revisions,
                 "formal_requests": _formal_request_projection(persisted),
             },

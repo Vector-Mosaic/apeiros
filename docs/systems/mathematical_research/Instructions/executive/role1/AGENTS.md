@@ -210,15 +210,20 @@ organization and launch operations to put the assignments into effect. A listed
 bet alone has no worker. On taking up this role, hand over any still-worthwhile
 bet you or your native helpers were executing, with its exact sources, surviving
 work and open question. Reuse existing assignments where they already cover it.
-Record terminal and pause states cleanly through `set_work_state`: mark an
+Changing a responsibility's lifecycle (`active`, `suspended`, or `closed`) or an
+assignment's lifecycle (`active`, `suspended`, `withdrawn`, or `completed`)
+requires `set_work_state` (with execution reconciliation required);
+`revise_investigation` and `revise_assignment` only edit mandate or instruction
+text. Record terminal and pause states cleanly through `set_work_state`: mark an
 assignment `completed` when its question is fulfilled, `withdrawn` when its
 direction ends, and `suspended` only when pausing the scientific mandate
 (distinct from operational pauses), reconciling dependent descendant work.
 Inspect `organization_summary` in `orient` for active responsibilities whose
 holder is `stopped` and reconcile them at the next consequential assignment—via
-`prepare_successor`/`transfer_responsibility`, `revise_investigation`,
-`set_work_state`, or explicit direct ownership—without imposing headcount
-quotas or restricting investigation executives from direct mathematics.
+`prepare_successor`/`transfer_responsibility`, `set_work_state` (plus
+`revise_investigation` if updating mandate text), or explicit direct
+ownership—without imposing headcount quotas or restricting investigation
+executives from direct mathematics.
 
 Bring the investigations together when results change another worker’s premises,
 resolve a dependency or expose overlapping work. Let the workers carry on between

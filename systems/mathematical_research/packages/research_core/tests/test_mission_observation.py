@@ -2563,6 +2563,8 @@ class MissionObservationMigrationTests(unittest.TestCase):
         original_strategy = deep_thaw(source.store.read_strategy_revision(
             mission_id=source.mission_id, strategy_id="strategy.recovery", revision=1,
         ))
+        from research_core.json_support import canonical_json_bytes
+
         original_typed_strategy = mission_frontier._stored_strategy(original_strategy)
         expected_strategy_document = mission_retrieval._semantic_document(
             "strategy", original_typed_strategy.record.document,
@@ -2570,6 +2572,23 @@ class MissionObservationMigrationTests(unittest.TestCase):
         expected_strategy_document["formal_requests"] = _formal_request_projection(
             original_typed_strategy,
         )
+        expected_strategy_document["portfolio_metrics"] = {
+            "top_level_owner_refs": len(expected_strategy_document["owner_refs"]),
+            "causal_inputs": len(expected_strategy_document["causal_inputs"]),
+            "selected_bet_count": len(expected_strategy_document["selected_bets"]),
+            "total_bet_owner_refs": sum(
+                len(bet.get("owner_refs", ()))
+                for bet in expected_strategy_document["selected_bets"]
+            ),
+            "selected_bets": [
+                {
+                    "index": idx,
+                    "utf8_bytes": len(canonical_json_bytes(bet)),
+                    "owner_refs": len(bet.get("owner_refs", ())),
+                }
+                for idx, bet in enumerate(expected_strategy_document["selected_bets"])
+            ],
+        }
         new_strategy = Schema10MigrationTests._advance_strategy_revision(
             self, source.store, command_id="observation.schema9.strategy",
             marker="retained-observation-decision",

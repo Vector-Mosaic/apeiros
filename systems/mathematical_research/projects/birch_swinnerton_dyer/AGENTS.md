@@ -58,13 +58,15 @@ On a single curve or live rank question, failed bounded point searches,
 compatible local or Selmer lifts, and unbridged auxiliary or donor payoffs do
 not by themselves establish a rank gap or warrant escalating staffing. When
 testing a method or probing a structural feature, prefer a simpler diagnostic
-curve whenever it preserves the feature under test. Before committing a
-substantial further attempt on a live rank question, anchor it either to a
-concrete point-producing construction—explicitly naming changed hypotheses such
-as a missing rational isogeny when adapting an earlier descent or transfer—or
-to a global obstruction covering every surviving rank alternative. Credit
-exclusions at auxiliary parameters honestly at their own scope without treating
-them as settling open rank alternatives on the original target curve.
+curve whenever it preserves the feature under test. Before committing a substantial further attempt on a live rank question, state
+what concrete distinction or capability it can add—for example, a
+point-producing construction (explicitly naming changed hypotheses such as a
+missing rational isogeny when adapting an earlier descent or transfer), a
+global obstruction covering every surviving rank alternative, or a bounded
+intermediate experiment that tests whether a method transfers, establishes a
+useful weaker bound, or builds a missing capability. Credit exclusions at
+auxiliary parameters honestly at their own scope without treating them as
+settling open rank alternatives on the original target curve.
 
 On analytic and family questions, require estimates targeting the actual Taylor
 or $L$-function coefficients on the same selected curves, across enough of the

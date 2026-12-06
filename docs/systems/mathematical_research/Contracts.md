@@ -1337,22 +1337,33 @@ Admitted-result closeout retains its separate exact complete-replacement form.
 `record_strategy` returns an honest readback of what actually changed:
 `committed_changes` lists the Strategy fields whose canonical values changed
 relative to the predecessor revision (all present Strategy fields at revision 1,
-and `[]` on a semantic no-op), `carried_forward_revisions` reports the
-last-changed revision and `carried_forward` boolean for
-`integrated_comparison`, `serious_opportunities`, and
-`reconsideration_conditions`, and `semantic_summary` summarizes the committed
-revision, updated fields, and carried-forward anchors without echoing stale
-carried-forward `integrated_comparison` prose. In `orient`, `current_strategy`
-correspondingly exposes `field_revisions` for those three freshness fields and
-`portfolio_counts` (`selected_bets`, `causal_inputs`, `owner_refs`), supporting
-current-state Strategy hygiene (replacing discriminators and pruning obsolete
-inputs or anchors rather than accumulating chronological diaries). For `role1`
-(mission scope) and `executive` (responsibility plus descendant scope),
-`participant_orientation` also exposes `organization_summary` (null for other
-roles), separating assignment `lifecycle` from holder `execution_state`,
-surfacing active responsibilities with stopped holders, and compacting
-active assignments with stopped holders into a count while listing active
-non-stopped assignments.
+and `[]` on a semantic no-op), `selected_bets_changes` records exact row-level
+`selected_bets` edits (`{"mode": "unchanged"}`; `{"mode": "selective_edit", ...}`
+mapping surviving base indices to committed indices without marking shifted
+untouched rows as updated; or `{"mode": "whole_list_replacement", ...}` with
+positional comparison), `carried_forward_revisions` reports the last-changed
+revision and `carried_forward` boolean for `integrated_comparison`,
+`serious_opportunities`, and `reconsideration_conditions`, and
+`semantic_summary` summarizes the committed revision, updated fields (including
+concise `selected_bets` row counts when changed), and carried-forward anchors
+without echoing stale carried-forward `integrated_comparison` prose. In
+`orient`, `current_strategy` correspondingly exposes `field_revisions` for
+those three freshness fields and compact `portfolio_counts` (`selected_bets`,
+`causal_inputs`, `owner_refs`), supporting current-state Strategy hygiene
+(replacing discriminators and pruning obsolete inputs or anchors rather than
+accumulating chronological diaries). When per-bet size or reference inspection
+is needed without bloating routine `orient`, reading a modern
+`strategy:<id>@<rev>` handle via `retrieve` (`mode="read"` or
+`mode="history_read"`, discoverable via `usage(for_operation="retrieve")`)
+attaches `portfolio_metrics` (`top_level_owner_refs`, `causal_inputs`,
+`selected_bet_count`, `total_bet_owner_refs`, and per-bet `index`,
+`utf8_bytes`, and `owner_refs`). For `role1` (mission scope) and `executive`
+(responsibility plus descendant scope), `participant_orientation` also exposes
+`organization_summary` (null for other roles), separating assignment
+`lifecycle` from holder `execution_state`, surfacing active responsibilities
+with stopped holders alongside both `governed_assignments` and the
+`governed_researchers` subtotal, and compacting active assignments with
+stopped holders into a count while listing active non-stopped assignments.
 
 Historical `pause` and unsolved historical `closeout` revisions remain readable.
 A later explicit owner/operator start may create one undecided Executive Epoch

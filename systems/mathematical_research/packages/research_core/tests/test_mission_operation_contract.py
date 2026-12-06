@@ -2217,8 +2217,20 @@ class MissionOperationContractTests(unittest.TestCase):
             "result": {
                 "record_id": "strategy:mission-wide",
                 "revision": 2,
-                "semantic_summary": "Committed Strategy revision 2 (updated: selected_bets; carried forward: integrated_comparison@1, serious_opportunities@1, reconsideration_conditions@1).",
+                "semantic_summary": "Committed Strategy revision 2 (updated: selected_bets (updated 1); carried forward: integrated_comparison@1, serious_opportunities@1, reconsideration_conditions@1).",
                 "committed_changes": ["selected_bets"],
+                "selected_bets_changes": {
+                    "mode": "selective_edit",
+                    "removed_base_indices": [],
+                    "added_committed_indices": [],
+                    "updated": [
+                        {
+                            "base_index": 0,
+                            "committed_index": 0,
+                            "changed_fields": ["formal_request"],
+                        }
+                    ],
+                },
                 "carried_forward_revisions": {
                     "integrated_comparison": {"revision": 1, "carried_forward": True},
                     "serious_opportunities": {"revision": 1, "carried_forward": True},
