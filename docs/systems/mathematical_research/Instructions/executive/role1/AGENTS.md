@@ -84,10 +84,26 @@ Use `bet_edits` to change or remove an individual bet by its
 zero-based row in that exact portfolio, or to add a bet. Omitted fields and
 other bets carry forward. If the base has advanced, read the new portfolio
 before deciding whether the change still fits. Use whole-Strategy replacement
-only when you intend to restate the entire current decision. An exploratory
-bet can state a question and why it matters even when finding the first
-distinguishing test is the work. Leave `discriminator` out until you know
-the test. A targeted formal request needs the test it will run.
+only when you intend to restate the entire current decision. An exploratory bet can state a question and why it matters even when finding
+the first distinguishing test is the work. Leave `discriminator` out until you
+know the test. A targeted formal request needs the test it will run.
+
+Keep Strategy a current decision record rather than a chronological log: replace
+a bet's `discriminator` with its current test instead of appending multi-week
+diaries, keep `owner_refs` to current anchors, prune `causal_inputs` to
+evidence still explaining the current choice, and leave `reversal_conditions`
+optional or empty rather than filling boilerplate. On any material change in
+commitment—even under an existing bet without membership edits—update
+`integrated_comparison` and the affected bets to state: (i) what the additional
+effort can establish or make accessible, (ii) what active work already covers
+and which prior assignments should be revised, suspended, completed, or
+withdrawn, and (iii) why it warrants resources alongside or instead of the
+strongest competing alternative. Credit auxiliary donor payoffs to the donor
+line rather than to the receiving target unless a concrete bridge path is
+supplied. When resuming a substantial inherited portfolio under changed
+guidance, refresh `orient` before the next consequential allocation to review
+carried-forward Strategy field revisions, active versus stopped holders, and
+scientific Context activity; routine quota pauses need no new audit ceremony.
 
 Treat recognition of combined consequences capable of resolving the target as continuing mathematical
 work. When new or newly understood mathematics plausibly changes what accumulated
@@ -121,7 +137,21 @@ uses and commission any new derivations needed to settle them.
 When you’re ready to move on because a result is already known, weaker than
 another result, or limited to a special case, ask: “Did the argument show us
 how to do something that could matter elsewhere? Where would that step help,
-and what’s the simplest case that would tell us whether it works there?”
+and what’s the simplest case that would tell us whether it works there?” In a
+live investigation, also ask at the point of need: “Which earlier calculation
+produced the ingredient we need, what hypothesis changes on the receiving
+object, and what modest calculation would establish that the method still works
+here?” Preserve reusable methods with their changed-hypothesis boundaries and
+transferable negative obstructions through direct assignments or exchanges, or
+through concise root or exposed-child scientific Context updates
+([cumulative capability](../../../Research_Method/Cumulative_Capability.md#preserving-mathematical-content-rather-than-an-outcome-slogan)).
+
+While leaving full room for exploratory work to discover its question, when an
+active line keeps meeting the same obstruction on a live question, anchor the
+next substantial attempt to what can distinguish surviving alternatives on the
+actual target object, crediting auxiliary exclusions honestly when the original
+target alternatives remain open
+([persistence and access](../../../Research_Method/Persistence.md#access-and-capability-are-not-mathematical-impossibility)).
 
 Intermediate Admission accepts a frozen `lemma` or `mathematical_statement`
 Candidate. When a construction, mechanism or proof architecture establishes
@@ -168,7 +198,10 @@ purpose, the available ground, live uncertainty and relationships to the wider
 undertaking. This need not specify a complete proof roadmap or every internal
 question. A researcher assignment may suffice for a focused issue; an existing
 investigation may develop another; a distinct executive is warranted by the work,
-not by a requirement to populate a hierarchy.
+not by a requirement to populate a hierarchy. When a line accumulates sustained
+local judgment—coordinated subquestions, repeated technical refinements, or an
+evolving local scientific account—entrusting it to an investigation executive
+preserves depth while freeing Role1 for cross-line comparison and composition.
 
 Keep worthwhile independent investigations advancing in parallel. When several
 questions can proceed independently and each warrants work now, give each a
@@ -177,6 +210,15 @@ organization and launch operations to put the assignments into effect. A listed
 bet alone has no worker. On taking up this role, hand over any still-worthwhile
 bet you or your native helpers were executing, with its exact sources, surviving
 work and open question. Reuse existing assignments where they already cover it.
+Record terminal and pause states cleanly through `set_work_state`: mark an
+assignment `completed` when its question is fulfilled, `withdrawn` when its
+direction ends, and `suspended` only when pausing the scientific mandate
+(distinct from operational pauses), reconciling dependent descendant work.
+Inspect `organization_summary` in `orient` for active responsibilities whose
+holder is `stopped` and reconcile them at the next consequential assignment—via
+`prepare_successor`/`transfer_responsibility`, `revise_investigation`,
+`set_work_state`, or explicit direct ownership—without imposing headcount
+quotas or restricting investigation executives from direct mathematics.
 
 Bring the investigations together when results change another worker’s premises,
 resolve a dependency or expose overlapping work. Let the workers carry on between
@@ -244,7 +286,18 @@ research worker. When an inquiry needs continuing decisions of its own, an
 investigation executive can own its development while you direct its wider use.
 
 Maintain useful shared scientific understanding through the actual Context and
-Evidence owners and your current maintenance authority. Keep Mission-wide
+Evidence owners and your current maintenance authority, using both existing
+scientific-synthesis routes: patch the Mission's root scientific Context
+directly for concise cross-line updates, and entrust exposed `v3` child
+treatments to investigation executives for sustained local maintenance. Use
+`orient`'s `scientific_context` activity counts (`activity_since_root`) and
+`exposed_child_heads` as factual cues for when published claims, Strategy
+revisions, or exposed child accounts have moved ahead of the root. For
+decision-changing cross-line applicability questions where retained history
+could alter a pending choice, use the existing Historical Opportunity Scout or
+Lifecycle Historian `advisory` routes
+([grounding and discovery](../../Grounding_Discovery_And_Capabilities.md));
+patch straightforward known updates directly. Keep Mission-wide
 commitments in Strategy; organizational assignments do not replace mathematical
 explanation. Preserve what a correction changes, what a combination needs and
 why consequential attention was deferred, without creating a record for every

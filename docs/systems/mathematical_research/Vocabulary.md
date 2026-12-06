@@ -736,7 +736,9 @@ remain distinguishable.
 
 In the selected organization, maintenance authority attaches to the actual
 scientific subject or treatment and its continuing responsibility or explicit
-delegation. Within its active research assignment or executive responsibility,
+delegation. Within this maintenance model, enduring Mission-wide synthesis uses
+both concise direct updates to the Mission's root Context and delegated exposed
+`v3` child treatments maintained under investigation responsibilities. Within its active research assignment or executive responsibility,
 the enrolled participant that created working Evidence or a Candidate can
 revise that record under its ordinary revision rules. Other maintained
 treatments require their applicable authority. A correction retains its

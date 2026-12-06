@@ -7,6 +7,7 @@ the Store inside the committing transaction.
 from __future__ import annotations
 
 import hashlib
+import json
 from typing import Any, Mapping
 
 from .json_support import canonical_json_bytes
@@ -477,11 +478,141 @@ class ParticipantMissionInterfaceMixin:
             mission_id=self._mission_id, operation_id=operation_id, binding=binding,
         )
 
+    def _organization_summary_in_snapshot(self, authority: ParticipantAuthority) -> dict[str, Any] | None:
+        if authority.role not in {"role1", "executive"}:
+            return None
+        is_role1 = authority.role == "role1"
+        responsibilities: dict[str, Mapping[str, Any]] = {}
+        assignments: dict[str, tuple[Mapping[str, Any], str]] = {}
+        participants: dict[str, Mapping[str, Any]] = {}
+        with self._store.snapshot_connection() as connection:
+            rows = connection.execute(
+                "SELECT h.record_kind, h.record_id, r.document_json, r.created_at, r1.created_at "
+                "FROM mission_organization_head h "
+                "JOIN mission_organization_revision r "
+                "  ON r.mission_id = h.mission_id "
+                " AND r.record_kind = h.record_kind "
+                " AND r.record_id = h.record_id "
+                " AND r.revision = h.revision "
+                "LEFT JOIN mission_organization_revision r1 "
+                "  ON r1.mission_id = h.mission_id "
+                " AND r1.record_kind = h.record_kind "
+                " AND r1.record_id = h.record_id "
+                " AND r1.revision = 1 "
+                "WHERE h.mission_id = ? "
+                "  AND h.record_kind IN ('responsibility', 'assignment', 'participant') "
+                "ORDER BY h.record_kind, h.record_id",
+                (self._mission_id,),
+            ).fetchall()
+        for row in rows:
+            kind = str(row[0])
+            record_id = str(row[1])
+            document = json.loads(str(row[2]))
+            if kind == "responsibility":
+                responsibilities[record_id] = document
+            elif kind == "assignment":
+                created_at = str(row[4] if row[4] is not None else row[3])
+                assignments[record_id] = (document, created_at)
+            elif kind == "participant":
+                participants[record_id] = document
+
+        if is_role1:
+            scoped_rids = set(responsibilities)
+        else:
+            children_by_parent: dict[str, list[str]] = {}
+            for rid, doc in responsibilities.items():
+                parent = doc.get("parent_responsibility_id")
+                if isinstance(parent, str) and parent:
+                    children_by_parent.setdefault(parent, []).append(rid)
+            scoped_rids = set()
+            visited: set[str] = set()
+            stack = [authority.responsibility_id]
+            while stack:
+                current_rid = stack.pop()
+                if current_rid in visited:
+                    continue
+                visited.add(current_rid)
+                if current_rid in responsibilities:
+                    scoped_rids.add(current_rid)
+                stack.extend(children_by_parent.get(current_rid, ()))
+
+        def empty_counts() -> dict[str, Any]:
+            return {
+                "active_by_holder_state": {"running": 0, "suspended": 0, "stopped": 0, "other": 0},
+                "suspended": 0,
+                "completed": 0,
+                "withdrawn": 0,
+            }
+
+        def record_assignment(bucket: dict[str, Any], lifecycle: str, holder_exec_state: str | None) -> None:
+            if lifecycle == "active":
+                state_key = holder_exec_state if holder_exec_state in {"running", "suspended", "stopped"} else "other"
+                bucket["active_by_holder_state"][state_key] += 1
+            elif lifecycle in {"suspended", "completed", "withdrawn"}:
+                bucket[lifecycle] += 1
+
+        resp_counts: dict[str, dict[str, Any]] = {rid: empty_counts() for rid in scoped_rids}
+        assignments_by_role: dict[str, dict[str, Any]] = {}
+        active_non_stopped: list[dict[str, Any]] = []
+        active_stopped_count = 0
+
+        for aid, (doc, created_at) in assignments.items():
+            resp_id = str(doc.get("responsibility_id") or "")
+            if not is_role1 and resp_id not in scoped_rids:
+                continue
+            role = str(doc.get("role") or "")
+            lifecycle = str(doc.get("lifecycle") or "")
+            holder_id = str(doc.get("current_holder_participant_id") or "")
+            holder_doc = participants.get(holder_id)
+            raw_exec_state = None if holder_doc is None else holder_doc.get("execution_state")
+            holder_exec_state = None if raw_exec_state is None else str(raw_exec_state)
+            if resp_id in resp_counts:
+                record_assignment(resp_counts[resp_id], lifecycle, holder_exec_state)
+            if role:
+                role_bucket = assignments_by_role.setdefault(role, empty_counts())
+                record_assignment(role_bucket, lifecycle, holder_exec_state)
+            if lifecycle == "active":
+                if holder_exec_state == "stopped":
+                    active_stopped_count += 1
+                else:
+                    active_non_stopped.append({
+                        "assignment_id": aid,
+                        "role": role,
+                        "responsibility_id": resp_id,
+                        "holder_participant_id": holder_id,
+                        "holder_execution_state": holder_exec_state,
+                        "created_at": created_at,
+                    })
+
+        active_non_stopped.sort(key=lambda item: (item["created_at"], item["assignment_id"]))
+        resp_entries: list[dict[str, Any]] = []
+        for rid in sorted(scoped_rids):
+            doc = responsibilities[rid]
+            holder_id = str(doc.get("current_holder_participant_id") or "")
+            holder_doc = participants.get(holder_id)
+            raw_exec_state = None if holder_doc is None else holder_doc.get("execution_state")
+            holder_exec_state = None if raw_exec_state is None else str(raw_exec_state)
+            resp_entries.append({
+                "responsibility_id": rid,
+                "lifecycle": str(doc.get("lifecycle") or ""),
+                "holder_participant_id": holder_id,
+                "holder_execution_state": holder_exec_state,
+                "governed_assignments": resp_counts[rid],
+            })
+        return {
+            "scope": "mission" if is_role1 else "responsibility",
+            "responsibilities": resp_entries,
+            "assignments_by_role": {role: assignments_by_role[role] for role in sorted(assignments_by_role)},
+            "active_non_stopped_assignments": active_non_stopped,
+            "active_stopped_assignment_count": active_stopped_count,
+        }
+
     def participant_orientation(self, *, binding: Mapping[str, Any]) -> Mapping[str, Any]:
         from .executive_orientation import executive_orientation_in_snapshot
         with self._store.direct_recovery_read_scope():
             authority = self._participant_authority_in_snapshot(binding)
             inheritance = deep_thaw(executive_orientation_in_snapshot(self))
+            organization_summary = self._organization_summary_in_snapshot(authority)
             # The old checkpoint remains truthful historical material. It does
             # not appoint this holder or demand a new global terminal cycle.
             return {"schema_version": "mathematical_research.participant_orientation.v1",
@@ -489,6 +620,7 @@ class ParticipantMissionInterfaceMixin:
                     "scientific_inheritance": inheritance,
                     "organization": self._read_organization_records_in_snapshot({"mode": "read", "kind": "responsibility",
                                                            "id": authority.responsibility_id}, binding=binding),
+                    "organization_summary": organization_summary,
                     "continuity": "continuing_responsibility",
                     "historical_checkpoint_is_current_authority": False}
 

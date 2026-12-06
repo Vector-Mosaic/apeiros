@@ -6529,10 +6529,81 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
         # A later writer may advance the head before the response is built.
         # A semantic no-op keeps the observed base; a write/replay names its
         # own committed Strategy revision in the Store outcome.
-        persisted = read_strategy_revision(
-            self._store, mission_id=self._mission_id, strategy_id=str(prepared.record.document["strategy_id"]),
-            revision=outcome.changed_heads[0].revision if outcome.changed_heads else prepared.expected_head_revision,
+        from .executive_orientation import (
+            _STRATEGY_FIELDS,
+            strategy_field_last_changed_revisions,
         )
+
+        strategy_id = str(prepared.record.document["strategy_id"])
+        committed_revision = (
+            outcome.changed_heads[0].revision
+            if outcome.changed_heads
+            else prepared.expected_head_revision
+        )
+        with self._store.direct_recovery_read_scope():
+            persisted = read_strategy_revision(
+                self._store,
+                mission_id=self._mission_id,
+                strategy_id=strategy_id,
+                revision=committed_revision,
+            )
+            field_revs = strategy_field_last_changed_revisions(
+                self._store,
+                strategy_id=strategy_id,
+                up_to_revision=persisted.revision,
+            )
+            if not outcome.changed_heads:
+                committed_changes: list[str] = []
+            elif persisted.revision == 1:
+                committed_changes = [
+                    field
+                    for field in _STRATEGY_FIELDS
+                    if field in persisted.record.document
+                ]
+            else:
+                predecessor = read_strategy_revision(
+                    self._store,
+                    mission_id=self._mission_id,
+                    strategy_id=strategy_id,
+                    revision=persisted.revision - 1,
+                )
+                committed_changes = [
+                    field
+                    for field in _STRATEGY_FIELDS
+                    if canonical_json_bytes(persisted.record.document.get(field))
+                    != canonical_json_bytes(predecessor.record.document.get(field))
+                ]
+        carried_forward_revisions = {
+            field: {"revision": rev, "carried_forward": rev < persisted.revision}
+            for field, rev in field_revs.items()
+        }
+        carried_forward_parts = [
+            f"{field}@{info['revision']}"
+            for field, info in carried_forward_revisions.items()
+            if info["carried_forward"]
+        ]
+        if committed_changes:
+            updated = ", ".join(committed_changes)
+            if carried_forward_parts:
+                cf = ", ".join(carried_forward_parts)
+                semantic_summary = (
+                    f"Committed Strategy revision {persisted.revision} "
+                    f"(updated: {updated}; carried forward: {cf})."
+                )
+            else:
+                semantic_summary = (
+                    f"Committed Strategy revision {persisted.revision} "
+                    f"(updated: {updated})."
+                )
+        else:
+            if carried_forward_parts:
+                cf = ", ".join(carried_forward_parts)
+                semantic_summary = (
+                    f"Strategy revision {persisted.revision} unchanged "
+                    f"(carried forward: {cf})."
+                )
+            else:
+                semantic_summary = f"Strategy revision {persisted.revision} unchanged."
         return _semantic_result(
             RECORD_STRATEGY,
             result={
@@ -6540,9 +6611,9 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
                     "strategy", persisted.record.document["strategy_id"]
                 ),
                 "revision": persisted.revision,
-                "semantic_summary": str(
-                    persisted.record.document["integrated_comparison"]
-                ),
+                "semantic_summary": semantic_summary,
+                "committed_changes": committed_changes,
+                "carried_forward_revisions": carried_forward_revisions,
                 "formal_requests": _formal_request_projection(persisted),
             },
         )

@@ -1090,6 +1090,16 @@ affected use and preserves unrelated scientific material.
 Scientific patches explicitly insert, replace or remove treatments and amend
 exposure/metadata; they do not infer relevance, erase parent questions on a
 scoped correction or turn unrelated Context contents into work prerequisites.
+Enduring scientific synthesis uses both existing maintenance routes: direct
+root Context patches for concise cross-line updates, and exposed `v3` child
+treatments entrusted to investigation executives for sustained local
+maintenance. `orient` exposes factual activity metadata alongside
+`scientific_context`—`root_updated_at`, `activity_since_root` (counting
+new published intermediate claim identities, revised published claims, and
+Strategy revisions created strictly after `root_updated_at`), and
+`exposed_child_heads` (each readable exposed `v3` child treatment's current
+head revision and timestamp)—kept strictly separate from `source_changes` and
+null/empty when the scientific Context is `unbound` or `unavailable`.
 The full selected/affected immutable Context is still read, authenticated,
 validated, hashed and written when required. Exact source validation, CAS
 custody and genuinely whole use retain their real costs; a small patch is not
@@ -1323,6 +1333,26 @@ fresh decision. Without `base_strategy`, the original complete-replacement
 form clears omitted collections. A continuing participant replacing a populated
 portfolio must explicitly supply `selected_bets`, including `[]` to clear it.
 Admitted-result closeout retains its separate exact complete-replacement form.
+
+`record_strategy` returns an honest readback of what actually changed:
+`committed_changes` lists the Strategy fields whose canonical values changed
+relative to the predecessor revision (all present Strategy fields at revision 1,
+and `[]` on a semantic no-op), `carried_forward_revisions` reports the
+last-changed revision and `carried_forward` boolean for
+`integrated_comparison`, `serious_opportunities`, and
+`reconsideration_conditions`, and `semantic_summary` summarizes the committed
+revision, updated fields, and carried-forward anchors without echoing stale
+carried-forward `integrated_comparison` prose. In `orient`, `current_strategy`
+correspondingly exposes `field_revisions` for those three freshness fields and
+`portfolio_counts` (`selected_bets`, `causal_inputs`, `owner_refs`), supporting
+current-state Strategy hygiene (replacing discriminators and pruning obsolete
+inputs or anchors rather than accumulating chronological diaries). For `role1`
+(mission scope) and `executive` (responsibility plus descendant scope),
+`participant_orientation` also exposes `organization_summary` (null for other
+roles), separating assignment `lifecycle` from holder `execution_state`,
+surfacing active responsibilities with stopped holders, and compacting
+active assignments with stopped holders into a count while listing active
+non-stopped assignments.
 
 Historical `pause` and unsolved historical `closeout` revisions remain readable.
 A later explicit owner/operator start may create one undecided Executive Epoch

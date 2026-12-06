@@ -541,6 +541,19 @@ mathematical obstruction. Difficult work is therefore not rejected simply for
 being slow to yield, and actual experience is not rendered irrelevant by the
 observation that discovery can take time.
 
+### Single-instance and diagnostic escalation
+
+On a single concrete instance, failed bounded searches, compatible local lifts,
+or unbridged donor or auxiliary results do not by themselves establish the
+desired global distinction or warrant escalating staffing on that instance.
+Absent a concrete mechanism that can resolve the surviving global alternatives
+or a supplied bridge from an auxiliary result to the receiving target, credit
+auxiliary payoffs to their own line rather than treating them as settling the
+open instance. When an instance is serving primarily to test a method or probe
+a structural feature, switch to a simpler diagnostic instance whenever one
+preserves the feature under test rather than escalating effort on an
+incidentally harder object.
+
 ## Present attention can change without loss of mathematical merit
 
 An investigation's comparative position can change while its own rationale

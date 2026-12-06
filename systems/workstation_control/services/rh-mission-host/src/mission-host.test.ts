@@ -65,6 +65,7 @@ import {
   constructHostContinuity,
   constructMissionGoalRequest,
   missionLaunchContract,
+  requireExecutiveOrientation,
   requireMissionHostSnapshot,
   JsonMissionHostStateStore,
   MissionHost,
@@ -1309,6 +1310,7 @@ function scientificSnapshotForTest(snapshot: JsonObject): JsonObject {
     .scientific_context_id = rootReference.identity
   orientation.scientific_context = {
     state: 'available', binding: { context_id: rootReference.identity }, root_reference: rootReference,
+    root_updated_at: '2026-10-29T00:00:00.000000+00:00',
     purpose: 'Mission-wide scientific understanding independent of current Strategy selection.',
     question: 'Which surviving constructions can address the parent question?',
     known_omissions: ['No complete-target proof has been reconstructed.'],
@@ -1347,6 +1349,17 @@ function scientificSnapshotForTest(snapshot: JsonObject): JsonObject {
       qualification_ref: null,
       read_call: { operation: 'retrieve', input: { mode: 'read',
         purpose: 'Inspect the exact scientific owner and its qualifications.', ids: ['context:endpoint-source@2'] } },
+    }],
+    activity_since_root: {
+      new_published_claim_identities: 0,
+      revised_published_claims: 0,
+      strategy_revisions: 0,
+    },
+    exposed_child_heads: [{
+      context_id: 'deeper-consumer',
+      treatment_id: 'unfinished-consumer',
+      head_revision: 2,
+      updated_at: '2026-10-29T00:00:01.000000+00:00',
     }],
     unavailable: [],
   }
@@ -1693,7 +1706,10 @@ class FakeOwnerBridge implements MissionOwnerBridge {
     const mission = this.missionSummary()
     const strategy = this.strategySummary()
     const currentStrategy: JsonObject = { handle: 'strategy:strategy.current@1', mission_continuation: this.missionContinuation,
-      integrated_comparison: 'Current test Strategy comparison.', formal_requests: [] }
+      integrated_comparison: 'Current test Strategy comparison.',
+      field_revisions: { integrated_comparison: 1, serious_opportunities: 1, reconsideration_conditions: 1 },
+      portfolio_counts: { selected_bets: 0, causal_inputs: 0, owner_refs: 0 },
+      formal_requests: [] }
     for (const field of ['causal_inputs', 'serious_opportunities', 'selected_bets', 'attention_actions', 'context_treatment',
       'creativity_treatment', 'reconsideration_conditions', 'reversal_conditions', 'revival_conditions', 'owner_refs']) {
       currentStrategy[field] = []
@@ -1746,9 +1762,9 @@ class FakeOwnerBridge implements MissionOwnerBridge {
         target: { target: 'riemann_hypothesis', statement: 'Every nontrivial zero of the Riemann zeta function has real part one half.', canonical_status: isRecordForTest(this.admittedResult) ? this.admittedResult.disposition : 'open' },
         mission: { handle: 'mission:mission.example.rh.fixture6@1', lifecycle: mission.lifecycle, effective: mission.effective, autonomous: mission.autonomous, purpose: mission.purpose, scientific_context_id: mission.scientific_context_id },
         current_strategy: currentStrategy,
-        scientific_context: { state: 'unbound', binding: null, root_reference: null, purpose: null,
+        scientific_context: { state: 'unbound', binding: null, root_reference: null, root_updated_at: null, purpose: null,
           question: null, known_omissions: [], restricted_uses: [], restrictions: [], independence_treatment: null,
-          treatments: [], source_changes: [], unavailable: [] },
+          treatments: [], source_changes: [], activity_since_root: null, exposed_child_heads: [], unavailable: [] },
         continuity: { checkpoint: checkpointDocument === null ? null : { checkpoint_id: checkpointDocument.checkpoint_id,
           mission_root_handle: handle(checkpointDocument.mission_root as JsonObject), strategy_root_handle: handle(checkpointDocument.strategy_root as JsonObject),
           predecessor_checkpoint_id: checkpointDocument.predecessor_checkpoint === null ? null : (checkpointDocument.predecessor_checkpoint as JsonObject).checkpoint_id },
@@ -14897,6 +14913,135 @@ test('Mission Host runtime failure is surfaced without exposing a failure body',
       notifications.notifications[0]?.summary ?? '',
       /simulated lost binding response/,
     )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('requireExecutiveOrientation validates strategy freshness, counts, and scientific Context activity fail-closed', async () => {
+  const harness = await createHarness([])
+  try {
+    const unbound = await harness.bridge.hostSnapshot()
+    const unboundOrientation = requireExecutiveOrientation(unbound.executive_orientation)
+    assert.deepEqual(unboundOrientation.current_strategy.field_revisions, {
+      integrated_comparison: 1,
+      serious_opportunities: 1,
+      reconsideration_conditions: 1,
+    })
+    assert.deepEqual(unboundOrientation.current_strategy.portfolio_counts, {
+      selected_bets: 0,
+      causal_inputs: 0,
+      owner_refs: 0,
+    })
+    assert.equal(unboundOrientation.scientific_context.root_updated_at, null)
+    assert.equal(unboundOrientation.scientific_context.activity_since_root, null)
+    assert.deepEqual(unboundOrientation.scientific_context.exposed_child_heads, [])
+
+    const available = scientificSnapshotForTest(await harness.bridge.hostSnapshot())
+    const availableOrientation = requireExecutiveOrientation(available.executive_orientation)
+    assert.equal(availableOrientation.scientific_context.root_updated_at, '2026-10-29T00:00:00.000000+00:00')
+    assert.deepEqual(availableOrientation.scientific_context.activity_since_root, {
+      new_published_claim_identities: 0,
+      revised_published_claims: 0,
+      strategy_revisions: 0,
+    })
+    assert.equal(availableOrientation.scientific_context.exposed_child_heads.length, 1)
+
+    const unavailable = structuredClone(unbound.executive_orientation) as JsonObject
+    ;(unavailable.mission as JsonObject).scientific_context_id = 'missing-root'
+    unavailable.scientific_context = {
+      state: 'unavailable',
+      binding: { context_id: 'missing-root' },
+      root_reference: null,
+      root_updated_at: null,
+      purpose: null,
+      question: null,
+      known_omissions: [],
+      restricted_uses: [],
+      restrictions: [],
+      independence_treatment: null,
+      treatments: [],
+      source_changes: [],
+      activity_since_root: null,
+      exposed_child_heads: [],
+      unavailable: [{ kind: 'context', context_id: 'missing-root', treatment_id: null, reason_code: 'not_found', read_call: null }],
+    }
+    assert.equal(requireExecutiveOrientation(unavailable).scientific_context.state, 'unavailable')
+
+    const rejectCases: Array<readonly [string, JsonObject, (orientation: JsonObject) => void]> = [
+      ['missing field_revisions', available.executive_orientation as JsonObject, (o) => {
+        delete (o.current_strategy as JsonObject).field_revisions
+      }],
+      ['zero field_revisions entry', available.executive_orientation as JsonObject, (o) => {
+        ;((o.current_strategy as JsonObject).field_revisions as JsonObject).integrated_comparison = 0
+      }],
+      ['extra field_revisions key', available.executive_orientation as JsonObject, (o) => {
+        ;((o.current_strategy as JsonObject).field_revisions as JsonObject).extra = 1
+      }],
+      ['missing portfolio_counts', available.executive_orientation as JsonObject, (o) => {
+        delete (o.current_strategy as JsonObject).portfolio_counts
+      }],
+      ['negative portfolio_counts entry', available.executive_orientation as JsonObject, (o) => {
+        ;((o.current_strategy as JsonObject).portfolio_counts as JsonObject).selected_bets = -1
+      }],
+      ['null root_updated_at when available', available.executive_orientation as JsonObject, (o) => {
+        ;(o.scientific_context as JsonObject).root_updated_at = null
+      }],
+      ['blank root_updated_at when available', available.executive_orientation as JsonObject, (o) => {
+        ;(o.scientific_context as JsonObject).root_updated_at = '   '
+      }],
+      ['null activity_since_root when available', available.executive_orientation as JsonObject, (o) => {
+        ;(o.scientific_context as JsonObject).activity_since_root = null
+      }],
+      ['negative activity_since_root count', available.executive_orientation as JsonObject, (o) => {
+        ;((o.scientific_context as JsonObject).activity_since_root as JsonObject).strategy_revisions = -1
+      }],
+      ['extra activity_since_root key', available.executive_orientation as JsonObject, (o) => {
+        ;((o.scientific_context as JsonObject).activity_since_root as JsonObject).extra = 0
+      }],
+      ['zero exposed_child_heads revision', available.executive_orientation as JsonObject, (o) => {
+        ;(((o.scientific_context as JsonObject).exposed_child_heads as JsonObject[])[0]!).head_revision = 0
+      }],
+      ['duplicate exposed_child_heads entry', available.executive_orientation as JsonObject, (o) => {
+        const heads = (o.scientific_context as JsonObject).exposed_child_heads as JsonObject[]
+        heads.push(structuredClone(heads[0]!))
+      }],
+      ['non-null root_updated_at when unbound', unbound.executive_orientation as JsonObject, (o) => {
+        ;(o.scientific_context as JsonObject).root_updated_at = '2026-10-29T00:00:00Z'
+      }],
+      ['non-null activity_since_root when unbound', unbound.executive_orientation as JsonObject, (o) => {
+        ;(o.scientific_context as JsonObject).activity_since_root = {
+          new_published_claim_identities: 0, revised_published_claims: 0, strategy_revisions: 0,
+        }
+      }],
+      ['non-empty exposed_child_heads when unbound', unbound.executive_orientation as JsonObject, (o) => {
+        ;(o.scientific_context as JsonObject).exposed_child_heads = [{
+          context_id: 'child', treatment_id: 't1', head_revision: 1, updated_at: '2026-10-29T00:00:00Z',
+        }]
+      }],
+      ['non-null root_updated_at when unavailable', unavailable, (o) => {
+        ;(o.scientific_context as JsonObject).root_updated_at = '2026-10-29T00:00:00Z'
+      }],
+      ['non-null activity_since_root when unavailable', unavailable, (o) => {
+        ;(o.scientific_context as JsonObject).activity_since_root = {
+          new_published_claim_identities: 0, revised_published_claims: 0, strategy_revisions: 0,
+        }
+      }],
+      ['non-empty exposed_child_heads when unavailable', unavailable, (o) => {
+        ;(o.scientific_context as JsonObject).exposed_child_heads = [{
+          context_id: 'child', treatment_id: 't1', head_revision: 1, updated_at: '2026-10-29T00:00:00Z',
+        }]
+      }],
+    ]
+    for (const [label, base, mutate] of rejectCases) {
+      const malformed = structuredClone(base)
+      mutate(malformed)
+      assert.throws(
+        () => requireExecutiveOrientation(malformed),
+        Error,
+        `expected fail-closed rejection for ${label}`,
+      )
+    }
   } finally {
     await cleanup(harness)
   }

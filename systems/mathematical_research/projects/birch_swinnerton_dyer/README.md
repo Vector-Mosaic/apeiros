@@ -1,7 +1,9 @@
 # Birch and Swinnerton-Dyer research project
 
 Role1 and researchers can use the [participant opening](AGENTS.md) to choose a
-first question, find original sources through Discovery and preserve a result.
+first question, apply the project's
+[arithmetic and analytic discipline](AGENTS.md#arithmetic-and-analytic-discipline),
+find original sources through Discovery and preserve a result.
 
 ## Mission objective
 

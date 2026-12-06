@@ -1727,9 +1727,9 @@ async function exerciseRole1FormalBridge(installedRoot?: string): Promise<void> 
     assert.equal(((initialState.mission as JsonObject).summary as JsonObject).scientific_context_id, null)
     assert.equal((initialOrientation.mission as JsonObject).scientific_context_id, null)
     assert.deepEqual(initialOrientation.scientific_context, {
-      state: 'unbound', binding: null, root_reference: null, purpose: null, question: null,
+      state: 'unbound', binding: null, root_reference: null, root_updated_at: null, purpose: null, question: null,
       known_omissions: [], restricted_uses: [], restrictions: [], independence_treatment: null,
-      treatments: [], source_changes: [], unavailable: [],
+      treatments: [], source_changes: [], activity_since_root: null, exposed_child_heads: [], unavailable: [],
     })
     // This current-release transport fixture establishes a continuing Role1
     // through the actual organization owner. The legacy whole-Store epoch-cut

@@ -1715,10 +1715,22 @@ _SCIENTIFIC_UNAVAILABLE = {"oneOf": [
              "reason_code": _enum("not_found", "wrong_scope", "unsupported_version", "integrity_failure", "access_denied"),
              "read_call": _nullable(_SCIENTIFIC_READ_CALL)}),
 ]}
+_SCIENTIFIC_ACTIVITY_SINCE_ROOT = _closed({
+    "new_published_claim_identities": {"type": "integer", "minimum": 0},
+    "revised_published_claims": {"type": "integer", "minimum": 0},
+    "strategy_revisions": {"type": "integer", "minimum": 0},
+})
+_SCIENTIFIC_EXPOSED_CHILD_HEAD = _closed({
+    "context_id": _TEXT,
+    "treatment_id": _TEXT,
+    "head_revision": {"type": "integer", "minimum": 1},
+    "updated_at": _TEXT,
+})
 _SCIENTIFIC_CONTEXT = _closed({
     "state": _enum("unbound", "available", "partial", "unavailable"),
     "binding": _nullable(_closed({"context_id": _TEXT})),
     "root_reference": _nullable(_EXACT_CONTEXT_REFERENCE),
+    "root_updated_at": _nullable(_TEXT),
     "purpose": _nullable(_TEXT), "question": _nullable(_TEXT),
     "known_omissions": _TEXTS, "restricted_uses": _TEXTS, "restrictions": _TEXTS,
     "independence_treatment": _nullable(_SCIENTIFIC_METADATA["independence_treatment"]),
@@ -1740,7 +1752,19 @@ _SCIENTIFIC_CONTEXT = _closed({
         "qualification_ref": _nullable(_ORIENTATION_CONTENT_REF),
         "read_call": _nullable(_SCIENTIFIC_READ_CALL),
     })),
+    "activity_since_root": _nullable(_SCIENTIFIC_ACTIVITY_SINCE_ROOT),
+    "exposed_child_heads": _array(_SCIENTIFIC_EXPOSED_CHILD_HEAD),
     "unavailable": _array(_SCIENTIFIC_UNAVAILABLE),
+})
+_STRATEGY_FIELD_REVISIONS = _closed({
+    "integrated_comparison": {"type": "integer", "minimum": 1},
+    "serious_opportunities": {"type": "integer", "minimum": 1},
+    "reconsideration_conditions": {"type": "integer", "minimum": 1},
+})
+_STRATEGY_PORTFOLIO_COUNTS = _closed({
+    "selected_bets": {"type": "integer", "minimum": 0},
+    "causal_inputs": {"type": "integer", "minimum": 0},
+    "owner_refs": {"type": "integer", "minimum": 0},
 })
 _EXECUTIVE_ORIENTATION = _closed({
     "schema_version": {"const": "mathematical_research.executive_orientation.v3"},
@@ -1749,7 +1773,13 @@ _EXECUTIVE_ORIENTATION = _closed({
                                 "canonical_status": _enum("open", "proved", "disproved")})
                        for target in TARGETS]},
     "mission": _closed({"handle": _TEXT, "lifecycle": _TEXT, "effective": {"type": "boolean"}, "autonomous": {"type": "boolean"}, "purpose": _PURPOSE_READ, "scientific_context_id": _nullable(_TEXT)}),
-    "current_strategy": _closed({"handle": _TEXT, **{field: {} for field in _STRATEGY_READ_FIELDS}, "formal_requests": _array(_FORMAL_REQUEST)}),
+    "current_strategy": _closed({
+        "handle": _TEXT,
+        **{field: {} for field in _STRATEGY_READ_FIELDS},
+        "field_revisions": _STRATEGY_FIELD_REVISIONS,
+        "portfolio_counts": _STRATEGY_PORTFOLIO_COUNTS,
+        "formal_requests": _array(_FORMAL_REQUEST),
+    }),
     "scientific_context": _SCIENTIFIC_CONTEXT,
     "continuity": _closed({"checkpoint": _nullable(_CHECKPOINT_SUMMARY),
         "mission_relation_to_checkpoint": _enum("no_checkpoint", "same_revision", "advanced_same_identity", "different_lineage"),
@@ -1942,16 +1972,22 @@ def _validate_scientific_orientation_relationships(value: Mapping[str, Any]) -> 
     if root is not None and (binding is None or root["identity"] != binding["context_id"]):
         raise ValueError("scientific Context root differs from the binding")
     if science["state"] == "unbound":
-        if any(science[field] is not None for field in ("binding", "root_reference", "purpose", "question", "independence_treatment")) or any(science[field] for field in ("treatments", "source_changes", "unavailable", "known_omissions", "restricted_uses", "restrictions")):
+        if any(science[field] is not None for field in ("binding", "root_reference", "root_updated_at", "purpose", "question", "independence_treatment", "activity_since_root")) or any(science[field] for field in ("treatments", "source_changes", "exposed_child_heads", "unavailable", "known_omissions", "restricted_uses", "restrictions")):
             raise ValueError("unbound scientific Context contains selected content")
         return
     if binding is None:
         raise ValueError("selected scientific Context has no binding")
     if science["state"] == "unavailable":
-        if science["purpose"] is not None or science["question"] is not None or science["independence_treatment"] is not None or any(science[field] for field in ("treatments", "source_changes", "known_omissions", "restricted_uses", "restrictions")) or not science["unavailable"]:
+        if science["root_updated_at"] is not None or science["purpose"] is not None or science["question"] is not None or science["independence_treatment"] is not None or science["activity_since_root"] is not None or any(science[field] for field in ("treatments", "source_changes", "exposed_child_heads", "known_omissions", "restricted_uses", "restrictions")) or not science["unavailable"]:
             raise ValueError("unavailable scientific root has inconsistent content")
-    elif root is None or science["purpose"] is None or science["question"] is None or science["independence_treatment"] is None or ((science["state"] == "available") != (not science["unavailable"])):
+    elif root is None or science["root_updated_at"] is None or science["purpose"] is None or science["question"] is None or science["independence_treatment"] is None or science["activity_since_root"] is None or ((science["state"] == "available") != (not science["unavailable"])):
         raise ValueError("scientific Context availability differs from its content")
+    seen_exposed_heads: set[tuple[str, str]] = set()
+    for child_head in science["exposed_child_heads"]:
+        pair = (child_head["context_id"], child_head["treatment_id"])
+        if pair in seen_exposed_heads:
+            raise ValueError("exposed child heads repeat an exact exposed treatment")
+        seen_exposed_heads.add(pair)
 
     def pointer(reference: Mapping[str, Any]) -> list[str]:
         text = reference["orientation_path"]
@@ -2086,6 +2122,49 @@ _SCIENTIFIC_PUBLICATION_RESULT = _closed({
     })),
     "exposure_required": _array(_SCIENTIFIC_EXPOSURE),
 })
+_ORGANIZATION_ACTIVE_BY_HOLDER_STATE = _closed({
+    "running": {"type": "integer", "minimum": 0},
+    "suspended": {"type": "integer", "minimum": 0},
+    "stopped": {"type": "integer", "minimum": 0},
+    "other": {"type": "integer", "minimum": 0},
+})
+_ORGANIZATION_ASSIGNMENT_COUNTS = _closed({
+    "active_by_holder_state": _ORGANIZATION_ACTIVE_BY_HOLDER_STATE,
+    "suspended": {"type": "integer", "minimum": 0},
+    "completed": {"type": "integer", "minimum": 0},
+    "withdrawn": {"type": "integer", "minimum": 0},
+})
+_ORGANIZATION_SUMMARY = _closed({
+    "scope": _enum("mission", "responsibility"),
+    "responsibilities": _array(_closed({
+        "responsibility_id": _TEXT,
+        "lifecycle": _TEXT,
+        "holder_participant_id": _TEXT,
+        "holder_execution_state": _nullable(_TEXT),
+        "governed_assignments": _ORGANIZATION_ASSIGNMENT_COUNTS,
+    })),
+    "assignments_by_role": _closed({
+        role: _ORGANIZATION_ASSIGNMENT_COUNTS
+        for role in (
+            "admitter",
+            "admission_reviewer",
+            "advisory",
+            "candidate_a1_reviewer",
+            "closeout",
+            "helper",
+            "researcher",
+        )
+    }, required=()),
+    "active_non_stopped_assignments": _array(_closed({
+        "assignment_id": _TEXT,
+        "role": _TEXT,
+        "responsibility_id": _TEXT,
+        "holder_participant_id": _TEXT,
+        "holder_execution_state": _nullable(_TEXT),
+        "created_at": _TEXT,
+    })),
+    "active_stopped_assignment_count": {"type": "integer", "minimum": 0},
+})
 _PARTICIPANT_ORIENTATION = _closed({
     "schema_version": {"const": "mathematical_research.participant_orientation.v1"},
     "mission_id": _TEXT,
@@ -2096,6 +2175,7 @@ _PARTICIPANT_ORIENTATION = _closed({
         "authorization": {"type": "object"}}),
     "scientific_inheritance": _EXECUTIVE_ORIENTATION,
     "organization": {"type": "object"},
+    "organization_summary": _nullable(_ORGANIZATION_SUMMARY),
     "continuity": {"const": "continuing_responsibility"},
     "historical_checkpoint_is_current_authority": {"const": False},
 })
@@ -2143,11 +2223,25 @@ _FORMAL_REQUEST_RESULT = _closed(
         "context_retrieval_handle": _TEXT,
     }
 )
+_STRATEGY_CARRIED_FORWARD_FIELD = _closed(
+    {
+        "revision": {"type": "integer", "minimum": 1},
+        "carried_forward": {"type": "boolean"},
+    }
+)
 _STRATEGY_WRITE_RESULT = _closed(
     {
         "record_id": _TEXT,
         "revision": {"type": "integer", "minimum": 1},
         "semantic_summary": _TEXT,
+        "committed_changes": _array(_TEXT),
+        "carried_forward_revisions": _closed(
+            {
+                "integrated_comparison": _STRATEGY_CARRIED_FORWARD_FIELD,
+                "serious_opportunities": _STRATEGY_CARRIED_FORWARD_FIELD,
+                "reconsideration_conditions": _STRATEGY_CARRIED_FORWARD_FIELD,
+            }
+        ),
         "formal_requests": _array(_FORMAL_REQUEST_RESULT),
     }
 )

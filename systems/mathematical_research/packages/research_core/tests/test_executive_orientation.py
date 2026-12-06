@@ -199,6 +199,7 @@ class ExecutiveOrientationTests(unittest.TestCase):
             "state": "unbound",
             "binding": None,
             "root_reference": None,
+            "root_updated_at": None,
             "purpose": None,
             "question": None,
             "known_omissions": [],
@@ -207,6 +208,8 @@ class ExecutiveOrientationTests(unittest.TestCase):
             "independence_treatment": None,
             "treatments": [],
             "source_changes": [],
+            "activity_since_root": None,
+            "exposed_child_heads": [],
             "unavailable": [],
         })
         self.assertEqual(self._stored_state(), before)
@@ -1033,7 +1036,7 @@ class ExecutiveOrientationTests(unittest.TestCase):
         actual = {
             key: value
             for key, value in orientation["current_strategy"].items()
-            if key not in {"handle", "formal_requests"}
+            if key not in {"handle", "field_revisions", "portfolio_counts", "formal_requests"}
         }
         self.assertEqual(actual, expected)
         expected_fields = {

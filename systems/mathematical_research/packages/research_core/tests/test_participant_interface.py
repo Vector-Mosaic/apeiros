@@ -36,12 +36,21 @@ class Facade(ParticipantMissionInterfaceMixin):
         self._store = Mock()
         self._read_scope_active = False
         self._store.direct_recovery_read_scope.side_effect = self._read_scope
+        self._store.snapshot_connection.side_effect = self._snapshot_connection
         self._store.read_metadata.return_value = {"root_identity": "root",
             "canonical_authority_digest": "a" * 64, "current_project_commit": 7}
         self._participant_authority = Mock(side_effect=self._standalone_authority)
         self._participant_authority_in_snapshot = Mock(side_effect=self._snapshot_authority)
         self._writer_lease = Mock(return_value="lease")
         self._cas = Mock()
+
+    @contextmanager
+    def _snapshot_connection(self):
+        if not self._read_scope_active:
+            raise AssertionError("snapshot connection needs its caller's held read snapshot")
+        connection = Mock()
+        connection.execute.return_value.fetchall.return_value = []
+        yield connection
 
     @contextmanager
     def _read_scope(self):
@@ -79,6 +88,13 @@ class ParticipantInterfaceTests(unittest.TestCase):
              patch("research_core.mission_organization.authorize_inspection", return_value={"role": "executive"}):
             result = facade.participant_orientation(binding=BINDING)
         self.assertEqual(result["organization"]["records"], [row])
+        self.assertEqual(result["organization_summary"], {
+            "scope": "responsibility",
+            "responsibilities": [],
+            "assignments_by_role": {},
+            "active_non_stopped_assignments": [],
+            "active_stopped_assignment_count": 0,
+        })
         self.assertEqual(result["scientific_inheritance"], {"scientific_position": "retained exact account"})
         self.assertFalse(result["historical_checkpoint_is_current_authority"])
         facade._store.direct_recovery_read_scope.assert_called_once_with()

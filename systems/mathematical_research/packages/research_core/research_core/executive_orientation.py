@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Iterator
+from contextlib import closing
+import json
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -60,6 +62,70 @@ _STRATEGY_FIELDS = (
     "revival_conditions",
     "owner_refs",
 )
+_STRATEGY_FRESHNESS_FIELDS = (
+    "integrated_comparison",
+    "serious_opportunities",
+    "reconsideration_conditions",
+)
+
+
+def _normalize_strategy_freshness_field(field: str, value: Any) -> Any:
+    if field == "integrated_comparison":
+        return value
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return canonical_json_bytes(json.loads(value))
+    return canonical_json_bytes(value)
+
+
+def strategy_field_last_changed_revisions(
+    store: Any, *, strategy_id: str, up_to_revision: int
+) -> dict[str, int]:
+    """Return the latest revision <= up_to_revision where each freshness field changed."""
+    target_revision = int(up_to_revision)
+    head_values: dict[str, Any] | None = None
+    resolved: dict[str, int] = {}
+    prev_revision: int | None = None
+    earliest_revision: int | None = None
+    with store.snapshot_connection() as connection:
+        with closing(
+            connection.execute(
+                "SELECT revision, "
+                "json_extract(payload_json, '$.integrated_comparison'), "
+                "json_extract(payload_json, '$.serious_opportunities'), "
+                "json_extract(payload_json, '$.reconsideration_conditions') "
+                "FROM strategy_revision "
+                "WHERE object_id = ? AND revision <= ? "
+                "ORDER BY revision DESC",
+                (strategy_id, target_revision),
+            )
+        ) as cursor:
+            for row in cursor:
+                rev = int(row[0])
+                earliest_revision = rev
+                normalized = {
+                    field: _normalize_strategy_freshness_field(field, row[idx + 1])
+                    for idx, field in enumerate(_STRATEGY_FRESHNESS_FIELDS)
+                }
+                if head_values is None:
+                    head_values = normalized
+                    prev_revision = rev
+                    continue
+                for field in _STRATEGY_FRESHNESS_FIELDS:
+                    if field in resolved:
+                        continue
+                    if normalized[field] != head_values[field]:
+                        resolved[field] = int(prev_revision)
+                prev_revision = rev
+                if len(resolved) == len(_STRATEGY_FRESHNESS_FIELDS):
+                    break
+    fallback = max(
+        1, target_revision if earliest_revision is None else earliest_revision
+    )
+    return {
+        field: resolved.get(field, fallback) for field in _STRATEGY_FRESHNESS_FIELDS
+    }
 
 
 def current_strategy_in_snapshot(
@@ -1032,10 +1098,12 @@ def scientific_context_in_snapshot(
     identity = mission_owner["document"].get("scientific_context_id")
     result: dict[str, Any] = {
         "state": "unbound", "binding": None, "root_reference": None,
+        "root_updated_at": None,
         "purpose": None, "question": None, "treatments": [],
         "known_omissions": [], "restricted_uses": [], "restrictions": [],
         "independence_treatment": None,
-        "source_changes": [], "unavailable": [],
+        "source_changes": [], "activity_since_root": None, "exposed_child_heads": [],
+        "unavailable": [],
     }
     if identity is None:
         return result
@@ -1106,6 +1174,8 @@ def scientific_context_in_snapshot(
     result.update(state="available", purpose=root["purpose"], question=root["question"])
     result.update({key: deep_thaw(root[key]) for key in _SCIENTIFIC_CONTEXT_QUALIFICATION_FIELDS})
     selected = [(root_reference, key, value) for key, value in root["treatments"].items()]
+    exposed_readable: list[tuple[str, str, int]] = []
+    seen_exposed: set[tuple[str, str]] = set()
     for exposure in root["exposed_treatments"]:
         child_id, treatment_id = exposure["context_id"], exposure["treatment_id"]
         child_reference, child, failure = context_head(child_id)
@@ -1115,6 +1185,76 @@ def scientific_context_in_snapshot(
             context_unavailable(child_id, treatment_id, "not_found", child_reference)
         else:
             selected.append((child_reference, treatment_id, child["treatments"][treatment_id]))
+            pair = (child_id, treatment_id)
+            if pair not in seen_exposed:
+                seen_exposed.add(pair)
+                exposed_readable.append((child_id, treatment_id, int(child_reference["revision"])))
+
+    strategy_id: str | None = None
+    mission_doc = mission_owner.get("document")
+    strategy_ids = None if not isinstance(mission_doc, Mapping) else mission_doc.get("strategy_ids")
+    if (
+        isinstance(strategy_ids, (list, tuple))
+        and len(strategy_ids) == 1
+        and isinstance(strategy_ids[0], str)
+        and strategy_ids[0].strip()
+    ):
+        strategy_id = strategy_ids[0]
+    with service._store.snapshot_connection() as connection:
+        root_row = connection.execute(
+            "SELECT created_at FROM context_revision WHERE object_id = ? AND revision = ?",
+            (identity, int(root_reference["revision"])),
+        ).fetchone()
+        if root_row is None or not isinstance(root_row[0], str) or not root_row[0].strip():
+            raise WorkspaceIntegrityError("scientific Context root revision lacks created_at")
+        root_updated_at = str(root_row[0])
+        claim_counts = connection.execute(
+            "SELECT "
+            "COALESCE(SUM(CASE WHEN revision = 1 THEN 1 ELSE 0 END), 0), "
+            "COALESCE(SUM(CASE WHEN revision > 1 THEN 1 ELSE 0 END), 0) "
+            "FROM evidence_item_revision "
+            "WHERE evidence_id LIKE 'ip:%' "
+            "AND subtype = 'intermediate_canonical_claim' "
+            "AND created_at > ? "
+            "AND json_extract(subject_json, '$.mission_id') = ?",
+            (root_updated_at, service._mission_id),
+        ).fetchone()
+        new_claim_count = 0 if claim_counts is None else int(claim_counts[0])
+        revised_claim_count = 0 if claim_counts is None else int(claim_counts[1])
+        strategy_rev_count = 0
+        if strategy_id is not None:
+            strat_row = connection.execute(
+                "SELECT COUNT(*) FROM strategy_revision WHERE object_id = ? AND created_at > ?",
+                (strategy_id, root_updated_at),
+            ).fetchone()
+            strategy_rev_count = 0 if strat_row is None else int(strat_row[0])
+        child_created_at_cache: dict[tuple[str, int], str] = {}
+        exposed_child_heads: list[dict[str, Any]] = []
+        for child_id, treatment_id, child_rev in exposed_readable:
+            cache_key = (child_id, child_rev)
+            child_updated_at = child_created_at_cache.get(cache_key)
+            if child_updated_at is None:
+                child_row = connection.execute(
+                    "SELECT created_at FROM context_revision WHERE object_id = ? AND revision = ?",
+                    (child_id, child_rev),
+                ).fetchone()
+                if child_row is None or not isinstance(child_row[0], str) or not child_row[0].strip():
+                    raise WorkspaceIntegrityError("exposed scientific Context child revision lacks created_at")
+                child_updated_at = str(child_row[0])
+                child_created_at_cache[cache_key] = child_updated_at
+            exposed_child_heads.append({
+                "context_id": child_id,
+                "treatment_id": treatment_id,
+                "head_revision": child_rev,
+                "updated_at": child_updated_at,
+            })
+    result["root_updated_at"] = root_updated_at
+    result["activity_since_root"] = {
+        "new_published_claim_identities": new_claim_count,
+        "revised_published_claims": revised_claim_count,
+        "strategy_revisions": strategy_rev_count,
+    }
+    result["exposed_child_heads"] = exposed_child_heads
 
     uses: dict[tuple[Any, ...], dict[str, Any]] = {}
     for context_reference, treatment_id, treatment in selected:
@@ -1290,9 +1430,20 @@ def executive_orientation_in_snapshot(service: Any) -> dict[str, Any]:
     strategy = current_strategy_in_snapshot(service, mission)
     strategy_ref = strategy.to_reference()
     proof = proof_attention_in_snapshot(service, canonical_snapshot=canonical_snapshot)
+    strategy_doc = semantic_owner_document("strategy", strategy.record.document)
     current_strategy = {
         "handle": retrieval_handle(strategy_ref),
-        **semantic_owner_document("strategy", strategy.record.document),
+        **strategy_doc,
+        "field_revisions": strategy_field_last_changed_revisions(
+            service._store,
+            strategy_id=str(strategy.record.document["strategy_id"]),
+            up_to_revision=int(strategy.revision),
+        ),
+        "portfolio_counts": {
+            "selected_bets": len(strategy_doc["selected_bets"]),
+            "causal_inputs": len(strategy_doc["causal_inputs"]),
+            "owner_refs": len(strategy_doc["owner_refs"]),
+        },
         "formal_requests": _formal_requests(strategy),
     }
     counts: dict[str, dict[str, int]] = {}

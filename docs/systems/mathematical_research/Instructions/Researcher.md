@@ -40,6 +40,27 @@ this attempt let us do that the earlier ones couldn’t?** If what you learned
 changes another worker’s options, share it with them or with the executive
 responsible.
 
+At the point of need in a live investigation—through `rh_mission_research_read`
+or by raising the question with your responsible executive—also ask: *Which
+earlier calculation produced the ingredient we need, what hypothesis changes on
+the receiving object, and what modest calculation would establish that the
+method still works here?* Preserve reusable methods with their
+changed-hypothesis boundaries and transferable obstructions rather than
+compressing them into an outcome label
+([cumulative capability](../Research_Method/Cumulative_Capability.md#preserving-mathematical-content-rather-than-an-outcome-slogan)).
+
+While keeping full room for exploratory work to discover its question, when a
+live question keeps hitting the same obstruction, anchor the next substantial
+attempt to what can distinguish surviving alternatives on the actual target
+object, crediting partial or auxiliary exclusions honestly when the original
+target alternatives remain open. Depending on what the mathematics warrants,
+valid responses include directly bounding the named obstruction, adapting an
+independent construction or external-literature ingredient via Discovery,
+proving the consumer needs a weaker estimate, developing a missing
+computational capability, or deferring or closing the line with the exact gain
+preserved
+([persistence and access](../Research_Method/Persistence.md#access-and-capability-are-not-mathematical-impossibility)).
+
 Reason natively. Seek promising alternative constructions and representations when they can improve the result, including before a favored route fails. A serious branch normally benefits from an alternative constructor and a hostile checker as two direct helper leaves. This is a functional default, not a worker quota, fixed choreography, or limit on legitimate exploration: omit redundant help, reuse sufficient work, or enlarge a warranted inquiry within actual delegation and resource boundaries.
 
 Use the continuing-work interface to establish a helper assignment and request its managed launch within your actual authority. The Host supplies complete common and [Helper role](Helper.md) instructions. Supply the actual question, indispensable source, purpose, consumer and applicable containment boundary. Helpers remain bounded leaves with full shared-research read/search access and their own allowed direct contributions; they can retrieve missing sources without asking you to grant or relay access. Supply meaningful starting ground, not a whole archive as a substitute for selecting it. Native unmanaged child creation is not a substitute for a continuing assignment.

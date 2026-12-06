@@ -2110,6 +2110,13 @@ function projectCommit(value: unknown, label: string): number {
   return Number(value)
 }
 
+function positiveInteger(value: unknown, label: string): number {
+  if (!Number.isSafeInteger(value) || Number(value) < 1) {
+    throw new Error(`${label} must be one positive safe integer`)
+  }
+  return Number(value)
+}
+
 function requireOwnerReference(value: unknown, label: string): JsonObject {
   if (
     !isRecord(value) ||
@@ -2286,8 +2293,40 @@ export interface ExecutiveOrientation {
   readonly schema_version: 'mathematical_research.executive_orientation.v3'
   readonly target: Readonly<{ target: string; statement: string; canonical_status: string }>
   readonly mission: Readonly<{ handle: string; lifecycle: string; effective: boolean; autonomous: boolean; purpose: JsonObject; scientific_context_id: string | null }>
-  readonly current_strategy: Readonly<{ handle: string; mission_continuation: string; integrated_comparison: string; formal_requests: readonly JsonObject[] }>
-  readonly scientific_context: JsonObject
+  readonly current_strategy: Readonly<{
+    handle: string
+    mission_continuation: string
+    integrated_comparison: string
+    field_revisions: Readonly<{ integrated_comparison: number; serious_opportunities: number; reconsideration_conditions: number }>
+    portfolio_counts: Readonly<{ selected_bets: number; causal_inputs: number; owner_refs: number }>
+    formal_requests: readonly JsonObject[]
+  }>
+  readonly scientific_context: Readonly<{
+    state: 'unbound' | 'available' | 'partial' | 'unavailable'
+    binding: Readonly<{ context_id: string }> | null
+    root_reference: JsonObject | null
+    root_updated_at: string | null
+    purpose: string | null
+    question: string | null
+    known_omissions: readonly string[]
+    restricted_uses: readonly string[]
+    restrictions: readonly string[]
+    independence_treatment: JsonObject | null
+    treatments: readonly JsonObject[]
+    source_changes: readonly JsonObject[]
+    activity_since_root: null | Readonly<{
+      new_published_claim_identities: number
+      revised_published_claims: number
+      strategy_revisions: number
+    }>
+    exposed_child_heads: ReadonlyArray<Readonly<{
+      context_id: string
+      treatment_id: string
+      head_revision: number
+      updated_at: string
+    }>>
+    unavailable: readonly JsonObject[]
+  }>
   readonly continuity: JsonObject
   readonly proof_attention: Readonly<{ open_candidate_a1: readonly JsonObject[]; admitted_result: JsonObject | null }>
   readonly formal_attention: readonly JsonObject[]
@@ -2426,11 +2465,12 @@ function requireScientificReadCall(value: unknown): void {
 
 /** Check transport identity and fidelity only; the owner selects scientific meaning. */
 function requireScientificContext(orientation: JsonObject, mission: JsonObject): void {
-  const science = closedRecord(orientation.scientific_context, ['state', 'binding', 'root_reference', 'purpose', 'question',
-    'known_omissions', 'restricted_uses', 'restrictions', 'independence_treatment',
-    'treatments', 'source_changes', 'unavailable'], 'Scientific Context')
+  const science = closedRecord(orientation.scientific_context, ['state', 'binding', 'root_reference', 'root_updated_at',
+    'purpose', 'question', 'known_omissions', 'restricted_uses', 'restrictions', 'independence_treatment',
+    'treatments', 'source_changes', 'activity_since_root', 'exposed_child_heads', 'unavailable'], 'Scientific Context')
   if (!['unbound', 'available', 'partial', 'unavailable'].includes(String(science.state)) ||
-    !Array.isArray(science.treatments) || !Array.isArray(science.source_changes) || !Array.isArray(science.unavailable)) {
+    !Array.isArray(science.treatments) || !Array.isArray(science.source_changes) ||
+    !Array.isArray(science.exposed_child_heads) || !Array.isArray(science.unavailable)) {
     throw new Error('Scientific Context state or collections are invalid')
   }
   const binding = science.binding === null ? null : closedRecord(science.binding, ['context_id'], 'Scientific Context binding')
@@ -2439,20 +2479,41 @@ function requireScientificContext(orientation: JsonObject, mission: JsonObject):
   const root = science.root_reference === null ? null : requireOwnerReference(science.root_reference, 'Scientific Context root')
   if (root !== null && (root.kind !== 'context' || root.identity !== binding?.context_id)) throw new Error('Scientific root differs from its binding')
   if (science.state === 'unbound') {
-    if (binding !== null || root !== null || science.purpose !== null || science.question !== null ||
-      science.independence_treatment !== null ||
+    if (binding !== null || root !== null || science.root_updated_at !== null || science.purpose !== null || science.question !== null ||
+      science.independence_treatment !== null || science.activity_since_root !== null ||
       ['known_omissions', 'restricted_uses', 'restrictions'].some((field) => !Array.isArray(science[field]) || science[field].length !== 0) ||
-      science.treatments.length || science.source_changes.length || science.unavailable.length) throw new Error('Unbound scientific Context contains selected material')
+      science.treatments.length || science.source_changes.length || science.exposed_child_heads.length || science.unavailable.length) {
+      throw new Error('Unbound scientific Context contains selected material')
+    }
     return
   }
   if (binding === null) throw new Error('Selected scientific Context has no binding')
   if (science.state === 'unavailable') {
-    if (science.purpose !== null || science.question !== null || science.treatments.length || science.source_changes.length ||
-      science.independence_treatment !== null ||
+    if (science.root_updated_at !== null || science.purpose !== null || science.question !== null ||
+      science.treatments.length || science.source_changes.length || science.activity_since_root !== null ||
+      science.exposed_child_heads.length || science.independence_treatment !== null ||
       ['known_omissions', 'restricted_uses', 'restrictions'].some((field) => !Array.isArray(science[field]) || science[field].length !== 0) ||
       science.unavailable.length === 0) throw new Error('Unavailable scientific root has inconsistent content')
   } else {
     if (root === null) throw new Error('Readable scientific Context has no exact root')
+    requiredText(science.root_updated_at, 'Scientific Context root_updated_at')
+    const activity = closedRecord(science.activity_since_root, [
+      'new_published_claim_identities', 'revised_published_claims', 'strategy_revisions',
+    ], 'Scientific Context activity_since_root')
+    for (const field of ['new_published_claim_identities', 'revised_published_claims', 'strategy_revisions'] as const) {
+      projectCommit(activity[field], `Scientific Context activity_since_root.${field}`)
+    }
+    const exposedChildKeys = new Set<string>()
+    for (const value of science.exposed_child_heads) {
+      const entry = closedRecord(value, ['context_id', 'treatment_id', 'head_revision', 'updated_at'], 'Scientific exposed child head')
+      const contextId = requiredText(entry.context_id, 'Exposed child head context_id')
+      const treatmentId = requiredText(entry.treatment_id, 'Exposed child head treatment_id')
+      positiveInteger(entry.head_revision, 'Exposed child head head_revision')
+      requiredText(entry.updated_at, 'Exposed child head updated_at')
+      const key = stableIdentityJson([contextId, treatmentId])
+      if (exposedChildKeys.has(key)) throw new Error('Scientific exposed child heads repeat an exact exposed treatment')
+      exposedChildKeys.add(key)
+    }
     requireScientificContent(science.purpose, 'context.purpose')
     requireScientificContent(science.question, 'context.question')
     requireContextQualificationMetadata(Object.fromEntries(
@@ -2590,11 +2651,24 @@ export function requireExecutiveOrientation(value: unknown): ExecutiveOrientatio
   if (mission.scientific_context_id !== null) requiredText(mission.scientific_context_id, 'Mission scientific Context binding')
   const strategy = closedRecord(orientation.current_strategy, ['handle', 'mission_continuation', 'integrated_comparison',
     'causal_inputs', 'serious_opportunities', 'selected_bets', 'attention_actions', 'context_treatment', 'creativity_treatment',
-    'reconsideration_conditions', 'reversal_conditions', 'revival_conditions', 'owner_refs', 'formal_requests'], 'Executive Strategy')
+    'reconsideration_conditions', 'reversal_conditions', 'revival_conditions', 'owner_refs',
+    'field_revisions', 'portfolio_counts', 'formal_requests'], 'Executive Strategy')
   for (const field of ['handle', 'mission_continuation', 'integrated_comparison']) requiredText(strategy[field], `Executive Strategy ${field}`)
   for (const field of ['causal_inputs', 'serious_opportunities', 'selected_bets', 'attention_actions', 'context_treatment',
     'creativity_treatment', 'reconsideration_conditions', 'reversal_conditions', 'revival_conditions', 'owner_refs', 'formal_requests']) {
     if (!Array.isArray(strategy[field])) throw new Error('Executive Strategy collection is invalid')
+  }
+  const fieldRevisions = closedRecord(strategy.field_revisions, [
+    'integrated_comparison', 'serious_opportunities', 'reconsideration_conditions',
+  ], 'Executive Strategy field_revisions')
+  for (const field of ['integrated_comparison', 'serious_opportunities', 'reconsideration_conditions'] as const) {
+    positiveInteger(fieldRevisions[field], `Executive Strategy field_revisions.${field}`)
+  }
+  const portfolioCounts = closedRecord(strategy.portfolio_counts, [
+    'selected_bets', 'causal_inputs', 'owner_refs',
+  ], 'Executive Strategy portfolio_counts')
+  for (const field of ['selected_bets', 'causal_inputs', 'owner_refs'] as const) {
+    projectCommit(portfolioCounts[field], `Executive Strategy portfolio_counts.${field}`)
   }
   if (!Array.isArray(orientation.formal_attention)) throw new Error('Executive attention collection is invalid')
   requireScientificContext(orientation, mission)

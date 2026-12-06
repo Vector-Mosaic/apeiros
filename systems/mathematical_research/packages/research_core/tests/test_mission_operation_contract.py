@@ -126,13 +126,24 @@ def _orientation() -> dict[str, object]:
             "serious_opportunities": [], "selected_bets": [], "attention_actions": [],
             "context_treatment": [], "creativity_treatment": [],
             "reconsideration_conditions": [], "reversal_conditions": [],
-            "revival_conditions": [], "owner_refs": [], "formal_requests": [],
+            "revival_conditions": [], "owner_refs": [],
+            "field_revisions": {
+                "integrated_comparison": 1,
+                "serious_opportunities": 1,
+                "reconsideration_conditions": 1,
+            },
+            "portfolio_counts": {
+                "selected_bets": 0,
+                "causal_inputs": 0,
+                "owner_refs": 0,
+            },
+            "formal_requests": [],
         },
         "scientific_context": {
-            "state": "unbound", "binding": None, "root_reference": None,
+            "state": "unbound", "binding": None, "root_reference": None, "root_updated_at": None,
             "known_omissions": [], "restricted_uses": [], "restrictions": [], "independence_treatment": None,
             "purpose": None, "question": None, "treatments": [],
-            "source_changes": [], "unavailable": [],
+            "source_changes": [], "activity_since_root": None, "exposed_child_heads": [], "unavailable": [],
         },
         "continuity": {
             "checkpoint": None, "mission_relation_to_checkpoint": "no_checkpoint",
@@ -166,6 +177,7 @@ def _orientation_with_source_qualification(
     orientation["scientific_context"] = {
         "state": "available", "binding": {"context_id": root["identity"]},
         "root_reference": root,
+        "root_updated_at": "2026-10-29T00:00:00.000000+00:00",
         **{field: deep_thaw(document[field]) for field in (
             "purpose", "question", "known_omissions", "restricted_uses",
             "restrictions", "independence_treatment",
@@ -183,6 +195,12 @@ def _orientation_with_source_qualification(
                 "ids": [f"{kind}:fixture@2"],
             }},
         }],
+        "activity_since_root": {
+            "new_published_claim_identities": 0,
+            "revised_published_claims": 0,
+            "strategy_revisions": 0,
+        },
+        "exposed_child_heads": [],
         "unavailable": [],
     }
     return orientation
@@ -485,6 +503,7 @@ class MissionOperationContractTests(unittest.TestCase):
         orientation["mission"]["scientific_context_id"] = "mission-science"
         orientation["scientific_context"] = {
             "state": "available", "binding": {"context_id": "mission-science"}, "root_reference": root,
+            "root_updated_at": "2026-10-29T00:00:00.000000+00:00",
             "purpose": document["purpose"], "question": document["question"], **root_qualifications,
             "treatments": [{"context_reference": root, "treatment_id": "endpoint-to-consumer", "content": treatment}],
             "source_changes": [{
@@ -505,6 +524,12 @@ class MissionOperationContractTests(unittest.TestCase):
                 "qualification_ref": None,
                 "read_call": {"operation": "retrieve", "input": {"mode": "read", "purpose": "Read the exact changed source.", "ids": ["context:endpoint@2"]}},
             }],
+            "activity_since_root": {
+                "new_published_claim_identities": 0,
+                "revised_published_claims": 0,
+                "strategy_revisions": 0,
+            },
+            "exposed_child_heads": [],
             "unavailable": [],
         }
         self.assertEqual(deep_thaw(validate_executive_orientation(orientation)), orientation)
@@ -2192,7 +2217,13 @@ class MissionOperationContractTests(unittest.TestCase):
             "result": {
                 "record_id": "strategy:mission-wide",
                 "revision": 2,
-                "semantic_summary": "One exact formal request is selected.",
+                "semantic_summary": "Committed Strategy revision 2 (updated: selected_bets; carried forward: integrated_comparison@1, serious_opportunities@1, reconsideration_conditions@1).",
+                "committed_changes": ["selected_bets"],
+                "carried_forward_revisions": {
+                    "integrated_comparison": {"revision": 1, "carried_forward": True},
+                    "serious_opportunities": {"revision": 1, "carried_forward": True},
+                    "reconsideration_conditions": {"revision": 1, "carried_forward": True},
+                },
                 "formal_requests": [
                     {
                         "selected_bet_sha256": "a" * 64,

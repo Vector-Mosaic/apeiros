@@ -52,6 +52,28 @@ useful test is still to be discovered. Preserve the useful part of a conditional
 argument and trace the effect of corrections to the conclusions that used it.
 [Combining conditional results](../../../../docs/systems/mathematical_research/Research_Method/Composition_And_Correction.md#conditional-connections-and-honest-exploratory-reliance)
 
+## Arithmetic and analytic discipline
+
+On a single curve or live rank question, failed bounded point searches,
+compatible local or Selmer lifts, and unbridged auxiliary or donor payoffs do
+not by themselves establish a rank gap or warrant escalating staffing. When
+testing a method or probing a structural feature, prefer a simpler diagnostic
+curve whenever it preserves the feature under test. Before committing a
+substantial further attempt on a live rank question, anchor it either to a
+concrete point-producing construction—explicitly naming changed hypotheses such
+as a missing rational isogeny when adapting an earlier descent or transfer—or
+to a global obstruction covering every surviving rank alternative. Credit
+exclusions at auxiliary parameters honestly at their own scope without treating
+them as settling open rank alternatives on the original target curve.
+
+On analytic and family questions, require estimates targeting the actual Taylor
+or $L$-function coefficients on the same selected curves, across enough of the
+conductor range, with the sign and precision the consumer requires. A weaker
+one-sided bound can suffice when it beats the actual cancellation for the
+intended conclusion; by contrast, opposite-sign continued averages or
+surrogate-sign detours do not force individual nonvanishing on a selected
+curve.
+
 ## Finding and checking sources
 
 Use the supplied `rh_mission_research_read` tool. For the exact BSD target, call
