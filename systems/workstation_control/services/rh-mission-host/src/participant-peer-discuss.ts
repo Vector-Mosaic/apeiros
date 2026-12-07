@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 
 import {
   AcpProcessClient,
@@ -16,6 +17,7 @@ import type { JsonObject, ParticipantBinding } from './mission-bridge.js'
 
 export const PEER_DISCUSS_TOOL_NAME = 'rh_mission_peer_discuss'
 export const PEER_DISCUSS_ORGANIZATION_OPERATION = 'peer_discuss'
+export const PEER_FORMAL_REVIEW_ROLES = new Set(['admission_reviewer', 'admitter', 'candidate_a1_reviewer'])
 
 export type Role1TurnProvenance =
   | 'paired_deliberated'
@@ -24,6 +26,140 @@ export type Role1TurnProvenance =
   | 'skipped_consultation'
 
 export type PairedRole1CollaborationPolicy = Extract<Role1CollaborationPolicy, { mode: 'paired' }>
+export type PeerExchangeVerdict = 'concur' | 'continue' | 'dissent'
+export type PeerAutoSplitTriggerKind = 'mission_resumed' | 'proof_progress' | 'line_transition'
+export type PeerParallelSplitStatus = 'running' | 'ready' | 'attached' | 'superseded' | 'interrupted' | 'failed'
+export type PeerDeliberationResolution = 'agreed' | 'resolved_with_dissent'
+
+export interface Role1WriteGateSubject {
+  readonly tool: string
+  readonly operation: string
+  readonly input?: Record<string, unknown>
+  /** Resolved role of the existing target assignment when operation targets an existing assignment (`revise_assignment`, `set_work_state`). */
+  readonly targetAssignmentRole?: string | null
+}
+
+export interface ParsedPeerExchangeVerdict {
+  readonly verdict: PeerExchangeVerdict
+  readonly dissentStatement: string | null
+}
+
+const MAX_DISSENT_STATEMENT_CHARS = 4000
+const LOCKED_ORGANIZATION_OPERATIONS = new Set([
+  'establish_investigation',
+  'revise_investigation',
+  'prepare_successor',
+  'transfer_responsibility',
+])
+
+/**
+ * Choice 2 Structural Strategic Write Lock classification for paired Role1 mode.
+ * Locks Strategy updates, launching/revising/stopping research lines & investigations,
+ * and succession while leaving read-only operations, rote Context/Candidate/Evidence
+ * writes, maintenance grants, and formal review administration unlocked.
+ */
+export function isRole1StrategicWriteLocked(subject: Role1WriteGateSubject): boolean {
+  if (subject.tool === 'rh_mission') {
+    return subject.operation === 'record_strategy'
+  }
+  if (subject.tool === 'rh_mission_organization') {
+    if (LOCKED_ORGANIZATION_OPERATIONS.has(subject.operation)) {
+      return true
+    }
+    if (subject.operation === 'assign_work') {
+      const role = subject.input?.role
+      return !(typeof role === 'string' && PEER_FORMAL_REVIEW_ROLES.has(role))
+    }
+    if (subject.operation === 'revise_assignment') {
+      return !(typeof subject.targetAssignmentRole === 'string' && PEER_FORMAL_REVIEW_ROLES.has(subject.targetAssignmentRole))
+    }
+    if (subject.operation === 'set_work_state') {
+      return !(
+        subject.input?.target_kind === 'assignment' &&
+        subject.input?.state === 'completed' &&
+        typeof subject.targetAssignmentRole === 'string' &&
+        PEER_FORMAL_REVIEW_ROLES.has(subject.targetAssignmentRole)
+      )
+    }
+    return false
+  }
+  return false
+}
+
+function capDissentStatement(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed.length <= MAX_DISSENT_STATEMENT_CHARS) return trimmed
+  return trimmed.slice(0, MAX_DISSENT_STATEMENT_CHARS)
+}
+
+/**
+ * Parse the peer's self-emitted exchange verdict footer (`PEER_VERDICT: CONCUR|CONTINUE|DISSENT`
+ * and optional `PEER_DISSENT_STATEMENT: ...`). Uses the LAST matching verdict line and
+ * fails safe to `'continue'` whenever omitted or unrecognized.
+ */
+export function parsePeerExchangeVerdict(text: string): ParsedPeerExchangeVerdict {
+  const lines = text.split(/\r?\n/)
+  const verdictLineRe =
+    /^\s*(?:[-*+]\s+|>\s+|#{1,6}\s+)?[*_`]*PEER_VERDICT[*_`]*\s*:\s*[*_`]*(CONCUR|CONTINUE|DISSENT)[*_`]*(?:\b.*)?$/i
+  const dissentLineRe =
+    /^\s*(?:[-*+]\s+|>\s+|#{1,6}\s+)?[*_`]*PEER_DISSENT_STATEMENT[*_`]*\s*:\s*[*_`]*\s*(.*)$/i
+  const inlineDissentRe = /[*_`]*PEER_DISSENT_STATEMENT[*_`]*\s*:\s*[*_`]*\s*(.*)$/i
+
+  let lastVerdict: PeerExchangeVerdict | null = null
+  let lastVerdictIndex = -1
+  for (let i = 0; i < lines.length; i += 1) {
+    const match = verdictLineRe.exec(lines[i]!)
+    if (match) {
+      lastVerdict = match[1]!.toLowerCase() as PeerExchangeVerdict
+      lastVerdictIndex = i
+    }
+  }
+
+  if (lastVerdict === null) {
+    return { verdict: 'continue', dissentStatement: null }
+  }
+  if (lastVerdict !== 'dissent') {
+    return { verdict: lastVerdict, dissentStatement: null }
+  }
+
+  // Extract PEER_DISSENT_STATEMENT (inline on the verdict line, after the verdict line, or right before it).
+  const inlineMatch = inlineDissentRe.exec(lines[lastVerdictIndex]!)
+  if (inlineMatch) {
+    const rest = [inlineMatch[1]!.replace(/^[*_`]+|[*_`]+$/g, '').trim(), ...lines.slice(lastVerdictIndex + 1)]
+      .join('\n')
+      .trim()
+    if (rest.length > 0) {
+      return { verdict: 'dissent', dissentStatement: capDissentStatement(rest) }
+    }
+  }
+
+  for (let i = lastVerdictIndex + 1; i < lines.length; i += 1) {
+    const stmtMatch = dissentLineRe.exec(lines[i]!)
+    if (stmtMatch) {
+      const firstPart = stmtMatch[1]!.trim()
+      const trailing = lines.slice(i + 1)
+      const combined = [firstPart, ...trailing].filter((s, idx) => idx > 0 || s.length > 0).join('\n').trim()
+      if (combined.length > 0) {
+        return { verdict: 'dissent', dissentStatement: capDissentStatement(combined) }
+      }
+    }
+  }
+
+  for (let i = lastVerdictIndex - 1; i >= 0; i -= 1) {
+    const stmtMatch = dissentLineRe.exec(lines[i]!)
+    if (stmtMatch) {
+      const firstPart = stmtMatch[1]!.trim()
+      const middle = lines.slice(i + 1, lastVerdictIndex)
+      const combined = [firstPart, ...middle].filter((s, idx) => idx > 0 || s.length > 0).join('\n').trim()
+      if (combined.length > 0) {
+        return { verdict: 'dissent', dissentStatement: capDissentStatement(combined) }
+      }
+    }
+  }
+
+  const fallback = capDissentStatement(text)
+  return { verdict: 'dissent', dissentStatement: fallback.length > 0 ? fallback : null }
+}
 
 const PEER_DELIBERATIONS_FILENAME = 'role1-peer-deliberations.json'
 const MAX_PROVENANCE_LOG_ENTRIES = 500
@@ -55,7 +191,7 @@ export const PEER_DISCUSS_TOOL_SPEC: DynamicToolSpec = {
   type: 'function',
   name: PEER_DISCUSS_TOOL_NAME,
   description:
-    'Consult the configured read-only Role1 strategic peer through an independent-first deliberation protocol (usage, begin, exchange, close). On begin, Role1 submits both question and its own independent draft; the Host withholds Role1 draft from the peer until the first exchange so the peer reasons independently from the Mission Store first. Role1 retains sole write authority.',
+    'Host-enforced Split -> Merge deliberation with the read-only Role1 strategic peer (usage, begin, exchange, close). In paired mode, strategic writes (record_strategy, investigation/research-line lifecycle and assignments, succession) are locked by the Host until a deliberation closes after independent split (attaching any 1A parallel split or running on-demand) and exchange convergence (peer CONCUR or max_rounds recorded dissent). Role1 retains sole write authority.',
   inputSchema: {
     type: 'object',
     additionalProperties: false,
@@ -105,7 +241,7 @@ export const PEER_DISCUSS_TOOL_SPEC: DynamicToolSpec = {
       unresolved_disagreements: {
         type: 'array',
         items: { type: 'string', minLength: 1 },
-        description: 'Optional on close: concrete unresolved mathematical or strategic disagreements.',
+        description: 'Optional on close (required when closing with dissent at max_rounds): concrete unresolved mathematical or strategic disagreements.',
       },
     },
   },
@@ -126,11 +262,11 @@ export const PEER_DISCUSS_ORGANIZATION_GUIDE: JsonObject = {
       expected_revision: 1,
       message: '<required on exchange>',
       summary: '<required on close>',
-      unresolved_disagreements: ['<optional on close>'],
+      unresolved_disagreements: ['<required on close at max_rounds if peer did not concur>'],
     },
   },
   meaning:
-    'Consult the read-only Role1 strategic peer when paired collaboration is enabled. Resumed Role1 threads whose original dynamic tool list predates paired mode may invoke this exact organization operation identically to rh_mission_peer_discuss. Peer agreement is never mathematical proof; Role1 remains sole writer.',
+    'Host-enforced Split -> Merge strategic peer deliberation when paired collaboration is enabled. Resumed Role1 threads whose original dynamic tool list predates paired mode may invoke this exact organization operation identically to rh_mission_peer_discuss. Strategic writes unlock for the commit window once close succeeds after peer concurrence or max_rounds dissent. Peer agreement is never mathematical proof; Role1 remains sole writer.',
 }
 
 export interface Role1PeerSessionRequest {
@@ -164,6 +300,48 @@ export interface Role1PeerExecutionContext {
   readonly onPauseRole1Required?: (reason: string, detail: JsonObject) => Promise<void>
 }
 
+export interface StartParallelSplitRequest {
+  readonly holderGeneration: string
+  readonly caller: ParticipantBinding
+  readonly policy: PairedRole1CollaborationPolicy
+  readonly storeCut: JsonObject
+  readonly cutFingerprint: string
+  readonly triggerKind: PeerAutoSplitTriggerKind
+  readonly triggerSummary: string
+}
+
+export interface StartParallelSplitResult {
+  readonly status: 'started' | 'already_active' | 'already_completed' | 'disabled'
+  readonly splitId?: string
+  readonly cutFingerprint?: string
+}
+
+export interface Role1StrategicWriteCheckInput {
+  readonly holderGeneration: string
+  readonly turnId: string
+  readonly tool: string
+  readonly operation: string
+  readonly inputArgs?: Record<string, unknown>
+  readonly targetAssignmentRole?: string | null
+  readonly policy: Role1CollaborationPolicy
+  readonly currentStrategyRef?: JsonObject | null
+}
+
+export type Role1StrategicWriteDecision =
+  | {
+      readonly allowed: true
+      readonly reason: 'solo_mode' | 'unlocked_rote_operation' | 'closed_deliberation' | 'peer_unavailable_degraded'
+      readonly runId?: string
+      readonly resolution?: PeerDeliberationResolution
+      readonly errorCode?: string | null
+    }
+  | {
+      readonly allowed: false
+      readonly code: 'peer_deliberation_required'
+      readonly activeSplit: JsonObject | null
+      readonly openRun: JsonObject | null
+    }
+
 export interface Role1ConsequentialWriteInput {
   readonly executionId: string
   readonly holderGeneration: string
@@ -172,6 +350,9 @@ export interface Role1ConsequentialWriteInput {
   readonly operation: string
   readonly operationId: string
   readonly policy: Role1CollaborationPolicy
+  readonly authorizedRunId?: string | null
+  readonly inputArgs?: Record<string, unknown>
+  readonly targetAssignmentRole?: string | null
 }
 
 export interface Role1ProvenanceRecord {
@@ -195,7 +376,31 @@ export interface PersistedPeerDeliberationRound {
   readonly role1Message?: string
   readonly revealedDraft: boolean
   readonly peerResponse: string
+  readonly peerVerdict?: PeerExchangeVerdict | null
+  readonly peerDissentStatement?: string | null
   readonly createdAt: string
+}
+
+export interface PersistedPeerParallelSplit {
+  readonly splitId: string
+  readonly holderGeneration: string
+  readonly cutFingerprint: string
+  readonly triggerKind: PeerAutoSplitTriggerKind
+  readonly triggerSummary: string
+  readonly storeCut: JsonObject
+  readonly peerProvider: string
+  readonly peerRuntime: string
+  readonly peerModel: string
+  readonly peerReasoningEffort: string
+  peerSessionId: string | null
+  status: PeerParallelSplitStatus
+  peerIndependentDraft?: string
+  attachedRunId?: string | null
+  errorCode?: string | null
+  errorReason?: string | null
+  readonly createdAt: string
+  updatedAt: string
+  completedAt?: string | null
 }
 
 export interface PersistedPeerDeliberationRun {
@@ -216,6 +421,14 @@ export interface PersistedPeerDeliberationRun {
   revision: number
   status: 'open' | 'closed'
   readonly rounds: PersistedPeerDeliberationRound[]
+  splitId?: string | null
+  parallelPrefetched?: boolean
+  peerVerdict?: PeerExchangeVerdict | null
+  peerFinalDissent?: string | null
+  resolution?: PeerDeliberationResolution | null
+  openedTurnId?: string | null
+  closedTurnId?: string | null
+  committedOperations?: string[]
   summary?: string
   unresolvedDisagreements?: readonly string[]
   readonly createdAt: string
@@ -236,7 +449,9 @@ interface PersistedTurnMarker {
   readonly holderGeneration: string
   readonly turnId: string
   readonly status: 'deliberated' | 'peer_unavailable'
+  readonly closed?: boolean
   readonly runId?: string
+  readonly resolution?: PeerDeliberationResolution | null
   readonly errorCode?: string
   readonly updatedAt: string
 }
@@ -248,14 +463,25 @@ interface PersistedPeerDeliberationState {
   readonly runs: Record<string, PersistedPeerDeliberationRun>
   readonly turnMarkers: Record<string, PersistedTurnMarker>
   readonly provenanceLog: Role1ProvenanceRecord[]
+  readonly pendingSplits: Record<string, PersistedPeerParallelSplit>
+  readonly lastAutoSplitCutByHolder: Record<string, string>
 }
 
 export interface Role1PeerDeliberationOwner {
   execute(rawArgs: unknown, context: Role1PeerExecutionContext): Promise<JsonObject>
+  startParallelSplit(req: StartParallelSplitRequest): Promise<StartParallelSplitResult>
+  authorizeStrategicWrite(input: Role1StrategicWriteCheckInput): Role1StrategicWriteDecision
+  describeCollaborationStatus(
+    holderGeneration: string,
+    turnId: string,
+    policy: Role1CollaborationPolicy,
+    currentStrategyRef?: JsonObject | null,
+  ): JsonObject
   recordConsequentialWrite(input: Role1ConsequentialWriteInput): Promise<Role1ProvenanceRecord>
   requestPause?: (reason: string, detail: JsonObject) => Promise<void>
   readProvenanceLog(): readonly Role1ProvenanceRecord[]
   readRun(runId: string): PersistedPeerDeliberationRun | null
+  readSplit?(splitId: string): PersistedPeerParallelSplit | null
   pause(): Promise<void>
   close(): Promise<void>
 }
@@ -454,8 +680,12 @@ const PEER_ROLE_RULE_CONTENT = [
   '- You have read-only access to the Mission Store (`rh_mission` usage/orient/retrieve, `rh_mission_research_read`, `rh_mission_page`, `rh_mission_research_read_page`, `rh_mission_inspect`, `rh_mission_organization` usage/read/list).',
   '- You have NO shell execution, NO file-editing capability, NO subagents, and NO Mission Store or organization write authority. Never claim to have committed a Strategy, Evidence, Candidate, or assignment.',
   '- Enforce the Mission proof standard rigorously: distinguish definitions, hypotheses, verified derivations, open gaps, and conjectures. Never fabricate calculations, citations, or proofs.',
-  '- On an initial independent question, reason directly from the Mission Store and mathematical grounds before seeing Role1\'s draft.',
+  '- On an initial independent split or question, reason directly from the Mission Store and mathematical grounds before seeing Role1\'s draft.',
   '- On follow-up exchanges, examine Role1\'s draft and critique critically: expose hidden assumptions, missing bridges, or stronger alternatives rather than deferring automatically.',
+  '- Conclude EVERY exchange response with an explicit verdict footer line:',
+  '  - `PEER_VERDICT: CONCUR` when you genuinely agree with Role1\'s concrete strategic plan after reviewing Role1\'s draft and replies;',
+  '  - `PEER_VERDICT: CONTINUE` when material mathematical or strategic issues remain open and another exchange round is warranted; or',
+  '  - `PEER_VERDICT: DISSENT` followed by `PEER_DISSENT_STATEMENT: <concise verbatim statement of unresolved objections>` when you stand by concrete unresolved objections.',
   '',
 ].join('\n')
 
@@ -637,6 +867,24 @@ export class AcpRole1PeerBackend implements Role1PeerBackend {
   }
 }
 
+function buildParallelSplitPrompt(
+  triggerKind: PeerAutoSplitTriggerKind,
+  triggerSummary: string,
+  storeCut: JsonObject,
+): string {
+  return [
+    'Host-initiated parallel independent strategic split (1A auto-split) for Role1 deliberation.',
+    'Role1 is formulating its own independent draft in parallel and has NOT shown it to you yet.',
+    'Do not speculate about Role1\'s draft; examine the Mission Store with your read-only tools as needed and formulate your own independent strategic and mathematical assessment, key obstructions/risks, and concrete recommendations.',
+    '',
+    `Trigger Kind: ${triggerKind}`,
+    `Trigger Summary: ${triggerSummary}`,
+    '',
+    'Current Mission Store Cut:',
+    JSON.stringify(storeCut),
+  ].join('\n')
+}
+
 function buildIndependentBeginPrompt(
   question: string,
   storeCut: JsonObject,
@@ -663,18 +911,118 @@ function buildExchangePrompt(
   message: string,
   revealDraftNow: boolean,
 ): string {
+  const nextRound = run.rounds.length + 1
+  const isFinalRound = nextRound >= run.maxRounds
   const parts: string[] = [
-    `Continuing Role1 peer deliberation run ${run.runId} (round ${run.rounds.length + 1} of ${run.maxRounds}).`,
+    `Continuing Role1 peer deliberation run ${run.runId} (round ${nextRound} of ${run.maxRounds}${isFinalRound ? ' — FINAL ROUND' : ''}).`,
   ]
   if (revealDraftNow) {
+    if (run.parallelPrefetched) {
+      parts.push('', 'Role1 Deliberation Question:', run.question)
+      if (run.storeRefs.length > 0) {
+        parts.push('', 'Referenced Store Handles:', JSON.stringify(run.storeRefs))
+      }
+    }
     parts.push(
       '',
       'Role1\'s Previously Withheld Independent Draft (now revealed after your independent assessment):',
       run.initialDraft,
     )
   }
-  parts.push('', 'Role1 Exchange Message:', message)
+  parts.push(
+    '',
+    'Role1 Exchange Message:',
+    message,
+    '',
+    'Required Verdict Footer (conclude your reply with one explicit footer):',
+    '- `PEER_VERDICT: CONCUR` — when you genuinely agree with Role1\'s concrete strategic plan after reviewing Role1\'s draft and replies.',
+    ...(isFinalRound
+      ? [
+          '- `PEER_VERDICT: DISSENT` followed by `PEER_DISSENT_STATEMENT: <concise verbatim statement of unresolved objections>` — if material objections remain unresolved on this final round.',
+        ]
+      : [
+          '- `PEER_VERDICT: CONTINUE` — when material issues remain open and another exchange round is warranted.',
+          '- `PEER_VERDICT: DISSENT` followed by `PEER_DISSENT_STATEMENT: <concise verbatim statement of unresolved objections>` — when you stand by concrete unresolved objections.',
+        ]),
+  )
   return parts.join('\n')
+}
+
+function makeAbortError(message = 'Peer deliberation operation aborted'): Error {
+  const err = new Error(message)
+  err.name = 'AbortError'
+  return err
+}
+
+async function waitForPromiseOrAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) {
+    throw makeAbortError()
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(makeAbortError())
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(err)
+      },
+    )
+  })
+}
+
+function sameStrategyReference(storeCut: JsonObject, currentStrategyRef?: JsonObject | null): boolean {
+  if (currentStrategyRef === undefined) return false
+  const runRef = isRecord(storeCut.strategy_reference) ? (storeCut.strategy_reference as JsonObject) : null
+  if (runRef === null && currentStrategyRef === null) return true
+  if (runRef === null || currentStrategyRef === null) return false
+  return isDeepStrictEqual(runRef, currentStrategyRef)
+}
+
+function splitMatchesPolicy(
+  split: PersistedPeerParallelSplit,
+  policy: PairedRole1CollaborationPolicy,
+): boolean {
+  return (
+    split.peerProvider === policy.peer_provider &&
+    split.peerRuntime === policy.peer_runtime &&
+    split.peerModel === policy.peer_model &&
+    split.peerReasoningEffort === policy.peer_reasoning_effort
+  )
+}
+
+function summarizeSplit(split: PersistedPeerParallelSplit): JsonObject {
+  return {
+    split_id: split.splitId,
+    status: split.status,
+    trigger_kind: split.triggerKind,
+    trigger_summary: split.triggerSummary,
+    cut_fingerprint: split.cutFingerprint,
+    created_at: split.createdAt,
+    ...(split.completedAt ? { completed_at: split.completedAt } : {}),
+  }
+}
+
+function summarizeOpenRun(run: PersistedPeerDeliberationRun): JsonObject {
+  const canClose =
+    run.draftRevealed && (run.peerVerdict === 'concur' || run.rounds.length >= run.maxRounds)
+  return {
+    run_id: run.runId,
+    revision: run.revision,
+    draft_revealed: run.draftRevealed,
+    peer_verdict: run.peerVerdict ?? null,
+    rounds_completed: run.rounds.length,
+    max_rounds: run.maxRounds,
+    rounds_remaining: Math.max(0, run.maxRounds - run.rounds.length),
+    can_close: canClose,
+    ...(run.splitId ? { split_id: run.splitId } : {}),
+  }
 }
 
 export interface Role1PeerDeliberationControllerOptions {
@@ -684,10 +1032,20 @@ export interface Role1PeerDeliberationControllerOptions {
   readonly requestPause?: (reason: string, detail: JsonObject) => Promise<void>
 }
 
+interface InFlightParallelSplit {
+  readonly splitId: string
+  readonly holderGeneration: string
+  readonly cutFingerprint: string
+  readonly abortController: AbortController
+  readonly promise: Promise<void>
+}
+
 /**
- * Durable controller for toggleable Phase 2 Role1 paired peer deliberation.
+ * Durable controller for Option 2 Host-driven Parallel Split -> Merge -> Commit
+ * paired Role1 strategic peer deliberation.
  * Owns `<runtimeDir>/role1-peer-deliberations.json`, enforces independent-first draft
- * withholding, holder-generation isolation, revision & round bounds, `on_peer_unavailable`
+ * withholding, 1A parallel auto-splits, symmetric exchange convergence / verbatim dissent,
+ * Choice 2 structural strategic write locking, holder-generation isolation, `on_peer_unavailable`
  * policy, and Role1 consequential-write turn provenance.
  */
 export class Role1PeerDeliberationController implements Role1PeerDeliberationOwner {
@@ -698,6 +1056,8 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
   private state: PersistedPeerDeliberationState
   private loaded = false
   private queue: Promise<void> = Promise.resolve()
+  private readonly inFlightSplits = new Map<string, InFlightParallelSplit>()
+  private foregroundPromptActive = false
 
   constructor(options: Role1PeerDeliberationControllerOptions) {
     this.missionId = options.missionId
@@ -711,6 +1071,8 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
       runs: {},
       turnMarkers: {},
       provenanceLog: [],
+      pendingSplits: {},
+      lastAutoSplitCutByHolder: {},
     }
   }
 
@@ -721,6 +1083,22 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
     const raw = JSON.parse(fs.readFileSync(this.statePath, 'utf8')) as unknown
     if (!isRecord(raw) || raw.version !== 1 || raw.missionId !== this.missionId) {
       throw new Error(`Invalid Role1 peer deliberations state at ${this.statePath}`)
+    }
+    const pendingSplits = isRecord(raw.pendingSplits)
+      ? (raw.pendingSplits as Record<string, PersistedPeerParallelSplit>)
+      : {}
+    const lastAutoSplitCutByHolder = isRecord(raw.lastAutoSplitCutByHolder)
+      ? (raw.lastAutoSplitCutByHolder as Record<string, string>)
+      : {}
+    // Any split recorded as `running` in a cold-reloaded file has no live in-process prompt.
+    let recoveredInterrupted = false
+    const now = new Date().toISOString()
+    for (const split of Object.values(pendingSplits)) {
+      if (split && split.status === 'running') {
+        split.status = 'interrupted'
+        split.updatedAt = now
+        recoveredInterrupted = true
+      }
     }
     this.state = {
       version: 1,
@@ -733,6 +1111,11 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
       provenanceLog: Array.isArray(raw.provenanceLog)
         ? (raw.provenanceLog as Role1ProvenanceRecord[])
         : [],
+      pendingSplits,
+      lastAutoSplitCutByHolder,
+    }
+    if (recoveredInterrupted) {
+      this.persist()
     }
   }
 
@@ -758,6 +1141,313 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
     this.ensureLoaded()
     const run = this.state.runs[runId]
     return run ? structuredClone(run) : null
+  }
+
+  readSplit(splitId: string): PersistedPeerParallelSplit | null {
+    this.ensureLoaded()
+    const split = this.state.pendingSplits[splitId]
+    return split ? structuredClone(split) : null
+  }
+
+  private latestActiveSplitForHolder(
+    holderGeneration: string,
+    policy?: PairedRole1CollaborationPolicy,
+  ): PersistedPeerParallelSplit | null {
+    const candidates = Object.values(this.state.pendingSplits)
+      .filter(
+        (split) =>
+          split.holderGeneration === holderGeneration &&
+          (split.status === 'running' || split.status === 'ready') &&
+          (!policy || splitMatchesPolicy(split, policy)),
+      )
+      .sort((a, b) => (b.createdAt > a.createdAt ? 1 : b.createdAt < a.createdAt ? -1 : 0))
+    return candidates[0] ?? null
+  }
+
+  private latestOpenRunForHolder(holderGeneration: string): PersistedPeerDeliberationRun | null {
+    const candidates = Object.values(this.state.runs)
+      .filter((run) => run.holderGeneration === holderGeneration && run.status === 'open')
+      .sort((a, b) => (b.updatedAt > a.updatedAt ? 1 : b.updatedAt < a.updatedAt ? -1 : 0))
+    return candidates[0] ?? null
+  }
+
+  private findAuthorizingClosedRun(
+    holderGeneration: string,
+    turnId: string,
+    currentStrategyRef?: JsonObject | null,
+  ): PersistedPeerDeliberationRun | null {
+    const candidates = Object.values(this.state.runs)
+      .filter((run) => run.holderGeneration === holderGeneration && run.status === 'closed')
+      .sort((a, b) => (b.updatedAt > a.updatedAt ? 1 : b.updatedAt < a.updatedAt ? -1 : 0))
+    for (const run of candidates) {
+      if (run.closedTurnId === turnId) {
+        return run
+      }
+      if ((run.committedOperations?.length ?? 0) === 0 && sameStrategyReference(run.storeCut, currentStrategyRef)) {
+        return run
+      }
+    }
+    return null
+  }
+
+  authorizeStrategicWrite(input: Role1StrategicWriteCheckInput): Role1StrategicWriteDecision {
+    this.ensureLoaded()
+    if (input.policy.mode !== 'paired') {
+      return { allowed: true, reason: 'solo_mode' }
+    }
+    if (
+      !isRole1StrategicWriteLocked({
+        tool: input.tool,
+        operation: input.operation,
+        input: input.inputArgs,
+        targetAssignmentRole: input.targetAssignmentRole,
+      })
+    ) {
+      return { allowed: true, reason: 'unlocked_rote_operation' }
+    }
+    const closedRun = this.findAuthorizingClosedRun(
+      input.holderGeneration,
+      input.turnId,
+      input.currentStrategyRef,
+    )
+    if (closedRun) {
+      return {
+        allowed: true,
+        reason: 'closed_deliberation',
+        runId: closedRun.runId,
+        resolution: closedRun.resolution ?? 'agreed',
+      }
+    }
+    if (input.policy.on_peer_unavailable === 'degrade_to_solo_with_notice') {
+      const marker = this.state.turnMarkers[turnMarkerKey(input.holderGeneration, input.turnId)]
+      if (marker?.status === 'peer_unavailable') {
+        return {
+          allowed: true,
+          reason: 'peer_unavailable_degraded',
+          errorCode: marker.errorCode ?? null,
+        }
+      }
+    }
+    const activeSplit = this.latestActiveSplitForHolder(input.holderGeneration, input.policy)
+    const openRun = this.latestOpenRunForHolder(input.holderGeneration)
+    return {
+      allowed: false,
+      code: 'peer_deliberation_required',
+      activeSplit: activeSplit ? summarizeSplit(activeSplit) : null,
+      openRun: openRun ? summarizeOpenRun(openRun) : null,
+    }
+  }
+
+  describeCollaborationStatus(
+    holderGeneration: string,
+    turnId: string,
+    policy: Role1CollaborationPolicy,
+    currentStrategyRef?: JsonObject | null,
+  ): JsonObject {
+    this.ensureLoaded()
+    if (policy.mode !== 'paired') {
+      return {
+        mode: 'solo',
+        strategic_writes_locked: false,
+        active_split: null,
+        open_run: null,
+        authorized_run_id: null,
+      }
+    }
+    const activeSplit = this.latestActiveSplitForHolder(holderGeneration, policy)
+    const openRun = this.latestOpenRunForHolder(holderGeneration)
+    const closedRun = this.findAuthorizingClosedRun(holderGeneration, turnId, currentStrategyRef)
+    const marker = this.state.turnMarkers[turnMarkerKey(holderGeneration, turnId)]
+    const peerUnavailableDegraded =
+      policy.on_peer_unavailable === 'degrade_to_solo_with_notice' && marker?.status === 'peer_unavailable'
+    const strategicWritesLocked = closedRun === null && !peerUnavailableDegraded
+    return {
+      mode: 'paired',
+      peer_model: policy.peer_model,
+      max_rounds: policy.max_rounds,
+      on_peer_unavailable: policy.on_peer_unavailable,
+      strategic_writes_locked: strategicWritesLocked,
+      active_split: activeSplit ? summarizeSplit(activeSplit) : null,
+      open_run: openRun ? summarizeOpenRun(openRun) : null,
+      authorized_run_id: closedRun?.runId ?? null,
+      ...(closedRun ? { authorized_resolution: closedRun.resolution ?? 'agreed' } : {}),
+      ...(peerUnavailableDegraded ? { peer_unavailable_degraded: true } : {}),
+    }
+  }
+
+  async startParallelSplit(req: StartParallelSplitRequest): Promise<StartParallelSplitResult> {
+    this.ensureLoaded()
+    if (!this.backend) {
+      return { status: 'disabled' }
+    }
+
+    // Avoid overlapping ACP prompts on the shared backend while a foreground begin/exchange or another split is running.
+    if (this.foregroundPromptActive) {
+      return { status: 'already_active' }
+    }
+    for (const split of Object.values(this.state.pendingSplits)) {
+      if (split.holderGeneration === req.holderGeneration && split.status === 'running') {
+        return { status: 'already_active', splitId: split.splitId, cutFingerprint: split.cutFingerprint }
+      }
+    }
+    if (this.inFlightSplits.size > 0) {
+      const first = [...this.inFlightSplits.values()][0]!
+      return { status: 'already_active', splitId: first.splitId, cutFingerprint: first.cutFingerprint }
+    }
+
+    // Deduplicate identical cut fingerprints that already completed or attached.
+    for (const split of Object.values(this.state.pendingSplits)) {
+      if (
+        split.holderGeneration === req.holderGeneration &&
+        split.cutFingerprint === req.cutFingerprint &&
+        (split.status === 'ready' || split.status === 'attached')
+      ) {
+        return { status: 'already_completed', splitId: split.splitId, cutFingerprint: split.cutFingerprint }
+      }
+    }
+    if (this.state.lastAutoSplitCutByHolder[req.holderGeneration] === req.cutFingerprint) {
+      return { status: 'already_completed', cutFingerprint: req.cutFingerprint }
+    }
+
+    const now = new Date().toISOString()
+    // Supersede any older unconsumed `ready` splits for the same holder with a different fingerprint.
+    for (const split of Object.values(this.state.pendingSplits)) {
+      if (
+        split.holderGeneration === req.holderGeneration &&
+        split.status === 'ready' &&
+        split.cutFingerprint !== req.cutFingerprint
+      ) {
+        split.status = 'superseded'
+        split.updatedAt = now
+      }
+    }
+
+    const splitId = `peer-split-${randomUUID()}`
+    const split: PersistedPeerParallelSplit = {
+      splitId,
+      holderGeneration: req.holderGeneration,
+      cutFingerprint: req.cutFingerprint,
+      triggerKind: req.triggerKind,
+      triggerSummary: req.triggerSummary,
+      storeCut: structuredClone(req.storeCut),
+      peerProvider: req.policy.peer_provider,
+      peerRuntime: req.policy.peer_runtime,
+      peerModel: req.policy.peer_model,
+      peerReasoningEffort: req.policy.peer_reasoning_effort,
+      peerSessionId: null,
+      status: 'running',
+      createdAt: now,
+      updatedAt: now,
+    }
+    this.state.pendingSplits[splitId] = split
+    this.persist()
+
+    const abortController = new AbortController()
+    const backend = this.backend
+    const priorHolder = this.state.holders[req.holderGeneration]
+    const existingSessionId =
+      priorHolder &&
+      priorHolder.peerProvider === req.policy.peer_provider &&
+      priorHolder.peerRuntime === req.policy.peer_runtime &&
+      priorHolder.peerModel === req.policy.peer_model &&
+      priorHolder.peerReasoningEffort === req.policy.peer_reasoning_effort
+        ? priorHolder.peerSessionId
+        : null
+
+    const backgroundPromise = (async () => {
+      try {
+        const session = await waitForPromiseOrAbort(
+          backend.ensureSession(
+            {
+              missionId: this.missionId,
+              holderGeneration: req.holderGeneration,
+              policy: req.policy,
+              existingSessionId,
+              caller: req.caller,
+            },
+            abortController.signal,
+          ),
+          abortController.signal,
+        )
+        const sessionNow = new Date().toISOString()
+        this.state.holders[req.holderGeneration] = {
+          holderGeneration: req.holderGeneration,
+          peerSessionId: session.sessionId,
+          peerProvider: req.policy.peer_provider,
+          peerRuntime: req.policy.peer_runtime,
+          peerModel: req.policy.peer_model,
+          peerReasoningEffort: req.policy.peer_reasoning_effort,
+          updatedAt: sessionNow,
+        }
+        split.peerSessionId = session.sessionId
+        split.updatedAt = sessionNow
+        this.persist()
+
+        if (abortController.signal.aborted) {
+          split.status = 'interrupted'
+          split.updatedAt = new Date().toISOString()
+          this.persist()
+          return
+        }
+
+        const promptText = buildParallelSplitPrompt(req.triggerKind, req.triggerSummary, req.storeCut)
+        const promptResult = await waitForPromiseOrAbort(
+          backend.prompt(session.sessionId, promptText, abortController.signal),
+          abortController.signal,
+        )
+
+        const doneNow = new Date().toISOString()
+        if (abortController.signal.aborted || split.status !== 'running') {
+          if (split.status === 'running') {
+            split.status = 'interrupted'
+            split.updatedAt = doneNow
+            this.persist()
+          }
+          return
+        }
+
+        split.status = 'ready'
+        split.peerIndependentDraft = promptResult.text
+        split.completedAt = doneNow
+        split.updatedAt = doneNow
+        this.state.lastAutoSplitCutByHolder[req.holderGeneration] = req.cutFingerprint
+        this.persist()
+      } catch (error) {
+        const errNow = new Date().toISOString()
+        if (abortController.signal.aborted || (error instanceof Error && error.name === 'AbortError')) {
+          if (split.status === 'running') {
+            split.status = 'interrupted'
+            split.updatedAt = errNow
+            this.persist()
+          }
+        } else {
+          split.status = 'failed'
+          split.errorCode = isAcpQuotaError(error) ? 'peer_quota_exhausted' : 'peer_backend_error'
+          split.errorReason = error instanceof Error ? error.message : String(error)
+          split.updatedAt = errNow
+          this.state.lastAutoSplitCutByHolder[req.holderGeneration] = req.cutFingerprint
+          this.persist()
+        }
+      } finally {
+        this.inFlightSplits.delete(splitId)
+      }
+    })().catch(() => undefined)
+
+    this.inFlightSplits.set(splitId, {
+      splitId,
+      holderGeneration: req.holderGeneration,
+      cutFingerprint: req.cutFingerprint,
+      abortController,
+      promise: backgroundPromise,
+    })
+
+    return { status: 'started', splitId, cutFingerprint: req.cutFingerprint }
+  }
+
+  private async awaitAnyInFlightSplits(signal?: AbortSignal): Promise<void> {
+    if (this.inFlightSplits.size === 0) return
+    const pending = [...this.inFlightSplits.values()].map((entry) => entry.promise)
+    await waitForPromiseOrAbort(Promise.allSettled(pending).then(() => undefined), signal)
   }
 
   execute(rawArgs: unknown, context: Role1PeerExecutionContext): Promise<JsonObject> {
@@ -813,12 +1503,33 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
         max_rounds: context.policy.max_rounds,
         on_peer_unavailable: context.policy.on_peer_unavailable,
         protocol: {
-          begin: 'Supply question, draft (withheld from peer until first exchange), and optional store_refs.',
-          exchange: 'Supply run_id, expected_revision, and message. First exchange reveals Role1 initial draft.',
-          close: 'Supply run_id, expected_revision, summary, and optional unresolved_disagreements.',
+          begin:
+            'Supply question, draft (withheld from peer until first exchange), and optional store_refs. Automatically attaches any ready/running 1A parallel peer split for this holder without repeating a blind peer pass.',
+          exchange:
+            'Supply run_id, expected_revision, and message. First exchange reveals Role1 initial draft. Peer concludes with PEER_VERDICT: CONCUR, CONTINUE, or DISSENT.',
+          close:
+            'Supply run_id, expected_revision, summary, and (if closing at max_rounds without concurrence) non-empty unresolved_disagreements. Closing unlocks strategic writes for this commit window; writes automatically re-lock on the next turn after commit.',
+        },
+        write_lock_boundary: {
+          locked_until_closed: [
+            'rh_mission:record_strategy',
+            'rh_mission_organization:establish_investigation',
+            'rh_mission_organization:revise_investigation',
+            'rh_mission_organization:assign_work (non-formal-review roles)',
+            'rh_mission_organization:revise_assignment (non-formal-review roles)',
+            'rh_mission_organization:set_work_state (responsibilities, research lines, or non-completed states)',
+            'rh_mission_organization:prepare_successor',
+            'rh_mission_organization:transfer_responsibility',
+          ],
+          unlocked: [
+            'All read-only tools and operations',
+            'Rote rh_mission writes (record_context, record_candidate, interpret_material, etc.)',
+            'Formal review administration (admission_reviewer, admitter, candidate_a1_reviewer assignments, revisions, commissioning, and closing completed review assignments)',
+            'Maintenance grants and revocations',
+          ],
         },
         meaning:
-          'Peer is strictly read-only on the Mission Store. Role1 retains sole write authority. Peer agreement is not mathematical proof.',
+          'Host-enforced Option 2 Split -> Merge -> Commit deliberation. Peer is strictly read-only on the Mission Store. Role1 retains sole write authority. Peer agreement is not mathematical proof.',
       }
     }
 
@@ -900,7 +1611,7 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
       error_code: errorCode,
       reason,
       notice:
-        'Gemini peer is currently unavailable; Role1 may proceed solo with explicit peer_unavailable provenance.',
+        'Gemini peer is currently unavailable; Role1 may proceed solo for this turn with explicit peer_unavailable provenance.',
     }
   }
 
@@ -947,6 +1658,118 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
       return this.handlePeerUnavailable(context, policy, new Error('No Role1 peer backend is configured on this Host'))
     }
 
+    // Check for an unconsumed `running` or `ready` 1A parallel split for this holder & policy.
+    let candidateSplit = this.latestActiveSplitForHolder(context.holderGeneration, policy)
+    if (candidateSplit && candidateSplit.status === 'running') {
+      const inFlight = this.inFlightSplits.get(candidateSplit.splitId)
+      if (inFlight) {
+        try {
+          await waitForPromiseOrAbort(inFlight.promise, context.signal)
+        } catch (error) {
+          return this.handlePeerUnavailable(context, policy, error)
+        }
+      }
+      candidateSplit = this.state.pendingSplits[candidateSplit.splitId] ?? null
+    }
+
+    if (
+      candidateSplit &&
+      candidateSplit.status === 'ready' &&
+      typeof candidateSplit.peerIndependentDraft === 'string'
+    ) {
+      const now = new Date().toISOString()
+      const runId = `peer-run-${randomUUID()}`
+      const peerSessionId =
+        candidateSplit.peerSessionId ?? this.state.holders[context.holderGeneration]?.peerSessionId ?? ''
+
+      candidateSplit.status = 'attached'
+      candidateSplit.attachedRunId = runId
+      candidateSplit.updatedAt = now
+
+      // Supersede any other older `ready` splits for this holder.
+      for (const other of Object.values(this.state.pendingSplits)) {
+        if (
+          other.holderGeneration === context.holderGeneration &&
+          other.splitId !== candidateSplit.splitId &&
+          other.status === 'ready'
+        ) {
+          other.status = 'superseded'
+          other.updatedAt = now
+        }
+      }
+
+      const run: PersistedPeerDeliberationRun = {
+        runId,
+        holderGeneration: context.holderGeneration,
+        peerSessionId,
+        peerProvider: policy.peer_provider,
+        peerRuntime: policy.peer_runtime,
+        peerModel: policy.peer_model,
+        peerReasoningEffort: policy.peer_reasoning_effort,
+        maxRounds: policy.max_rounds,
+        question,
+        initialDraft: draft,
+        storeRefs,
+        storeCut: structuredClone(context.storeCut),
+        draftWithheld: true,
+        draftRevealed: false,
+        revision: 1,
+        status: 'open',
+        splitId: candidateSplit.splitId,
+        parallelPrefetched: true,
+        peerVerdict: null,
+        peerFinalDissent: null,
+        resolution: null,
+        openedTurnId: context.turnId,
+        closedTurnId: null,
+        committedOperations: [],
+        rounds: [
+          {
+            round: 1,
+            kind: 'begin',
+            revealedDraft: false,
+            peerResponse: candidateSplit.peerIndependentDraft,
+            createdAt: now,
+          },
+        ],
+        createdAt: now,
+        updatedAt: now,
+      }
+      this.state.runs[runId] = run
+      this.state.turnMarkers[turnMarkerKey(context.holderGeneration, context.turnId)] = {
+        holderGeneration: context.holderGeneration,
+        turnId: context.turnId,
+        status: 'deliberated',
+        closed: false,
+        runId,
+        updatedAt: now,
+      }
+      this.persist()
+
+      return {
+        status: 'ok',
+        run_id: runId,
+        revision: 1,
+        peer_provider: policy.peer_provider,
+        peer_runtime: policy.peer_runtime,
+        peer_model: policy.peer_model,
+        draft_withheld: true,
+        parallel_split_attached: true,
+        split_id: candidateSplit.splitId,
+        split_trigger_kind: candidateSplit.triggerKind,
+        store_cut: context.storeCut,
+        peer_independent_draft: candidateSplit.peerIndependentDraft,
+        rounds_remaining: Math.max(0, policy.max_rounds - 1),
+      }
+    }
+
+    // Wait for any unrelated in-flight background split before using the shared ACP backend.
+    try {
+      await this.awaitAnyInFlightSplits(context.signal)
+    } catch (error) {
+      return this.handlePeerUnavailable(context, policy, error)
+    }
+
     const priorHolder = this.state.holders[context.holderGeneration]
     const existingSessionId =
       priorHolder &&
@@ -959,6 +1782,7 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
 
     let session: Role1PeerSessionResult
     let promptResult: { text: string; stopReason: string }
+    this.foregroundPromptActive = true
     try {
       session = await this.backend.ensureSession(
         {
@@ -970,11 +1794,23 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
         },
         context.signal,
       )
+      this.state.holders[context.holderGeneration] = {
+        holderGeneration: context.holderGeneration,
+        peerSessionId: session.sessionId,
+        peerProvider: policy.peer_provider,
+        peerRuntime: policy.peer_runtime,
+        peerModel: policy.peer_model,
+        peerReasoningEffort: policy.peer_reasoning_effort,
+        updatedAt: new Date().toISOString(),
+      }
+      this.persist()
       // CRITICAL INDEPENDENT-FIRST INVARIANT: Role1's `draft` is NEVER passed in the begin prompt!
       const neutralPrompt = buildIndependentBeginPrompt(question, context.storeCut, storeRefs)
       promptResult = await this.backend.prompt(session.sessionId, neutralPrompt, context.signal)
     } catch (error) {
       return this.handlePeerUnavailable(context, policy, error)
+    } finally {
+      this.foregroundPromptActive = false
     }
 
     const now = new Date().toISOString()
@@ -1005,6 +1841,14 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
       draftRevealed: false,
       revision: 1,
       status: 'open',
+      splitId: null,
+      parallelPrefetched: false,
+      peerVerdict: null,
+      peerFinalDissent: null,
+      resolution: null,
+      openedTurnId: context.turnId,
+      closedTurnId: null,
+      committedOperations: [],
       rounds: [
         {
           round: 1,
@@ -1022,6 +1866,7 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
       holderGeneration: context.holderGeneration,
       turnId: context.turnId,
       status: 'deliberated',
+      closed: false,
       runId,
       updatedAt: now,
     }
@@ -1035,6 +1880,7 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
       peer_runtime: policy.peer_runtime,
       peer_model: policy.peer_model,
       draft_withheld: true,
+      parallel_split_attached: false,
       store_cut: context.storeCut,
       peer_independent_draft: promptResult.text,
       rounds_remaining: Math.max(0, policy.max_rounds - 1),
@@ -1125,16 +1971,23 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
       )
     }
 
+    try {
+      await this.awaitAnyInFlightSplits(context.signal)
+    } catch (error) {
+      return this.handlePeerUnavailable(context, policy, error, runId)
+    }
+
     const revealDraftNow = !run.draftRevealed
     let session: Role1PeerSessionResult
     let promptResult: { text: string; stopReason: string }
+    this.foregroundPromptActive = true
     try {
       session = await this.backend.ensureSession(
         {
           missionId: this.missionId,
           holderGeneration: context.holderGeneration,
           policy,
-          existingSessionId: run.peerSessionId,
+          existingSessionId: run.peerSessionId || null,
           caller: context.caller,
         },
         context.signal,
@@ -1143,10 +1996,15 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
       promptResult = await this.backend.prompt(session.sessionId, prompt, context.signal)
     } catch (error) {
       return this.handlePeerUnavailable(context, policy, error, runId)
+    } finally {
+      this.foregroundPromptActive = false
     }
 
     const now = new Date().toISOString()
+    const parsedVerdict = parsePeerExchangeVerdict(promptResult.text)
     run.draftRevealed = true
+    run.peerVerdict = parsedVerdict.verdict
+    run.peerFinalDissent = parsedVerdict.verdict === 'dissent' ? parsedVerdict.dissentStatement : null
     run.revision += 1
     run.updatedAt = now
     run.rounds.push({
@@ -1155,6 +2013,8 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
       role1Message: message,
       revealedDraft: revealDraftNow,
       peerResponse: promptResult.text,
+      peerVerdict: parsedVerdict.verdict,
+      ...(parsedVerdict.dissentStatement ? { peerDissentStatement: parsedVerdict.dissentStatement } : {}),
       createdAt: now,
     })
     this.state.holders[context.holderGeneration] = {
@@ -1170,17 +2030,22 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
       holderGeneration: context.holderGeneration,
       turnId: context.turnId,
       status: 'deliberated',
+      closed: false,
       runId,
       updatedAt: now,
     }
     this.persist()
 
+    const canClose = parsedVerdict.verdict === 'concur' || run.rounds.length >= run.maxRounds
     return {
       status: 'ok',
       run_id: run.runId,
       revision: run.revision,
       draft_revealed: true,
       peer_response: promptResult.text,
+      peer_verdict: parsedVerdict.verdict,
+      ...(parsedVerdict.dissentStatement ? { peer_dissent_statement: parsedVerdict.dissentStatement } : {}),
+      can_close: canClose,
       rounds_remaining: Math.max(0, run.maxRounds - run.rounds.length),
     }
   }
@@ -1264,19 +2129,73 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
       }
     }
 
+    // Enforce mandatory exchange (peer must review and critique Role1's revealed draft before close).
+    if (run.rounds.length < 2 || !run.draftRevealed) {
+      return {
+        status: 'error',
+        error: {
+          code: 'peer_exchange_required',
+          message: 'Complete at least one exchange round so the peer reviews and critiques Role1 draft before closing.',
+        },
+      }
+    }
+
+    // Enforce symmetric convergence / no premature shutdown while rounds remain.
+    if (run.peerVerdict !== 'concur' && run.rounds.length < run.maxRounds) {
+      return {
+        status: 'error',
+        error: {
+          code: 'peer_convergence_required',
+          peer_verdict: run.peerVerdict ?? 'continue',
+          rounds_remaining: run.maxRounds - run.rounds.length,
+          message:
+            'Peer has not concurred yet and exchange rounds remain. Address the peer objections in another exchange round before closing.',
+        },
+      }
+    }
+
+    // At max_rounds without concurrence: resolve with recorded verbatim peer dissent (no deadlock veto).
+    let resolution: PeerDeliberationResolution
+    if (run.peerVerdict === 'concur') {
+      resolution = 'agreed'
+      run.peerFinalDissent = null
+    } else {
+      if (!unresolvedDisagreements || unresolvedDisagreements.length === 0) {
+        return {
+          status: 'error',
+          error: {
+            code: 'peer_dissent_acknowledgment_required',
+            message:
+              'Peer did not concur by max_rounds; supply non-empty unresolved_disagreements acknowledging the peer dissent to close with dissent.',
+          },
+        }
+      }
+      resolution = 'resolved_with_dissent'
+      if (!run.peerFinalDissent || !run.peerFinalDissent.trim()) {
+        const latestRound = run.rounds.at(-1)
+        const fallbackDissent = latestRound?.peerDissentStatement || latestRound?.peerResponse || ''
+        run.peerFinalDissent = fallbackDissent.trim().length > 0 ? capDissentStatement(fallbackDissent) : null
+      }
+    }
+
     const now = new Date().toISOString()
     run.status = 'closed'
+    run.resolution = resolution
     run.summary = summary
     if (unresolvedDisagreements !== undefined) {
       run.unresolvedDisagreements = unresolvedDisagreements
     }
+    run.closedTurnId = context.turnId
+    run.committedOperations = []
     run.revision += 1
     run.updatedAt = now
     this.state.turnMarkers[turnMarkerKey(context.holderGeneration, context.turnId)] = {
       holderGeneration: context.holderGeneration,
       turnId: context.turnId,
       status: 'deliberated',
+      closed: true,
       runId,
+      resolution,
       updatedAt: now,
     }
     this.persist()
@@ -1285,6 +2204,9 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
       status: 'closed',
       run_id: run.runId,
       revision: run.revision,
+      resolution,
+      peer_verdict: run.peerVerdict ?? null,
+      ...(run.peerFinalDissent ? { peer_final_dissent: run.peerFinalDissent } : {}),
       provenance: 'paired_deliberated',
     }
   }
@@ -1301,7 +2223,12 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
         provenance = 'solo_selected'
       } else {
         const marker = this.state.turnMarkers[turnMarkerKey(input.holderGeneration, input.turnId)]
-        if (marker?.status === 'deliberated') {
+        const explicitRun =
+          input.authorizedRunId ? this.state.runs[input.authorizedRunId] ?? null : null
+        if (explicitRun && explicitRun.holderGeneration === input.holderGeneration && explicitRun.status === 'closed') {
+          provenance = 'paired_deliberated'
+          runId = explicitRun.runId
+        } else if (marker?.status === 'deliberated') {
           provenance = 'paired_deliberated'
           runId = marker.runId ?? null
         } else if (marker?.status === 'peer_unavailable') {
@@ -1310,6 +2237,33 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
           errorCode = marker.errorCode ?? null
         } else {
           provenance = 'skipped_consultation'
+        }
+
+        // Consume the closed deliberation run's commit window on strategic writes so the next turn re-locks.
+        const strategicWrite =
+          Boolean(input.authorizedRunId) ||
+          isRole1StrategicWriteLocked({
+            tool: input.tool,
+            operation: input.operation,
+            input: input.inputArgs,
+            targetAssignmentRole: input.targetAssignmentRole,
+          })
+        if (strategicWrite && runId) {
+          const closedRun = this.state.runs[runId]
+          if (closedRun && closedRun.status === 'closed') {
+            if (!Array.isArray(closedRun.committedOperations)) {
+              closedRun.committedOperations = []
+            }
+            if (closedRun.committedOperations.length === 0 && closedRun.closedTurnId !== input.turnId) {
+              // Bind paused-before-commit run to the resumed commit turn so subsequent writes in this same turn succeed,
+              // while the next turn after this commit automatically re-locks.
+              closedRun.closedTurnId = input.turnId
+            }
+            if (!closedRun.committedOperations.includes(input.operationId)) {
+              closedRun.committedOperations.push(input.operationId)
+            }
+            closedRun.updatedAt = now
+          }
         }
       }
 
@@ -1337,10 +2291,30 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
   }
 
   async pause(): Promise<void> {
+    this.ensureLoaded()
+    const inFlightEntries = [...this.inFlightSplits.entries()]
+    let stateMutated = false
+    const now = new Date().toISOString()
+    for (const [splitId, entry] of inFlightEntries) {
+      entry.abortController.abort()
+      const split = this.state.pendingSplits[splitId]
+      if (split && split.status === 'running') {
+        split.status = 'interrupted'
+        split.updatedAt = now
+        stateMutated = true
+      }
+    }
+    if (stateMutated) {
+      this.persist()
+    }
     await this.backend?.cancelActive()
+    if (inFlightEntries.length > 0) {
+      await Promise.allSettled(inFlightEntries.map(([, entry]) => entry.promise))
+    }
   }
 
   async close(): Promise<void> {
+    await this.pause()
     await this.backend?.close()
   }
 }

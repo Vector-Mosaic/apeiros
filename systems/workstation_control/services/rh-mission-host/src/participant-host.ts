@@ -25,6 +25,9 @@ import {
   PEER_DISCUSS_ORGANIZATION_OPERATION,
   PEER_DISCUSS_TOOL_NAME,
   PEER_DISCUSS_TOOL_SPEC,
+  PEER_FORMAL_REVIEW_ROLES,
+  isRole1StrategicWriteLocked,
+  type PeerAutoSplitTriggerKind,
   type Role1PeerDeliberationOwner,
 } from './participant-peer-discuss.js'
 import { commissionReviewGuide, commissionReviewOperation, ParticipantReviewCommission } from './participant-review-commission.js'
@@ -624,6 +627,13 @@ export class ParticipantMissionHost {
   private closeoutAssignmentId: string | null = null
   private role1MandateTransition: { original: string; current: string } | null = null
   private currentRole1Collaboration: Role1CollaborationPolicy = { mode: 'solo' }
+  private currentStrategyRef: JsonObject | null = null
+  private readonly lastRole1AutoSplitSignal = new Map<string, {
+    cutFingerprint: string
+    resumeBoundary: string
+    proofProgressKey: string
+    strategicLineTransitions: readonly string[]
+  }>()
   private readonly state: ParticipantStateStore
   private readonly pages: ParticipantResultCustody
   private readonly operations: ParticipantOperationCustody
@@ -994,8 +1004,7 @@ export class ParticipantMissionHost {
     // Retained organization also needs current Core/Host policy agreement before
     // acquiring the semantic writer or opening any participant's native state.
     const snapshot = requireMissionHostSnapshot(await this.bridge.hostSnapshot(), this.config)
-    const initContract = missionLaunchContract(snapshot.current_state as unknown as JsonObject, this.config)
-    this.currentRole1Collaboration = initContract.role1Collaboration ?? { mode: 'solo' }
+    this.updateRole1CollaborationFromSnapshot(snapshot)
     const mission = await this.bridge.readOrganization({ mode: 'mission_execution' })
     if (mission.mission_id !== this.config.missionId) throw new Error('Runtime admission read belongs to another Mission')
     const closeout = mission.admitted_result !== null && mission.admitted_result !== undefined
@@ -1244,7 +1253,7 @@ export class ParticipantMissionHost {
     const instruction = text(assignmentId === null ? target.mandate : target.instructions, 'assigned scientific purpose')
     const snapshot = requireMissionHostSnapshot(await this.bridge.hostSnapshot(), this.config)
     const contract = missionLaunchContract(snapshot.current_state as unknown as JsonObject, this.config)
-    this.currentRole1Collaboration = contract.role1Collaboration ?? { mode: 'solo' }
+    this.updateRole1CollaborationFromSnapshot(snapshot)
     const continuity = {
       schema_version: 'workstation_control.rh_participant_continuity.v1',
       participant_id: participant.record_id, execution_id: executionId, role,
@@ -1559,8 +1568,7 @@ export class ParticipantMissionHost {
         || identity.executionId !== executionId) throw new Error('Runtime policy delivery has no exact held parent custody')
     const snapshot = requireMissionHostSnapshot(await this.bridge.hostSnapshot(), this.config)
     const mission = object(snapshot.current_state.mission, 'current runtime policy Mission')
-    const contract = missionLaunchContract(snapshot.current_state as unknown as JsonObject, this.config)
-    this.currentRole1Collaboration = contract.role1Collaboration ?? { mode: 'solo' }
+    this.updateRole1CollaborationFromSnapshot(snapshot)
     const reference = object(mission.reference, 'current runtime policy reference')
     const assignmentInstructions = this.currentAssignmentInstructions(execution)
     const modelPolicy = this.modelPolicyFor(execution.role)
@@ -1788,7 +1796,7 @@ export class ParticipantMissionHost {
     const assignment = boundAssignment ?? this.currentAssignmentInstructions(execution)
     if (boundAssignment === undefined) this.boundAssignmentInstructions.set(execution.executionId, assignment)
     const current = effectiveParticipantInstructions(execution.request, execution.role, this.config.repoRoot, this.config.projectId)
-    return effectiveParticipantModelRequest({ ...current, allowInternalHelpers: true }, this.config, assignment)
+    return effectiveParticipantModelRequest({ ...current, allowInternalHelpers: true }, this.modelPolicyFor(execution.role), assignment)
   }
 
   private resumeExistingExecution(execution: ParticipantExecutionRecord, boundary: ParticipantNativeExecution): Promise<void> {
@@ -2083,6 +2091,8 @@ export class ParticipantMissionHost {
       && ['usage', 'read', 'list', 'continuation', 'delivery_read', 'code_mode_list', 'code_mode_receipt', 'readOperation'].includes(String(argumentsObject.action))
     let calculationReadReturned = false
     let output: JsonObject
+    let authorizedRunId: string | null = null
+    let gateTargetAssignmentRole: string | null = null
     let launchDirective: DynamicToolCallResult['nativeCalculationLaunch']
     let admittedRequestDigest: string | null = null
     // Creation and revision use the same named-Evidence operation. The private
@@ -2279,9 +2289,16 @@ export class ParticipantMissionHost {
             owner_read: originalOperationRead(originalId),
             meaning: 'The Host rejected this request before preparing or dispatching the organization change.' }
         } else {
-          this.activeDirections.add(originalId)
-          try { output = await this.changeOrganization({ operation_id: originalId, operation, input }, binding, context.signal) }
-          finally { this.activeDirections.delete(originalId) }
+          const gate = await this.checkRole1StrategicWriteGate(execution, call, originalId, 'rh_mission_organization', operation, input, helper)
+          gateTargetAssignmentRole = gate.targetAssignmentRole
+          if (gate.rejection) {
+            output = gate.rejection
+          } else {
+            authorizedRunId = gate.authorizedRunId
+            this.activeDirections.add(originalId)
+            try { output = await this.changeOrganization({ operation_id: originalId, operation, input }, binding, context.signal) }
+            finally { this.activeDirections.delete(originalId) }
+          }
         }
       } else if (call.tool === 'rh_mission') {
         const raw = modelMissionCall(call.arguments)
@@ -2303,7 +2320,35 @@ export class ParticipantMissionHost {
           const material = (raw.operation === 'record_candidate' && !Object.hasOwn(raw.input, 'complete_target_claim'))
             || (raw.operation === 'interpret_material' && !['judgment', 'scientific_continuation', 'answers_closed_finding']
               .some(field => Object.hasOwn(raw.input, field)))
-          output = read ? await action() : await this.requireControl().admit(action, material ? 'scientific_material' : 'ordered')
+          if (raw.operation === 'record_strategy') {
+            const gate = await this.checkRole1StrategicWriteGate(execution, call, originalId, 'rh_mission', 'record_strategy', raw.input, helper)
+            if (gate.rejection) {
+              output = gate.rejection
+            } else {
+              authorizedRunId = gate.authorizedRunId
+              output = await this.requireControl().admit(action, 'ordered')
+            }
+          } else {
+            output = read ? await action() : await this.requireControl().admit(action, material ? 'scientific_material' : 'ordered')
+            if (
+              raw.operation === 'orient' &&
+              !helper &&
+              execution.role === 'role1' &&
+              this.currentRole1Collaboration.mode === 'paired' &&
+              this.toolOwners?.peerDiscuss &&
+              (output.error === null || output.error === undefined)
+            ) {
+              output = {
+                ...output,
+                role1_paired_collaboration: this.toolOwners.peerDiscuss.describeCollaborationStatus(
+                  execution.participantId,
+                  call.turnId,
+                  this.currentRole1Collaboration,
+                  this.currentStrategyRef,
+                ),
+              }
+            }
+          }
         }
       } else {
         output = await this.requireControl().admit(() => {
@@ -2321,6 +2366,8 @@ export class ParticipantMissionHost {
           (call.tool === 'rh_mission' && opName === 'record_strategy') ||
           (call.tool === 'rh_mission_organization' && participantOrganizationWrites.has(opName))
         if (isRole1ConsequentialWrite) {
+          const writeInput = argumentsObject.input !== null && typeof argumentsObject.input === 'object' && !Array.isArray(argumentsObject.input)
+            ? (argumentsObject.input as Record<string, unknown>) : undefined
           await this.toolOwners.peerDiscuss.recordConsequentialWrite({
             executionId,
             holderGeneration: execution.participantId,
@@ -2329,6 +2376,9 @@ export class ParticipantMissionHost {
             operation: opName,
             operationId: originalId,
             policy: this.currentRole1Collaboration,
+            ...(authorizedRunId ? { authorizedRunId } : {}),
+            ...(writeInput ? { inputArgs: writeInput } : {}),
+            ...(gateTargetAssignmentRole ? { targetAssignmentRole: gateTargetAssignmentRole } : {}),
           })
         }
       }
@@ -3033,6 +3083,305 @@ export class ParticipantMissionHost {
     }
   }
 
+  private static readonly TERMINAL_OR_STALLED_LINE_STATES = new Set([
+    'completed',
+    'suspended',
+    'withdrawn',
+    'closed',
+    'stopped',
+    'failed',
+  ])
+
+  private updateRole1CollaborationFromSnapshot(
+    snapshot: ReturnType<typeof requireMissionHostSnapshot>,
+  ): JsonObject {
+    const currentState = snapshot.current_state as unknown as JsonObject
+    const contract = missionLaunchContract(currentState, this.config)
+    this.currentRole1Collaboration = contract.role1Collaboration ?? { mode: 'solo' }
+    const missionRec =
+      currentState.mission && typeof currentState.mission === 'object' ? (currentState.mission as JsonObject) : null
+    const strategyRec =
+      currentState.strategy && typeof currentState.strategy === 'object' ? (currentState.strategy as JsonObject) : null
+    const strategyRef =
+      strategyRec?.reference && typeof strategyRec.reference === 'object'
+        ? (strategyRec.reference as JsonObject)
+        : null
+    this.currentStrategyRef = strategyRef
+    return {
+      authorization_cut: snapshot.authorization_cut as unknown as JsonObject,
+      mission_reference: (missionRec?.reference ?? null) as JsonObject | null,
+      strategy_reference: strategyRef,
+    }
+  }
+
+  private resolveTargetAssignmentRole(operation: string, input: Record<string, unknown>): string | null {
+    let assignmentId: string | null = null
+    if (operation === 'revise_assignment' && typeof input.assignment_id === 'string') {
+      assignmentId = input.assignment_id
+    } else if (
+      operation === 'set_work_state' &&
+      input.target_kind === 'assignment' &&
+      typeof input.target_id === 'string'
+    ) {
+      assignmentId = input.target_id
+    }
+    if (!assignmentId) return null
+    const assignment = this.organization.get(`assignment:${assignmentId}`)?.document
+    if (!assignment) return null
+    if (typeof assignment.role === 'string' && assignment.role.length > 0) {
+      return assignment.role
+    }
+    const holderId =
+      typeof assignment.current_holder_participant_id === 'string'
+        ? assignment.current_holder_participant_id
+        : null
+    if (holderId) {
+      const holder = this.organization.get(`participant:${holderId}`)?.document
+      if (holder && typeof holder.role === 'string' && holder.role.length > 0) {
+        return holder.role
+      }
+    }
+    return null
+  }
+
+  private async checkRole1StrategicWriteGate(
+    execution: ParticipantExecutionRecord,
+    call: DynamicToolCall,
+    originalId: string,
+    tool: 'rh_mission' | 'rh_mission_organization',
+    operation: string,
+    input: Record<string, unknown>,
+    helper: boolean,
+  ): Promise<{ rejection: JsonObject | null; authorizedRunId: string | null; targetAssignmentRole: string | null }> {
+    if (
+      helper ||
+      execution.role !== 'role1' ||
+      this.currentRole1Collaboration.mode !== 'paired' ||
+      !this.toolOwners?.peerDiscuss
+    ) {
+      return { rejection: null, authorizedRunId: null, targetAssignmentRole: null }
+    }
+    const targetAssignmentRole = this.resolveTargetAssignmentRole(operation, input)
+    if (!isRole1StrategicWriteLocked({ tool, operation, input, targetAssignmentRole })) {
+      return { rejection: null, authorizedRunId: null, targetAssignmentRole }
+    }
+    const snapshot = requireMissionHostSnapshot(await this.bridge.hostSnapshot(), this.config)
+    this.updateRole1CollaborationFromSnapshot(snapshot)
+    const decision = this.toolOwners.peerDiscuss.authorizeStrategicWrite({
+      holderGeneration: execution.participantId,
+      turnId: call.turnId,
+      tool,
+      operation,
+      inputArgs: input,
+      targetAssignmentRole,
+      policy: this.currentRole1Collaboration,
+      currentStrategyRef: this.currentStrategyRef,
+    })
+    if (decision.allowed) {
+      return {
+        rejection: null,
+        authorizedRunId: decision.reason === 'closed_deliberation' ? (decision.runId ?? null) : null,
+        targetAssignmentRole,
+      }
+    }
+    const openRun = decision.openRun
+    const activeSplit = decision.activeSplit
+    const nextActionInput = openRun
+      ? (openRun.can_close === true
+          ? {
+              operation: 'close',
+              run_id: openRun.run_id,
+              expected_revision: openRun.revision,
+              summary: '<concise summary of deliberation outcome>',
+              ...(openRun.peer_verdict !== 'concur'
+                ? { unresolved_disagreements: ['<acknowledge unresolved peer dissent>'] }
+                : {}),
+            }
+          : {
+              operation: 'exchange',
+              run_id: openRun.run_id,
+              expected_revision: openRun.revision,
+              message: '<address peer independent assessment or objections>',
+            })
+      : {
+          operation: 'begin',
+          question: '<strategic or mathematical decision question>',
+          draft: '<Role1 independent draft position (withheld until first exchange)>',
+        }
+    const message = openRun
+      ? `Strategic write (${tool}:${operation}) is locked while peer deliberation run ${String(openRun.run_id)} is still open. Complete exchange rounds until peer emits PEER_VERDICT: CONCUR (or max_rounds with recorded dissent) and close the run before committing.`
+      : activeSplit
+        ? `Strategic write (${tool}:${operation}) is locked until paired Split -> Merge deliberation closes. A parallel peer split (${String(activeSplit.split_id)}, status=${String(activeSplit.status)}) is prepared; call begin to attach it, complete exchange, and close before committing.`
+        : `Strategic write (${tool}:${operation}) is locked in paired Role1 mode until a Split -> Merge peer deliberation run (begin -> exchange -> close) closes for this commit window.`
+    return {
+      authorizedRunId: null,
+      targetAssignmentRole,
+      rejection: {
+        status: 'rejected',
+        operation_id: originalId,
+        error: {
+          code: 'peer_deliberation_required',
+          outcome: 'not_executed',
+          message,
+        },
+        ...(activeSplit ? { active_split: activeSplit } : {}),
+        ...(openRun ? { open_run: openRun } : {}),
+        correction: {
+          next_call: {
+            tool: PEER_DISCUSS_TOOL_NAME,
+            arguments: nextActionInput,
+          },
+          incumbent_fallback_call: {
+            tool: 'rh_mission_organization',
+            arguments: {
+              operation: PEER_DISCUSS_ORGANIZATION_OPERATION,
+              input: nextActionInput,
+            },
+          },
+          required_flow:
+            'begin (independent split or attach 1A parallel split) -> exchange (reveal draft & converge to PEER_VERDICT: CONCUR, or reach max_rounds with dissent) -> close -> commit strategic writes',
+        },
+        owner_read: originalOperationRead(originalId),
+        meaning:
+          'The Host rejected this strategic write before dispatching it because paired Role1 deliberation has not closed for this commit window. Read-only, rote, and formal-review operations remain unlocked.',
+      },
+    }
+  }
+
+  private activeRole1ExecutionForAutoSplit(): ParticipantExecutionRecord | null {
+    const role1RespId = role1ResponsibilityId(this.config.missionId)
+    const role1Resp = this.organization.get(`responsibility:${role1RespId}`)?.document
+    const currentHolderId =
+      typeof role1Resp?.current_holder_participant_id === 'string'
+        ? role1Resp.current_holder_participant_id
+        : null
+    for (const execution of this.executions()) {
+      if (execution.role !== 'role1' || execution.phase !== 'running' || execution.nativeThreadId === null) {
+        continue
+      }
+      if (currentHolderId !== null && execution.participantId !== currentHolderId) {
+        continue
+      }
+      return execution
+    }
+    return null
+  }
+
+  private computeStrategicLineTransitions(): string[] {
+    const role1RespId = role1ResponsibilityId(this.config.missionId)
+    const transitions: string[] = []
+    for (const row of this.organization.values()) {
+      if (row.record_kind !== 'responsibility' && row.record_kind !== 'assignment') continue
+      if (row.record_kind === 'responsibility') {
+        if (row.record_id === role1RespId || row.document.role === 'role1') continue
+      } else {
+        const directRole = typeof row.document.role === 'string' ? row.document.role : null
+        const holderId =
+          typeof row.document.current_holder_participant_id === 'string'
+            ? row.document.current_holder_participant_id
+            : null
+        const holderRole =
+          holderId && typeof this.organization.get(`participant:${holderId}`)?.document.role === 'string'
+            ? (this.organization.get(`participant:${holderId}`)!.document.role as string)
+            : null
+        const effectiveRole = directRole ?? holderRole
+        if (effectiveRole && PEER_FORMAL_REVIEW_ROLES.has(effectiveRole)) continue
+      }
+      const lifecycle = typeof row.document.lifecycle === 'string' ? row.document.lifecycle : ''
+      const holderId =
+        typeof row.document.current_holder_participant_id === 'string'
+          ? row.document.current_holder_participant_id
+          : null
+      const holderDoc = holderId ? this.organization.get(`participant:${holderId}`)?.document : null
+      const holderExecutionState =
+        typeof holderDoc?.execution_state === 'string' ? holderDoc.execution_state : ''
+      if (
+        ParticipantMissionHost.TERMINAL_OR_STALLED_LINE_STATES.has(lifecycle) ||
+        ParticipantMissionHost.TERMINAL_OR_STALLED_LINE_STATES.has(holderExecutionState)
+      ) {
+        transitions.push(`${row.record_id}:${lifecycle}:${holderExecutionState}`)
+      }
+    }
+    transitions.sort()
+    return transitions
+  }
+
+  private maybeTriggerRole1AutoSplit(mission: JsonObject): void {
+    if (
+      this.stopping ||
+      this.closing ||
+      this.closeoutAssignmentId !== null ||
+      this.requireControl().blocked() ||
+      this.currentRole1Collaboration.mode !== 'paired' ||
+      !this.toolOwners?.peerDiscuss
+    ) {
+      return
+    }
+    const role1Execution = this.activeRole1ExecutionForAutoSplit()
+    if (!role1Execution) return
+
+    const resumeBoundary = role1Execution.nativeCustodyId ?? role1Execution.executionId
+    const proofProgressKey = typeof mission.proof_progress_key === 'string' ? mission.proof_progress_key : ''
+    const strategicLineTransitions = this.computeStrategicLineTransitions()
+    const cutFingerprint = createHash('sha256')
+      .update(JSON.stringify({ resumeBoundary, proofProgressKey, strategicLineTransitions }), 'utf8')
+      .digest('hex')
+
+    const prev = this.lastRole1AutoSplitSignal.get(role1Execution.participantId)
+    if (prev && prev.cutFingerprint === cutFingerprint) return
+
+    let triggerKind: PeerAutoSplitTriggerKind
+    let triggerSummary: string
+    if (!prev || prev.resumeBoundary !== resumeBoundary) {
+      triggerKind = 'mission_resumed'
+      triggerSummary = `Role1 active custody boundary ${resumeBoundary} (proof_progress=${proofProgressKey || 'none'}, terminal_or_stalled_lines=${strategicLineTransitions.length})`
+    } else if (prev.proofProgressKey !== proofProgressKey) {
+      triggerKind = 'proof_progress'
+      triggerSummary = `Mission proof progress advanced (${prev.proofProgressKey || 'none'} -> ${proofProgressKey || 'none'})`
+    } else {
+      triggerKind = 'line_transition'
+      const added = strategicLineTransitions.filter((item) => !prev.strategicLineTransitions.includes(item))
+      triggerSummary = `Strategic research line transition observed: ${(added.length > 0 ? added : strategicLineTransitions).join(', ')}`
+    }
+
+    const peerDiscuss = this.toolOwners.peerDiscuss
+    const binding = this.binding(role1Execution)
+    const holderGeneration = role1Execution.participantId
+    this.queue('role1-auto-split', async () => {
+      try {
+        if (this.stopping || this.closing || this.requireControl().blocked()) return
+        const snapshot = requireMissionHostSnapshot(await this.bridge.hostSnapshot(), this.config)
+        const storeCut = this.updateRole1CollaborationFromSnapshot(snapshot)
+        if (this.currentRole1Collaboration.mode !== 'paired') return
+        const res = await peerDiscuss.startParallelSplit({
+          holderGeneration,
+          caller: binding,
+          policy: this.currentRole1Collaboration,
+          storeCut,
+          cutFingerprint,
+          triggerKind,
+          triggerSummary,
+        })
+        if (
+          res.status === 'started' ||
+          res.status === 'already_completed' ||
+          (res.status === 'already_active' && res.cutFingerprint === cutFingerprint)
+        ) {
+          this.lastRole1AutoSplitSignal.set(holderGeneration, {
+            cutFingerprint,
+            resumeBoundary,
+            proofProgressKey,
+            strategicLineTransitions,
+          })
+        }
+      } catch (error) {
+        process.stderr.write(
+          `${JSON.stringify({ subsystem: 'role1_peer_auto_split', ...this.describeFailure(error) })}\n`,
+        )
+      }
+    })
+  }
+
   private async executeRole1PeerDiscuss(
     execution: ParticipantExecutionRecord,
     binding: ParticipantBinding,
@@ -3051,8 +3400,7 @@ export class ParticipantMissionHost {
       }
     }
     const snapshot = requireMissionHostSnapshot(await this.bridge.hostSnapshot(), this.config)
-    const contract = missionLaunchContract(snapshot.current_state as unknown as JsonObject, this.config)
-    this.currentRole1Collaboration = contract.role1Collaboration ?? { mode: 'solo' }
+    const storeCut = this.updateRole1CollaborationFromSnapshot(snapshot)
     const peerOwner = this.toolOwners?.peerDiscuss
     if (!peerOwner) {
       return {
@@ -3061,14 +3409,6 @@ export class ParticipantMissionHost {
         provenance: this.currentRole1Collaboration.mode === 'paired' ? 'peer_unavailable' : 'solo_selected',
         meaning: 'Role1 peer deliberation owner is not configured on this Host.',
       }
-    }
-    const currentState = snapshot.current_state as unknown as JsonObject
-    const missionRec = currentState.mission && typeof currentState.mission === 'object' ? (currentState.mission as JsonObject) : null
-    const strategyRec = currentState.strategy && typeof currentState.strategy === 'object' ? (currentState.strategy as JsonObject) : null
-    const storeCut: JsonObject = {
-      authorization_cut: snapshot.authorization_cut as unknown as JsonObject,
-      mission_reference: (missionRec?.reference ?? null) as JsonObject | null,
-      strategy_reference: (strategyRec?.reference ?? null) as JsonObject | null,
     }
     return peerOwner.execute(rawArgs, {
       caller: binding,
@@ -3093,6 +3433,7 @@ export class ParticipantMissionHost {
   /** Requested pause is distinct from the achieved, read-back stopping point. */
   async pause(reason: 'usage_limited' | 'operator_stop', originalPauseId?: string,
     parkedThisPass?: Map<ParticipantNativeExecution, string>): Promise<JsonObject> {
+    this.lastRole1AutoSplitSignal.clear()
     await this.toolOwners?.peerDiscuss?.pause().catch(() => undefined)
     const run=()=>this.pauseFleet(reason,originalPauseId,parkedThisPass)
     const pass=this.pauseTail.then(run)
@@ -3708,6 +4049,7 @@ export class ParticipantMissionHost {
                 }
               })
             }
+            this.maybeTriggerRole1AutoSplit(mission)
           }
         }
         await this.control?.refreshCapacity?.()

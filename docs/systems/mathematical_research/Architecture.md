@@ -501,7 +501,24 @@ under execution policy v3; it may change effort without changing the model.
 Execution policy v4 adds an explicit closed provider/runtime binding
 (`openai`/`codex` or `antigravity`/`agy_acp`) and toggleable Role1 collaboration
 (`solo` or `paired` with closed peer provider/runtime/model/effort, bounded
-`max_rounds` in `1..6`, and explicit unavailability handling). Fresh
+`max_rounds` in `1..6`, and explicit unavailability handling). When `paired`
+mode is active, the Host enforces an Option 2 Parallel Split -> Merge -> Commit
+deliberation loop with a strictly read-only strategic peer: the Host structurally
+locks Role1 strategic writes (`record_strategy`, investigation and non-formal-review
+research-line creation/revision/state transitions, and succession) while keeping
+read-only tools, rote Context/Candidate/Evidence recording, maintenance grants,
+and formal review administration (`admission_reviewer`, `admitter`,
+`candidate_a1_reviewer`) unlocked. On major Mission events (Role1 resume
+boundaries, proof progress, or terminal/stalled strategic line transitions), the
+Host triggers a background 1A parallel peer split (`mission_resumed`,
+`proof_progress`, `line_transition`) that `begin` attaches seamlessly without a
+duplicate blind pass (falling back to an on-demand split otherwise), while
+strictly withholding Role1's draft until the first `exchange`. Closing a
+deliberation requires at least one `exchange` round and either explicit peer
+concurrence (`PEER_VERDICT: CONCUR`) or reaching `max_rounds` with non-empty
+`unresolved_disagreements` preserving the peer's verbatim dissent—unlocking the
+current commit window without creating a deadlock veto and automatically
+re-locking on the next turn after commit. Fresh
 `owner-genesis` retains its existing defaults when unconfigured and emits v4
 when an explicit `execution_policy_selection` is supplied. A four-field stopped
 transition can toggle or revise `role1_collaboration` on the same provider and

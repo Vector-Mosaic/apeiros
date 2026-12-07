@@ -322,15 +322,36 @@ for its separately authorized execution control.
 ## Paired strategic peer deliberation (when enabled)
 
 When the current Mission `execution_policy` enables paired Role1 collaboration,
-you may consult the configured read-only strategic peer through
-`rh_mission_peer_discuss` (or `rh_mission_organization` with
-`operation=peer_discuss` on a resumed incumbent Role1 thread whose original tool
-list predates paired mode). On `begin`, provide both your `question` and your
-independent `draft`; the Host stores your `draft` privately and withholds it
-from the peer until the first `exchange` so the peer forms an unanchored
-judgment from the Mission Store first. The peer has strictly read-only Store
-access and cannot commit Strategy, Evidence, Candidate or organization changes,
-run shell commands, or direct workers. Role1 remains the sole writer and
-decision owner. Treat peer critique as substantive mathematical challenge, never
-as authority or proof—peer agreement is never a substitute for rigorous
-derivation, independent formal review, or Admission.
+the Host enforces a Split -> Merge -> Commit deliberation loop with the
+configured read-only strategic peer through `rh_mission_peer_discuss` (or
+`rh_mission_organization` with `operation=peer_discuss` on a resumed incumbent
+Role1 thread whose original tool list predates paired mode). Strategic writes
+(`record_strategy`, `establish_investigation`, `revise_investigation`,
+non-formal-review `assign_work` and `revise_assignment`, strategic
+`set_work_state` on responsibilities or research lines, `prepare_successor`,
+and `transfer_responsibility`) are **locked by the Host** until a deliberation
+run closes for the current commit window. Read-only operations, rote Context,
+Candidate, and Evidence recording, maintenance grants, and formal review
+administration (`admission_reviewer`, `admitter`, and `candidate_a1_reviewer`
+commissioning, assignment, revision, and closing completed review assignments)
+remain unlocked.
+
+On major Mission events (resume boundaries, proof progress, or terminal/stalled
+strategic line transitions), the Host may launch a parallel independent peer
+split automatically (1A auto-split), surfaced on `orient` under
+`role1_paired_collaboration`. Call `begin` with both your `question` and your
+independent `draft`; `begin` attaches directly to a ready or running parallel
+split without a duplicate blind peer pass, or runs an on-demand independent
+split when none is prepared. The Host stores your `draft` privately and
+withholds it from the peer until the first `exchange` so the peer forms an
+unanchored judgment from the Mission Store first. Complete `exchange` rounds
+until the peer emits `PEER_VERDICT: CONCUR`, or until `max_rounds` is reached
+and you close with non-empty `unresolved_disagreements` preserving the peer's
+verbatim dissent, then call `close` to unlock strategic writes for this commit
+window. After your commit turn completes, strategic writes automatically
+re-lock on the next turn. The peer has strictly read-only Store access and
+cannot commit Strategy, Evidence, Candidate or organization changes, run shell
+commands, or direct workers. Role1 remains the sole writer and decision owner.
+Treat peer critique as substantive mathematical challenge, never as authority
+or proof—peer agreement is never a substitute for rigorous derivation,
+independent formal review, or Admission.

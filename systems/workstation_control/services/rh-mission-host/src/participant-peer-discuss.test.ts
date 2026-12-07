@@ -27,8 +27,11 @@ import {
   PEER_DISCUSS_ORGANIZATION_OPERATION,
   PEER_DISCUSS_TOOL_NAME,
   PEER_DISCUSS_TOOL_SPEC,
+  PEER_FORMAL_REVIEW_ROLES,
   Role1PeerDeliberationController,
   buildDefaultPeerReadOnlyTools,
+  isRole1StrategicWriteLocked,
+  parsePeerExchangeVerdict,
   type PairedRole1CollaborationPolicy,
   type Role1PeerBackend,
   type Role1PeerSessionRequest,
@@ -366,7 +369,7 @@ test('Scenario 2: paired begin withholds Role1 draft, exchange 1 reveals draft +
     assert.equal(runAfterBegin.initialDraft, secretDraft)
 
     // First exchange reveals BOTH the withheld draft and Role1's critique message.
-    backend.responseFn = () => 'Peer rebuttal: Heegner points vanish at analytic rank >= 2.'
+    backend.responseFn = () => 'Peer rebuttal: Heegner points vanish at analytic rank >= 2.\nPEER_VERDICT: CONTINUE'
     const ex1 = await controller.execute(
       {
         operation: 'exchange',
@@ -379,12 +382,15 @@ test('Scenario 2: paired begin withholds Role1 draft, exchange 1 reveals draft +
     assert.equal(ex1.status, 'ok')
     assert.equal(ex1.revision, 2)
     assert.equal(ex1.draft_revealed, true)
+    assert.equal(ex1.peer_verdict, 'continue')
+    assert.equal(ex1.can_close, false)
     assert.equal(ex1.rounds_remaining, 1)
     assert.equal(backend.prompts.length, 2)
     assert.ok(backend.prompts[1]!.text.includes(secretDraft))
     assert.ok(backend.prompts[1]!.text.includes('Here is my critique of your Selmer obstruction point.'))
 
     // Second exchange does NOT re-dump the initial draft a second time.
+    backend.responseFn = () => 'Agreed on Selmer discriminator refinement.\nPEER_VERDICT: CONCUR'
     const ex2 = await controller.execute(
       {
         operation: 'exchange',
@@ -396,6 +402,8 @@ test('Scenario 2: paired begin withholds Role1 draft, exchange 1 reveals draft +
     )
     assert.equal(ex2.status, 'ok')
     assert.equal(ex2.revision, 3)
+    assert.equal(ex2.peer_verdict, 'concur')
+    assert.equal(ex2.can_close, true)
     assert.equal(ex2.rounds_remaining, 0)
     assert.equal(backend.prompts[2]!.text.includes(secretDraft), false)
 
@@ -411,9 +419,11 @@ test('Scenario 2: paired begin withholds Role1 draft, exchange 1 reveals draft +
     )
     assert.equal(closed.status, 'closed')
     assert.equal(closed.revision, 4)
+    assert.equal(closed.resolution, 'agreed')
     assert.equal(closed.provenance, 'paired_deliberated')
     const finalRun = controller.readRun(runId)!
     assert.equal(finalRun.status, 'closed')
+    assert.equal(finalRun.resolution, 'agreed')
     assert.deepEqual(finalRun.unresolvedDisagreements, ['Exact p-adic height normalization choice'])
   })
 })
@@ -636,12 +646,14 @@ test('Scenarios 4 & 5: enforces max_rounds, expected_revision, closed runs, and 
     )
 
     // Original holder hits max_rounds = 2 on second round, then 3rd round is rejected.
+    backend.responseFn = () => 'Concurring on round 2.\nPEER_VERDICT: CONCUR'
     const ex1 = await controller.execute(
       { operation: 'exchange', run_id: runId, expected_revision: 1, message: 'Round 2' },
       { caller: CALLER_A, turnId: 't1', holderGeneration: CALLER_A.participantId, policy: tightPolicy, storeCut: SAMPLE_STORE_CUT },
     )
     assert.equal(ex1.status, 'ok')
     assert.equal(ex1.rounds_remaining, 0)
+    assert.equal(ex1.peer_verdict, 'concur')
 
     const capHit = await controller.execute(
       { operation: 'exchange', run_id: runId, expected_revision: 2, message: 'Round 3 over cap' },
@@ -656,6 +668,7 @@ test('Scenarios 4 & 5: enforces max_rounds, expected_revision, closed runs, and 
       { caller: CALLER_A, turnId: 't1', holderGeneration: CALLER_A.participantId, policy: tightPolicy, storeCut: SAMPLE_STORE_CUT },
     )
     assert.equal(closed.status, 'closed')
+    assert.equal(closed.resolution, 'agreed')
     const afterClose = await controller.execute(
       { operation: 'exchange', run_id: runId, expected_revision: 3, message: 'Late' },
       { caller: CALLER_A, turnId: 't1', holderGeneration: CALLER_A.participantId, policy: tightPolicy, storeCut: SAMPLE_STORE_CUT },
@@ -786,6 +799,7 @@ test('Scenario 9: pause and cold controller reload preserve open deliberation ru
     assert.equal(reloadedRun.peerSessionId, savedSessionId)
 
     // Continue exchange after cold reload -> must resume exact saved peerSessionId and reveal draft!
+    backend2.responseFn = () => 'Looks solid after resume.\nPEER_VERDICT: CONCUR'
     const ex = await controller2.execute(
       { operation: 'exchange', run_id: runId, expected_revision: 1, message: 'Continuing after pause' },
       { caller: CALLER_A, turnId: 'turn-2', holderGeneration: CALLER_A.participantId, policy: PAIRED_POLICY, storeCut: SAMPLE_STORE_CUT },
@@ -793,6 +807,8 @@ test('Scenario 9: pause and cold controller reload preserve open deliberation ru
     assert.equal(ex.status, 'ok')
     assert.equal(ex.revision, 2)
     assert.equal(ex.draft_revealed, true)
+    assert.equal(ex.peer_verdict, 'concur')
+    assert.equal(ex.can_close, true)
     assert.equal(backend2.sessionRequests[0]!.existingSessionId, savedSessionId)
     assert.ok(backend2.prompts[0]!.text.includes('WITHHELD_BEFORE_PAUSE'))
 
@@ -802,6 +818,7 @@ test('Scenario 9: pause and cold controller reload preserve open deliberation ru
     )
     assert.equal(closed.status, 'closed')
     assert.equal(closed.revision, 3)
+    assert.equal(closed.resolution, 'agreed')
   })
 })
 
@@ -1103,7 +1120,52 @@ test('Scenario 8 & Host RBAC: incumbent resumed Role1 toggles solo <-> paired vi
     assert.equal(helperDenied.success, false)
     assert.equal(JSON.parse(helperDenied.contentItems[0]!.text).error.code, 'parent_participant_action_required')
 
-    // Role1 consequential write (record_strategy) in turn-p1 records paired_deliberated provenance!
+    // Before exchange+close, record_strategy is hard-locked under Option 2!
+    const blockedBeforeClose = await invokeTool(
+      'exec-role1',
+      { threadId: 'thread-role1', turnId: 'turn-p1', callId: 'c7-blocked', tool: 'rh_mission', namespace: null, arguments: { operation: 'record_strategy', input: { mission_continuation: 'continue' } } },
+      rootCtx('exec-role1', 'thread-role1', 'turn-p1'),
+    )
+    assert.equal(blockedBeforeClose.success, false)
+    assert.equal(JSON.parse(blockedBeforeClose.contentItems[0]!.text).error.code, 'peer_deliberation_required')
+
+    // Complete exchange (with CONCUR) -> close via incumbent organization peer_discuss route!
+    backend.responseFn = () => 'Aligned on toggle strategy.\nPEER_VERDICT: CONCUR'
+    const pairedExRes = await invokeTool(
+      'exec-role1',
+      {
+        threadId: 'thread-role1',
+        turnId: 'turn-p1',
+        callId: 'c7-ex',
+        tool: 'rh_mission_organization',
+        namespace: null,
+        arguments: {
+          operation: PEER_DISCUSS_ORGANIZATION_OPERATION,
+          input: { operation: 'exchange', run_id: pairedBeginBody.run_id, expected_revision: 1, message: 'Merging draft.' },
+        },
+      },
+      rootCtx('exec-role1', 'thread-role1', 'turn-p1'),
+    )
+    assert.equal(JSON.parse(pairedExRes.contentItems[0]!.text).peer_verdict, 'concur')
+
+    const pairedCloseRes = await invokeTool(
+      'exec-role1',
+      {
+        threadId: 'thread-role1',
+        turnId: 'turn-p1',
+        callId: 'c7-close',
+        tool: 'rh_mission_organization',
+        namespace: null,
+        arguments: {
+          operation: PEER_DISCUSS_ORGANIZATION_OPERATION,
+          input: { operation: 'close', run_id: pairedBeginBody.run_id, expected_revision: 2, summary: 'Agreed toggle strategy.' },
+        },
+      },
+      rootCtx('exec-role1', 'thread-role1', 'turn-p1'),
+    )
+    assert.equal(JSON.parse(pairedCloseRes.contentItems[0]!.text).status, 'closed')
+
+    // Role1 consequential write (record_strategy) in turn-p1 now unlocks and records paired_deliberated provenance!
     const writeRes = await invokeTool(
       'exec-role1',
       { threadId: 'thread-role1', turnId: 'turn-p1', callId: 'c7', tool: 'rh_mission', namespace: null, arguments: { operation: 'record_strategy', input: { mission_continuation: 'continue' } } },
@@ -1139,5 +1201,1170 @@ test('Scenario 8 & Host RBAC: incumbent resumed Role1 toggles solo <-> paired vi
 
     // Verify PEER_DISCUSS_TOOL_SPEC has no Go-RE2-incompatible lookarounds.
     assert.equal(/\(\?[=!<]/.test(JSON.stringify(PEER_DISCUSS_TOOL_SPEC)), false)
+  })
+})
+
+// Option 2 Suite 1: Choice 2 Strategic Write Classification matrix + Peer Verdict Parser matrix.
+test('Option 2 Suite 1: isRole1StrategicWriteLocked matrix and parsePeerExchangeVerdict edge cases', () => {
+  // Verify exact formal review role set.
+  assert.deepEqual([...PEER_FORMAL_REVIEW_ROLES].sort(), ['admission_reviewer', 'admitter', 'candidate_a1_reviewer'])
+
+  // Locked strategic writes -> true.
+  const lockedCases = [
+    { tool: 'rh_mission', operation: 'record_strategy' },
+    { tool: 'rh_mission_organization', operation: 'establish_investigation' },
+    { tool: 'rh_mission_organization', operation: 'revise_investigation' },
+    { tool: 'rh_mission_organization', operation: 'prepare_successor' },
+    { tool: 'rh_mission_organization', operation: 'transfer_responsibility' },
+    { tool: 'rh_mission_organization', operation: 'assign_work', input: { role: 'researcher' } },
+    { tool: 'rh_mission_organization', operation: 'assign_work', input: { role: 'executive' } },
+    { tool: 'rh_mission_organization', operation: 'assign_work', input: { role: 'helper' } },
+    { tool: 'rh_mission_organization', operation: 'assign_work', input: { role: 'advisory' } },
+    { tool: 'rh_mission_organization', operation: 'assign_work', input: {} },
+    { tool: 'rh_mission_organization', operation: 'revise_assignment', targetAssignmentRole: 'researcher' },
+    { tool: 'rh_mission_organization', operation: 'revise_assignment', targetAssignmentRole: null },
+    { tool: 'rh_mission_organization', operation: 'set_work_state', input: { target_kind: 'responsibility', state: 'suspended' } },
+    { tool: 'rh_mission_organization', operation: 'set_work_state', input: { target_kind: 'responsibility', state: 'closed' } },
+    { tool: 'rh_mission_organization', operation: 'set_work_state', input: { target_kind: 'assignment', state: 'completed' }, targetAssignmentRole: 'researcher' },
+    { tool: 'rh_mission_organization', operation: 'set_work_state', input: { target_kind: 'assignment', state: 'withdrawn' }, targetAssignmentRole: 'admission_reviewer' },
+    { tool: 'rh_mission_organization', operation: 'set_work_state', input: { target_kind: 'assignment', state: 'suspended' }, targetAssignmentRole: 'admitter' },
+    { tool: 'rh_mission_organization', operation: 'set_work_state', input: { target_kind: 'assignment', state: 'completed' }, targetAssignmentRole: null },
+  ]
+  for (const subject of lockedCases) {
+    assert.equal(isRole1StrategicWriteLocked(subject), true, `expected LOCKED: ${JSON.stringify(subject)}`)
+  }
+
+  // Unlocked rote, read-only, maintenance, and formal-review operations -> false.
+  const unlockedCases = [
+    { tool: 'rh_mission', operation: 'usage' },
+    { tool: 'rh_mission', operation: 'orient' },
+    { tool: 'rh_mission', operation: 'retrieve' },
+    { tool: 'rh_mission', operation: 'record_context' },
+    { tool: 'rh_mission', operation: 'record_candidate' },
+    { tool: 'rh_mission', operation: 'record_evidence' },
+    { tool: 'rh_mission', operation: 'interpret_material' },
+    { tool: 'rh_mission_organization', operation: 'usage' },
+    { tool: 'rh_mission_organization', operation: 'read' },
+    { tool: 'rh_mission_organization', operation: 'list' },
+    { tool: 'rh_mission_organization', operation: 'original_operation' },
+    { tool: 'rh_mission_organization', operation: 'peer_discuss' },
+    { tool: 'rh_mission_organization', operation: 'open_intermediate_admission_case' },
+    { tool: 'rh_mission_organization', operation: 'commission_independent_review' },
+    { tool: 'rh_mission_organization', operation: 'commission_intermediate_review' },
+    { tool: 'rh_mission_organization', operation: 'grant_maintenance' },
+    { tool: 'rh_mission_organization', operation: 'revoke_maintenance' },
+    { tool: 'rh_mission_organization', operation: 'assign_work', input: { role: 'admission_reviewer' } },
+    { tool: 'rh_mission_organization', operation: 'assign_work', input: { role: 'admitter' } },
+    { tool: 'rh_mission_organization', operation: 'assign_work', input: { role: 'candidate_a1_reviewer' } },
+    { tool: 'rh_mission_organization', operation: 'revise_assignment', targetAssignmentRole: 'admission_reviewer' },
+    { tool: 'rh_mission_organization', operation: 'revise_assignment', targetAssignmentRole: 'admitter' },
+    { tool: 'rh_mission_organization', operation: 'revise_assignment', targetAssignmentRole: 'candidate_a1_reviewer' },
+    { tool: 'rh_mission_organization', operation: 'set_work_state', input: { target_kind: 'assignment', state: 'completed' }, targetAssignmentRole: 'admission_reviewer' },
+    { tool: 'rh_mission_organization', operation: 'set_work_state', input: { target_kind: 'assignment', state: 'completed' }, targetAssignmentRole: 'admitter' },
+    { tool: 'rh_mission_organization', operation: 'set_work_state', input: { target_kind: 'assignment', state: 'completed' }, targetAssignmentRole: 'candidate_a1_reviewer' },
+    { tool: 'rh_mission_research_read', operation: 'retrieve' },
+    { tool: 'rh_mission_page', operation: 'read' },
+    { tool: 'rh_mission_inspect', operation: 'read' },
+    { tool: 'rh_mission_admission_open', operation: 'open' },
+    { tool: 'rh_mission_formal_grant', operation: 'resolve_grant' },
+    { tool: 'rh_formal_attempt', operation: 'prepare' },
+    { tool: 'rh_mission_message', operation: 'send' },
+    { tool: PEER_DISCUSS_TOOL_NAME, operation: 'begin' },
+  ]
+  for (const subject of unlockedCases) {
+    assert.equal(isRole1StrategicWriteLocked(subject), false, `expected UNLOCKED: ${JSON.stringify(subject)}`)
+  }
+
+  // Verdict parser checks.
+  assert.deepEqual(parsePeerExchangeVerdict('Analysis complete.\nPEER_VERDICT: CONCUR'), {
+    verdict: 'concur',
+    dissentStatement: null,
+  })
+  assert.deepEqual(parsePeerExchangeVerdict('Need more proof.\n**PEER_VERDICT:** `CONTINUE`'), {
+    verdict: 'continue',
+    dissentStatement: null,
+  })
+  assert.deepEqual(parsePeerExchangeVerdict('Omitted footer entirely.'), {
+    verdict: 'continue',
+    dissentStatement: null,
+  })
+  assert.deepEqual(parsePeerExchangeVerdict('PEER_VERDICT: MAYBE'), {
+    verdict: 'continue',
+    dissentStatement: null,
+  })
+  // Last verdict line wins.
+  assert.deepEqual(
+    parsePeerExchangeVerdict('Earlier draft said:\nPEER_VERDICT: CONCUR\n\nWait, gap remains.\npeer_verdict: continue'),
+    { verdict: 'continue', dissentStatement: null },
+  )
+  // Dissent with explicit multi-line PEER_DISSENT_STATEMENT.
+  assert.deepEqual(
+    parsePeerExchangeVerdict(
+      'Detailed critique.\nPEER_VERDICT: DISSENT\n**PEER_DISSENT_STATEMENT:** Lemma 4 assumes uniform convergence.\nAlso missing p=2 check.',
+    ),
+    {
+      verdict: 'dissent',
+      dissentStatement: 'Lemma 4 assumes uniform convergence.\nAlso missing p=2 check.',
+    },
+  )
+  // Dissent without explicit statement falls back to trimmed text (capped at 4000 chars).
+  const longDissent = 'X'.repeat(4500) + '\nPEER_VERDICT: DISSENT'
+  const parsedLong = parsePeerExchangeVerdict(longDissent)
+  assert.equal(parsedLong.verdict, 'dissent')
+  assert.equal(parsedLong.dissentStatement?.length, 4000)
+})
+
+async function createOption2HostHarness(
+  dir: string,
+  initialCollaboration: Role1CollaborationPolicy,
+  backend: FakePeerBackend,
+  strategyRevisionRef: { rev: number } = { rev: 2 },
+) {
+  const repoRoot = path.join(dir, 'release')
+  const goalsRoot = path.join(dir, 'goals')
+  const role1Ws = path.join(goalsRoot, 'exec-role1')
+  await fs.promises.mkdir(role1Ws, { recursive: true })
+
+  const instructionRoot = path.join(repoRoot, 'docs/systems/mathematical_research/Instructions')
+  for (const name of [
+    'AGENTS.md',
+    'executive/AGENTS.md',
+    'executive/role1/AGENTS.md',
+    'executive/investigation/AGENTS.md',
+    'Researcher.md',
+    'Helper.md',
+    'Restricted_Review.md',
+    'Grounding_Discovery_And_Capabilities.md',
+    'Admitted_Result_Closeout.md',
+  ]) {
+    const target = path.join(instructionRoot, name)
+    await fs.promises.mkdir(path.dirname(target), { recursive: true })
+    await fs.promises.writeFile(target, `Fixture: ${name}`)
+  }
+
+  let currentCollaboration: Role1CollaborationPolicy = initialCollaboration
+  const orgWrites: Array<{ operation: string; input: JsonObject }> = []
+  const semanticOps: Array<{ operation: string; input: JsonObject }> = []
+  const rows = new Map<string, { record_kind: string; record_id: string; revision: number; payload_digest: string; document: JsonObject }>()
+  const setRow = (kind: string, id: string, doc: JsonObject, revision = 1) =>
+    rows.set(`${kind}:${id}`, {
+      record_kind: kind,
+      record_id: id,
+      revision,
+      payload_digest: createHash('sha256').update(JSON.stringify({ kind, id, revision, doc })).digest('hex'),
+      document: { record_id: id, ...doc },
+    })
+
+  setRow('responsibility', 'mission.role1', {
+    role: 'role1',
+    mandate: 'Lead RH strategy.',
+    parent_responsibility_id: null,
+    lifecycle: 'active',
+    current_holder_participant_id: 'p-role1',
+  })
+  setRow('participant', 'p-role1', {
+    role: 'role1',
+    status: 'active',
+    execution_state: 'running',
+    responsibility_id: 'mission.role1',
+    assignment_id: null,
+  })
+  setRow('launch', 'launch-role1', {
+    state: 'materialized',
+    purpose: 'initial',
+    participant_id: 'p-role1',
+    execution_id: 'exec-role1',
+    native_thread_id: 'thread-role1',
+    target_kind: 'responsibility',
+    target_id: 'mission.role1',
+  })
+  setRow('responsibility', 'resp.inv.1', {
+    role: 'executive',
+    mandate: 'Investigate line A.',
+    parent_responsibility_id: 'mission.role1',
+    lifecycle: 'active',
+    current_holder_participant_id: 'p-exec-1',
+  })
+  setRow('participant', 'p-exec-1', {
+    role: 'executive',
+    status: 'active',
+    execution_state: 'running',
+    responsibility_id: 'resp.inv.1',
+    assignment_id: null,
+  })
+  setRow('assignment', 'assign.res.1', {
+    role: 'researcher',
+    instructions: 'Check lemma A.',
+    lifecycle: 'active',
+    parent_assignment_id: null,
+    current_holder_participant_id: 'p-res-1',
+    responsibility_id: 'resp.inv.1',
+  })
+  setRow('participant', 'p-res-1', {
+    role: 'researcher',
+    status: 'active',
+    execution_state: 'running',
+    responsibility_id: 'resp.inv.1',
+    assignment_id: 'assign.res.1',
+  })
+  setRow('assignment', 'assign.rev.1', {
+    role: 'admission_reviewer',
+    instructions: 'Review intermediate claim.',
+    lifecycle: 'active',
+    parent_assignment_id: null,
+    current_holder_participant_id: 'p-rev-1',
+    responsibility_id: 'mission.role1',
+  })
+  setRow('participant', 'p-rev-1', {
+    role: 'admission_reviewer',
+    status: 'active',
+    execution_state: 'running',
+    responsibility_id: 'mission.role1',
+    assignment_id: 'assign.rev.1',
+  })
+
+  const operations = ['orient', 'retrieve', 'record_context', 'record_candidate', 'record_strategy']
+  const config = {
+    runtimeDir: dir,
+    statePath: path.join(dir, 'legacy.json'),
+    goalsRoot,
+    repoRoot,
+    projectId: 'project.riemann_hypothesis',
+    missionId: 'mission',
+    pollIntervalMs: 10,
+    expectedModelProvider: 'openai',
+    expectedModelRuntime: 'codex',
+    expectedModel: 'gpt-6.2-astra',
+    reasoningEffort: 'ultra',
+    helperReasoningEffort: 'high',
+    missionModelProjection: {
+      semanticRequestSchemaVersion: 'mathematical_research.mission_semantic_request.v1',
+      inputSchema: {
+        type: 'object',
+        properties: { operation: { enum: ['usage', ...operations] }, input: { type: 'object' } },
+        required: ['operation', 'input'],
+        additionalProperties: false,
+      },
+      usageIndex: { status: 'ok', semantic_operation_count: operations.length, operations: [] },
+      operationGuides: { record_strategy: { operation: 'record_strategy' }, record_context: { operation: 'record_context' } },
+    },
+    researchReadRequestSchema: { type: 'object', additionalProperties: true },
+    admissionRequestSchema: { type: 'object', additionalProperties: true },
+  } as unknown as MissionHostConfig
+
+  const store = new ParticipantStateStore(path.join(dir, 'participants.json'), 'mission')
+  await store.load()
+  await store.update((state) => {
+    state.executions['exec-role1'] = {
+      participantId: 'p-role1',
+      executionId: 'exec-role1',
+      nativeThreadId: 'thread-role1',
+      nativeCustodyId: 'custody-role1-1',
+      nativeCodeModeCollections: {},
+      closedNativeCustodies: {},
+      launchId: 'launch-role1',
+      dispatchId: 'd1',
+      responsibilityId: 'mission.role1',
+      assignmentId: null,
+      role: 'role1',
+      workspaceRoot: role1Ws,
+      phase: 'running',
+      request: {
+        executionId: 'exec-role1',
+        mode: 'goal',
+        objective: 'Lead RH strategy.',
+        developerInstructions: 'Role1 opening.',
+        dynamicTools: [PEER_DISCUSS_TOOL_SPEC],
+        environments: [{ environmentId: 'local', cwd: role1Ws }],
+      },
+      originalOperationId: 'op-d1',
+      dispatchRequest: {},
+      formalGrant: null,
+      observationIncarnations: [],
+      openingPortions: [],
+      disposition: 'continue',
+      failure: null,
+      lastNativeState: null,
+      createdAt: '2026-10-29T00:00:00Z',
+      updatedAt: '2026-10-29T00:00:00Z',
+    }
+  })
+
+  const bridge = {
+    hostSnapshot: async () => {
+      const snap = makeHostSnapshot(currentCollaboration)
+      const cs = snap.current_state as JsonObject
+      const strat = cs.strategy as JsonObject
+      const ref = strat.reference as JsonObject
+      ref.revision = strategyRevisionRef.rev
+      const eo = snap.executive_orientation as JsonObject
+      const curStrat = eo.current_strategy as JsonObject
+      curStrat.handle = `strategy:strategy.fixture@${strategyRevisionRef.rev}`
+      return snap
+    },
+    admitParticipantRuntime: async () => ({
+      status: 'admitted',
+      mission_id: 'mission',
+      writer_epoch: 2,
+      writer_owner: 'mission-runtime:mission',
+      writer_creation_basis: 'same-principal-continuation',
+      project_commit: 9,
+      current_root_digest: 'a'.repeat(64),
+      canonical_authority_digest: 'c'.repeat(64),
+    }),
+    readOrganization: async (req: { mode: string; kind?: string; id?: string; request?: { operation_id?: string } }) => {
+      if (req.mode === 'mission_execution') {
+        return {
+          mission_id: 'mission',
+          effective: true,
+          lifecycle: 'active',
+          mission_continuation: 'continue',
+          admitted_result: null,
+          open_a1: [],
+          proof_progress_key: 'empty',
+        }
+      }
+      if (req.mode === 'usage') {
+        return { status: 'ok', operations: ['read', 'list', 'assign_work'] }
+      }
+      if (req.mode === 'prepare_operation') {
+        return {
+          state: 'prepared',
+          operation_id: req.request?.operation_id ?? 'prep-op',
+          proposed_changes: [],
+        }
+      }
+      return {
+        mission_id: 'mission',
+        records: req.mode === 'read' ? [rows.get(`${req.kind}:${req.id}`)!] : [...rows.values()],
+        next_after: null,
+      }
+    },
+    executeOrganizationOperation: async (req: { operation_id: string; operation: string; input: JsonObject }) => {
+      orgWrites.push({ operation: req.operation, input: req.input })
+      return { status: 'completed', operation_id: req.operation_id, result: { ok: true }, changes: [] }
+    },
+    executeParticipantSemanticOperation: async (req: { operation: string; input: JsonObject }) => {
+      semanticOps.push({ operation: req.operation, input: req.input })
+      if (req.operation === 'orient') {
+        return { status: 'ok', operation: 'orient', strategy_handle: `strategy:strategy.fixture@${strategyRevisionRef.rev}` }
+      }
+      if (req.operation === 'record_strategy') {
+        strategyRevisionRef.rev += 1
+      }
+      return { status: 'completed', error: null, result: { saved: true, strategy_revision: strategyRevisionRef.rev } }
+    },
+    originalParticipantOperation: async (opId: string) => ({ state: 'no_committed_effects', operation_id: opId }),
+    close: async () => undefined,
+  } as unknown as ParticipantMissionOwnerBridge
+
+  const pauseRequests: Array<{ reason: string; detail: JsonObject }> = []
+  const peerController = new Role1PeerDeliberationController({
+    missionId: 'mission',
+    runtimeDir: dir,
+    backend,
+    requestPause: async (reason, detail) => {
+      pauseRequests.push({ reason, detail })
+    },
+  })
+
+  const factory: ParticipantBoundaryFactory = {
+    create() {
+      return {
+        start: async () => undefined,
+        stop: async () => undefined,
+        waitForFatalBoundaryFence: async () => undefined,
+        readManagedParticipantState: async () => ({} as ManagedParticipantState),
+      } as unknown as ParticipantNativeExecution
+    },
+  }
+
+  let controlBlocked = false
+  const host = new ParticipantMissionHost(config, bridge, factory, null, store)
+  const control: ParticipantOperationalControl = {
+    admit: async (cb) => cb(),
+    settle: async (cb) => cb(),
+    blocked: () => controlBlocked,
+    quotaOnlyBlocked: () => false,
+    quotaSuspended: async () => undefined,
+    pauseOperationIdentity: async () => 'pause-op-1',
+    isPlannedPause: () => false,
+    changed: () => undefined,
+  }
+  const tools: ParticipantToolOwners = {
+    peerDiscuss: peerController,
+    inspect: async () => ({}),
+    communicate: async () => ({}),
+    inputOpportunity: async () => undefined,
+    queueStoppedScientificCall: async () => undefined,
+    hasPendingStoppedScientificCalls: async () => false,
+    deliverStoppedScientificCalls: async () => undefined,
+    reconcileInput: async () => undefined,
+    responsibilityChanged: async () => undefined,
+    organizationChanged: async () => [],
+    proofAttention: async () => undefined,
+    calculation: async () => ({}),
+    stopCalculations: async () => ({ status: 'ready' }),
+    calculationMaterials: async () => [],
+    formal: async () => ({}),
+    formalTools: () => [],
+    excludedFormalToolNames: () => [],
+  }
+  host.installOwners(tools, control)
+  await host.initialize()
+
+  const invokeRole1 = (
+    turnId: string,
+    callId: string,
+    tool: string,
+    args: JsonObject,
+  ) =>
+    (host as unknown as {
+      tool(
+        executionId: string,
+        call: DynamicToolCall,
+        context: GoalEpochOperationContext,
+      ): Promise<{ success: boolean; contentItems: Array<{ type: string; text: string }> }>
+    }).tool(
+      'exec-role1',
+      { threadId: 'thread-role1', turnId, callId, tool, namespace: null, arguments: args },
+      {
+        signal: new AbortController().signal,
+        rootThreadId: 'thread-role1',
+        callerThreadId: 'thread-role1',
+        parentThreadId: null,
+        depth: 0,
+        turnId,
+        status: 'root',
+        grantId: null,
+        assignmentId: null,
+        executionId: 'exec-role1',
+      } as GoalEpochOperationContext,
+    )
+
+  return {
+    host,
+    peerController,
+    orgWrites,
+    semanticOps,
+    pauseRequests,
+    rows,
+    setRow,
+    store,
+    invokeRole1,
+    setCollaboration: (next: Role1CollaborationPolicy) => { currentCollaboration = next },
+    setBlocked: (blocked: boolean) => { controlBlocked = blocked },
+  }
+}
+
+// Option 2 Suite 2: Hard write-gate enforcement in real ParticipantMissionHost, convergence, commit window, and auto re-lock.
+test('Option 2 Suite 2: Host enforces strategic write lock, allows rote/review writes, requires convergence, unlocks commit window, and auto re-locks on next turn', async () => {
+  await withTempDir('rh-peer-opt2-gate-', async (dir) => {
+    const backend = new FakePeerBackend()
+    const h = await createOption2HostHarness(dir, PAIRED_POLICY, backend)
+
+    // 1. orient in paired mode surfaces role1_paired_collaboration with strategic_writes_locked: true.
+    const orientLocked = await h.invokeRole1('turn-1', 'o1', 'rh_mission', { operation: 'orient', input: {} })
+    assert.equal(orientLocked.success, true)
+    const orientLockedBody = JSON.parse(orientLocked.contentItems[0]!.text)
+    assert.equal(orientLockedBody.role1_paired_collaboration.mode, 'paired')
+    assert.equal(orientLockedBody.role1_paired_collaboration.strategic_writes_locked, true)
+    assert.equal(orientLockedBody.role1_paired_collaboration.authorized_run_id, null)
+
+    // 2. Strategic writes BEFORE split-merge are hard-rejected with peer_deliberation_required and ZERO bridge dispatch!
+    for (const [callId, tool, args] of [
+      ['blk-strat', 'rh_mission', { operation: 'record_strategy', input: { mission_continuation: 'continue' } }],
+      ['blk-assign-res', 'rh_mission_organization', { operation: 'assign_work', input: { role: 'researcher', instructions: 'Run experiment' } }],
+      ['blk-est-inv', 'rh_mission_organization', { operation: 'establish_investigation', input: { mandate: 'New line' } }],
+      ['blk-rev-assign', 'rh_mission_organization', { operation: 'revise_assignment', input: { assignment_id: 'assign.res.1', instructions: 'Change direction' } }],
+      ['blk-stop-line', 'rh_mission_organization', { operation: 'set_work_state', input: { target_kind: 'assignment', target_id: 'assign.res.1', state: 'withdrawn' } }],
+      ['blk-stop-inv', 'rh_mission_organization', { operation: 'set_work_state', input: { target_kind: 'responsibility', target_id: 'resp.inv.1', state: 'suspended' } }],
+    ] as const) {
+      const res = await h.invokeRole1('turn-1', callId, tool, args as JsonObject)
+      assert.equal(res.success, false, `expected ${callId} rejected`)
+      const body = JSON.parse(res.contentItems[0]!.text)
+      assert.equal(body.status, 'rejected')
+      assert.equal(body.error.code, 'peer_deliberation_required')
+      assert.equal(body.error.outcome, 'not_executed')
+      assert.ok(body.correction.next_call)
+      assert.ok(body.correction.incumbent_fallback_call)
+    }
+    assert.equal(h.orgWrites.length, 0)
+    assert.equal(h.semanticOps.filter((op) => op.operation === 'record_strategy').length, 0)
+
+    // 3. Rote & formal-review writes SUCCEED while locked!
+    const roteCtx = await h.invokeRole1('turn-1', 'ok-ctx', 'rh_mission', { operation: 'record_context', input: { note: 'Synthesis note' } })
+    assert.equal(roteCtx.success, true)
+    const revAssign = await h.invokeRole1('turn-1', 'ok-rev-assign', 'rh_mission_organization', {
+      operation: 'assign_work',
+      input: { role: 'admission_reviewer', instructions: 'Review claim' },
+    })
+    assert.equal(revAssign.success, true)
+    const revRevise = await h.invokeRole1('turn-1', 'ok-rev-revise', 'rh_mission_organization', {
+      operation: 'revise_assignment',
+      input: { assignment_id: 'assign.rev.1', instructions: 'Clarify review scope' },
+    })
+    assert.equal(revRevise.success, true)
+    const revComplete = await h.invokeRole1('turn-1', 'ok-rev-close', 'rh_mission_organization', {
+      operation: 'set_work_state',
+      input: { target_kind: 'assignment', target_id: 'assign.rev.1', state: 'completed' },
+    })
+    assert.equal(revComplete.success, true)
+    const maintGrant = await h.invokeRole1('turn-1', 'ok-maint', 'rh_mission_organization', {
+      operation: 'grant_maintenance',
+      input: { responsibility_id: 'resp.inv.1' },
+    })
+    assert.equal(maintGrant.success, true)
+    assert.equal(h.orgWrites.length, 4)
+
+    // 4. begin alone keeps strategic writes LOCKED; close before exchange fails with peer_exchange_required!
+    backend.responseFn = () => 'Independent peer take: test Selmer obstruction first.'
+    const beginRes = await h.invokeRole1('turn-1', 'b1', PEER_DISCUSS_TOOL_NAME, {
+      operation: 'begin',
+      question: 'Prioritize line A or line B?',
+      draft: 'Role1 draft: pivot to line B.',
+    })
+    const beginBody = JSON.parse(beginRes.contentItems[0]!.text)
+    assert.equal(beginBody.status, 'ok')
+    assert.equal(beginBody.parallel_split_attached, false)
+    const runId = String(beginBody.run_id)
+
+    const closeBeforeExchange = await h.invokeRole1('turn-1', 'cl-early', PEER_DISCUSS_TOOL_NAME, {
+      operation: 'close',
+      run_id: runId,
+      expected_revision: 1,
+      summary: 'Trying to skip exchange.',
+    })
+    assert.equal(JSON.parse(closeBeforeExchange.contentItems[0]!.text).error.code, 'peer_exchange_required')
+
+    const stratAfterBegin = await h.invokeRole1('turn-1', 'blk-after-begin', 'rh_mission', {
+      operation: 'record_strategy',
+      input: { mission_continuation: 'continue' },
+    })
+    assert.equal(stratAfterBegin.success, false)
+    assert.equal(JSON.parse(stratAfterBegin.contentItems[0]!.text).error.code, 'peer_deliberation_required')
+    assert.equal(JSON.parse(stratAfterBegin.contentItems[0]!.text).open_run.run_id, runId)
+
+    // 5. Exchange returning CONTINUE (or missing verdict) with rounds remaining -> close fails with peer_convergence_required!
+    backend.responseFn = () => 'Line B lacks a local-global bridge; clarify hypothesis 2.\nPEER_VERDICT: CONTINUE'
+    const ex1 = await h.invokeRole1('turn-1', 'ex1', PEER_DISCUSS_TOOL_NAME, {
+      operation: 'exchange',
+      run_id: runId,
+      expected_revision: 1,
+      message: 'Comparing my line B draft against your Selmer note.',
+    })
+    const ex1Body = JSON.parse(ex1.contentItems[0]!.text)
+    assert.equal(ex1Body.peer_verdict, 'continue')
+    assert.equal(ex1Body.can_close, false)
+
+    const closeBeforeConcur = await h.invokeRole1('turn-1', 'cl-noconcur', PEER_DISCUSS_TOOL_NAME, {
+      operation: 'close',
+      run_id: runId,
+      expected_revision: 2,
+      summary: 'Shutting down prematurely.',
+    })
+    const closeNoConcurBody = JSON.parse(closeBeforeConcur.contentItems[0]!.text)
+    assert.equal(closeNoConcurBody.error.code, 'peer_convergence_required')
+    assert.equal(closeNoConcurBody.error.rounds_remaining, 1)
+
+    // 6. Exchange returning CONCUR -> close succeeds (resolution='agreed') -> strategic writes UNLOCK for turn-1!
+    backend.responseFn = () => 'Hypothesis 2 bridge addresses my objection.\nPEER_VERDICT: CONCUR'
+    const ex2 = await h.invokeRole1('turn-1', 'ex2', PEER_DISCUSS_TOOL_NAME, {
+      operation: 'exchange',
+      run_id: runId,
+      expected_revision: 2,
+      message: 'Adding explicit local-global bridge discriminator to line B.',
+    })
+    const ex2Body = JSON.parse(ex2.contentItems[0]!.text)
+    assert.equal(ex2Body.peer_verdict, 'concur')
+    assert.equal(ex2Body.can_close, true)
+
+    const closed = await h.invokeRole1('turn-1', 'cl-ok', PEER_DISCUSS_TOOL_NAME, {
+      operation: 'close',
+      run_id: runId,
+      expected_revision: 3,
+      summary: 'Agreed to pivot to line B with explicit bridge test.',
+    })
+    const closedBody = JSON.parse(closed.contentItems[0]!.text)
+    assert.equal(closedBody.status, 'closed')
+    assert.equal(closedBody.resolution, 'agreed')
+
+    // orient now reports strategic_writes_locked: false and authorized_run_id = runId.
+    const orientUnlocked = await h.invokeRole1('turn-1', 'o2', 'rh_mission', { operation: 'orient', input: {} })
+    const orientUnlockedBody = JSON.parse(orientUnlocked.contentItems[0]!.text)
+    assert.equal(orientUnlockedBody.role1_paired_collaboration.strategic_writes_locked, false)
+    assert.equal(orientUnlockedBody.role1_paired_collaboration.authorized_run_id, runId)
+
+    // Multiple strategic writes succeed within turn-1 commit window!
+    const stratOk = await h.invokeRole1('turn-1', 'ok-strat', 'rh_mission', {
+      operation: 'record_strategy',
+      input: { mission_continuation: 'continue' },
+    })
+    assert.equal(stratOk.success, true)
+    const assignOk = await h.invokeRole1('turn-1', 'ok-assign-res', 'rh_mission_organization', {
+      operation: 'assign_work',
+      input: { role: 'researcher', instructions: 'Run bridge discriminator' },
+    })
+    assert.equal(assignOk.success, true)
+    const stopOk = await h.invokeRole1('turn-1', 'ok-stop-old', 'rh_mission_organization', {
+      operation: 'set_work_state',
+      input: { target_kind: 'assignment', target_id: 'assign.res.1', state: 'withdrawn' },
+    })
+    assert.equal(stopOk.success, true)
+
+    const persistedRun = h.peerController.readRun(runId)!
+    assert.equal(persistedRun.committedOperations?.length, 3)
+
+    // 7. Next turn (turn-2) AUTOMATICALLY RE-LOCKS strategic writes!
+    const orientRelocked = await h.invokeRole1('turn-2', 'o3', 'rh_mission', { operation: 'orient', input: {} })
+    assert.equal(JSON.parse(orientRelocked.contentItems[0]!.text).role1_paired_collaboration.strategic_writes_locked, true)
+
+    const relockedStrat = await h.invokeRole1('turn-2', 'blk-turn2', 'rh_mission', {
+      operation: 'record_strategy',
+      input: { mission_continuation: 'continue' },
+    })
+    assert.equal(relockedStrat.success, false)
+    assert.equal(JSON.parse(relockedStrat.contentItems[0]!.text).error.code, 'peer_deliberation_required')
+  })
+})
+
+// Option 2 Suite 3: Dissent at max_rounds without deadlock veto + verbatim peer_final_dissent preservation.
+test('Option 2 Suite 3: resolves dissent at max_rounds without deadlock veto and preserves verbatim peer_final_dissent', async () => {
+  await withTempDir('rh-peer-opt2-dissent-', async (dir) => {
+    const backend = new FakePeerBackend()
+    const h = await createOption2HostHarness(dir, PAIRED_POLICY, backend)
+
+    backend.responseFn = () => 'Independent analysis: focus on p-adic L-function.'
+    const beginBody = JSON.parse(
+      (await h.invokeRole1('turn-1', 'b1', PEER_DISCUSS_TOOL_NAME, {
+        operation: 'begin',
+        question: 'Should we invest in spectral line C?',
+        draft: 'Draft: yes, invest in spectral line C.',
+      })).contentItems[0]!.text,
+    )
+    const runId = String(beginBody.run_id)
+
+    // Round 2 (rounds remaining = 1): even if peer says DISSENT, Role1 must address objection in remaining round!
+    backend.responseFn = () =>
+      'I disagree with spectral line C.\nPEER_VERDICT: DISSENT\nPEER_DISSENT_STATEMENT: Spectral trace formula has unproved error bound.'
+    const ex1Body = JSON.parse(
+      (await h.invokeRole1('turn-1', 'e1', PEER_DISCUSS_TOOL_NAME, {
+        operation: 'exchange',
+        run_id: runId,
+        expected_revision: 1,
+        message: 'Spectral line C has promising numerics.',
+      })).contentItems[0]!.text,
+    )
+    assert.equal(ex1Body.peer_verdict, 'dissent')
+    assert.equal(ex1Body.can_close, false)
+
+    const earlyDissentClose = JSON.parse(
+      (await h.invokeRole1('turn-1', 'cl-early', PEER_DISCUSS_TOOL_NAME, {
+        operation: 'close',
+        run_id: runId,
+        expected_revision: 2,
+        summary: 'Closing early despite remaining round.',
+        unresolved_disagreements: ['Peer doubts error bound'],
+      })).contentItems[0]!.text,
+    )
+    assert.equal(earlyDissentClose.error.code, 'peer_convergence_required')
+
+    // Round 3 (max_rounds = 3 reached): peer maintains verbatim DISSENT.
+    const exactVerbatimDissent = 'Spectral trace formula lacks an unconditional remainder bound for conductor > 10^6.'
+    backend.responseFn = () =>
+      `Still unconvinced after reply.\nPEER_VERDICT: DISSENT\nPEER_DISSENT_STATEMENT: ${exactVerbatimDissent}`
+    const ex2Body = JSON.parse(
+      (await h.invokeRole1('turn-1', 'e2', PEER_DISCUSS_TOOL_NAME, {
+        operation: 'exchange',
+        run_id: runId,
+        expected_revision: 2,
+        message: 'We will gate line C behind an explicit remainder-bound check first.',
+      })).contentItems[0]!.text,
+    )
+    assert.equal(ex2Body.peer_verdict, 'dissent')
+    assert.equal(ex2Body.can_close, true)
+    assert.equal(ex2Body.rounds_remaining, 0)
+
+    // Close without unresolved_disagreements -> rejected with peer_dissent_acknowledgment_required!
+    const missingAck = JSON.parse(
+      (await h.invokeRole1('turn-1', 'cl-noack', PEER_DISCUSS_TOOL_NAME, {
+        operation: 'close',
+        run_id: runId,
+        expected_revision: 3,
+        summary: 'Proceeding with gated spectral line C.',
+      })).contentItems[0]!.text,
+    )
+    assert.equal(missingAck.error.code, 'peer_dissent_acknowledgment_required')
+
+    const emptyAck = JSON.parse(
+      (await h.invokeRole1('turn-1', 'cl-emptyack', PEER_DISCUSS_TOOL_NAME, {
+        operation: 'close',
+        run_id: runId,
+        expected_revision: 3,
+        summary: 'Proceeding with gated spectral line C.',
+        unresolved_disagreements: [],
+      })).contentItems[0]!.text,
+    )
+    assert.equal(emptyAck.error.code, 'peer_dissent_acknowledgment_required')
+
+    // Close WITH non-empty unresolved_disagreements -> succeeds with resolved_with_dissent + verbatim peer_final_dissent!
+    const closedBody = JSON.parse(
+      (await h.invokeRole1('turn-1', 'cl-ok', PEER_DISCUSS_TOOL_NAME, {
+        operation: 'close',
+        run_id: runId,
+        expected_revision: 3,
+        summary: 'Proceeding with gated spectral line C despite peer dissent.',
+        unresolved_disagreements: ['Peer believes remainder bound blocks line C'],
+      })).contentItems[0]!.text,
+    )
+    assert.equal(closedBody.status, 'closed')
+    assert.equal(closedBody.resolution, 'resolved_with_dissent')
+    assert.equal(closedBody.peer_final_dissent, exactVerbatimDissent)
+
+    const savedRun = h.peerController.readRun(runId)!
+    assert.equal(savedRun.resolution, 'resolved_with_dissent')
+    assert.equal(savedRun.peerFinalDissent, exactVerbatimDissent)
+
+    // Strategic write UNLOCKS cleanly (no deadlock veto!).
+    const stratOk = await h.invokeRole1('turn-1', 'w1', 'rh_mission', {
+      operation: 'record_strategy',
+      input: { mission_continuation: 'continue' },
+    })
+    assert.equal(stratOk.success, true)
+  })
+})
+
+// Option 2 Suite 4: 1A Parallel Auto-Split, deduplication, seamless begin attachment (zero duplicate blind call),
+// pause cancellation preserving peerSessionId, Host auto-split trigger signals, and v1 backward compatibility.
+test('Option 2 Suite 4: 1A parallel auto-split attaches seamlessly on begin, deduplicates, handles pause/v1-load, and wires Host triggers', async () => {
+  await withTempDir('rh-peer-opt2-split-', async (dir) => {
+    // 4a. Verify backward compatibility when loading a legacy v1 file without pendingSplits/lastAutoSplitCutByHolder.
+    const legacyStatePath = path.join(dir, 'role1-peer-deliberations.json')
+    await fs.promises.writeFile(
+      legacyStatePath,
+      JSON.stringify({ version: 1, missionId: 'mission.split', holders: {}, runs: {}, turnMarkers: {}, provenanceLog: [] }),
+    )
+
+    let resolvePrompt!: (value: { text: string; stopReason: string }) => void
+    let promptGate: Promise<{ text: string; stopReason: string }> | null = null
+    const backend = new FakePeerBackend()
+    const origPrompt = backend.prompt.bind(backend)
+    backend.prompt = async (sessionId: string, text: string) => {
+      if (promptGate) {
+        backend.prompts.push({ sessionId, text })
+        const p = promptGate
+        promptGate = null
+        return p
+      }
+      return origPrompt(sessionId, text)
+    }
+
+    const controller = new Role1PeerDeliberationController({
+      missionId: 'mission.split',
+      runtimeDir: dir,
+      backend,
+    })
+
+    // Start a slow background parallel split on proof_progress.
+    promptGate = new Promise((resolve) => { resolvePrompt = resolve })
+    const s1 = await controller.startParallelSplit({
+      holderGeneration: CALLER_A.participantId,
+      caller: CALLER_A,
+      policy: PAIRED_POLICY,
+      storeCut: SAMPLE_STORE_CUT,
+      cutFingerprint: 'fp-proof-1',
+      triggerKind: 'proof_progress',
+      triggerSummary: 'New A1 candidate opened',
+    })
+    assert.equal(s1.status, 'started')
+    assert.ok(s1.splitId)
+
+    // Repeated call while running deduplicates with already_active (ZERO duplicate Gemini call!).
+    const dupWhileRunning = await controller.startParallelSplit({
+      holderGeneration: CALLER_A.participantId,
+      caller: CALLER_A,
+      policy: PAIRED_POLICY,
+      storeCut: SAMPLE_STORE_CUT,
+      cutFingerprint: 'fp-proof-1',
+      triggerKind: 'proof_progress',
+      triggerSummary: 'New A1 candidate opened',
+    })
+    assert.equal(dupWhileRunning.status, 'already_active')
+    assert.equal(dupWhileRunning.splitId, s1.splitId)
+
+    // Role1 calls begin WHILE split is still running -> awaits the in-flight split and attaches with ZERO 2nd prompt!
+    const secretDraft = 'ROLE1_PRIVATE_DRAFT_PARALLEL_42'
+    const beginPromise = controller.execute(
+      {
+        operation: 'begin',
+        question: 'How should we triage the new A1 candidate?',
+        draft: secretDraft,
+        store_refs: ['candidate:c-9@1'],
+      },
+      { caller: CALLER_A, turnId: 'turn-1', holderGeneration: CALLER_A.participantId, policy: PAIRED_POLICY, storeCut: SAMPLE_STORE_CUT },
+    )
+    resolvePrompt({ text: 'Parallel blind Gemini assessment: verify Lemma 7 hypothesis first.', stopReason: 'end_turn' })
+    const beginRes = await beginPromise
+    assert.equal(beginRes.status, 'ok')
+    assert.equal(beginRes.parallel_split_attached, true)
+    assert.equal(beginRes.split_id, s1.splitId)
+    assert.equal(beginRes.draft_withheld, true)
+    assert.equal(beginRes.peer_independent_draft, 'Parallel blind Gemini assessment: verify Lemma 7 hypothesis first.')
+    assert.equal(backend.prompts.length, 1, 'must NOT issue a second blind Gemini prompt on attached split')
+    assert.equal(backend.prompts[0]!.text.includes(secretDraft), false)
+    assert.equal(controller.readSplit(s1.splitId!)?.status, 'attached')
+
+    // Deduplication after completion/attachment returns already_completed.
+    const dupAfterAttach = await controller.startParallelSplit({
+      holderGeneration: CALLER_A.participantId,
+      caller: CALLER_A,
+      policy: PAIRED_POLICY,
+      storeCut: SAMPLE_STORE_CUT,
+      cutFingerprint: 'fp-proof-1',
+      triggerKind: 'proof_progress',
+      triggerSummary: 'New A1 candidate opened',
+    })
+    assert.equal(dupAfterAttach.status, 'already_completed')
+
+    // Exchange 1 on attached parallel split reveals BOTH Role1's question, store_refs, AND withheld draft!
+    backend.responseFn = () => 'Confirmed.\nPEER_VERDICT: CONCUR'
+    const ex1 = await controller.execute(
+      { operation: 'exchange', run_id: String(beginRes.run_id), expected_revision: 1, message: 'Let us compare.' },
+      { caller: CALLER_A, turnId: 'turn-1', holderGeneration: CALLER_A.participantId, policy: PAIRED_POLICY, storeCut: SAMPLE_STORE_CUT },
+    )
+    assert.equal(ex1.status, 'ok')
+    assert.equal(ex1.draft_revealed, true)
+    assert.ok(backend.prompts[1]!.text.includes(secretDraft))
+    assert.ok(backend.prompts[1]!.text.includes('How should we triage the new A1 candidate?'))
+    assert.ok(backend.prompts[1]!.text.includes('candidate:c-9@1'))
+
+    // Pause mid-split cancels cleanly (status='interrupted') AND preserves peerSessionId!
+    const savedSessionId = controller.readRun(String(beginRes.run_id))!.peerSessionId
+    promptGate = new Promise(() => { /* intentionally never resolves until pause aborts */ })
+    const s2 = await controller.startParallelSplit({
+      holderGeneration: CALLER_A.participantId,
+      caller: CALLER_A,
+      policy: PAIRED_POLICY,
+      storeCut: SAMPLE_STORE_CUT,
+      cutFingerprint: 'fp-line-2',
+      triggerKind: 'line_transition',
+      triggerSummary: 'Researcher line completed',
+    })
+    assert.equal(s2.status, 'started')
+    // Yield microtasks so ensureSession completes and prompt begins.
+    await new Promise((r) => setTimeout(r, 15))
+    await controller.pause()
+    assert.equal(backend.cancelled >= 1, true)
+    assert.equal(controller.readSplit(s2.splitId!)?.status, 'interrupted')
+
+    // Cold reload verifies peerSessionId is preserved and a new split resumes the exact session.
+    const backend2 = new FakePeerBackend()
+    const controller2 = new Role1PeerDeliberationController({
+      missionId: 'mission.split',
+      runtimeDir: dir,
+      backend: backend2,
+    })
+    const s3 = await controller2.startParallelSplit({
+      holderGeneration: CALLER_A.participantId,
+      caller: CALLER_A,
+      policy: PAIRED_POLICY,
+      storeCut: SAMPLE_STORE_CUT,
+      cutFingerprint: 'fp-resume-3',
+      triggerKind: 'mission_resumed',
+      triggerSummary: 'Resumed after pause',
+    })
+    assert.equal(s3.status, 'started')
+    await new Promise((r) => setTimeout(r, 20))
+    assert.equal(controller2.readSplit(s3.splitId!)?.status, 'ready')
+    assert.equal(backend2.sessionRequests[0]!.existingSessionId, savedSessionId)
+
+    // Failed split falls back gracefully on begin to a fresh backend call once (succeeding if backend recovered).
+    backend2.nextError = new Error('Transient peer error during background split')
+    const sFail = await controller2.startParallelSplit({
+      holderGeneration: CALLER_A.participantId,
+      caller: CALLER_A,
+      policy: PAIRED_POLICY,
+      storeCut: SAMPLE_STORE_CUT,
+      cutFingerprint: 'fp-fail-4',
+      triggerKind: 'proof_progress',
+      triggerSummary: 'Transient error cut',
+    })
+    assert.equal(sFail.status, 'started')
+    await new Promise((r) => setTimeout(r, 20))
+    assert.equal(controller2.readSplit(sFail.splitId!)?.status, 'failed')
+    assert.equal(controller2.readSplit(sFail.splitId!)?.errorCode, 'peer_backend_error')
+    const fallbackBegin = await controller2.execute(
+      { operation: 'begin', question: 'Recover after failed split', draft: 'Draft after fail' },
+      { caller: CALLER_A, turnId: 'turn-recover', holderGeneration: CALLER_A.participantId, policy: PAIRED_POLICY, storeCut: SAMPLE_STORE_CUT },
+    )
+    assert.equal(fallbackBegin.status, 'ok')
+    assert.equal(fallbackBegin.parallel_split_attached, false)
+
+    // 4b. Host-level 1A auto-split trigger via ParticipantMissionHost.maybeTriggerRole1AutoSplit.
+    await withTempDir('rh-peer-opt2-host-split-', async (hostDir) => {
+      const hostBackend = new FakePeerBackend()
+      hostBackend.responseFn = () => 'Host auto-split independent assessment.'
+      const h = await createOption2HostHarness(hostDir, PAIRED_POLICY, hostBackend)
+      const trigger = (mission: JsonObject) =>
+        (h.host as unknown as { maybeTriggerRole1AutoSplit(m: JsonObject): void; work: Map<string, Promise<void>> }).maybeTriggerRole1AutoSplit(mission)
+      const drainWork = async () => {
+        const work = (h.host as unknown as { work: Map<string, Promise<void>> }).work
+        await Promise.all([...work.values()])
+        await new Promise((r) => setTimeout(r, 20))
+      }
+
+      // First trigger: mission_resumed.
+      trigger({ proof_progress_key: 'empty' })
+      await drainWork()
+      assert.equal(hostBackend.prompts.length, 1)
+      assert.ok(hostBackend.prompts[0]!.text.includes('Trigger Kind: mission_resumed'))
+
+      // Identical poll -> deduplicated (still 1 prompt).
+      trigger({ proof_progress_key: 'empty' })
+      await drainWork()
+      assert.equal(hostBackend.prompts.length, 1)
+
+      // Formal review assignment completion is IGNORED by strategicLineTransitions (still 1 prompt).
+      h.setRow('assignment', 'assign.rev.1', {
+        role: 'admission_reviewer',
+        instructions: 'Review intermediate claim.',
+        lifecycle: 'completed',
+        parent_assignment_id: null,
+        current_holder_participant_id: 'p-rev-1',
+        responsibility_id: 'mission.role1',
+      }, 2)
+      await (h.host as unknown as { reloadOrganization(): Promise<void> }).reloadOrganization()
+      trigger({ proof_progress_key: 'empty' })
+      await drainWork()
+      assert.equal(hostBackend.prompts.length, 1)
+
+      // proof_progress_key changes -> triggers proof_progress split (superseding previous ready split).
+      trigger({ proof_progress_key: 'a1-open-1' })
+      await drainWork()
+      assert.equal(hostBackend.prompts.length, 2)
+      assert.ok(hostBackend.prompts[1]!.text.includes('Trigger Kind: proof_progress'))
+
+      // Researcher assignment completes -> triggers line_transition split!
+      h.setRow('assignment', 'assign.res.1', {
+        role: 'researcher',
+        instructions: 'Check lemma A.',
+        lifecycle: 'completed',
+        parent_assignment_id: null,
+        current_holder_participant_id: 'p-res-1',
+        responsibility_id: 'resp.inv.1',
+      }, 2)
+      await (h.host as unknown as { reloadOrganization(): Promise<void> }).reloadOrganization()
+      trigger({ proof_progress_key: 'a1-open-1' })
+      await drainWork()
+      assert.equal(hostBackend.prompts.length, 3)
+      assert.ok(hostBackend.prompts[2]!.text.includes('Trigger Kind: line_transition'))
+
+      // orient exposes the ready active_split, and begin attaches directly with ZERO 4th prompt!
+      const orientBody = JSON.parse((await h.invokeRole1('turn-1', 'o-split', 'rh_mission', { operation: 'orient', input: {} })).contentItems[0]!.text)
+      assert.equal(orientBody.role1_paired_collaboration.active_split.status, 'ready')
+      assert.equal(orientBody.role1_paired_collaboration.active_split.trigger_kind, 'line_transition')
+
+      const beginBody = JSON.parse(
+        (await h.invokeRole1('turn-1', 'b-attach', PEER_DISCUSS_TOOL_NAME, {
+          operation: 'begin',
+          question: 'Next step after lemma A completed?',
+          draft: 'Role1 draft after lemma A.',
+        })).contentItems[0]!.text,
+      )
+      assert.equal(beginBody.parallel_split_attached, true)
+      assert.equal(hostBackend.prompts.length, 3)
+    })
+  })
+})
+
+// Option 2 Suite 5: Pause/resume right after close (before first commit) preserves commit window on unchanged strategy_reference, then re-locks!
+test('Option 2 Suite 5: pause/resume right after close preserves commit window on unchanged strategy_reference and re-locks after commit or strategy drift', async () => {
+  await withTempDir('rh-peer-opt2-resume-window-', async (dir) => {
+    const strategyRev = { rev: 5 }
+    const backend1 = new FakePeerBackend()
+    const h1 = await createOption2HostHarness(dir, PAIRED_POLICY, backend1, strategyRev)
+
+    // Turn 1: complete begin -> exchange (CONCUR) -> close, then pause BEFORE committing!
+    const b1 = JSON.parse(
+      (await h1.invokeRole1('turn-1', 'b1', PEER_DISCUSS_TOOL_NAME, {
+        operation: 'begin',
+        question: 'Resume window Q',
+        draft: 'Resume window draft',
+      })).contentItems[0]!.text,
+    )
+    backend1.responseFn = () => 'Agreed.\nPEER_VERDICT: CONCUR'
+    await h1.invokeRole1('turn-1', 'e1', PEER_DISCUSS_TOOL_NAME, {
+      operation: 'exchange',
+      run_id: b1.run_id,
+      expected_revision: 1,
+      message: 'Merging before pause.',
+    })
+    const cl1 = JSON.parse(
+      (await h1.invokeRole1('turn-1', 'cl1', PEER_DISCUSS_TOOL_NAME, {
+        operation: 'close',
+        run_id: b1.run_id,
+        expected_revision: 2,
+        summary: 'Agreed prior to pause.',
+      })).contentItems[0]!.text,
+    )
+    assert.equal(cl1.status, 'closed')
+    await h1.peerController.pause()
+    await h1.peerController.close()
+
+    // Cold reload Host & controller on the SAME runtimeDir -> Turn 2 with unchanged strategy_reference (rev 5)!
+    const backend2 = new FakePeerBackend()
+    const h2 = await createOption2HostHarness(dir, PAIRED_POLICY, backend2, strategyRev)
+
+    // Both record_strategy AND follow-up assign_work in resumed turn-2 succeed!
+    const stratAfterResume = await h2.invokeRole1('turn-2', 'w-strat', 'rh_mission', {
+      operation: 'record_strategy',
+      input: { mission_continuation: 'continue' },
+    })
+    assert.equal(stratAfterResume.success, true)
+    assert.equal(h2.peerController.readProvenanceLog().at(-1)?.provenance, 'paired_deliberated')
+    assert.equal(h2.peerController.readProvenanceLog().at(-1)?.runId, b1.run_id)
+
+    const orgAfterResume = await h2.invokeRole1('turn-2', 'w-org', 'rh_mission_organization', {
+      operation: 'assign_work',
+      input: { role: 'researcher', instructions: 'Follow-up in same resumed commit turn' },
+    })
+    assert.equal(orgAfterResume.success, true)
+
+    // Turn 3 after commit AUTOMATICALLY RE-LOCKS!
+    const turn3Blocked = await h2.invokeRole1('turn-3', 'w-t3', 'rh_mission', {
+      operation: 'record_strategy',
+      input: { mission_continuation: 'continue' },
+    })
+    assert.equal(turn3Blocked.success, false)
+    assert.equal(JSON.parse(turn3Blocked.contentItems[0]!.text).error.code, 'peer_deliberation_required')
+
+    // If strategy_reference changed externally before the first commit, the unused closed run does NOT unlock!
+    const b2 = JSON.parse(
+      (await h2.invokeRole1('turn-3', 'b2', PEER_DISCUSS_TOOL_NAME, {
+        operation: 'begin',
+        question: 'Drift Q',
+        draft: 'Drift D',
+      })).contentItems[0]!.text,
+    )
+    backend2.responseFn = () => 'Agreed.\nPEER_VERDICT: CONCUR'
+    await h2.invokeRole1('turn-3', 'e2', PEER_DISCUSS_TOOL_NAME, {
+      operation: 'exchange',
+      run_id: b2.run_id,
+      expected_revision: 1,
+      message: 'Merge.',
+    })
+    await h2.invokeRole1('turn-3', 'cl2', PEER_DISCUSS_TOOL_NAME, {
+      operation: 'close',
+      run_id: b2.run_id,
+      expected_revision: 2,
+      summary: 'Closed on rev 6.',
+    })
+    strategyRev.rev += 10 // Strategy moved externally before turn-4!
+    const driftBlocked = await h2.invokeRole1('turn-4', 'w-drift', 'rh_mission', {
+      operation: 'record_strategy',
+      input: { mission_continuation: 'continue' },
+    })
+    assert.equal(driftBlocked.success, false)
+    assert.equal(JSON.parse(driftBlocked.contentItems[0]!.text).error.code, 'peer_deliberation_required')
+  })
+})
+
+// Option 2 Suite 6: on_peer_unavailable (degrade_to_solo_with_notice vs pause_role1) write-gate rules.
+test('Option 2 Suite 6: degrade_to_solo_with_notice unlocks only after observed peer unavailability on that turn; pause_role1 never unlocks writes', async () => {
+  await withTempDir('rh-peer-opt2-unavail-', async (dir) => {
+    // 6a. degrade_to_solo_with_notice
+    const dirDegrade = path.join(dir, 'degrade')
+    await fs.promises.mkdir(dirDegrade, { recursive: true })
+    const b1 = new FakePeerBackend()
+    const h1 = await createOption2HostHarness(dirDegrade, PAIRED_POLICY, b1)
+
+    // Locked BEFORE unavailability is observed.
+    const preFail = await h1.invokeRole1('turn-1', 'w-pre', 'rh_mission', {
+      operation: 'record_strategy',
+      input: { mission_continuation: 'continue' },
+    })
+    assert.equal(preFail.success, false)
+
+    // Peer fails on begin -> returns peer_unavailable with degrade_to_solo_with_notice.
+    b1.nextError = new Error('429 RESOURCE_EXHAUSTED: Gemini peer quota exhausted')
+    const failRes = JSON.parse(
+      (await h1.invokeRole1('turn-1', 'b-fail', PEER_DISCUSS_TOOL_NAME, {
+        operation: 'begin',
+        question: 'Q',
+        draft: 'D',
+      })).contentItems[0]!.text,
+    )
+    assert.equal(failRes.status, 'peer_unavailable')
+    assert.equal(failRes.action, 'degrade_to_solo_with_notice')
+
+    // Now strategic write UNLOCKS for turn-1 with peer_unavailable provenance!
+    const postFail = await h1.invokeRole1('turn-1', 'w-post', 'rh_mission', {
+      operation: 'record_strategy',
+      input: { mission_continuation: 'continue' },
+    })
+    assert.equal(postFail.success, true)
+    assert.equal(h1.peerController.readProvenanceLog().at(-1)?.provenance, 'peer_unavailable')
+
+    // Turn 2 is LOCKED again!
+    const turn2Locked = await h1.invokeRole1('turn-2', 'w-t2', 'rh_mission', {
+      operation: 'record_strategy',
+      input: { mission_continuation: 'continue' },
+    })
+    assert.equal(turn2Locked.success, false)
+    assert.equal(JSON.parse(turn2Locked.contentItems[0]!.text).error.code, 'peer_deliberation_required')
+
+    // 6b. pause_role1
+    const dirPause = path.join(dir, 'pause')
+    await fs.promises.mkdir(dirPause, { recursive: true })
+    const b2 = new FakePeerBackend()
+    const pausePolicy: PairedRole1CollaborationPolicy = { ...PAIRED_POLICY, on_peer_unavailable: 'pause_role1' }
+    const h2 = await createOption2HostHarness(dirPause, pausePolicy, b2)
+
+    b2.nextError = new Error('429 RESOURCE_EXHAUSTED: Gemini peer quota exhausted')
+    const pauseBegin = JSON.parse(
+      (await h2.invokeRole1('turn-1', 'b-pause', PEER_DISCUSS_TOOL_NAME, {
+        operation: 'begin',
+        question: 'Q',
+        draft: 'D',
+      })).contentItems[0]!.text,
+    )
+    assert.equal(pauseBegin.status, 'peer_unavailable')
+    assert.equal(pauseBegin.action, 'pause_role1')
+    assert.equal(h2.pauseRequests.length, 1)
+
+    // pause_role1 MUST NEVER unlock strategic writes!
+    const stillLocked = await h2.invokeRole1('turn-1', 'w-still-locked', 'rh_mission', {
+      operation: 'record_strategy',
+      input: { mission_continuation: 'continue' },
+    })
+    assert.equal(stillLocked.success, false)
+    assert.equal(JSON.parse(stillLocked.contentItems[0]!.text).error.code, 'peer_deliberation_required')
+  })
+})
+
+// Option 2 Suite 7: solo mode has ZERO write-lock and ZERO orient delta!
+test('Option 2 Suite 7: solo mode has zero strategic write-lock and zero orient delta', async () => {
+  await withTempDir('rh-peer-opt2-solo-', async (dir) => {
+    const backend = new FakePeerBackend()
+    const h = await createOption2HostHarness(dir, SOLO_POLICY, backend)
+
+    const orientSolo = await h.invokeRole1('turn-1', 'o-solo', 'rh_mission', { operation: 'orient', input: {} })
+    assert.equal(orientSolo.success, true)
+    const orientSoloBody = JSON.parse(orientSolo.contentItems[0]!.text)
+    assert.equal('role1_paired_collaboration' in orientSoloBody, false)
+
+    const stratSolo = await h.invokeRole1('turn-1', 's-solo', 'rh_mission', {
+      operation: 'record_strategy',
+      input: { mission_continuation: 'continue' },
+    })
+    assert.equal(stratSolo.success, true)
+
+    const assignSolo = await h.invokeRole1('turn-1', 'a-solo', 'rh_mission_organization', {
+      operation: 'assign_work',
+      input: { role: 'researcher', instructions: 'Solo researcher work' },
+    })
+    assert.equal(assignSolo.success, true)
+    assert.equal(backend.prompts.length, 0)
+    assert.equal(h.peerController.readProvenanceLog().at(-1)?.provenance, 'solo_selected')
   })
 })

@@ -1841,6 +1841,30 @@ and closed `role1_collaboration`: either `{"mode": "solo"}` or
 v3 contracts remain strictly `openai` with no `runtime` or
 `role1_collaboration` fields.
 
+Under paired `role1_collaboration`, the Host enforces Option 2 Split -> Merge ->
+Commit deliberation without changing Core's v4 `execution_policy` schema:
+Role1 strategic writes (`rh_mission:record_strategy`; `rh_mission_organization`
+`establish_investigation`, `revise_investigation`, `prepare_successor`,
+`transfer_responsibility`, non-formal-review `assign_work` and
+`revise_assignment`, and `set_work_state` except closing completed
+`admission_reviewer`, `admitter`, or `candidate_a1_reviewer` assignments) are
+hard-rejected before dispatch (`peer_deliberation_required`,
+`outcome: "not_executed"`) unless authorized by a closed deliberation run for
+the current commit window (or explicit `peer_unavailable` degradation when
+`on_peer_unavailable` is `degrade_to_solo_with_notice`; `pause_role1` never
+unlocks strategic writes). Read-only tools, rote Context/Candidate/Evidence
+recording, maintenance grants, and formal review administration remain unlocked.
+The Host may prefetch an independent read-only peer split in parallel on major
+Mission events (`mission_resumed`, `proof_progress`, `line_transition`), surfaced
+on Role1 `orient` under `role1_paired_collaboration` and attached seamlessly on
+`begin` (with on-demand fallback). Role1's `draft` remains withheld until the
+first `exchange`, `close` enforces at least one `exchange` and either peer
+`PEER_VERDICT: CONCUR` or `max_rounds` with non-empty `unresolved_disagreements`
+preserving the peer's verbatim `peer_final_dissent`, and strategic writes
+automatically re-lock on the next turn after commit (preserving an unused closed
+run across pause/resume only while `strategy_reference` is unchanged). Solo mode
+and non-Role1 participants experience zero write-lock or `orient` behavior delta.
+
 The separate owner-only model transition derives one immutable revision of the
 same Mission. Historical two-field target selections (`model`,
 `reasoning_effort`) keep their exact model-only meaning: the target must name a
