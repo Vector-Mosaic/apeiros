@@ -392,7 +392,8 @@ async function absentProcess(pid: number, startTicks: number): Promise<void> {
 export function previouslyClosed(execution: ParticipantExecutionRecord, includeCertifiedUnstarted = false): boolean {
   const formerUnstarted = includeCertifiedUnstarted && execution.phase === 'failed' && execution.nativeCustodyId
     && execution.unstartedTurnFailure && same(execution.unstartedTurnFailure, execution.closedNativeCustodyRecovery?.[execution.nativeCustodyId]?.recovery ?? null)
-  if (!formerUnstarted && execution.phase !== 'completed' && execution.phase !== 'retired') return false
+  const dormantSuspended = includeCertifiedUnstarted && execution.phase === 'suspended' && execution.disposition === 'suspend'
+  if (!formerUnstarted && !dormantSuspended && execution.phase !== 'completed' && execution.phase !== 'retired') return false
   const members = [execution, ...Object.values(execution.nativeHelpers ?? {})]
   if (execution.pendingStoppedRecovery || members.some(member => {
     const id = member.nativeCustodyId, closed = id ? member.closedNativeCustodies[id] : null

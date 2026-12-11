@@ -5,6 +5,7 @@ import { missionPermissionProfileId, RELEASE_CODEX_CLI_RELATIVE_PATH } from './c
 import type { JsonObject } from './mission-bridge.js'
 import type { ParticipantExecutionRecord } from './participant-state.js'
 import { verifyHeldBeforeScope, verifyHeldRestartScope } from './participant-stopped-held-scope.js'
+import { previouslyClosed } from './participant-stopped-recovery.js'
 
 function fixture() {
   const release = 'b'.repeat(40), directory = '/opt/fixture/releases/' + release, boot = 'feedface-d552-a188-174f-a4717b310084'
@@ -163,4 +164,35 @@ test('read-only peer ACP process tree (agy root, worker, and mcp-stdio-relay) is
   acpRoot.cwd = f.binding.runtime_dir + '/other/a8e6f1e3d6ba655e'; assert.throws(() => f.run(true), /peer_acp_owner_changed/); acpRoot.cwd = peerCwd
   acpRelay.peer_acp_owner.script = '/tmp/evil.js'; assert.throws(() => f.run(true), /peer_acp_relay_changed/); acpRelay.peer_acp_owner.script = relayScript
   acpWorker.canonical_fds.push(f.file); assert.throws(() => f.run(true), /peer_acp_owner_changed/); acpWorker.canonical_fds.pop()
+})
+
+test('previouslyClosed accepts dormant suspended workers with disposition=suspend only when all custody is closed and settled', () => {
+  const closedRecord = {
+    executionId: 'dormant-1',
+    phase: 'suspended',
+    disposition: 'suspend',
+    nativeThreadId: 'thread-dormant',
+    nativeCustodyId: 'custody-dormant',
+    closedNativeCustodies: {
+      'custody-dormant': { custodyId: 'custody-dormant', executionId: 'dormant-1', nativeThreadId: 'thread-dormant' },
+    },
+    nativeCodeModeCollections: {},
+    nativeHelpers: {
+      'helper-1': {
+        nativeThreadId: 'helper-1',
+        nativeCustodyId: 'custody-helper-1',
+        closedNativeCustodies: {
+          'custody-helper-1': { custodyId: 'custody-helper-1', executionId: 'dormant-1', nativeThreadId: 'helper-1' },
+        },
+        nativeCodeModeCollections: {},
+      },
+    },
+  } as unknown as ParticipantExecutionRecord
+  assert.equal(previouslyClosed(closedRecord, true), true)
+  assert.equal(previouslyClosed(closedRecord, false), false)
+  assert.equal(previouslyClosed({ ...closedRecord, disposition: 'continue' } as unknown as ParticipantExecutionRecord, true), false)
+  assert.throws(
+    () => previouslyClosed({ ...closedRecord, closedNativeCustodies: {} } as unknown as ParticipantExecutionRecord, true),
+    /stopped_recovery_terminal_original_not_closed/,
+  )
 })
