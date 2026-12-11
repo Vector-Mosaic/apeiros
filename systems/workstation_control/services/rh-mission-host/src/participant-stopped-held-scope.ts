@@ -84,6 +84,72 @@ export function verifyUnloadedNativeProcess(before: JsonObject, execution: Parti
   const ownerProof = codeModeOwner(child,owner,native,main.uid,mainPid,binding,new Set(),new Set(),unloaded.native_pid)
   return {...identity,companion:ownerProof,companion_pipes:obj(child.code_mode_parent).stdio}
 }
+const RELEASE_AGY_CLI_RELATIVE_PATH = 'systems/workstation_control/services/rh-mission-host/runtime/agy'
+const RELEASE_ACP_RELAY_RELATIVE_PATH = 'systems/workstation_control/packages/antigravity-acp-core/dist/mcp-stdio-relay.js'
+const PEER_WORKSPACE_REL_RE = /^(?:role1-peer|formal-review-peer)\/[a-f0-9]{16}$/
+
+function peerAcpOwner(
+  proc: JsonObject,
+  byPid: ReadonlyMap<unknown, JsonObject>,
+  main: JsonObject,
+  agyExe: string,
+  relayScript: string,
+  uid: number,
+  binding: Binding,
+): JsonObject {
+  const declared = obj(proc.peer_acp_owner)
+  const role = declared.role
+  check(
+    positive(proc.pid) && positive(proc.start_ticks) && proc.uid === uid
+      && rows(proc.canonical_fds).length === 0
+      && typeof proc.cwd === 'string' && absolute(proc.cwd)
+      && PEER_WORKSPACE_REL_RE.test(path.relative(binding.runtime_dir, proc.cwd)),
+    'peer_acp_owner_changed',
+  )
+  const parent = byPid.get(proc.ppid)
+  check(
+    parent && positive(parent.pid) && positive(parent.start_ticks)
+      && declared.parent_pid === parent.pid && declared.parent_start_ticks === parent.start_ticks
+      && parent.start_ticks <= proc.start_ticks,
+    'peer_acp_parent_changed',
+  )
+  if (role === 'acp_root') {
+    check(
+      parent.pid === main.pid && proc.exe === agyExe && declared.agent === 'rh_peer_readonly'
+        && declared.root_pid === proc.pid && declared.root_start_ticks === proc.start_ticks,
+      'peer_acp_root_changed',
+    )
+    return { pid: proc.pid, start_ticks: proc.start_ticks, role, root_pid: proc.pid, root_start_ticks: proc.start_ticks, cwd: proc.cwd }
+  }
+  const root = byPid.get(declared.root_pid)
+  check(
+    root && positive(root.pid) && positive(root.start_ticks) && root.pid !== proc.pid
+      && root.ppid === main.pid && root.uid === uid && root.exe === agyExe && root.cwd === proc.cwd
+      && Object.hasOwn(root, 'peer_acp_owner') && obj(root.peer_acp_owner).role === 'acp_root'
+      && obj(root.peer_acp_owner).agent === 'rh_peer_readonly'
+      && declared.root_start_ticks === root.start_ticks && root.start_ticks <= proc.start_ticks,
+    'peer_acp_root_changed',
+  )
+  if (role === 'acp_worker') {
+    check(
+      parent.pid === root.pid && proc.exe === agyExe && proc.cwd === root.cwd
+        && declared.agent === 'rh_peer_readonly',
+      'peer_acp_worker_changed',
+    )
+    return { pid: proc.pid, start_ticks: proc.start_ticks, role, root_pid: root.pid, root_start_ticks: root.start_ticks, cwd: proc.cwd }
+  }
+  if (role === 'mcp_stdio_relay') {
+    const parentRole = Object.hasOwn(parent, 'peer_acp_owner') ? obj(parent.peer_acp_owner).role : null
+    check(
+      (parent.pid === root.pid || (parentRole === 'acp_worker' && parent.ppid === root.pid))
+        && proc.exe === main.exe && proc.cwd === root.cwd && declared.script === relayScript,
+      'peer_acp_relay_changed',
+    )
+    return { pid: proc.pid, start_ticks: proc.start_ticks, role, root_pid: root.pid, root_start_ticks: root.start_ticks, cwd: proc.cwd }
+  }
+  check(false, 'peer_acp_role_invalid')
+}
+
 function absolute(value: unknown): value is string {
   return typeof value === 'string' && path.isAbsolute(value) && path.normalize(value) === value && !value.includes('\0')
 }
@@ -125,6 +191,8 @@ function heldScopeOwners(before: JsonObject, origin: JsonObject, host: JsonObjec
     && rows(main.canonical_fds).length === 0 && absolute(main.cwd) && /^[a-f0-9]{40}$/.test(binding.release_sha)
     && main.cwd.endsWith('/releases/' + binding.release_sha), 'host_binding_changed')
   const native = path.join(main.cwd, RELEASE_CODEX_CLI_RELATIVE_PATH), profile = missionPermissionProfileId(binding.mission_id, binding.release_sha)
+  const agyExe = path.join(main.cwd, RELEASE_AGY_CLI_RELATIVE_PATH)
+  const relayScript = path.join(main.cwd, RELEASE_ACP_RELAY_RELATIVE_PATH)
   const executionById = new Map(executions.map(execution => [execution.executionId,execution]))
   const unloadedExecution = unloaded && executionById.get(unloaded.execution_id)
   check(!unloaded || (withCodeMode && unloadedExecution && !currentFamilies.has(unloaded.execution_id)
@@ -147,11 +215,16 @@ function heldScopeOwners(before: JsonObject, origin: JsonObject, host: JsonObjec
   }
   const occupied = new Set<string>(), participantFiles: JsonObject[] = []
   const codeModes: JsonObject[] = [], codeModeParents = new Set<number>(), pipeInodes = new Set<number>()
+  const peerAcpChildren: JsonObject[] = []
   let bridge = false
   for (const proc of processes) {
     if (proc.pid === mainPid || readerPids.has(Number(proc.pid)) || (unloaded && proc.pid === unloaded.native_pid)) continue
     if (withCodeMode && Object.hasOwn(proc,'code_mode_parent')) {
       codeModes.push(codeModeOwner(proc,byPid.get(proc.ppid),native,uid,mainPid,binding,pipeInodes,codeModeParents,unloaded?.native_pid))
+      continue
+    }
+    if (withCodeMode && Object.hasOwn(proc,'peer_acp_owner')) {
+      peerAcpChildren.push(peerAcpOwner(proc,byPid,main,agyExe,relayScript,uid,binding))
       continue
     }
     check(proc.uid === uid && proc.ppid === mainPid && positive(proc.pid) && proc.pid > 1, 'unbound_process')
@@ -186,6 +259,7 @@ function heldScopeOwners(before: JsonObject, origin: JsonObject, host: JsonObjec
   return { before_observed_at: before.observed_at, invocation_id: pre.InvocationID,
     ...(unloadedProcess ? {unloaded_process:unloadedProcess} : {}),
     ...(withCodeMode ? {code_mode_children:codeModes.sort((a,b)=>Number(a.pid)-Number(b.pid))} : {}),
+    ...(withCodeMode && peerAcpChildren.length ? {peer_acp_children:peerAcpChildren.sort((a,b)=>Number(a.pid)-Number(b.pid))} : {}),
     participant_files: participantFiles.sort((a,b) => String(a.execution_id).localeCompare(String(b.execution_id))) }
 }
 

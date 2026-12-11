@@ -127,3 +127,40 @@ test('a lost native thread retains its exclusive original process and transport 
   socket[0]!.host_fd=f.reader.native_control_stdio[0]!.host_fd
   assert.throws(idle,/stdio_binding/)
 })
+
+test('read-only peer ACP process tree (agy root, worker, and mcp-stdio-relay) is verified under held Code Mode scope', () => {
+  const f = fixture(), node = f.scope.before.hierarchy.nodes[0]!
+  const releaseDir = f.before.processes[0]!.cwd
+  const agyExe = releaseDir + '/systems/workstation_control/services/rh-mission-host/runtime/agy'
+  const relayScript = releaseDir + '/systems/workstation_control/packages/antigravity-acp-core/dist/mcp-stdio-relay.js'
+  const peerCwd = f.binding.runtime_dir + '/role1-peer/a8e6f1e3d6ba655e'
+  const acpRoot = {
+    pid: 120, ppid: 101, start_ticks: 2050, uid: 999, exe: agyExe, cwd: peerCwd, canonical_fds: [] as JsonObject[],
+    peer_acp_owner: { role: 'acp_root', agent: 'rh_peer_readonly', root_pid: 120, root_start_ticks: 2050, parent_pid: 101, parent_start_ticks: 2000 },
+  }
+  const acpWorker = {
+    pid: 121, ppid: 120, start_ticks: 2060, uid: 999, exe: agyExe, cwd: peerCwd, canonical_fds: [] as JsonObject[],
+    peer_acp_owner: { role: 'acp_worker', agent: 'rh_peer_readonly', root_pid: 120, root_start_ticks: 2050, parent_pid: 120, parent_start_ticks: 2050 },
+  }
+  const acpRelay = {
+    pid: 122, ppid: 121, start_ticks: 2070, uid: 999, exe: '/tools/node', cwd: peerCwd, canonical_fds: [] as JsonObject[],
+    peer_acp_owner: { role: 'mcp_stdio_relay', root_pid: 120, root_start_ticks: 2050, parent_pid: 121, parent_start_ticks: 2060, script: relayScript },
+  }
+  f.before.processes.push(acpRoot, acpWorker, acpRelay)
+  for (const p of [acpRoot, acpWorker, acpRelay]) {
+    node.pids.push(p.pid)
+    node.members.push({ ...node.members[0]!, pid: p.pid, start_ticks: p.start_ticks })
+    f.after.original_identities_checked++
+  }
+  const proof = f.run(true)
+  assert.deepEqual(proof.peer_acp_children, [
+    { pid: 120, start_ticks: 2050, role: 'acp_root', root_pid: 120, root_start_ticks: 2050, cwd: peerCwd },
+    { pid: 121, start_ticks: 2060, role: 'acp_worker', root_pid: 120, root_start_ticks: 2050, cwd: peerCwd },
+    { pid: 122, start_ticks: 2070, role: 'mcp_stdio_relay', root_pid: 120, root_start_ticks: 2050, cwd: peerCwd },
+  ])
+  assert.throws(() => f.run(false), /stopped_recovery_held_scope_record_invalid/)
+  acpRoot.peer_acp_owner.agent = 'other'; assert.throws(() => f.run(true), /peer_acp_root_changed/); acpRoot.peer_acp_owner.agent = 'rh_peer_readonly'
+  acpRoot.cwd = f.binding.runtime_dir + '/other/a8e6f1e3d6ba655e'; assert.throws(() => f.run(true), /peer_acp_owner_changed/); acpRoot.cwd = peerCwd
+  acpRelay.peer_acp_owner.script = '/tmp/evil.js'; assert.throws(() => f.run(true), /peer_acp_relay_changed/); acpRelay.peer_acp_owner.script = relayScript
+  acpWorker.canonical_fds.push(f.file); assert.throws(() => f.run(true), /peer_acp_owner_changed/); acpWorker.canonical_fds.pop()
+})
