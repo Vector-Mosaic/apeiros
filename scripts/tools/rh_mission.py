@@ -3318,7 +3318,7 @@ def _read_owner_model_profile() -> Mapping[str, Any]:
             raise ValueError("model profile reader returned an unsafe release-relative path")
         _require_store_root6_digest(value["profile_sha256"], location="Host profile read digest")
         _require_store_root6_digest(native["receipt_sha256"], location="Host profile read digest")
-        supported_efforts_v3 = {"minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
+        supported_efforts_v3 = {"minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"}
         if (profile["runtime"] != expected_runtime
                 or profile["reasoning_effort"] not in supported_efforts_v3
                 or profile["helper_reasoning_effort"] not in supported_efforts_v3

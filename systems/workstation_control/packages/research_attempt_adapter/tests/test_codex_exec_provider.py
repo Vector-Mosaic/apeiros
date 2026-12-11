@@ -508,9 +508,14 @@ class CodexExecProviderTests(unittest.TestCase):
         self.assertEqual(payload["schema_version"], "wc.codex_release_model_binding.v2")
         self.assertEqual(CodexReleaseModelBinding.from_dict(payload), binding)
         for change in ({"helper_reasoning_effort": None}, {"helper_reasoning_effort": "adaptive"},
-                       {"reasoning_effort": "persistent"}, {"schema_version": "wc.codex_release_model_binding.v1"}):
+                       {"reasoning_effort": "turbo"}, {"schema_version": "wc.codex_release_model_binding.v1"}):
             with self.subTest(change=change), self.assertRaises(ContractError):
                 CodexReleaseModelBinding.from_dict({**payload, **change})
+        persistent_binding = CodexReleaseModelBinding.from_dict({
+            **payload, "reasoning_effort": "persistent", "helper_reasoning_effort": "persistent",
+        })
+        self.assertEqual((persistent_binding.reasoning_effort, persistent_binding.helper_reasoning_effort),
+                         ("persistent", "persistent"))
         spec = self._release_spec(binding)
         provider = self._provider(model_catalog_path=binding.catalog_path, model_binding=binding)
         argv = provider.build_argv(self._launch_request(spec))

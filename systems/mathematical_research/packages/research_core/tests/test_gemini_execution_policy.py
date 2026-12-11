@@ -800,13 +800,22 @@ class RhMissionGenesisAndProfileCliTests(unittest.TestCase):
                  patch.object(TOOL.subprocess, "run", return_value=completed):
                 self.assertEqual(TOOL._read_owner_model_profile(), profile_envelope)
 
-        # v3 supports 'minimal' effort.
+        # v3 supports 'minimal' and 'persistent' efforts.
         minimal_agy = _v3_antigravity_profile_read(REPO_ROOT)
         minimal_agy["profile"]["helper_reasoning_effort"] = "minimal"
         completed = SimpleNamespace(returncode=0, stdout=json.dumps(minimal_agy).encode(), stderr=b"")
         with patch.object(TOOL, "_read_owner_release_commit", return_value=RELEASE), \
              patch.object(TOOL.subprocess, "run", return_value=completed):
             self.assertEqual(TOOL._read_owner_model_profile(), minimal_agy)
+
+        persistent_openai = _v3_openai_profile_read(REPO_ROOT, with_peer=True)
+        persistent_openai["profile"]["model"] = "gpt-6.3-astra"
+        persistent_openai["profile"]["reasoning_effort"] = "persistent"
+        persistent_openai["profile"]["helper_reasoning_effort"] = "persistent"
+        completed = SimpleNamespace(returncode=0, stdout=json.dumps(persistent_openai).encode(), stderr=b"")
+        with patch.object(TOOL, "_read_owner_release_commit", return_value=RELEASE), \
+             patch.object(TOOL.subprocess, "run", return_value=completed):
+            self.assertEqual(TOOL._read_owner_model_profile(), persistent_openai)
 
         # Defective v3 profiles are rejected.
         defective = []

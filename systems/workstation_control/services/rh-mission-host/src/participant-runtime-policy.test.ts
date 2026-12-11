@@ -64,6 +64,11 @@ test('runtime policy states both selected efforts and inherited helper authority
   const changed = participantRuntimePolicyText({ ...policy, helperReasoningEffort: 'max', policyRevision: 'mission-revision-2' })
   assert.match(changed, /"reasoning_effort":"ultra","helper_reasoning_effort":"max"/)
   assert.notEqual(changed, text)
+  const persistent = participantRuntimePolicyText({
+    ...policy, expectedModel: 'gpt-6.3-astra', reasoningEffort: 'persistent', helperReasoningEffort: 'persistent',
+    policyRevision: 'mission-revision-3',
+  })
+  assert.match(persistent, /"model":"gpt-6\.3-astra","reasoning_effort":"persistent","helper_reasoning_effort":"persistent"/)
   assert.match(participantRuntimePolicyText({ ...policy, allowInternalHelpers: false,
     developerInstructions: participantRuntimeHelperAuthorityText(false) }), /does not permit organic native helpers/)
   assert.throws(() => participantRuntimePolicyText({ ...policy, allowInternalHelpers: false }), /lack the current helper authority/)

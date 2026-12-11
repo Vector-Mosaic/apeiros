@@ -63,7 +63,7 @@ export function participantRuntimePolicyText(policy: ParticipantRuntimePolicy): 
   const { shortName } = scientificProject(policy.projectId ?? RH_PROJECT_ID)
   const rootEffort = exactText(policy.reasoningEffort, 'participant reasoning effort')
   const helperEffort = exactText(policy.helperReasoningEffort ?? rootEffort, 'organic helper reasoning effort')
-  const supported = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']
+  const supported = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']
   if (!supported.includes(rootEffort) || !supported.includes(helperEffort)) throw new Error('Unsupported current reasoning policy')
   if (typeof policy.allowInternalHelpers !== 'boolean') throw new Error('Current helper permission must be explicit')
   if (typeof policy.developerInstructions !== 'string' || !policy.developerInstructions.trim()) {
