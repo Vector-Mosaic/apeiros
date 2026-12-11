@@ -1,8 +1,8 @@
 diff --git a/codex-rs/core/src/agent/control/spawn.rs b/codex-rs/core/src/agent/control/spawn.rs
-index c026595f6162658384bd99bf026c3443f8ef7e69..ab0887aa36cc3ceb4cc91a19330325467d404c70 100644
+index 87d708ea..6d9dbe3e 100644
 --- a/codex-rs/core/src/agent/control/spawn.rs
 +++ b/codex-rs/core/src/agent/control/spawn.rs
-@@ -80,6 +80,7 @@ pub(super) fn agent_nickname_candidates(config: &Config, role_name: Option<&str>
+@@ -85,6 +85,7 @@ pub(super) fn agent_nickname_candidates(config: &Config, role_name: Option<&str>
  
  pub(in crate::agent) async fn fresh_child_history_and_tools(
      parent: &CodexThread,
@@ -10,7 +10,7 @@ index c026595f6162658384bd99bf026c3443f8ef7e69..ab0887aa36cc3ceb4cc91a1933032546
      config: &Config,
      version: MultiAgentVersion,
  ) -> (Option<ThreadHistoryMode>, Vec<DynamicToolSpec>) {
-@@ -88,10 +89,17 @@ pub(in crate::agent) async fn fresh_child_history_and_tools(
+@@ -93,10 +94,17 @@ pub(in crate::agent) async fn fresh_child_history_and_tools(
          ThreadHistoryMode::Paginated
      )
      .then_some(ThreadHistoryMode::Paginated);
@@ -32,7 +32,7 @@ index c026595f6162658384bd99bf026c3443f8ef7e69..ab0887aa36cc3ceb4cc91a1933032546
  }
  
  pub(in crate::agent) async fn inherited_dynamic_tools(
-@@ -810,13 +818,18 @@ impl LocalAgentControl {
+@@ -895,13 +903,18 @@ impl LocalAgentControl {
                  start_options.history_mode = history_mode;
                  Some(fork_context_started_at.elapsed())
              }
@@ -55,23 +55,23 @@ index c026595f6162658384bd99bf026c3443f8ef7e69..ab0887aa36cc3ceb4cc91a1933032546
                  None
              }
 diff --git a/codex-rs/core/src/agent/host/spawn.rs b/codex-rs/core/src/agent/host/spawn.rs
-index b0cffc5a4de7ad13024865be39d12c4f41da1fa5..55c7fe2279bd4e4a30f85dcf5c87033764dd2307 100644
+index f8a703ff..fb117bbd 100644
 --- a/codex-rs/core/src/agent/host/spawn.rs
 +++ b/codex-rs/core/src/agent/host/spawn.rs
 @@ -58,7 +58,7 @@ async fn prepare_spawn_inputs(
+             .map_err(|error| error.with_agent_context(AgentErrorContext::ForkHistory))?;
          (history, mode, Vec::new())
      } else {
-         let (mode, tools) =
--            fresh_child_history_and_tools(parent, &config, MultiAgentVersion::V2).await;
-+            fresh_child_history_and_tools(parent, &source, &config, MultiAgentVersion::V2).await;
+-        let (mode, tools) = fresh_child_history_and_tools(parent, &config, version).await;
++        let (mode, tools) = fresh_child_history_and_tools(parent, &source, &config, version).await;
          (InitialHistory::New, mode, tools)
      };
      if !std::ptr::eq(state.get_thread(caller).await?.as_ref(), parent) {
 diff --git a/codex-rs/linux-sandbox/src/linux_run_main.rs b/codex-rs/linux-sandbox/src/linux_run_main.rs
-index feae1d36d09bb8b16b6813c46d2f49e2630482f1..acfef4bae479708e5952257743a4d66cc969acb4 100644
+index cde6bc6e..facb88de 100644
 --- a/codex-rs/linux-sandbox/src/linux_run_main.rs
 +++ b/codex-rs/linux-sandbox/src/linux_run_main.rs
-@@ -5,14 +5,17 @@ use std::fs;
+@@ -5,6 +5,7 @@ use std::fs;
  use std::fs::File;
  use std::fs::OpenOptions;
  use std::io::Read;
@@ -79,6 +79,7 @@ index feae1d36d09bb8b16b6813c46d2f49e2630482f1..acfef4bae479708e5952257743a4d66c
  use std::os::fd::AsRawFd;
  use std::os::fd::FromRawFd;
  use std::os::unix::ffi::OsStrExt;
+@@ -12,8 +13,10 @@ use std::os::unix::fs::MetadataExt;
  use std::path::Path;
  use std::path::PathBuf;
  use std::sync::OnceLock;
@@ -89,7 +90,7 @@ index feae1d36d09bb8b16b6813c46d2f49e2630482f1..acfef4bae479708e5952257743a4d66c
  
  use crate::bwrap::BwrapNetworkMode;
  use crate::bwrap::BwrapOptions;
-@@ -38,6 +41,9 @@ use codex_sandboxing::landlock::CODEX_LINUX_SANDBOX_ARG0;
+@@ -43,6 +46,9 @@ use codex_sandboxing::linux::CODEX_LINUX_SANDBOX_ARG0;
  
  static BWRAP_CHILD_PID: AtomicI32 = AtomicI32::new(0);
  static PENDING_FORWARDED_SIGNAL: AtomicI32 = AtomicI32::new(0);
@@ -99,7 +100,7 @@ index feae1d36d09bb8b16b6813c46d2f49e2630482f1..acfef4bae479708e5952257743a4d66c
  
  const FORWARDED_SIGNALS: &[libc::c_int] =
      &[libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM];
-@@ -101,6 +107,18 @@ pub struct LinuxSandboxCommand {
+@@ -119,6 +125,18 @@ pub struct LinuxSandboxCommand {
      )]
      pub managed_network: Option<ManagedNetworkSandboxContext>,
  
@@ -118,7 +119,7 @@ index feae1d36d09bb8b16b6813c46d2f49e2630482f1..acfef4bae479708e5952257743a4d66c
      /// Internal route spec used for managed proxy routing in bwrap mode.
      #[arg(long = "proxy-route-spec", hide = true)]
      pub proxy_route_spec: Option<String>,
-@@ -140,6 +158,9 @@ pub fn run_main() -> ! {
+@@ -169,6 +187,9 @@ pub fn run_main() -> ! {
          use_legacy_landlock,
          apply_seccomp_then_exec,
          managed_network,
@@ -126,9 +127,9 @@ index feae1d36d09bb8b16b6813c46d2f49e2630482f1..acfef4bae479708e5952257743a4d66c
 +        parent_control_ack,
 +        managed_custody_fd,
          proxy_route_spec,
-         verify_fd_mounts,
-         no_proc,
-@@ -154,6 +175,16 @@ pub fn run_main() -> ! {
+         transparent_tcp,
+         transparent_tcp_fd,
+@@ -216,6 +237,16 @@ pub fn run_main() -> ! {
      if !apply_seccomp_then_exec && !verify_fd_mounts.is_empty() {
          panic!("--verify-fd-mount is only supported in the inner sandbox stage");
      }
@@ -145,10 +146,10 @@ index feae1d36d09bb8b16b6813c46d2f49e2630482f1..acfef4bae479708e5952257743a4d66c
      ensure_inner_stage_mode_is_valid(apply_seccomp_then_exec, use_legacy_landlock);
      let EffectivePermissions {
          permission_profile,
-@@ -213,6 +244,14 @@ pub fn run_main() -> ! {
-             panic!("error applying Linux sandbox restrictions: {e:?}");
+@@ -274,6 +305,14 @@ pub fn run_main() -> ! {
+             codex_process_hardening::disable_process_dumping()
+                 .unwrap_or_else(|err| panic!("failed to protect the sandbox supervisor: {err}"));
          }
- 
 +        if let Some(fd) = parent_control_fd {
 +            validate_parent_control_reader(fd, parent_control_ack);
 +            if parent_control_ack {
@@ -157,16 +158,23 @@ index feae1d36d09bb8b16b6813c46d2f49e2630482f1..acfef4bae479708e5952257743a4d66c
 +                send_managed_namespace_ack(fd);
 +            }
 +        }
+         let supervisor_pid = unsafe { libc::getpid() };
          let signal_mask = ForwardedSignalMask::block();
          let command_pid = unsafe { libc::fork() };
-         if command_pid < 0 {
-@@ -221,12 +260,33 @@ pub fn run_main() -> ! {
+@@ -283,6 +322,9 @@ pub fn run_main() -> ! {
          }
  
          if command_pid == 0 {
 +            if let Some(fd) = parent_control_fd {
 +                unsafe { libc::close(fd) };
 +            }
+             if transparent_tcp && inherit_pid_namespace {
+                 kill_on_parent_death(supervisor_pid);
+             }
+@@ -292,6 +334,12 @@ pub fn run_main() -> ! {
+                     .read_exact(&mut [0])
+                     .unwrap_or_else(|err| panic!("transparent TCP relay failed to start: {err}"));
+             }
 +            // The namespace-init supervisor is a different group. Establish the
 +            // command's group before unblocking signals or executing user code.
 +            if parent_control_fd.is_some() && unsafe { libc::setpgid(0, 0) } < 0 {
@@ -176,6 +184,8 @@ index feae1d36d09bb8b16b6813c46d2f49e2630482f1..acfef4bae479708e5952257743a4d66c
              reset_forwarded_signal_handlers_to_default();
              signal_mask.restore();
              exec_or_panic(command);
+@@ -343,6 +391,15 @@ pub fn run_main() -> ! {
+             exit_with_wait_status(status);
          }
  
 +        // Also establish it from the parent, excluding the fork scheduling race.
@@ -188,13 +198,19 @@ index feae1d36d09bb8b16b6813c46d2f49e2630482f1..acfef4bae479708e5952257743a4d66c
 +            }
 +        }
          let signal_forwarders = install_bwrap_signal_forwarders(command_pid);
+         if let Some((relay, reader)) = transport {
+             drop(reader);
+@@ -350,6 +407,9 @@ pub fn run_main() -> ! {
+                 .serve()
+                 .unwrap_or_else(|err| panic!("failed to start transparent TCP relay: {err}"));
+         }
 +        if let Some(fd) = parent_control_fd {
 +            start_parent_control_reader(fd);
 +        }
          signal_mask.restore();
          loop {
-             let mut status = 0;
-@@ -249,6 +309,9 @@ pub fn run_main() -> ! {
+             let (reaped_pid, status) = wait_for_child(/*pid*/ -1);
+@@ -363,6 +423,9 @@ pub fn run_main() -> ! {
      }
  
      if file_system_sandbox_policy.has_full_disk_write_access() && !allow_network_for_proxy {
@@ -204,10 +220,10 @@ index feae1d36d09bb8b16b6813c46d2f49e2630482f1..acfef4bae479708e5952257743a4d66c
          if let Err(e) = apply_sandbox_policies_to_current_thread(
              &file_system_sandbox_policy,
              network_sandbox_policy,
-@@ -317,9 +380,11 @@ pub fn run_main() -> ! {
-             options,
-             inner,
-             proxy_controls,
+@@ -449,9 +512,11 @@ pub fn run_main() -> ! {
+                 pin_helper,
+             },
+             proxy_bridges,
 +            managed_custody,
          );
      }
@@ -216,51 +232,41 @@ index feae1d36d09bb8b16b6813c46d2f49e2630482f1..acfef4bae479708e5952257743a4d66c
      // Legacy pipeline: apply in-process restrictions without bubblewrap.
      if let Err(e) = apply_sandbox_policies_to_current_thread(
          &file_system_sandbox_policy,
-@@ -399,6 +464,7 @@ fn run_bwrap_with_proc_fallback(
+@@ -537,6 +602,7 @@ fn run_bwrap_with_proc_fallback(
      mut options: BwrapOptions,
-     inner: Vec<String>,
-     proxy_controls: Vec<File>,
+     inner: InnerLaunch,
+     proxy_bridges: Vec<HostProxyBridge>,
 +    managed_custody: Option<File>,
  ) -> ! {
+     let transparent_tcp = options.network_mode == BwrapNetworkMode::PreparedProxy;
      let command_cwd = command_cwd.unwrap_or(sandbox_policy_cwd);
- 
-@@ -424,7 +490,7 @@ fn run_bwrap_with_proc_fallback(
-     .unwrap_or_else(|err| exit_with_bwrap_build_error(err));
-     bwrap_args.preserved_files.extend(proxy_controls);
-     apply_inner_command_argv0(&mut bwrap_args.args);
--    run_or_exec_bwrap(bwrap_args);
-+    run_or_exec_bwrap(bwrap_args, managed_custody);
- }
- 
- fn bwrap_network_mode(
-@@ -547,20 +613,66 @@ fn resolve_true_command() -> String {
+@@ -589,7 +655,7 @@ fn run_bwrap_with_proc_fallback(
+     }
+     // Host bridge threads must stay in the host network namespace. Only the
+     // bubblewrap child enters the private namespace and receives its TUN and resolver.
+-    let mut bwrap_args = start_bwrap_supervisors(bwrap_args, proxy_bridges);
++    let mut bwrap_args = start_bwrap_supervisors(bwrap_args, proxy_bridges, managed_custody);
+     if transparent_tcp {
+         crate::tcp_net_setup::mount_resolver(
+             &mut bwrap_args,
+@@ -727,16 +793,27 @@ fn resolve_true_command() -> String {
      "true".to_string()
  }
  
--fn run_or_exec_bwrap(bwrap_args: crate::bwrap::BwrapArgs) -> ! {
--    if bwrap_args.synthetic_mount_targets.is_empty() {
--        exec_bwrap(bwrap_args.args, bwrap_args.preserved_files);
--    }
--    run_bwrap_in_child_with_synthetic_mount_cleanup(bwrap_args);
-+fn run_or_exec_bwrap(bwrap_args: crate::bwrap::BwrapArgs, managed_custody: Option<File>) -> ! {
-+    // Even without temporary mounts, retain the supervisor that owns command
-+    // cancellation and lifetime across bubblewrap's separate session and exec.
-+    run_bwrap_in_child_with_synthetic_mount_cleanup(bwrap_args, managed_custody);
- }
- 
--fn run_bwrap_in_child_with_synthetic_mount_cleanup(bwrap_args: crate::bwrap::BwrapArgs) -> ! {
-+fn run_bwrap_in_child_with_synthetic_mount_cleanup(
-+    bwrap_args: crate::bwrap::BwrapArgs,
+-/// With both supervisors, the launcher runs `proxy supervisor -> mount cleanup supervisor -> bubblewrap`.
++/// With both supervisors, the launcher runs `proxy supervisor -> mount/control supervisor -> bubblewrap`.
+ /// Each optional supervisor waits for its child. Separate descriptor tables
+ /// let mount cleanup proceed even when proxy connections exhaust theirs.
+ /// Returns only in the process that will exec bubblewrap.
+ fn start_bwrap_supervisors(
+     mut bwrap_args: crate::bwrap::BwrapArgs,
+     proxy_bridges: Vec<HostProxyBridge>,
 +    managed_custody: Option<File>,
-+) -> ! {
-     let crate::bwrap::BwrapArgs {
--        args,
--        preserved_files,
-+        mut args,
-+        mut preserved_files,
-         synthetic_mount_targets,
-     } = bwrap_args;
-+    let isolated_pid_namespace = args
+ ) -> crate::bwrap::BwrapArgs {
+-    if bwrap_args.synthetic_mount_targets.is_empty() && proxy_bridges.is_empty() {
+-        return bwrap_args;
++    let isolated_pid_namespace = bwrap_args
++        .args
 +        .iter()
 +        .take_while(|arg| arg.as_str() != "--")
 +        .any(|arg| arg == "--unshare-pid");
@@ -268,76 +274,123 @@ index feae1d36d09bb8b16b6813c46d2f49e2630482f1..acfef4bae479708e5952257743a4d66c
 +    // Preserve native execution and mount cleanup for this separate mode.
 +    if !isolated_pid_namespace {
 +        assert!(managed_custody.is_none());
-+        if synthetic_mount_targets.is_empty() {
-+            exec_bwrap(args, preserved_files);
++        if bwrap_args.synthetic_mount_targets.is_empty() && proxy_bridges.is_empty() {
++            return bwrap_args;
 +        }
-+    }
-     let setup_signal_mask = ForwardedSignalMask::block();
-+    let control_write = if isolated_pid_namespace {
-+        let (control_read, control_write) =
-+            create_parent_control_channel(managed_custody.is_some());
-+        let control_read_fd = control_read.as_raw_fd();
-+        let separator = args
-+            .iter()
-+            .position(|arg| arg == "--")
-+            .expect("bubblewrap command separator");
-+        assert!(!args[..separator].iter().any(|arg| arg == "--sync-fd"));
-+        let inner_flag = args[separator + 1..]
-+            .iter()
-+            .position(|arg| arg == "--apply-seccomp-then-exec")
-+            .map(|index| separator + 1 + index)
-+            .expect("trusted inner sandbox command");
-+        args.splice(
-+            inner_flag + 1..inner_flag + 1,
-+            [
-+                "--parent-control-fd".to_string(),
-+                control_read_fd.to_string(),
-+            ],
-+        );
-+        if managed_custody.is_some() {
-+            args.insert(inner_flag + 1, "--parent-control-ack".to_string());
-+        }
-+        // --as-pid-1 deliberately preserves this existing bubblewrap FD into the
-+        // inner executable. It is not a host PID or a caller-selected signal target.
-+        args.splice(1..1, ["--sync-fd".to_string(), control_read_fd.to_string()]);
-+        preserved_files.push(control_read);
-+        control_write
-+    } else {
-+        -1
-+    };
-     let synthetic_mount_registrations = register_synthetic_mount_targets(&synthetic_mount_targets);
-     let parent_pid = unsafe { libc::getpid() };
-     let pid = unsafe { libc::fork() };
-@@ -570,6 +682,12 @@ fn run_bwrap_in_child_with_synthetic_mount_cleanup(bwrap_args: crate::bwrap::Bwr
      }
  
-     if pid == 0 {
+     let setup_signal_mask = ForwardedSignalMask::block();
+@@ -747,10 +824,11 @@ fn start_bwrap_supervisors(
+         let child_pid = fork_supervised_child();
+         if child_pid > 0 {
+             drop(bwrap_args.preserved_files);
++            drop(managed_custody);
+             // Bridge threads inherit the blocked signals. The supervising thread
+             // receives cancellation and forwards it to the child.
+             start_host_proxy_bridges(proxy_bridges);
+-            supervise_child(child_pid, &setup_signal_mask, || {});
++            supervise_child(child_pid, &setup_signal_mask, -1, None, || {});
+         }
+         bwrap_args.preserved_files.extend(
+             proxy_bridges
+@@ -759,14 +837,72 @@ fn start_bwrap_supervisors(
+         );
+     }
+ 
+-    if !registrations.is_empty() {
++    // Even without temporary mounts, retain the supervisor that owns command
++    // cancellation and lifetime across bubblewrap's separate session and exec.
++    if isolated_pid_namespace || !registrations.is_empty() {
++        let control_write = if isolated_pid_namespace {
++            let (control_read, control_write) =
++                create_parent_control_channel(managed_custody.is_some());
++            let control_read_fd = control_read.as_raw_fd();
++            let separator = bwrap_args
++                .args
++                .iter()
++                .position(|arg| arg == "--")
++                .expect("bubblewrap command separator");
++            assert!(
++                !bwrap_args.args[..separator]
++                    .iter()
++                    .any(|arg| arg == "--sync-fd")
++            );
++            let inner_flag = bwrap_args.args[separator + 1..]
++                .iter()
++                .position(|arg| arg == "--apply-seccomp-then-exec")
++                .map(|index| separator + 1 + index)
++                .expect("trusted inner sandbox command");
++            bwrap_args.args.splice(
++                inner_flag + 1..inner_flag + 1,
++                [
++                    "--parent-control-fd".to_string(),
++                    control_read_fd.to_string(),
++                ],
++            );
++            if managed_custody.is_some() {
++                bwrap_args
++                    .args
++                    .insert(inner_flag + 1, "--parent-control-ack".to_string());
++            }
++            // --as-pid-1 deliberately preserves this existing bubblewrap FD into the
++            // inner executable. It is not a host PID or a caller-selected signal target.
++            bwrap_args.args.splice(
++                1..1,
++                ["--sync-fd".to_string(), control_read_fd.to_string()],
++            );
++            bwrap_args.preserved_files.push(control_read);
++            control_write
++        } else {
++            -1
++        };
++
+         let child_pid = fork_supervised_child();
+         if child_pid > 0 {
+             drop(bwrap_args.preserved_files);
+-            supervise_child(child_pid, &setup_signal_mask, || {
+-                cleanup_synthetic_mount_targets(&registrations);
+-            });
++            BWRAP_CONTROL_FD.store(control_write, Ordering::SeqCst);
++            supervise_child(
++                child_pid,
++                &setup_signal_mask,
++                control_write,
++                managed_custody,
++                || {
++                    cleanup_synthetic_mount_targets(&registrations);
++                },
++            );
++        }
 +        if control_write >= 0 {
 +            unsafe { libc::close(control_write) };
-+        }
+         }
 +        // The completion writer never enters bubblewrap, namespace init or
 +        // user code. Only this original outer supervisor can acknowledge wait.
 +        drop(managed_custody);
-         reset_forwarded_signal_handlers_to_default();
-         setup_signal_mask.restore();
-         let setpgid_res = unsafe { libc::setpgid(0, 0) };
-@@ -582,17 +700,192 @@ fn run_bwrap_in_child_with_synthetic_mount_cleanup(bwrap_args: crate::bwrap::Bwr
      }
- 
-     drop(preserved_files);
-+    BWRAP_CONTROL_FD.store(control_write, Ordering::SeqCst);
+     setup_signal_mask.restore();
+     bwrap_args
+@@ -794,19 +930,196 @@ fn fork_supervised_child() -> libc::pid_t {
+ fn supervise_child(
+     pid: libc::pid_t,
+     setup_signal_mask: &ForwardedSignalMask,
++    control_write: libc::c_int,
++    managed_custody: Option<File>,
+     cleanup: impl FnOnce(),
+ ) -> ! {
      let signal_forwarders = install_bwrap_signal_forwarders(pid);
      setup_signal_mask.restore();
-     let status = wait_for_bwrap_child(pid);
+     let (_, status) = wait_for_child(pid);
      let cleanup_signal_mask = ForwardedSignalMask::block();
 +    // A forwarded signal may have closed the endpoint. Block the forwarding
 +    // handlers and verify the still-owned descriptor before consuming its ack;
 +    // a reused raw FD must never become evidence for this namespace.
 +    let managed_namespace_established = managed_custody.is_some()
++        && control_write >= 0
 +        && BWRAP_CONTROL_FD.load(Ordering::SeqCst) == control_write
 +        && receive_managed_namespace_ack(control_write);
      BWRAP_CHILD_PID.store(0, Ordering::SeqCst);
-     cleanup_synthetic_mount_targets(&synthetic_mount_registrations);
+     cleanup();
      signal_forwarders.restore();
      cleanup_signal_mask.restore();
 +    if BWRAP_CONTROL_FAILED.load(Ordering::SeqCst) {
@@ -514,7 +567,7 @@ index feae1d36d09bb8b16b6813c46d2f49e2630482f1..acfef4bae479708e5952257743a4d66c
  struct ForwardedSignalMask {
      previous: libc::sigset_t,
  }
-@@ -648,6 +941,7 @@ fn terminate_with_parent(parent_pid: libc::pid_t) {
+@@ -864,6 +1177,7 @@ fn kill_on_parent_death(parent_pid: libc::pid_t) {
  impl ForwardedSignalHandlers {
      fn restore(self) {
          BWRAP_CHILD_PID.store(0, Ordering::SeqCst);
@@ -522,7 +575,7 @@ index feae1d36d09bb8b16b6813c46d2f49e2630482f1..acfef4bae479708e5952257743a4d66c
          PENDING_FORWARDED_SIGNAL.store(0, Ordering::SeqCst);
          for (signal, previous_action) in self.previous {
              unsafe {
-@@ -663,12 +957,34 @@ impl ForwardedSignalHandlers {
+@@ -879,12 +1193,34 @@ impl ForwardedSignalHandlers {
  fn install_bwrap_signal_forwarders(pid: libc::pid_t) -> ForwardedSignalHandlers {
      BWRAP_CHILD_PID.store(pid, Ordering::SeqCst);
      let mut previous = Vec::with_capacity(FORWARDED_SIGNALS.len());
@@ -557,7 +610,7 @@ index feae1d36d09bb8b16b6813c46d2f49e2630482f1..acfef4bae479708e5952257743a4d66c
              if libc::sigaction(*signal, &action, &mut previous_action) < 0 {
                  let err = std::io::Error::last_os_error();
                  panic!("failed to install bubblewrap signal forwarder for {signal}: {err}");
-@@ -681,11 +997,13 @@ fn install_bwrap_signal_forwarders(pid: libc::pid_t) -> ForwardedSignalHandlers
+@@ -897,11 +1233,13 @@ fn install_bwrap_signal_forwarders(pid: libc::pid_t) -> ForwardedSignalHandlers
  }
  
  extern "C" fn forward_signal_to_bwrap_child(signal: libc::c_int) {
@@ -571,7 +624,7 @@ index feae1d36d09bb8b16b6813c46d2f49e2630482f1..acfef4bae479708e5952257743a4d66c
  }
  
  fn replay_pending_forwarded_signal(pid: libc::pid_t) {
-@@ -696,6 +1014,33 @@ fn replay_pending_forwarded_signal(pid: libc::pid_t) {
+@@ -912,6 +1250,33 @@ fn replay_pending_forwarded_signal(pid: libc::pid_t) {
  }
  
  fn send_signal_to_bwrap_child(pid: libc::pid_t, signal: libc::c_int) {
@@ -606,19 +659,27 @@ index feae1d36d09bb8b16b6813c46d2f49e2630482f1..acfef4bae479708e5952257743a4d66c
          libc::kill(-pid, signal);
          libc::kill(pid, signal);
 diff --git a/codex-rs/utils/pty/src/pipe.rs b/codex-rs/utils/pty/src/pipe.rs
-index 1088c01fd14ed02a2582b91872127268bb74badd..152a3a8897ea294ab18c3528b877b9bcc340b493 100644
+index 990ebe0a..f6b7f52c 100644
 --- a/codex-rs/utils/pty/src/pipe.rs
 +++ b/codex-rs/utils/pty/src/pipe.rs
-@@ -246,6 +246,8 @@ async fn spawn_process_with_stdin_mode(
+@@ -7,6 +7,7 @@ use std::io::ErrorKind;
+ use std::path::Path;
+ use std::sync::Arc;
+ use std::sync::OnceLock;
++use std::sync::atomic::AtomicBool;
+ 
+ use crate::ChildStdin;
+ use crate::Command;
+@@ -248,6 +249,8 @@ async fn spawn_process_with_stdin_mode(
+     });
+ 
      let (exit_tx, exit_rx) = oneshot::channel::<i32>();
-     let exit_status = Arc::new(AtomicBool::new(false));
-     let wait_exit_status = Arc::clone(&exit_status);
 +    let actual_wait_completed = Arc::new(AtomicBool::new(false));
 +    let wait_completed = Arc::clone(&actual_wait_completed);
-     let exit_code = Arc::new(StdMutex::new(None));
+     let exit_code = Arc::new(OnceLock::new());
      let wait_exit_code = Arc::clone(&exit_code);
      #[cfg(windows)]
-@@ -256,6 +258,7 @@ async fn spawn_process_with_stdin_mode(
+@@ -258,6 +261,7 @@ async fn spawn_process_with_stdin_mode(
      let wait_handle: JoinHandle<()> = tokio::spawn(async move {
          let code = match child.wait().await {
              Ok(status) => {
@@ -626,44 +687,52 @@ index 1088c01fd14ed02a2582b91872127268bb74badd..152a3a8897ea294ab18c3528b877b9bc
                  #[cfg(windows)]
                  if let Some(job) = wait_job
                      && let Err(err) = job.preserve_descendants()
-@@ -288,6 +291,7 @@ async fn spawn_process_with_stdin_mode(
+@@ -286,6 +290,7 @@ async fn spawn_process_with_stdin_mode(
+         stderr_handle,
          writer_handle,
          wait_handle,
-         exit_status,
 +        actual_wait_completed,
          exit_code,
          /*pty_handles*/ None,
          /*resizer*/ None,
 diff --git a/codex-rs/utils/pty/src/process.rs b/codex-rs/utils/pty/src/process.rs
-index 4ad710f63fd8d2aa534bb6b1d2e21a5fa99b3cd5..be77b1af545837d3c36c8fde27fa1ef004611921 100644
+index 8b7d81a2..7207c0c6 100644
 --- a/codex-rs/utils/pty/src/process.rs
 +++ b/codex-rs/utils/pty/src/process.rs
-@@ -116,6 +116,7 @@ pub struct ProcessHandle {
+@@ -8,6 +8,7 @@ use std::process::ExitStatus;
+ use std::sync::Arc;
+ use std::sync::Mutex as StdMutex;
+ use std::sync::OnceLock;
++use std::sync::atomic::AtomicBool;
+ 
+ use anyhow::anyhow;
+ #[cfg(not(unix))]
+@@ -117,6 +118,7 @@ pub struct ProcessHandle {
+     stderr_reader: Option<JoinHandle<()>>,
      writer_handle: StdMutex<Option<JoinHandle<()>>>,
      wait_handle: StdMutex<Option<JoinHandle<()>>>,
-     exit_status: Arc<AtomicBool>,
 +    actual_wait_completed: Arc<AtomicBool>,
-     exit_code: Arc<StdMutex<Option<i32>>>,
+     exit_code: Arc<OnceLock<i32>>,
      // PtyHandles must be preserved because the process will receive Control+C if the
      // slave is closed
-@@ -141,6 +142,7 @@ impl ProcessHandle {
+@@ -141,6 +143,7 @@ impl ProcessHandle {
+         stderr_reader: Option<JoinHandle<()>>,
          writer_handle: JoinHandle<()>,
          wait_handle: JoinHandle<()>,
-         exit_status: Arc<AtomicBool>,
 +        actual_wait_completed: Arc<AtomicBool>,
-         exit_code: Arc<StdMutex<Option<i32>>>,
+         exit_code: Arc<OnceLock<i32>>,
          pty_handles: Option<PtyHandles>,
          resizer: Option<ResizeFn>,
-@@ -153,6 +155,7 @@ impl ProcessHandle {
+@@ -153,6 +156,7 @@ impl ProcessHandle {
+             stderr_reader,
              writer_handle: StdMutex::new(Some(writer_handle)),
              wait_handle: StdMutex::new(Some(wait_handle)),
-             exit_status,
 +            actual_wait_completed,
              exit_code,
              _pty_handles: StdMutex::new(pty_handles),
              resizer: StdMutex::new(resizer),
-@@ -185,6 +188,15 @@ impl ProcessHandle {
-         self.exit_status.load(std::sync::atomic::Ordering::SeqCst)
+@@ -185,6 +189,15 @@ impl ProcessHandle {
+         self.exit_code.get().is_some()
      }
  
 +    /// True only after the original local child's wait returned an exit status.
@@ -677,27 +746,35 @@ index 4ad710f63fd8d2aa534bb6b1d2e21a5fa99b3cd5..be77b1af545837d3c36c8fde27fa1ef0
 +
      /// Returns the exit code if known.
      pub fn exit_code(&self) -> Option<i32> {
-         self.exit_code.lock().ok().and_then(|guard| *guard)
-@@ -468,6 +480,8 @@ pub fn spawn_from_driver(driver: ProcessDriver) -> SpawnedProcess {
+         self.exit_code.get().copied()
+@@ -484,6 +497,8 @@ pub fn spawn_from_driver(driver: ProcessDriver) -> SpawnedProcess {
+         stderr_reader_handle,
          writer_handle,
          wait_handle,
-         exit_status,
 +        // Driver status does not witness a successful wait on a local child.
 +        Arc::new(AtomicBool::new(false)),
          exit_code,
          /*pty_handles*/ None,
          resizer,
 diff --git a/codex-rs/utils/pty/src/pty.rs b/codex-rs/utils/pty/src/pty.rs
-index 7bee13adee19f3d89440676c2937056144f4300b..5bc7fb21bdea445dbb7c1393e3bf54200fb3f6d6 100644
+index 47d330e1..fc1b14c1 100644
 --- a/codex-rs/utils/pty/src/pty.rs
 +++ b/codex-rs/utils/pty/src/pty.rs
-@@ -270,11 +270,16 @@ async fn spawn_process_portable(
+@@ -21,6 +21,7 @@ use std::process::Command as StdCommand;
+ use std::process::Stdio;
+ use std::sync::Arc;
+ use std::sync::OnceLock;
++use std::sync::atomic::AtomicBool;
+ #[cfg(not(unix))]
+ use std::time::Duration;
+ 
+@@ -234,11 +235,16 @@ async fn spawn_process_portable(
+     };
+ 
      let (exit_tx, exit_rx) = oneshot::channel::<i32>();
-     let exit_status = Arc::new(AtomicBool::new(false));
-     let wait_exit_status = Arc::clone(&exit_status);
 +    let actual_wait_completed = Arc::new(AtomicBool::new(false));
 +    let wait_completed = Arc::clone(&actual_wait_completed);
-     let exit_code = Arc::new(StdMutex::new(None));
+     let exit_code = Arc::new(OnceLock::new());
      let wait_exit_code = Arc::clone(&exit_code);
      let wait_handle: JoinHandle<()> = tokio::task::spawn_blocking(move || {
          let code = match child.wait() {
@@ -708,22 +785,22 @@ index 7bee13adee19f3d89440676c2937056144f4300b..5bc7fb21bdea445dbb7c1393e3bf5420
 +            }
              Err(_) => -1,
          };
-         wait_exit_status.store(true, std::sync::atomic::Ordering::SeqCst);
-@@ -305,6 +310,7 @@ async fn spawn_process_portable(
+         let _ = wait_exit_code.set(code);
+@@ -258,6 +264,7 @@ async fn spawn_process_portable(
+         /*stderr_reader*/ None,
          writer_handle,
          wait_handle,
-         exit_status,
 +        actual_wait_completed,
          exit_code,
          Some(handles),
          /*resizer*/ None,
-@@ -427,9 +433,14 @@ async fn spawn_process_preserving_fds(
+@@ -402,9 +409,14 @@ async fn spawn_process_unix(
+     let (reader_handle, writer_handle) = io.spawn(stdout_tx, writer_rx, stdin_close_behavior);
+ 
      let (exit_tx, exit_rx) = oneshot::channel::<i32>();
-     let exit_status = Arc::new(AtomicBool::new(false));
-     let wait_exit_status = Arc::clone(&exit_status);
 +    let actual_wait_completed = Arc::new(AtomicBool::new(false));
 +    let wait_completed = Arc::clone(&actual_wait_completed);
-     let exit_code = Arc::new(StdMutex::new(None));
+     let exit_code = Arc::new(OnceLock::new());
      let wait_exit_code = Arc::clone(&exit_code);
      let on_exit = move |status: std::io::Result<std::process::ExitStatus>| {
 +        if status.is_ok() {
@@ -732,10 +809,10 @@ index 7bee13adee19f3d89440676c2937056144f4300b..5bc7fb21bdea445dbb7c1393e3bf5420
          let code = match status {
              Ok(status) if uses_portable_status => {
                  portable_pty::ExitStatus::from(status).exit_code() as i32
-@@ -464,6 +475,7 @@ async fn spawn_process_preserving_fds(
+@@ -429,6 +441,7 @@ async fn spawn_process_unix(
+         /*stderr_reader*/ None,
          writer_handle,
          wait_handle,
-         exit_status,
 +        actual_wait_completed,
          exit_code,
          Some(handles),

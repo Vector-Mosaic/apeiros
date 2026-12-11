@@ -1,8 +1,24 @@
+diff --git a/codex-rs/app-server/src/bespoke_event_handling.rs b/codex-rs/app-server/src/bespoke_event_handling.rs
+index 5aed2c69..6986db1a 100644
+--- a/codex-rs/app-server/src/bespoke_event_handling.rs
++++ b/codex-rs/app-server/src/bespoke_event_handling.rs
+@@ -1558,7 +1558,10 @@ async fn handle_turn_complete(
+ ) {
+     let turn_summary = thread_state.lock().await.take_turn_summary(&event_turn_id);
+ 
+-    let (status, error, last_agent_message) = match turn_summary.last_error {
++    let (status, error, last_agent_message) = match turn_summary
++        .last_error
++        .or_else(|| turn_complete_event.error.map(TurnError::from))
++    {
+         Some(error) => (TurnStatus::Failed, Some(error), None),
+         None => (TurnStatus::Completed, None, turn_summary.last_agent_message),
+     };
 diff --git a/codex-rs/core/src/agent/child_config.rs b/codex-rs/core/src/agent/child_config.rs
-index 22f741c6081feebdf767c27a5528bc5cd0fbf396..592ab957af3cc4747e8455ce666f05811bfe234d 100644
+index 67b18612..41b9aa0a 100644
 --- a/codex-rs/core/src/agent/child_config.rs
 +++ b/codex-rs/core/src/agent/child_config.rs
-@@ -59,6 +59,11 @@ pub(crate) async fn prepare_agent_spawn_config(
+@@ -64,6 +64,11 @@ pub(crate) async fn prepare_agent_spawn_config(
      let turn = step_context.turn.as_ref();
      let mut config =
          build_agent_spawn_config(&session.get_base_instructions().await, step_context)?;
@@ -14,7 +30,7 @@ index 22f741c6081feebdf767c27a5528bc5cd0fbf396..592ab957af3cc4747e8455ce666f0581
      if options.version == SpawnConfigVersion::V1 && options.full_history_fork {
          reject_full_fork_agent_type_override(options.role_name)?;
      }
-@@ -96,6 +101,15 @@ pub(crate) async fn prepare_agent_spawn_config(
+@@ -109,6 +114,15 @@ pub(crate) async fn prepare_agent_spawn_config(
      }
      apply_spawn_agent_runtime_overrides(&mut config, turn)?;
  
@@ -31,10 +47,10 @@ index 22f741c6081feebdf767c27a5528bc5cd0fbf396..592ab957af3cc4747e8455ce666f0581
      let role_name = options
          .role_name
 diff --git a/codex-rs/core/src/client.rs b/codex-rs/core/src/client.rs
-index 425967e392a77fd939f3d9c023ff1f0602cef0c5..cb9409b44385f086568579039b3d04eda1ac206a 100644
+index ad0e01f9..38ec577a 100644
 --- a/codex-rs/core/src/client.rs
 +++ b/codex-rs/core/src/client.rs
-@@ -176,6 +176,88 @@ const WS_REQUEST_HEADER_RESPONSES_LITE_CLIENT_METADATA_KEY: &str =
+@@ -187,6 +187,98 @@ const WS_REQUEST_HEADER_RESPONSES_LITE_CLIENT_METADATA_KEY: &str =
  const RESPONSES_WEBSOCKETS_V2_BETA_HEADER_VALUE: &str = "responses_websockets=2026-02-06";
  const X_OPENAI_INTERNAL_CODEX_RESPONSES_LITE_HEADER: &str =
      "x-openai-internal-codex-responses-lite";
@@ -112,8 +128,18 @@ index 425967e392a77fd939f3d9c023ff1f0602cef0c5..cb9409b44385f086568579039b3d04ed
 +                model_info.slug
 +            )))
 +        }
-+        // Keep "persistent" in local settings; the Responses API calls it "disabled".
 +        ReasoningEffortConfig::Persistent => {
++            if !model_info
++                .supported_reasoning_levels
++                .iter()
++                .any(|preset| preset.effort == ReasoningEffortConfig::Persistent)
++            {
++                return Err(CodexErr::InvalidRequest(format!(
++                    "Persistent requires explicit model metadata advertising Persistent: {}",
++                    model_info.slug
++                )));
++            }
++            // Keep "persistent" in local settings; the Responses API calls it "disabled".
 +            Ok(ReasoningEffortConfig::Custom("disabled".to_string()))
 +        }
 +        effort => Ok(effort),
@@ -123,7 +149,7 @@ index 425967e392a77fd939f3d9c023ff1f0602cef0c5..cb9409b44385f086568579039b3d04ed
  const REALTIME_CALLS_ENDPOINT: &str = "/realtime/calls";
  const MEMORIES_SUMMARIZE_ENDPOINT: &str = "/memories/trace_summarize";
  #[cfg(test)]
-@@ -604,6 +686,10 @@ impl ModelClient {
+@@ -682,6 +774,10 @@ impl ModelClient {
          let include_attestation = model_provider.supports_attestation();
          // Fixed-effort workers use request-level effort even when managed requirements
          // pin the feature on. Share this decision with update injection and pinning.
@@ -134,7 +160,7 @@ index 425967e392a77fd939f3d9c023ff1f0602cef0c5..cb9409b44385f086568579039b3d04ed
          let memory_consolidation = matches!(
              &session_source,
              SessionSource::Internal(InternalSessionSource::MemoryConsolidation)
-@@ -611,7 +697,8 @@ impl ModelClient {
+@@ -689,7 +785,8 @@ impl ModelClient {
          );
          let reasoning_effort_override_enabled = reasoning_effort_override_enabled
              && !crate::guardian::is_basic_session_source(&session_source)
@@ -142,9 +168,9 @@ index 425967e392a77fd939f3d9c023ff1f0602cef0c5..cb9409b44385f086568579039b3d04ed
 +            && !memory_consolidation
 +            && !rh_effort_fixed;
          Self {
+             quote_guardian_replies: false,
              state: Arc::new(ModelClientState {
-                 thread_id,
-@@ -928,6 +1015,7 @@ impl ModelClient {
+@@ -1028,6 +1125,7 @@ impl ModelClient {
          auth_context: &codex_model_provider::ProviderAuthContext,
          http_client_factory: HttpClientFactory,
      ) -> Result<RealtimeWebrtcCallStart> {
@@ -152,7 +178,7 @@ index 425967e392a77fd939f3d9c023ff1f0602cef0c5..cb9409b44385f086568579039b3d04ed
          let mut setup = self
              .realtime_client_setup(
                  auth_context,
-@@ -979,6 +1067,7 @@ impl ModelClient {
+@@ -1079,6 +1177,7 @@ impl ModelClient {
          auth_context: &codex_model_provider::ProviderAuthContext,
          http_client_factory: HttpClientFactory,
      ) -> Result<(SharedAuthProvider, ApiHeaderMap, HttpClientFactory)> {
@@ -160,7 +186,7 @@ index 425967e392a77fd939f3d9c023ff1f0602cef0c5..cb9409b44385f086568579039b3d04ed
          let setup = self
              .realtime_client_setup(
                  auth_context,
-@@ -1012,6 +1101,10 @@ impl ModelClient {
+@@ -1112,6 +1211,10 @@ impl ModelClient {
          if raw_memories.is_empty() {
              return Ok(Vec::new());
          }
@@ -171,7 +197,7 @@ index 425967e392a77fd939f3d9c023ff1f0602cef0c5..cb9409b44385f086568579039b3d04ed
          self.validate_required_cyber_access_program(/*programs*/ None)?;
  
          let client_setup = self
-@@ -1037,13 +1130,11 @@ impl ModelClient {
+@@ -1137,13 +1240,11 @@ impl ModelClient {
          let payload = ApiMemorySummarizeInput {
              model: model_info.slug.clone(),
              raw_memories,
@@ -190,7 +216,7 @@ index 425967e392a77fd939f3d9c023ff1f0602cef0c5..cb9409b44385f086568579039b3d04ed
          };
  
          client
-@@ -1141,11 +1232,13 @@ impl ModelClient {
+@@ -1241,11 +1342,13 @@ impl ModelClient {
          model_info: &ModelInfo,
          effort: Option<ReasoningEffortConfig>,
          summary: ReasoningSummaryConfig,
@@ -207,7 +233,7 @@ index 425967e392a77fd939f3d9c023ff1f0602cef0c5..cb9409b44385f086568579039b3d04ed
              summary: (self.state.provider.capabilities().reasoning_summaries
                  && model_info.supports_reasoning_summary_parameter
                  && summary != ReasoningSummaryConfig::None)
-@@ -1155,7 +1248,7 @@ impl ModelClient {
+@@ -1255,7 +1358,7 @@ impl ModelClient {
              context: model_info
                  .use_responses_lite
                  .then_some(ReasoningContext::AllTurns),
@@ -216,7 +242,7 @@ index 425967e392a77fd939f3d9c023ff1f0602cef0c5..cb9409b44385f086568579039b3d04ed
      }
  
      #[allow(clippy::too_many_arguments)]
-@@ -1248,7 +1341,7 @@ impl ModelClient {
+@@ -1354,7 +1457,7 @@ impl ModelClient {
                  }
              }
          }
@@ -226,10 +252,10 @@ index 425967e392a77fd939f3d9c023ff1f0602cef0c5..cb9409b44385f086568579039b3d04ed
              && is_openai
              && reasoning.summary.is_some())
 diff --git a/codex-rs/core/src/client_tests.rs b/codex-rs/core/src/client_tests.rs
-index 4bf90c42274e58b99331e8dd27925e54045f7047..045fbca21396ad2eb9df2febae3f4f978160ce1e 100644
+index 31c623cb..af9a6038 100644
 --- a/codex-rs/core/src/client_tests.rs
 +++ b/codex-rs/core/src/client_tests.rs
-@@ -1316,6 +1316,12 @@ fn reasoning_effort_in_request(
+@@ -1256,6 +1256,12 @@ fn reasoning_effort_in_request(
  fn reasoning_effort_for_requests_uses_multi_agent_override_for_ultra() {
      let mut model_info = test_model_info();
      model_info.multi_agent_reasoning_effort = Some(ReasoningEffort::High);
@@ -242,7 +268,7 @@ index 4bf90c42274e58b99331e8dd27925e54045f7047..045fbca21396ad2eb9df2febae3f4f97
      model_info
          .supported_reasoning_levels
          .push(ReasoningEffortPreset {
-@@ -1331,60 +1337,60 @@ fn reasoning_effort_for_requests_uses_multi_agent_override_for_ultra() {
+@@ -1271,66 +1277,72 @@ fn reasoning_effort_for_requests_uses_multi_agent_override_for_ultra() {
  }
  
  #[test]
@@ -326,7 +352,7 @@ index 4bf90c42274e58b99331e8dd27925e54045f7047..045fbca21396ad2eb9df2febae3f4f97
 +            error.details(),
 +            codex_protocol::error::CodexErrorDetails::InvalidRequest(_)
 +        ));
-+        assert!(!error.is_retryable());
++        assert!(error.retry_delay(/*retry_count*/ 0).is_none());
 +    }
 +    model_info.multi_agent_reasoning_effort = Some(ReasoningEffort::XHigh);
 +    model_info
@@ -352,16 +378,49 @@ index 4bf90c42274e58b99331e8dd27925e54045f7047..045fbca21396ad2eb9df2febae3f4f97
  }
  
  #[test]
+ fn reasoning_effort_for_requests_preserves_non_ultra_and_persistent_behavior() {
+     let mut model_info = test_model_info();
+     model_info.multi_agent_reasoning_effort = Some(ReasoningEffort::Low);
++    model_info
++        .supported_reasoning_levels
++        .push(ReasoningEffortPreset {
++            effort: ReasoningEffort::Persistent,
++            description: "persistent".to_string(),
++        });
+ 
+     assert_eq!(
+         (
+@@ -1348,6 +1360,21 @@ fn reasoning_effort_for_requests_preserves_non_ultra_and_persistent_behavior() {
+     );
+ }
+ 
++#[test]
++fn reasoning_effort_for_requests_rejects_persistent_without_explicit_support() {
++    let mut model_info = test_model_info();
++    model_info
++        .supported_reasoning_levels
++        .retain(|preset| preset.effort != ReasoningEffort::Persistent);
++    let error = super::reasoning_effort_for_request(&model_info, ReasoningEffort::Persistent)
++        .expect_err("Persistent without explicit model support must fail closed");
++    assert!(matches!(
++        error.details(),
++        codex_protocol::error::CodexErrorDetails::InvalidRequest(_)
++    ));
++    assert!(error.retry_delay(/*retry_count*/ 0).is_none());
++}
++
+ #[derive(Default)]
+ struct TagCollectorVisitor {
+     tags: BTreeMap<String, String>,
 diff --git a/codex-rs/core/src/compact.rs b/codex-rs/core/src/compact.rs
-index 4aa7e07adf69cb47a47340f6a506a41e363634bb..e51ccdf4ffd02cd11be511061ab51720ea481e35 100644
+index 907676ee..f19df9c6 100644
 --- a/codex-rs/core/src/compact.rs
 +++ b/codex-rs/core/src/compact.rs
-@@ -272,14 +272,27 @@ async fn run_compact_task_inner_impl(
-     let compaction_item = TurnItem::ContextCompaction(ContextCompactionItem::new());
-     sess.emit_turn_item_started(&turn_context, &compaction_item)
-         .await;
--    let initial_input_for_turn: ResponseInputItem = ResponseInputItem::from(input);
-+    let initial_input_for_turn: ResponseItem = ResponseInputItem::from(input).into();
+@@ -287,13 +287,27 @@ async fn run_compact_task_inner_impl(
+     }
+     let (initial_input_for_turn, _) =
+         ResolvedUserInput::into_message(&input, LocalImagePreparation::Process);
++    let initial_input_for_turn: ResponseItem = initial_input_for_turn.into();
 +    let mut first_admission = Some(
 +        sess.managed_participant
 +            .admit_inference(None)
@@ -389,7 +448,7 @@ index 4aa7e07adf69cb47a47340f6a506a41e363634bb..e51ccdf4ffd02cd11be511061ab51720
      let mut fallback_instructions = sess.get_prompt_base_instructions().await;
      if let Some(text) = history
          .raw_items()
-@@ -296,10 +309,41 @@ async fn run_compact_task_inner_impl(
+@@ -312,10 +326,41 @@ async fn run_compact_task_inner_impl(
      // Reuse one client session so turn-scoped state (sticky routing and websocket incremental
      // request tracking) survives retries within this compact turn.
      let mut client_session = sess.services.model_client.new_session();
@@ -432,12 +491,12 @@ index 4aa7e07adf69cb47a47340f6a506a41e363634bb..e51ccdf4ffd02cd11be511061ab51720
 +            turn_context.model_info().truncation_policy.into(),
 +        );
 +        let mut turn_input = prompt_history
-             .for_prompt(
+             .for_prompt_annotated(
                  &turn_context.model_info().input_modalities,
                  sess.services.image_store.as_ref(),
-@@ -340,11 +384,13 @@ async fn run_compact_task_inner_impl(
-         )
-         .await;
+@@ -381,11 +426,13 @@ async fn run_compact_task_inner_impl(
+             break result;
+         };
  
 -        match attempt_result {
 -            Ok(response) => {
@@ -454,25 +513,16 @@ index 4aa7e07adf69cb47a47340f6a506a41e363634bb..e51ccdf4ffd02cd11be511061ab51720
                  if turn_input_len > 1 {
                      // Trim from the beginning to preserve cache (prefix-based) and keep recent messages intact.
                      error!(
-@@ -357,7 +403,7 @@ async fn run_compact_task_inner_impl(
+@@ -398,7 +445,7 @@ async fn run_compact_task_inner_impl(
                  sess.set_total_tokens_full(turn_context.as_ref()).await;
                  return Err(e);
              }
--            Err(e) if retries < max_retries => {
-+            e if retries < max_retries => {
-                 retries += 1;
-                 let Some(delay) = e.retry_delay(retries) else {
-                     return Err(e);
-@@ -374,7 +420,7 @@ async fn run_compact_task_inner_impl(
-                     .unwrap_or_else(|| tokio::time::Instant::now() + delay);
-                 tokio::time::sleep_until(retry_at).await;
-             }
--            Err(e) => return Err(e),
-+            e => return Err(e),
-         }
-     };
- 
-@@ -452,6 +498,7 @@ async fn run_compact_task_inner_impl(
+-            Err(e) => {
++            e => {
+                 handle_response_stream_error(
+                     &mut retry_state,
+                     e,
+@@ -493,6 +540,7 @@ async fn run_compact_task_inner_impl(
          },
      )
      .await;
@@ -481,13 +531,13 @@ index 4aa7e07adf69cb47a47340f6a506a41e363634bb..e51ccdf4ffd02cd11be511061ab51720
          .await;
  
 diff --git a/codex-rs/core/src/compact_remote_v2.rs b/codex-rs/core/src/compact_remote_v2.rs
-index 5656fb486b47a64ed75096d604078eba88212d82..2e208ac16c37c9eb6511f7915cb7361d7980a40e 100644
+index e3dd7012..f8892401 100644
 --- a/codex-rs/core/src/compact_remote_v2.rs
 +++ b/codex-rs/core/src/compact_remote_v2.rs
-@@ -360,6 +360,11 @@ async fn run_remote_compaction_request_v2(
-             }
-             Err(err) => Err(err),
-         };
+@@ -412,6 +412,11 @@ async fn run_remote_compaction_request_v2(
+         {
+             return Err(CodexErr::TurnAborted);
+         }
 +        // Managed retries must reacquire admission and capture current
 +        // history before another provider request.
 +        if sess.managed_participant.is_bound() {
@@ -497,10 +547,10 @@ index 5656fb486b47a64ed75096d604078eba88212d82..2e208ac16c37c9eb6511f7915cb7361d
              Ok(compaction_output) => return Ok(compaction_output),
              Err(err)
 diff --git a/codex-rs/core/src/compact_remote_v2_attempt.rs b/codex-rs/core/src/compact_remote_v2_attempt.rs
-index ce2063fc664ac813662fef9ddaf9ab82e5672c92..fb6451e02bfae1fed984b6597de4bbf5329070b5 100644
+index 341812c7..7cc1ebb3 100644
 --- a/codex-rs/core/src/compact_remote_v2_attempt.rs
 +++ b/codex-rs/core/src/compact_remote_v2_attempt.rs
-@@ -39,6 +39,7 @@ use tokio_util::sync::CancellationToken;
+@@ -40,6 +40,7 @@ use tokio_util::sync::CancellationToken;
  use tracing::info;
  
  pub(super) struct RemoteCompactV2Attempt {
@@ -508,13 +558,14 @@ index ce2063fc664ac813662fef9ddaf9ab82e5672c92..fb6451e02bfae1fed984b6597de4bbf5
      pub(super) rejected_audio_file_ids: BTreeSet<String>,
      pub(super) input_goal_ids: HashSet<ResponseItemId>,
      pub(super) trace_input_history: Option<Vec<ResponseItem>>,
-@@ -79,6 +80,98 @@ pub(super) async fn run_remote_compact_v2_attempt(
+@@ -81,6 +82,96 @@ pub(super) async fn run_remote_compact_v2_attempt(
      compaction_metadata: CompactionTurnMetadata,
      analytics_details: &mut CompactionAnalyticsDetails,
      input: RemoteCompactV2AttemptInput<'_>,
 +) -> CodexResult<RemoteCompactV2Attempt> {
 +    if !sess.managed_participant.is_bound() {
 +        return run_single_attempt(
++            request,
 +            sess,
 +            step_context,
 +            compaction_trace,
@@ -534,12 +585,6 @@ index ce2063fc664ac813662fef9ddaf9ab82e5672c92..fb6451e02bfae1fed984b6597de4bbf5
 +    let client = provided.unwrap_or_else(|| owned.insert(sess.services.model_client.new_session()));
 +    let before = analytics_details.active_context_tokens_before;
 +    let mut retry = crate::responses_retry::ResponsesStreamRetryState::default();
-+    let max = step_context
-+        .turn
-+        .provider
-+        .info()
-+        .stream_max_retries()
-+        .min(super::MAX_REMOTE_COMPACTION_V2_STREAM_RETRIES);
 +    let mut rejected = BTreeSet::new();
 +    loop {
 +        analytics_details.active_context_tokens_before = before;
@@ -554,6 +599,7 @@ index ce2063fc664ac813662fef9ddaf9ab82e5672c92..fb6451e02bfae1fed984b6597de4bbf5
 +            retry_rejected_audio: false,
 +        };
 +        match run_single_attempt(
++            request,
 +            sess,
 +            step_context,
 +            compaction_trace,
@@ -577,12 +623,13 @@ index ce2063fc664ac813662fef9ddaf9ab82e5672c92..fb6451e02bfae1fed984b6597de4bbf5
 +                }
 +                crate::responses_retry::handle_response_stream_error(
 +                    &mut retry,
-+                    max,
 +                    error,
 +                    client,
 +                    sess,
 +                    step_context,
-+                    crate::responses_retry::ResponsesStreamRequest::RemoteCompactionV2,
++                    crate::responses_retry::ResponsesStreamRequest::RemoteCompactionV2(
++                        compaction_metadata.phase(),
++                    ),
 +                )
 +                .await?;
 +            }
@@ -597,6 +644,7 @@ index ce2063fc664ac813662fef9ddaf9ab82e5672c92..fb6451e02bfae1fed984b6597de4bbf5
 +}
 +
 +async fn run_single_attempt(
++    request: &mut crate::hook_runtime::sampling::SamplingRequest,
 +    sess: &Arc<Session>,
 +    step_context: &Arc<StepContext>,
 +    compaction_trace: &CompactionTraceContext,
@@ -607,40 +655,48 @@ index ce2063fc664ac813662fef9ddaf9ab82e5672c92..fb6451e02bfae1fed984b6597de4bbf5
  ) -> CodexResult<RemoteCompactV2Attempt> {
      let turn_context = &step_context.turn;
      let mut owned_client_session = None;
-@@ -171,6 +264,9 @@ pub(super) async fn run_remote_compact_v2_attempt(
+@@ -173,6 +264,9 @@ pub(super) async fn run_remote_compact_v2_attempt(
      };
      let mut unavailable =
          rejected_audio::unavailable_file_audio(&input, sess.services.image_store.as_ref()).await;
 +    if let Some(attempt) = managed.as_ref() {
 +        unavailable.extend(attempt.rejected.iter().cloned());
 +    }
-     rejected_audio::project_compaction_audio(&mut input, &mut prompt_input_metadata, &unavailable);
-     let tools_in_history = step_context.incremental_tools_feature().is_some()
-         && input
-@@ -256,6 +352,10 @@ pub(super) async fn run_remote_compact_v2_attempt(
-                 else {
-                     return Err(error);
-                 };
-+                if let Some(attempt) = managed.as_deref_mut() {
-+                    attempt.retry_rejected_audio = attempt.rejected.insert(id);
-+                    return Err(error);
-+                }
-                 unavailable.insert(id);
-                 rejected_audio::project_compaction_audio(
-                     &mut prompt.input,
-@@ -266,6 +366,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
+     let durations = if crate::compact_audio::applies(turn_context, &model_info.input_modalities) {
+         Some(crate::session::file_audio::snapshot(sess).await)
+     } else {
+@@ -328,10 +422,16 @@ pub(super) async fn run_remote_compact_v2_attempt(
+             }
+             continue;
          }
-     };
+-        let rejected_id = submitted_audio
++        let Some(rejected_id) = submitted_audio
+             .filter(|_| !retried_file)
+             .and_then(|audio| audio.rejected_file_id(error.details()))
+-            .ok_or(error)?;
++        else {
++            return Err(error);
++        };
++        if let Some(attempt) = managed.as_deref_mut() {
++            attempt.retry_rejected_audio = attempt.rejected.insert(rejected_id);
++            return Err(error);
++        }
+         retried_file = true;
+         unavailable.insert(rejected_id);
+         if let Some((original, metadata)) = untrimmed.take() {
+@@ -348,6 +448,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
+     let mut prompt_input = Arc::unwrap_or_clone(prompt).input;
+     prompt_input.pop(); // Exclude the request-only trigger from checkpoint history.
      Ok(RemoteCompactV2Attempt {
 +        managed_admission: None,
          rejected_audio_file_ids: unavailable,
          input_goal_ids,
          trace_input_history,
 diff --git a/codex-rs/core/src/compact_remote_v2_installation.rs b/codex-rs/core/src/compact_remote_v2_installation.rs
-index f14c10a0895729c614e0c84615768f4566cb6bcb..74cf2f56cdcd89ba58f04609af5868102daf9fd7 100644
+index 4028e70a..69f6f4bf 100644
 --- a/codex-rs/core/src/compact_remote_v2_installation.rs
 +++ b/codex-rs/core/src/compact_remote_v2_installation.rs
-@@ -174,6 +174,7 @@ async fn build_and_install_compaction(
+@@ -195,6 +195,7 @@ async fn build_and_install_compaction(
          (attempt, compaction_turn_context, None)
      };
      let RemoteCompactV2Attempt {
@@ -648,7 +704,7 @@ index f14c10a0895729c614e0c84615768f4566cb6bcb..74cf2f56cdcd89ba58f04609af586810
          rejected_audio_file_ids,
          input_goal_ids,
          trace_input_history,
-@@ -261,6 +262,7 @@ async fn build_and_install_compaction(
+@@ -285,6 +286,7 @@ async fn build_and_install_compaction(
          )
          .await
      };
@@ -657,10 +713,10 @@ index f14c10a0895729c614e0c84615768f4566cb6bcb..74cf2f56cdcd89ba58f04609af586810
          return Ok(false);
      }
 diff --git a/codex-rs/core/src/compact_remote_v2_installation_tests.rs b/codex-rs/core/src/compact_remote_v2_installation_tests.rs
-index 6f8caa23b779272de70473e94dcc5ba5656b6ef7..e0a3bc3f53c48e11c3bb554dcb6b72272362ac57 100644
+index 4fc28bd3..a60be519 100644
 --- a/codex-rs/core/src/compact_remote_v2_installation_tests.rs
 +++ b/codex-rs/core/src/compact_remote_v2_installation_tests.rs
-@@ -129,6 +129,7 @@ async fn prepared_prefix_rejection_respects_caller_intent(
+@@ -133,6 +133,7 @@ async fn prepared_prefix_rejection_respects_caller_intent(
          model_info: Arc::clone(&step.settings.model_info),
          cutoff_world_state: Arc::new(cutoff_world_state),
          attempt: RemoteCompactV2Attempt {
@@ -669,27 +725,58 @@ index 6f8caa23b779272de70473e94dcc5ba5656b6ef7..e0a3bc3f53c48e11c3bb554dcb6b7227
              input_goal_ids: Default::default(),
              trace_input_history: None,
 diff --git a/codex-rs/core/src/session/async_compaction.rs b/codex-rs/core/src/session/async_compaction.rs
-index 98a28dba875830cc9b8ea76f9935ba65e9163dac..45535f24b743ae437e7b6c544d139facbe09ac84 100644
+index 3a51f276..0f77f480 100644
 --- a/codex-rs/core/src/session/async_compaction.rs
 +++ b/codex-rs/core/src/session/async_compaction.rs
-@@ -65,7 +65,11 @@ pub(super) async fn maybe_start(
+@@ -66,7 +66,11 @@ pub(super) async fn maybe_start(
      if matches!(phase, CompactionPhase::PreTurn) && turn_state.is_none() {
          return;
      }
--    if !enabled(turn_context)
+-    if !enabled(sess, turn_context)
 +    // Foreground compaction owns inference admission from its history snapshot
 +    // through installation. A speculative candidate can outlive that custody,
 +    // including a managed hold and its newly accepted developer inputs.
 +    if sess.managed_participant.is_bound()
-+        || !enabled(turn_context)
++        || !enabled(sess, turn_context)
+         || sess.work_budget().is_exhausted()
          || token_status.token_limit_reached
          || (matches!(phase, CompactionPhase::PostTurn)
-             && token_status.turn_end_compaction_threshold_reached)
+diff --git a/codex-rs/core/src/session/model_catalog_settings.rs b/codex-rs/core/src/session/model_catalog_settings.rs
+index bf60e399..0b3f37fe 100644
+--- a/codex-rs/core/src/session/model_catalog_settings.rs
++++ b/codex-rs/core/src/session/model_catalog_settings.rs
+@@ -48,12 +48,7 @@ pub(super) fn normalize(settings: &mut Arc<StepSettings>, catalog: &[ModelInfo])
+                     .max_by_key(|(rank, _)| *rank)
+                     .map(|(_, effort)| effort)
+             })
+-            .or_else(|| {
+-                matches!(effort, ReasoningEffort::Ultra | ReasoningEffort::Persistent)
+-                    .then(|| model.default_reasoning_level.as_ref())
+-                    .flatten()
+-                    .filter(|default| allowed.iter().any(|preset| &preset.effort == *default))
+-            });
++            ;
+         if let Some(replacement) = replacement {
+             Arc::make_mut(settings)
+                 .collaboration_mode
+diff --git a/codex-rs/core/src/session/model_catalog_settings_tests.rs b/codex-rs/core/src/session/model_catalog_settings_tests.rs
+index 020b4a1d..855753ac 100644
+--- a/codex-rs/core/src/session/model_catalog_settings_tests.rs
++++ b/codex-rs/core/src/session/model_catalog_settings_tests.rs
+@@ -52,7 +52,7 @@ async fn correction_changes_only_supported_bounded_choices(scenario: &str) {
+     if scenario == "no-efforts" {
+         model.supported_reasoning_levels.clear();
+     }
+-    if matches!(scenario, "lower" | "invalid-persistent" | "invalid-ultra") {
++    if matches!(scenario, "lower") {
+         Arc::make_mut(&mut expected)
+             .collaboration_mode
+             .settings
 diff --git a/codex-rs/core/src/tasks/mod.rs b/codex-rs/core/src/tasks/mod.rs
-index 506b17877f16b73fdf65c8042209e55c1c3fb891..dbc638d2c995d39060700602ec67d95805578606 100644
+index ba17f253..9068c99c 100644
 --- a/codex-rs/core/src/tasks/mod.rs
 +++ b/codex-rs/core/src/tasks/mod.rs
-@@ -52,7 +52,10 @@ use codex_otel::TURN_NETWORK_PROXY_METRIC;
+@@ -57,7 +57,10 @@ use codex_otel::TURN_NETWORK_PROXY_METRIC;
  use codex_otel::TURN_TOOL_CALL_METRIC;
  use codex_otel::TURN_UNIFIED_EXEC_RUNNING_PROCESSES_METRIC;
  use codex_otel::auth_storage::AuthStorageOriginator;
@@ -697,10 +784,18 @@ index 506b17877f16b73fdf65c8042209e55c1c3fb891..dbc638d2c995d39060700602ec67d958
 +use codex_protocol::error::CodexErr;
  use codex_protocol::models::ResponseItem;
 +use codex_protocol::openai_models::{ModelOrigin, ReasoningEffort};
+ use codex_protocol::protocol::CodexErrorInfo;
  use codex_protocol::protocol::ErrorEvent;
  use codex_protocol::protocol::EventMsg;
- use codex_protocol::protocol::MultiAgentVersion;
-@@ -175,6 +178,47 @@ fn bool_tag(value: bool) -> &'static str {
+@@ -74,7 +77,6 @@ use codex_thread_store::PersistContext;
+ 
+ pub(crate) use admission::HostTurnStarted;
+ use codex_features::Feature;
+-use codex_protocol::error::CodexErr;
+ use codex_protocol::error::CodexErrorDetails;
+ use codex_protocol::error::Result as CodexResult;
+ pub(crate) use compact::CompactTask;
+@@ -198,6 +200,47 @@ fn bool_tag(value: bool) -> &'static str {
      if value { "true" } else { "false" }
  }
  
@@ -729,7 +824,7 @@ index 506b17877f16b73fdf65c8042209e55c1c3fb891..dbc638d2c995d39060700602ec67d958
 +        .and_then(|messages| messages.multi_agent.as_ref())
 +        .and_then(|messages| messages.mode.as_ref())
 +        .and_then(|mode| mode.proactive.clone())
-+        .map(MultiAgentMode::Custom)
++        .map(|mode| MultiAgentMode::Custom(mode.to_string()))
 +        .unwrap_or(MultiAgentMode::Proactive);
 +    if !ctx.config.agents_enabled
 +        || ctx.config.multi_agent_v2.disable_native_tools
@@ -748,19 +843,52 @@ index 506b17877f16b73fdf65c8042209e55c1c3fb891..dbc638d2c995d39060700602ec67d958
  /// Async task that drives a [`Session`] turn.
  ///
  /// Implementations encapsulate a specific Codex workflow (regular chat,
-@@ -414,6 +458,7 @@ impl Session {
-         let task_future = async move {
+@@ -466,6 +509,12 @@ impl Session {
              let ctx_for_finish = Arc::clone(&ctx);
+             let mut _tool_result_capture = None;
              let mut task_result = async {
-+                validate_required_ultra_configuration(&ctx)?;
++                if let Err(err) = validate_required_ultra_configuration(&ctx) {
++                    if task_kind != TaskKind::Review {
++                        session.emit_turn_started(&ctx, task_kind).await;
++                    }
++                    return Err(err);
++                }
                  let input = match host_admission {
                      Some(provider) => admission::admit(
                          &session,
+@@ -960,6 +1009,13 @@ impl Session {
+         drop(finish_recording);
+         // A retry on the first error must start a new turn with the denied turn's input in history.
+         for err in task_error.into_iter().chain(record_result.err()) {
++            let error_event = err.to_error_event(/*message_prefix*/ None);
++            {
++                let mut terminal_error = turn_context.terminal_error.lock().await;
++                if terminal_error.is_none() {
++                    *terminal_error = Some(error_event.clone());
++                }
++            }
+             self.emit_turn_error_lifecycle(
+                 turn_context.as_ref(),
+                 err.to_codex_protocol_error(),
+@@ -967,11 +1023,8 @@ impl Session {
+             )
+             .await;
+             self.track_turn_codex_error(turn_context.as_ref(), &err);
+-            self.send_event(
+-                turn_context.as_ref(),
+-                EventMsg::Error(err.to_error_event(/*message_prefix*/ None)),
+-            )
+-            .await;
++            self.send_event(turn_context.as_ref(), EventMsg::Error(error_event))
++                .await;
+         }
+         let turn_telemetry = &turn_context.session_telemetry;
+         // Emit token usage metrics.
 diff --git a/codex-rs/protocol/src/lib.rs b/codex-rs/protocol/src/lib.rs
-index 8c7442499dd17e2368e2f7cf45241ae5ab9eebc0..de4fa746e0ce311bd47aac6d7fa8ac4899eaa21e 100644
+index f35c46ae..775ffec2 100644
 --- a/codex-rs/protocol/src/lib.rs
 +++ b/codex-rs/protocol/src/lib.rs
-@@ -54,6 +54,7 @@ mod permission_profile_snapshot;
+@@ -55,6 +55,7 @@ mod permission_profile_snapshot;
  pub mod permissions;
  pub mod plan_tool;
  pub mod protocol;
@@ -770,10 +898,10 @@ index 8c7442499dd17e2368e2f7cf45241ae5ab9eebc0..de4fa746e0ce311bd47aac6d7fa8ac48
  pub mod request_user_input;
 diff --git a/codex-rs/protocol/src/rh_reasoning_policy.rs b/codex-rs/protocol/src/rh_reasoning_policy.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..7bcd07f0c8abe5d59c9c4c451674c8160646b31a
+index 00000000..4291b788
 --- /dev/null
 +++ b/codex-rs/protocol/src/rh_reasoning_policy.rs
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,65 @@
 +//! Optional immutable RH process policy. Roles come from native session provenance,
 +//! never from mutable turn configuration or a model-supplied role label.
 +use crate::error::CodexErr;
@@ -801,8 +929,9 @@ index 0000000000000000000000000000000000000000..7bcd07f0c8abe5d59c9c4c451674c816
 +        Some("xhigh") => Ok(ReasoningEffort::XHigh),
 +        Some("max") => Ok(ReasoningEffort::Max),
 +        Some("ultra") => Ok(ReasoningEffort::Ultra),
++        Some("persistent") => Ok(ReasoningEffort::Persistent),
 +        _ => Err(CodexErr::InvalidRequest(
-+            "RH required reasoning policy accepts low, medium, high, xhigh, max or ultra"
++            "RH required reasoning policy accepts low, medium, high, xhigh, max, ultra or persistent"
 +                .to_string(),
 +        )),
 +    }

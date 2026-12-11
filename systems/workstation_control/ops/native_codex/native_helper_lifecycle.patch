@@ -1,8 +1,8 @@
 diff --git a/codex-rs/app-server-protocol/src/protocol/v2/thread.rs b/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
-index 2e6adcbc9ef67f715c6cf9b314355b6284874a18..23367466069abf9a99060fd86babf2a72c3120ab 100644
+index a73bc793..41219894 100644
 --- a/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
 +++ b/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
-@@ -1293,6 +1293,12 @@ pub struct ThreadManagedControlResponse {
+@@ -1359,6 +1359,12 @@ pub struct ThreadManagedControlResponse {
      #[serde(skip_serializing_if = "Option::is_none")]
      #[ts(optional = nullable)]
      pub helper_retirement: Option<ThreadManagedHelperRetirement>,
@@ -16,10 +16,10 @@ index 2e6adcbc9ef67f715c6cf9b314355b6284874a18..23367466069abf9a99060fd86babf2a7
      pub helpers_coverage: String,
      pub family_admitted_tools: u64,
 diff --git a/codex-rs/core/src/agent/control.rs b/codex-rs/core/src/agent/control.rs
-index 6ef9c31d7f6bf485bf9568801f0b203974c0c9f3..684f21ecfe3c516b1b43f8569c05e86d32761667 100644
+index f2dd8660..701c0c51 100644
 --- a/codex-rs/core/src/agent/control.rs
 +++ b/codex-rs/core/src/agent/control.rs
-@@ -122,6 +122,232 @@ impl LocalAgentControl {
+@@ -129,6 +129,232 @@ impl LocalAgentControl {
              runtime: LocalAgentRuntime::new(manager, thread_id_generator, rollout_budget),
          }
      }
@@ -244,7 +244,7 @@ index 6ef9c31d7f6bf485bf9568801f0b203974c0c9f3..684f21ecfe3c516b1b43f8569c05e86d
 +            .map_err(|error| error.to_string())?;
 +        let receipt = retirement.record(final_command_sequence)?;
 +        let _ = manager.remove_thread(&helper_thread_id).await;
-+        self.forget_v2_residency(helper_thread_id);
++        self.runtime.forget_v2_residency(helper_thread_id);
 +        // Keep agent identity/creation lineage: later explicit follow-up reloads
 +        // this same conversation with new custody instead of creating a new task.
 +        Ok(Some(receipt))
@@ -253,10 +253,10 @@ index 6ef9c31d7f6bf485bf9568801f0b203974c0c9f3..684f21ecfe3c516b1b43f8569c05e86d
      pub(crate) fn with_session_id(mut self, session_id: SessionId, max_threads: usize) -> Self {
          self.session_id = session_id;
 diff --git a/codex-rs/core/src/agent/control/legacy.rs b/codex-rs/core/src/agent/control/legacy.rs
-index 743bb752b0e57b628ffd54be68d57d64addae255..7071266467a7df1c656fed1a0e2edaa84af9db85 100644
+index d5fb4e45..f759105b 100644
 --- a/codex-rs/core/src/agent/control/legacy.rs
 +++ b/codex-rs/core/src/agent/control/legacy.rs
-@@ -51,6 +51,14 @@ impl LocalAgentControl {
+@@ -74,6 +74,14 @@ impl LocalAgentControl {
      /// agent and any live descendants reached from the in-memory tree.
      pub(crate) async fn close_agent(&self, agent_id: ThreadId) -> CodexResult<AgentInfo> {
          let state = self.runtime.upgrade()?;
@@ -270,51 +270,78 @@ index 743bb752b0e57b628ffd54be68d57d64addae255..7071266467a7df1c656fed1a0e2edaa8
 +        }
          let metadata = self.get_agent_metadata(agent_id);
          let known_agent = metadata.is_some();
-         let snapshot = match state.get_thread(agent_id).await {
+         let (snapshot, thread) = match state.get_thread(agent_id).await {
 diff --git a/codex-rs/core/src/agent/control/residency.rs b/codex-rs/core/src/agent/control/residency.rs
-index e16b1ccab468677ef3ee69d756c07afee8d09934..5220c85706fa250847eebd23b800cbc83b3dae7c 100644
+index 5c930e95..bc40860a 100644
 --- a/codex-rs/core/src/agent/control/residency.rs
 +++ b/codex-rs/core/src/agent/control/residency.rs
-@@ -138,7 +138,9 @@ pub(super) struct V2ResidencySlot {
+@@ -156,16 +156,22 @@ pub(in crate::agent) struct V2ResidencySlot {
+     residency: Arc<V2Residency>,
+     thread_id: ThreadId,
+     committed: bool,
++    active: bool,
+ }
  
  impl V2ResidencySlot {
-     pub(super) fn commit(mut self, thread_id: ThreadId) {
--        self.residency.commit_slot(thread_id);
+     pub(super) fn commit(mut self) {
+-        self.committed = true;
 +        if self.active {
-+            self.residency.commit_slot(thread_id);
++            self.committed = true;
 +        }
-         self.active = false;
      }
  }
-@@ -159,6 +161,14 @@ impl LocalAgentControl {
+ 
+ impl Drop for V2ResidencySlot {
+     fn drop(&mut self) {
++        if !self.active {
++            return;
++        }
+         let mut state = self.residency.state();
+         if let Some(index) = state.pending.iter().position(|id| *id == self.thread_id) {
+             state.pending.swap_remove(index);
+@@ -184,6 +190,16 @@ impl LocalAgentControl {
          membership: &AgentTreeMembership,
-         protected_thread_id: Option<ThreadId>,
+         thread_id: ThreadId,
      ) -> CodexResult<V2ResidencySlot> {
 +        if self.runtime.managed_participant_family.is_bound() {
 +            // The Host owns useful-custody retention and exact retirement. Do
 +            // not charge these members against an LRU that may not evict them.
 +            return Ok(V2ResidencySlot {
 +                residency: Arc::clone(&self.runtime.residency),
++                thread_id,
++                committed: false,
 +                active: false,
 +            });
 +        }
          let capacity = config
              .effective_agent_max_threads(MultiAgentVersion::V2)
              .unwrap_or(usize::MAX);
-@@ -321,7 +331,11 @@ fn touch_resident(residents: &mut VecDeque<ThreadId>, thread_id: ThreadId) {
+@@ -287,6 +303,7 @@ impl V2Residency {
+                         residency: Arc::clone(&self),
+                         thread_id,
+                         committed: false,
++                        active: true,
+                     });
+                 }
+                 if !can_evict {
+@@ -373,9 +390,13 @@ fn touch_resident(residents: &mut VecDeque<ThreadId>, thread_id: ThreadId) {
  }
  
  fn is_resident_candidate(thread: &CodexThread) -> bool {
--    thread.multi_agent_version() == Some(MultiAgentVersion::V2)
+-    thread
+-        .multi_agent_version()
+-        .is_some_and(MultiAgentVersion::uses_v2_runtime)
 +    // Managed helpers retain native command/cell custody until their parent
 +    // Host closes it. They are not residency-LRU slots and are not silently
 +    // evicted because the model turn happens to be idle.
 +    !thread.session.managed_participant.is_bound()
-+        && thread.multi_agent_version() == Some(MultiAgentVersion::V2)
++        && thread
++            .multi_agent_version()
++            .is_some_and(MultiAgentVersion::uses_v2_runtime)
          && is_v2_resident_session_source(&thread.session_source)
  }
  
-@@ -330,6 +344,9 @@ pub(super) fn is_v2_resident_session_source(session_source: &SessionSource) -> b
+@@ -384,6 +405,9 @@ pub(super) fn is_v2_resident_session_source(session_source: &SessionSource) -> b
  }
  
  async fn is_unloadable(thread: &CodexThread) -> bool {
@@ -325,10 +352,10 @@ index e16b1ccab468677ef3ee69d756c07afee8d09934..5220c85706fa250847eebd23b800cbc8
          thread.agent_status().await,
          AgentStatus::PendingInit
 diff --git a/codex-rs/core/src/agent/control/runtime.rs b/codex-rs/core/src/agent/control/runtime.rs
-index b48740f4aa341be98bf39b356a73c17eb4bdf000..be4f8414ff0486ad6ac00681fa7c6ce6df78c50c 100644
+index 39dafff8..792eb12b 100644
 --- a/codex-rs/core/src/agent/control/runtime.rs
 +++ b/codex-rs/core/src/agent/control/runtime.rs
-@@ -205,6 +205,8 @@ pub(crate) struct LocalAgentRuntime {
+@@ -235,6 +235,8 @@ pub(crate) struct LocalAgentRuntime {
      /// Retains the root's opt-in instruction provider even when the root is unloaded.
      pub(super) shared_thread_instructions_provider:
          Arc<OnceLock<Arc<dyn ThreadInstructionsProvider>>>,
@@ -336,20 +363,20 @@ index b48740f4aa341be98bf39b356a73c17eb4bdf000..be4f8414ff0486ad6ac00681fa7c6ce6
 +    pub(super) managed_participant_family: crate::managed_participant::ManagedParticipantFamily,
      pub(super) registry: Arc<AgentRegistry>,
      pub(super) residency: Arc<V2Residency>,
-     pub(super) mailboxes: Arc<super::mailbox::Mailboxes>,
-@@ -224,6 +226,7 @@ impl LocalAgentRuntime {
+     pub(super) unconfirmed_results: Arc<AtomicUsize>,
+@@ -253,6 +255,7 @@ impl LocalAgentRuntime {
+         let runtime = Self {
+             manager,
              thread_id_generator,
-             item_id_generator: Session::new_item_id_generator(),
-             context_window_id_generator: Arc::new(codex_protocol::ContextWindowId::new_uuid_v7),
 +            managed_participant_family: Default::default(),
              registry: Arc::default(),
              residency: Arc::default(),
-             mailboxes: Arc::default(),
+             unconfirmed_results: Arc::default(),
 diff --git a/codex-rs/core/src/agent/control/spawn.rs b/codex-rs/core/src/agent/control/spawn.rs
-index ab0887aa36cc3ceb4cc91a19330325467d404c70..4aba4238c33d31820a9c3c4aa68f53c4e0f13a91 100644
+index 6d9dbe3e..e2b4cd6f 100644
 --- a/codex-rs/core/src/agent/control/spawn.rs
 +++ b/codex-rs/core/src/agent/control/spawn.rs
-@@ -122,6 +122,20 @@ impl LocalAgentControl {
+@@ -125,6 +125,20 @@ impl LocalAgentControl {
          &self,
          config: &Config,
          root_thread_id: ThreadId,
@@ -370,7 +397,7 @@ index ab0887aa36cc3ceb4cc91a19330325467d404c70..4aba4238c33d31820a9c3c4aa68f53c4
      ) {
          let registry = &self.runtime.registry;
          registry.register_root_thread(root_thread_id);
-@@ -133,10 +147,7 @@ impl LocalAgentControl {
+@@ -136,10 +150,7 @@ impl LocalAgentControl {
              return;
          };
          let descendant_ids = match agent_graph_store
@@ -382,7 +409,7 @@ index ab0887aa36cc3ceb4cc91a19330325467d404c70..4aba4238c33d31820a9c3c4aa68f53c4
              .await
          {
              Ok(descendant_ids) => descendant_ids,
-@@ -202,6 +213,65 @@ impl LocalAgentControl {
+@@ -213,6 +224,65 @@ impl LocalAgentControl {
          }
      }
  
@@ -448,7 +475,7 @@ index ab0887aa36cc3ceb4cc91a19330325467d404c70..4aba4238c33d31820a9c3c4aa68f53c4
      /// Spawn a new agent thread and submit the initial prompt.
      #[cfg(test)]
      pub(crate) async fn spawn_agent(
-@@ -308,8 +378,6 @@ impl LocalAgentControl {
+@@ -305,8 +375,6 @@ impl LocalAgentControl {
                  include_history: false,
              })
              .await?;
@@ -457,7 +484,7 @@ index ab0887aa36cc3ceb4cc91a19330325467d404c70..4aba4238c33d31820a9c3c4aa68f53c4
          let stored_reasoning_effort = stored_thread.reasoning_effort.clone();
          let stored_source = stored_thread.source.clone();
          let stored_parent_thread_id = stored_thread.parent_thread_id;
-@@ -360,7 +428,27 @@ impl LocalAgentControl {
+@@ -401,7 +469,27 @@ impl LocalAgentControl {
          } else {
              None
          };
@@ -486,7 +513,7 @@ index ab0887aa36cc3ceb4cc91a19330325467d404c70..4aba4238c33d31820a9c3c4aa68f53c4
          if let Some(role_name) = session_source.get_agent_role() {
              let runtime_approval_policy = config.permissions.approval_policy.value();
              let runtime_approvals_reviewer = config.approvals_reviewer;
-@@ -397,6 +485,13 @@ impl LocalAgentControl {
+@@ -438,6 +526,13 @@ impl LocalAgentControl {
                      CodexErr::InvalidRequest(format!("permission_profile is invalid: {err}"))
                  })?;
          }
@@ -500,7 +527,7 @@ index ab0887aa36cc3ceb4cc91a19330325467d404c70..4aba4238c33d31820a9c3c4aa68f53c4
          config.service_tier = independent_service_tier.unwrap_or_else(|| self.root_service_tier());
          if let Some(model) = stored_model {
              config.model = Some(model);
-@@ -603,6 +698,25 @@ impl LocalAgentControl {
+@@ -651,6 +746,25 @@ impl LocalAgentControl {
                  // Finish registration even if the sender is cancelled while acquiring its pin.
                  tokio::spawn(async move {
                      let _membership = membership;
@@ -525,8 +552,8 @@ index ab0887aa36cc3ceb4cc91a19330325467d404c70..4aba4238c33d31820a9c3c4aa68f53c4
 +                    }
                      let residency_pin = runtime.pin_v2_residency(&reloaded_thread.thread).await?;
                      runtime.registry.clear_evicted_environments(thread_id);
-                     residency_slot.commit(reloaded_thread.thread_id);
-@@ -1074,7 +1188,7 @@ impl LocalAgentControl {
+                     residency_slot.commit();
+@@ -1217,7 +1331,7 @@ impl LocalAgentControl {
  
      async fn resume_single_agent_from_rollout(
          &self,
@@ -534,8 +561,8 @@ index ab0887aa36cc3ceb4cc91a19330325467d404c70..4aba4238c33d31820a9c3c4aa68f53c4
 +        mut config: Config,
          thread_id: ThreadId,
          session_source: SessionSource,
-     ) -> CodexResult<(ThreadId, MultiAgentVersion)> {
-@@ -1136,6 +1250,13 @@ impl LocalAgentControl {
+         required_session_id: SessionId,
+@@ -1281,6 +1395,13 @@ impl LocalAgentControl {
              )?,
              other => (other, AgentMetadata::default()),
          };
@@ -550,10 +577,10 @@ index ab0887aa36cc3ceb4cc91a19330325467d404c70..4aba4238c33d31820a9c3c4aa68f53c4
          let inherited_environments = self
              .inherited_environments_for_source(&state, Some(&session_source))
 diff --git a/codex-rs/core/src/codex_thread.rs b/codex-rs/core/src/codex_thread.rs
-index 8505ab91c01ec8dbde00e2091823f2fa84c9e621..3de3510d32e5a18b1c160b22b52755e5104ad71e 100644
+index ece4b2ff..1a706cbe 100644
 --- a/codex-rs/core/src/codex_thread.rs
 +++ b/codex-rs/core/src/codex_thread.rs
-@@ -787,6 +787,9 @@ impl CodexThread {
+@@ -983,6 +983,9 @@ impl CodexThread {
                  .managed_participant
                  .control(execution_id, action)?
          };
@@ -563,10 +590,10 @@ index 8505ab91c01ec8dbde00e2091823f2fa84c9e621..3de3510d32e5a18b1c160b22b52755e5
          snapshot.command_sequence = self
              .session
              .services
-@@ -796,6 +799,11 @@ impl CodexThread {
+@@ -992,6 +995,11 @@ impl CodexThread {
          Ok(snapshot)
      }
-
+ 
 +    pub(crate) async fn helper_retirement_context_settled(&self) -> bool {
 +        self.session.active_turn.lock().await.is_none()
 +            && !self.session.input_queue.has_pending_mailbox_items().await
@@ -575,7 +602,7 @@ index 8505ab91c01ec8dbde00e2091823f2fa84c9e621..3de3510d32e5a18b1c160b22b52755e5
      pub async fn managed_helper_retirement(
          &self,
          execution_id: &str,
-@@ -809,7 +817,8 @@ impl CodexThread {
+@@ -1005,7 +1013,8 @@ impl CodexThread {
          let receipt = self.session.services.local_agent_runtime.managed_control(self.session.services.agent_control.identity()).retire_managed_helper(
              self.session.thread_id, execution_id, helper, expected_custody_id, operation_id, read_only).await?;
          let mut snapshot = self.managed_participant_control(execution_id, "read").await?;
@@ -584,9 +611,9 @@ index 8505ab91c01ec8dbde00e2091823f2fa84c9e621..3de3510d32e5a18b1c160b22b52755e5
 +        snapshot.helper_retirement = receipt;
          Ok(snapshot)
      }
-
+ 
 diff --git a/codex-rs/core/src/managed_participant.rs b/codex-rs/core/src/managed_participant.rs
-index 1e83425523686e1b7e0989738b87b4ad41e7c6ad..f94d1e9e72010ab10725e5f7c8873e2667cc5aea 100644
+index deecbf7a..d90d9ca5 100644
 --- a/codex-rs/core/src/managed_participant.rs
 +++ b/codex-rs/core/src/managed_participant.rs
 @@ -30,6 +30,8 @@ pub struct ManagedParticipantSnapshot {
@@ -601,7 +628,7 @@ index 1e83425523686e1b7e0989738b87b4ad41e7c6ad..f94d1e9e72010ab10725e5f7c8873e26
 @@ -214,7 +216,7 @@ impl FamilyState {
          Ok(Some(receipt.clone()))
      }
-
+ 
 -    fn validate_retirement(&self, thread_id: &str, custody_id: &str) -> Result<(), String> {
 +    fn live_helper(&self, thread_id: &str, custody_id: &str) -> Result<&Member, String> {
          let member = self
@@ -622,7 +649,7 @@ index 1e83425523686e1b7e0989738b87b4ad41e7c6ad..f94d1e9e72010ab10725e5f7c8873e26
 @@ -359,6 +366,27 @@ impl ManagedParticipantFamily {
              .retirement(operation_id, thread_id, custody_id)
      }
-
+ 
 +    /// A pre-shutdown refusal drops its reservation; any attempt to shut down
 +    /// retains the reservation or its receipt for this exact operation.
 +    pub fn ensure_helper_retirement_unattempted(
@@ -656,7 +683,7 @@ index 1e83425523686e1b7e0989738b87b4ad41e7c6ad..f94d1e9e72010ab10725e5f7c8873e26
              family_admitted_tools: family.count(|state| state.admitted_tools),
              family_active_inference: family.count(|state| state.active_inference),
              family_waiting_inference: family.count(|state| state.waiting_inference),
-@@ -1912,12 +1942,15 @@ mod family_tests {
+@@ -1925,12 +1955,15 @@ mod family_tests {
              .member("child".to_string(), Some("root".to_string()))
              .unwrap();
          let custody = child.control("execution", "read").unwrap().custody_id;
@@ -673,7 +700,7 @@ index 1e83425523686e1b7e0989738b87b4ad41e7c6ad..f94d1e9e72010ab10725e5f7c8873e26
          assert!(root.control("execution", "release").is_err());
          assert!(
 diff --git a/codex-rs/core/src/session/multi_agents.rs b/codex-rs/core/src/session/multi_agents.rs
-index 3b24a9c34f76effa0f0726395fc16f4d4560c697..3a38427f178078d816a1aa57ffa89a7a1b67c097 100644
+index 2b0542c3..c925faca 100644
 --- a/codex-rs/core/src/session/multi_agents.rs
 +++ b/codex-rs/core/src/session/multi_agents.rs
 @@ -2,6 +2,8 @@ use crate::agent::types::ResolvedMultiAgentV2UsageHints;
@@ -682,10 +709,10 @@ index 3b24a9c34f76effa0f0726395fc16f4d4560c697..3a38427f178078d816a1aa57ffa89a7a
  use crate::session::step_context::StepContext;
 +use crate::session::step_settings::ResolvedStepSettings;
 +use crate::session::turn_context::TurnContext;
+ use codex_features::Feature;
  use codex_prompts::ResolvedMessage;
  use codex_prompts::ResolvedModelMessages;
- use codex_prompts::ResolvedMultiAgentMessages;
-@@ -80,8 +82,13 @@ pub(crate) fn resolve_usage_hints(
+@@ -98,8 +100,13 @@ pub(crate) fn resolve_usage_hints(
  }
  
  pub(crate) fn effective_multi_agent_mode(step_context: &StepContext) -> Option<MultiAgentMode> {
@@ -698,14 +725,14 @@ index 3b24a9c34f76effa0f0726395fc16f4d4560c697..3a38427f178078d816a1aa57ffa89a7a
 +    turn_context: &TurnContext,
 +    settings: &ResolvedStepSettings,
 +) -> Option<MultiAgentMode> {
-     if turn_context.multi_agent_version != MultiAgentVersion::V2 {
+     if !turn_context.multi_agent_version.uses_v2_runtime() {
          return None;
      }
 diff --git a/codex-rs/core/src/thread_manager.rs b/codex-rs/core/src/thread_manager.rs
-index b7d841c3990960f706b6a004910c495a7f6d84e9..d8423e8a7beb28b9918675f0e4959f688a1dc4bf 100644
+index 95299786..e5389322 100644
 --- a/codex-rs/core/src/thread_manager.rs
 +++ b/codex-rs/core/src/thread_manager.rs
-@@ -2385,7 +2385,15 @@ impl ThreadManagerState {
+@@ -2621,8 +2621,16 @@ impl ThreadManagerState {
          let client_mcp_extensions = client_mcp_extensions.unwrap_or(parent_client_mcp_extensions);
          let prompt_cache_key = prompt_cache_key.unwrap_or(inherited_prompt_cache_key);
          let thread_source = initial_history.get_resumed_thread_source();
@@ -716,26 +743,121 @@ index b7d841c3990960f706b6a004910c495a7f6d84e9..d8423e8a7beb28b9918675f0e4959f68
 +        } else {
 +            Vec::new()
 +        };
-         let options = StartThreadOptions {
+         let mut options = StartThreadOptions {
+             request_country,
 +            dynamic_tools,
              prompt_cache_key,
              initial_history,
              session_source: Some(session_source),
+diff --git a/codex-rs/core/src/tools/code_mode/execute_handler.rs b/codex-rs/core/src/tools/code_mode/execute_handler.rs
+index 2beb237f..ce160124 100644
+--- a/codex-rs/core/src/tools/code_mode/execute_handler.rs
++++ b/codex-rs/core/src/tools/code_mode/execute_handler.rs
+@@ -78,6 +78,19 @@ impl CodeModeExecuteHandler {
+             .indirect_namespace_prefixes(model_messages.indirect_description_prefixes())
+             .map_err(|error| FunctionCallError::Fatal(error.to_string()))?
+             .apply_code_mode(&mut enabled_tools);
++        // The native Code Mode host installs a new tools object for every cell.
++        // Apply the research-result transport only to its two actual, unnamespaced
++        // Mission tools, including cells on retained participant threads.
++        let has_tool = |name: &str| {
++            enabled_tools
++                .iter()
++                .any(|tool| tool.name == name && tool.tool_name == ToolName::plain(name))
++        };
++        let source = if has_tool("rh_mission_research_read") && has_tool("rh_mission_research_read_page") {
++            format!("{}\n{}", include_str!("research_read.js"), args.code)
++        } else {
++            args.code.clone()
++        };
+         let started_at = std::time::Instant::now();
+         exec.session
+             .managed_participant
+@@ -90,7 +103,7 @@ impl CodeModeExecuteHandler {
+                 codex_code_mode::ExecuteRequest {
+                     tool_call_id: call_id.clone(),
+                     enabled_tools,
+-                    source: args.code.clone(),
++                    source,
+                     yield_time_ms: args.yield_time_ms,
+                     max_output_tokens: args.max_output_tokens,
+                 },
+diff --git a/codex-rs/core/src/tools/code_mode/research_read.js b/codex-rs/core/src/tools/code_mode/research_read.js
+new file mode 100644
+index 00000000..3a9a50e8
+--- /dev/null
++++ b/codex-rs/core/src/tools/code_mode/research_read.js
+@@ -0,0 +1,50 @@
++// This runs inside the worker's existing Code Mode cell. Only its explicit emissions
++// reach the model. The two bound native tools still authorize every transport read.
++(function installMissionResearchReader(runtime) {
++    const nativeTools = runtime.tools;
++    const firstPage = nativeTools.rh_mission_research_read;
++    const continuation = nativeTools.rh_mission_research_read_page;
++    const prefix = '{"transport":"host_private_json_pages"';
++
++    async function read(request) {
++        const initial = await firstPage(request);
++        if (typeof initial !== "string" || !initial.startsWith(prefix)) return initial;
++        // Native Code Mode joins image metadata and image URIs after the first
++        // JSON text item. Replace only the paged item, preserving the other items.
++        const newline = initial.indexOf("\n");
++        const suffix = newline < 0 ? "" : initial.slice(newline);
++        const first = runtime.JSON.parse(newline < 0 ? initial : initial.slice(0, newline));
++        const { handle, operation_id, payload_sha256, total_bytes } = first;
++        const validOrigin = operation_id === undefined && payload_sha256 === undefined || typeof operation_id === "string" && typeof payload_sha256 === "string";
++        if (typeof handle !== "string" || !handle || !validOrigin || !runtime.Number.isSafeInteger(total_bytes) || total_bytes <= 0) {
++            throw new runtime.Error("Invalid initial research page identity or size");
++        }
++        const chunks = [];
++        let offset = 0;
++        let page = first;
++        try {
++            for (;;) {
++                if (page.transport !== "host_private_json_pages" || page.encoding !== "utf-8" ||
++                    page.handle !== handle || page.operation_id !== operation_id ||
++                    page.payload_sha256 !== payload_sha256 || page.total_bytes !== total_bytes ||
++                    page.offset !== offset || !runtime.Number.isSafeInteger(page.next_offset) ||
++                    page.next_offset <= offset || page.next_offset > total_bytes ||
++                    page.complete !== (page.next_offset === total_bytes) ||
++                    typeof page.content !== "string" || !page.content.length) {
++                    throw new runtime.Error("The research page does not continue the original result");
++                }
++                chunks.push(page.content);
++                offset = page.next_offset;
++                if (page.complete) return chunks.join("") + suffix;
++                page = runtime.JSON.parse(await continuation({ handle, offset }));
++            }
++        } catch (error) {
++            // Never substitute an empty result for unavailable bytes. The already
++            // materialized scientific snapshot remains readable to its original caller.
++            throw new runtime.Error("Research result incomplete at " +
++                runtime.JSON.stringify({ handle, offset }) + ": " + error.message);
++        }
++    }
++    read.firstPage = firstPage;
++    nativeTools.rh_mission_research_read = read;
++})(globalThis);
 diff --git a/codex-rs/core/src/tools/handlers/dynamic.rs b/codex-rs/core/src/tools/handlers/dynamic.rs
-index 0eac846e05187ab469d9ecc33f295b75e06f7a48..10cce51817845a2914bf49505ca38c3826312c22 100644
+index 9c52a16f..88725d9f 100644
 --- a/codex-rs/core/src/tools/handlers/dynamic.rs
 +++ b/codex-rs/core/src/tools/handlers/dynamic.rs
-@@ -9,7 +9,9 @@
+@@ -10,12 +10,14 @@ use crate::tools::handlers::parse_arguments;
  use crate::tools::registry::CoreToolRuntime;
  use crate::tools::registry::ToolExecutor;
  use crate::tools::registry::ToolExposure;
 +use crate::tools::router::ToolCall;
  use codex_async_utils::OrCancelExt;
-+use codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem;
+ use codex_code_mode::CodeModeToolResult;
+ use codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem;
+ use codex_protocol::dynamic_tools::DynamicToolCallResult;
  use codex_protocol::dynamic_tools::DynamicToolFunctionSpec;
  use codex_protocol::dynamic_tools::DynamicToolNamespaceSpec;
- use codex_protocol::dynamic_tools::DynamicToolResponse;
-@@ -25,7 +27,9 @@
++use codex_protocol::dynamic_tools::DynamicToolResponse;
+ use codex_protocol::items::DynamicToolCallItem;
+ use codex_protocol::items::DynamicToolCallStatus;
+ use codex_protocol::items::TurnItem;
+@@ -30,7 +32,9 @@ use codex_tools::ToolSearchSourceInfo;
  use codex_tools::ToolSpec;
  use codex_tools::default_namespace_description;
  use codex_tools::dynamic_tool_to_responses_api_tool;
@@ -745,7 +867,7 @@ index 0eac846e05187ab469d9ecc33f295b75e06f7a48..10cce51817845a2914bf49505ca38c38
  use std::time::Instant;
  use tokio::sync::oneshot;
  use tokio_util::sync::CancellationToken;
-@@ -124,16 +128,7 @@
+@@ -126,16 +130,7 @@ impl DynamicToolHandler {
          &self,
          invocation: ToolInvocation,
      ) -> Result<Box<dyn crate::tools::context::ToolOutput>, FunctionCallError> {
@@ -763,19 +885,19 @@ index 0eac846e05187ab469d9ecc33f295b75e06f7a48..10cce51817845a2914bf49505ca38c38
              ToolPayload::Function { arguments } => arguments,
              _ => {
                  return Err(FunctionCallError::RespondToModel(
-@@ -142,14 +137,15 @@
+@@ -144,14 +139,15 @@ impl DynamicToolHandler {
              }
          };
-
+ 
 -        let args: Value = parse_arguments(&arguments)?;
 +        let args: Value = parse_arguments(arguments)?;
-         let response = request_dynamic_tool(
+         let output = request_dynamic_tool(
 -            &session,
 -            turn.as_ref(),
--            call_id,
+-            call_id.into(),
 +            &invocation.session,
-+            &invocation.turn,
-+            invocation.call_id.clone(),
++            invocation.turn.as_ref(),
++            invocation.call_id.to_string(),
              self.tool_name.clone(),
              args,
 -            cancellation_token,
@@ -784,7 +906,7 @@ index 0eac846e05187ab469d9ecc33f295b75e06f7a48..10cce51817845a2914bf49505ca38c38
          )
          .await
          .ok_or_else(|| {
-@@ -181,6 +177,16 @@
+@@ -289,6 +285,16 @@ impl CoreToolRuntime for DynamicToolHandler {
      fn is_third_party_tool(&self) -> bool {
          true
      }
@@ -799,17 +921,17 @@ index 0eac846e05187ab469d9ecc33f295b75e06f7a48..10cce51817845a2914bf49505ca38c38
 +        }
 +    }
  }
-
+ 
  #[expect(
-@@ -194,6 +200,7 @@
+@@ -302,6 +308,7 @@ async fn request_dynamic_tool(
      tool_name: ToolName,
      arguments: Value,
      cancellation_token: CancellationToken,
 +    invocation: Option<&ToolInvocation>,
- ) -> Option<DynamicToolResponse> {
+ ) -> Option<DynamicToolOutput> {
      if cancellation_token.is_cancelled() {
          return None;
-@@ -236,12 +243,22 @@
+@@ -344,12 +351,23 @@ async fn request_dynamic_tool(
              }),
          )
          .await;
@@ -819,8 +941,9 @@ index 0eac846e05187ab469d9ecc33f295b75e06f7a48..10cce51817845a2914bf49505ca38c38
          .await
          .ok()
          .and_then(Result::ok);
-
-+    if let (Some(invocation), Some(response)) = (invocation, response.as_mut())
+ 
++    if let (Some(invocation), Some(DynamicToolCallResult::ContentItems(response))) =
++        (invocation, response.as_mut())
 +        && tool == "rh_mission_calculation"
 +        && invocation.tool_name.is_default_namespace()
 +        && invocation.session.managed_participant.is_bound()
@@ -830,13 +953,13 @@ index 0eac846e05187ab469d9ecc33f295b75e06f7a48..10cce51817845a2914bf49505ca38c38
 +        dispatch_registered_calculation(invocation, &arguments["plan"], response).await;
 +    }
 +
-     let item = match &response {
-         Some(response) => DynamicToolCallItem {
-             id: call_id,
-@@ -277,6 +294,123 @@
-     response
+     let (output, item) = match response {
+         Some(response) => {
+             let success = response.success();
+@@ -395,6 +413,123 @@ async fn request_dynamic_tool(
+     output
  }
-
+ 
 +/// The Mission Host can issue one launch on its first successful admission. This
 +/// private trailer is consumed before publishing the dynamic tool's result. A
 +/// reply to an ordinary tool or an earlier calculation cannot initiate a command.
@@ -916,7 +1039,7 @@ index 0eac846e05187ab469d9ecc33f295b75e06f7a48..10cce51817845a2914bf49505ca38c38
 +    let command_id = format!("{}:calculation", invocation.call_id);
 +    let call = ToolCall {
 +        tool_name: exec,
-+        call_id: command_id.clone(),
++        call_id: command_id.clone().into(),
 +        payload: ToolPayload::Function {
 +            arguments: json!({
 +                "cmd": launch.command, "workdir": launch.cwd, "tty":true,
@@ -942,7 +1065,7 @@ index 0eac846e05187ab469d9ecc33f295b75e06f7a48..10cce51817845a2914bf49505ca38c38
 +        )
 +        .await
 +    {
-+        let result = result.code_mode_result();
++        let result = result.code_mode_result().into_json();
 +        if let Some(process_id) = result.get("session_id").and_then(Value::as_i64) {
 +            status["status"] = json!("running");
 +            status["process_id"] = json!(process_id.to_string());
@@ -958,10 +1081,10 @@ index 0eac846e05187ab469d9ecc33f295b75e06f7a48..10cce51817845a2914bf49505ca38c38
  #[path = "dynamic_tests.rs"]
  mod tests;
 diff --git a/codex-rs/core/src/tools/handlers/dynamic_tests.rs b/codex-rs/core/src/tools/handlers/dynamic_tests.rs
-index 2d926b321d0347ebc051c5604244e21dee390cb3..ee5630c5b24c305badefea37a55863a79a57c538 100644
+index 1802c4df..316beef5 100644
 --- a/codex-rs/core/src/tools/handlers/dynamic_tests.rs
 +++ b/codex-rs/core/src/tools/handlers/dynamic_tests.rs
-@@ -42,6 +42,7 @@
+@@ -42,6 +42,7 @@ async fn response_cancel_race_completes_once() {
                  ToolName::plain("gate"),
                  json!({}),
                  cancellation,
@@ -969,90 +1092,3 @@ index 2d926b321d0347ebc051c5604244e21dee390cb3..ee5630c5b24c305badefea37a55863a7
              )
              .await
          }
-diff --git a/codex-rs/core/src/tools/code_mode/execute_handler.rs b/codex-rs/core/src/tools/code_mode/execute_handler.rs
---- a/codex-rs/core/src/tools/code_mode/execute_handler.rs
-+++ b/codex-rs/core/src/tools/code_mode/execute_handler.rs
-@@ -76,6 +76,19 @@
-         )
-         .map_err(|error| FunctionCallError::Fatal(error.to_string()))?
-         .apply_code_mode(&mut enabled_tools);
-+        // The native Code Mode host installs a new tools object for every cell.
-+        // Apply the research-result transport only to its two actual, unnamespaced
-+        // Mission tools, including cells on retained participant threads.
-+        let has_tool = |name: &str| {
-+            enabled_tools
-+                .iter()
-+                .any(|tool| tool.name == name && tool.tool_name == ToolName::plain(name))
-+        };
-+        let source = if has_tool("rh_mission_research_read") && has_tool("rh_mission_research_read_page") {
-+            format!("{}\n{}", include_str!("research_read.js"), args.code)
-+        } else {
-+            args.code.clone()
-+        };
-         let started_at = std::time::Instant::now();
-         exec.session
-             .managed_participant
-@@ -88,7 +101,7 @@
-                 codex_code_mode::ExecuteRequest {
-                     tool_call_id: call_id.clone(),
-                     enabled_tools,
--                    source: args.code.clone(),
-+                    source,
-                     yield_time_ms: args.yield_time_ms,
-                     max_output_tokens: args.max_output_tokens,
-                 },
-diff --git a/codex-rs/core/src/tools/code_mode/research_read.js b/codex-rs/core/src/tools/code_mode/research_read.js
-new file mode 100644
---- /dev/null
-+++ b/codex-rs/core/src/tools/code_mode/research_read.js
-@@ -0,0 +1,50 @@
-+// This runs inside the worker's existing Code Mode cell. Only its explicit emissions
-+// reach the model. The two bound native tools still authorize every transport read.
-+(function installMissionResearchReader(runtime) {
-+    const nativeTools = runtime.tools;
-+    const firstPage = nativeTools.rh_mission_research_read;
-+    const continuation = nativeTools.rh_mission_research_read_page;
-+    const prefix = '{"transport":"host_private_json_pages"';
-+
-+    async function read(request) {
-+        const initial = await firstPage(request);
-+        if (typeof initial !== "string" || !initial.startsWith(prefix)) return initial;
-+        // Native Code Mode joins image metadata and image URIs after the first
-+        // JSON text item. Replace only the paged item, preserving the other items.
-+        const newline = initial.indexOf("\n");
-+        const suffix = newline < 0 ? "" : initial.slice(newline);
-+        const first = runtime.JSON.parse(newline < 0 ? initial : initial.slice(0, newline));
-+        const { handle, operation_id, payload_sha256, total_bytes } = first;
-+        const validOrigin = operation_id === undefined && payload_sha256 === undefined || typeof operation_id === "string" && typeof payload_sha256 === "string";
-+        if (typeof handle !== "string" || !handle || !validOrigin || !runtime.Number.isSafeInteger(total_bytes) || total_bytes <= 0) {
-+            throw new runtime.Error("Invalid initial research page identity or size");
-+        }
-+        const chunks = [];
-+        let offset = 0;
-+        let page = first;
-+        try {
-+            for (;;) {
-+                if (page.transport !== "host_private_json_pages" || page.encoding !== "utf-8" ||
-+                    page.handle !== handle || page.operation_id !== operation_id ||
-+                    page.payload_sha256 !== payload_sha256 || page.total_bytes !== total_bytes ||
-+                    page.offset !== offset || !runtime.Number.isSafeInteger(page.next_offset) ||
-+                    page.next_offset <= offset || page.next_offset > total_bytes ||
-+                    page.complete !== (page.next_offset === total_bytes) ||
-+                    typeof page.content !== "string" || !page.content.length) {
-+                    throw new runtime.Error("The research page does not continue the original result");
-+                }
-+                chunks.push(page.content);
-+                offset = page.next_offset;
-+                if (page.complete) return chunks.join("") + suffix;
-+                page = runtime.JSON.parse(await continuation({ handle, offset }));
-+            }
-+        } catch (error) {
-+            // Never substitute an empty result for unavailable bytes. The already
-+            // materialized scientific snapshot remains readable to its original caller.
-+            throw new runtime.Error("Research result incomplete at " +
-+                runtime.JSON.stringify({ handle, offset }) + ": " + error.message);
-+        }
-+    }
-+    read.firstPage = firstPage;
-+    nativeTools.rh_mission_research_read = read;
-+})(globalThis);

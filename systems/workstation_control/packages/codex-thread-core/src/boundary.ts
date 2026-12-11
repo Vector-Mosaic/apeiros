@@ -1618,7 +1618,7 @@ function normalizeGoalProcessConfig(config: GoalProcessConfig, workspaceRoot: st
   }
   const organicHelperReasoningEffort = config.organicHelperReasoningEffort === undefined ? reasoningEffort
     : requireNonEmpty(config.organicHelperReasoningEffort, 'goalPolicy.organicHelperReasoningEffort')
-  if ([reasoningEffort, organicHelperReasoningEffort].some(effort => !['low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(effort))) {
+  if ([reasoningEffort, organicHelperReasoningEffort].some(effort => !['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'].includes(effort))) {
     throw new Error('Goal reasoning policy must select supported concrete root and organic helper efforts')
   }
   const modelCatalogPathInput = requireNonEmpty(

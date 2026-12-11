@@ -799,6 +799,24 @@ test('goalConfigArgs binds Astra root and native child defaults to the same ultr
   assert.equal(args.some((value) => value.includes('gpt-5.6-sol')), false)
 })
 
+test('goalConfigArgs admits persistent reasoning effort for root and organic helpers', () => {
+  const args = goalConfigArgs({
+    ...GOAL_POLICY,
+    expectedCliVersion: '0.177.2',
+    expectedModel: 'gpt-6.3-astra',
+    reasoningEffort: 'persistent',
+    organicHelperReasoningEffort: 'persistent',
+  }, WORKSPACE)
+  assert.ok(args.includes('model="gpt-6.3-astra"'))
+  assert.ok(args.includes('model_reasoning_effort="persistent"'))
+  assert.ok(args.includes('agents.default_subagent_model="gpt-6.3-astra"'))
+  assert.ok(args.includes('agents.default_subagent_reasoning_effort="persistent"'))
+  assert.throws(
+    () => goalConfigArgs({ ...GOAL_POLICY, reasoningEffort: 'unsupported_effort' }, WORKSPACE),
+    /Goal reasoning policy must select supported concrete root and organic helper efforts/,
+  )
+})
+
 test('a Goal may import Python modules from one explicitly selected read-only path', () => {
   const modulePath = path.join(READ_ROOT, 'native', 'research-python')
   assert.ok(goalConfigArgs({ ...GOAL_POLICY, pythonModulePath: modulePath }, WORKSPACE)

@@ -424,7 +424,7 @@ test('committed checkpoint handoff failures retain safe operational facts withou
 
 test('inconclusive compatibility reports sizes without prompt content or an artificial refusal', (t) => {
   const sourceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../..')
-  const config = { expectedModel: 'gpt-6.2-astra', reasoningEffort: 'ultra', expectedCliVersion: '0.169.0',
+  const config = { expectedModel: 'gpt-6.3-astra', reasoningEffort: 'ultra', expectedCliVersion: '0.177.2',
     modelCatalogPath: path.join(sourceRoot, PINNED_MODEL_CATALOG_RELATIVE_PATH) } as MissionHostConfig
   // This source asset supplies the fixture bytes. Only its installed ownership
   // is modeled; actual mode/type/symlink checks and catalog contents stay real.

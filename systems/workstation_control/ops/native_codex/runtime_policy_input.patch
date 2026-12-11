@@ -1,8 +1,8 @@
 diff --git a/codex-rs/app-server-protocol/src/protocol/v2/thread.rs b/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
-index 23367466069abf9a99060fd86babf2a72c3120ab..acf955ba754b476a4a7c70e9fdfa83c01038b8d5 100644
+index 41219894..fb812f4b 100644
 --- a/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
 +++ b/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
-@@ -1404,6 +1404,10 @@ impl ThreadManagedInputKind {
+@@ -1470,6 +1470,10 @@ impl ThreadManagedInputKind {
  #[ts(export_to = "v2/")]
  pub struct ThreadManagedInputParams {
      pub thread_id: String,
@@ -14,7 +14,7 @@ index 23367466069abf9a99060fd86babf2a72c3120ab..acf955ba754b476a4a7c70e9fdfa83c0
      pub custody_id: String,
      pub delivery_id: String,
 diff --git a/codex-rs/app-server/src/request_processors/thread_input.rs b/codex-rs/app-server/src/request_processors/thread_input.rs
-index 13f7dbe72bb96d4e6ac405b22f89a91ffa3d0727..0bcc371bd56532720ba122a04936196690ae0f1b 100644
+index ab165e18..d2ca65d1 100644
 --- a/codex-rs/app-server/src/request_processors/thread_input.rs
 +++ b/codex-rs/app-server/src/request_processors/thread_input.rs
 @@ -22,6 +22,17 @@ pub(super) fn can_accept_direct_input(
@@ -33,13 +33,13 @@ index 13f7dbe72bb96d4e6ac405b22f89a91ffa3d0727..0bcc371bd56532720ba122a049361966
 +pub(super) async fn ensure_direct_input_ownership_allowed(
 +    thread: &CodexThread,
  ) -> Result<(), JSONRPCErrorError> {
-     let config_snapshot = thread.config_snapshot().await;
+     let config_snapshot = thread.configured_snapshot().await;
      if !can_accept_direct_input(
 diff --git a/codex-rs/app-server/src/request_processors/thread_processor.rs b/codex-rs/app-server/src/request_processors/thread_processor.rs
-index d01062a781b0143de3750475518d40a8a59ff774..90554cdb3150d0362447e0d3f4d87df828adff47 100644
+index b55aa3fc..4f5e4aab 100644
 --- a/codex-rs/app-server/src/request_processors/thread_processor.rs
 +++ b/codex-rs/app-server/src/request_processors/thread_processor.rs
-@@ -943,7 +943,7 @@ impl ThreadRequestProcessor {
+@@ -1003,7 +1003,7 @@ impl ThreadRequestProcessor {
          let value = thread.managed_participant_input(
              &params.execution_id, &params.custody_id, &params.delivery_id,
              &params.action, &params.text, params.input_kind.as_ref().map(|kind| kind.as_str()),
@@ -48,11 +48,28 @@ index d01062a781b0143de3750475518d40a8a59ff774..90554cdb3150d0362447e0d3f4d87df8
          ).await.map_err(invalid_request)?;
          let response: ThreadManagedInputResponse = serde_json::from_value(value)
              .map_err(|err| internal_error(format!("managed input response: {err}")))?;
+diff --git a/codex-rs/core/Cargo.toml b/codex-rs/core/Cargo.toml
+index d16e4e4d..664ec17d 100644
+--- a/codex-rs/core/Cargo.toml
++++ b/codex-rs/core/Cargo.toml
+@@ -118,10 +118,11 @@ rmcp = { workspace = true, default-features = false, features = [
+ ] }
+ schemars = { workspace = true }
+ serde = { workspace = true, features = ["derive"] }
+-serde_json = { workspace = true }
++serde_json = { workspace = true, features = ["preserve_order"] }
+ os_info = { workspace = true }
+ sys-locale = { workspace = true }
+ sha1 = { workspace = true }
++sha2 = { workspace = true }
+ shlex = { workspace = true }
+ similar = { workspace = true }
+ tempfile = { workspace = true }
 diff --git a/codex-rs/core/src/codex_thread.rs b/codex-rs/core/src/codex_thread.rs
-index 3de3510d32e5a18b1c160b22b52755e5104ad71e..cad758620ef856d5cb21d608b5479376ad5fe07b 100644
+index 1a706cbe..8be36de6 100644
 --- a/codex-rs/core/src/codex_thread.rs
 +++ b/codex-rs/core/src/codex_thread.rs
-@@ -885,8 +885,15 @@ impl CodexThread {
+@@ -1081,8 +1081,15 @@ impl CodexThread {
      pub async fn managed_participant_input(
          &self, execution_id: &str, custody_id: &str, delivery_id: &str,
          action: &str, text: &str, input_kind: Option<&str>, locator: Option<serde_json::Value>,
@@ -69,8 +86,35 @@ index 3de3510d32e5a18b1c160b22b52755e5104ad71e..cad758620ef856d5cb21d608b5479376
          match action {
              "prepare" if locator.is_none() && cursor.is_none() => {
                  self.session.prepare_managed_input(execution_id, custody_id, delivery_id, text, input_kind).await
+diff --git a/codex-rs/core/src/compact_remote_v2.rs b/codex-rs/core/src/compact_remote_v2.rs
+index f8892401..440ba824 100644
+--- a/codex-rs/core/src/compact_remote_v2.rs
++++ b/codex-rs/core/src/compact_remote_v2.rs
+@@ -314,6 +314,22 @@ async fn run_remote_compaction_request_v2(
+     submitted_audio: Option<&crate::context_manager::rejected_audio::SubmittedFileAudio>,
+ ) -> CodexResult<RemoteCompactionV2Output> {
+     let turn_context = &step_context.turn;
++    // Keep the original input available to the compaction installation and its metadata.
++    let projected;
++    let prompt = if !crate::managed_participant::request_tools::has_older_advertisement(
++        &prompt.input,
++        &step_context.managed_tool_exclusions,
++    ) {
++        prompt
++    } else {
++        let mut copy = prompt.as_ref().clone();
++        crate::managed_participant::request_tools::project_advertisements(
++            &mut copy.input,
++            &step_context.managed_tool_exclusions,
++        );
++        projected = Arc::new(copy);
++        &projected
++    };
+     let (client_session, phase) = match transport {
+         CompactionRequestTransport::Background(turn_state, auth_owner) => {
+             let settings = &step_context.settings;
 diff --git a/codex-rs/core/src/context_manager/history.rs b/codex-rs/core/src/context_manager/history.rs
-index e6e8a0e27a52c4e288fab35725607afcd4ea4318..662a59a7b7f93c7ab574b10f92f93594a75b7d86 100644
+index bb2f2374..a81acb44 100644
 --- a/codex-rs/core/src/context_manager/history.rs
 +++ b/codex-rs/core/src/context_manager/history.rs
 @@ -13,6 +13,10 @@
@@ -84,7 +128,7 @@ index e6e8a0e27a52c4e288fab35725607afcd4ea4318..662a59a7b7f93c7ab574b10f92f93594
  #[path = "history_user_authorization.rs"]
  mod user_authorization;
  
-@@ -58,6 +62,7 @@ use codex_protocol::models::AgentMessageInputContent;
+@@ -60,6 +64,7 @@ use codex_protocol::models::AgentMessageInputContent;
  use codex_protocol::models::AudioReference;
  use codex_protocol::models::BaseInstructions;
  use codex_protocol::models::ContentItem;
@@ -92,8 +136,8 @@ index e6e8a0e27a52c4e288fab35725607afcd4ea4318..662a59a7b7f93c7ab574b10f92f93594
  use codex_protocol::models::FunctionCallOutputBody;
  use codex_protocol::models::FunctionCallOutputContentItem;
  use codex_protocol::models::ImageDetail;
-@@ -100,6 +105,96 @@ fn next_guardian_review_context_revision() -> u64 {
-     GUARDIAN_REVIEW_CONTEXT_REVISION.fetch_add(/*val*/ 1, Ordering::Relaxed)
+@@ -123,6 +128,95 @@ impl LiveGuardianEvidenceChanges {
+     }
  }
  
 +/// The Host preserves complete policy receipts. In a request, refer back to the
@@ -185,11 +229,21 @@ index e6e8a0e27a52c4e288fab35725607afcd4ea4318..662a59a7b7f93c7ab574b10f92f93594
 +    let (body, _) = section.rsplit_once("\n</rh_current_participant_instructions>\n")?;
 +    Some((policy.len() - section.len(), body))
 +}
-+
  /// Transcript of thread history
  #[derive(Clone)]
  pub(crate) struct ContextManager {
-@@ -713,9 +808,11 @@ impl ContextManager {
+@@ -952,14 +1046,20 @@ impl ContextManager {
+     /// normalization and drops un-suited items. Unsupported image and audio content
+     /// is stripped from messages and tool outputs according to `input_modalities`.
+     /// Unavailable file images and tool audio are replaced with text placeholders.
++    pub(crate) fn project_managed_prompt_items(items: &mut [ResponseItemEnvelope]) {
++        project_managed_developer_configuration(items);
++        organization_notices::project_settled_prefix(items);
++        participant_mail::project_settled_prefix(items);
++    }
++
+     pub(crate) async fn for_prompt(
+         self,
          input_modalities: &[InputModality],
          image_store: &dyn AttachmentStore,
      ) -> Vec<ResponseItem> {
@@ -197,16 +251,602 @@ index e6e8a0e27a52c4e288fab35725607afcd4ea4318..662a59a7b7f93c7ab574b10f92f93594
 -            .await
 -            .into_iter()
 +        let mut items = self.for_prompt_annotated(input_modalities, image_store).await;
-+        project_managed_developer_configuration(&mut items);
-+        organization_notices::project_settled_prefix(&mut items);
-+        participant_mail::project_settled_prefix(&mut items);
++        Self::project_managed_prompt_items(&mut items);
 +        items.into_iter()
              .map(ResponseItemEnvelope::into_item)
              .collect()
      }
+diff --git a/codex-rs/core/src/context_manager/history_organization_notices.rs b/codex-rs/core/src/context_manager/history_organization_notices.rs
+new file mode 100644
+index 00000000..bf370702
+--- /dev/null
++++ b/codex-rs/core/src/context_manager/history_organization_notices.rs
+@@ -0,0 +1,190 @@
++//! Show an earlier assignment's exact relationship to a later complete assignment already in
++//! the same compacted prefix. Raw receipts, role/assignment policy and the checkpoint stay exact.
++use codex_history::ResponseItemEnvelope;
++use codex_protocol::models::{ContentItem, ResponseItem};
++use serde_json::{Value, json};
++use sha1::{Digest, Sha1};
++use std::collections::{HashMap, HashSet};
++
++struct Notice {
++    index: usize,
++    envelope: Value,
++    body: Value,
++}
++
++#[derive(Hash, PartialEq, Eq)]
++struct Assignment {
++    mission: String,
++    record: String,
++    recipient: String,
++}
++
++struct VisibleText {
++    revision: u64,
++    instructions: String,
++    previous_revision: u64,
++    previous_length: usize,
++    message_id: String,
++}
++
++fn lower_hex(text: &str, n: usize) -> bool {
++    text.len() == n
++        && text
++            .bytes()
++            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
++}
++
++// Only Host-originated delivery IDs reach this path. User/participant JSON with the same body
++// has no such correlation. A clipped or malformed tagged receipt cannot serve as a source.
++fn original_notice(item: &ResponseItemEnvelope, index: usize) -> Result<Option<Notice>, ()> {
++    let Some(meta) = &item.metadata else {
++        return Ok(None);
++    };
++    let Some(tag) = meta
++        .organization_notice_delivery
++        .as_deref()
++        .or_else(|| meta.managed_input.as_ref().map(|m| m.delivery_id.as_str()))
++        .and_then(|v| v.strip_prefix("org-notice:"))
++    else {
++        return Ok(None);
++    };
++    let (delivery, fingerprint) = tag.split_once(':').ok_or(())?;
++    let ResponseItem::Message { role, content, .. } = &item.item else {
++        return Err(());
++    };
++    let [ContentItem::InputText { text }] = content.as_slice() else {
++        return Err(());
++    };
++    if role != "user"
++        || !lower_hex(delivery, 64)
++        || !lower_hex(fingerprint, 40)
++        || fingerprint != format!("{:x}", Sha1::digest(text.as_bytes()))
++    {
++        return Err(());
++    }
++    let envelope: Value = serde_json::from_str(text).map_err(|_| ())?;
++    if envelope["kind"] != "participant_communication"
++        || envelope["author"]["owner"] != "mission_organization"
++        || envelope["target"]["kind"] != "participant"
++        || !envelope["message_id"]
++            .as_str()
++            .is_some_and(|v| lower_hex(v, 64))
++    {
++        return Err(());
++    }
++    let body: Value = serde_json::from_str(envelope["body"].as_str().ok_or(())?).map_err(|_| ())?;
++    if body["kind"] != "organization_owner_change" || !body["changes"].is_array() {
++        return Err(());
++    }
++    Ok(Some(Notice {
++        index,
++        envelope,
++        body,
++    }))
++}
++
++fn project(items: &[ResponseItemEnvelope]) -> Result<Vec<(usize, String)>, ()> {
++    let mut changes = Vec::new();
++    let mut latest: HashMap<Assignment, VisibleText> = HashMap::new();
++    let mut barrier = HashSet::new();
++    for (index, item) in items.iter().enumerate().rev() {
++        let Some(mut notice) = original_notice(item, index)? else {
++            continue;
++        };
++        let message = notice.envelope["message_id"].as_str().ok_or(())?;
++        let recipient = notice.envelope["target"]["id"].as_str().ok_or(())?;
++        let mut changed = false;
++        for row in notice.body["changes"].as_array_mut().ok_or(())? {
++            if row["record_kind"] != "assignment" {
++                continue;
++            }
++            let record = row["record_id"].as_str().ok_or(())?;
++            let revision = row["revision"].as_u64().filter(|r| *r > 0).ok_or(())?;
++            let doc = row["document"].as_object().ok_or(())?;
++            let id = doc.get("record_id").and_then(Value::as_str).ok_or(())?;
++            let mission = doc.get("mission_id").and_then(Value::as_str).ok_or(())?;
++            let instructions = doc.get("instructions").and_then(Value::as_str).ok_or(())?;
++            if record != id || mission.is_empty() || instructions.is_empty() {
++                return Err(());
++            }
++            let key = Assignment {
++                mission: mission.to_owned(),
++                record: record.to_owned(),
++                recipient: recipient.to_owned(),
++            };
++            if barrier.contains(&key) {
++                continue;
++            }
++            let Some(later) = latest.get_mut(&key) else {
++                latest.insert(
++                    key,
++                    VisibleText {
++                        revision,
++                        previous_revision: revision,
++                        previous_length: instructions.len(),
++                        instructions: instructions.to_owned(),
++                        message_id: message.to_owned(),
++                    },
++                );
++                continue;
++            };
++            if revision >= later.previous_revision
++                || instructions.len() > later.previous_length
++                || !later.instructions.starts_with(instructions)
++            {
++                // A history that changed meaning or arrived out of revision order stays complete
++                // at and before this point. The original scientific record determines its scope.
++                barrier.insert(key);
++                continue;
++            }
++            later.previous_revision = revision;
++            later.previous_length = instructions.len();
++            let relationship = if instructions == later.instructions {
++                "same_instructions_as"
++            } else {
++                "prefix_of_instructions_in"
++            };
++            let mut link = json!({
++                (relationship): { "assignment_revision": later.revision, "message_id": later.message_id },
++                "prefix_utf8_bytes": instructions.len(),
++                "original_read": { "tool": "rh_mission_message",
++                    "arguments": { "operation": "read", "message_id": message } },
++            });
++            let addition = &later.instructions[instructions.len()..];
++            if !addition.is_empty() {
++                link["addition_starts_with"] = Value::String(addition.chars().take(48).collect());
++            }
++            // Never turn a short instruction into a longer reference.
++            if link.to_string().len() < serde_json::to_string(instructions).map_err(|_| ())?.len() {
++                row["document"]["instructions"] = link;
++                changed = true;
++            }
++        }
++        if changed {
++            notice.envelope["body"] = Value::String(notice.body.to_string());
++            changes.push((notice.index, notice.envelope.to_string()));
++        }
++    }
++    Ok(changes)
++}
++
++pub(super) fn project_settled_prefix(items: &mut [ResponseItemEnvelope]) {
++    let Some(cut) = items
++        .iter()
++        .rposition(|item| matches!(item.item, ResponseItem::Compaction { .. }))
++    else {
++        return;
++    };
++    // Inputs after the actual checkpoint only qualify at a subsequent compaction. An ordinary new
++    // notice must not rewrite a previously sampled prefix or change a pre-compaction first reading.
++    let Ok(changes) = project(&items[..cut]) else {
++        return;
++    };
++    for (index, projected) in changes {
++        if let ResponseItem::Message { content, .. } = &mut items[index].item
++            && let [ContentItem::InputText { text }] = content.as_mut_slice()
++        {
++            *text = projected;
++        }
++    }
++}
+diff --git a/codex-rs/core/src/context_manager/history_participant_mail.rs b/codex-rs/core/src/context_manager/history_participant_mail.rs
+new file mode 100644
+index 00000000..cc59855c
+--- /dev/null
++++ b/codex-rs/core/src/context_manager/history_participant_mail.rs
+@@ -0,0 +1,386 @@
++//! Render repeated addressing fields once in a frozen run of attributable public mail.
++//! The caller owns the request copy. Canonical history and compaction inputs retain the originals.
++use codex_history::ResponseItemEnvelope;
++use codex_protocol::models::{ContentItem, ResponseItem};
++use serde_json::{Map, Value, json};
++use sha2::{Digest, Sha256};
++use std::collections::HashSet;
++
++const MAIL_FIELDS: &[&str] = &[
++    "kind",
++    "message_id",
++    "author",
++    "target",
++    "body",
++    "references",
++    "requested_attention",
++    "prior_attention",
++    "subsequent_formal_outcome",
++    "meaning",
++];
++const SHAREABLE: &[&str] = &["kind", "target", "prior_attention", "meaning"];
++
++struct Mail {
++    index: usize,
++    bytes: usize,
++    fields: Map<String, Value>,
++}
++
++enum Entry {
++    Mail(Mail),
++    StoppedCall,
++    Boundary,
++}
++
++fn digest_text(s: &str) -> bool {
++    s.len() == 64
++        && s.bytes()
++            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
++}
++
++fn original(item: &ResponseItemEnvelope, index: usize) -> Option<Entry> {
++    let meta = item.metadata.as_ref()?;
++    let active = meta.participant_communication_delivery.as_deref();
++    let held = meta
++        .managed_input
++        .as_ref()
++        .map(|input| input.delivery_id.as_str());
++    if active.is_some() && held.is_some() && active != held {
++        return None;
++    }
++    let (tag, receipt) = active.or(held)?.split_once(':')?;
++    if tag != "participant-mail" && tag != "stopped-scientific-call" {
++        return None;
++    }
++    let (locator, fingerprint) = receipt.split_once(':')?;
++    let ResponseItem::Message { role, content, .. } = &item.item else {
++        return None;
++    };
++    let [ContentItem::InputText { text }] = content.as_slice() else {
++        return None;
++    };
++    if role != "user"
++        || !digest_text(locator)
++        || !digest_text(fingerprint)
++        || fingerprint != format!("{:x}", Sha256::digest(text.as_bytes()))
++    {
++        return None;
++    }
++    let Value::Object(fields) = serde_json::from_str(text).ok()? else {
++        return None;
++    };
++    // Reject clipped, duplicate-key, differently escaped or unknown shapes. JSON object
++    // insertion order is preserved so a successful round trip includes the original bytes.
++    if serde_json::to_string(&fields).ok()?.as_str() != text {
++        return None;
++    }
++    if tag == "stopped-scientific-call" {
++        return (fields.get("kind")? == "stopped_scientific_call"
++            && fields.len() == 3
++            && fields.get("body")?.is_string()
++            && fields.get("original_read")?.is_object())
++        .then_some(Entry::StoppedCall);
++    }
++    let shape = MAIL_FIELDS
++        .iter()
++        .copied()
++        .filter(|key| *key != "subsequent_formal_outcome" || fields.contains_key(*key));
++    if !fields.keys().map(String::as_str).eq(shape)
++        || fields.get("kind")? != "participant_communication"
++        || !digest_text(fields.get("message_id")?.as_str()?)
++        || !fields.get("body")?.is_string()
++        || !fields.get("references")?.is_array()
++        || !fields.get("requested_attention")?.is_string()
++        || !fields.get("prior_attention")?.is_array()
++        || !fields.get("meaning")?.is_string()
++        || !fields.get("target")?.is_object()
++    {
++        return None;
++    }
++    let target = fields.get("target")?.as_object()?;
++    if target.len() != 2
++        || !matches!(
++            target.get("kind")?.as_str()?,
++            "participant" | "responsibility"
++        )
++        || target.get("id")?.as_str()?.is_empty()
++    {
++        return None;
++    }
++    let author = fields.get("author")?.as_object()?;
++    if !author
++        .keys()
++        .map(String::as_str)
++        .eq(["participantId", "executionId", "nativeThreadId"])
++        || !author
++            .values()
++            .all(|v| v.as_str().is_some_and(|s| !s.is_empty()))
++    {
++        return None;
++    }
++    Some(Entry::Mail(Mail {
++        index,
++        bytes: text.len(),
++        fields,
++    }))
++}
++
++fn factor(group: &[Mail]) -> Option<Vec<String>> {
++    if group.len() < 2 {
++        return None;
++    }
++    let first = &group[0].fields;
++    let mut defaults = Map::new();
++    for &key in SHAREABLE {
++        let value = first.get(key)?;
++        // JSON object equality ignores property order. Share only an identical encoding so even
++        // the order and text of a nested attention note or target round-trip exactly.
++        let exact = serde_json::to_string(value).ok()?;
++        if group.iter().skip(1).all(|mail| {
++            mail.fields
++                .get(key)
++                .and_then(|v| serde_json::to_string(v).ok())
++                .as_ref()
++                == Some(&exact)
++        }) {
++            defaults.insert(key.to_owned(), value.clone());
++        }
++    }
++
++    let mut senders = Map::new();
++    let mut ids = HashSet::new();
++    let mut texts = Vec::with_capacity(group.len());
++    for mail in group {
++        let fields = &mail.fields;
++        if !ids.insert(fields.get("message_id")?.as_str()?) {
++            return None;
++        }
++        let author = fields.get("author")?.as_object()?;
++        let participant = author.get("participantId")?.as_str()?;
++        let route = json!({"executionId": author.get("executionId")?, "nativeThreadId": author.get("nativeThreadId")?});
++        let stored = senders.entry(participant).or_insert(route.clone());
++        if *stored != route {
++            return None;
++        }
++
++        let mut row: Map<String, Value> = fields
++            .iter()
++            .filter(|(k, _)| k.as_str() != "author" && !defaults.contains_key(*k))
++            .map(|(k, v)| (k.clone(), v.clone()))
++            .collect();
++        row.insert(
++            "sender_participant_id".into(),
++            Value::String(participant.to_owned()),
++        );
++        texts.push(serde_json::to_string(&row).ok()?);
++    }
++    let header = json!({
++        "format": "factored_public_communications_v2",
++        "reading": "Through last_message_id, each sender_participant_id row is one participant communication. Add the exact defaults and expand its sender from the table. Intervening notices stand alone.",
++        "last_message_id": group.last()?.fields.get("message_id")?,
++        "participant_communication_defaults": defaults,
++        "sender_execution_and_thread": senders
++    });
++    texts[0] = format!("{header}\n{}", texts[0]);
++    let old: usize = group.iter().map(|m| m.bytes).sum();
++    let new: usize = texts.iter().map(String::len).sum();
++    (new < old).then_some(texts)
++}
++
++fn finish(group: &mut Vec<Mail>, items: &mut [ResponseItemEnvelope]) {
++    if let Some(texts) = factor(group) {
++        for (mail, text) in group.iter().zip(texts) {
++            if let ResponseItem::Message { content, .. } = &mut items[mail.index].item
++                && let [ContentItem::InputText { text: original }] = content.as_mut_slice()
++            {
++                *original = text;
++            }
++        }
++    }
++    group.clear();
++}
++
++pub(super) fn project_settled_prefix(items: &mut [ResponseItemEnvelope]) {
++    let Some(cut) = items
++        .iter()
++        .rposition(|m| matches!(m.item, ResponseItem::Compaction { .. }))
++    else {
++        return;
++    };
++    let frozen = &mut items[..cut];
++    let mut group = vec![];
++    for index in 0..frozen.len() {
++        match original(&frozen[index], index).unwrap_or(Entry::Boundary) {
++            Entry::Mail(mail) => group.push(mail),
++            Entry::StoppedCall => {}
++            Entry::Boundary => finish(&mut group, frozen),
++        }
++    }
++    finish(&mut group, frozen);
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use codex_history::CodexHarnessMetadata;
++
++    fn envelope(tag: &str, text: &str, i: usize) -> ResponseItemEnvelope {
++        let mut item = ResponseItemEnvelope::from(
++            serde_json::from_value::<ResponseItem>(json!({
++                "type":"message","role":"user","id":format!("msg_{i}"),
++                "content":[{"type":"input_text","text":text}]
++            }))
++            .unwrap(),
++        );
++        item.metadata = Some(CodexHarnessMetadata {
++            participant_communication_delivery: Some(format!(
++                "{tag}:{}:{:x}",
++                "d".repeat(64),
++                Sha256::digest(text)
++            )),
++            ..Default::default()
++        });
++        item
++    }
++
++    fn mail(i: usize) -> Value {
++        let mut m = json!({"kind":"participant_communication","message_id":format!("{i:064x}"),
++            "author":{"participantId":format!("participant.{}", i%2),"executionId":format!("exec.{}",i%2),"nativeThreadId":format!("thread.{}",i%2)},
++            "target":{"kind":"responsibility","id":"Role1"},"body":format!("x²+1 for test {i}\nOnly under H."),
++            "references":[{"id":format!("E-{i}"),"rev":2}],
++            "requested_attention":if i==0 {"next_input"} else {"normal"},"prior_attention":[]});
++        if i == 1 {
++            m["subsequent_formal_outcome"] =
++                json!({"state":"closed","reason":"All three assumptions remain visible."});
++        }
++        m["meaning"]=Value::String("Attributed communication, not mathematical certification or a change of governing assignment.".into());
++        m
++    }
++
++    fn marker() -> ResponseItemEnvelope {
++        serde_json::from_value::<ResponseItem>(
++            json!({"type":"compaction","encrypted_content":"checkpoint"}),
++        )
++        .unwrap()
++        .into()
++    }
++
++    fn text(e: &ResponseItemEnvelope) -> &str {
++        let ResponseItem::Message { content, .. } = &e.item else {
++            panic!()
++        };
++        let [ContentItem::InputText { text }] = content.as_slice() else {
++            panic!()
++        };
++        text
++    }
++
++    #[test]
++    fn parent_and_fork_keep_separate_lossless_originals_and_first_deliveries() {
++        let mut originals: Vec<_> = (0..8)
++            .map(|i| envelope("participant-mail", &mail(i).to_string(), i))
++            .collect();
++        let stopped = envelope(
++            "stopped-scientific-call",
++            r#"{"kind":"stopped_scientific_call","body":"retain","original_read":{"id":"E-9"}}"#,
++            16,
++        );
++        originals.insert(2, stopped.clone());
++        let mut fresh = originals.clone();
++        project_settled_prefix(&mut fresh);
++        assert_eq!(fresh, originals);
++        originals.push(marker());
++        originals.push(envelope("participant-mail", &mail(9).to_string(), 9));
++        let mut parent = originals.clone();
++        project_settled_prefix(&mut parent);
++        let (header, _) = text(&parent[0]).split_once('\n').unwrap();
++        let h: Value = serde_json::from_str(header).unwrap();
++        assert_eq!(h["last_message_id"], mail(7)["message_id"]);
++        assert_eq!(parent[2], stopped);
++        assert_eq!(parent[9..], originals[9..]);
++        let mut fork = originals.clone();
++        fork.push(envelope("participant-mail", &mail(10).to_string(), 10));
++        project_settled_prefix(&mut fork);
++        assert_eq!(fork[..9], parent[..9]);
++        for (index, orig) in originals[..9].iter().enumerate().filter(|(i, _)| *i != 2) {
++            // Keep the original native id, role and all item metadata with the exact expanded text.
++            let input = text(&parent[index]);
++            let row: Value =
++                serde_json::from_str(input.split_once('\n').map_or(input, |(_, r)| r)).unwrap();
++            let sender = row["sender_participant_id"].as_str().unwrap();
++            let route = &h["sender_execution_and_thread"][sender];
++            let mut expanded = Map::new();
++            for &key in MAIL_FIELDS {
++                let field = match key {
++                    "author" => Some(
++                        json!({"participantId":sender,"executionId":route["executionId"],"nativeThreadId":route["nativeThreadId"]}),
++                    ),
++                    _ => row
++                        .get(key)
++                        .or_else(|| h["participant_communication_defaults"].get(key))
++                        .cloned(),
++                };
++                if let Some(field) = field {
++                    expanded.insert(key.into(), field);
++                }
++            }
++            let mut restored = parent[index].clone();
++            if let ResponseItem::Message { content, .. } = &mut restored.item {
++                content[0] = ContentItem::InputText {
++                    text: serde_json::to_string(&expanded).unwrap(),
++                };
++            }
++            assert_eq!(&restored, orig);
++        }
++    }
++
++    #[test]
++    fn ambiguous_clipped_legacy_and_out_of_schema_rows_keep_the_originals() {
++        let m = mail(0);
++        let plain = envelope("participant-mail", &m.to_string(), 0);
++        let mut invalid = vec![];
++        let mut ordinary = plain.clone();
++        ordinary.metadata = None;
++        invalid.push(ordinary);
++        let mut clipped = plain.clone();
++        if let ResponseItem::Message { content, .. } = &mut clipped.item {
++            content[0] = ContentItem::InputText {
++                text: mail(1).to_string(),
++            };
++        }
++        invalid.push(clipped);
++        let mut extra = m.clone();
++        extra["sender_participant_id"] = json!("shadow");
++        invalid.push(envelope("participant-mail", &extra.to_string(), 1));
++        let mut wrong_role = plain.clone();
++        if let ResponseItem::Message { role, .. } = &mut wrong_role.item {
++            *role = "developer".into();
++        }
++        invalid.push(wrong_role);
++        for boundary in invalid {
++            let mut input = vec![
++                plain.clone(),
++                boundary,
++                envelope("participant-mail", &mail(1).to_string(), 1),
++                marker(),
++            ];
++            let source = input.clone();
++            project_settled_prefix(&mut input);
++            assert_eq!(input, source);
++        }
++        let mut many: Vec<_> = (0..8)
++            .map(|i| envelope("participant-mail", &mail(i).to_string(), i))
++            .collect();
++        let mut duplicate = many.clone();
++        duplicate[1] = plain;
++        let mut changed = mail(6);
++        changed["author"]["executionId"] = json!("distinct_execution");
++        many[6] = envelope("participant-mail", &changed.to_string(), 6);
++        for mut input in [duplicate, many] {
++            input.push(marker());
++            let source = input.clone();
++            project_settled_prefix(&mut input);
++            assert_eq!(input, source);
++        }
++    }
++}
 diff --git a/codex-rs/core/src/managed_input.rs b/codex-rs/core/src/managed_input.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..897b498f21c922681a6ac43bf29ddfaf8ec18b1a
+index 00000000..6c749b1d
 --- /dev/null
 +++ b/codex-rs/core/src/managed_input.rs
 @@ -0,0 +1,831 @@
@@ -757,7 +1397,7 @@ index 0000000000000000000000000000000000000000..897b498f21c922681a6ac43bf29ddfaf
 +                internal_chat_message_metadata_passthrough: None,
 +            }
 +        } else {
-+            self.response_item_from_user_input(vec![UserInput::Text {
++            self.response_item_from_user_input(&[codex_user_input::ResolvedUserInput::Text {
 +                text: text.to_string(),
 +                text_elements: Vec::new(),
 +            }])
@@ -1042,19 +1682,19 @@ index 0000000000000000000000000000000000000000..897b498f21c922681a6ac43bf29ddfaf
 +    }
 +}
 diff --git a/codex-rs/core/src/managed_participant.rs b/codex-rs/core/src/managed_participant.rs
-index d90d9ca5d2dca85de4a9d108e84f9128ac113ae0..30e4f0a69053f05566813e27aee2d9e0f32ecd10 100644
+index d90d9ca5..30e4f0a6 100644
 --- a/codex-rs/core/src/managed_participant.rs
 +++ b/codex-rs/core/src/managed_participant.rs
 @@ -3,6 +3,8 @@
  //! Holding admission does not cancel an active response, tool, or process. The
  //! owning Host reconciles those separately from the held state reported here.
-
+ 
 +pub(crate) mod request_tools;
 +
  use serde::Serialize;
  use std::collections::BTreeMap;
  use std::collections::BTreeSet;
-@@ -120,6 +122,7 @@
+@@ -120,6 +122,7 @@ struct State {
      execution_id: Option<String>,
      custody_id: Option<String>,
      held: bool,
@@ -1062,10 +1702,10 @@ index d90d9ca5d2dca85de4a9d108e84f9128ac113ae0..30e4f0a69053f05566813e27aee2d9e0
      admitted_tools: u64,
      admitted_tool_calls: BTreeMap<(String, String), ManagedAdmittedToolCall>,
      unresolved_code_mode_executions: BTreeMap<(String, String), ManagedCodeModeExecution>,
-@@ -132,6 +135,12 @@
+@@ -132,6 +135,12 @@ struct State {
      unsupported_reason: Option<String>,
  }
-
+ 
 +pub(crate) struct HeldHelperReportOrigin {
 +    pub execution: String,
 +    pub parent: String,
@@ -1075,10 +1715,10 @@ index d90d9ca5d2dca85de4a9d108e84f9128ac113ae0..30e4f0a69053f05566813e27aee2d9e0
  struct Member {
      incarnation: u64,
      parent_thread_id: Option<String>,
-@@ -765,6 +774,21 @@
+@@ -765,6 +774,21 @@ impl ManagedParticipantControl {
          Ok(())
      }
-
+ 
 +    /// Observe the original helper's current native custody without changing family admission.
 +    /// A recorded physical closure, even after a reopen, fences all writers of that incarnation.
 +    pub(crate) fn author_notice_custody(&self, execution_id: &str, custody_id: &str, original: &str) -> Result<(bool, bool), String> {
@@ -1097,7 +1737,7 @@ index d90d9ca5d2dca85de4a9d108e84f9128ac113ae0..30e4f0a69053f05566813e27aee2d9e0
      pub fn native_thread_id(&self) -> &str {
          &self.thread_id
      }
-@@ -870,6 +894,9 @@
+@@ -870,6 +894,9 @@ impl ManagedParticipantControl {
                  {
                      return Err("original helper retirement is still pending".to_string());
                  }
@@ -1107,10 +1747,10 @@ index d90d9ca5d2dca85de4a9d108e84f9128ac113ae0..30e4f0a69053f05566813e27aee2d9e0
                  for member in family.members.values_mut() {
                      if !member.closed {
                          member.state.held = false;
-@@ -998,16 +1025,60 @@
+@@ -998,16 +1025,60 @@ impl ManagedParticipantControl {
          Ok(())
      }
-
+ 
 -    pub(crate) fn try_admit_tool(
 +    #[cfg(test)]
 +    pub(crate) fn try_admit_tool(&self, call: ManagedAdmittedToolCall) -> Result<ManagedActionGuard, String> {
@@ -1170,7 +1810,7 @@ index d90d9ca5d2dca85de4a9d108e84f9128ac113ae0..30e4f0a69053f05566813e27aee2d9e0
          let state = &mut family.member_mut(&self.thread_id, self.incarnation).state;
          let managed = state.execution_id.is_some();
          if managed && state.held {
-@@ -1026,15 +1097,15 @@
+@@ -1026,15 +1097,15 @@ impl ManagedParticipantControl {
                  .checked_add(1)
                  .expect("managed tool count overflow");
              state.admitted_tool_calls.insert(key.clone(), call);
@@ -1187,9 +1827,9 @@ index d90d9ca5d2dca85de4a9d108e84f9128ac113ae0..30e4f0a69053f05566813e27aee2d9e0
 -        Ok(self.guard(Admission::Tool, managed))
 +        Ok((self.guard(Admission::Tool, managed), None))
      }
-
+ 
      /// Retain start uncertainty even if the backend fails after receiving work
-@@ -1630,6 +1701,10 @@
+@@ -1630,6 +1701,10 @@ mod family_tests {
              .member("leaf".to_string(), Some("child".to_string()))
              .unwrap();
          let child_custody = child.control("execution", "read").unwrap().custody_id;
@@ -1200,1040 +1840,9 @@ index d90d9ca5d2dca85de4a9d108e84f9128ac113ae0..30e4f0a69053f05566813e27aee2d9e0
          let leaf_custody = leaf.control("execution", "read").unwrap().custody_id;
          let generation = root.control("execution", "read").unwrap().helper_generation;
          assert!(
-diff --git a/codex-rs/core/src/session/inject.rs b/codex-rs/core/src/session/inject.rs
-index 0d2fed11db745623319b9bf5edc0faab3170ce6c..4ee57f657e9f6836780d8fb6639afcac7746454d 100644
---- a/codex-rs/core/src/session/inject.rs
-+++ b/codex-rs/core/src/session/inject.rs
-@@ -114,6 +114,97 @@ impl Session {
-             .await;
-     }
- 
-+    /// The caller retains managed input admission and append serialization.
-+    /// Commit required first-context records and supplied assistant items as one
-+    /// strict append, then flush, before changing any model-visible baseline.
-+    pub(crate) async fn record_managed_assistant_context(
-+        &self,
-+        items: Vec<ResponseItem>,
-+        turn_context: &TurnContext,
-+        initial_step: Option<&crate::session::step_context::StepContext>,
-+    ) -> codex_protocol::error::Result<()> {
-+        let mut prefix_items = Vec::new();
-+        let mut prefix_images = Vec::new();
-+        let mut initial_baseline = None;
-+        if let Some(step_context) = initial_step {
-+            let world_state = self.build_world_state_for_step(step_context, true).await?;
-+            let (updates, snapshot) = self.build_initial_context_with_world_state(
-+                step_context, &world_state,
-+            ).await;
-+            let context_items = crate::context_manager::updates::merge_world_state_updates(updates);
-+            let (prepared, images) = self.prepare_conversation_items_for_history(
-+                turn_context, &step_context.settings.model_info, &context_items,
-+            ).await;
-+            prefix_items = prepared;
-+            prefix_images = images;
-+            initial_baseline = Some((snapshot, step_context.to_turn_context_item()));
-+        }
-+        let (response_items, images) = self.prepare_conversation_items_for_history(
-+            turn_context, turn_context.model_info(), &items,
-+        ).await;
-+        debug_assert!(images.is_empty(), "managed context accepts plain assistant text only");
-+        let mut envelopes = response_items.iter().cloned()
-+            .map(ResponseItemEnvelope::new)
-+            .map(|envelope| self.annotate_client_response_item(envelope)).collect::<Vec<_>>();
-+        // Preserve the supplied assistant bytes without using a tool-output
-+        // budget; ordinary generated prefix preparation/policy remains intact.
-+        let text_bytes = response_items.iter().map(|item| match item {
-+            ResponseItem::Message { content, .. } => content.iter().map(|part| match part {
-+                codex_protocol::models::ContentItem::OutputText { text, .. } => text.len(),
-+                _ => unreachable!("managed context accepts assistant text only"),
-+            }).sum::<usize>(),
-+            _ => unreachable!("managed context accepts assistant messages only"),
-+        }).sum();
-+        {
-+            let mut state = self.state.lock().await;
-+            // Prepare canonical native envelopes, including their sequence, source
-+            // revision and order, without exposing them before durable acceptance.
-+            let mut history = state.history.clone();
-+            let mut rollout_items = Vec::new();
-+            if let Some((snapshot, reference)) = &initial_baseline {
-+                history.set_world_state_baseline(snapshot.clone());
-+                let mut prefix = prefix_items.iter().cloned()
-+                    .map(ResponseItemEnvelope::new).collect::<Vec<_>>();
-+                history.record_annotated_items(
-+                    &mut prefix, turn_context.model_info().truncation_policy.into(),
-+                );
-+                rollout_items.extend(prefix.into_iter().map(codex_history::RolloutItem::ResponseItem));
-+                rollout_items.push(codex_history::RolloutItem::WorldState(
-+                    codex_protocol::protocol::WorldStateItem::full(snapshot.clone().into_object()),
-+                ));
-+                rollout_items.push(codex_history::RolloutItem::TurnContext(reference.clone()));
-+            }
-+            for envelope in &mut envelopes {
-+                envelope.metadata.get_or_insert_default().user_input_order =
-+                    Some(history.reserve_input_order());
-+            }
-+            history.record_annotated_items(
-+                &mut envelopes, codex_utils_output_truncation::TruncationPolicy::Bytes(text_bytes),
-+            );
-+            rollout_items.extend(envelopes.into_iter().map(codex_history::RolloutItem::ResponseItem));
-+            let live = self.live_thread_for_persistence("append managed assistant context")
-+                .map_err(std::io::Error::other)?;
-+            live.append_items(&rollout_items).await.map_err(std::io::Error::other)?;
-+            live.flush().await.map_err(std::io::Error::other)?;
-+            state.history = history;
-+            if let Some((_, reference)) = initial_baseline {
-+                state.set_reference_context_item(Some(reference));
-+                state.current_time_reminder.note_recorded_items(&prefix_items);
-+            }
-+            state.current_time_reminder.note_recorded_items(&response_items);
-+        }
-+        for image in prefix_images {
-+            self.services.analytics_events_client.track_image_preparation(
-+                codex_analytics::ImagePreparationFact {
-+                    turn_id: turn_context.sub_id.clone(), metadata: image,
-+                },
-+            );
-+        }
-+        self.send_raw_response_items(turn_context, &prefix_items).await;
-+        self.send_raw_response_items(turn_context, &response_items).await;
-+        Ok(())
-+    }
-+
-     pub(crate) fn annotate_client_response_item(
-         &self,
-         mut envelope: ResponseItemEnvelope,
-diff --git a/codex-rs/core/src/session/mod.rs b/codex-rs/core/src/session/mod.rs
-index 27c1f063d7e724fdd34fabd0a233052638f42060..524f7f16d8411125afe24d9bca75086401f3672b 100644
---- a/codex-rs/core/src/session/mod.rs
-+++ b/codex-rs/core/src/session/mod.rs
-@@ -4129,6 +4129,16 @@
-         history: &[ResponseItemEnvelope],
-         envelope: &ResponseItemEnvelope,
-     ) -> Result<bool, String> {
-+        if let ResponseItem::AgentMessage { id: Some(id), .. } = &envelope.item {
-+            let mut found = false;
-+            for recorded in history.iter().filter(|e| e.item.id() == Some(id)) {
-+                if found || !crate::managed_input::same_report_input(&recorded.item, &envelope.item) {
-+                    return Err("native helper report identity conflicts with canonical context".into());
-+                }
-+                found = true;
-+            }
-+            return Ok(found);
-+        }
-         let ResponseItem::Message { id: Some(expected_id), role: expected_role,
-             content: expected_content, phase: expected_phase, .. } = &envelope.item else {
-             return Err("managed input has no original message identity".to_string());
-@@ -4469,7 +4479,10 @@
-                 settings = Arc::new(inherited_settings);
-             }
-         }
--        let dynamic_tools = self.dynamic_tools().await;
-+        let managed_tool_exclusions = self.managed_participant.request_tool_exclusions()?;
-+        let dynamic_tools = crate::managed_participant::request_tools::active_catalog(
-+            self.dynamic_tools().await, &managed_tool_exclusions,
-+        );
-         let token_budget = token_budget::resolve_token_budget(
-             turn_context.configured_token_budget.as_ref(),
-             turn_context.use_model_token_budget_defaults,
-@@ -4729,6 +4742,7 @@
-         }
-         let (executor_hook_sources, mcp, tool_router, extension_data) = prepared_tools??;
-         let step_context = Arc::new(StepContext {
-+            managed_tool_exclusions,
-             sampled_through_sequence: None,
-             serving_assessment: None,
-             preempt: turn_context
-@@ -6056,16 +6070,29 @@
-                 codex_history::HEARTBEAT_CONTENT_KIND.to_owned(),
-             )]);
-         }
-+        // A participant controls message text, never the app-server's correlation ID.
-+        let organization_notice_delivery = client_id.as_ref()
-+            .filter(|id| id.starts_with("org-notice:"))
-+            .cloned();
-+        let participant_communication_delivery = client_id.as_ref()
-+            .filter(|id| id.starts_with("participant-mail:") || id.starts_with("stopped-scientific-call:"))
-+            .filter(|_| self.managed_participant.is_bound())
-+            .cloned();
-+        let response_metadata = (metadata.acceptance_order.is_some() || organization_notice_delivery.is_some()
-+            || participant_communication_delivery.is_some())
-+            .then(|| CodexHarnessMetadata {
-+                user_input_order: metadata.acceptance_order,
-+                organization_notice_delivery,
-+                participant_communication_delivery,
-+                ..Default::default()
-+            });
-         let (prepared_items, image_preparations) = self
-             .prepare_annotated_conversation_items_for_history(
-                 turn_context,
-                 model_info,
-                 vec![ResponseItemEnvelope {
-                     item: response_item,
--                    metadata: metadata.acceptance_order.map(|order| CodexHarnessMetadata {
--                        user_input_order: Some(order),
--                        ..Default::default()
--                    }),
-+                    metadata: response_metadata,
-                 }],
-             )
-             .await;
-diff --git a/codex-rs/core/src/session/turn.rs b/codex-rs/core/src/session/turn.rs
-index 610b4d0c7775b5dab226b71f8957110138482abd..a3f87077f298f24d2f70f163cc36a188bffb43b7 100644
---- a/codex-rs/core/src/session/turn.rs
-+++ b/codex-rs/core/src/session/turn.rs
-@@ -1834,12 +1834,13 @@
-
- #[instrument(level = "trace", skip_all)]
- pub(crate) fn build_prompt(
--    input: Vec<ResponseItem>,
-+    mut input: Vec<ResponseItem>,
-     step_context: &StepContext,
-     base_instructions: BaseInstructions,
-     incremental_tools: bool,
- ) -> Prompt {
-     let turn_context = &step_context.turn;
-+    crate::managed_participant::request_tools::project_advertisements(&mut input, &step_context.managed_tool_exclusions);
-     Prompt {
-         input,
-         tools: if incremental_tools {
-@@ -1940,6 +1941,13 @@
-                     CodexErr::Fatal(reason)
-                 }
-             })?;
-+        // Input to an already-running helper belongs to this sampling boundary.
-+        // Previous inference and compaction are finished; the new prompt is still unbuilt.
-+        // Only after this parent's existing inference has been admitted. Never start a turn to collect mail.
-+        sess.apply_held_helper_reports(turn_context.config.ephemeral)
-+            .await
-+            .map_err(CodexErr::Fatal)?;
-+        sess.apply_active_author_notices(&turn_context).await;
-         let history = sess.clone_history().await;
-         let input_item_count = history.raw_items().len();
-         let sampling_step_context = Arc::new(StepContext {
-diff --git a/codex-rs/core/src/tools/handlers/multi_agents_v2.rs b/codex-rs/core/src/tools/handlers/multi_agents_v2.rs
-index 8333a10d6f0f5604f3994e6a8b984bb1af1596e6..99296a0d28a6f354a3a33511b4c62072b56232ec 100644
---- a/codex-rs/core/src/tools/handlers/multi_agents_v2.rs
-+++ b/codex-rs/core/src/tools/handlers/multi_agents_v2.rs
-@@ -37,6 +37,7 @@ mod followup_task;
- mod interrupt_agent;
- mod list_agents;
- mod message_tool;
-+pub(crate) use message_tool::retain_held_report;
- mod send_message;
- mod spawn;
- pub(crate) mod wait;
-diff --git a/codex-rs/core/src/tools/handlers/multi_agents_v2/message_tool.rs b/codex-rs/core/src/tools/handlers/multi_agents_v2/message_tool.rs
-index 8392960121ce91a4f24ec539898934bf8a3d58f4..9025eb79c8be80c53230535d963f2c09f7bf611b 100644
---- a/codex-rs/core/src/tools/handlers/multi_agents_v2/message_tool.rs
-+++ b/codex-rs/core/src/tools/handlers/multi_agents_v2/message_tool.rs
-@@ -38,6 +38,81 @@ pub(super) fn message_content(message: String) -> Result<String, FunctionCallErr
-     Ok(message)
- }
- 
-+/// Holding a family cannot grant new target authority. The native member binding
-+/// has already identified this child and the exact original root; resolve the actual
-+/// requested path and preserve only traffic to that same parent. No send/wake here.
-+pub(crate) async fn retain_held_report(
-+    invocation: &ToolInvocation,
-+    origin: crate::managed_participant::HeldHelperReportOrigin,
-+) -> Result<FunctionToolOutput, FunctionCallError> {
-+    use codex_protocol::AgentPath;
-+    let args: SendMessageArgs = parse_arguments(&function_arguments(invocation.payload.clone())?)?;
-+    let message = message_content(args.message)?;
-+    let author = invocation
-+        .turn
-+        .session_source
-+        .get_agent_path()
-+        .ok_or_else(|| {
-+            FunctionCallError::RespondToModel(
-+                "held report requires an original native helper path".into(),
-+            )
-+        })?;
-+    let parent = invocation
-+        .turn
-+        .session_source
-+        .parent_thread_id()
-+        .filter(|id| id.to_string() == origin.parent)
-+        .ok_or_else(|| {
-+            FunctionCallError::RespondToModel(
-+                "held report requires its original direct parent".into(),
-+            )
-+        })?;
-+    let target = if args.target == origin.parent {
-+        AgentPath::root()
-+    } else {
-+        author
-+            .resolve(&args.target)
-+            .map_err(FunctionCallError::RespondToModel)?
-+    };
-+    if !target.is_root()
-+        || author.is_root()
-+        || author.as_str().rsplit_once('/').map(|(p, _)| p) != Some(AgentPath::ROOT)
-+    {
-+        return Err(FunctionCallError::RespondToModel(
-+            "managed participant admission is held; tool was not executed".into(),
-+        ));
-+    }
-+    let mail = agent_message_from_tool(message, &invocation.source).into_communication(
-+        author,
-+        target,
-+        MessageDeliveryMode::QueueOnly,
-+    );
-+    let payload = serde_json::to_string(&mail).map_err(|_| {
-+        FunctionCallError::RespondToModel("could not encode native parent report".into())
-+    })?;
-+    let db = invocation.session.state_db().ok_or_else(|| {
-+        FunctionCallError::RespondToModel("native report store unavailable".into())
-+    })?;
-+    db.thread_queue()
-+        .retain_managed_helper_report(
-+            &origin.execution,
-+            invocation.session.thread_id,
-+            &origin.custody,
-+            parent,
-+            &invocation.turn.sub_id,
-+            &invocation.call_id,
-+            &payload,
-+        )
-+        .await
-+        .map_err(|e| {
-+            FunctionCallError::RespondToModel(format!("could not retain native parent report: {e}"))
-+        })?;
-+    Ok(FunctionToolOutput::from_text(
-+        "Report retained for your original parent on authorized resumption.".into(),
-+        Some(true),
-+    ))
-+}
-+
- /// Handles the shared MultiAgentV2 message flow for both `send_message` and `followup_task`.
- pub(super) async fn handle_message_string_tool(
-     invocation: ToolInvocation,
-@@ -54,6 +129,24 @@ pub(super) async fn handle_message_string_tool(
-         source,
-         ..
-     } = invocation;
-+    if mode == MessageDeliveryMode::QueueOnly
-+        && let Some(execution) = session.managed_participant.report_sender_execution()
-+        && let Some(db) = session.state_db()
-+        && db
-+            .thread_queue()
-+            .has_managed_helper_report(&execution, session.thread_id, &turn.sub_id, &call_id)
-+            .await
-+            .map_err(|e| {
-+                FunctionCallError::RespondToModel(format!(
-+                    "could not reconcile native parent report: {e}"
-+                ))
-+            })?
-+    {
-+        return Ok(FunctionToolOutput::from_text(
-+            "Original report already retained; no additional message was sent.".into(),
-+            Some(true),
-+        ));
-+    }
-     let receiver_thread_id = resolve_agent_target(&session, &turn, &target).await?;
-     analytics.set_receiver(receiver_thread_id);
-     let resume_config =
-diff --git a/codex-rs/core/src/tools/handlers/multi_agents_v2/send_message.rs b/codex-rs/core/src/tools/handlers/multi_agents_v2/send_message.rs
-index 7713f01103d877217f532e87bd75effce8072f77..5e9c9a32338b1750259d263cdc690cb36d7126b3 100644
---- a/codex-rs/core/src/tools/handlers/multi_agents_v2/send_message.rs
-+++ b/codex-rs/core/src/tools/handlers/multi_agents_v2/send_message.rs
-@@ -51,6 +51,10 @@ impl Handler {
- }
- 
- impl CoreToolRuntime for Handler {
-+    fn can_capture_held_parent_report(&self) -> bool {
-+        true
-+    }
-+
-     fn matches_kind(&self, payload: &ToolPayload) -> bool {
-         matches!(payload, ToolPayload::Function { .. })
-     }
-diff --git a/codex-rs/core/src/tools/multi_agent_tool.rs b/codex-rs/core/src/tools/multi_agent_tool.rs
-index 6eac80992df675b47fb8e2b57cbe83350e57dbc5..a8d1d1578d092a29f5c51f8b6829b57b3d7eaa7b 100644
---- a/codex-rs/core/src/tools/multi_agent_tool.rs
-+++ b/codex-rs/core/src/tools/multi_agent_tool.rs
-@@ -118,6 +118,10 @@ impl ToolExecutor<ToolInvocation> for MultiAgentV2ToolOverrides {
- }
- 
- impl CoreToolRuntime for MultiAgentV2ToolOverrides {
-+    fn can_capture_held_parent_report(&self) -> bool {
-+        self.handler.can_capture_held_parent_report()
-+    }
-+
-     fn wait_until_ready<'a>(&'a self, session: &'a Arc<Session>) -> Option<BoxFuture<'a, ()>> {
-         self.handler.wait_until_ready(session)
-     }
-diff --git a/codex-rs/core/src/tools/registry.rs b/codex-rs/core/src/tools/registry.rs
-index 98e5091514efddff1c7286797c92d7ac62bfa021..2395e0fe6149f4b41e4035c1c5e5c9a41c204fde 100644
---- a/codex-rs/core/src/tools/registry.rs
-+++ b/codex-rs/core/src/tools/registry.rs
-@@ -76,6 +76,9 @@ pub(crate) trait CoreToolRuntime: ToolExecutor<ToolInvocation> {
-         crate::managed_participant::ManagedToolDetails::default()
-     }
- 
-+    /// Only native V2's queue-only report tool may capture an authored report at a hold.
-+    fn can_capture_held_parent_report(&self) -> bool { false }
-+
-     /// Whether this built-in control tool needs a structured tool-call event.
-     fn is_builtin_control_tool(&self) -> bool {
-         false
-@@ -754,10 +757,10 @@ impl ToolRegistry {
-         // Admission is atomic with the Host's hold operation. Calls already
-         // admitted may finish; newly queued and code-mode nested calls cannot
-         // start hooks or handlers after the hold becomes effective.
--        let _managed_tool_admission = invocation
-+        let (_managed_tool_admission, held_report) = invocation
-             .session
-             .managed_participant
--            .try_admit_tool(crate::managed_participant::ManagedAdmittedToolCall {
-+            .admit_tool_or_capture_held_report(crate::managed_participant::ManagedAdmittedToolCall {
-                 turn_id: invocation.turn.sub_id.clone(),
-                 call_id: invocation.call_id.clone(),
-                 tool_name: invocation.tool_name.to_string(),
-@@ -766,8 +769,32 @@ impl ToolRegistry {
-                 source_runtime_tool_call_id,
-                 cell_id: details.cell_id,
-                 terminates_cell: details.terminates_cell,
--            })
-+            }, registered_tool.is_some_and(|tool| {
-+                // A synchronous approval rule still governs this send. A hold must
-+                // neither run its reviewer nor turn the deferred receipt into approval.
-+                tool.native_review == NativeReview::Disabled
-+                    && tool.runtime.can_capture_held_parent_report()
-+            }))
-             .map_err(FunctionCallError::RespondToModel)?;
-+        if let Some(origin) = held_report {
-+            // If cancellation drops the tool future after admission, the original capture
-+            // still finishes under its owner guard. The caller only receives a receipt after commit.
-+            let call_id = invocation.call_id.clone();
-+            let payload = invocation.payload.clone();
-+            let capture = tokio::spawn(async move {
-+                let _guard = _managed_tool_admission;
-+                crate::tools::handlers::multi_agents_v2::retain_held_report(&invocation, origin).await
-+            });
-+            let output = capture.await.map_err(|_| FunctionCallError::RespondToModel(
-+                "native report capture interrupted before confirmation".into()
-+            ))??;
-+            return Ok(AnyToolResult {
-+                call_id,
-+                payload,
-+                result: crate::tools::context::boxed_tool_output(output),
-+                post_tool_use_payload: None,
-+            });
-+        }
-         // Standalone dispatch has no outer task to reserve the ID for it.
-         let standalone;
-         let reservation = if let Some(state) = &call_state {
-diff --git a/codex-rs/history/src/lib.rs b/codex-rs/history/src/lib.rs
-index 28ad371cde7737e9b5a924d4b2da4dfdde9e10e9..7ca413ef4b8a289a37b470bea0817fefe83c1d2d 100644
---- a/codex-rs/history/src/lib.rs
-+++ b/codex-rs/history/src/lib.rs
-@@ -158,6 +158,33 @@ pub struct CodexHarnessMetadata {
-     /// Sender context captured by the host when this task message was accepted.
-     #[serde(default, skip_serializing_if = "Option::is_none")]
-     pub sender_user_messages: Option<Box<SenderUserMessages>>,
-+
-+    /// Host-supplied correlation ID for an organization notice delivered to an active turn.
-+    /// Ordinary messages have none. Held notices use their existing managed_input locator.
-+    #[serde(default, skip_serializing_if = "Option::is_none")]
-+    pub organization_notice_delivery: Option<String>,
-+
-+    /// Host correlation for participant correspondence or stopped scientific calls in an active session.
-+    /// The tag binds the exact presented text. Held history uses managed_input.delivery_id.
-+    #[serde(default, skip_serializing_if = "Option::is_none")]
-+    pub participant_communication_delivery: Option<String>,
-+
-+    /// Original owner attribution for an input recorded while a managed participant is held.
-+    /// Persisted beside the response item, never sent as Responses API metadata.
-+    #[serde(default, skip_serializing_if = "Option::is_none")]
-+    pub managed_input: Option<ManagedInputMetadata>,
-+}
-+
-+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
-+pub struct ManagedInputMetadata {
-+    pub execution_id: String,
-+    pub custody_id: String,
-+    pub delivery_id: String,
-+    pub native_item_id: String,
-+    #[serde(default, skip_serializing_if = "Option::is_none")]
-+    pub expected_turn_id: Option<String>,
-+    #[serde(default, skip_serializing_if = "Option::is_none")]
-+    pub input_kind: Option<String>,
- }
- 
- fn deserialize_mcp_attribution_checkpoint<'de, D>(
-diff --git a/codex-rs/rollout/src/lib.rs b/codex-rs/rollout/src/lib.rs
-index 9f640a526ceb2ae4e789390e6fd6a312796eaef0..b8a07e02a5cb856f1a1fdbf43e02410cf3af9a4f 100644
---- a/codex-rs/rollout/src/lib.rs
-+++ b/codex-rs/rollout/src/lib.rs
-@@ -152,6 +152,7 @@ pub use policy::persisted_rollout_item;
- pub use policy::persisted_rollout_items;
- pub use policy::should_persist_response_item;
- pub use policy::should_persist_response_item_for_memories;
-+pub use recorder::CanonicalRolloutPosition;
- pub use recorder::RolloutRecorder;
- pub use recorder::RolloutRecorderParams;
- pub use recorder::append_rollout_item_to_path;
-diff --git a/codex-rs/rollout/src/recorder.rs b/codex-rs/rollout/src/recorder.rs
-index abee7efcfad67ce23d37a7478433db69b89e893c..5548a5c4f4b7f0fd6f5f4e7cb52d2c64878a1fbe 100644
---- a/codex-rs/rollout/src/recorder.rs
-+++ b/codex-rs/rollout/src/recorder.rs
-@@ -20,6 +20,8 @@ use codex_protocol::ThreadId;
- use codex_protocol::capabilities::SelectedCapabilityRoot;
- use codex_protocol::dynamic_tools::DynamicToolSpec;
- use codex_protocol::models::BaseInstructions;
-+use serde::Deserialize;
-+use serde::Serialize;
- use serde_json::Value;
- use time::OffsetDateTime;
- use time::format_description::FormatItem;
-@@ -86,6 +88,15 @@ pub struct RolloutRecorder {
-     pub(crate) rollout_path: PathBuf,
- }
- 
-+/// A canonical history boundary captured by the serialized rollout writer after persistence.
-+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-+pub struct CanonicalRolloutPosition {
-+    /// The next record ordinal for paginated history, or `None` for legacy history.
-+    pub next_ordinal: Option<u64>,
-+    /// The byte length of the original JSONL file at this boundary.
-+    pub byte_offset: u64,
-+}
-+
- #[derive(Clone)]
- #[allow(clippy::large_enum_variant)]
- pub enum RolloutRecorderParams {
-@@ -136,6 +147,9 @@ enum RolloutCmd {
-     Flush {
-         ack: oneshot::Sender<std::io::Result<()>>,
-     },
-+    CanonicalPosition {
-+        ack: oneshot::Sender<std::io::Result<CanonicalRolloutPosition>>,
-+    },
-     Shutdown {
-         ack: oneshot::Sender<std::io::Result<()>>,
-     },
-@@ -1140,6 +1154,27 @@ impl RolloutRecorder {
-         })?
-     }
- 
-+    /// Persist preceding records and capture their canonical boundary in writer order.
-+    ///
-+    /// Later appends may advance the file after this returns. The returned byte offset and
-+    /// ordinal describe the same completed prefix, rather than a separate filesystem observation.
-+    pub async fn canonical_position(&self) -> std::io::Result<CanonicalRolloutPosition> {
-+        let (tx, rx) = oneshot::channel();
-+        self.tx
-+            .send(RolloutCmd::CanonicalPosition { ack: tx })
-+            .await
-+            .map_err(|e| {
-+                self.writer_task.terminal_failure().unwrap_or_else(|| {
-+                    IoError::other(format!("failed to queue canonical rollout position: {e}"))
-+                })
-+            })?;
-+        rx.await.map_err(|e| {
-+            self.writer_task.terminal_failure().unwrap_or_else(|| {
-+                IoError::other(format!("failed waiting for canonical rollout position: {e}"))
-+            })
-+        })?
-+    }
-+
-     pub async fn load_rollout_items(
-         path: &Path,
-     ) -> std::io::Result<(Vec<RolloutItem>, Option<ThreadId>, usize)> {
-@@ -1779,6 +1814,20 @@ impl RolloutWriterState {
-         self.write_pending_with_recovery("flush").await
-     }
- 
-+    async fn canonical_position(&mut self) -> std::io::Result<CanonicalRolloutPosition> {
-+        // Unlike an empty flush, this also materializes a deferred SessionMeta-only rollout.
-+        self.persist().await?;
-+        let writer = self
-+            .writer
-+            .as_ref()
-+            .ok_or_else(|| IoError::other("canonical rollout writer is not open"))?;
-+        let byte_offset = writer.file.metadata().await?.len();
-+        Ok(CanonicalRolloutPosition {
-+            next_ordinal: self.ordinal_state.current()?,
-+            byte_offset,
-+        })
-+    }
-+
-     async fn shutdown(&mut self) -> std::io::Result<()> {
-         if self.is_deferred() && self.pending_items.is_empty() {
-             return Ok(());
-@@ -1929,6 +1978,9 @@ async fn rollout_writer(
-             RolloutCmd::Flush { ack } => {
-                 let _ = ack.send(state.flush().await);
-             }
-+            RolloutCmd::CanonicalPosition { ack } => {
-+                let _ = ack.send(state.canonical_position().await);
-+            }
-             RolloutCmd::Discard { ack } => {
-                 let _ = ack.send(());
-                 break;
-diff --git a/codex-rs/state/queue_migrations/0003_managed_helper_reports.sql b/codex-rs/state/queue_migrations/0003_managed_helper_reports.sql
-new file mode 100644
-index 0000000000000000000000000000000000000000..3b308960c38fddc007428918ff07860640c0d654
---- /dev/null
-+++ b/codex-rs/state/queue_migrations/0003_managed_helper_reports.sql
-@@ -0,0 +1,16 @@
-+-- Native helper reports awaiting an authorized return of their original parent.
-+-- Separate from user submissions: these must never start a turn or enter a UI queue.
-+CREATE TABLE managed_helper_reports (
-+    delivery_id TEXT NOT NULL UNIQUE,
-+    execution_id TEXT NOT NULL,
-+    parent_thread TEXT NOT NULL,
-+    sender_thread TEXT NOT NULL,
-+    sender_custody TEXT NOT NULL,
-+    sender_turn TEXT NOT NULL,
-+    native_call TEXT NOT NULL,
-+    payload TEXT,
-+    locator TEXT,
-+    PRIMARY KEY (execution_id, sender_thread, sender_turn, native_call)
-+);
-+CREATE INDEX managed_helper_reports_pending
-+    ON managed_helper_reports (execution_id, parent_thread) WHERE payload IS NOT NULL;
-diff --git a/codex-rs/state/src/runtime/managed_helper_reports.rs b/codex-rs/state/src/runtime/managed_helper_reports.rs
-new file mode 100644
-index 0000000000000000000000000000000000000000..e75acf57dc792fa0932429e56550e8753c7a77ce
---- /dev/null
-+++ b/codex-rs/state/src/runtime/managed_helper_reports.rs
-@@ -0,0 +1,95 @@
-+//! Durable custody for a finished helper report caught by a managed family hold.
-+//! No user-queue change notification, dequeue trigger or model activation is emitted.
-+use super::SqliteQueueStore;
-+use crate::sqlite::SqliteWriteQueryExt;
-+use codex_protocol::ThreadId;
-+use uuid::Uuid;
-+
-+impl SqliteQueueStore {
-+    pub async fn retain_managed_helper_report(
-+        &self,
-+        execution: &str,
-+        sender: ThreadId,
-+        custody: &str,
-+        parent: ThreadId,
-+        turn: &str,
-+        call: &str,
-+        payload: &str,
-+    ) -> anyhow::Result<()> {
-+        let changed = sqlx::query(
-+            "INSERT INTO managed_helper_reports
-+             (delivery_id, execution_id, parent_thread, sender_thread, sender_custody, sender_turn, native_call, payload)
-+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-+             ON CONFLICT(execution_id, sender_thread, sender_turn, native_call)
-+             DO UPDATE SET native_call = excluded.native_call
-+             WHERE parent_thread = excluded.parent_thread AND
-+                   (payload IS NULL OR payload = excluded.payload)"
-+        )
-+        .bind(Uuid::now_v7().to_string()).bind(execution).bind(parent.to_string()).bind(sender.to_string())
-+        .bind(custody).bind(turn).bind(call).bind(payload)
-+        .execute_with_busy_retry(self.pool.as_ref()).await?;
-+        anyhow::ensure!(
-+            changed.rows_affected() == 1,
-+            "held native report conflicts with original submission"
-+        );
-+        Ok(())
-+    }
-+
-+    pub async fn has_managed_helper_report(
-+        &self,
-+        execution: &str,
-+        sender: ThreadId,
-+        turn: &str,
-+        call: &str,
-+    ) -> anyhow::Result<bool> {
-+        Ok(sqlx::query_scalar::<_,bool>(
-+            "SELECT EXISTS(SELECT 1 FROM managed_helper_reports WHERE execution_id=? AND sender_thread=? AND sender_turn=? AND native_call=?)"
-+        ).bind(execution).bind(sender.to_string()).bind(turn).bind(call).fetch_one(self.pool.as_ref()).await?)
-+    }
-+
-+    pub async fn next_managed_helper_report(
-+        &self,
-+        execution: &str,
-+        recipient: ThreadId,
-+    ) -> anyhow::Result<Option<(String, String, Option<String>)>> {
-+        Ok(sqlx::query_as(
-+            "SELECT delivery_id, payload, locator FROM managed_helper_reports
-+             WHERE execution_id=? AND parent_thread=? AND payload IS NOT NULL ORDER BY rowid LIMIT 1"
-+        ).bind(execution).bind(recipient.to_string()).fetch_optional(self.pool.as_ref()).await?)
-+    }
-+
-+    pub async fn locate_managed_helper_report(
-+        &self,
-+        delivery: &str,
-+        locator: &str,
-+    ) -> anyhow::Result<()> {
-+        let written=sqlx::query(
-+            "UPDATE managed_helper_reports SET locator=? WHERE delivery_id=? AND payload IS NOT NULL AND (locator IS NULL OR locator=?)"
-+        ).bind(locator).bind(delivery).bind(locator).execute_with_busy_retry(self.pool.as_ref()).await?;
-+        anyhow::ensure!(
-+            written.rows_affected() == 1,
-+            "native report canonical locator changed"
-+        );
-+        Ok(())
-+    }
-+
-+    pub async fn finish_managed_helper_report(
-+        &self,
-+        delivery: &str,
-+        locator: &str,
-+    ) -> anyhow::Result<()> {
-+        // Its complete content now lives in the parent's canonical history. Retain only the receipt.
-+        let written = sqlx::query(
-+            "UPDATE managed_helper_reports SET payload=NULL WHERE delivery_id=? AND locator=?",
-+        )
-+        .bind(delivery)
-+        .bind(locator)
-+        .execute_with_busy_retry(self.pool.as_ref())
-+        .await?;
-+        anyhow::ensure!(
-+            written.rows_affected() == 1,
-+            "native report original receipt missing"
-+        );
-+        Ok(())
-+    }
-+}
-diff --git a/codex-rs/state/src/runtime/queued_items.rs b/codex-rs/state/src/runtime/queued_items.rs
-index 9a6b387522a3b33806525282beb271dd4016a609..15a03a4edace6a475ac9dd27d5cf8a1bc1a76263 100644
---- a/codex-rs/state/src/runtime/queued_items.rs
-+++ b/codex-rs/state/src/runtime/queued_items.rs
-@@ -212,6 +212,9 @@ impl SqliteQueueStore {
-     }
- }
- 
-+#[path = "managed_helper_reports.rs"]
-+mod managed_helper_reports;
-+
- #[cfg(test)]
- #[path = "queued_items_tests.rs"]
- mod tests;
-diff --git a/codex-rs/thread-store/src/live_thread.rs b/codex-rs/thread-store/src/live_thread.rs
-index a104a15ab5e82ab1035467f2a4a09c5101fff378..bcda587358701ba8ed3d3e665a055fe77a5de24f 100644
---- a/codex-rs/thread-store/src/live_thread.rs
-+++ b/codex-rs/thread-store/src/live_thread.rs
-@@ -5,6 +5,7 @@ use std::sync::Arc;
- use codex_protocol::ThreadId;
- use codex_protocol::protocol::ThreadHistoryMode;
- use codex_protocol::protocol::ThreadMemoryMode;
-+use codex_rollout::CanonicalRolloutPosition;
- use codex_rollout::RolloutItem;
- use codex_rollout::RolloutPersistenceTelemetry;
- use codex_rollout::measure_and_filter_rollout_items;
-@@ -311,6 +312,14 @@ impl LiveThread {
-             .await
-     }
- 
-+    /// Captures the current canonical history boundary through this thread's live writer.
-+    pub async fn canonical_position(&self) -> ThreadStoreResult<CanonicalRolloutPosition> {
-+        let position = self.thread_store.canonical_position(self.thread_id).await?;
-+        self.flush_pending_metadata_update_for_existing_history()
-+            .await?;
-+        Ok(position)
-+    }
-+
-     pub async fn shutdown(&self) -> ThreadStoreResult<()> {
-         let metadata_result = self
-             .flush_pending_metadata_update_for_existing_history()
-diff --git a/codex-rs/thread-store/src/local/live_writer.rs b/codex-rs/thread-store/src/local/live_writer.rs
-index 04a623930d001766bf94c163f13447c0a037abdb..aa3de628438f535c03f22acbaf13c5bab648171a 100644
---- a/codex-rs/thread-store/src/local/live_writer.rs
-+++ b/codex-rs/thread-store/src/local/live_writer.rs
-@@ -5,6 +5,7 @@ use codex_protocol::ThreadId;
- use codex_protocol::protocol::SessionMeta;
- use codex_protocol::protocol::ThreadHistoryMode;
- use codex_protocol::protocol::ThreadMemoryMode;
-+use codex_rollout::CanonicalRolloutPosition;
- use codex_rollout::RolloutConfig;
- use codex_rollout::RolloutItem;
- use codex_rollout::RolloutRecorder;
-@@ -201,6 +202,30 @@ pub(super) async fn flush_thread(
-     write_and_project(store, thread_id, RolloutWriteOp::Flush).await
- }
- 
-+pub(super) async fn canonical_position(
-+    store: &LocalThreadStore,
-+    thread_id: ThreadId,
-+) -> ThreadStoreResult<CanonicalRolloutPosition> {
-+    let _live_writer_guard = store.live_writer_locks.lock(thread_id).await;
-+    let (recorder, rollout_id, history_mode) = live_writer_parts(store, thread_id).await?;
-+    let position = recorder
-+        .canonical_position()
-+        .await
-+        .map_err(thread_store_io_error)?;
-+    if matches!(history_mode, ThreadHistoryMode::Paginated)
-+        && let Err(err) = super::thread_history_materialization::materialize_to_sqlite(
-+            store,
-+            rollout_id,
-+            recorder.rollout_path(),
-+        )
-+        .await
-+    {
-+        warn!("failed to project canonical rollout position for {thread_id}: {err}");
-+    }
-+    sync_materialized_rollout_path(store, thread_id, recorder.rollout_path()).await?;
-+    Ok(position)
-+}
-+
- pub(super) async fn shutdown_thread(
-     store: &LocalThreadStore,
-     thread_id: ThreadId,
-diff --git a/codex-rs/thread-store/src/local/mod.rs b/codex-rs/thread-store/src/local/mod.rs
-index 680a9de531e75ec411012d0f18f6db2ba8be8774..bb861e9aa51a5cc08b6e54ec56dfc1f7650e1a3b 100644
---- a/codex-rs/thread-store/src/local/mod.rs
-+++ b/codex-rs/thread-store/src/local/mod.rs
-@@ -46,6 +46,7 @@ mod timestamp_metadata_tests;
- 
- use codex_protocol::ThreadId;
- use codex_protocol::protocol::ThreadHistoryMode;
-+use codex_rollout::CanonicalRolloutPosition;
- use codex_rollout::RolloutItem;
- use codex_rollout::RolloutRecorder;
- use codex_rollout::StateDbHandle;
-@@ -600,6 +601,13 @@ impl ThreadStore for LocalThreadStore {
-         Box::pin(async move { live_writer::flush_thread(self, thread_id).await })
-     }
- 
-+    fn canonical_position(
-+        &self,
-+        thread_id: ThreadId,
-+    ) -> ThreadStoreFuture<'_, CanonicalRolloutPosition> {
-+        Box::pin(async move { live_writer::canonical_position(self, thread_id).await })
-+    }
-+
-     fn shutdown_thread(&self, thread_id: ThreadId) -> ThreadStoreFuture<'_, ()> {
-         Box::pin(async move { live_writer::shutdown_thread(self, thread_id).await })
-     }
-diff --git a/codex-rs/thread-store/src/store.rs b/codex-rs/thread-store/src/store.rs
-index ac0089b1661d70506c8393d0728e81df924dd073..dfea05b219a0137aea00d0be2117a0b81e87c6cf 100644
---- a/codex-rs/thread-store/src/store.rs
-+++ b/codex-rs/thread-store/src/store.rs
-@@ -1,5 +1,6 @@
- use codex_protocol::ThreadId;
- use codex_protocol::protocol::ThreadHistoryMode;
-+use codex_rollout::CanonicalRolloutPosition;
- use codex_rollout::RolloutItem;
- use std::any::Any;
- use std::fmt;
-@@ -253,6 +254,18 @@ pub trait ThreadStore: Any + Send + Sync {
-     /// Flushes all queued items and returns once they are durable/readable.
-     fn flush_thread(&self, thread_id: ThreadId) -> ThreadStoreFuture<'_, ()>;
- 
-+    /// Persists preceding writes and returns a boundary captured by the canonical writer.
-+    fn canonical_position(
-+        &self,
-+        _thread_id: ThreadId,
-+    ) -> ThreadStoreFuture<'_, CanonicalRolloutPosition> {
-+        Box::pin(async {
-+            Err(ThreadStoreError::Unsupported {
-+                operation: "canonical_position",
-+            })
-+        })
-+    }
-+
-     /// Flushes pending items and closes the live thread writer.
-     /// Stores with opt-in disposable preparations may discard an unactivated preparation.
-     fn shutdown_thread(&self, thread_id: ThreadId) -> ThreadStoreFuture<'_, ()>;
-diff --git a/codex-rs/core/src/context_manager/history_organization_notices.rs b/codex-rs/core/src/context_manager/history_organization_notices.rs
-new file mode 100644
-index 0000000000000000000000000000000000000000..bf370702c7a32abc750984ec5c0f9a216238ce7e
---- /dev/null
-+++ b/codex-rs/core/src/context_manager/history_organization_notices.rs
-@@ -0,0 +1,190 @@
-+//! Show an earlier assignment's exact relationship to a later complete assignment already in
-+//! the same compacted prefix. Raw receipts, role/assignment policy and the checkpoint stay exact.
-+use codex_history::ResponseItemEnvelope;
-+use codex_protocol::models::{ContentItem, ResponseItem};
-+use serde_json::{Value, json};
-+use sha1::{Digest, Sha1};
-+use std::collections::{HashMap, HashSet};
-+
-+struct Notice {
-+    index: usize,
-+    envelope: Value,
-+    body: Value,
-+}
-+
-+#[derive(Hash, PartialEq, Eq)]
-+struct Assignment {
-+    mission: String,
-+    record: String,
-+    recipient: String,
-+}
-+
-+struct VisibleText {
-+    revision: u64,
-+    instructions: String,
-+    previous_revision: u64,
-+    previous_length: usize,
-+    message_id: String,
-+}
-+
-+fn lower_hex(text: &str, n: usize) -> bool {
-+    text.len() == n
-+        && text
-+            .bytes()
-+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-+}
-+
-+// Only Host-originated delivery IDs reach this path. User/participant JSON with the same body
-+// has no such correlation. A clipped or malformed tagged receipt cannot serve as a source.
-+fn original_notice(item: &ResponseItemEnvelope, index: usize) -> Result<Option<Notice>, ()> {
-+    let Some(meta) = &item.metadata else {
-+        return Ok(None);
-+    };
-+    let Some(tag) = meta
-+        .organization_notice_delivery
-+        .as_deref()
-+        .or_else(|| meta.managed_input.as_ref().map(|m| m.delivery_id.as_str()))
-+        .and_then(|v| v.strip_prefix("org-notice:"))
-+    else {
-+        return Ok(None);
-+    };
-+    let (delivery, fingerprint) = tag.split_once(':').ok_or(())?;
-+    let ResponseItem::Message { role, content, .. } = &item.item else {
-+        return Err(());
-+    };
-+    let [ContentItem::InputText { text }] = content.as_slice() else {
-+        return Err(());
-+    };
-+    if role != "user"
-+        || !lower_hex(delivery, 64)
-+        || !lower_hex(fingerprint, 40)
-+        || fingerprint != format!("{:x}", Sha1::digest(text.as_bytes()))
-+    {
-+        return Err(());
-+    }
-+    let envelope: Value = serde_json::from_str(text).map_err(|_| ())?;
-+    if envelope["kind"] != "participant_communication"
-+        || envelope["author"]["owner"] != "mission_organization"
-+        || envelope["target"]["kind"] != "participant"
-+        || !envelope["message_id"]
-+            .as_str()
-+            .is_some_and(|v| lower_hex(v, 64))
-+    {
-+        return Err(());
-+    }
-+    let body: Value = serde_json::from_str(envelope["body"].as_str().ok_or(())?).map_err(|_| ())?;
-+    if body["kind"] != "organization_owner_change" || !body["changes"].is_array() {
-+        return Err(());
-+    }
-+    Ok(Some(Notice {
-+        index,
-+        envelope,
-+        body,
-+    }))
-+}
-+
-+fn project(items: &[ResponseItemEnvelope]) -> Result<Vec<(usize, String)>, ()> {
-+    let mut changes = Vec::new();
-+    let mut latest: HashMap<Assignment, VisibleText> = HashMap::new();
-+    let mut barrier = HashSet::new();
-+    for (index, item) in items.iter().enumerate().rev() {
-+        let Some(mut notice) = original_notice(item, index)? else {
-+            continue;
-+        };
-+        let message = notice.envelope["message_id"].as_str().ok_or(())?;
-+        let recipient = notice.envelope["target"]["id"].as_str().ok_or(())?;
-+        let mut changed = false;
-+        for row in notice.body["changes"].as_array_mut().ok_or(())? {
-+            if row["record_kind"] != "assignment" {
-+                continue;
-+            }
-+            let record = row["record_id"].as_str().ok_or(())?;
-+            let revision = row["revision"].as_u64().filter(|r| *r > 0).ok_or(())?;
-+            let doc = row["document"].as_object().ok_or(())?;
-+            let id = doc.get("record_id").and_then(Value::as_str).ok_or(())?;
-+            let mission = doc.get("mission_id").and_then(Value::as_str).ok_or(())?;
-+            let instructions = doc.get("instructions").and_then(Value::as_str).ok_or(())?;
-+            if record != id || mission.is_empty() || instructions.is_empty() {
-+                return Err(());
-+            }
-+            let key = Assignment {
-+                mission: mission.to_owned(),
-+                record: record.to_owned(),
-+                recipient: recipient.to_owned(),
-+            };
-+            if barrier.contains(&key) {
-+                continue;
-+            }
-+            let Some(later) = latest.get_mut(&key) else {
-+                latest.insert(
-+                    key,
-+                    VisibleText {
-+                        revision,
-+                        previous_revision: revision,
-+                        previous_length: instructions.len(),
-+                        instructions: instructions.to_owned(),
-+                        message_id: message.to_owned(),
-+                    },
-+                );
-+                continue;
-+            };
-+            if revision >= later.previous_revision
-+                || instructions.len() > later.previous_length
-+                || !later.instructions.starts_with(instructions)
-+            {
-+                // A history that changed meaning or arrived out of revision order stays complete
-+                // at and before this point. The original scientific record determines its scope.
-+                barrier.insert(key);
-+                continue;
-+            }
-+            later.previous_revision = revision;
-+            later.previous_length = instructions.len();
-+            let relationship = if instructions == later.instructions {
-+                "same_instructions_as"
-+            } else {
-+                "prefix_of_instructions_in"
-+            };
-+            let mut link = json!({
-+                (relationship): { "assignment_revision": later.revision, "message_id": later.message_id },
-+                "prefix_utf8_bytes": instructions.len(),
-+                "original_read": { "tool": "rh_mission_message",
-+                    "arguments": { "operation": "read", "message_id": message } },
-+            });
-+            let addition = &later.instructions[instructions.len()..];
-+            if !addition.is_empty() {
-+                link["addition_starts_with"] = Value::String(addition.chars().take(48).collect());
-+            }
-+            // Never turn a short instruction into a longer reference.
-+            if link.to_string().len() < serde_json::to_string(instructions).map_err(|_| ())?.len() {
-+                row["document"]["instructions"] = link;
-+                changed = true;
-+            }
-+        }
-+        if changed {
-+            notice.envelope["body"] = Value::String(notice.body.to_string());
-+            changes.push((notice.index, notice.envelope.to_string()));
-+        }
-+    }
-+    Ok(changes)
-+}
-+
-+pub(super) fn project_settled_prefix(items: &mut [ResponseItemEnvelope]) {
-+    let Some(cut) = items
-+        .iter()
-+        .rposition(|item| matches!(item.item, ResponseItem::Compaction { .. }))
-+    else {
-+        return;
-+    };
-+    // Inputs after the actual checkpoint only qualify at a subsequent compaction. An ordinary new
-+    // notice must not rewrite a previously sampled prefix or change a pre-compaction first reading.
-+    let Ok(changes) = project(&items[..cut]) else {
-+        return;
-+    };
-+    for (index, projected) in changes {
-+        if let ResponseItem::Message { content, .. } = &mut items[index].item
-+            && let [ContentItem::InputText { text }] = content.as_mut_slice()
-+        {
-+            *text = projected;
-+        }
-+    }
-+}
 diff --git a/codex-rs/core/src/managed_participant/request_tools.rs b/codex-rs/core/src/managed_participant/request_tools.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..7b886f8942da440b91782869325f5f11513e6b16
+index 00000000..7b886f89
 --- /dev/null
 +++ b/codex-rs/core/src/managed_participant/request_tools.rs
 @@ -0,0 +1,213 @@
@@ -2450,457 +2059,905 @@ index 0000000000000000000000000000000000000000..7b886f8942da440b91782869325f5f11
 +        true
 +    });
 +}
+diff --git a/codex-rs/core/src/session/inject.rs b/codex-rs/core/src/session/inject.rs
+index 77bb389f..ec829f63 100644
+--- a/codex-rs/core/src/session/inject.rs
++++ b/codex-rs/core/src/session/inject.rs
+@@ -271,6 +271,101 @@ impl Session {
+             .await)
+     }
+ 
++    /// The caller retains managed input admission and append serialization.
++    /// Commit required first-context records and supplied assistant items as one
++    /// strict append, then flush, before changing any model-visible baseline.
++    pub(crate) async fn record_managed_assistant_context(
++        &self,
++        items: Vec<ResponseItem>,
++        turn_context: &TurnContext,
++        initial_step: Option<&crate::session::step_context::StepContext>,
++    ) -> codex_protocol::error::Result<()> {
++        let mut prefix_items = Vec::new();
++        let mut prefix_images = Vec::new();
++        let mut initial_baseline = None;
++        if let Some(step_context) = initial_step {
++            let world_state = self.build_world_state_for_step(step_context, true).await?;
++            let (updates, snapshot) = self.build_initial_context_with_world_state(
++                step_context, &world_state,
++            ).await;
++            let context_items = crate::context_manager::updates::merge_world_state_updates(updates);
++            let (prepared, images) = self.prepare_conversation_items_for_history(
++                turn_context,
++                &step_context.settings.model_info,
++                context_items.into_iter().map(ResponseItemEnvelope::new).collect(),
++            ).await;
++            prefix_items = prepared;
++            prefix_images = images;
++            initial_baseline = Some((snapshot, step_context.to_turn_context_item()));
++        }
++        let (response_items, images) = self.prepare_conversation_items_for_history(
++            turn_context,
++            turn_context.model_info(),
++            items.into_iter().map(ResponseItemEnvelope::new).collect(),
++        ).await;
++        debug_assert!(images.is_empty(), "managed context accepts plain assistant text only");
++        let mut envelopes = response_items.iter().cloned()
++            .map(|envelope| self.annotate_client_response_item(envelope)).collect::<Vec<_>>();
++        // Preserve the supplied assistant bytes without using a tool-output
++        // budget; ordinary generated prefix preparation/policy remains intact.
++        let text_bytes = response_items.iter().map(|envelope| match &envelope.item {
++            ResponseItem::Message { content, .. } => content.iter().map(|part| match part {
++                codex_protocol::models::ContentItem::OutputText { text, .. } => text.len(),
++                _ => unreachable!("managed context accepts assistant text only"),
++            }).sum::<usize>(),
++            _ => unreachable!("managed context accepts assistant messages only"),
++        }).sum();
++        let prefix_raw: Vec<ResponseItem> = prefix_items.iter().map(|envelope| envelope.item.clone()).collect();
++        let response_raw: Vec<ResponseItem> = response_items.iter().map(|envelope| envelope.item.clone()).collect();
++        {
++            let mut state = self.state.lock().await;
++            // Prepare canonical native envelopes, including their sequence, source
++            // revision and order, without exposing them before durable acceptance.
++            let mut history = state.history.clone();
++            let mut rollout_items = Vec::new();
++            if let Some((snapshot, reference)) = &initial_baseline {
++                history.set_world_state_baseline(snapshot.clone());
++                let mut prefix = prefix_items.clone();
++                history.record_annotated_items(
++                    &mut prefix, turn_context.model_info().truncation_policy.into(),
++                );
++                rollout_items.extend(prefix.into_iter().map(codex_history::RolloutItem::ResponseItem));
++                rollout_items.push(codex_history::RolloutItem::WorldState(
++                    codex_protocol::protocol::WorldStateItem::full(snapshot.clone().into_object()),
++                ));
++                rollout_items.push(codex_history::RolloutItem::TurnContext(reference.clone()));
++            }
++            for envelope in &mut envelopes {
++                envelope.metadata.get_or_insert_default().user_input_order =
++                    Some(history.reserve_input_order());
++            }
++            history.record_annotated_items(
++                &mut envelopes, codex_utils_output_truncation::TruncationPolicy::Bytes(text_bytes),
++            );
++            rollout_items.extend(envelopes.into_iter().map(codex_history::RolloutItem::ResponseItem));
++            let live = self.live_thread_for_persistence("append managed assistant context")
++                .map_err(std::io::Error::other)?;
++            live.append_items(&rollout_items).await.map_err(std::io::Error::other)?;
++            live.flush().await.map_err(std::io::Error::other)?;
++            state.history = history;
++            if let Some((_, reference)) = initial_baseline {
++                state.set_reference_context_item(Some(reference));
++                state.current_time_reminder.note_recorded_items(&prefix_raw);
++            }
++            state.current_time_reminder.note_recorded_items(&response_raw);
++        }
++        for image in prefix_images {
++            self.services.analytics_events_client.track_image_preparation(
++                codex_analytics::ImagePreparationFact {
++                    turn_id: turn_context.sub_id.clone(), metadata: image,
++                },
++            );
++        }
++        self.send_raw_response_items(&turn_context.sub_id, &prefix_raw).await;
++        self.send_raw_response_items(&turn_context.sub_id, &response_raw).await;
++        Ok(())
++    }
++
+     pub(crate) fn annotate_client_response_item(
+         &self,
+         mut envelope: ResponseItemEnvelope,
+diff --git a/codex-rs/core/src/session/mod.rs b/codex-rs/core/src/session/mod.rs
+index 10563f6e..02e60d6d 100644
+--- a/codex-rs/core/src/session/mod.rs
++++ b/codex-rs/core/src/session/mod.rs
+@@ -4427,6 +4427,16 @@ impl Session {
+         history: &[ResponseItemEnvelope],
+         envelope: &ResponseItemEnvelope,
+     ) -> Result<bool, String> {
++        if let ResponseItem::AgentMessage { id: Some(id), .. } = &envelope.item {
++            let mut found = false;
++            for recorded in history.iter().filter(|e| e.item.id() == Some(id)) {
++                if found || !crate::managed_input::same_report_input(&recorded.item, &envelope.item) {
++                    return Err("native helper report identity conflicts with canonical context".into());
++                }
++                found = true;
++            }
++            return Ok(found);
++        }
+         let ResponseItem::Message { id: Some(expected_id), role: expected_role,
+             content: expected_content, phase: expected_phase, .. } = &envelope.item else {
+             return Err("managed input has no original message identity".to_string());
+@@ -4869,7 +4879,10 @@ impl Session {
+                 settings = Arc::new(inherited_settings);
+             }
+         }
+-        let dynamic_tools = self.dynamic_tools().await;
++        let managed_tool_exclusions = self.managed_participant.request_tool_exclusions()?;
++        let dynamic_tools = crate::managed_participant::request_tools::active_catalog(
++            self.dynamic_tools().await, &managed_tool_exclusions,
++        );
+         let token_budget = token_budget::resolve_token_budget(
+             turn_context.configured_token_budget.as_ref(),
+             turn_context.use_model_token_budget_defaults,
+@@ -5136,6 +5149,7 @@ impl Session {
+         let (executor_hook_sources, mcp, tool_router, extension_data) = prepared_tools??;
+         let step_context = Arc::new(StepContext {
+             active_collaboration_mode,
++            managed_tool_exclusions,
+             sampled_through_sequence: None,
+             native_realtime_origin: Default::default(),
+             worker_self_stop: None,
+@@ -6626,12 +6640,30 @@ impl Session {
+                 codex_history::HEARTBEAT_CONTENT_KIND.to_owned(),
+             )]);
+         }
++        // A participant controls message text, never the app-server's correlation ID.
++        let organization_notice_delivery = client_id
++            .as_ref()
++            .filter(|id| id.starts_with("org-notice:"))
++            .cloned();
++        let participant_communication_delivery = client_id
++            .as_ref()
++            .filter(|id| {
++                id.starts_with("participant-mail:") || id.starts_with("stopped-scientific-call:")
++            })
++            .filter(|_| self.managed_participant.is_bound())
++            .cloned();
++        let response_metadata = (metadata.acceptance_order.is_some()
++            || organization_notice_delivery.is_some()
++            || participant_communication_delivery.is_some())
++        .then(|| CodexHarnessMetadata {
++            user_input_order: metadata.acceptance_order,
++            organization_notice_delivery,
++            participant_communication_delivery,
++            ..Default::default()
++        });
+         let envelope = ResponseItemEnvelope {
+             item: response_item,
+-            metadata: metadata.acceptance_order.map(|order| CodexHarnessMetadata {
+-                user_input_order: Some(order),
+-                ..Default::default()
+-            }),
++            metadata: response_metadata,
+         };
+         let record_result = async {
+             let (items, images) = self
 diff --git a/codex-rs/core/src/session/step_context.rs b/codex-rs/core/src/session/step_context.rs
-index 4da137bc3f58ca39bb79fc927b5b47959eaf90b2..9003bdb386b8dbbcd168ce67c516d02c62c7fbeb 100644
+index d2d0b10a..4092522e 100644
 --- a/codex-rs/core/src/session/step_context.rs
 +++ b/codex-rs/core/src/session/step_context.rs
-@@ -26,6 +26,7 @@
+@@ -39,6 +39,7 @@ pub(crate) struct WorkerSelfStop {
  /// Request-scoped state that may change between model sampling requests.
  #[derive(Clone)]
  pub(crate) struct StepContext {
 +    pub(crate) managed_tool_exclusions: Arc<[String]>,
      /// Input prefix captured for this normal inference attempt, acknowledged with its output.
      pub(crate) sampled_through_sequence: Option<u64>,
-     /// Final serving value for this invocation; retained by its code cell across waits.
+     /// Input origin frozen when sampling begins; unrelated steers cannot retarget an issued tool.
 diff --git a/codex-rs/core/src/session/tests.rs b/codex-rs/core/src/session/tests.rs
-index 39dcd3cd54a22b74678a63f556a9e944eb1f4947..82ad73c7d87a268e9761775b5781acd86f29d6c8 100644
+index f461330e..6a677e22 100644
 --- a/codex-rs/core/src/session/tests.rs
 +++ b/codex-rs/core/src/session/tests.rs
-@@ -298,6 +298,7 @@
-         });
+@@ -300,6 +300,7 @@ impl StepContext {
          settings.service_tier = turn.config.service_tier.clone();
          Arc::new(Self {
+             active_collaboration_mode: settings.active_collaboration_mode(/*previous*/ None),
 +            managed_tool_exclusions: Arc::default(),
              sampled_through_sequence: None,
-             preempt: turn
-                 .config
-diff --git a/codex-rs/core/src/compact_remote_v2.rs b/codex-rs/core/src/compact_remote_v2.rs
-index 2e208ac16c37c9eb6511f7915cb7361d7980a40e..0f05abd6d51e513e7df4f6f14095ff0cdd79794c 100644
---- a/codex-rs/core/src/compact_remote_v2.rs
-+++ b/codex-rs/core/src/compact_remote_v2.rs
-@@ -297,6 +297,19 @@
-     submitted_audio: Option<&crate::context_manager::rejected_audio::SubmittedFileAudio>,
- ) -> CodexResult<RemoteCompactionV2Output> {
+             native_realtime_origin: Default::default(),
+             worker_self_stop: None,
+@@ -7070,6 +7071,9 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
+         active_turn: Mutex::new(None),
+         async_hook_results,
+         input_queue: super::input_queue::InputQueue::new(),
++        managed_participant: Default::default(),
++        managed_code_mode: Default::default(),
++        managed_input_serial: Default::default(),
+         services,
+         git_enrichment_policy: GitEnrichmentPolicy::Fresh,
+         fork_persistence: ForkPersistence::Copied,
+@@ -9379,6 +9383,9 @@ where
+         active_turn: Mutex::new(None),
+         async_hook_results,
+         input_queue: super::input_queue::InputQueue::new(),
++        managed_participant: Default::default(),
++        managed_code_mode: Default::default(),
++        managed_input_serial: Default::default(),
+         services,
+         git_enrichment_policy: GitEnrichmentPolicy::Fresh,
+         fork_persistence: ForkPersistence::Copied,
+diff --git a/codex-rs/core/src/session/turn.rs b/codex-rs/core/src/session/turn.rs
+index cb5bea65..2e896e49 100644
+--- a/codex-rs/core/src/session/turn.rs
++++ b/codex-rs/core/src/session/turn.rs
+@@ -2109,12 +2109,13 @@ pub(super) fn collect_explicit_app_ids_from_skill_items(
+ 
+ #[instrument(level = "trace", skip_all)]
+ pub(crate) fn build_prompt(
+-    input: Vec<ResponseItem>,
++    mut input: Vec<ResponseItem>,
+     step_context: &StepContext,
+     base_instructions: BaseInstructions,
+     incremental_tools: bool,
+ ) -> Prompt {
      let turn_context = &step_context.turn;
-+    // Keep the original input available to the compaction installation and its metadata.
-+    let mut projected;
-+    let prompt = if !crate::managed_participant::request_tools::has_older_advertisement(
-+        &prompt.input, &step_context.managed_tool_exclusions,
-+    ) {
-+        prompt
++    crate::managed_participant::request_tools::project_advertisements(&mut input, &step_context.managed_tool_exclusions);
+     Prompt {
+         input,
+         tools: if incremental_tools {
+@@ -2234,6 +2235,13 @@ async fn run_sampling_request(
+                     CodexErr::Fatal(reason)
+                 }
+             })?;
++        // Input to an already-running helper belongs to this sampling boundary.
++        // Previous inference and compaction are finished; the new prompt is still unbuilt.
++        // Only after this parent's existing inference has been admitted. Never start a turn to collect mail.
++        sess.apply_held_helper_reports(turn_context.config.ephemeral)
++            .await
++            .map_err(CodexErr::Fatal)?;
++        sess.apply_active_author_notices(&turn_context).await;
+         let first_attempt = initial_input.is_some();
+         let mut input = if sess.managed_participant.is_bound() {
+             let _ = initial_input.take();
+@@ -2245,7 +2253,7 @@ async fn run_sampling_request(
+         };
+         let modalities = &step_context.settings.model_info.input_modalities;
+         let mut ran_pre_compact = false;
+-        let (projected, has_audio) = loop {
++        let (mut projected, has_audio) = loop {
+             let prompt = input
+                 .history
+                 .clone()
+@@ -2283,6 +2291,7 @@ async fn run_sampling_request(
+         if has_audio && !guardian {
+             audio_recovery.prepare(&input.history, &projected);
+         }
++        crate::context_manager::ContextManager::project_managed_prompt_items(&mut projected);
+         let mut prompt_input = projected
+             .into_iter()
+             .map(ResponseItemEnvelope::into_item)
+diff --git a/codex-rs/core/src/tools/handlers/multi_agents_v2.rs b/codex-rs/core/src/tools/handlers/multi_agents_v2.rs
+index 5f1146cc..2f0f6303 100644
+--- a/codex-rs/core/src/tools/handlers/multi_agents_v2.rs
++++ b/codex-rs/core/src/tools/handlers/multi_agents_v2.rs
+@@ -38,6 +38,7 @@ mod followup_task;
+ mod interrupt_agent;
+ mod list_agents;
+ mod message_tool;
++pub(crate) use message_tool::retain_held_report;
+ mod send_message;
+ mod spawn;
+ pub(crate) mod wait;
+diff --git a/codex-rs/core/src/tools/handlers/multi_agents_v2/message_tool.rs b/codex-rs/core/src/tools/handlers/multi_agents_v2/message_tool.rs
+index 84ebb421..f44f56a7 100644
+--- a/codex-rs/core/src/tools/handlers/multi_agents_v2/message_tool.rs
++++ b/codex-rs/core/src/tools/handlers/multi_agents_v2/message_tool.rs
+@@ -35,6 +35,81 @@ pub(super) fn message_content(message: String) -> Result<String, FunctionCallErr
+     Ok(message)
+ }
+ 
++/// Holding a family cannot grant new target authority. The native member binding
++/// has already identified this child and the exact original root; resolve the actual
++/// requested path and preserve only traffic to that same parent. No send/wake here.
++pub(crate) async fn retain_held_report(
++    invocation: &ToolInvocation,
++    origin: crate::managed_participant::HeldHelperReportOrigin,
++) -> Result<FunctionToolOutput, FunctionCallError> {
++    use codex_protocol::AgentPath;
++    let args: SendMessageArgs = parse_arguments(&function_arguments(invocation.payload.clone())?)?;
++    let message = message_content(args.message)?;
++    let author = invocation
++        .turn
++        .session_source
++        .get_agent_path()
++        .ok_or_else(|| {
++            FunctionCallError::RespondToModel(
++                "held report requires an original native helper path".into(),
++            )
++        })?;
++    let parent = invocation
++        .turn
++        .session_source
++        .parent_thread_id()
++        .filter(|id| id.to_string() == origin.parent)
++        .ok_or_else(|| {
++            FunctionCallError::RespondToModel(
++                "held report requires its original direct parent".into(),
++            )
++        })?;
++    let target = if args.target == origin.parent {
++        AgentPath::root()
 +    } else {
-+        projected = prompt.clone();
-+        crate::managed_participant::request_tools::project_advertisements(
-+            &mut projected.input, &step_context.managed_tool_exclusions,
-+        );
-+        &projected
++        author
++            .resolve(&args.target)
++            .map_err(FunctionCallError::RespondToModel)?
 +    };
-     let client_session = match transport {
-         CompactionRequestTransport::Background(turn_state, auth_owner) => {
-             let settings = &step_context.settings;
-diff --git a/codex-rs/core/Cargo.toml b/codex-rs/core/Cargo.toml
---- a/codex-rs/core/Cargo.toml
-+++ b/codex-rs/core/Cargo.toml
-@@ -109,8 +109,9 @@ rmcp = { workspace = true, default-features = false, features = [
-     "server",
- ] }
- serde = { workspace = true, features = ["derive"] }
--serde_json = { workspace = true }
-+serde_json = { workspace = true, features = ["preserve_order"] }
- sha1 = { workspace = true }
-+sha2 = { workspace = true }
- shlex = { workspace = true }
- similar = { workspace = true }
- tempfile = { workspace = true }
-diff --git a/codex-rs/core/src/context_manager/history_participant_mail.rs b/codex-rs/core/src/context_manager/history_participant_mail.rs
-new file mode 100644
-index 0000000000000000000000000000000000000000..cc59855c20edf7837e65242f317b6fa26edd3adc
---- /dev/null
-+++ b/codex-rs/core/src/context_manager/history_participant_mail.rs
-@@ -0,0 +1,386 @@
-+//! Render repeated addressing fields once in a frozen run of attributable public mail.
-+//! The caller owns the request copy. Canonical history and compaction inputs retain the originals.
-+use codex_history::ResponseItemEnvelope;
-+use codex_protocol::models::{ContentItem, ResponseItem};
-+use serde_json::{Map, Value, json};
-+use sha2::{Digest, Sha256};
-+use std::collections::HashSet;
-+
-+const MAIL_FIELDS: &[&str] = &[
-+    "kind",
-+    "message_id",
-+    "author",
-+    "target",
-+    "body",
-+    "references",
-+    "requested_attention",
-+    "prior_attention",
-+    "subsequent_formal_outcome",
-+    "meaning",
-+];
-+const SHAREABLE: &[&str] = &["kind", "target", "prior_attention", "meaning"];
-+
-+struct Mail {
-+    index: usize,
-+    bytes: usize,
-+    fields: Map<String, Value>,
-+}
-+
-+enum Entry {
-+    Mail(Mail),
-+    StoppedCall,
-+    Boundary,
-+}
-+
-+fn digest_text(s: &str) -> bool {
-+    s.len() == 64
-+        && s.bytes()
-+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-+}
-+
-+fn original(item: &ResponseItemEnvelope, index: usize) -> Option<Entry> {
-+    let meta = item.metadata.as_ref()?;
-+    let active = meta.participant_communication_delivery.as_deref();
-+    let held = meta
-+        .managed_input
-+        .as_ref()
-+        .map(|input| input.delivery_id.as_str());
-+    if active.is_some() && held.is_some() && active != held {
-+        return None;
-+    }
-+    let (tag, receipt) = active.or(held)?.split_once(':')?;
-+    if tag != "participant-mail" && tag != "stopped-scientific-call" {
-+        return None;
-+    }
-+    let (locator, fingerprint) = receipt.split_once(':')?;
-+    let ResponseItem::Message { role, content, .. } = &item.item else {
-+        return None;
-+    };
-+    let [ContentItem::InputText { text }] = content.as_slice() else {
-+        return None;
-+    };
-+    if role != "user"
-+        || !digest_text(locator)
-+        || !digest_text(fingerprint)
-+        || fingerprint != format!("{:x}", Sha256::digest(text.as_bytes()))
++    if !target.is_root()
++        || author.is_root()
++        || author.as_str().rsplit_once('/').map(|(p, _)| p) != Some(AgentPath::ROOT)
 +    {
-+        return None;
++        return Err(FunctionCallError::RespondToModel(
++            "managed participant admission is held; tool was not executed".into(),
++        ));
 +    }
-+    let Value::Object(fields) = serde_json::from_str(text).ok()? else {
-+        return None;
-+    };
-+    // Reject clipped, duplicate-key, differently escaped or unknown shapes. JSON object
-+    // insertion order is preserved so a successful round trip includes the original bytes.
-+    if serde_json::to_string(&fields).ok()?.as_str() != text {
-+        return None;
-+    }
-+    if tag == "stopped-scientific-call" {
-+        return (fields.get("kind")? == "stopped_scientific_call"
-+            && fields.len() == 3
-+            && fields.get("body")?.is_string()
-+            && fields.get("original_read")?.is_object())
-+        .then_some(Entry::StoppedCall);
-+    }
-+    let shape = MAIL_FIELDS
-+        .iter()
-+        .copied()
-+        .filter(|key| *key != "subsequent_formal_outcome" || fields.contains_key(*key));
-+    if !fields.keys().map(String::as_str).eq(shape)
-+        || fields.get("kind")? != "participant_communication"
-+        || !digest_text(fields.get("message_id")?.as_str()?)
-+        || !fields.get("body")?.is_string()
-+        || !fields.get("references")?.is_array()
-+        || !fields.get("requested_attention")?.is_string()
-+        || !fields.get("prior_attention")?.is_array()
-+        || !fields.get("meaning")?.is_string()
-+        || !fields.get("target")?.is_object()
-+    {
-+        return None;
-+    }
-+    let target = fields.get("target")?.as_object()?;
-+    if target.len() != 2
-+        || !matches!(
-+            target.get("kind")?.as_str()?,
-+            "participant" | "responsibility"
++    let mail = agent_message_from_tool(message, &invocation.source).into_communication(
++        author,
++        target,
++        MessageDeliveryMode::QueueOnly,
++    );
++    let payload = serde_json::to_string(&mail).map_err(|_| {
++        FunctionCallError::RespondToModel("could not encode native parent report".into())
++    })?;
++    let db = invocation.session.state_db().ok_or_else(|| {
++        FunctionCallError::RespondToModel("native report store unavailable".into())
++    })?;
++    db.thread_queue()
++        .retain_managed_helper_report(
++            &origin.execution,
++            invocation.session.thread_id,
++            &origin.custody,
++            parent,
++            &invocation.turn.sub_id,
++            &invocation.call_id,
++            &payload,
 +        )
-+        || target.get("id")?.as_str()?.is_empty()
++        .await
++        .map_err(|e| {
++            FunctionCallError::RespondToModel(format!("could not retain native parent report: {e}"))
++        })?;
++    Ok(FunctionToolOutput::from_text(
++        "Report retained for your original parent on authorized resumption.".into(),
++        Some(true),
++    ))
++}
++
+ /// Handles the shared MultiAgentV2 message flow for both `send_message` and `followup_task`.
+ pub(super) async fn handle_message_string_tool(
+     invocation: ToolInvocation,
+@@ -51,6 +126,24 @@ pub(super) async fn handle_message_string_tool(
+         source,
+         ..
+     } = invocation;
++    if mode == MessageDeliveryMode::QueueOnly
++        && let Some(execution) = session.managed_participant.report_sender_execution()
++        && let Some(db) = session.state_db()
++        && db
++            .thread_queue()
++            .has_managed_helper_report(&execution, session.thread_id, &turn.sub_id, &call_id)
++            .await
++            .map_err(|e| {
++                FunctionCallError::RespondToModel(format!(
++                    "could not reconcile native parent report: {e}"
++                ))
++            })?
 +    {
-+        return None;
++        return Ok(FunctionToolOutput::from_text(
++            "Original report already retained; no additional message was sent.".into(),
++            Some(true),
++        ));
 +    }
-+    let author = fields.get("author")?.as_object()?;
-+    if !author
-+        .keys()
-+        .map(String::as_str)
-+        .eq(["participantId", "executionId", "nativeThreadId"])
-+        || !author
-+            .values()
-+            .all(|v| v.as_str().is_some_and(|s| !s.is_empty()))
-+    {
-+        return None;
-+    }
-+    Some(Entry::Mail(Mail {
-+        index,
-+        bytes: text.len(),
-+        fields,
-+    }))
-+}
-+
-+fn factor(group: &[Mail]) -> Option<Vec<String>> {
-+    if group.len() < 2 {
-+        return None;
-+    }
-+    let first = &group[0].fields;
-+    let mut defaults = Map::new();
-+    for &key in SHAREABLE {
-+        let value = first.get(key)?;
-+        // JSON object equality ignores property order. Share only an identical encoding so even
-+        // the order and text of a nested attention note or target round-trip exactly.
-+        let exact = serde_json::to_string(value).ok()?;
-+        if group.iter().skip(1).all(|mail| {
-+            mail.fields
-+                .get(key)
-+                .and_then(|v| serde_json::to_string(v).ok())
-+                .as_ref()
-+                == Some(&exact)
-+        }) {
-+            defaults.insert(key.to_owned(), value.clone());
-+        }
+     let receiver_thread_id = resolve_agent_target(&session, &turn, &target).await?;
+     analytics.set_receiver(receiver_thread_id);
+     let resume_config =
+diff --git a/codex-rs/core/src/tools/handlers/multi_agents_v2/send_message.rs b/codex-rs/core/src/tools/handlers/multi_agents_v2/send_message.rs
+index 64fb16ba..01f51453 100644
+--- a/codex-rs/core/src/tools/handlers/multi_agents_v2/send_message.rs
++++ b/codex-rs/core/src/tools/handlers/multi_agents_v2/send_message.rs
+@@ -49,6 +49,10 @@ impl Handler {
+ }
+ 
+ impl CoreToolRuntime for Handler {
++    fn can_capture_held_parent_report(&self) -> bool {
++        true
 +    }
 +
-+    let mut senders = Map::new();
-+    let mut ids = HashSet::new();
-+    let mut texts = Vec::with_capacity(group.len());
-+    for mail in group {
-+        let fields = &mail.fields;
-+        if !ids.insert(fields.get("message_id")?.as_str()?) {
-+            return None;
-+        }
-+        let author = fields.get("author")?.as_object()?;
-+        let participant = author.get("participantId")?.as_str()?;
-+        let route = json!({"executionId": author.get("executionId")?, "nativeThreadId": author.get("nativeThreadId")?});
-+        let stored = senders.entry(participant).or_insert(route.clone());
-+        if *stored != route {
-+            return None;
-+        }
-+
-+        let mut row: Map<String, Value> = fields
-+            .iter()
-+            .filter(|(k, _)| k.as_str() != "author" && !defaults.contains_key(*k))
-+            .map(|(k, v)| (k.clone(), v.clone()))
-+            .collect();
-+        row.insert(
-+            "sender_participant_id".into(),
-+            Value::String(participant.to_owned()),
-+        );
-+        texts.push(serde_json::to_string(&row).ok()?);
+     fn matches_kind(&self, payload: &ToolPayload) -> bool {
+         matches!(payload, ToolPayload::Function { .. })
+     }
+diff --git a/codex-rs/core/src/tools/multi_agent_tool.rs b/codex-rs/core/src/tools/multi_agent_tool.rs
+index e7a51436..bab17dc8 100644
+--- a/codex-rs/core/src/tools/multi_agent_tool.rs
++++ b/codex-rs/core/src/tools/multi_agent_tool.rs
+@@ -140,6 +140,10 @@ impl ToolExecutor<ToolInvocation> for MultiAgentV2ToolOverrides {
+ }
+ 
+ impl CoreToolRuntime for MultiAgentV2ToolOverrides {
++    fn can_capture_held_parent_report(&self) -> bool {
++        self.handler.can_capture_held_parent_report()
 +    }
-+    let header = json!({
-+        "format": "factored_public_communications_v2",
-+        "reading": "Through last_message_id, each sender_participant_id row is one participant communication. Add the exact defaults and expand its sender from the table. Intervening notices stand alone.",
-+        "last_message_id": group.last()?.fields.get("message_id")?,
-+        "participant_communication_defaults": defaults,
-+        "sender_execution_and_thread": senders
-+    });
-+    texts[0] = format!("{header}\n{}", texts[0]);
-+    let old: usize = group.iter().map(|m| m.bytes).sum();
-+    let new: usize = texts.iter().map(String::len).sum();
-+    (new < old).then_some(texts)
-+}
 +
-+fn finish(group: &mut Vec<Mail>, items: &mut [ResponseItemEnvelope]) {
-+    if let Some(texts) = factor(group) {
-+        for (mail, text) in group.iter().zip(texts) {
-+            if let ResponseItem::Message { content, .. } = &mut items[mail.index].item
-+                && let [ContentItem::InputText { text: original }] = content.as_mut_slice()
-+            {
-+                *original = text;
-+            }
-+        }
-+    }
-+    group.clear();
-+}
+     fn wait_until_ready<'a>(&'a self, session: &'a Arc<Session>) -> Option<BoxFuture<'a, ()>> {
+         self.handler.wait_until_ready(session)
+     }
+diff --git a/codex-rs/core/src/tools/registry.rs b/codex-rs/core/src/tools/registry.rs
+index 9d07d7f3..99983fb2 100644
+--- a/codex-rs/core/src/tools/registry.rs
++++ b/codex-rs/core/src/tools/registry.rs
+@@ -87,6 +87,9 @@ pub(crate) trait CoreToolRuntime: ToolExecutor<ToolInvocation> {
+         crate::managed_participant::ManagedToolDetails::default()
+     }
+ 
++    /// Only native V2's queue-only report tool may capture an authored report at a hold.
++    fn can_capture_held_parent_report(&self) -> bool { false }
 +
-+pub(super) fn project_settled_prefix(items: &mut [ResponseItemEnvelope]) {
-+    let Some(cut) = items
-+        .iter()
-+        .rposition(|m| matches!(m.item, ResponseItem::Compaction { .. }))
-+    else {
-+        return;
-+    };
-+    let frozen = &mut items[..cut];
-+    let mut group = vec![];
-+    for index in 0..frozen.len() {
-+        match original(&frozen[index], index).unwrap_or(Entry::Boundary) {
-+            Entry::Mail(mail) => group.push(mail),
-+            Entry::StoppedCall => {}
-+            Entry::Boundary => finish(&mut group, frozen),
-+        }
-+    }
-+    finish(&mut group, frozen);
-+}
-+
-+#[cfg(test)]
-+mod tests {
-+    use super::*;
-+    use codex_history::CodexHarnessMetadata;
-+
-+    fn envelope(tag: &str, text: &str, i: usize) -> ResponseItemEnvelope {
-+        let mut item = ResponseItemEnvelope::from(
-+            serde_json::from_value::<ResponseItem>(json!({
-+                "type":"message","role":"user","id":format!("msg_{i}"),
-+                "content":[{"type":"input_text","text":text}]
+     /// Whether this built-in control tool needs a structured tool-call event.
+     fn is_builtin_control_tool(&self) -> bool {
+         false
+@@ -807,10 +810,10 @@ impl ToolRegistry {
+         // Admission is atomic with the Host's hold operation. Calls already
+         // admitted may finish; newly queued and code-mode nested calls cannot
+         // start hooks or handlers after the hold becomes effective.
+-        let _managed_tool_admission = invocation
++        let (_managed_tool_admission, held_report) = invocation
+             .session
+             .managed_participant
+-            .try_admit_tool(crate::managed_participant::ManagedAdmittedToolCall {
++            .admit_tool_or_capture_held_report(crate::managed_participant::ManagedAdmittedToolCall {
+                 turn_id: invocation.turn.sub_id.clone(),
+                 call_id: invocation.call_id.to_string(),
+                 tool_name: invocation.tool_name.to_string(),
+@@ -819,8 +822,32 @@ impl ToolRegistry {
+                 source_runtime_tool_call_id,
+                 cell_id: details.cell_id,
+                 terminates_cell: details.terminates_cell,
+-            })
++            }, registered_tool.is_some_and(|tool| {
++                // A synchronous approval rule still governs this send. A hold must
++                // neither run its reviewer nor turn the deferred receipt into approval.
++                tool.native_review == NativeReview::Disabled
++                    && tool.runtime.can_capture_held_parent_report()
 +            }))
-+            .unwrap(),
-+        );
-+        item.metadata = Some(CodexHarnessMetadata {
-+            participant_communication_delivery: Some(format!(
-+                "{tag}:{}:{:x}",
-+                "d".repeat(64),
-+                Sha256::digest(text)
-+            )),
-+            ..Default::default()
-+        });
-+        item
-+    }
-+
-+    fn mail(i: usize) -> Value {
-+        let mut m = json!({"kind":"participant_communication","message_id":format!("{i:064x}"),
-+            "author":{"participantId":format!("participant.{}", i%2),"executionId":format!("exec.{}",i%2),"nativeThreadId":format!("thread.{}",i%2)},
-+            "target":{"kind":"responsibility","id":"Role1"},"body":format!("x²+1 for test {i}\nOnly under H."),
-+            "references":[{"id":format!("E-{i}"),"rev":2}],
-+            "requested_attention":if i==0 {"next_input"} else {"normal"},"prior_attention":[]});
-+        if i == 1 {
-+            m["subsequent_formal_outcome"] =
-+                json!({"state":"closed","reason":"All three assumptions remain visible."});
+             .map_err(FunctionCallError::RespondToModel)?;
++        if let Some(origin) = held_report {
++            // If cancellation drops the tool future after admission, the original capture
++            // still finishes under its owner guard. The caller only receives a receipt after commit.
++            let call_id = invocation.call_id.clone();
++            let payload = invocation.payload.clone();
++            let capture = tokio::spawn(async move {
++                let _guard = _managed_tool_admission;
++                crate::tools::handlers::multi_agents_v2::retain_held_report(&invocation, origin).await
++            });
++            let output = capture.await.map_err(|_| FunctionCallError::RespondToModel(
++                "native report capture interrupted before confirmation".into()
++            ))??;
++            return Ok(AnyToolResult {
++                call_id,
++                payload,
++                result: crate::tools::context::boxed_tool_output(output),
++                post_tool_use_payload: None,
++            });
 +        }
-+        m["meaning"]=Value::String("Attributed communication, not mathematical certification or a change of governing assignment.".into());
-+        m
+         // Standalone dispatch has no outer task to reserve the ID for it.
+         let standalone;
+         let reservation = if let Some(state) = &call_state {
+diff --git a/codex-rs/history/src/lib.rs b/codex-rs/history/src/lib.rs
+index aee384ee..4ce91dc1 100644
+--- a/codex-rs/history/src/lib.rs
++++ b/codex-rs/history/src/lib.rs
+@@ -221,6 +221,33 @@ pub struct CodexHarnessMetadata {
+     /// Sender context captured by the host when this task message was accepted.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub sender_user_messages: Option<Box<SenderUserMessages>>,
++
++    /// Host-supplied correlation ID for an organization notice delivered to an active turn.
++    /// Ordinary messages have none. Held notices use their existing managed_input locator.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub organization_notice_delivery: Option<String>,
++
++    /// Host correlation for participant correspondence or stopped scientific calls in an active session.
++    /// The tag binds the exact presented text. Held history uses managed_input.delivery_id.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub participant_communication_delivery: Option<String>,
++
++    /// Original owner attribution for an input recorded while a managed participant is held.
++    /// Persisted beside the response item, never sent as Responses API metadata.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub managed_input: Option<ManagedInputMetadata>,
++}
++
++#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
++pub struct ManagedInputMetadata {
++    pub execution_id: String,
++    pub custody_id: String,
++    pub delivery_id: String,
++    pub native_item_id: String,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub expected_turn_id: Option<String>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub input_kind: Option<String>,
+ }
+ 
+ /// Facts that connect an ordinary accepted input to its originating realtime frames.
+diff --git a/codex-rs/rollout/src/lib.rs b/codex-rs/rollout/src/lib.rs
+index 123f2253..8b91ed70 100644
+--- a/codex-rs/rollout/src/lib.rs
++++ b/codex-rs/rollout/src/lib.rs
+@@ -155,6 +155,7 @@ pub use policy::persisted_rollout_item;
+ pub use policy::persisted_rollout_items;
+ pub use policy::should_persist_response_item;
+ pub use policy::should_persist_response_item_for_memories;
++pub use recorder::CanonicalRolloutPosition;
+ pub use recorder::RolloutRecorder;
+ pub use recorder::RolloutRecorderParams;
+ pub use recorder::append_rollout_item_to_path;
+diff --git a/codex-rs/rollout/src/recorder.rs b/codex-rs/rollout/src/recorder.rs
+index f09aa813..7bb4a810 100644
+--- a/codex-rs/rollout/src/recorder.rs
++++ b/codex-rs/rollout/src/recorder.rs
+@@ -22,6 +22,8 @@ use codex_protocol::ThreadId;
+ use codex_protocol::capabilities::SelectedCapabilityRoot;
+ use codex_protocol::dynamic_tools::DynamicToolSpec;
+ use codex_protocol::models::BaseInstructions;
++use serde::Deserialize;
++use serde::Serialize;
+ use serde_json::Value;
+ use time::OffsetDateTime;
+ use time::format_description::FormatItem;
+@@ -88,6 +90,15 @@ pub struct RolloutRecorder {
+     pub(crate) rollout_path: PathBuf,
+ }
+ 
++/// A canonical history boundary captured by the serialized rollout writer after persistence.
++#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
++pub struct CanonicalRolloutPosition {
++    /// The next record ordinal for paginated history, or `None` for legacy history.
++    pub next_ordinal: Option<u64>,
++    /// The byte length of the original JSONL file at this boundary.
++    pub byte_offset: u64,
++}
++
+ #[derive(Clone)]
+ #[allow(clippy::large_enum_variant)]
+ pub enum RolloutRecorderParams {
+@@ -138,6 +149,9 @@ enum RolloutCmd {
+     Flush {
+         ack: oneshot::Sender<std::io::Result<()>>,
+     },
++    CanonicalPosition {
++        ack: oneshot::Sender<std::io::Result<CanonicalRolloutPosition>>,
++    },
+     Shutdown {
+         ack: oneshot::Sender<std::io::Result<()>>,
+     },
+@@ -1121,6 +1135,27 @@ impl RolloutRecorder {
+         })?
+     }
+ 
++    /// Persist preceding records and capture their canonical boundary in writer order.
++    ///
++    /// Later appends may advance the file after this returns. The returned byte offset and
++    /// ordinal describe the same completed prefix, rather than a separate filesystem observation.
++    pub async fn canonical_position(&self) -> std::io::Result<CanonicalRolloutPosition> {
++        let (tx, rx) = oneshot::channel();
++        self.tx
++            .send(RolloutCmd::CanonicalPosition { ack: tx })
++            .await
++            .map_err(|e| {
++                self.writer_task.terminal_failure().unwrap_or_else(|| {
++                    IoError::other(format!("failed to queue canonical rollout position: {e}"))
++                })
++            })?;
++        rx.await.map_err(|e| {
++            self.writer_task.terminal_failure().unwrap_or_else(|| {
++                IoError::other(format!("failed waiting for canonical rollout position: {e}"))
++            })
++        })?
 +    }
 +
-+    fn marker() -> ResponseItemEnvelope {
-+        serde_json::from_value::<ResponseItem>(
-+            json!({"type":"compaction","encrypted_content":"checkpoint"}),
+     pub async fn load_rollout_items(
+         path: &Path,
+     ) -> std::io::Result<(Vec<RolloutItem>, Option<ThreadId>, usize)> {
+@@ -1826,6 +1861,20 @@ impl RolloutWriterState {
+         Ok(())
+     }
+ 
++    async fn canonical_position(&mut self) -> std::io::Result<CanonicalRolloutPosition> {
++        // Unlike an empty flush, this also materializes a deferred SessionMeta-only rollout.
++        self.persist().await?;
++        let writer = self
++            .writer
++            .as_ref()
++            .ok_or_else(|| IoError::other("canonical rollout writer is not open"))?;
++        let byte_offset = writer.file.metadata().await?.len();
++        Ok(CanonicalRolloutPosition {
++            next_ordinal: self.ordinal_state.current()?,
++            byte_offset,
++        })
++    }
++
+     async fn shutdown(&mut self) -> std::io::Result<()> {
+         if self.is_deferred() && self.pending_items.is_empty() {
+             return Ok(());
+@@ -1983,6 +2032,9 @@ async fn rollout_writer(
+             RolloutCmd::Flush { ack } => {
+                 let _ = ack.send(state.flush().await);
+             }
++            RolloutCmd::CanonicalPosition { ack } => {
++                let _ = ack.send(state.canonical_position().await);
++            }
+             RolloutCmd::Discard { ack } => {
+                 let _ = ack.send(());
+                 break;
+diff --git a/codex-rs/state/queue_migrations/0003_managed_helper_reports.sql b/codex-rs/state/queue_migrations/0003_managed_helper_reports.sql
+new file mode 100644
+index 00000000..3b308960
+--- /dev/null
++++ b/codex-rs/state/queue_migrations/0003_managed_helper_reports.sql
+@@ -0,0 +1,16 @@
++-- Native helper reports awaiting an authorized return of their original parent.
++-- Separate from user submissions: these must never start a turn or enter a UI queue.
++CREATE TABLE managed_helper_reports (
++    delivery_id TEXT NOT NULL UNIQUE,
++    execution_id TEXT NOT NULL,
++    parent_thread TEXT NOT NULL,
++    sender_thread TEXT NOT NULL,
++    sender_custody TEXT NOT NULL,
++    sender_turn TEXT NOT NULL,
++    native_call TEXT NOT NULL,
++    payload TEXT,
++    locator TEXT,
++    PRIMARY KEY (execution_id, sender_thread, sender_turn, native_call)
++);
++CREATE INDEX managed_helper_reports_pending
++    ON managed_helper_reports (execution_id, parent_thread) WHERE payload IS NOT NULL;
+diff --git a/codex-rs/state/src/runtime/managed_helper_reports.rs b/codex-rs/state/src/runtime/managed_helper_reports.rs
+new file mode 100644
+index 00000000..e75acf57
+--- /dev/null
++++ b/codex-rs/state/src/runtime/managed_helper_reports.rs
+@@ -0,0 +1,95 @@
++//! Durable custody for a finished helper report caught by a managed family hold.
++//! No user-queue change notification, dequeue trigger or model activation is emitted.
++use super::SqliteQueueStore;
++use crate::sqlite::SqliteWriteQueryExt;
++use codex_protocol::ThreadId;
++use uuid::Uuid;
++
++impl SqliteQueueStore {
++    pub async fn retain_managed_helper_report(
++        &self,
++        execution: &str,
++        sender: ThreadId,
++        custody: &str,
++        parent: ThreadId,
++        turn: &str,
++        call: &str,
++        payload: &str,
++    ) -> anyhow::Result<()> {
++        let changed = sqlx::query(
++            "INSERT INTO managed_helper_reports
++             (delivery_id, execution_id, parent_thread, sender_thread, sender_custody, sender_turn, native_call, payload)
++             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
++             ON CONFLICT(execution_id, sender_thread, sender_turn, native_call)
++             DO UPDATE SET native_call = excluded.native_call
++             WHERE parent_thread = excluded.parent_thread AND
++                   (payload IS NULL OR payload = excluded.payload)"
 +        )
-+        .unwrap()
-+        .into()
-+    }
-+
-+    fn text(e: &ResponseItemEnvelope) -> &str {
-+        let ResponseItem::Message { content, .. } = &e.item else {
-+            panic!()
-+        };
-+        let [ContentItem::InputText { text }] = content.as_slice() else {
-+            panic!()
-+        };
-+        text
-+    }
-+
-+    #[test]
-+    fn parent_and_fork_keep_separate_lossless_originals_and_first_deliveries() {
-+        let mut originals: Vec<_> = (0..8)
-+            .map(|i| envelope("participant-mail", &mail(i).to_string(), i))
-+            .collect();
-+        let stopped = envelope(
-+            "stopped-scientific-call",
-+            r#"{"kind":"stopped_scientific_call","body":"retain","original_read":{"id":"E-9"}}"#,
-+            16,
++        .bind(Uuid::now_v7().to_string()).bind(execution).bind(parent.to_string()).bind(sender.to_string())
++        .bind(custody).bind(turn).bind(call).bind(payload)
++        .execute_with_busy_retry(self.pool.as_ref()).await?;
++        anyhow::ensure!(
++            changed.rows_affected() == 1,
++            "held native report conflicts with original submission"
 +        );
-+        originals.insert(2, stopped.clone());
-+        let mut fresh = originals.clone();
-+        project_settled_prefix(&mut fresh);
-+        assert_eq!(fresh, originals);
-+        originals.push(marker());
-+        originals.push(envelope("participant-mail", &mail(9).to_string(), 9));
-+        let mut parent = originals.clone();
-+        project_settled_prefix(&mut parent);
-+        let (header, _) = text(&parent[0]).split_once('\n').unwrap();
-+        let h: Value = serde_json::from_str(header).unwrap();
-+        assert_eq!(h["last_message_id"], mail(7)["message_id"]);
-+        assert_eq!(parent[2], stopped);
-+        assert_eq!(parent[9..], originals[9..]);
-+        let mut fork = originals.clone();
-+        fork.push(envelope("participant-mail", &mail(10).to_string(), 10));
-+        project_settled_prefix(&mut fork);
-+        assert_eq!(fork[..9], parent[..9]);
-+        for (index, orig) in originals[..9].iter().enumerate().filter(|(i, _)| *i != 2) {
-+            // Keep the original native id, role and all item metadata with the exact expanded text.
-+            let input = text(&parent[index]);
-+            let row: Value =
-+                serde_json::from_str(input.split_once('\n').map_or(input, |(_, r)| r)).unwrap();
-+            let sender = row["sender_participant_id"].as_str().unwrap();
-+            let route = &h["sender_execution_and_thread"][sender];
-+            let mut expanded = Map::new();
-+            for &key in MAIL_FIELDS {
-+                let field = match key {
-+                    "author" => Some(
-+                        json!({"participantId":sender,"executionId":route["executionId"],"nativeThreadId":route["nativeThreadId"]}),
-+                    ),
-+                    _ => row
-+                        .get(key)
-+                        .or_else(|| h["participant_communication_defaults"].get(key))
-+                        .cloned(),
-+                };
-+                if let Some(field) = field {
-+                    expanded.insert(key.into(), field);
-+                }
-+            }
-+            let mut restored = parent[index].clone();
-+            if let ResponseItem::Message { content, .. } = &mut restored.item {
-+                content[0] = ContentItem::InputText {
-+                    text: serde_json::to_string(&expanded).unwrap(),
-+                };
-+            }
-+            assert_eq!(&restored, orig);
-+        }
++        Ok(())
 +    }
 +
-+    #[test]
-+    fn ambiguous_clipped_legacy_and_out_of_schema_rows_keep_the_originals() {
-+        let m = mail(0);
-+        let plain = envelope("participant-mail", &m.to_string(), 0);
-+        let mut invalid = vec![];
-+        let mut ordinary = plain.clone();
-+        ordinary.metadata = None;
-+        invalid.push(ordinary);
-+        let mut clipped = plain.clone();
-+        if let ResponseItem::Message { content, .. } = &mut clipped.item {
-+            content[0] = ContentItem::InputText {
-+                text: mail(1).to_string(),
-+            };
-+        }
-+        invalid.push(clipped);
-+        let mut extra = m.clone();
-+        extra["sender_participant_id"] = json!("shadow");
-+        invalid.push(envelope("participant-mail", &extra.to_string(), 1));
-+        let mut wrong_role = plain.clone();
-+        if let ResponseItem::Message { role, .. } = &mut wrong_role.item {
-+            *role = "developer".into();
-+        }
-+        invalid.push(wrong_role);
-+        for boundary in invalid {
-+            let mut input = vec![
-+                plain.clone(),
-+                boundary,
-+                envelope("participant-mail", &mail(1).to_string(), 1),
-+                marker(),
-+            ];
-+            let source = input.clone();
-+            project_settled_prefix(&mut input);
-+            assert_eq!(input, source);
-+        }
-+        let mut many: Vec<_> = (0..8)
-+            .map(|i| envelope("participant-mail", &mail(i).to_string(), i))
-+            .collect();
-+        let mut duplicate = many.clone();
-+        duplicate[1] = plain;
-+        let mut changed = mail(6);
-+        changed["author"]["executionId"] = json!("distinct_execution");
-+        many[6] = envelope("participant-mail", &changed.to_string(), 6);
-+        for mut input in [duplicate, many] {
-+            input.push(marker());
-+            let source = input.clone();
-+            project_settled_prefix(&mut input);
-+            assert_eq!(input, source);
-+        }
++    pub async fn has_managed_helper_report(
++        &self,
++        execution: &str,
++        sender: ThreadId,
++        turn: &str,
++        call: &str,
++    ) -> anyhow::Result<bool> {
++        Ok(sqlx::query_scalar::<_,bool>(
++            "SELECT EXISTS(SELECT 1 FROM managed_helper_reports WHERE execution_id=? AND sender_thread=? AND sender_turn=? AND native_call=?)"
++        ).bind(execution).bind(sender.to_string()).bind(turn).bind(call).fetch_one(self.pool.as_ref()).await?)
++    }
++
++    pub async fn next_managed_helper_report(
++        &self,
++        execution: &str,
++        recipient: ThreadId,
++    ) -> anyhow::Result<Option<(String, String, Option<String>)>> {
++        Ok(sqlx::query_as(
++            "SELECT delivery_id, payload, locator FROM managed_helper_reports
++             WHERE execution_id=? AND parent_thread=? AND payload IS NOT NULL ORDER BY rowid LIMIT 1"
++        ).bind(execution).bind(recipient.to_string()).fetch_optional(self.pool.as_ref()).await?)
++    }
++
++    pub async fn locate_managed_helper_report(
++        &self,
++        delivery: &str,
++        locator: &str,
++    ) -> anyhow::Result<()> {
++        let written=sqlx::query(
++            "UPDATE managed_helper_reports SET locator=? WHERE delivery_id=? AND payload IS NOT NULL AND (locator IS NULL OR locator=?)"
++        ).bind(locator).bind(delivery).bind(locator).execute_with_busy_retry(self.pool.as_ref()).await?;
++        anyhow::ensure!(
++            written.rows_affected() == 1,
++            "native report canonical locator changed"
++        );
++        Ok(())
++    }
++
++    pub async fn finish_managed_helper_report(
++        &self,
++        delivery: &str,
++        locator: &str,
++    ) -> anyhow::Result<()> {
++        // Its complete content now lives in the parent's canonical history. Retain only the receipt.
++        let written = sqlx::query(
++            "UPDATE managed_helper_reports SET payload=NULL WHERE delivery_id=? AND locator=?",
++        )
++        .bind(delivery)
++        .bind(locator)
++        .execute_with_busy_retry(self.pool.as_ref())
++        .await?;
++        anyhow::ensure!(
++            written.rows_affected() == 1,
++            "native report original receipt missing"
++        );
++        Ok(())
 +    }
 +}
+diff --git a/codex-rs/state/src/runtime/queued_items.rs b/codex-rs/state/src/runtime/queued_items.rs
+index 9a6b3875..15a03a4e 100644
+--- a/codex-rs/state/src/runtime/queued_items.rs
++++ b/codex-rs/state/src/runtime/queued_items.rs
+@@ -212,6 +212,9 @@ impl SqliteQueueStore {
+     }
+ }
+ 
++#[path = "managed_helper_reports.rs"]
++mod managed_helper_reports;
++
+ #[cfg(test)]
+ #[path = "queued_items_tests.rs"]
+ mod tests;
+diff --git a/codex-rs/thread-store/src/live_thread.rs b/codex-rs/thread-store/src/live_thread.rs
+index 557bb52d..26ca46ab 100644
+--- a/codex-rs/thread-store/src/live_thread.rs
++++ b/codex-rs/thread-store/src/live_thread.rs
+@@ -7,6 +7,7 @@ use codex_protocol::ThreadId;
+ use codex_protocol::protocol::ThreadHistoryMode;
+ use codex_protocol::protocol::ThreadMemoryMode;
+ use codex_protocol::realtime::RealtimeItem;
++use codex_rollout::CanonicalRolloutPosition;
+ use codex_rollout::RolloutItem;
+ use codex_rollout::RolloutPersistenceTelemetry;
+ use codex_rollout::measure_and_filter_rollout_items;
+@@ -425,6 +426,14 @@ impl LiveThread {
+             .await
+     }
+ 
++    /// Captures the current canonical history boundary through this thread's live writer.
++    pub async fn canonical_position(&self) -> ThreadStoreResult<CanonicalRolloutPosition> {
++        let position = self.thread_store.canonical_position(self.thread_id).await?;
++        self.flush_pending_metadata_update_for_existing_history()
++            .await?;
++        Ok(position)
++    }
++
+     pub async fn shutdown(&self) -> ThreadStoreResult<()> {
+         let metadata_result = self
+             .flush_pending_metadata_update_for_existing_history()
+diff --git a/codex-rs/thread-store/src/local/live_writer.rs b/codex-rs/thread-store/src/local/live_writer.rs
+index ce3fe518..6be4ce61 100644
+--- a/codex-rs/thread-store/src/local/live_writer.rs
++++ b/codex-rs/thread-store/src/local/live_writer.rs
+@@ -5,6 +5,7 @@ use codex_protocol::ThreadId;
+ use codex_protocol::protocol::SessionMeta;
+ use codex_protocol::protocol::ThreadHistoryMode;
+ use codex_protocol::protocol::ThreadMemoryMode;
++use codex_rollout::CanonicalRolloutPosition;
+ use codex_rollout::RolloutConfig;
+ use codex_rollout::RolloutItem;
+ use codex_rollout::RolloutRecorder;
+@@ -325,6 +326,30 @@ pub(super) async fn flush_thread(
+     write_and_project(store, thread_id, RolloutWriteOp::Flush).await
+ }
+ 
++pub(super) async fn canonical_position(
++    store: &LocalThreadStore,
++    thread_id: ThreadId,
++) -> ThreadStoreResult<CanonicalRolloutPosition> {
++    let _live_writer_guard = store.live_writer_locks.lock(thread_id).await;
++    let (recorder, rollout_id, history_mode) = live_writer_parts(store, thread_id).await?;
++    let position = recorder
++        .canonical_position()
++        .await
++        .map_err(thread_store_io_error)?;
++    if matches!(history_mode, ThreadHistoryMode::Paginated)
++        && let Err(err) = super::thread_history_materialization::materialize_to_sqlite(
++            store,
++            rollout_id,
++            recorder.rollout_path(),
++        )
++        .await
++    {
++        warn!("failed to project canonical rollout position for {thread_id}: {err}");
++    }
++    sync_materialized_rollout_path(store, thread_id, recorder.rollout_path()).await?;
++    Ok(position)
++}
++
+ pub(super) async fn shutdown_thread(
+     store: &LocalThreadStore,
+     thread_id: ThreadId,
+diff --git a/codex-rs/thread-store/src/local/mod.rs b/codex-rs/thread-store/src/local/mod.rs
+index 4a93cc4c..eab15e26 100644
+--- a/codex-rs/thread-store/src/local/mod.rs
++++ b/codex-rs/thread-store/src/local/mod.rs
+@@ -52,6 +52,7 @@ use codex_protocol::ThreadId;
+ use codex_protocol::protocol::SessionMeta;
+ use codex_protocol::protocol::ThreadHistoryMode;
+ use codex_protocol::realtime::RealtimeItem;
++use codex_rollout::CanonicalRolloutPosition;
+ use codex_rollout::ResponseItemEnvelope;
+ use codex_rollout::RolloutItem;
+ use codex_rollout::RolloutRecorder;
+@@ -686,6 +687,13 @@ impl ThreadStore for LocalThreadStore {
+         Box::pin(async move { live_writer::flush_thread(self, thread_id).await })
+     }
+ 
++    fn canonical_position(
++        &self,
++        thread_id: ThreadId,
++    ) -> ThreadStoreFuture<'_, CanonicalRolloutPosition> {
++        Box::pin(async move { live_writer::canonical_position(self, thread_id).await })
++    }
++
+     fn shutdown_thread(&self, thread_id: ThreadId) -> ThreadStoreFuture<'_, ()> {
+         Box::pin(async move { live_writer::shutdown_thread(self, thread_id).await })
+     }
+diff --git a/codex-rs/thread-store/src/store.rs b/codex-rs/thread-store/src/store.rs
+index a465f929..58f2f005 100644
+--- a/codex-rs/thread-store/src/store.rs
++++ b/codex-rs/thread-store/src/store.rs
+@@ -2,6 +2,7 @@ use codex_protocol::ThreadId;
+ use codex_protocol::protocol::SessionMeta;
+ use codex_protocol::protocol::ThreadHistoryMode;
+ use codex_protocol::realtime::RealtimeItem;
++use codex_rollout::CanonicalRolloutPosition;
+ use codex_rollout::ResponseItemEnvelope;
+ use codex_rollout::RolloutItem;
+ use futures::future::BoxFuture;
+@@ -318,6 +319,18 @@ pub trait ThreadStore: Any + Send + Sync {
+     /// Flushes all queued items and returns once they are durable/readable.
+     fn flush_thread(&self, thread_id: ThreadId) -> ThreadStoreFuture<'_, ()>;
+ 
++    /// Persists preceding writes and returns a boundary captured by the canonical writer.
++    fn canonical_position(
++        &self,
++        _thread_id: ThreadId,
++    ) -> ThreadStoreFuture<'_, CanonicalRolloutPosition> {
++        Box::pin(async {
++            Err(ThreadStoreError::Unsupported {
++                operation: "canonical_position",
++            })
++        })
++    }
++
+     /// Flushes pending items and closes the live thread writer.
+     /// Stores with opt-in disposable preparations may discard an unactivated preparation.
+     fn shutdown_thread(&self, thread_id: ThreadId) -> ThreadStoreFuture<'_, ()>;
