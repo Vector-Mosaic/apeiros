@@ -9,6 +9,8 @@ export type ParticipantModelPolicy = Readonly<Pick<MissionHostConfig,
   projectId?: string
   role?: ParticipantRole
   role1Collaboration?: Role1CollaborationPolicy
+  /** True when a formal review participant (candidate_a1_reviewer, admitter, or A1 complete-target admission_reviewer) is gated for paired cross-model review. */
+  formalReviewPeerGated?: boolean
 }>
 
 /** Role1-only paired peer collaboration instructions; returns null in solo mode or for non-Role1 roles. */
@@ -28,6 +30,34 @@ export function participantRole1CollaborationText(policy: ParticipantModelPolicy
     }),
     'Strategic writes (record_strategy, establishing/revising investigations, launching/revising non-formal-review research assignments, pausing/closing/withdrawing research lines or investigations, and succession) are LOCKED by the Host until a Split -> Merge peer deliberation closes via rh_mission_peer_discuss (or rh_mission_organization with operation="peer_discuss" on a resumed incumbent Role1 thread whose original tool list predates paired mode).',
     'Required Split -> Merge -> Commit flow: call begin with your question and independent draft (withheld from the peer until the first exchange; if a 1A parallel peer auto-split is already running or ready on a major Mission event—visible in orient under role1_paired_collaboration—begin attaches to it directly without a duplicate blind peer pass), complete exchange rounds until the peer emits PEER_VERDICT: CONCUR (or reaches max_rounds with recorded verbatim peer dissent and non-empty unresolved_disagreements), then call close to unlock strategic writes for this commit window (writes automatically re-lock on the next turn after commit). Read-only tools, rote Context/Candidate/Evidence recording, maintenance grants, and formal review administration (admission_reviewer, admitter, candidate_a1_reviewer) remain unlocked. The peer has strictly read-only Store access and no write authority. Role1 remains the sole writer and decision owner; peer agreement is never mathematical proof.',
+  ].join('\n')
+}
+
+/** Paired cross-model peer verification instructions for gated A1 & pivotal formal reviews; returns null in solo mode, for non-formal roles, or for routine intermediate admission_reviewer assignments. */
+export function participantFormalReviewCollaborationText(policy: ParticipantModelPolicy): string | null {
+  if (policy.role1Collaboration?.mode !== 'paired') return null
+  const role = policy.role
+  const eligible =
+    role === 'candidate_a1_reviewer' || role === 'admitter'
+      ? policy.formalReviewPeerGated !== false
+      : role === 'admission_reviewer' && policy.formalReviewPeerGated === true
+  if (!eligible) return null
+  const collab = policy.role1Collaboration
+  return [
+    'Cross-model formal review peer deliberation is ENABLED for this A1/pivotal formal review:',
+    JSON.stringify({
+      mode: collab.mode,
+      scope: 'formal_review',
+      role,
+      peer_provider: collab.peer_provider,
+      peer_runtime: collab.peer_runtime,
+      peer_model: collab.peer_model,
+      peer_reasoning_effort: collab.peer_reasoning_effort,
+      max_rounds: collab.max_rounds,
+      on_peer_unavailable: 'fail_closed_pause',
+    }),
+    'Formal submission (mode="submit") is LOCKED by the Host until an independent-first Split -> Merge peer deliberation closes via rh_mission_peer_discuss (or rh_mission_organization with operation="peer_discuss" on a resumed thread whose original tool list predates paired mode). Read-only formal retrieval (mode="usage", mode="retrieve", rh_mission_formal_grant) and shared research reads remain unlocked.',
+    'Required Split -> Merge -> Submit flow: independently retrieve and verify the frozen packet and supporting sources first, then call begin with your verification question, exact store_refs, and your own independent draft review/decision (withheld from the isolated read-only Gemini peer until the first exchange). Complete exchange rounds until the peer emits PEER_VERDICT: CONCUR (or reaches max_rounds with recorded verbatim peer dissent and non-empty unresolved_disagreements), then call close to unlock formal submission. If the deliberation closes with unresolved dissent, directly address or explicitly preserve every concrete mathematical objection in your formal submission. The peer runs in an isolated ephemeral read-only session with no Role1 history and cannot unilaterally veto or submit; you retain sole formal adjudication authority, and peer agreement is never mathematical proof.',
   ].join('\n')
 }
 
@@ -75,6 +105,7 @@ export function effectiveParticipantModelRequest(
     }
   }
   const role1Collaboration = participantRole1CollaborationText(policy)
+  const formalReviewCollaboration = participantFormalReviewCollaborationText(policy)
   const clarification = [
     POLICY_HEADING,
     JSON.stringify({ provider: policy.expectedModelProvider, model: policy.expectedModel,
@@ -83,6 +114,7 @@ export function effectiveParticipantModelRequest(
     ...retainedReaderCorrection(original, projectId),
     participantRuntimeHelperAuthorityText(original.allowInternalHelpers !== false, policy.projectId),
     ...(role1Collaboration ? [role1Collaboration] : []),
+    ...(formalReviewCollaboration ? [formalReviewCollaboration] : []),
     ...(assignmentInstructions ? [participantRuntimeAssignmentText(assignmentInstructions, policy.projectId)] : []),
     'This current policy was checked against the current Mission revision and this Host release before runtime admission. It governs this continuation; earlier statements that the model is unchanged describe the earlier opening and do not override this current selection.',
     POLICY_CUSTODY,

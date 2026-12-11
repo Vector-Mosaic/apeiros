@@ -21,12 +21,20 @@ import type { MissionExecutionObserver } from './execution-observer.js'
 import type { JsonObject, ParticipantBinding, ParticipantMissionOwnerBridge } from './mission-bridge.js'
 import { MissionBridgeError } from './mission-bridge.js'
 import {
+  FORMAL_REVIEW_PEER_DISCUSS_ORGANIZATION_GUIDE,
+  FORMAL_REVIEW_PEER_DISCUSS_TOOL_SPEC,
   PEER_DISCUSS_ORGANIZATION_GUIDE,
   PEER_DISCUSS_ORGANIZATION_OPERATION,
   PEER_DISCUSS_TOOL_NAME,
   PEER_DISCUSS_TOOL_SPEC,
   PEER_FORMAL_REVIEW_ROLES,
+  formalReviewScopeKey,
+  isFormalReviewPeerEligible,
+  isFormalReviewPeerGated,
   isRole1StrategicWriteLocked,
+  type FormalReviewPeerMetadata,
+  type FormalReviewPeerRole,
+  type FormalReviewSubmissionDecision,
   type PeerAutoSplitTriggerKind,
   type Role1PeerDeliberationOwner,
 } from './participant-peer-discuss.js'
@@ -777,21 +785,169 @@ export class ParticipantMissionHost {
     return null
   }
 
-  private modelPolicyFor(role: ParticipantRole): ParticipantModelPolicy {
-    if (role === 'role1' && this.currentRole1Collaboration.mode === 'paired') {
-      return { ...this.config, role, role1Collaboration: this.currentRole1Collaboration }
+  private extractFormalScopeFields(doc: unknown): {
+    targetIdentity: string | null
+    targetHandle: string | null
+    contextHandle: string | null
+  } {
+    let targetIdentity: string | null = null
+    let targetHandle: string | null = null
+    let contextHandle: string | null = null
+    if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+      return { targetIdentity, targetHandle, contextHandle }
+    }
+    const rawScope = (doc as JsonObject).formal_scope
+    if (!rawScope || typeof rawScope !== 'object' || Array.isArray(rawScope)) {
+      return { targetIdentity, targetHandle, contextHandle }
+    }
+    const scope = rawScope as JsonObject
+    if (scope.target && typeof scope.target === 'object' && !Array.isArray(scope.target)) {
+      const target = scope.target as JsonObject
+      if (typeof target.identity === 'string' && target.identity.trim().length > 0) {
+        targetIdentity = target.identity
+        if (typeof target.kind === 'string' && Number.isSafeInteger(target.revision)) {
+          targetHandle = `${target.kind}:${target.identity}@${String(target.revision)}`
+        }
+      }
+    }
+    if (scope.context && typeof scope.context === 'object' && !Array.isArray(scope.context)) {
+      const ctx = scope.context as JsonObject
+      if (typeof ctx.id === 'string' && ctx.id.trim().length > 0 && Number.isSafeInteger(ctx.revision)) {
+        contextHandle = `${ctx.id}@${String(ctx.revision)}`
+      }
+    }
+    return { targetIdentity, targetHandle, contextHandle }
+  }
+
+  private resolveFormalReviewMetadataSync(execution: ParticipantExecutionRecord): FormalReviewPeerMetadata | null {
+    if (!PEER_FORMAL_REVIEW_ROLES.has(execution.role)) return null
+    let targetIdentity: string | null = null
+    let targetHandle: string | null = null
+    let contextHandle: string | null = null
+
+    if (execution.assignmentId !== null) {
+      const orgDoc = this.organization.get(`assignment:${execution.assignmentId}`)?.document
+      const extracted = this.extractFormalScopeFields(orgDoc)
+      targetIdentity ??= extracted.targetIdentity
+      targetHandle ??= extracted.targetHandle
+      contextHandle ??= extracted.contextHandle
+    }
+
+    if (execution.formalGrant && typeof execution.formalGrant === 'object' && !Array.isArray(execution.formalGrant)) {
+      const grant = execution.formalGrant
+      const caseRef = grant.case_ref
+      if (caseRef && typeof caseRef === 'object' && !Array.isArray(caseRef)) {
+        const evidenceId = (caseRef as JsonObject).evidence_id
+        const rev = (caseRef as JsonObject).revision
+        if (typeof evidenceId === 'string' && evidenceId.trim().length > 0) {
+          targetIdentity ??= evidenceId
+          if (Number.isSafeInteger(rev)) targetHandle ??= `evidence:${evidenceId}@${String(rev)}`
+        }
+      }
+      const candRef = grant.candidate_ref
+      if (candRef && typeof candRef === 'object' && !Array.isArray(candRef)) {
+        const candidateId = (candRef as JsonObject).candidate_id
+        const rev = (candRef as JsonObject).revision
+        if (typeof candidateId === 'string' && candidateId.trim().length > 0) {
+          targetIdentity ??= candidateId
+          if (Number.isSafeInteger(rev)) targetHandle ??= `candidate:${candidateId}@${String(rev)}`
+        }
+      }
+    }
+
+    if ((targetIdentity === null || targetHandle === null || contextHandle === null) && typeof execution.request.initialContextText === 'string') {
+      try {
+        const opening = JSON.parse(execution.request.initialContextText) as unknown
+        if (opening && typeof opening === 'object' && !Array.isArray(opening)) {
+          const openingObj = opening as JsonObject
+          const extracted = this.extractFormalScopeFields(openingObj.assignment)
+          targetIdentity ??= extracted.targetIdentity
+          targetHandle ??= extracted.targetHandle
+          contextHandle ??= extracted.contextHandle
+          if (typeof openingObj.target_retrieval_handle === 'string' && openingObj.target_retrieval_handle.trim().length > 0) {
+            const handle = openingObj.target_retrieval_handle.trim()
+            targetHandle ??= handle
+            if (targetIdentity === null) {
+              const withoutRev = handle.replace(/@\d+$/, '')
+              if (withoutRev.startsWith('evidence:evidence:')) {
+                targetIdentity = withoutRev.slice('evidence:'.length)
+              } else if (withoutRev.startsWith('candidate:')) {
+                targetIdentity = withoutRev.slice('candidate:'.length)
+              } else {
+                targetIdentity = withoutRev
+              }
+            }
+          }
+        }
+      } catch {
+        // Non-JSON synthetic opening text simply falls through.
+      }
+    }
+
+    return {
+      role: execution.role as FormalReviewPeerRole,
+      executionId: execution.executionId,
+      assignmentId: execution.assignmentId,
+      targetHandle,
+      targetIdentity,
+      contextHandle,
+    }
+  }
+
+  private async resolveFormalReviewMetadata(
+    execution: ParticipantExecutionRecord,
+    binding: ParticipantBinding,
+    signal: AbortSignal,
+  ): Promise<FormalReviewPeerMetadata | null> {
+    const meta = this.resolveFormalReviewMetadataSync(execution)
+    if (!meta) return null
+    if (meta.targetIdentity !== null || execution.assignmentId === null) return meta
+    try {
+      const response = await this.bridge.readOrganization({ mode: 'read', kind: 'assignment', id: execution.assignmentId }, binding, signal)
+      const records = Array.isArray(response.records) ? response.records : []
+      const row = records.find((item) => item && typeof item === 'object' && (item as JsonObject).record_id === execution.assignmentId) as JsonObject | undefined
+      const extracted = this.extractFormalScopeFields(row?.document)
+      return {
+        ...meta,
+        targetIdentity: meta.targetIdentity ?? extracted.targetIdentity,
+        targetHandle: meta.targetHandle ?? extracted.targetHandle,
+        contextHandle: meta.contextHandle ?? extracted.contextHandle,
+      }
+    } catch {
+      return meta
+    }
+  }
+
+  private isFormalReviewExecutionPeerGated(execution: ParticipantExecutionRecord): boolean {
+    const meta = this.resolveFormalReviewMetadataSync(execution)
+    return meta !== null && isFormalReviewPeerGated(meta.role, meta.targetIdentity, this.currentRole1Collaboration)
+  }
+
+  private modelPolicyFor(role: ParticipantRole, formalTargetIdentity?: string | null): ParticipantModelPolicy {
+    if (this.currentRole1Collaboration.mode === 'paired') {
+      if (role === 'role1') {
+        return { ...this.config, role, role1Collaboration: this.currentRole1Collaboration }
+      }
+      if (isFormalReviewPeerGated(role, formalTargetIdentity, this.currentRole1Collaboration)) {
+        return {
+          ...this.config,
+          role,
+          role1Collaboration: this.currentRole1Collaboration,
+          formalReviewPeerGated: true,
+        }
+      }
     }
     return this.config
   }
 
-  private async organizationUsage(input: JsonObject, binding: ParticipantBinding, signal: AbortSignal, guide: JsonObject | null, mayCommission: boolean, allowPeerDiscuss = false): Promise<JsonObject> {
+  private async organizationUsage(input: JsonObject, binding: ParticipantBinding, signal: AbortSignal, guide: JsonObject | null, mayCommission: boolean, peerDiscussGuide: JsonObject | null = null): Promise<JsonObject> {
     const target = input.for_operation
     const full = Object.keys(input).length === 0
     const targeted = Object.keys(input).length === 1 && typeof target === 'string'
     const original = target === 'original_operation'
     const selected = guide !== null && target === guide.operation
     const commission = mayCommission && target === commissionReviewOperation
-    const peerDiscuss = allowPeerDiscuss && target === PEER_DISCUSS_ORGANIZATION_OPERATION
+    const peerDiscuss = peerDiscussGuide !== null && target === PEER_DISCUSS_ORGANIZATION_OPERATION
     if (targeted && !original && !selected && !commission && !peerDiscuss) {
       return this.bridge.readOrganization({ mode: 'usage', for_operation: target }, binding, signal)
     }
@@ -807,10 +963,10 @@ export class ParticipantMissionHost {
       meaning: 'Recover the original scientific, organization or Host tool outcome without reissuing it. This is not the calculation readOperation action, which addresses an exact native command operation.' }
     if (original) return originalGuide
     if (commission) return commissionReviewGuide
-    if (peerDiscuss) return PEER_DISCUSS_ORGANIZATION_GUIDE
+    if (peerDiscuss) return peerDiscussGuide!
     const guides: JsonObject = { ...index, original_operation_read: originalGuide }
     if (mayCommission) guides[commissionReviewOperation] = commissionReviewGuide
-    if (allowPeerDiscuss) guides[PEER_DISCUSS_ORGANIZATION_OPERATION] = PEER_DISCUSS_ORGANIZATION_GUIDE
+    if (peerDiscussGuide !== null) guides[PEER_DISCUSS_ORGANIZATION_OPERATION] = peerDiscussGuide
     if (guide) {
       if (selected) return guide
       guides[guide.operation === 'open_intermediate_admission_case' ? 'intermediate_admission_case' : 'intermediate_review_submission'] = guide
@@ -1269,6 +1425,8 @@ export class ParticipantMissionHost {
     const executive = role === 'role1' || role === 'executive'
     const specialist = ['candidate_a1_reviewer', 'admission_reviewer', 'admitter'].includes(role)
     const formalScope = specialist && target.formal_scope != null ? object(target.formal_scope, 'formal assignment scope') : null
+    const formalTargetIdentity = this.extractFormalScopeFields(target).targetIdentity
+    const formalPeerGated = isFormalReviewPeerGated(role, formalTargetIdentity, this.currentRole1Collaboration)
     const opening = executive
       ? planOpeningDelivery(snapshot.executive_orientation as unknown as JsonObject, continuity, workspaceRoot)
       : { initialContextText: JSON.stringify({ participant_continuity: continuity, assignment: target,
@@ -1290,7 +1448,11 @@ export class ParticipantMissionHost {
       { type: 'function', name: 'rh_mission_inspect', description: 'Inspect authorized responsibilities, participants, expressed activity and exact retained content. Begin with mode=usage. Projections and messages are evidence with stated coverage; absence is not a conclusion about hidden reasoning or unseen work.', inputSchema: { type: 'object', additionalProperties: true } },
       { type: 'function', name: 'rh_mission_message', description: 'Communicate with an exact participant or a continuing responsibility. Use pack_files and unpack_files to share exact research files. Begin with operation=usage; mode also works. For a personal send, display delivery_receipt (state and any alternative.target). A message ID alone confirms storage. Only the sender chooses a new addressee. Delivery does not establish comprehension or resolution.', inputSchema: { type: 'object', additionalProperties: true } },
       ...(this.toolOwners?.formalTools(role) ?? []),
-      ...(role === 'role1' && this.currentRole1Collaboration.mode === 'paired' ? [PEER_DISCUSS_TOOL_SPEC] : []),
+      ...(role === 'role1' && this.currentRole1Collaboration.mode === 'paired'
+        ? [PEER_DISCUSS_TOOL_SPEC]
+        : formalPeerGated
+          ? [FORMAL_REVIEW_PEER_DISCUSS_TOOL_SPEC]
+          : []),
     ]
     if (closeout) tools = tools.filter(tool => ['rh_mission', 'rh_mission_page', 'rh_mission_research_read', 'rh_mission_research_read_page'].includes(tool.name)).concat({
       ...ORGANIZATION_TOOL, description: 'Read one exact original operation outcome after an uncertain reply. End-stage assignment has no organization-writing authority.',
@@ -1322,7 +1484,7 @@ export class ParticipantMissionHost {
           : opening.initialContextText,
         ...(mode === 'turn' ? { initialInput: { deliveryId: `initial-${executionId}`, text: instruction } } : {}),
         dynamicTools: tools, environments: [{ environmentId: 'local', cwd: workspaceRoot }], selectedCapabilities: contract.selectedCapabilities,
-      }, this.modelPolicyFor(role), instruction),
+      }, this.modelPolicyFor(role, formalTargetIdentity), instruction),
     }
   }
 
@@ -1571,7 +1733,7 @@ export class ParticipantMissionHost {
     this.updateRole1CollaborationFromSnapshot(snapshot)
     const reference = object(mission.reference, 'current runtime policy reference')
     const assignmentInstructions = this.currentAssignmentInstructions(execution)
-    const modelPolicy = this.modelPolicyFor(execution.role)
+    const modelPolicy = this.modelPolicyFor(execution.role, this.resolveFormalReviewMetadataSync(execution)?.targetIdentity ?? null)
     // Derive current role and assignment instructions even when the native
     // request was already retained in this process. Explicit held input reaches
     // context deltas that can omit an ordinary developer-configuration change.
@@ -1796,7 +1958,7 @@ export class ParticipantMissionHost {
     const assignment = boundAssignment ?? this.currentAssignmentInstructions(execution)
     if (boundAssignment === undefined) this.boundAssignmentInstructions.set(execution.executionId, assignment)
     const current = effectiveParticipantInstructions(execution.request, execution.role, this.config.repoRoot, this.config.projectId)
-    return effectiveParticipantModelRequest({ ...current, allowInternalHelpers: true }, this.modelPolicyFor(execution.role), assignment)
+    return effectiveParticipantModelRequest({ ...current, allowInternalHelpers: true }, this.modelPolicyFor(execution.role, this.resolveFormalReviewMetadataSync(execution)?.targetIdentity ?? null), assignment)
   }
 
   private resumeExistingExecution(execution: ParticipantExecutionRecord, boundary: ParticipantNativeExecution): Promise<void> {
@@ -2093,6 +2255,8 @@ export class ParticipantMissionHost {
     let output: JsonObject
     let authorizedRunId: string | null = null
     let gateTargetAssignmentRole: string | null = null
+    let authorizedFormalRunId: string | null = null
+    let formalSubmitMeta: FormalReviewPeerMetadata | null = null
     let launchDirective: DynamicToolCallResult['nativeCalculationLaunch']
     let admittedRequestDigest: string | null = null
     // Creation and revision use the same named-Evidence operation. The private
@@ -2203,15 +2367,22 @@ export class ParticipantMissionHost {
           calculationReadReturned = true
         } finally { this.activeToolCalls.delete(originalId) }
       } else if (call.tool === PEER_DISCUSS_TOOL_NAME) {
-        output = await this.executeRole1PeerDiscuss(execution, binding, call, call.arguments, helper, context.signal)
+        output = await this.executePeerDiscuss(execution, binding, call, call.arguments, helper, context.signal)
       } else if (call.tool === 'rh_mission_organization') {
         const request = object(call.arguments, 'organization request')
         const operation = text(request.operation, 'organization operation')
         const input = object(request.input, 'organization operation input')
         if (operation === 'usage') {
-          output = await this.organizationUsage(input, binding, context.signal, helper ? null : this.retainedAdmissionGuide(execution), !helper && execution.role === 'role1', !helper && execution.role === 'role1' && this.currentRole1Collaboration.mode === 'paired')
+          const peerGuide = !helper && this.currentRole1Collaboration.mode === 'paired'
+            ? (execution.role === 'role1'
+                ? PEER_DISCUSS_ORGANIZATION_GUIDE
+                : this.isFormalReviewExecutionPeerGated(execution)
+                  ? FORMAL_REVIEW_PEER_DISCUSS_ORGANIZATION_GUIDE
+                  : null)
+            : null
+          output = await this.organizationUsage(input, binding, context.signal, helper ? null : this.retainedAdmissionGuide(execution), !helper && execution.role === 'role1', peerGuide)
         } else if (operation === PEER_DISCUSS_ORGANIZATION_OPERATION) {
-          output = await this.executeRole1PeerDiscuss(execution, binding, call, input, helper, context.signal)
+          output = await this.executePeerDiscuss(execution, binding, call, input, helper, context.signal)
         } else if (operation === 'read' || operation === 'list') {
           output = await this.bridge.readOrganization({ ...input, mode: operation }, binding, context.signal)
         } else if (operation === commissionReviewOperation) {
@@ -2231,13 +2402,29 @@ export class ParticipantMissionHost {
           const eligibleInput = open
             ? input.intermediate != null || (this.config.projectId === BSD_PROJECT_ID && input.case_ref != null && typeof input.second_judgment_reason === 'string')
             : input.mode === 'submit' && typeof input.second_judgment_reason === 'string'
-          output = eligibleInput && this.retainedAdmissionGuide(execution)?.operation === operation
-            ? await this.requireControl().admit(() => {
-              ownerDispatchStarted = true
-              return this.requireTools().formal(open ? 'rh_mission_admission_open' : 'rh_mission_admission', input, binding, context.signal, originalId)
-            })
-            : { status: 'error', error: { code: 'mission_operation_not_allowed',
+          if (eligibleInput && this.retainedAdmissionGuide(execution)?.operation === operation) {
+            if (!open) {
+              const formalGate = await this.checkFormalReviewPeerGate(execution, binding, call, originalId, 'rh_mission_organization', operation, helper, context.signal)
+              formalSubmitMeta = formalGate.formalMeta
+              if (formalGate.rejection) {
+                output = formalGate.rejection
+              } else {
+                authorizedFormalRunId = formalGate.authorizedRunId
+                output = await this.requireControl().admit(() => {
+                  ownerDispatchStarted = true
+                  return this.requireTools().formal('rh_mission_admission', input, binding, context.signal, originalId)
+                })
+              }
+            } else {
+              output = await this.requireControl().admit(() => {
+                ownerDispatchStarted = true
+                return this.requireTools().formal('rh_mission_admission_open', input, binding, context.signal, originalId)
+              })
+            }
+          } else {
+            output = { status: 'error', error: { code: 'mission_operation_not_allowed',
               message: 'Use the formal tool delivered to your role. A retained participant whose schema lacks the needed intermediate fields can use the corresponding operation in its organization usage index.' } }
+          }
         } else if (operation === 'original_operation') {
           const requestedId = text(input.operation_id, 'original operation identity')
           let own: Awaited<ReturnType<ParticipantOperationCustody['read']>> | null = null
@@ -2351,10 +2538,27 @@ export class ParticipantMissionHost {
           }
         }
       } else {
-        output = await this.requireControl().admit(() => {
-          ownerDispatchStarted = true
-          return this.requireTools().formal(call.tool, call.arguments, binding, context.signal, originalId, call.threadId)
-        })
+        const isFormalSubmit =
+          (call.tool === 'rh_mission_a1_review' && String(argumentsObject.mode) === 'submit' && execution.role === 'candidate_a1_reviewer') ||
+          (call.tool === 'rh_mission_admission' && String(argumentsObject.mode) === 'submit' && ['admission_reviewer', 'admitter'].includes(execution.role))
+        if (isFormalSubmit) {
+          const formalGate = await this.checkFormalReviewPeerGate(execution, binding, call, originalId, call.tool as 'rh_mission_a1_review' | 'rh_mission_admission', 'submit', helper, context.signal)
+          formalSubmitMeta = formalGate.formalMeta
+          if (formalGate.rejection) {
+            output = formalGate.rejection
+          } else {
+            authorizedFormalRunId = formalGate.authorizedRunId
+            output = await this.requireControl().admit(() => {
+              ownerDispatchStarted = true
+              return this.requireTools().formal(call.tool, call.arguments, binding, context.signal, originalId, call.threadId)
+            })
+          }
+        } else {
+          output = await this.requireControl().admit(() => {
+            ownerDispatchStarted = true
+            return this.requireTools().formal(call.tool, call.arguments, binding, context.signal, originalId, call.threadId)
+          })
+        }
       }
       if (call.tool === 'rh_mission_calculation' && admittedRequestDigest !== null) output = { ...output,
         custody_reference: { reference: `participant-operation:${executionId}#${originalId}`, identity: `sha256:${admittedRequestDigest}` } }
@@ -2381,6 +2585,28 @@ export class ParticipantMissionHost {
             ...(gateTargetAssignmentRole ? { targetAssignmentRole: gateTargetAssignmentRole } : {}),
           })
         }
+      }
+      if (
+        success &&
+        !helper &&
+        formalSubmitMeta !== null &&
+        this.toolOwners?.peerDiscuss &&
+        isFormalReviewPeerEligible(formalSubmitMeta.role, formalSubmitMeta.targetIdentity)
+      ) {
+        const opName = call.tool === 'rh_mission_organization' ? String(argumentsObject.operation ?? 'submit_intermediate_review') : 'submit'
+        await this.toolOwners.peerDiscuss.recordConsequentialWrite({
+          executionId,
+          holderGeneration: formalReviewScopeKey(executionId),
+          turnId: call.turnId,
+          tool: call.tool,
+          operation: opName,
+          operationId: originalId,
+          policy: this.currentRole1Collaboration,
+          peerKind: 'formal_review',
+          formalReviewRole: formalSubmitMeta.role,
+          formalTargetIdentity: formalSubmitMeta.targetIdentity,
+          ...(authorizedFormalRunId ? { authorizedRunId: authorizedFormalRunId } : {}),
+        })
       }
       if (a1ArchiveIntent(call.tool, argumentsObject, execution.formalGrant)) { void this.a1Archive.refresh(); this.wake() }
       if (call.tool === 'rh_mission') this.notifications?.observeSemanticResult(output)
@@ -2853,6 +3079,7 @@ export class ParticipantMissionHost {
     const terminal = operationalNativeReadback(actual)
     if (execution.phase !== 'completed') {
       await this.updateExecution(execution.executionId, { phase: 'completed', lastNativeState: terminal })
+      await this.closeFormalReviewPeerSession(execution.executionId)
       await this.reportExecution(execution, 'stopped')
     } else if (!execution.lastNativeState || !isDeepStrictEqual(withoutNativeReadTime(execution.lastNativeState), withoutNativeReadTime(terminal))) {
       // A held terminal family may have physically parked since the first observation.
@@ -2866,6 +3093,7 @@ export class ParticipantMissionHost {
 
   private async closeNativeExecution(executionId: string, boundary: ParticipantNativeExecution): Promise<void> {
     this.operatorParkReceipts.delete(executionId)
+    await this.closeFormalReviewPeerSession(executionId)
     const execution = this.lookupExecution(executionId)
     if (!execution) throw new Error('Native close has no retained execution')
     if (execution.nativeThreadId === null) { await boundary.stop(); return }
@@ -3031,6 +3259,7 @@ export class ParticipantMissionHost {
       const needsSuspending=(current:ParticipantExecutionRecord)=>current.phase!=='completed'
       if (needsSuspending(execution)) await this.updateExecution(execution.executionId,{phase:'suspending'},needsSuspending)
       site = 'hold_native'
+      await this.closeFormalReviewPeerSession(execution.executionId)
       await boundary.holdManagedParticipant(threadId)
       site = 'reconcile_input'
       await this.requireTools().reconcileInput(execution.executionId)
@@ -3382,7 +3611,124 @@ export class ParticipantMissionHost {
     })
   }
 
-  private async executeRole1PeerDiscuss(
+  private async closeFormalReviewPeerSession(executionId: string): Promise<void> {
+    const execution = this.lookupExecution(executionId)
+    if (!execution || !PEER_FORMAL_REVIEW_ROLES.has(execution.role)) return
+    await this.toolOwners?.peerDiscuss?.closeFormalReviewSession?.(executionId).catch(() => undefined)
+  }
+
+  private async checkFormalReviewPeerGate(
+    execution: ParticipantExecutionRecord,
+    binding: ParticipantBinding,
+    call: DynamicToolCall,
+    originalId: string,
+    tool: 'rh_mission_a1_review' | 'rh_mission_admission' | 'rh_mission_organization',
+    operation: string,
+    helper: boolean,
+    signal: AbortSignal,
+  ): Promise<{ rejection: JsonObject | null; authorizedRunId: string | null; formalMeta: FormalReviewPeerMetadata | null }> {
+    if (helper || !PEER_FORMAL_REVIEW_ROLES.has(execution.role)) {
+      return { rejection: null, authorizedRunId: null, formalMeta: null }
+    }
+    const formalMeta = await this.resolveFormalReviewMetadata(execution, binding, signal)
+    if (this.currentRole1Collaboration.mode !== 'paired') {
+      return { rejection: null, authorizedRunId: null, formalMeta }
+    }
+    if (!formalMeta || !isFormalReviewPeerGated(formalMeta.role, formalMeta.targetIdentity, this.currentRole1Collaboration)) {
+      return { rejection: null, authorizedRunId: null, formalMeta }
+    }
+    const snapshot = requireMissionHostSnapshot(await this.bridge.hostSnapshot(), this.config)
+    this.updateRole1CollaborationFromSnapshot(snapshot)
+    if (!isFormalReviewPeerGated(formalMeta.role, formalMeta.targetIdentity, this.currentRole1Collaboration)) {
+      return { rejection: null, authorizedRunId: null, formalMeta }
+    }
+    const peerOwner = this.toolOwners?.peerDiscuss
+    const decision: FormalReviewSubmissionDecision = peerOwner
+      ? peerOwner.authorizeFormalReviewSubmission({
+          executionId: execution.executionId,
+          role: formalMeta.role,
+          formalTargetIdentity: formalMeta.targetIdentity,
+          turnId: call.turnId,
+          policy: this.currentRole1Collaboration,
+        })
+      : {
+          allowed: false,
+          code: 'peer_deliberation_required',
+          openRun: null,
+          peerUnavailableErrorCode: 'peer_owner_unconfigured',
+        }
+    if (decision.allowed) {
+      return {
+        rejection: null,
+        authorizedRunId: decision.reason === 'closed_deliberation' ? (decision.runId ?? null) : null,
+        formalMeta,
+      }
+    }
+    const openRun = decision.openRun
+    const nextActionInput = openRun
+      ? (openRun.can_close === true
+          ? {
+              operation: 'close',
+              run_id: openRun.run_id,
+              expected_revision: openRun.revision,
+              summary: '<concise summary of formal mathematical verification outcome>',
+              ...(openRun.peer_verdict !== 'concur'
+                ? { unresolved_disagreements: ['<acknowledge unresolved concrete mathematical objections>'] }
+                : {}),
+            }
+          : {
+              operation: 'exchange',
+              run_id: openRun.run_id,
+              expected_revision: openRun.revision,
+              message: '<address peer independent mathematical assessment or objections>',
+            })
+      : {
+          operation: 'begin',
+          question: '<formal mathematical verification question for the frozen Candidate or Case>',
+          draft: '<your independent draft review or decision (withheld from peer until first exchange)>',
+          ...(formalMeta.targetHandle ? { store_refs: [formalMeta.targetHandle] } : {}),
+        }
+    const message = decision.peerUnavailableErrorCode
+      ? `Formal submission (${tool}:${operation}) fails closed because the cross-model Gemini peer is unavailable (${decision.peerUnavailableErrorCode}). A1 and pivotal formal reviews cannot bypass cross-model peer deliberation.`
+      : openRun
+        ? `Formal submission (${tool}:${operation}) is locked while formal-review peer deliberation run ${String(openRun.run_id)} is still open. Complete exchange rounds until peer emits PEER_VERDICT: CONCUR (or max_rounds with recorded dissent) and close the run before submitting.`
+        : `Formal submission (${tool}:${operation}) for ${formalMeta.role} is locked in paired mode until an isolated Split -> Merge peer deliberation run (begin -> exchange -> close) closes for this execution.`
+    return {
+      authorizedRunId: null,
+      formalMeta,
+      rejection: {
+        status: 'rejected',
+        operation_id: originalId,
+        error: {
+          code: 'peer_deliberation_required',
+          outcome: 'not_executed',
+          message,
+          ...(decision.peerUnavailableErrorCode ? { peer_unavailable_error_code: decision.peerUnavailableErrorCode } : {}),
+        },
+        ...(openRun ? { open_run: openRun } : {}),
+        correction: {
+          next_call: {
+            tool: PEER_DISCUSS_TOOL_NAME,
+            arguments: nextActionInput,
+          },
+          incumbent_fallback_call: {
+            tool: 'rh_mission_organization',
+            arguments: {
+              operation: PEER_DISCUSS_ORGANIZATION_OPERATION,
+              input: nextActionInput,
+            },
+          },
+          required_flow:
+            'begin (independent blind peer verification; draft withheld) -> exchange (reveal draft & converge to PEER_VERDICT: CONCUR, or reach max_rounds with recorded dissent) -> close -> submit formal review/decision',
+        },
+        owner_read: originalOperationRead(originalId),
+        meaning:
+          'The Host rejected this formal submission before dispatching it to Core because paired cross-model formal review deliberation has not closed for this execution. Read-only formal retrieval (usage, retrieve, rh_mission_formal_grant) and shared research reads remain unlocked.',
+      },
+    }
+  }
+
+  private async executePeerDiscuss(
     execution: ParticipantExecutionRecord,
     binding: ParticipantBinding,
     call: DynamicToolCall,
@@ -3390,44 +3736,117 @@ export class ParticipantMissionHost {
     helper: boolean,
     signal: AbortSignal,
   ): Promise<JsonObject> {
-    if (helper || execution.role !== 'role1') {
+    if (helper) {
       return {
         status: 'error',
         error: {
           code: 'mission_operation_not_allowed',
-          message: 'Only the authenticated current Role1 holder may invoke paired strategic peer deliberation.',
+          message: 'Organic helpers cannot invoke paired peer deliberation; only the root participant may call peer_discuss.',
         },
       }
     }
-    const snapshot = requireMissionHostSnapshot(await this.bridge.hostSnapshot(), this.config)
-    const storeCut = this.updateRole1CollaborationFromSnapshot(snapshot)
-    const peerOwner = this.toolOwners?.peerDiscuss
-    if (!peerOwner) {
-      return {
-        status: 'disabled',
-        mode: this.currentRole1Collaboration.mode,
-        provenance: this.currentRole1Collaboration.mode === 'paired' ? 'peer_unavailable' : 'solo_selected',
-        meaning: 'Role1 peer deliberation owner is not configured on this Host.',
+    if (execution.role === 'role1') {
+      const snapshot = requireMissionHostSnapshot(await this.bridge.hostSnapshot(), this.config)
+      const storeCut = this.updateRole1CollaborationFromSnapshot(snapshot)
+      const peerOwner = this.toolOwners?.peerDiscuss
+      if (!peerOwner) {
+        return {
+          status: 'disabled',
+          mode: this.currentRole1Collaboration.mode,
+          provenance: this.currentRole1Collaboration.mode === 'paired' ? 'peer_unavailable' : 'solo_selected',
+          meaning: 'Role1 peer deliberation owner is not configured on this Host.',
+        }
       }
+      return peerOwner.execute(rawArgs, {
+        caller: binding,
+        turnId: call.turnId,
+        holderGeneration: execution.participantId,
+        policy: this.currentRole1Collaboration,
+        storeCut,
+        peerKind: 'role1_strategic',
+        signal,
+        onPauseRole1Required: async (reason, detail) => {
+          if (peerOwner.requestPause) {
+            await peerOwner.requestPause(reason, detail)
+          }
+          const boundary = this.boundaries.get(execution.executionId)
+          if (boundary && execution.nativeThreadId) {
+            await boundary.holdManagedParticipant(execution.nativeThreadId).catch(() => undefined)
+          }
+          this.wake()
+        },
+      })
     }
-    return peerOwner.execute(rawArgs, {
-      caller: binding,
-      turnId: call.turnId,
-      holderGeneration: execution.participantId,
-      policy: this.currentRole1Collaboration,
-      storeCut,
-      signal,
-      onPauseRole1Required: async (reason, detail) => {
-        if (peerOwner.requestPause) {
-          await peerOwner.requestPause(reason, detail)
+
+    if (PEER_FORMAL_REVIEW_ROLES.has(execution.role)) {
+      const formalMeta = await this.resolveFormalReviewMetadata(execution, binding, signal)
+      if (!formalMeta || !isFormalReviewPeerEligible(formalMeta.role, formalMeta.targetIdentity)) {
+        return {
+          status: 'error',
+          error: {
+            code: 'mission_operation_not_allowed',
+            message:
+              'Routine intermediate admission reviews do not use cross-model peer deliberation. Only Role1, candidate_a1_reviewer, A1 complete-target admission_reviewer, and admitter may invoke peer_discuss.',
+          },
         }
-        const boundary = this.boundaries.get(execution.executionId)
-        if (boundary && execution.nativeThreadId) {
-          await boundary.holdManagedParticipant(execution.nativeThreadId).catch(() => undefined)
+      }
+      const snapshot = requireMissionHostSnapshot(await this.bridge.hostSnapshot(), this.config)
+      const baseCut = this.updateRole1CollaborationFromSnapshot(snapshot)
+      const storeCut: JsonObject = {
+        ...baseCut,
+        formal_review_scope: {
+          role: formalMeta.role,
+          target_handle: formalMeta.targetHandle,
+          target_identity: formalMeta.targetIdentity,
+          context_handle: formalMeta.contextHandle,
+        },
+      }
+      const peerOwner = this.toolOwners?.peerDiscuss
+      if (!peerOwner) {
+        return {
+          status: this.currentRole1Collaboration.mode === 'paired' ? 'peer_unavailable' : 'disabled',
+          mode: this.currentRole1Collaboration.mode,
+          peer_kind: 'formal_review',
+          provenance: this.currentRole1Collaboration.mode === 'paired' ? 'peer_unavailable' : 'solo_selected',
+          ...(this.currentRole1Collaboration.mode === 'paired' ? { action: 'pause_formal_review', error_code: 'peer_owner_unconfigured' } : {}),
+          meaning: 'Peer deliberation owner is not configured on this Host.',
         }
-        this.wake()
+      }
+      return peerOwner.execute(rawArgs, {
+        caller: binding,
+        turnId: call.turnId,
+        holderGeneration: formalReviewScopeKey(execution.executionId),
+        policy: this.currentRole1Collaboration,
+        storeCut,
+        peerKind: 'formal_review',
+        formalReview: formalMeta,
+        signal,
+        onPauseRole1Required: async (reason, detail) => {
+          if (peerOwner.requestPause) {
+            try {
+              await peerOwner.requestPause(reason, detail)
+            } catch (pauseError) {
+              process.stderr.write(
+                `${JSON.stringify({ subsystem: 'formal_review_peer_pause', ...this.describeFailure(pauseError) })}\n`,
+              )
+            }
+          }
+          const boundary = this.boundaries.get(execution.executionId)
+          if (boundary && execution.nativeThreadId) {
+            await boundary.holdManagedParticipant(execution.nativeThreadId).catch(() => undefined)
+          }
+          this.wake()
+        },
+      })
+    }
+
+    return {
+      status: 'error',
+      error: {
+        code: 'mission_operation_not_allowed',
+        message: 'Only Role1 and eligible A1/pivotal formal reviewers may invoke paired peer deliberation.',
       },
-    })
+    }
   }
 
   /** Requested pause is distinct from the achieved, read-back stopping point. */

@@ -18,6 +18,64 @@ import type { JsonObject, ParticipantBinding } from './mission-bridge.js'
 export const PEER_DISCUSS_TOOL_NAME = 'rh_mission_peer_discuss'
 export const PEER_DISCUSS_ORGANIZATION_OPERATION = 'peer_discuss'
 export const PEER_FORMAL_REVIEW_ROLES = new Set(['admission_reviewer', 'admitter', 'candidate_a1_reviewer'])
+export const INTERMEDIATE_ADMISSION_CASE_PREFIX = 'evidence:intermediate-admission-case:'
+export const COMPLETE_CLAIM_ADMISSION_CASE_PREFIX = 'evidence:complete-claim-admission-case:'
+
+export type FormalReviewPeerRole = 'candidate_a1_reviewer' | 'admission_reviewer' | 'admitter'
+export type PeerDeliberationKind = 'role1_strategic' | 'formal_review'
+
+export interface FormalReviewPeerMetadata {
+  readonly role: FormalReviewPeerRole
+  readonly executionId: string
+  readonly assignmentId: string | null
+  readonly targetHandle: string | null
+  readonly targetIdentity: string | null
+  readonly contextHandle: string | null
+}
+
+/** Deterministic isolated scope key for an ephemeral formal-review peer session. */
+export function formalReviewScopeKey(executionId: string): string {
+  return `formal-review:${executionId}`
+}
+
+export function isIntermediateAdmissionCaseIdentity(identity: string | null | undefined): boolean {
+  if (typeof identity !== 'string') return false
+  const trimmed = identity.trim()
+  return (
+    trimmed.startsWith(INTERMEDIATE_ADMISSION_CASE_PREFIX) ||
+    trimmed.startsWith(`evidence:${INTERMEDIATE_ADMISSION_CASE_PREFIX}`)
+  )
+}
+
+/**
+ * Exact formal-review eligibility (independent of paired/solo toggle):
+ * - `candidate_a1_reviewer`: ALWAYS eligible (A1 complete-target triage).
+ * - `admitter`: ALWAYS eligible (pivotal intermediate `second_judgment_reason` cases AND A1 complete-target Decisions).
+ * - `admission_reviewer`: eligible ONLY for A1 complete-target Cases (non-empty target identity NOT starting with `evidence:intermediate-admission-case:`).
+ *   Routine intermediate `admission_reviewer`s remain Astra-only / unlocked.
+ */
+export function isFormalReviewPeerEligible(
+  role: string,
+  formalTargetIdentity: string | null | undefined,
+): role is FormalReviewPeerRole {
+  if (role === 'candidate_a1_reviewer' || role === 'admitter') return true
+  if (role === 'admission_reviewer') {
+    if (typeof formalTargetIdentity !== 'string' || formalTargetIdentity.trim().length === 0) {
+      return false
+    }
+    return !isIntermediateAdmissionCaseIdentity(formalTargetIdentity)
+  }
+  return false
+}
+
+/** True iff this formal review requires Host-enforced Gemini peer deliberation under the current policy. */
+export function isFormalReviewPeerGated(
+  role: string,
+  formalTargetIdentity: string | null | undefined,
+  policy: Role1CollaborationPolicy,
+): boolean {
+  return policy.mode === 'paired' && isFormalReviewPeerEligible(role, formalTargetIdentity)
+}
 
 export type Role1TurnProvenance =
   | 'paired_deliberated'
@@ -186,65 +244,77 @@ const PEER_DISCUSS_ALLOWED_ARG_KEYS = new Set([
   'unresolved_disagreements',
 ])
 
-/** Go-RE2-safe closed JSON Schema for `rh_mission_peer_discuss`. */
+/** Go-RE2-safe closed JSON Schema shared by `rh_mission_peer_discuss`. */
+const PEER_DISCUSS_TOOL_INPUT_SCHEMA: DynamicToolSpec['inputSchema'] = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['operation'],
+  properties: {
+    operation: {
+      type: 'string',
+      enum: ['usage', 'begin', 'exchange', 'close'],
+      description: 'Peer deliberation lifecycle operation.',
+    },
+    question: {
+      type: 'string',
+      minLength: 1,
+      description: 'Required on begin: the strategic or mathematical decision question for independent peer examination.',
+    },
+    draft: {
+      type: 'string',
+      minLength: 1,
+      description:
+        'Required on begin: caller independent draft position. Stored privately by Host and withheld from the peer until the first exchange.',
+    },
+    store_refs: {
+      type: 'array',
+      items: { type: 'string', minLength: 1 },
+      description: 'Optional on begin: exact Mission Store handles or identifiers the peer should inspect.',
+    },
+    run_id: {
+      type: 'string',
+      minLength: 1,
+      description: 'Required on exchange and close: exact deliberation run identifier returned by begin.',
+    },
+    expected_revision: {
+      type: 'integer',
+      minimum: 1,
+      description: 'Required on exchange and close: exact current revision of the deliberation run.',
+    },
+    message: {
+      type: 'string',
+      minLength: 1,
+      description: 'Required on exchange: caller response or critique for this exchange round.',
+    },
+    summary: {
+      type: 'string',
+      minLength: 1,
+      description: 'Required on close: concise summary of the deliberation outcome.',
+    },
+    unresolved_disagreements: {
+      type: 'array',
+      items: { type: 'string', minLength: 1 },
+      description: 'Optional on close (required when closing with dissent at max_rounds): concrete unresolved mathematical or strategic disagreements.',
+    },
+  },
+}
+
+/** Go-RE2-safe closed JSON Schema for `rh_mission_peer_discuss` (Role1 strategic peer). */
 export const PEER_DISCUSS_TOOL_SPEC: DynamicToolSpec = {
   type: 'function',
   name: PEER_DISCUSS_TOOL_NAME,
   description:
     'Host-enforced Split -> Merge deliberation with the read-only Role1 strategic peer (usage, begin, exchange, close). In paired mode, strategic writes (record_strategy, investigation/research-line lifecycle and assignments, succession) are locked by the Host until a deliberation closes after independent split (attaching any 1A parallel split or running on-demand) and exchange convergence (peer CONCUR or max_rounds recorded dissent). Role1 retains sole write authority.',
-  inputSchema: {
-    type: 'object',
-    additionalProperties: false,
-    required: ['operation'],
-    properties: {
-      operation: {
-        type: 'string',
-        enum: ['usage', 'begin', 'exchange', 'close'],
-        description: 'Peer deliberation lifecycle operation.',
-      },
-      question: {
-        type: 'string',
-        minLength: 1,
-        description: 'Required on begin: the strategic or mathematical decision question for independent peer examination.',
-      },
-      draft: {
-        type: 'string',
-        minLength: 1,
-        description:
-          'Required on begin: Role1 independent draft position. Stored privately by Host and withheld from the peer until the first exchange.',
-      },
-      store_refs: {
-        type: 'array',
-        items: { type: 'string', minLength: 1 },
-        description: 'Optional on begin: exact Mission Store handles or identifiers the peer should inspect.',
-      },
-      run_id: {
-        type: 'string',
-        minLength: 1,
-        description: 'Required on exchange and close: exact deliberation run identifier returned by begin.',
-      },
-      expected_revision: {
-        type: 'integer',
-        minimum: 1,
-        description: 'Required on exchange and close: exact current revision of the deliberation run.',
-      },
-      message: {
-        type: 'string',
-        minLength: 1,
-        description: 'Required on exchange: Role1 response or critique for this exchange round.',
-      },
-      summary: {
-        type: 'string',
-        minLength: 1,
-        description: 'Required on close: concise summary of the deliberation outcome.',
-      },
-      unresolved_disagreements: {
-        type: 'array',
-        items: { type: 'string', minLength: 1 },
-        description: 'Optional on close (required when closing with dissent at max_rounds): concrete unresolved mathematical or strategic disagreements.',
-      },
-    },
-  },
+  inputSchema: PEER_DISCUSS_TOOL_INPUT_SCHEMA,
+}
+
+/** Go-RE2-safe closed JSON Schema for `rh_mission_peer_discuss` (A1 & pivotal formal reviews). */
+export const FORMAL_REVIEW_PEER_DISCUSS_TOOL_SPEC: DynamicToolSpec = {
+  type: 'function',
+  name: PEER_DISCUSS_TOOL_NAME,
+  description:
+    'Host-enforced independent-first cross-model mathematical verification deliberation with an isolated ephemeral read-only Gemini peer (usage, begin, exchange, close). In paired mode, formal submission (mode="submit") for A1 triage, A1 complete-target Admission reviews, and Admission admitter decisions is locked by the Host until a deliberation run closes after independent peer verification (draft withheld on begin) and exchange convergence (peer CONCUR or max_rounds recorded dissent). Read-only formal retrieval (mode="usage", mode="retrieve", rh_mission_formal_grant) remains unlocked. The peer has no Role1 history and cannot veto or submit; you retain sole formal adjudication authority.',
+  inputSchema: PEER_DISCUSS_TOOL_INPUT_SCHEMA,
 }
 
 /** Guide exposed in `rh_mission_organization` usage for incumbent resumed Role1 threads. */
@@ -269,12 +339,37 @@ export const PEER_DISCUSS_ORGANIZATION_GUIDE: JsonObject = {
     'Host-enforced Split -> Merge strategic peer deliberation when paired collaboration is enabled. Resumed Role1 threads whose original dynamic tool list predates paired mode may invoke this exact organization operation identically to rh_mission_peer_discuss. Strategic writes unlock for the commit window once close succeeds after peer concurrence or max_rounds dissent. Peer agreement is never mathematical proof; Role1 remains sole writer.',
 }
 
+/** Guide exposed in `rh_mission_organization` usage for resumed eligible A1 / pivotal formal review threads. */
+export const FORMAL_REVIEW_PEER_DISCUSS_ORGANIZATION_GUIDE: JsonObject = {
+  tool: 'rh_mission_organization',
+  operation: PEER_DISCUSS_ORGANIZATION_OPERATION,
+  arguments: {
+    operation: PEER_DISCUSS_ORGANIZATION_OPERATION,
+    input: {
+      operation: 'usage | begin | exchange | close',
+      question: '<required on begin: formal verification question for the frozen Candidate or Case>',
+      draft: '<required on begin: your independent draft review/decision; withheld from peer until first exchange>',
+      store_refs: ['<optional exact frozen Candidate/Case/Evidence handles on begin>'],
+      run_id: '<required on exchange/close>',
+      expected_revision: 1,
+      message: '<required on exchange>',
+      summary: '<required on close>',
+      unresolved_disagreements: ['<required on close at max_rounds if peer did not concur>'],
+    },
+  },
+  meaning:
+    'Host-enforced independent-first cross-model mathematical verification for A1 triage, A1 complete-target Admission reviews, and Admission admitter decisions when paired collaboration is enabled. Resumed formal review threads whose original dynamic tool list predates paired mode may invoke this exact organization operation identically to rh_mission_peer_discuss. Formal submission unlocks once close succeeds after peer concurrence or max_rounds recorded dissent. Peer runs in an isolated ephemeral read-only session with no Role1 history and cannot veto; you retain sole formal adjudication authority.',
+}
+
 export interface Role1PeerSessionRequest {
   readonly missionId: string
   readonly holderGeneration: string
   readonly policy: PairedRole1CollaborationPolicy
   readonly existingSessionId: string | null
   readonly caller: ParticipantBinding
+  /** Defaults to `'role1_strategic'`. Formal reviews use `'formal_review'` for isolated ephemeral sessions and adversarial review rules. */
+  readonly peerKind?: PeerDeliberationKind
+  readonly formalReviewRole?: FormalReviewPeerRole
 }
 
 export interface Role1PeerSessionResult {
@@ -287,6 +382,8 @@ export interface Role1PeerBackend {
   ensureSession(req: Role1PeerSessionRequest, signal?: AbortSignal): Promise<Role1PeerSessionResult>
   prompt(sessionId: string, text: string, signal?: AbortSignal): Promise<{ text: string; stopReason: string }>
   cancelActive(): Promise<void>
+  /** Close a specific isolated session slot (e.g. `formal-review:<executionId>`) without disturbing Role1 or other sessions. */
+  closeSession?(scopeKey: string): Promise<void>
   close(): Promise<void>
 }
 
@@ -298,7 +395,33 @@ export interface Role1PeerExecutionContext {
   readonly storeCut: JsonObject
   readonly signal?: AbortSignal
   readonly onPauseRole1Required?: (reason: string, detail: JsonObject) => Promise<void>
+  /** Defaults to `'role1_strategic'`. */
+  readonly peerKind?: PeerDeliberationKind
+  /** Required when `peerKind === 'formal_review'`. */
+  readonly formalReview?: FormalReviewPeerMetadata
 }
+
+export interface FormalReviewSubmissionCheckInput {
+  readonly executionId: string
+  readonly role: string
+  readonly formalTargetIdentity: string | null
+  readonly turnId: string
+  readonly policy: Role1CollaborationPolicy
+}
+
+export type FormalReviewSubmissionDecision =
+  | {
+      readonly allowed: true
+      readonly reason: 'solo_mode' | 'not_gated_formal_review' | 'closed_deliberation'
+      readonly runId?: string
+      readonly resolution?: PeerDeliberationResolution
+    }
+  | {
+      readonly allowed: false
+      readonly code: 'peer_deliberation_required'
+      readonly openRun: JsonObject | null
+      readonly peerUnavailableErrorCode?: string | null
+    }
 
 export interface StartParallelSplitRequest {
   readonly holderGeneration: string
@@ -353,6 +476,9 @@ export interface Role1ConsequentialWriteInput {
   readonly authorizedRunId?: string | null
   readonly inputArgs?: Record<string, unknown>
   readonly targetAssignmentRole?: string | null
+  readonly peerKind?: PeerDeliberationKind
+  readonly formalReviewRole?: FormalReviewPeerRole | null
+  readonly formalTargetIdentity?: string | null
 }
 
 export interface Role1ProvenanceRecord {
@@ -368,6 +494,10 @@ export interface Role1ProvenanceRecord {
   readonly runId: string | null
   readonly peerModel: string | null
   readonly errorCode: string | null
+  readonly peerKind?: PeerDeliberationKind
+  readonly formalReviewRole?: FormalReviewPeerRole | null
+  readonly formalTargetIdentity?: string | null
+  readonly resolution?: PeerDeliberationResolution | null
 }
 
 export interface PersistedPeerDeliberationRound {
@@ -406,6 +536,10 @@ export interface PersistedPeerParallelSplit {
 export interface PersistedPeerDeliberationRun {
   readonly runId: string
   readonly holderGeneration: string
+  readonly peerKind?: PeerDeliberationKind
+  readonly formalReviewRole?: FormalReviewPeerRole | null
+  readonly formalTargetIdentity?: string | null
+  readonly formalTargetHandle?: string | null
   readonly peerSessionId: string
   readonly peerProvider: string
   readonly peerRuntime: string
@@ -449,10 +583,13 @@ interface PersistedTurnMarker {
   readonly holderGeneration: string
   readonly turnId: string
   readonly status: 'deliberated' | 'peer_unavailable'
+  readonly peerKind?: PeerDeliberationKind
   readonly closed?: boolean
   readonly runId?: string
   readonly resolution?: PeerDeliberationResolution | null
   readonly errorCode?: string
+  readonly peerModel?: string
+  readonly reason?: string
   readonly updatedAt: string
 }
 
@@ -471,6 +608,7 @@ export interface Role1PeerDeliberationOwner {
   execute(rawArgs: unknown, context: Role1PeerExecutionContext): Promise<JsonObject>
   startParallelSplit(req: StartParallelSplitRequest): Promise<StartParallelSplitResult>
   authorizeStrategicWrite(input: Role1StrategicWriteCheckInput): Role1StrategicWriteDecision
+  authorizeFormalReviewSubmission(input: FormalReviewSubmissionCheckInput): FormalReviewSubmissionDecision
   describeCollaborationStatus(
     holderGeneration: string,
     turnId: string,
@@ -478,6 +616,7 @@ export interface Role1PeerDeliberationOwner {
     currentStrategyRef?: JsonObject | null,
   ): JsonObject
   recordConsequentialWrite(input: Role1ConsequentialWriteInput): Promise<Role1ProvenanceRecord>
+  closeFormalReviewSession?(executionId: string): Promise<void>
   requestPause?: (reason: string, detail: JsonObject) => Promise<void>
   readProvenanceLog(): readonly Role1ProvenanceRecord[]
   readRun(runId: string): PersistedPeerDeliberationRun | null
@@ -690,24 +829,61 @@ const PEER_ROLE_RULE_CONTENT = [
   '',
 ].join('\n')
 
+export const FORMAL_REVIEW_PEER_RULE_CONTENT = [
+  '---',
+  'trigger: always_on',
+  '---',
+  '',
+  '# Formal Review Adversarial Mathematical Peer (Strictly Read-Only)',
+  '',
+  '- You are an independent, strictly read-only adversarial mathematical and admission verification peer for a formal review (`candidate_a1_reviewer`, A1 complete-target `admission_reviewer`, or `admitter`).',
+  '- You have read-only access to the Mission Store (`rh_mission` usage/orient/retrieve, `rh_mission_research_read`, `rh_mission_page`, `rh_mission_research_read_page`, `rh_mission_inspect`, `rh_mission_organization` usage/read/list).',
+  '- You have NO shell execution, NO file-editing capability, NO subagents, and NO formal submission, Mission Store, or organization write authority. Never claim to have submitted a review, decision, Candidate, or Evidence.',
+  '- You run in an isolated ephemeral session strictly independent of any executive, researcher, or prior reviewer. Reason solely from the frozen Candidate/Case, cited Evidence/Captures, and shared Mission research you inspect directly.',
+  '- Enforce the Mission proof standard rigorously: distinguish definitions, hypotheses, verified derivations, open gaps, and conjectures. Never fabricate calculations, citations, or proofs.',
+  '- On the initial independent prompt (before seeing the adjudicator\'s draft review/decision), independently retrieve and inspect the exact frozen Candidate/Case, its cited Evidence/Captures, and relevant shared Mission research from the Mission Store.',
+  '- Explicitly audit EVERY formal claim across five adversarial verification dimensions:',
+  '  1. Exact statement, hypotheses, quantifiers, domains, normalizations, and claimed scope (neither weakening the claim nor inflating it).',
+  '  2. External literature and preprint reliance (e.g., arXiv preprints or external theorems cited or assumed without checking exact hypotheses, caveats, versions, or applicability to the objects here).',
+  '  3. Circular reliance on the target conjecture itself or an equivalent/hidden assumption.',
+  '  4. Computational and formal claims: verify what recorded computations or Lean/symbolic checks actually certify (exact inputs, parameters, bounds, and error/truncation rigor) versus what the argument infers from them.',
+  '  5. Local, ramification, bad-reduction, singular, and boundary edge cases (finite and infinite places, low primes, exceptional loci, sign/factor conventions, and degenerate inputs).',
+  '- On follow-up exchanges after the adjudicator\'s draft review/decision is revealed, critically test the adjudicator\'s reasoning, reconstruction, and disposition (`admission_ready`/`invalidated`, `no_material_objection`/`material_objection`, `authorize_exact_delta`/`reject`). Expose unaddressed defects or flawed objections rather than deferring automatically; if the adjudicator genuinely resolves an objection with exact mathematical grounds, acknowledge that honestly.',
+  '- Conclude EVERY exchange response with an explicit verdict footer line:',
+  '  - `PEER_VERDICT: CONCUR` when you genuinely concur with the adjudicator\'s formal mathematical assessment and disposition after inspecting the frozen claim, sources, and adjudicator\'s draft and replies;',
+  '  - `PEER_VERDICT: CONTINUE` when material mathematical issues, unchecked hypotheses, or unresolved objections remain open and another exchange round is warranted; or',
+  '  - `PEER_VERDICT: DISSENT` followed by `PEER_DISSENT_STATEMENT: <concise verbatim statement of unresolved concrete mathematical objections>` when you stand by concrete unresolved mathematical objections.',
+  '',
+].join('\n')
+
+interface AcpPeerSlot {
+  readonly slotKey: string
+  readonly peerKind: PeerDeliberationKind
+  readonly holderGeneration: string
+  readonly modelKey: string
+  readonly bridge: ParticipantMcpBridge
+  readonly client: AcpProcessClient
+  readonly sessionId: string
+  caller: ParticipantBinding
+  promptChunks: string[]
+  promptExecutorError: { isQuota: boolean; text: string } | null
+  promptInFlight: boolean
+}
+
+const ROLE1_SLOT_KEY = 'role1_strategic'
+
 /**
- * Antigravity ACP backend for the strictly read-only Role1 strategic peer.
- * Runs in an isolated per-holder workspace with `agentProfile: 'rh_peer_readonly'`,
- * `allowInternalHelpers: false`, and a dedicated read-only `ParticipantMcpBridge`.
+ * Antigravity ACP backend for strictly read-only Gemini peer sessions.
+ * Maintains isolated per-slot workspaces, ACP processes, and MCP bridges so Role1's
+ * persistent strategic session (`role1_strategic`) and concurrent ephemeral formal-review
+ * sessions (`formal-review:<executionId>`) NEVER share history, rules, bridges, or state.
  */
 export class AcpRole1PeerBackend implements Role1PeerBackend {
   private readonly options: AcpRole1PeerBackendOptions
   private readonly readOnlyTools: readonly DynamicToolSpec[]
 
-  private bridge: ParticipantMcpBridge | null = null
-  private client: AcpProcessClient | null = null
-  private activeHolderGeneration: string | null = null
-  private activeSessionId: string | null = null
-  private activeModelKey: string | null = null
-  private activeCaller: ParticipantBinding | null = null
-  private activePromptChunks: string[] = []
-  private activePromptExecutorError: { isQuota: boolean; text: string } | null = null
-  private promptInFlight = false
+  private readonly slots = new Map<string, AcpPeerSlot>()
+  private readonly sessionToSlotKey = new Map<string, string>()
 
   constructor(options: AcpRole1PeerBackendOptions) {
     this.options = options
@@ -725,54 +901,64 @@ export class AcpRole1PeerBackend implements Role1PeerBackend {
     return enforcePeerReadOnlyToolCall(toolName, args, caller, this.options.readOnlyToolHandler)
   }
 
-  private handleSessionUpdate(event: AcpSessionUpdateEvent): void {
-    if (!this.promptInFlight) return
+  private handleSlotSessionUpdate(slot: AcpPeerSlot, event: AcpSessionUpdateEvent): void {
+    if (!slot.promptInFlight) return
     if (event.sessionUpdate !== 'agent_message_chunk' || typeof event.text !== 'string' || !event.text.length) {
       return
     }
-    this.activePromptChunks.push(event.text)
-    const accumulated = this.activePromptChunks.join('')
+    slot.promptChunks.push(event.text)
+    const accumulated = slot.promptChunks.join('')
     const parsed = parseAcpExecutorErrorChunk(accumulated)
     if (parsed.isExecutorError) {
-      this.activePromptExecutorError = {
-        isQuota: (this.activePromptExecutorError?.isQuota ?? false) || parsed.isQuota,
+      slot.promptExecutorError = {
+        isQuota: (slot.promptExecutorError?.isQuota ?? false) || parsed.isQuota,
         text: accumulated.trim(),
       }
     }
   }
 
-  async ensureSession(req: Role1PeerSessionRequest, signal?: AbortSignal): Promise<Role1PeerSessionResult> {
-    const modelKey = `${req.policy.peer_model}\0${req.policy.peer_reasoning_effort}`
-    this.activeCaller = req.caller
+  private slotKeyFor(req: Role1PeerSessionRequest): string {
+    return (req.peerKind ?? 'role1_strategic') === 'formal_review' ? req.holderGeneration : ROLE1_SLOT_KEY
+  }
 
-    if (
-      this.client?.isRunning &&
-      this.bridge !== null &&
-      this.activeHolderGeneration === req.holderGeneration &&
-      this.activeModelKey === modelKey &&
-      this.activeSessionId !== null &&
-      (req.existingSessionId === null || req.existingSessionId === this.activeSessionId)
-    ) {
-      return {
-        sessionId: this.activeSessionId,
-        selectedModelId: `${req.policy.peer_model}-${req.policy.peer_reasoning_effort}`,
-        resumed: true,
+  async ensureSession(req: Role1PeerSessionRequest, signal?: AbortSignal): Promise<Role1PeerSessionResult> {
+    const peerKind: PeerDeliberationKind = req.peerKind ?? 'role1_strategic'
+    const slotKey = this.slotKeyFor(req)
+    const modelKey = `${req.policy.peer_model}\0${req.policy.peer_reasoning_effort}`
+    const existing = this.slots.get(slotKey)
+
+    if (existing && existing.client.isRunning && existing.modelKey === modelKey && existing.holderGeneration === req.holderGeneration) {
+      const canReuse =
+        peerKind === 'role1_strategic'
+          ? req.existingSessionId === null || req.existingSessionId === existing.sessionId
+          : req.existingSessionId !== null && req.existingSessionId === existing.sessionId
+      if (canReuse) {
+        existing.caller = req.caller
+        return {
+          sessionId: existing.sessionId,
+          selectedModelId: `${req.policy.peer_model}-${req.policy.peer_reasoning_effort}`,
+          resumed: true,
+        }
       }
     }
 
-    await this.close()
+    // Close ONLY this specific slot (NEVER clobber Role1 or other concurrent formal-review slots).
+    await this.closeSession(slotKey)
 
-    const peerWorkspace = path.join(this.options.runtimeDir, 'role1-peer', holderHash(req.holderGeneration))
+    const peerSubdir = peerKind === 'formal_review' ? 'formal-review-peer' : 'role1-peer'
+    const peerWorkspace = path.join(this.options.runtimeDir, peerSubdir, holderHash(req.holderGeneration))
     const isolatedHomeDir = path.join(peerWorkspace, '.rh-agy-home')
     const rulesDir = path.join(peerWorkspace, '.agents', 'rules')
+    const ruleContent = peerKind === 'formal_review' ? FORMAL_REVIEW_PEER_RULE_CONTENT : PEER_ROLE_RULE_CONTENT
     fs.mkdirSync(rulesDir, { recursive: true, mode: 0o700 })
-    fs.writeFileSync(path.join(rulesDir, 'rh_00_peer_role.md'), PEER_ROLE_RULE_CONTENT, {
+    fs.writeFileSync(path.join(rulesDir, 'rh_00_peer_role.md'), ruleContent, {
       encoding: 'utf8',
       mode: 0o600,
     })
 
+    let slotRef: AcpPeerSlot | null = null
     const bridge = new ParticipantMcpBridge(this.readOnlyTools, async (toolName, args) => {
-      const caller = this.activeCaller ?? req.caller
+      const caller = slotRef?.caller ?? req.caller
       return this.invokeReadOnlyTool(toolName, args, caller)
     })
     await bridge.start()
@@ -790,7 +976,9 @@ export class AcpRole1PeerBackend implements Role1PeerBackend {
       geminiApiKey: this.options.agyGeminiApiKey,
       geminiBaseUrl: this.options.agyGeminiBaseUrl,
       networkAccess: false,
-      onSessionUpdate: (event) => this.handleSessionUpdate(event),
+      onSessionUpdate: (event) => {
+        if (slotRef) this.handleSlotSessionUpdate(slotRef, event)
+      },
     })
 
     try {
@@ -806,11 +994,22 @@ export class AcpRole1PeerBackend implements Role1PeerBackend {
         req.policy.peer_reasoning_effort,
         signal,
       )
-      this.bridge = bridge
-      this.client = client
-      this.activeHolderGeneration = req.holderGeneration
-      this.activeSessionId = session.sessionId
-      this.activeModelKey = modelKey
+      const slot: AcpPeerSlot = {
+        slotKey,
+        peerKind,
+        holderGeneration: req.holderGeneration,
+        modelKey,
+        bridge,
+        client,
+        sessionId: session.sessionId,
+        caller: req.caller,
+        promptChunks: [],
+        promptExecutorError: null,
+        promptInFlight: false,
+      }
+      slotRef = slot
+      this.slots.set(slotKey, slot)
+      this.sessionToSlotKey.set(session.sessionId, slotKey)
       return { sessionId: session.sessionId, selectedModelId, resumed }
     } catch (error) {
       await client.close().catch(() => undefined)
@@ -824,48 +1023,145 @@ export class AcpRole1PeerBackend implements Role1PeerBackend {
     text: string,
     signal?: AbortSignal,
   ): Promise<{ text: string; stopReason: string }> {
-    if (!this.client?.isRunning) {
-      throw new Error('Role1 peer ACP client is not running')
+    const slotKey = this.sessionToSlotKey.get(sessionId)
+    const slot = slotKey !== undefined ? this.slots.get(slotKey) : undefined
+    if (!slot || !slot.client.isRunning) {
+      throw new Error(`Peer ACP client is not running for session ${sessionId}`)
     }
-    this.activePromptChunks = []
-    this.activePromptExecutorError = null
-    this.promptInFlight = true
+    slot.promptChunks = []
+    slot.promptExecutorError = null
+    slot.promptInFlight = true
     try {
-      const res = await this.client.prompt(sessionId, text, signal)
-      const outputText = this.activePromptChunks.join('').trim()
-      const execErr = this.activePromptExecutorError as { isQuota: boolean; text: string } | null
+      const res = await slot.client.prompt(sessionId, text, signal)
+      const outputText = slot.promptChunks.join('').trim()
+      const execErr = slot.promptExecutorError as { isQuota: boolean; text: string } | null
       if (execErr) {
+        const label = slot.peerKind === 'formal_review' ? 'Formal review peer' : 'Role1 peer'
         const err = new Error(
           execErr.isQuota
-            ? `429 RESOURCE_EXHAUSTED: Role1 peer quota exhausted: ${execErr.text}`
-            : `Role1 peer executor error: ${execErr.text}`,
+            ? `429 RESOURCE_EXHAUSTED: ${label} quota exhausted: ${execErr.text}`
+            : `${label} executor error: ${execErr.text}`,
         )
         throw err
       }
       return { text: outputText, stopReason: res.stopReason }
     } finally {
-      this.promptInFlight = false
+      slot.promptInFlight = false
     }
   }
 
   async cancelActive(): Promise<void> {
-    if (this.promptInFlight && this.activeSessionId && this.client?.isRunning) {
-      this.client.cancelSession(this.activeSessionId)
+    for (const slot of this.slots.values()) {
+      if (slot.promptInFlight && slot.sessionId && slot.client.isRunning) {
+        slot.client.cancelSession(slot.sessionId)
+      }
     }
   }
 
-  async close(): Promise<void> {
-    const client = this.client
-    const bridge = this.bridge
-    this.client = null
-    this.bridge = null
-    this.activeHolderGeneration = null
-    this.activeSessionId = null
-    this.activeModelKey = null
-    this.promptInFlight = false
-    await client?.close().catch(() => undefined)
-    await bridge?.close().catch(() => undefined)
+  async closeSession(scopeKey: string): Promise<void> {
+    const slot = this.slots.get(scopeKey)
+    if (!slot) return
+    this.slots.delete(scopeKey)
+    if (this.sessionToSlotKey.get(slot.sessionId) === scopeKey) {
+      this.sessionToSlotKey.delete(slot.sessionId)
+    }
+    if (slot.promptInFlight && slot.sessionId && slot.client.isRunning) {
+      slot.client.cancelSession(slot.sessionId)
+    }
+    slot.promptInFlight = false
+    await slot.client.close().catch(() => undefined)
+    await slot.bridge.close().catch(() => undefined)
   }
+
+  async close(): Promise<void> {
+    const keys = [...this.slots.keys()]
+    await Promise.all(keys.map((key) => this.closeSession(key)))
+    this.slots.clear()
+    this.sessionToSlotKey.clear()
+  }
+}
+
+function buildFormalReviewBeginPrompt(
+  formalReview: FormalReviewPeerMetadata,
+  question: string,
+  storeCut: JsonObject,
+  storeRefs: readonly string[],
+): string {
+  const roleLabel =
+    formalReview.role === 'candidate_a1_reviewer'
+      ? 'A1 complete-target triage reviewer (candidate_a1_reviewer)'
+      : formalReview.role === 'admitter'
+        ? 'Admission admitter (admitter)'
+        : 'A1 complete-target Admission reviewer (admission_reviewer)'
+  const parts = [
+    `An independent formal adjudicator (${roleLabel}) requests your blind, adversarial mathematical verification BEFORE seeing the adjudicator's own draft review/decision.`,
+    'Do not speculate about the adjudicator\'s draft or disposition. First retrieve and inspect the exact frozen Candidate/Case, its cited Evidence/Captures, and relevant shared Mission research from the Mission Store using your read-only tools.',
+    'Explicitly audit: (a) exact statement, hypotheses, quantifiers, normalizations, and scope; (b) external literature / preprint reliance (e.g., arXiv citations or external theorems assumed without verifying hypotheses/caveats); (c) circular reliance on the target conjecture or an equivalent assumption; (d) whether recorded computations/checks actually certify what is claimed; and (e) local/ramification/bad-reduction/boundary edge cases.',
+    '',
+    'Frozen Formal Review Assignment:',
+    JSON.stringify({
+      role: formalReview.role,
+      execution_id: formalReview.executionId,
+      assignment_id: formalReview.assignmentId,
+      target_handle: formalReview.targetHandle,
+      target_identity: formalReview.targetIdentity,
+      context_handle: formalReview.contextHandle,
+    }),
+    '',
+    'Verification Question:',
+    question,
+    '',
+    'Current Mission Store Cut:',
+    JSON.stringify(storeCut),
+  ]
+  const combinedRefs = [...storeRefs]
+  if (formalReview.targetHandle && !combinedRefs.includes(formalReview.targetHandle)) {
+    combinedRefs.unshift(formalReview.targetHandle)
+  }
+  if (formalReview.contextHandle && !combinedRefs.includes(formalReview.contextHandle)) {
+    combinedRefs.push(formalReview.contextHandle)
+  }
+  if (combinedRefs.length > 0) {
+    parts.push('', 'Referenced Store Handles to Inspect:', JSON.stringify(combinedRefs))
+  }
+  return parts.join('\n')
+}
+
+function buildFormalReviewExchangePrompt(
+  run: PersistedPeerDeliberationRun,
+  message: string,
+  revealDraftNow: boolean,
+): string {
+  const nextRound = run.rounds.length + 1
+  const isFinalRound = nextRound >= run.maxRounds
+  const roleLabel = run.formalReviewRole ?? 'formal_reviewer'
+  const parts: string[] = [
+    `Continuing isolated formal review peer deliberation run ${run.runId} for ${roleLabel} (round ${nextRound} of ${run.maxRounds}${isFinalRound ? ' — FINAL ROUND' : ''}).`,
+  ]
+  if (revealDraftNow) {
+    parts.push(
+      '',
+      'Adjudicator\'s Previously Withheld Independent Draft Review/Decision (now revealed after your independent assessment):',
+      run.initialDraft,
+    )
+  }
+  parts.push(
+    '',
+    'Adjudicator Exchange Message:',
+    message,
+    '',
+    'Required Verdict Footer (conclude your reply with one explicit footer):',
+    '- `PEER_VERDICT: CONCUR` — when you genuinely concur with the adjudicator\'s formal mathematical assessment and disposition after inspecting the frozen claim, sources, and draft/replies.',
+    ...(isFinalRound
+      ? [
+          '- `PEER_VERDICT: DISSENT` followed by `PEER_DISSENT_STATEMENT: <concise verbatim statement of unresolved concrete mathematical objections>` — if concrete mathematical objections remain unresolved on this final round.',
+        ]
+      : [
+          '- `PEER_VERDICT: CONTINUE` — when material mathematical issues, unchecked hypotheses, or unresolved objections remain open and another exchange round is warranted.',
+          '- `PEER_VERDICT: DISSENT` followed by `PEER_DISSENT_STATEMENT: <concise verbatim statement of unresolved concrete mathematical objections>` — when you stand by concrete unresolved mathematical objections.',
+        ]),
+  )
+  return parts.join('\n')
 }
 
 function buildParallelSplitPrompt(
@@ -1056,7 +1352,7 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
   private readonly backend: Role1PeerBackend | null
   private state: PersistedPeerDeliberationState
   private loaded = false
-  private queue: Promise<void> = Promise.resolve()
+  private readonly scopeQueues = new Map<string, Promise<void>>()
   private readonly inFlightSplits = new Map<string, InFlightParallelSplit>()
   private foregroundPromptActive = false
 
@@ -1124,12 +1420,20 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
     atomicWriteJsonSync(this.statePath, this.state)
   }
 
-  private serialized<T>(fn: () => Promise<T>): Promise<T> {
-    const next = this.queue.then(fn, fn)
-    this.queue = next.then(
+  /** Serialize operations per independent scope so Role1 and concurrent formal reviews never block each other. */
+  private serializedForScope<T>(scopeKey: string, fn: () => Promise<T>): Promise<T> {
+    const prior = this.scopeQueues.get(scopeKey) ?? Promise.resolve()
+    const next = prior.then(fn, fn)
+    const tail = next.then(
       () => undefined,
       () => undefined,
     )
+    this.scopeQueues.set(scopeKey, tail)
+    void tail.finally(() => {
+      if (this.scopeQueues.get(scopeKey) === tail) {
+        this.scopeQueues.delete(scopeKey)
+      }
+    })
     return next
   }
 
@@ -1165,9 +1469,17 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
     return candidates[0] ?? null
   }
 
-  private latestOpenRunForHolder(holderGeneration: string): PersistedPeerDeliberationRun | null {
+  private latestOpenRunForHolder(
+    holderGeneration: string,
+    peerKind: PeerDeliberationKind = 'role1_strategic',
+  ): PersistedPeerDeliberationRun | null {
     const candidates = Object.values(this.state.runs)
-      .filter((run) => run.holderGeneration === holderGeneration && run.status === 'open')
+      .filter(
+        (run) =>
+          (run.peerKind ?? 'role1_strategic') === peerKind &&
+          run.holderGeneration === holderGeneration &&
+          run.status === 'open',
+      )
       .sort((a, b) => (b.updatedAt > a.updatedAt ? 1 : b.updatedAt < a.updatedAt ? -1 : 0))
     return candidates[0] ?? null
   }
@@ -1178,7 +1490,12 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
     currentStrategyRef?: JsonObject | null,
   ): PersistedPeerDeliberationRun | null {
     const candidates = Object.values(this.state.runs)
-      .filter((run) => run.holderGeneration === holderGeneration && run.status === 'closed')
+      .filter(
+        (run) =>
+          (run.peerKind ?? 'role1_strategic') === 'role1_strategic' &&
+          run.holderGeneration === holderGeneration &&
+          run.status === 'closed',
+      )
       .sort((a, b) => (b.updatedAt > a.updatedAt ? 1 : b.updatedAt < a.updatedAt ? -1 : 0))
     for (const run of candidates) {
       if (run.closedTurnId === turnId) {
@@ -1189,6 +1506,63 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
       }
     }
     return null
+  }
+
+  private findAuthorizingClosedFormalReviewRun(
+    executionId: string,
+    turnId: string,
+  ): PersistedPeerDeliberationRun | null {
+    const scopeKey = formalReviewScopeKey(executionId)
+    const candidates = Object.values(this.state.runs)
+      .filter(
+        (run) =>
+          run.peerKind === 'formal_review' &&
+          run.holderGeneration === scopeKey &&
+          run.status === 'closed',
+      )
+      .sort((a, b) => (b.updatedAt > a.updatedAt ? 1 : b.updatedAt < a.updatedAt ? -1 : 0))
+    for (const run of candidates) {
+      if (run.closedTurnId === turnId) {
+        return run
+      }
+      if ((run.committedOperations?.length ?? 0) === 0) {
+        return run
+      }
+    }
+    return null
+  }
+
+  authorizeFormalReviewSubmission(input: FormalReviewSubmissionCheckInput): FormalReviewSubmissionDecision {
+    this.ensureLoaded()
+    if (input.policy.mode !== 'paired') {
+      return { allowed: true, reason: 'solo_mode' }
+    }
+    if (!isFormalReviewPeerEligible(input.role, input.formalTargetIdentity)) {
+      return { allowed: true, reason: 'not_gated_formal_review' }
+    }
+    const closedRun = this.findAuthorizingClosedFormalReviewRun(input.executionId, input.turnId)
+    if (closedRun) {
+      return {
+        allowed: true,
+        reason: 'closed_deliberation',
+        runId: closedRun.runId,
+        resolution: closedRun.resolution ?? 'agreed',
+      }
+    }
+    // Formal A1 & pivotal reviews ALWAYS fail closed on peer unavailability (no solo bypass).
+    const scopeKey = formalReviewScopeKey(input.executionId)
+    const openRun = this.latestOpenRunForHolder(scopeKey, 'formal_review')
+    const marker = this.state.turnMarkers[turnMarkerKey(scopeKey, input.turnId)]
+    return {
+      allowed: false,
+      code: 'peer_deliberation_required',
+      openRun: openRun ? summarizeOpenRun(openRun) : null,
+      ...(marker?.status === 'peer_unavailable' ? { peerUnavailableErrorCode: marker.errorCode ?? null } : {}),
+    }
+  }
+
+  async closeFormalReviewSession(executionId: string): Promise<void> {
+    await this.backend?.closeSession?.(formalReviewScopeKey(executionId))
   }
 
   authorizeStrategicWrite(input: Role1StrategicWriteCheckInput): Role1StrategicWriteDecision {
@@ -1452,7 +1826,9 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
   }
 
   execute(rawArgs: unknown, context: Role1PeerExecutionContext): Promise<JsonObject> {
-    return this.serialized(() => this.executeUnlocked(rawArgs, context))
+    const scopeKey =
+      (context.peerKind ?? 'role1_strategic') === 'formal_review' ? context.holderGeneration : ROLE1_SLOT_KEY
+    return this.serializedForScope(scopeKey, () => this.executeUnlocked(rawArgs, context))
   }
 
   private async executeUnlocked(
@@ -1460,6 +1836,7 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
     context: Role1PeerExecutionContext,
   ): Promise<JsonObject> {
     this.ensureLoaded()
+    const peerKind: PeerDeliberationKind = context.peerKind ?? 'role1_strategic'
     if (!isRecord(rawArgs)) {
       return {
         status: 'error',
@@ -1491,7 +1868,53 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
           status: 'disabled',
           mode: 'solo',
           provenance: 'solo_selected',
-          meaning: 'Role1 paired peer deliberation is currently OFF in Mission execution_policy.',
+          ...(peerKind === 'formal_review' ? { peer_kind: 'formal_review' } : {}),
+          meaning:
+            peerKind === 'formal_review'
+              ? 'Cross-model formal review peer deliberation is currently OFF in Mission execution_policy.'
+              : 'Role1 paired peer deliberation is currently OFF in Mission execution_policy.',
+        }
+      }
+      if (peerKind === 'formal_review') {
+        return {
+          status: 'ok',
+          mode: 'paired',
+          peer_kind: 'formal_review',
+          ...(context.formalReview
+            ? {
+                formal_review_role: context.formalReview.role,
+                formal_target_handle: context.formalReview.targetHandle,
+                formal_target_identity: context.formalReview.targetIdentity,
+              }
+            : {}),
+          peer_provider: context.policy.peer_provider,
+          peer_runtime: context.policy.peer_runtime,
+          peer_model: context.policy.peer_model,
+          peer_reasoning_effort: context.policy.peer_reasoning_effort,
+          max_rounds: context.policy.max_rounds,
+          on_peer_unavailable: 'fail_closed_pause',
+          protocol: {
+            begin:
+              'Supply verification question, your own independent draft review/decision (withheld from the isolated read-only Gemini peer until the first exchange), and optional store_refs for the frozen Candidate/Case and cited sources.',
+            exchange:
+              'Supply run_id, expected_revision, and message. First exchange reveals your draft review/decision. Peer concludes with PEER_VERDICT: CONCUR, CONTINUE, or DISSENT (+ PEER_DISSENT_STATEMENT).',
+            close:
+              'Supply run_id, expected_revision, summary, and (if closing at max_rounds without concurrence) non-empty unresolved_disagreements. Closing shuts down the ephemeral peer session and unlocks formal submission (mode="submit").',
+          },
+          gate_boundary: {
+            locked_until_closed: [
+              'rh_mission_a1_review (mode="submit") for candidate_a1_reviewer',
+              'rh_mission_admission (mode="submit") for admitter and A1 complete-target admission_reviewer',
+              'rh_mission_organization (operation="submit_intermediate_review") if invoked by a gated reviewer',
+            ],
+            unlocked: [
+              'All read-only formal calls (mode="usage", mode="retrieve", rh_mission_formal_grant)',
+              'All shared research reads (rh_mission_research_read, rh_mission usage/orient/retrieve, rh_mission_inspect)',
+              'Routine intermediate admission_reviewer submissions (Astra-only)',
+            ],
+          },
+          meaning:
+            'Host-enforced independent-first cross-model mathematical verification for A1 and pivotal formal reviews. Peer runs in an isolated ephemeral read-only session with no Role1 history and cannot unilaterally veto or submit; the adjudicator retains formal adjudication authority, and peer agreement is never mathematical proof.',
         }
       }
       return {
@@ -1539,7 +1962,11 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
         status: 'disabled',
         mode: 'solo',
         provenance: 'solo_selected',
-        meaning: 'Role1 paired peer deliberation is currently OFF in Mission execution_policy.',
+        ...(peerKind === 'formal_review' ? { peer_kind: 'formal_review' } : {}),
+        meaning:
+          peerKind === 'formal_review'
+            ? 'Cross-model formal review peer deliberation is currently OFF in Mission execution_policy.'
+            : 'Role1 paired peer deliberation is currently OFF in Mission execution_policy.',
       }
     }
 
@@ -1562,6 +1989,7 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
     if (context.signal?.aborted) {
       throw error
     }
+    const peerKind: PeerDeliberationKind = context.peerKind ?? 'role1_strategic'
     const reason = error instanceof Error ? error.message : String(error)
     const errorCode =
       this.backend === null
@@ -1574,11 +2002,61 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
       holderGeneration: context.holderGeneration,
       turnId: context.turnId,
       status: 'peer_unavailable',
+      ...(peerKind === 'formal_review' ? { peerKind } : {}),
       ...(runId ? { runId } : {}),
       errorCode,
+      peerModel: policy.peer_model,
+      reason,
       updatedAt: now,
     }
     this.persist()
+
+    if (peerKind === 'formal_review') {
+      const detail: JsonObject = {
+        peer_kind: 'formal_review',
+        ...(context.formalReview
+          ? {
+              formal_review_role: context.formalReview.role,
+              execution_id: context.formalReview.executionId,
+              target_identity: context.formalReview.targetIdentity,
+              target_handle: context.formalReview.targetHandle,
+            }
+          : {}),
+        ...(runId ? { run_id: runId } : {}),
+        peer_provider: policy.peer_provider,
+        peer_runtime: policy.peer_runtime,
+        peer_model: policy.peer_model,
+        error_code: errorCode,
+        reason,
+      }
+      try {
+        if (context.onPauseRole1Required) {
+          await context.onPauseRole1Required('formal_review_peer_unavailable', detail)
+        } else if (this.requestPause) {
+          await this.requestPause('formal_review_peer_unavailable', detail)
+        }
+      } catch (pauseError) {
+        // Fail closed without crashing the Host if the pause notification callback rejects.
+        process.stderr.write(
+          `${JSON.stringify({
+            subsystem: 'formal_review_peer_unavailable',
+            error_code: errorCode,
+            pause_callback_error: pauseError instanceof Error ? pauseError.message : String(pauseError),
+          })}\n`,
+        )
+      }
+      return {
+        status: 'peer_unavailable',
+        action: 'pause_formal_review',
+        provenance: 'peer_unavailable',
+        peer_kind: 'formal_review',
+        peer_model: policy.peer_model,
+        error_code: errorCode,
+        reason,
+        notice:
+          'Cross-model Gemini peer is currently unavailable. Formal submission for A1 and pivotal Admission reviews fails closed and remains locked until cross-model deliberation completes.',
+      }
+    }
 
     if (policy.on_peer_unavailable === 'pause_role1') {
       const detail: JsonObject = {
@@ -1621,6 +2099,7 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
     context: Role1PeerExecutionContext,
     policy: PairedRole1CollaborationPolicy,
   ): Promise<JsonObject> {
+    const peerKind: PeerDeliberationKind = context.peerKind ?? 'role1_strategic'
     for (const disallowed of ['run_id', 'expected_revision', 'message', 'summary', 'unresolved_disagreements']) {
       if (rawArgs[disallowed] !== undefined) {
         return {
@@ -1656,10 +2135,114 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
     }
 
     if (!this.backend) {
-      return this.handlePeerUnavailable(context, policy, new Error('No Role1 peer backend is configured on this Host'))
+      return this.handlePeerUnavailable(context, policy, new Error('No peer backend is configured on this Host'))
     }
 
-    // Check for an unconsumed `running` or `ready` 1A parallel split for this holder & policy.
+    if (peerKind === 'formal_review') {
+      const formalReview: FormalReviewPeerMetadata = context.formalReview ?? {
+        role: 'admitter',
+        executionId: context.caller.executionId,
+        assignmentId: null,
+        targetHandle: null,
+        targetIdentity: null,
+        contextHandle: null,
+      }
+      let session: Role1PeerSessionResult
+      let promptResult: { text: string; stopReason: string }
+      try {
+        // CRITICAL ISOLATION INVARIANT: Formal reviews ALWAYS start a fresh ephemeral session
+        // (`existingSessionId: null`) keyed to `formal-review:<executionId>` and NEVER read/write Role1's `holders`!
+        session = await this.backend.ensureSession(
+          {
+            missionId: this.missionId,
+            holderGeneration: context.holderGeneration,
+            policy,
+            existingSessionId: null,
+            caller: context.caller,
+            peerKind: 'formal_review',
+            formalReviewRole: formalReview.role,
+          },
+          context.signal,
+        )
+        // CRITICAL INDEPENDENT-FIRST INVARIANT: Adjudicator's `draft` is NEVER passed in the begin prompt!
+        const blindPrompt = buildFormalReviewBeginPrompt(formalReview, question, context.storeCut, storeRefs)
+        promptResult = await this.backend.prompt(session.sessionId, blindPrompt, context.signal)
+      } catch (error) {
+        return this.handlePeerUnavailable(context, policy, error)
+      }
+
+      const now = new Date().toISOString()
+      const runId = `peer-run-${randomUUID()}`
+      const run: PersistedPeerDeliberationRun = {
+        runId,
+        holderGeneration: context.holderGeneration,
+        peerKind: 'formal_review',
+        formalReviewRole: formalReview.role,
+        formalTargetIdentity: formalReview.targetIdentity,
+        formalTargetHandle: formalReview.targetHandle,
+        peerSessionId: session.sessionId,
+        peerProvider: policy.peer_provider,
+        peerRuntime: policy.peer_runtime,
+        peerModel: policy.peer_model,
+        peerReasoningEffort: policy.peer_reasoning_effort,
+        maxRounds: policy.max_rounds,
+        question,
+        initialDraft: draft,
+        storeRefs,
+        storeCut: structuredClone(context.storeCut),
+        draftWithheld: true,
+        draftRevealed: false,
+        revision: 1,
+        status: 'open',
+        splitId: null,
+        parallelPrefetched: false,
+        peerVerdict: null,
+        peerFinalDissent: null,
+        resolution: null,
+        openedTurnId: context.turnId,
+        closedTurnId: null,
+        committedOperations: [],
+        rounds: [
+          {
+            round: 1,
+            kind: 'begin',
+            revealedDraft: false,
+            peerResponse: promptResult.text,
+            createdAt: now,
+          },
+        ],
+        createdAt: now,
+        updatedAt: now,
+      }
+      this.state.runs[runId] = run
+      this.state.turnMarkers[turnMarkerKey(context.holderGeneration, context.turnId)] = {
+        holderGeneration: context.holderGeneration,
+        turnId: context.turnId,
+        status: 'deliberated',
+        peerKind: 'formal_review',
+        closed: false,
+        runId,
+        updatedAt: now,
+      }
+      this.persist()
+
+      return {
+        status: 'ok',
+        run_id: runId,
+        revision: 1,
+        peer_kind: 'formal_review',
+        peer_provider: policy.peer_provider,
+        peer_runtime: policy.peer_runtime,
+        peer_model: policy.peer_model,
+        draft_withheld: true,
+        parallel_split_attached: false,
+        store_cut: context.storeCut,
+        peer_independent_draft: promptResult.text,
+        rounds_remaining: Math.max(0, policy.max_rounds - 1),
+      }
+    }
+
+    // Check for an unconsumed `running` or `ready` 1A parallel split for this Role1 holder & policy.
     let candidateSplit = this.latestActiveSplitForHolder(context.holderGeneration, policy)
     if (candidateSplit && candidateSplit.status === 'running') {
       const inFlight = this.inFlightSplits.get(candidateSplit.splitId)
@@ -1702,6 +2285,7 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
       const run: PersistedPeerDeliberationRun = {
         runId,
         holderGeneration: context.holderGeneration,
+        peerKind: 'role1_strategic',
         peerSessionId,
         peerProvider: policy.peer_provider,
         peerRuntime: policy.peer_runtime,
@@ -1764,7 +2348,7 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
       }
     }
 
-    // Wait for any unrelated in-flight background split before using the shared ACP backend.
+    // Wait for any unrelated in-flight background split before using Role1's ACP slot.
     try {
       await this.awaitAnyInFlightSplits(context.signal)
     } catch (error) {
@@ -1792,6 +2376,7 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
           policy,
           existingSessionId,
           caller: context.caller,
+          peerKind: 'role1_strategic',
         },
         context.signal,
       )
@@ -1828,6 +2413,7 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
     const run: PersistedPeerDeliberationRun = {
       runId,
       holderGeneration: context.holderGeneration,
+      peerKind: 'role1_strategic',
       peerSessionId: session.sessionId,
       peerProvider: policy.peer_provider,
       peerRuntime: policy.peer_runtime,
@@ -1893,6 +2479,7 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
     context: Role1PeerExecutionContext,
     policy: PairedRole1CollaborationPolicy,
   ): Promise<JsonObject> {
+    const peerKind: PeerDeliberationKind = context.peerKind ?? 'role1_strategic'
     for (const disallowed of ['question', 'draft', 'store_refs', 'summary', 'unresolved_disagreements']) {
       if (rawArgs[disallowed] !== undefined) {
         return {
@@ -1927,12 +2514,15 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
         error: { code: 'peer_run_not_found', message: `Deliberation run not found: ${runId}` },
       }
     }
-    if (run.holderGeneration !== context.holderGeneration) {
+    if (run.holderGeneration !== context.holderGeneration || (run.peerKind ?? 'role1_strategic') !== peerKind) {
       return {
         status: 'error',
         error: {
           code: 'peer_run_holder_mismatch',
-          message: 'Deliberation run belongs to another Role1 holder generation.',
+          message:
+            peerKind === 'formal_review'
+              ? 'Deliberation run belongs to another participant or formal review execution.'
+              : 'Deliberation run belongs to another Role1 holder generation.',
         },
       }
     }
@@ -1967,38 +2557,61 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
       return this.handlePeerUnavailable(
         context,
         policy,
-        new Error('No Role1 peer backend is configured on this Host'),
+        new Error('No peer backend is configured on this Host'),
         runId,
       )
-    }
-
-    try {
-      await this.awaitAnyInFlightSplits(context.signal)
-    } catch (error) {
-      return this.handlePeerUnavailable(context, policy, error, runId)
     }
 
     const revealDraftNow = !run.draftRevealed
     let session: Role1PeerSessionResult
     let promptResult: { text: string; stopReason: string }
-    this.foregroundPromptActive = true
-    try {
-      session = await this.backend.ensureSession(
-        {
-          missionId: this.missionId,
-          holderGeneration: context.holderGeneration,
-          policy,
-          existingSessionId: run.peerSessionId || null,
-          caller: context.caller,
-        },
-        context.signal,
-      )
-      const prompt = buildExchangePrompt(run, message, revealDraftNow)
-      promptResult = await this.backend.prompt(session.sessionId, prompt, context.signal)
-    } catch (error) {
-      return this.handlePeerUnavailable(context, policy, error, runId)
-    } finally {
-      this.foregroundPromptActive = false
+
+    if (peerKind === 'formal_review') {
+      try {
+        session = await this.backend.ensureSession(
+          {
+            missionId: this.missionId,
+            holderGeneration: context.holderGeneration,
+            policy,
+            existingSessionId: run.peerSessionId || null,
+            caller: context.caller,
+            peerKind: 'formal_review',
+            formalReviewRole: run.formalReviewRole ?? context.formalReview?.role,
+          },
+          context.signal,
+        )
+        const prompt = buildFormalReviewExchangePrompt(run, message, revealDraftNow)
+        promptResult = await this.backend.prompt(session.sessionId, prompt, context.signal)
+      } catch (error) {
+        return this.handlePeerUnavailable(context, policy, error, runId)
+      }
+    } else {
+      try {
+        await this.awaitAnyInFlightSplits(context.signal)
+      } catch (error) {
+        return this.handlePeerUnavailable(context, policy, error, runId)
+      }
+
+      this.foregroundPromptActive = true
+      try {
+        session = await this.backend.ensureSession(
+          {
+            missionId: this.missionId,
+            holderGeneration: context.holderGeneration,
+            policy,
+            existingSessionId: run.peerSessionId || null,
+            caller: context.caller,
+            peerKind: 'role1_strategic',
+          },
+          context.signal,
+        )
+        const prompt = buildExchangePrompt(run, message, revealDraftNow)
+        promptResult = await this.backend.prompt(session.sessionId, prompt, context.signal)
+      } catch (error) {
+        return this.handlePeerUnavailable(context, policy, error, runId)
+      } finally {
+        this.foregroundPromptActive = false
+      }
     }
 
     const now = new Date().toISOString()
@@ -2018,19 +2631,22 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
       ...(parsedVerdict.dissentStatement ? { peerDissentStatement: parsedVerdict.dissentStatement } : {}),
       createdAt: now,
     })
-    this.state.holders[context.holderGeneration] = {
-      holderGeneration: context.holderGeneration,
-      peerSessionId: session.sessionId,
-      peerProvider: policy.peer_provider,
-      peerRuntime: policy.peer_runtime,
-      peerModel: policy.peer_model,
-      peerReasoningEffort: policy.peer_reasoning_effort,
-      updatedAt: now,
+    if (peerKind === 'role1_strategic') {
+      this.state.holders[context.holderGeneration] = {
+        holderGeneration: context.holderGeneration,
+        peerSessionId: session.sessionId,
+        peerProvider: policy.peer_provider,
+        peerRuntime: policy.peer_runtime,
+        peerModel: policy.peer_model,
+        peerReasoningEffort: policy.peer_reasoning_effort,
+        updatedAt: now,
+      }
     }
     this.state.turnMarkers[turnMarkerKey(context.holderGeneration, context.turnId)] = {
       holderGeneration: context.holderGeneration,
       turnId: context.turnId,
       status: 'deliberated',
+      ...(peerKind === 'formal_review' ? { peerKind } : {}),
       closed: false,
       runId,
       updatedAt: now,
@@ -2042,6 +2658,7 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
       status: 'ok',
       run_id: run.runId,
       revision: run.revision,
+      ...(peerKind === 'formal_review' ? { peer_kind: 'formal_review' } : {}),
       draft_revealed: true,
       peer_response: promptResult.text,
       peer_verdict: parsedVerdict.verdict,
@@ -2055,6 +2672,7 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
     rawArgs: Record<string, unknown>,
     context: Role1PeerExecutionContext,
   ): Promise<JsonObject> {
+    const peerKind: PeerDeliberationKind = context.peerKind ?? 'role1_strategic'
     for (const disallowed of ['question', 'draft', 'store_refs', 'message']) {
       if (rawArgs[disallowed] !== undefined) {
         return {
@@ -2103,12 +2721,15 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
         error: { code: 'peer_run_not_found', message: `Deliberation run not found: ${runId}` },
       }
     }
-    if (run.holderGeneration !== context.holderGeneration) {
+    if (run.holderGeneration !== context.holderGeneration || (run.peerKind ?? 'role1_strategic') !== peerKind) {
       return {
         status: 'error',
         error: {
           code: 'peer_run_holder_mismatch',
-          message: 'Deliberation run belongs to another Role1 holder generation.',
+          message:
+            peerKind === 'formal_review'
+              ? 'Deliberation run belongs to another participant or formal review execution.'
+              : 'Deliberation run belongs to another Role1 holder generation.',
         },
       }
     }
@@ -2130,13 +2751,16 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
       }
     }
 
-    // Enforce mandatory exchange (peer must review and critique Role1's revealed draft before close).
+    // Enforce mandatory exchange (peer must review and critique revealed draft before close).
     if (run.rounds.length < 2 || !run.draftRevealed) {
       return {
         status: 'error',
         error: {
           code: 'peer_exchange_required',
-          message: 'Complete at least one exchange round so the peer reviews and critiques Role1 draft before closing.',
+          message:
+            peerKind === 'formal_review'
+              ? 'Complete at least one exchange round so the peer reviews and critiques your draft review/decision before closing.'
+              : 'Complete at least one exchange round so the peer reviews and critiques Role1 draft before closing.',
         },
       }
     }
@@ -2194,6 +2818,7 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
       holderGeneration: context.holderGeneration,
       turnId: context.turnId,
       status: 'deliberated',
+      ...(peerKind === 'formal_review' ? { peerKind } : {}),
       closed: true,
       runId,
       resolution,
@@ -2201,24 +2826,39 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
     }
     this.persist()
 
+    if (peerKind === 'formal_review') {
+      // Ephemeral formal-review ACP session is no longer needed once deliberation closes.
+      await this.backend?.closeSession?.(context.holderGeneration).catch(() => undefined)
+    }
+
     return {
       status: 'closed',
       run_id: run.runId,
       revision: run.revision,
+      ...(peerKind === 'formal_review' ? { peer_kind: 'formal_review', formal_submission_unlocked: true } : {}),
       resolution,
       peer_verdict: run.peerVerdict ?? null,
       ...(run.peerFinalDissent ? { peer_final_dissent: run.peerFinalDissent } : {}),
+      ...(peerKind === 'formal_review' && resolution === 'resolved_with_dissent'
+        ? {
+            adjudication_reminder:
+              'Formal submission is now unlocked (you retain formal adjudication authority; the peer cannot unilaterally veto). Before submitting, directly address or explicitly preserve the Gemini peer\'s concrete unresolved mathematical objections in your formal review or decision.',
+          }
+        : {}),
       provenance: 'paired_deliberated',
     }
   }
 
   recordConsequentialWrite(input: Role1ConsequentialWriteInput): Promise<Role1ProvenanceRecord> {
-    return this.serialized(async () => {
+    const peerKind: PeerDeliberationKind = input.peerKind ?? 'role1_strategic'
+    const scopeKey = peerKind === 'formal_review' ? input.holderGeneration : ROLE1_SLOT_KEY
+    return this.serializedForScope(scopeKey, async () => {
       this.ensureLoaded()
       const now = new Date().toISOString()
       let provenance: Role1TurnProvenance
       let runId: string | null = null
       let errorCode: string | null = null
+      let resolution: PeerDeliberationResolution | null = null
 
       if (input.policy.mode !== 'paired') {
         provenance = 'solo_selected'
@@ -2226,12 +2866,19 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
         const marker = this.state.turnMarkers[turnMarkerKey(input.holderGeneration, input.turnId)]
         const explicitRun =
           input.authorizedRunId ? this.state.runs[input.authorizedRunId] ?? null : null
-        if (explicitRun && explicitRun.holderGeneration === input.holderGeneration && explicitRun.status === 'closed') {
+        if (
+          explicitRun &&
+          explicitRun.holderGeneration === input.holderGeneration &&
+          (explicitRun.peerKind ?? 'role1_strategic') === peerKind &&
+          explicitRun.status === 'closed'
+        ) {
           provenance = 'paired_deliberated'
           runId = explicitRun.runId
+          resolution = explicitRun.resolution ?? 'agreed'
         } else if (marker?.status === 'deliberated') {
           provenance = 'paired_deliberated'
           runId = marker.runId ?? null
+          resolution = marker.resolution ?? null
         } else if (marker?.status === 'peer_unavailable') {
           provenance = 'peer_unavailable'
           runId = marker.runId ?? null
@@ -2240,8 +2887,9 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
           provenance = 'skipped_consultation'
         }
 
-        // Consume the closed deliberation run's commit window on strategic writes so the next turn re-locks.
-        const strategicWrite =
+        // Consume the closed deliberation run's commit window on gated writes so subsequent turns re-lock cleanly.
+        const gatedWrite =
+          peerKind === 'formal_review' ||
           Boolean(input.authorizedRunId) ||
           isRole1StrategicWriteLocked({
             tool: input.tool,
@@ -2249,15 +2897,13 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
             input: input.inputArgs,
             targetAssignmentRole: input.targetAssignmentRole,
           })
-        if (strategicWrite && runId) {
+        if (gatedWrite && runId) {
           const closedRun = this.state.runs[runId]
           if (closedRun && closedRun.status === 'closed') {
             if (!Array.isArray(closedRun.committedOperations)) {
               closedRun.committedOperations = []
             }
             if (closedRun.committedOperations.length === 0 && closedRun.closedTurnId !== input.turnId) {
-              // Bind paused-before-commit run to the resumed commit turn so subsequent writes in this same turn succeed,
-              // while the next turn after this commit automatically re-locks.
               closedRun.closedTurnId = input.turnId
             }
             if (!closedRun.committedOperations.includes(input.operationId)) {
@@ -2281,6 +2927,14 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
         runId,
         peerModel: input.policy.mode === 'paired' ? input.policy.peer_model : null,
         errorCode,
+        ...(peerKind === 'formal_review'
+          ? {
+              peerKind,
+              formalReviewRole: input.formalReviewRole ?? null,
+              formalTargetIdentity: input.formalTargetIdentity ?? null,
+              resolution,
+            }
+          : {}),
       }
       this.state.provenanceLog.push(entry)
       if (this.state.provenanceLog.length > MAX_PROVENANCE_LOG_ENTRIES) {

@@ -628,12 +628,29 @@ export function matchesFailedCalculationExit(record: CalculationRecord, outcome:
 
 async function isReceiptAbsentOnDisk(record: CalculationRecord): Promise<boolean> {
   // An existing receipt naming missing material is a different outcome. A missing
-  // workspace, a symlink or a failed directory read cannot prove the leaf was absent.
-  const receipt = record.plan.stateReceiptPath, parent = path.dirname(receipt)
-  if (path.resolve(receipt) !== receipt || !inside(record.workspaceRoot, receipt)) return false
-  try { if (await fs.promises.realpath(parent) !== parent) return false } catch { return false }
-  try { await fs.promises.lstat(receipt); return false }
-  catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT' }
+  // workspace, a symlink, a non-directory ancestor or a failed directory read
+  // cannot prove the leaf was absent. Missing subdirectories inside an existing
+  // canonical workspace prove the receipt leaf was never written.
+  const workspace = record.workspaceRoot, receipt = record.plan.stateReceiptPath, parent = path.dirname(receipt)
+  if (!path.isAbsolute(workspace) || path.resolve(workspace) !== workspace
+      || path.resolve(receipt) !== receipt || !inside(workspace, receipt)) return false
+  let cur = parent
+  let missingChild: string | null = null
+  while (cur === workspace || inside(workspace, cur)) {
+    let stat: fs.Stats
+    try { stat = await fs.promises.lstat(cur) }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || cur === workspace) return false
+      missingChild = cur
+      cur = path.dirname(cur)
+      continue
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) return false
+    try { if (await fs.promises.realpath(cur) !== cur) return false } catch { return false }
+    try { await fs.promises.lstat(missingChild ?? receipt); return false }
+    catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT' }
+  }
+  return false
 }
 
 /** Physical park evidence for a naturally failed registration. Its scientific disposition remains unresolved. */

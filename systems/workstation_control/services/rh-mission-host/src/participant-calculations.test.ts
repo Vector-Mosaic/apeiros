@@ -1869,3 +1869,136 @@ test('receipt accepts workspace-internal hardlinks on saved calculation files an
   assert.equal(symlinkDenied.state, 'pending')
   assert.equal(symlinkDenied.reason, 'calculation_saved_file_outside_workspace')
 })
+
+test('isFailedCalculationWithoutReceipt and inspectFailedRegistration allow missing receipt subdirectories inside canonical workspace while rejecting unsafe ancestors', async t => {
+  const setupFailed = async (relativeSegments: string[]) => {
+    const f = await fixture(t)
+    const stateReceiptPath = path.join(f.workspace, ...relativeSegments)
+    f.plan.stateReceiptPath = stateReceiptPath
+    const registered = await f.store.register('reg-missing-parent', caller, f.plan)
+    assert.equal(registered.plan.quotaPolicy, 'finish_local')
+    f.launch()
+    f.finish(1)
+    const command: ParticipantClosedNativeCustody['commands'][number] = {
+      turnId: f.target.turnId, itemId: f.target.itemId, processId: f.target.processId,
+      status: 'failed', exitCode: 1, descendantStatus: 'settled',
+    }
+    const { closed, execution } = closedStop(f, 1, [command])
+    execution.workspaceRoot = f.workspace
+    execution.closedNativeCustodies = {}
+    const state = {
+      executionId: caller.executionId, threadId: caller.nativeThreadId, freshness: 'fresh',
+      commandCoverage: 'connection_lifetime', control: { held: true, custodyId: closed.custodyId, admittedTools: 0 },
+      commands: [command],
+    }
+    const boundary = { readManagedParticipantState: async () => state } as unknown as ParticipantNativeExecution
+    const maintenance: Array<Pick<ParticipantPause, 'operation_id' | 'reason'>> = [
+      { operation_id: 'maintenance-hold', reason: 'maintenance' },
+    ]
+    const stop = createParticipantCalculationStop(
+      { lookupExecution: () => execution, boundaryForExecution: () => boundary },
+      f.store,
+      () => maintenance,
+    )
+    const observed = await f.store.stop(caller.executionId, f.plan.calculationId, 'maintenance-hold')
+    assert.equal(observed.state, 'pending')
+    assert.equal(observed.reason, 'calculation_workload_receipt_or_material_missing')
+    const record = (await f.store.read(caller.executionId, f.plan.calculationId))!
+    const original = record.observation!
+    const report = { ...original, calculation_id: record.plan.calculationId }
+    return { f, record, original, report, closed, execution, stop, stateReceiptPath }
+  }
+
+  // 1. Immediate receipt parent directory was never created (1 level missing).
+  {
+    const s = await setupFailed(['records', 'receipt.json'])
+    assert.equal(await isFailedCalculationWithoutReceipt(s.record, s.original, s.closed), true)
+    const archived = await inspectFailedRegistration(s.record.missionId, s.execution, [s.closed], s.record, s.report)
+    assert.equal(archived.absent_receipt_path, s.stateReceiptPath)
+    const parked = await s.stop(caller.executionId, 'maintenance-hold')
+    assert.equal(parked.status, 'ready')
+    assert.equal((parked.calculations as CalculationDisposition[])[0]!.state, 'failed_without_receipt')
+  }
+
+  // 2. Deeply nested missing receipt subdirectories inside a valid canonical workspaceRoot
+  //    (both with zero existing subdirs and with a partial canonical prefix created).
+  {
+    const s = await setupFailed(['managed-four-coordinate-v1', 'records', 'deep', 'receipt.json'])
+    assert.equal(await isFailedCalculationWithoutReceipt(s.record, s.original, s.closed), true)
+    const archived = await inspectFailedRegistration(s.record.missionId, s.execution, [s.closed], s.record, s.report)
+    assert.equal(archived.absent_receipt_path, s.stateReceiptPath)
+    const parked = await s.stop(caller.executionId, 'maintenance-hold')
+    assert.equal(parked.status, 'ready')
+    assert.equal((parked.calculations as CalculationDisposition[])[0]!.state, 'failed_without_receipt')
+
+    // Partial existing real prefix directory with deeper missing subdir still proves absence.
+    await fs.promises.mkdir(path.join(s.f.workspace, 'managed-four-coordinate-v1'), { mode: 0o700 })
+    assert.equal(await isFailedCalculationWithoutReceipt(s.record, s.original, s.closed), true)
+    const archivedPartial = await inspectFailedRegistration(s.record.missionId, s.execution, [s.closed], s.record, s.report)
+    assert.equal(archivedPartial.absent_receipt_path, s.stateReceiptPath)
+  }
+
+  // 3. Existing symlink ancestor inside workspaceRoot (to an existing dir, a nested dir, or dangling) fails closed.
+  {
+    const s = await setupFailed(['managed', 'records', 'receipt.json'])
+    const externalDir = path.join(s.f.root, 'external-dir')
+    await fs.promises.mkdir(externalDir, { mode: 0o700 })
+    const linkPath = path.join(s.f.workspace, 'managed')
+
+    // Symlink ancestor to an existing external directory without the missing subdir.
+    await fs.promises.symlink(externalDir, linkPath)
+    assert.equal(await isFailedCalculationWithoutReceipt(s.record, s.original, s.closed), false)
+    await assert.rejects(inspectFailedRegistration(s.record.missionId, s.execution, [s.closed], s.record, s.report), /unconfirmed/)
+    assert.equal((await s.stop(caller.executionId, 'maintenance-hold')).status, 'pending')
+
+    // Symlink ancestor to an existing external directory where the immediate parent exists via the symlink.
+    await fs.promises.mkdir(path.join(externalDir, 'records'), { mode: 0o700 })
+    assert.equal(await isFailedCalculationWithoutReceipt(s.record, s.original, s.closed), false)
+    await assert.rejects(inspectFailedRegistration(s.record.missionId, s.execution, [s.closed], s.record, s.report), /unconfirmed/)
+
+    // Dangling symlink ancestor inside workspaceRoot.
+    await fs.promises.unlink(linkPath)
+    await fs.promises.symlink(path.join(s.f.root, 'dangling-target'), linkPath)
+    assert.equal(await isFailedCalculationWithoutReceipt(s.record, s.original, s.closed), false)
+    await assert.rejects(inspectFailedRegistration(s.record.missionId, s.execution, [s.closed], s.record, s.report), /unconfirmed/)
+  }
+
+  // 4. Non-directory file blocking a parent segment (both direct parent and intermediate ancestor) fails closed.
+  {
+    const sDirect = await setupFailed(['records', 'receipt.json'])
+    await fs.promises.writeFile(path.join(sDirect.f.workspace, 'records'), 'not-a-directory', { mode: 0o600 })
+    assert.equal(await isFailedCalculationWithoutReceipt(sDirect.record, sDirect.original, sDirect.closed), false)
+    await assert.rejects(inspectFailedRegistration(sDirect.record.missionId, sDirect.execution, [sDirect.closed], sDirect.record, sDirect.report), /unconfirmed/)
+    assert.equal((await sDirect.stop(caller.executionId, 'maintenance-hold')).status, 'pending')
+
+    const sMid = await setupFailed(['managed', 'records', 'receipt.json'])
+    await fs.promises.writeFile(path.join(sMid.f.workspace, 'managed'), 'not-a-directory', { mode: 0o600 })
+    assert.equal(await isFailedCalculationWithoutReceipt(sMid.record, sMid.original, sMid.closed), false)
+    await assert.rejects(inspectFailedRegistration(sMid.record.missionId, sMid.execution, [sMid.closed], sMid.record, sMid.report), /unconfirmed/)
+  }
+
+  // 5. Missing workspaceRoot itself fails closed.
+  {
+    const s = await setupFailed(['records', 'receipt.json'])
+    await fs.promises.rm(s.f.workspace, { recursive: true, force: true })
+    assert.equal(await isFailedCalculationWithoutReceipt(s.record, s.original, s.closed), false)
+    await assert.rejects(inspectFailedRegistration(s.record.missionId, s.execution, [s.closed], s.record, s.report), /unconfirmed/)
+    assert.equal((await s.stop(caller.executionId, 'maintenance-hold')).status, 'pending')
+  }
+
+  // 6. Existing receipt file (or dangling symlink at the receipt path) fails closed.
+  {
+    const s = await setupFailed(['records', 'receipt.json'])
+    await fs.promises.mkdir(path.dirname(s.stateReceiptPath), { recursive: true, mode: 0o700 })
+    await s.f.receipt('saved')
+    await fs.promises.unlink(path.join(s.f.workspace, 'state.json'))
+    assert.equal(await isFailedCalculationWithoutReceipt(s.record, s.original, s.closed), false)
+    await assert.rejects(inspectFailedRegistration(s.record.missionId, s.execution, [s.closed], s.record, s.report), /unconfirmed/)
+    assert.equal((await s.stop(caller.executionId, 'maintenance-hold')).status, 'pending')
+
+    await fs.promises.unlink(s.stateReceiptPath)
+    await fs.promises.symlink(path.join(s.f.root, 'dangling-receipt'), s.stateReceiptPath)
+    assert.equal(await isFailedCalculationWithoutReceipt(s.record, s.original, s.closed), false)
+    await assert.rejects(inspectFailedRegistration(s.record.missionId, s.execution, [s.closed], s.record, s.report), /unconfirmed/)
+  }
+})

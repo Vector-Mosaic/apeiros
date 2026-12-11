@@ -2,7 +2,12 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
 import { BSD_PROJECT_ID } from './scientific-project.js'
-import { effectiveParticipantModelRequest, type ParticipantModelPolicy } from './participant-model-policy.js'
+import {
+  effectiveParticipantModelRequest,
+  participantFormalReviewCollaborationText,
+  participantRole1CollaborationText,
+  type ParticipantModelPolicy,
+} from './participant-model-policy.js'
 
 const POLICY: ParticipantModelPolicy = {
   expectedModelProvider: 'openai', expectedModel: 'gpt-6-astra', reasoningEffort: 'ultra',
@@ -132,4 +137,69 @@ test('only an earlier BSD reader receives the corrected current target handle on
   assert.deepEqual(effectiveParticipantModelRequest(corrected, policy), corrected)
   assert.doesNotMatch(effectiveParticipantModelRequest(old, POLICY).developerInstructions, /Your original reader/)
   assert.doesNotMatch(effectiveParticipantModelRequest(originalRequest(), policy).developerInstructions, /Your original reader/)
+})
+
+test('formal-review paired collaboration policy applies only to gated A1 and pivotal formal review roles in paired mode', () => {
+  const paired = {
+    mode: 'paired' as const,
+    peer_provider: 'antigravity' as const,
+    peer_runtime: 'agy_acp' as const,
+    peer_model: 'gemini-4-neon',
+    peer_reasoning_effort: 'xhigh',
+    max_rounds: 3,
+    on_peer_unavailable: 'degrade_to_solo_with_notice' as const,
+  }
+  const solo = { mode: 'solo' as const }
+
+  // Solo mode produces zero formal-review collaboration text.
+  for (const role of ['candidate_a1_reviewer', 'admitter', 'admission_reviewer'] as const) {
+    assert.equal(
+      participantFormalReviewCollaborationText({ ...POLICY, role, role1Collaboration: solo, formalReviewPeerGated: true }),
+      null,
+    )
+  }
+
+  // Non-formal roles and routine intermediate admission_reviewer produce zero formal-review text in paired mode.
+  assert.equal(participantFormalReviewCollaborationText({ ...POLICY, role: 'role1', role1Collaboration: paired }), null)
+  assert.equal(participantFormalReviewCollaborationText({ ...POLICY, role: 'researcher', role1Collaboration: paired }), null)
+  assert.equal(participantFormalReviewCollaborationText({ ...POLICY, role: 'admission_reviewer', role1Collaboration: paired }), null)
+  assert.equal(
+    participantFormalReviewCollaborationText({ ...POLICY, role: 'admission_reviewer', role1Collaboration: paired, formalReviewPeerGated: false }),
+    null,
+  )
+
+  // Gated formal review roles receive concise adversarial formal-review paired guidance (NOT Role1 strategic text).
+  for (const [role, gated] of [
+    ['candidate_a1_reviewer', true],
+    ['admitter', true],
+    ['admission_reviewer', true],
+  ] as const) {
+    const p: ParticipantModelPolicy = { ...POLICY, role, role1Collaboration: paired, formalReviewPeerGated: gated }
+    assert.equal(participantRole1CollaborationText(p), null)
+    const text = participantFormalReviewCollaborationText(p)
+    assert.ok(text, `expected formal review collaboration text for ${role}`)
+    assert.match(text, /rh_mission_peer_discuss/)
+    assert.match(text, /operation="peer_discuss"/)
+    assert.match(text, /fail_closed_pause/)
+    assert.match(text, /isolated ephemeral read-only session with no Role1 history/)
+    assert.match(text, /peer agreement is never mathematical proof/)
+    assert.doesNotMatch(text, /record_strategy/)
+
+    const effective = effectiveParticipantModelRequest(originalRequest(), p)
+    assert.ok(effective.developerInstructions.includes(text))
+  }
+
+  // Routine intermediate admission_reviewer gets identical developerInstructions to solo mode.
+  const intermediatePaired = effectiveParticipantModelRequest(originalRequest(), {
+    ...POLICY,
+    role: 'admission_reviewer',
+    role1Collaboration: paired,
+    formalReviewPeerGated: false,
+  })
+  const intermediateSolo = effectiveParticipantModelRequest(originalRequest(), {
+    ...POLICY,
+    role: 'admission_reviewer',
+    role1Collaboration: solo,
+  })
+  assert.equal(intermediatePaired.developerInstructions, intermediateSolo.developerInstructions)
 })

@@ -21,15 +21,28 @@ import {
   type ParticipantOperationalControl,
   type ParticipantToolOwners,
 } from './participant-host.js'
-import { effectiveParticipantModelRequest, participantRole1CollaborationText } from './participant-model-policy.js'
+import {
+  effectiveParticipantModelRequest,
+  participantFormalReviewCollaborationText,
+  participantRole1CollaborationText,
+} from './participant-model-policy.js'
 import {
   AcpRole1PeerBackend,
+  COMPLETE_CLAIM_ADMISSION_CASE_PREFIX,
+  FORMAL_REVIEW_PEER_DISCUSS_ORGANIZATION_GUIDE,
+  FORMAL_REVIEW_PEER_DISCUSS_TOOL_SPEC,
+  FORMAL_REVIEW_PEER_RULE_CONTENT,
+  INTERMEDIATE_ADMISSION_CASE_PREFIX,
   PEER_DISCUSS_ORGANIZATION_OPERATION,
   PEER_DISCUSS_TOOL_NAME,
   PEER_DISCUSS_TOOL_SPEC,
   PEER_FORMAL_REVIEW_ROLES,
   Role1PeerDeliberationController,
   buildDefaultPeerReadOnlyTools,
+  formalReviewScopeKey,
+  isFormalReviewPeerEligible,
+  isFormalReviewPeerGated,
+  isIntermediateAdmissionCaseIdentity,
   isRole1StrategicWriteLocked,
   parsePeerExchangeVerdict,
   type PairedRole1CollaborationPolicy,
@@ -38,6 +51,7 @@ import {
 } from './participant-peer-discuss.js'
 import { participantRuntimeHelperAuthorityText, participantRuntimePolicyText } from './participant-runtime-policy.js'
 import { ParticipantStateStore } from './participant-state.js'
+import { BSD_PROJECT_ID, RH_PROJECT_ID } from './scientific-project.js'
 
 const PAIRED_POLICY: PairedRole1CollaborationPolicy = {
   mode: 'paired',
@@ -80,6 +94,7 @@ async function withTempDir<T>(prefix: string, fn: (dir: string) => Promise<T>): 
 class FakePeerBackend implements Role1PeerBackend {
   readonly sessionRequests: Role1PeerSessionRequest[] = []
   readonly prompts: Array<{ sessionId: string; text: string }> = []
+  readonly closedSessions: string[] = []
   cancelled = 0
   closed = 0
   nextError: Error | null = null
@@ -121,6 +136,10 @@ class FakePeerBackend implements Role1PeerBackend {
 
   async cancelActive() {
     this.cancelled += 1
+  }
+
+  async closeSession(scopeKey: string) {
+    this.closedSessions.push(scopeKey)
   }
 
   async close() {
@@ -2370,5 +2389,1128 @@ test('Option 2 Suite 7: solo mode has zero strategic write-lock and zero orient 
     assert.equal(assignSolo.success, true)
     assert.equal(backend.prompts.length, 0)
     assert.equal(h.peerController.readProvenanceLog().at(-1)?.provenance, 'solo_selected')
+  })
+})
+
+// ============================================================================
+// Pivotal & A1 Formal Review Host-Enforced Cross-Model Peer Participation Tests
+// ============================================================================
+
+test('Formal Review Suite 1: scope classifier and dedicated adversarial review peer rule content', () => {
+  const a1CaseId = `${COMPLETE_CLAIM_ADMISSION_CASE_PREFIX}${'a'.repeat(64)}`
+  const interCaseId = `${INTERMEDIATE_ADMISSION_CASE_PREFIX}${'b'.repeat(64)}`
+  const candId = 'candidate-complete-rh-1'
+
+  assert.equal(isIntermediateAdmissionCaseIdentity(interCaseId), true)
+  assert.equal(isIntermediateAdmissionCaseIdentity(`evidence:${interCaseId}`), true)
+  assert.equal(isIntermediateAdmissionCaseIdentity(a1CaseId), false)
+  assert.equal(isIntermediateAdmissionCaseIdentity(candId), false)
+  assert.equal(isIntermediateAdmissionCaseIdentity(null), false)
+
+  // candidate_a1_reviewer and admitter are ALWAYS eligible & gated in paired mode.
+  assert.equal(isFormalReviewPeerEligible('candidate_a1_reviewer', candId), true)
+  assert.equal(isFormalReviewPeerEligible('candidate_a1_reviewer', null), true)
+  assert.equal(isFormalReviewPeerEligible('admitter', interCaseId), true)
+  assert.equal(isFormalReviewPeerEligible('admitter', a1CaseId), true)
+  assert.equal(isFormalReviewPeerGated('candidate_a1_reviewer', candId, PAIRED_POLICY), true)
+  assert.equal(isFormalReviewPeerGated('admitter', interCaseId, PAIRED_POLICY), true)
+  assert.equal(isFormalReviewPeerGated('admitter', a1CaseId, PAIRED_POLICY), true)
+
+  // admission_reviewer is gated ONLY for A1 complete-target Cases; routine intermediate stays unlocked!
+  assert.equal(isFormalReviewPeerEligible('admission_reviewer', a1CaseId), true)
+  assert.equal(isFormalReviewPeerGated('admission_reviewer', a1CaseId, PAIRED_POLICY), true)
+  assert.equal(isFormalReviewPeerEligible('admission_reviewer', interCaseId), false)
+  assert.equal(isFormalReviewPeerGated('admission_reviewer', interCaseId, PAIRED_POLICY), false)
+  assert.equal(isFormalReviewPeerEligible('admission_reviewer', `evidence:${interCaseId}`), false)
+  assert.equal(isFormalReviewPeerEligible('admission_reviewer', null), false)
+
+  // Non-formal roles and solo mode are NEVER gated.
+  assert.equal(isFormalReviewPeerGated('role1', a1CaseId, PAIRED_POLICY), false)
+  assert.equal(isFormalReviewPeerGated('researcher', a1CaseId, PAIRED_POLICY), false)
+  assert.equal(isFormalReviewPeerGated('closeout', a1CaseId, PAIRED_POLICY), false)
+  assert.equal(isFormalReviewPeerGated('candidate_a1_reviewer', candId, SOLO_POLICY), false)
+  assert.equal(isFormalReviewPeerGated('admitter', a1CaseId, SOLO_POLICY), false)
+  assert.equal(isFormalReviewPeerGated('admission_reviewer', a1CaseId, SOLO_POLICY), false)
+
+  // Dedicated adversarial mathematical review peer rule covers all 5 audit dimensions + verdict footer
+  // and does NOT contain Role1 portfolio / zero-based-continuation language.
+  assert.ok(FORMAL_REVIEW_PEER_RULE_CONTENT.includes('trigger: always_on'))
+  assert.ok(FORMAL_REVIEW_PEER_RULE_CONTENT.includes('Exact statement, hypotheses, quantifiers, domains, normalizations'))
+  assert.ok(FORMAL_REVIEW_PEER_RULE_CONTENT.includes('External literature and preprint reliance'))
+  assert.ok(FORMAL_REVIEW_PEER_RULE_CONTENT.includes('arXiv'))
+  assert.ok(FORMAL_REVIEW_PEER_RULE_CONTENT.includes('Circular reliance on the target conjecture'))
+  assert.ok(FORMAL_REVIEW_PEER_RULE_CONTENT.includes('Computational and formal claims'))
+  assert.ok(FORMAL_REVIEW_PEER_RULE_CONTENT.includes('Local, ramification, bad-reduction, singular, and boundary edge cases'))
+  assert.ok(FORMAL_REVIEW_PEER_RULE_CONTENT.includes('PEER_VERDICT: CONCUR'))
+  assert.ok(FORMAL_REVIEW_PEER_RULE_CONTENT.includes('PEER_VERDICT: CONTINUE'))
+  assert.ok(FORMAL_REVIEW_PEER_RULE_CONTENT.includes('PEER_VERDICT: DISSENT'))
+  assert.ok(FORMAL_REVIEW_PEER_RULE_CONTENT.includes('PEER_DISSENT_STATEMENT:'))
+  assert.equal(FORMAL_REVIEW_PEER_RULE_CONTENT.includes('zero-based continuation'), false)
+  assert.equal(FORMAL_REVIEW_PEER_RULE_CONTENT.includes('one-sided non-terminating searches'), false)
+  assert.equal(FORMAL_REVIEW_PEER_RULE_CONTENT.includes('Role1'), false)
+
+  // Runtime policy delivery includes formal-review guidance ONLY for gated formal reviews in paired mode.
+  const basePolicy = {
+    expectedModelProvider: 'openai' as const,
+    expectedModel: 'gpt-6.2-astra',
+    reasoningEffort: 'ultra',
+    helperReasoningEffort: 'high',
+  }
+  const helperAuth = participantRuntimeHelperAuthorityText(true)
+  const gatedText = participantFormalReviewCollaborationText({
+    ...basePolicy,
+    role: 'admission_reviewer',
+    role1Collaboration: PAIRED_POLICY,
+    formalReviewPeerGated: true,
+  })
+  assert.ok(gatedText?.includes('fail_closed_pause'))
+  assert.equal(
+    participantFormalReviewCollaborationText({
+      ...basePolicy,
+      role: 'admission_reviewer',
+      role1Collaboration: PAIRED_POLICY,
+      formalReviewPeerGated: false,
+    }),
+    null,
+  )
+  const runtimeGated = participantRuntimePolicyText({
+    ...basePolicy,
+    role: 'admission_reviewer',
+    role1Collaboration: PAIRED_POLICY,
+    formalReviewPeerGated: true,
+    policyRevision: 'mission@1:' + 'a'.repeat(64),
+    allowInternalHelpers: true,
+    developerInstructions: `Base.\n${helperAuth}`,
+  })
+  assert.ok(runtimeGated.includes(gatedText!))
+})
+
+test('Formal Review Suite 2: AcpRole1PeerBackend isolates concurrent Role1 and formal-review ACP slots, rules, bridges, and closeSession', async () => {
+  await withTempDir('rh-peer-formal-acp-iso-', async (dir) => {
+    const dispatchedCalls: Array<{ tool: string; args: Record<string, unknown>; callerId: string }> = []
+    const mockAgyPath = path.join(dir, 'mock-concurrent-agy')
+    await fs.promises.writeFile(
+      mockAgyPath,
+      `#!/usr/bin/env node
+const { spawn } = require('node:child_process');
+const path = require('node:path');
+const readline = require('node:readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let sid = null;
+let mcpSpec = null;
+const wsName = path.basename(process.cwd());
+function send(m) { process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\\n'); }
+function callMcp(spec, name, args) {
+  return new Promise((resolve, reject) => {
+    const c = spawn(spec.command, spec.args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    const crl = readline.createInterface({ input: c.stdout, crlfDelay: Infinity });
+    crl.on('line', (l) => {
+      if (!l.trim()) return;
+      const m = JSON.parse(l);
+      if (m.id === 1) {
+        c.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} }) + '\\n');
+        c.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name, arguments: args } }) + '\\n');
+      } else if (m.id === 2) {
+        crl.close();
+        c.stdin.end();
+        c.once('close', () => resolve(m));
+      }
+    });
+    c.on('error', reject);
+    c.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {} } }) + '\\n');
+  });
+}
+rl.on('line', async (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  else if (msg.method === 'session/new' || msg.method === 'session/resume') {
+    sid = msg.params.sessionId || ('acp-sess-' + wsName + '-' + process.pid);
+    mcpSpec = (msg.params.mcpServers || [])[0];
+    send({ id: msg.id, result: { sessionId: sid, models: { currentModelId: 'gemini-4-neon-xhigh', availableModels: [{ modelId: 'gemini-4-neon-xhigh' }] } } });
+  } else if (msg.method === 'session/set_model') {
+    send({ id: msg.id, result: { models: { currentModelId: msg.params.modelId } } });
+  } else if (msg.method === 'session/prompt') {
+    const text = (msg.params.prompt || []).map((p) => p.text || '').join('\\n');
+    await new Promise((r) => setTimeout(r, text.includes('[SLOW]') ? 40 : 10));
+    const readRes = await callMcp(mcpSpec, 'rh_mission', { operation: 'retrieve', input: { handle: 'candidate:c1@1' }, toolSummary: 'retrieve' });
+    const formalWriteAttempt = await callMcp(mcpSpec, 'rh_mission_a1_review', { mode: 'submit' });
+    send({
+      method: 'session/update',
+      params: {
+        sessionId: sid,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: JSON.stringify({ sid, wsName, tag: text.slice(0, 40), readOk: !readRes.result?.isError, formalWriteErr: formalWriteAttempt.error?.code ?? null }) },
+        },
+      },
+    });
+    send({ id: msg.id, result: { stopReason: 'end_turn' } });
+  }
+});
+`,
+      { mode: 0o755 },
+    )
+    const sha = createHash('sha256').update(await fs.promises.readFile(mockAgyPath)).digest('hex')
+
+    const formalCaller: ParticipantBinding = {
+      participantId: 'p-a1-reviewer-1',
+      executionId: 'exec-a1-wire',
+      nativeThreadId: 'thread-a1-wire',
+    }
+    const formalScope = formalReviewScopeKey(formalCaller.executionId)
+
+    const backend = new AcpRole1PeerBackend({
+      runtimeDir: dir,
+      repoRoot: dir,
+      agyCliPath: mockAgyPath,
+      agyCliSha256: sha,
+      agyAuthMode: 'gemini_api_key',
+      agyGeminiApiKey: 'test-peer-key',
+      readOnlyTools: buildDefaultPeerReadOnlyTools(),
+      readOnlyToolHandler: async (toolName, args, caller) => {
+        dispatchedCalls.push({ tool: toolName, args, callerId: caller.participantId })
+        return { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify({ ok: true, caller: caller.participantId }) }] }
+      },
+    })
+
+    try {
+      const role1Sess = await backend.ensureSession({
+        missionId: 'mission.example.rh.fixture1',
+        holderGeneration: CALLER_A.participantId,
+        policy: PAIRED_POLICY,
+        existingSessionId: null,
+        caller: CALLER_A,
+        peerKind: 'role1_strategic',
+      })
+      const formalSess = await backend.ensureSession({
+        missionId: 'mission.example.rh.fixture1',
+        holderGeneration: formalScope,
+        policy: PAIRED_POLICY,
+        existingSessionId: null,
+        caller: formalCaller,
+        peerKind: 'formal_review',
+        formalReviewRole: 'candidate_a1_reviewer',
+      })
+      assert.notEqual(role1Sess.sessionId, formalSess.sessionId)
+
+      // Separate workspaces and separate rule files!
+      const role1RulePath = path.join(dir, 'role1-peer', createHash('sha256').update(CALLER_A.participantId).digest('hex').slice(0, 16), '.agents', 'rules', 'rh_00_peer_role.md')
+      const formalRulePath = path.join(dir, 'formal-review-peer', createHash('sha256').update(formalScope).digest('hex').slice(0, 16), '.agents', 'rules', 'rh_00_peer_role.md')
+      const role1RuleText = await fs.promises.readFile(role1RulePath, 'utf8')
+      const formalRuleText = await fs.promises.readFile(formalRulePath, 'utf8')
+      assert.ok(role1RuleText.includes('zero-based continuation'))
+      assert.equal(formalRuleText.includes('zero-based continuation'), false)
+      assert.ok(formalRuleText.includes('External literature and preprint reliance'))
+      assert.ok(formalRuleText.includes('Circular reliance on the target conjecture'))
+
+      // Truly concurrent prompts on Role1 and Formal Review slots with ZERO cross-talk!
+      const [role1Reply, formalReply] = await Promise.all([
+        backend.prompt(role1Sess.sessionId, '[SLOW] ROLE1_PROMPT_ALPHA'),
+        backend.prompt(formalSess.sessionId, 'FORMAL_PROMPT_BETA'),
+      ])
+      const parsedRole1 = JSON.parse(role1Reply.text)
+      const parsedFormal = JSON.parse(formalReply.text)
+      assert.equal(parsedRole1.sid, role1Sess.sessionId)
+      assert.equal(parsedFormal.sid, formalSess.sessionId)
+      assert.ok(parsedRole1.tag.includes('ROLE1_PROMPT_ALPHA'))
+      assert.ok(parsedFormal.tag.includes('FORMAL_PROMPT_BETA'))
+      assert.equal(parsedRole1.readOk, true)
+      assert.equal(parsedFormal.readOk, true)
+      // Formal review peer cannot invoke rh_mission_a1_review (unregistered tool error -32602).
+      assert.equal(parsedFormal.formalWriteErr, -32602)
+      // Each MCP bridge preserves its own caller identity!
+      assert.ok(dispatchedCalls.some((c) => c.callerId === CALLER_A.participantId))
+      assert.ok(dispatchedCalls.some((c) => c.callerId === formalCaller.participantId))
+
+      // Closing ONLY the formal review session leaves Role1's session alive and healthy!
+      await backend.closeSession(formalScope)
+      await assert.rejects(() => backend.prompt(formalSess.sessionId, 'after close'), /not running/)
+      const role1After = await backend.prompt(role1Sess.sessionId, 'ROLE1_STILL_ALIVE')
+      assert.ok(JSON.parse(role1After.text).tag.includes('ROLE1_STILL_ALIVE'))
+    } finally {
+      await backend.close()
+    }
+  })
+})
+
+async function createFormalReviewHostHarness(
+  dir: string,
+  initialCollaboration: Role1CollaborationPolicy,
+  backend: FakePeerBackend | null,
+  options?: { pauseThrows?: boolean; bsd?: boolean },
+) {
+  const repoRoot = path.join(dir, 'release')
+  const goalsRoot = path.join(dir, 'goals')
+  await fs.promises.mkdir(path.join(goalsRoot, 'exec-role1'), { recursive: true })
+
+  const instructionRoot = path.join(repoRoot, 'docs/systems/mathematical_research/Instructions')
+  for (const name of [
+    'AGENTS.md',
+    'executive/AGENTS.md',
+    'executive/role1/AGENTS.md',
+    'executive/investigation/AGENTS.md',
+    'Researcher.md',
+    'Helper.md',
+    'Restricted_Review.md',
+    'Grounding_Discovery_And_Capabilities.md',
+    'Admitted_Result_Closeout.md',
+  ]) {
+    const target = path.join(instructionRoot, name)
+    await fs.promises.mkdir(path.dirname(target), { recursive: true })
+    await fs.promises.writeFile(target, `Fixture: ${name}`)
+  }
+  const projectId = options?.bsd ? BSD_PROJECT_ID : RH_PROJECT_ID
+  if (options?.bsd) {
+    const bsdGuide = path.join(repoRoot, 'systems/mathematical_research/projects/birch_swinnerton_dyer/AGENTS.md')
+    await fs.promises.mkdir(path.dirname(bsdGuide), { recursive: true })
+    await fs.promises.writeFile(bsdGuide, 'Fixture: BSD guide')
+  }
+
+  let currentCollaboration: Role1CollaborationPolicy = initialCollaboration
+  const formalCalls: Array<{ tool: string; request: unknown; caller: ParticipantBinding }> = []
+  const orgWrites: Array<{ operation: string; input: JsonObject }> = []
+  const rows = new Map<string, { record_kind: string; record_id: string; revision: number; payload_digest: string; document: JsonObject }>()
+  const setRow = (kind: string, id: string, doc: JsonObject, revision = 1) =>
+    rows.set(`${kind}:${id}`, {
+      record_kind: kind,
+      record_id: id,
+      revision,
+      payload_digest: createHash('sha256').update(JSON.stringify({ kind, id, revision, doc })).digest('hex'),
+      document: { record_id: id, ...doc },
+    })
+
+  setRow('responsibility', 'mission.role1', {
+    role: 'role1',
+    mandate: 'Lead mission.',
+    parent_responsibility_id: null,
+    lifecycle: 'active',
+    current_holder_participant_id: 'p-role1',
+  })
+  setRow('participant', 'p-role1', {
+    role: 'role1',
+    status: 'active',
+    execution_state: 'running',
+    responsibility_id: 'mission.role1',
+    assignment_id: null,
+  })
+  setRow('launch', 'launch-role1', {
+    state: 'materialized',
+    purpose: 'initial',
+    participant_id: 'p-role1',
+    execution_id: 'exec-role1',
+    native_thread_id: 'thread-role1',
+    target_kind: 'responsibility',
+    target_id: 'mission.role1',
+  })
+
+  const store = new ParticipantStateStore(path.join(dir, 'participants.json'), 'mission')
+  await store.load()
+  const now = new Date().toISOString()
+  await store.update((state) => {
+    state.executions['exec-role1'] = {
+      participantId: 'p-role1',
+      executionId: 'exec-role1',
+      nativeThreadId: 'thread-role1',
+      nativeCustodyId: 'custody-role1',
+      nativeCodeModeCollections: {},
+      closedNativeCustodies: {},
+      launchId: 'launch-role1',
+      dispatchId: 'dispatch-role1',
+      responsibilityId: 'mission.role1',
+      assignmentId: null,
+      role: 'role1',
+      workspaceRoot: path.join(goalsRoot, 'exec-role1'),
+      phase: 'running',
+      request: {
+        executionId: 'exec-role1',
+        mode: 'goal',
+        allowInternalHelpers: true,
+        objective: 'Lead mission',
+        developerInstructions: 'Lead mission',
+        initialContextText: '{}',
+        dynamicTools: [PEER_DISCUSS_TOOL_SPEC],
+        environments: [{ environmentId: 'local', cwd: path.join(goalsRoot, 'exec-role1') }],
+      },
+      originalOperationId: 'op-dispatch-role1',
+      dispatchRequest: {},
+      formalGrant: null,
+      observationIncarnations: [],
+      openingPortions: [],
+      disposition: 'continue',
+      failure: null,
+      lastNativeState: null,
+      createdAt: now,
+      updatedAt: now,
+    }
+  })
+
+  const admissionSchema: JsonObject = {
+    oneOf: [
+      { type: 'object', properties: { mode: { const: 'retrieve' } }, required: ['mode'] },
+      {
+        type: 'object',
+        properties: { mode: { const: 'submit' }, review_finding: { type: 'string' }, second_judgment_reason: { type: 'string' } },
+        required: ['mode', 'review_finding'],
+      },
+    ],
+  }
+  const retainedOldAdmissionSchema: JsonObject = {
+    oneOf: [
+      { type: 'object', properties: { mode: { const: 'retrieve' } }, required: ['mode'] },
+      {
+        type: 'object',
+        properties: { mode: { const: 'submit' }, review_finding: { type: 'string' } },
+        required: ['mode', 'review_finding'],
+      },
+    ],
+  }
+
+  const config = {
+    missionId: 'mission',
+    projectId,
+    repoRoot,
+    runtimeDir: dir,
+    goalsRoot,
+    expectedModelProvider: 'openai',
+    expectedModel: 'gpt-6.2-astra',
+    reasoningEffort: 'ultra',
+    helperReasoningEffort: 'high',
+    pollIntervalMs: 50,
+    researchReadRequestSchema: { type: 'object' },
+    admissionRequestSchema: admissionSchema,
+    admissionCaseInputSchema: { oneOf: [{ type: 'object', properties: {} }, { type: 'object', properties: {} }] },
+    participantAdmissionCaseInputSchema: { oneOf: [{ type: 'object', properties: {} }, { type: 'object', properties: {} }] },
+    missionModelProjection: {
+      inputSchema: { type: 'object', properties: { operation: { type: 'string', enum: ['usage', 'orient', 'retrieve', 'record_strategy'] }, input: { type: 'object' } }, required: ['operation', 'input'] },
+      usageIndex: { operations: [{ operation: 'orient' }, { operation: 'record_strategy' }], semantic_operation_count: 2 },
+      operationGuides: { orient: {}, record_strategy: {} },
+    },
+    closeoutMissionModelProjection: {
+      inputSchema: { type: 'object', properties: { operation: { type: 'string', enum: ['usage', 'record_strategy'] }, input: { type: 'object' } }, required: ['operation', 'input'] },
+      usageIndex: { operations: [{ operation: 'record_strategy' }], semantic_operation_count: 1 },
+      operationGuides: { record_strategy: {} },
+    },
+  } as unknown as MissionHostConfig
+
+  const bridge = {
+    hostSnapshot: async () => {
+      const snap = makeHostSnapshot(currentCollaboration)
+      ;(snap.current_state as JsonObject).project_id = projectId
+      if (options?.bsd) {
+        const eo = snap.executive_orientation as JsonObject
+        ;(eo.target as JsonObject).target = 'birch_swinnerton_dyer'
+      }
+      return snap
+    },
+    admitParticipantRuntime: async () => ({
+      status: 'admitted',
+      mission_id: 'mission',
+      writer_epoch: 2,
+      writer_owner: 'mission-runtime:mission',
+      writer_creation_basis: 'same-principal-continuation',
+      project_commit: 9,
+      current_root_digest: 'a'.repeat(64),
+      canonical_authority_digest: 'c'.repeat(64),
+    }),
+    readOrganization: async (req: { mode: string; kind?: string; id?: string }) => {
+      if (req.mode === 'usage') return { status: 'ok', operations: ['read', 'list', 'assign_work'] }
+      if (req.mode === 'prepare_operation') return { state: 'prepared', operation_id: 'prep', proposed_changes: [] }
+      if (req.mode === 'read' && req.kind && req.id) {
+        const hit = rows.get(`${req.kind}:${req.id}`)
+        return { mission_id: 'mission', records: hit ? [hit] : [], next_after: null }
+      }
+      return { mission_id: 'mission', records: [...rows.values()], next_after: null }
+    },
+    executeOrganizationOperation: async (req: { operation_id: string; operation: string; input: JsonObject }) => {
+      orgWrites.push({ operation: req.operation, input: req.input })
+      return { status: 'completed', operation_id: req.operation_id, result: { ok: true }, changes: [] }
+    },
+    executeParticipantSemanticOperation: async (req: { operation: string }) => {
+      if (req.operation === 'orient') return { status: 'ok', operation: 'orient' }
+      return { status: 'completed', error: null, result: { saved: true } }
+    },
+    originalParticipantOperation: async (opId: string) => ({ state: 'no_committed_effects', operation_id: opId }),
+    close: async () => undefined,
+  } as unknown as ParticipantMissionOwnerBridge
+
+  const pauseRequests: Array<{ reason: string; detail: JsonObject }> = []
+  const peerController = new Role1PeerDeliberationController({
+    missionId: 'mission',
+    runtimeDir: dir,
+    backend,
+    requestPause: async (reason, detail) => {
+      pauseRequests.push({ reason, detail })
+      if (options?.pauseThrows) {
+        throw new Error('simulated control pause failure')
+      }
+    },
+  })
+
+  const factory: ParticipantBoundaryFactory = {
+    create() {
+      return {
+        start: async () => undefined,
+        stop: async () => undefined,
+        waitForFatalBoundaryFence: async () => undefined,
+        readManagedParticipantState: async () => ({} as ManagedParticipantState),
+      } as unknown as ParticipantNativeExecution
+    },
+  }
+
+  const host = new ParticipantMissionHost(config, bridge, factory, null, store)
+  const control: ParticipantOperationalControl = {
+    admit: async (cb) => cb(),
+    settle: async (cb) => cb(),
+    blocked: () => false,
+    quotaOnlyBlocked: () => false,
+    quotaSuspended: async () => undefined,
+    pauseOperationIdentity: async () => 'pause-op-1',
+    isPlannedPause: () => false,
+    changed: () => undefined,
+  }
+  const tools: ParticipantToolOwners = {
+    peerDiscuss: peerController,
+    inspect: async () => ({}),
+    communicate: async () => ({}),
+    inputOpportunity: async () => undefined,
+    queueStoppedScientificCall: async () => undefined,
+    hasPendingStoppedScientificCalls: async () => false,
+    deliverStoppedScientificCalls: async () => undefined,
+    reconcileInput: async () => undefined,
+    responsibilityChanged: async () => undefined,
+    organizationChanged: async () => [],
+    proofAttention: async () => undefined,
+    calculation: async () => ({}),
+    stopCalculations: async () => ({ status: 'ready' }),
+    calculationMaterials: async () => [],
+    formal: async (tool, request, caller) => {
+      formalCalls.push({ tool, request, caller })
+      return { status: 'ok', tool, mode: (request as JsonObject)?.mode ?? 'grant', dispatched: true }
+    },
+    formalTools: (role) => {
+      if (role === 'candidate_a1_reviewer') {
+        return [{ type: 'function', name: 'rh_mission_a1_review', description: 'A1 review', inputSchema: { type: 'object' } }]
+      }
+      if (role === 'admission_reviewer' || role === 'admitter') {
+        return [{ type: 'function', name: 'rh_mission_admission', description: 'Admission', inputSchema: admissionSchema }]
+      }
+      return []
+    },
+    excludedFormalToolNames: () => [],
+  }
+  host.installOwners(tools, control)
+  await host.initialize()
+
+  const addFormalParticipant = async (spec: {
+    executionId: string
+    participantId: string
+    assignmentId: string
+    role: 'candidate_a1_reviewer' | 'admission_reviewer' | 'admitter'
+    targetKind: 'candidate' | 'evidence'
+    targetIdentity: string
+    resumedWithoutPeerTool?: boolean
+    retainedOldAdmissionTool?: boolean
+  }) => {
+    const ws = path.join(goalsRoot, spec.executionId)
+    await fs.promises.mkdir(ws, { recursive: true })
+    const formalScope = {
+      role: spec.role,
+      target: { kind: spec.targetKind, identity: spec.targetIdentity, revision: 1, payload_sha256: 'a'.repeat(64) },
+      context: { id: 'context:formal-ctx-1', revision: 2, payload_sha256: 'b'.repeat(64) },
+    }
+    setRow('assignment', spec.assignmentId, {
+      role: spec.role,
+      instructions: `Review ${spec.targetIdentity}`,
+      lifecycle: 'active',
+      parent_assignment_id: null,
+      current_holder_participant_id: spec.participantId,
+      responsibility_id: 'mission.role1',
+      formal_scope: formalScope,
+    })
+    setRow('participant', spec.participantId, {
+      role: spec.role,
+      status: 'active',
+      execution_state: 'running',
+      responsibility_id: 'mission.role1',
+      assignment_id: spec.assignmentId,
+    })
+    setRow('launch', `launch-${spec.executionId}`, {
+      state: 'materialized',
+      purpose: 'initial',
+      participant_id: spec.participantId,
+      execution_id: spec.executionId,
+      native_thread_id: `thread-${spec.executionId}`,
+      target_kind: 'assignment',
+      target_id: spec.assignmentId,
+    })
+    await (host as unknown as { reloadOrganization(): Promise<void> }).reloadOrganization()
+    const built = await (host as unknown as {
+      constructRequest(launch: unknown, id: string, root: string): Promise<{ request: ManagedParticipantRequest }>
+    }).constructRequest(rows.get(`launch:launch-${spec.executionId}`)!, spec.executionId, ws)
+
+    let dynamicTools = [...(built.request.dynamicTools ?? [])]
+    if (spec.resumedWithoutPeerTool) {
+      dynamicTools = dynamicTools.filter((t) => t.name !== PEER_DISCUSS_TOOL_NAME)
+    }
+    if (spec.retainedOldAdmissionTool) {
+      dynamicTools = dynamicTools.map((t) =>
+        t.name === 'rh_mission_admission' ? { ...t, inputSchema: retainedOldAdmissionSchema } : t,
+      )
+    }
+    const request: ManagedParticipantRequest = { ...built.request, dynamicTools }
+
+    await store.update((state) => {
+      state.executions[spec.executionId] = {
+        participantId: spec.participantId,
+        executionId: spec.executionId,
+        nativeThreadId: `thread-${spec.executionId}`,
+        nativeCustodyId: `custody-${spec.executionId}`,
+        nativeCodeModeCollections: {},
+        closedNativeCustodies: {},
+        launchId: `launch-${spec.executionId}`,
+        dispatchId: `dispatch-${spec.executionId}`,
+        responsibilityId: 'mission.role1',
+        assignmentId: spec.assignmentId,
+        role: spec.role,
+        workspaceRoot: ws,
+        phase: 'running',
+        request,
+        originalOperationId: `op-dispatch-${spec.executionId}`,
+        dispatchRequest: {},
+        formalGrant: {
+          grant_id: `grant-${spec.executionId}`,
+          ...(spec.targetKind === 'evidence'
+            ? { case_ref: { evidence_id: spec.targetIdentity, revision: 1 } }
+            : { candidate_ref: { candidate_id: spec.targetIdentity, revision: 1 } }),
+        },
+        observationIncarnations: [],
+        openingPortions: [],
+        disposition: 'continue',
+        failure: null,
+        lastNativeState: null,
+        createdAt: now,
+        updatedAt: now,
+      }
+    })
+    return { builtRequest: built.request }
+  }
+
+  const invoke = (executionId: string, turnId: string, callId: string, tool: string, args: JsonObject) => {
+    const exec = host.lookupExecution(executionId)!
+    return (host as unknown as {
+      tool(
+        id: string,
+        call: DynamicToolCall,
+        context: GoalEpochOperationContext,
+      ): Promise<{ success: boolean; contentItems: Array<{ type: string; text: string }> }>
+    }).tool(
+      executionId,
+      { threadId: exec.nativeThreadId!, turnId, callId, tool, namespace: null, arguments: args },
+      {
+        signal: new AbortController().signal,
+        rootThreadId: exec.nativeThreadId!,
+        callerThreadId: exec.nativeThreadId!,
+        parentThreadId: null,
+        depth: 0,
+        turnId,
+        status: 'root',
+        grantId: null,
+        assignmentId: exec.assignmentId,
+        executionId,
+      } as GoalEpochOperationContext,
+    )
+  }
+
+  return {
+    host,
+    peerController,
+    formalCalls,
+    orgWrites,
+    pauseRequests,
+    addFormalParticipant,
+    invoke,
+    setCollaboration: (next: Role1CollaborationPolicy) => { currentCollaboration = next },
+  }
+}
+
+test('Formal Review Suite 3: routine intermediate admission_reviewer is NOT gated in paired mode; A1 & pivotal reviews ARE gated in paired and unlocked in solo', async () => {
+  await withTempDir('rh-peer-formal-gate-', async (dir) => {
+    const backend = new FakePeerBackend()
+    const h = await createFormalReviewHostHarness(dir, PAIRED_POLICY, backend, { bsd: true })
+
+    // 1. Routine intermediate admission_reviewer -> UNLOCKED, NO peer tool, NO formal collaboration policy!
+    const interCase = `${INTERMEDIATE_ADMISSION_CASE_PREFIX}${'1'.repeat(64)}`
+    const { builtRequest: interReq } = await h.addFormalParticipant({
+      executionId: 'exec-inter-rev',
+      participantId: 'p-inter-rev',
+      assignmentId: 'assign-inter-rev',
+      role: 'admission_reviewer',
+      targetKind: 'evidence',
+      targetIdentity: interCase,
+      retainedOldAdmissionTool: true,
+    })
+    assert.equal(interReq.dynamicTools?.some((t) => t.name === PEER_DISCUSS_TOOL_NAME), false)
+    assert.equal(interReq.developerInstructions.includes('Cross-model formal review peer deliberation'), false)
+
+    const interOrgUsage = JSON.parse(
+      (await h.invoke('exec-inter-rev', 't1', 'u-inter', 'rh_mission_organization', { operation: 'usage', input: {} })).contentItems[0]!.text,
+    )
+    assert.equal(PEER_DISCUSS_ORGANIZATION_OPERATION in interOrgUsage, false)
+
+    const interPeerAttempt = JSON.parse(
+      (await h.invoke('exec-inter-rev', 't1', 'p-inter', PEER_DISCUSS_TOOL_NAME, { operation: 'usage' })).contentItems[0]!.text,
+    )
+    assert.equal(interPeerAttempt.error.code, 'mission_operation_not_allowed')
+
+    // Routine intermediate submit succeeds immediately with ZERO Gemini prompt!
+    const interSubmit = await h.invoke('exec-inter-rev', 't1', 'sub-inter', 'rh_mission_admission', {
+      mode: 'submit',
+      review_finding: 'no_material_objection',
+    })
+    assert.equal(interSubmit.success, true)
+    assert.equal(backend.prompts.length, 0)
+    assert.equal(h.formalCalls.length, 1)
+
+    // Retained submit_intermediate_review for routine intermediate reviewer also succeeds immediately!
+    const interRetainedSubmit = await h.invoke('exec-inter-rev', 't1', 'sub-inter-ret', 'rh_mission_organization', {
+      operation: 'submit_intermediate_review',
+      input: { mode: 'submit', review_finding: 'no_material_objection', second_judgment_reason: 'Pivotal step check' },
+    })
+    assert.equal(interRetainedSubmit.success, true)
+    assert.equal(h.formalCalls.length, 2)
+    assert.equal(backend.prompts.length, 0)
+
+    // 2. candidate_a1_reviewer -> GATED in paired mode!
+    const { builtRequest: a1Req } = await h.addFormalParticipant({
+      executionId: 'exec-a1-triage',
+      participantId: 'p-a1-triage',
+      assignmentId: 'assign-a1-triage',
+      role: 'candidate_a1_reviewer',
+      targetKind: 'candidate',
+      targetIdentity: 'cand-rh-complete-7',
+    })
+    assert.equal(a1Req.dynamicTools?.some((t) => t.name === PEER_DISCUSS_TOOL_NAME), true)
+    assert.equal(a1Req.dynamicTools?.find((t) => t.name === PEER_DISCUSS_TOOL_NAME)?.description, FORMAL_REVIEW_PEER_DISCUSS_TOOL_SPEC.description)
+    assert.ok(a1Req.developerInstructions.includes('Cross-model formal review peer deliberation is ENABLED'))
+
+    // Read-only formal calls remain COMPLETELY UNLOCKED before peer_discuss!
+    const a1Retrieve = await h.invoke('exec-a1-triage', 't1', 'a1-ret', 'rh_mission_a1_review', { mode: 'retrieve', page_size: 1 })
+    assert.equal(a1Retrieve.success, true)
+    const a1Usage = await h.invoke('exec-a1-triage', 't1', 'a1-usg', 'rh_mission_a1_review', { mode: 'usage' })
+    assert.equal(a1Usage.success, true)
+    const a1Grant = await h.invoke('exec-a1-triage', 't1', 'a1-gnt', 'rh_mission_formal_grant', { participant_id: 'p-a1-triage', assignment_revision: 1 })
+    assert.equal(a1Grant.success, true)
+
+    // Submit BEFORE peer_discuss -> hard rejected BEFORE Core dispatch!
+    const formalCallsBeforeReject = h.formalCalls.length
+    const a1Blocked = await h.invoke('exec-a1-triage', 't1', 'a1-sub-blocked', 'rh_mission_a1_review', {
+      mode: 'submit',
+      disposition: 'admission_ready',
+    })
+    assert.equal(a1Blocked.success, false)
+    const a1BlockedBody = JSON.parse(a1Blocked.contentItems[0]!.text)
+    assert.equal(a1BlockedBody.status, 'rejected')
+    assert.equal(a1BlockedBody.error.code, 'peer_deliberation_required')
+    assert.equal(a1BlockedBody.error.outcome, 'not_executed')
+    assert.equal(h.formalCalls.length, formalCallsBeforeReject, 'Core formal() must NOT be called before deliberation closes')
+
+    // Begin withholds adjudicator draft, uses adversarial formal-review prompt (NOT Role1 prompt)!
+    const secretA1Draft = 'SECRET_A1_TRIAGE_DRAFT_991: Candidate looks admission_ready.'
+    const a1Begin = JSON.parse(
+      (await h.invoke('exec-a1-triage', 't1', 'a1-beg', PEER_DISCUSS_TOOL_NAME, {
+        operation: 'begin',
+        question: 'Audit candidate cand-rh-complete-7 for fatal gaps, preprint reliance, or circularity.',
+        draft: secretA1Draft,
+        store_refs: ['evidence:proof-body@1'],
+      })).contentItems[0]!.text,
+    )
+    assert.equal(a1Begin.status, 'ok')
+    assert.equal(a1Begin.peer_kind, 'formal_review')
+    assert.equal(a1Begin.draft_withheld, true)
+    assert.equal(backend.prompts.length, 1)
+    assert.equal(backend.prompts[0]!.text.includes(secretA1Draft), false, 'begin MUST withhold adjudicator draft')
+    assert.ok(backend.prompts[0]!.text.includes('candidate:cand-rh-complete-7@1'))
+    assert.ok(backend.prompts[0]!.text.includes('arXiv'))
+    assert.equal(backend.prompts[0]!.text.includes('zero-based continuation'), false)
+
+    // Still locked while run is open!
+    const a1BlockedOpen = await h.invoke('exec-a1-triage', 't1', 'a1-sub-open', 'rh_mission_a1_review', {
+      mode: 'submit',
+      disposition: 'admission_ready',
+    })
+    assert.equal(a1BlockedOpen.success, false)
+    assert.equal(JSON.parse(a1BlockedOpen.contentItems[0]!.text).open_run.run_id, a1Begin.run_id)
+    assert.equal(h.formalCalls.length, formalCallsBeforeReject)
+
+    // Exchange reveals draft -> CONCUR -> close -> ephemeral session closed -> submit SUCCEEDS!
+    backend.responseFn = () => 'Checked all hypotheses, local primes, and citations.\nPEER_VERDICT: CONCUR'
+    const a1Ex = JSON.parse(
+      (await h.invoke('exec-a1-triage', 't1', 'a1-ex1', PEER_DISCUSS_TOOL_NAME, {
+        operation: 'exchange',
+        run_id: a1Begin.run_id,
+        expected_revision: 1,
+        message: 'Here is my draft assessment; check p=2 normalization.',
+      })).contentItems[0]!.text,
+    )
+    assert.equal(a1Ex.status, 'ok')
+    assert.equal(a1Ex.draft_revealed, true)
+    assert.equal(a1Ex.peer_verdict, 'concur')
+    assert.equal(a1Ex.can_close, true)
+    assert.ok(backend.prompts[1]!.text.includes(secretA1Draft))
+
+    const a1Close = JSON.parse(
+      (await h.invoke('exec-a1-triage', 't1', 'a1-cl1', PEER_DISCUSS_TOOL_NAME, {
+        operation: 'close',
+        run_id: a1Begin.run_id,
+        expected_revision: 2,
+        summary: 'Independent adversarial check concurred after p=2 verification.',
+      })).contentItems[0]!.text,
+    )
+    assert.equal(a1Close.status, 'closed')
+    assert.equal(a1Close.peer_kind, 'formal_review')
+    assert.equal(a1Close.formal_submission_unlocked, true)
+    assert.equal(a1Close.resolution, 'agreed')
+    assert.ok(backend.closedSessions.includes(formalReviewScopeKey('exec-a1-triage')))
+
+    const a1SubmitOk = await h.invoke('exec-a1-triage', 't1', 'a1-sub-ok', 'rh_mission_a1_review', {
+      mode: 'submit',
+      disposition: 'admission_ready',
+    })
+    assert.equal(a1SubmitOk.success, true)
+    assert.equal(h.formalCalls.length, formalCallsBeforeReject + 1)
+    const a1Prov = h.peerController.readProvenanceLog().at(-1)!
+    assert.equal(a1Prov.provenance, 'paired_deliberated')
+    assert.equal(a1Prov.peerKind, 'formal_review')
+    assert.equal(a1Prov.formalReviewRole, 'candidate_a1_reviewer')
+    assert.equal(a1Prov.formalTargetIdentity, 'cand-rh-complete-7')
+    assert.equal(a1Prov.resolution, 'agreed')
+    assert.equal(a1Prov.runId, a1Begin.run_id)
+
+    // 3. A1 complete-target admission_reviewer (resumed thread without native peer tool -> uses rh_mission_organization peer_discuss!)
+    //    AND closes at max_rounds with DISSENT -> reminds adjudicator to address/preserve concrete objections and unlocks submit!
+    const a1CaseId = `${COMPLETE_CLAIM_ADMISSION_CASE_PREFIX}${'c'.repeat(64)}`
+    const { builtRequest: a1AdmRevReq } = await h.addFormalParticipant({
+      executionId: 'exec-a1-adm-rev',
+      participantId: 'p-a1-adm-rev',
+      assignmentId: 'assign-a1-adm-rev',
+      role: 'admission_reviewer',
+      targetKind: 'evidence',
+      targetIdentity: a1CaseId,
+      resumedWithoutPeerTool: true,
+    })
+    assert.equal(a1AdmRevReq.dynamicTools?.some((t) => t.name === PEER_DISCUSS_TOOL_NAME), true)
+
+    // Organization usage exposes formal-review peer_discuss guide for resumed A1 admission_reviewer!
+    const a1AdmOrgUsage = JSON.parse(
+      (await h.invoke('exec-a1-adm-rev', 't1', 'u-a1-adm', 'rh_mission_organization', { operation: 'usage', input: {} })).contentItems[0]!.text,
+    )
+    assert.deepEqual(a1AdmOrgUsage[PEER_DISCUSS_ORGANIZATION_OPERATION], FORMAL_REVIEW_PEER_DISCUSS_ORGANIZATION_GUIDE)
+
+    // Submit blocked before peer_discuss!
+    const a1AdmBlocked = await h.invoke('exec-a1-adm-rev', 't1', 'sub-a1-adm-blk', 'rh_mission_admission', {
+      mode: 'submit',
+      review_finding: 'no_material_objection',
+    })
+    assert.equal(a1AdmBlocked.success, false)
+    assert.equal(JSON.parse(a1AdmBlocked.contentItems[0]!.text).error.code, 'peer_deliberation_required')
+
+    // Run full Split -> Merge (max_rounds=3 DISSENT) via rh_mission_organization operation="peer_discuss"!
+    backend.responseFn = () => 'Independent review finds arXiv:2501.99999 hypothesis unchecked.'
+    const admBeg = JSON.parse(
+      (await h.invoke('exec-a1-adm-rev', 't1', 'org-b', 'rh_mission_organization', {
+        operation: PEER_DISCUSS_ORGANIZATION_OPERATION,
+        input: { operation: 'begin', question: 'Check A1 Case complete proof', draft: 'Draft: no_material_objection' },
+      })).contentItems[0]!.text,
+    )
+    assert.equal(admBeg.status, 'ok')
+    backend.responseFn = () => 'Unconvinced.\nPEER_VERDICT: CONTINUE'
+    const admEx1 = JSON.parse(
+      (await h.invoke('exec-a1-adm-rev', 't1', 'org-e1', 'rh_mission_organization', {
+        operation: PEER_DISCUSS_ORGANIZATION_OPERATION,
+        input: { operation: 'exchange', run_id: admBeg.run_id, expected_revision: 1, message: 'Lemma 3 suffices.' },
+      })).contentItems[0]!.text,
+    )
+    assert.equal(admEx1.can_close, false)
+
+    // Premature close rejected while rounds remain!
+    const prematureClose = JSON.parse(
+      (await h.invoke('exec-a1-adm-rev', 't1', 'org-cl-pre', 'rh_mission_organization', {
+        operation: PEER_DISCUSS_ORGANIZATION_OPERATION,
+        input: { operation: 'close', run_id: admBeg.run_id, expected_revision: 2, summary: 'Closing early' },
+      })).contentItems[0]!.text,
+    )
+    assert.equal(prematureClose.error.code, 'peer_convergence_required')
+
+    backend.responseFn = () => 'Still fatal.\nPEER_VERDICT: DISSENT\nPEER_DISSENT_STATEMENT: Preprint Theorem 4.2 requires squarefree conductor; not checked at p=2.'
+    const admEx2 = JSON.parse(
+      (await h.invoke('exec-a1-adm-rev', 't1', 'org-e2', 'rh_mission_organization', {
+        operation: PEER_DISCUSS_ORGANIZATION_OPERATION,
+        input: { operation: 'exchange', run_id: admBeg.run_id, expected_revision: 2, message: 'Maintained position.' },
+      })).contentItems[0]!.text,
+    )
+    assert.equal(admEx2.peer_verdict, 'dissent')
+    assert.equal(admEx2.can_close, true)
+
+    const admClose = JSON.parse(
+      (await h.invoke('exec-a1-adm-rev', 't1', 'org-cl', 'rh_mission_organization', {
+        operation: PEER_DISCUSS_ORGANIZATION_OPERATION,
+        input: {
+          operation: 'close',
+          run_id: admBeg.run_id,
+          expected_revision: 3,
+          summary: 'Closed at max_rounds with dissent recorded.',
+          unresolved_disagreements: ['Preprint Theorem 4.2 squarefree conductor hypothesis at p=2'],
+        },
+      })).contentItems[0]!.text,
+    )
+    assert.equal(admClose.status, 'closed')
+    assert.equal(admClose.resolution, 'resolved_with_dissent')
+    assert.ok(String(admClose.peer_final_dissent).includes('squarefree conductor'))
+    assert.ok(String(admClose.adjudication_reminder).includes('directly address or explicitly preserve'))
+
+    // Submit now unlocks (Option 2: Gemini cannot unilaterally veto, Astra retains adjudication authority)!
+    const a1AdmOk = await h.invoke('exec-a1-adm-rev', 't1', 'sub-a1-adm-ok', 'rh_mission_admission', {
+      mode: 'submit',
+      review_finding: 'material_objection',
+    })
+    assert.equal(a1AdmOk.success, true)
+    assert.equal(h.peerController.readProvenanceLog().at(-1)?.resolution, 'resolved_with_dissent')
+
+    // 4. admitter on a PIVOTAL intermediate Case (second_judgment_reason) -> ALWAYS gated in paired mode!
+    const pivotalInterCase = `${INTERMEDIATE_ADMISSION_CASE_PREFIX}${'2'.repeat(64)}`
+    const { builtRequest: admitterReq } = await h.addFormalParticipant({
+      executionId: 'exec-admitter-pivotal',
+      participantId: 'p-admitter-pivotal',
+      assignmentId: 'assign-admitter-pivotal',
+      role: 'admitter',
+      targetKind: 'evidence',
+      targetIdentity: pivotalInterCase,
+    })
+    assert.equal(admitterReq.dynamicTools?.some((t) => t.name === PEER_DISCUSS_TOOL_NAME), true)
+
+    const admitterBlocked = await h.invoke('exec-admitter-pivotal', 't1', 'adm-blk', 'rh_mission_admission', {
+      mode: 'submit',
+      disposition: 'authorize_exact_delta',
+    })
+    assert.equal(admitterBlocked.success, false)
+    assert.equal(JSON.parse(admitterBlocked.contentItems[0]!.text).error.code, 'peer_deliberation_required')
+
+    // 5. Switch to SOLO mode -> admitter & newly constructed A1 reviewer are completely UNLOCKED!
+    h.setCollaboration(SOLO_POLICY)
+    const { builtRequest: soloA1Req } = await h.addFormalParticipant({
+      executionId: 'exec-a1-solo',
+      participantId: 'p-a1-solo',
+      assignmentId: 'assign-a1-solo',
+      role: 'candidate_a1_reviewer',
+      targetKind: 'candidate',
+      targetIdentity: 'cand-solo-1',
+    })
+    assert.equal(soloA1Req.dynamicTools?.some((t) => t.name === PEER_DISCUSS_TOOL_NAME), false)
+    assert.equal(soloA1Req.developerInstructions.includes('Cross-model formal review peer deliberation'), false)
+
+    const admitterSoloOk = await h.invoke('exec-admitter-pivotal', 't2', 'adm-solo-ok', 'rh_mission_admission', {
+      mode: 'submit',
+      disposition: 'authorize_exact_delta',
+    })
+    assert.equal(admitterSoloOk.success, true)
+    assert.equal(h.peerController.readProvenanceLog().at(-1)?.provenance, 'solo_selected')
+  })
+})
+
+test('Formal Review Suite 4: strict session & state isolation under concurrent Role1 and formal-review deliberations', async () => {
+  await withTempDir('rh-peer-formal-iso-', async (dir) => {
+    let resolveRole1Prompt!: (v: { text: string; stopReason: string }) => void
+    let markRole1Started!: () => void
+    const role1PromptEntered = new Promise<void>((resolve) => { markRole1Started = resolve })
+
+    const backend = new FakePeerBackend()
+    const origPrompt = backend.prompt.bind(backend)
+    backend.prompt = async (sessionId: string, text: string) => {
+      if (text.includes('ROLE1_CONCURRENT_QUESTION')) {
+        backend.prompts.push({ sessionId, text })
+        markRole1Started()
+        return new Promise((resolve) => { resolveRole1Prompt = resolve })
+      }
+      return origPrompt(sessionId, text)
+    }
+
+    const h = await createFormalReviewHostHarness(dir, PAIRED_POLICY, backend)
+    await h.addFormalParticipant({
+      executionId: 'exec-a1-iso',
+      participantId: 'p-a1-iso',
+      assignmentId: 'assign-a1-iso',
+      role: 'candidate_a1_reviewer',
+      targetKind: 'candidate',
+      targetIdentity: 'cand-iso-1',
+    })
+    await h.addFormalParticipant({
+      executionId: 'exec-admitter-iso',
+      participantId: 'p-admitter-iso',
+      assignmentId: 'assign-admitter-iso',
+      role: 'admitter',
+      targetKind: 'evidence',
+      targetIdentity: `${COMPLETE_CLAIM_ADMISSION_CASE_PREFIX}${'e'.repeat(64)}`,
+    })
+
+    // Kick off a slow Role1 begin prompt in flight!
+    const role1BeginPromise = h.invoke('exec-role1', 't-r1', 'r1-beg', PEER_DISCUSS_TOOL_NAME, {
+      operation: 'begin',
+      question: 'ROLE1_CONCURRENT_QUESTION: portfolio reallocation',
+      draft: 'Role1 private strategic draft',
+    })
+    await role1PromptEntered
+
+    // WHILE Role1 is still blocked inside Gemini prompt, formal reviewer completes its ENTIRE begin -> exchange -> close
+    // WITHOUT being blocked by Role1 and WITHOUT clobbering Role1's session or holders state!
+    backend.responseFn = () => 'Independent formal check.\nPEER_VERDICT: CONCUR'
+    const a1Beg = JSON.parse(
+      (await h.invoke('exec-a1-iso', 't-a1', 'a1-b', PEER_DISCUSS_TOOL_NAME, {
+        operation: 'begin',
+        question: 'Audit cand-iso-1',
+        draft: 'A1 draft',
+      })).contentItems[0]!.text,
+    )
+    assert.equal(a1Beg.status, 'ok')
+
+    const a1Ex = JSON.parse(
+      (await h.invoke('exec-a1-iso', 't-a1', 'a1-e', PEER_DISCUSS_TOOL_NAME, {
+        operation: 'exchange',
+        run_id: a1Beg.run_id,
+        expected_revision: 1,
+        message: 'Confirming.',
+      })).contentItems[0]!.text,
+    )
+    assert.equal(a1Ex.peer_verdict, 'concur')
+
+    const a1Cl = JSON.parse(
+      (await h.invoke('exec-a1-iso', 't-a1', 'a1-c', PEER_DISCUSS_TOOL_NAME, {
+        operation: 'close',
+        run_id: a1Beg.run_id,
+        expected_revision: 2,
+        summary: 'Concurred.',
+      })).contentItems[0]!.text,
+    )
+    assert.equal(a1Cl.status, 'closed')
+
+    // Now finish Role1's concurrent begin!
+    resolveRole1Prompt({ text: 'Role1 independent peer analysis.', stopReason: 'end_turn' })
+    const role1Beg = JSON.parse((await role1BeginPromise).contentItems[0]!.text)
+    assert.equal(role1Beg.status, 'ok')
+
+    // Verify ZERO session reuse and ZERO holders pollution in role1-peer-deliberations.json!
+    const role1Run = h.peerController.readRun(role1Beg.run_id)!
+    const a1Run = h.peerController.readRun(a1Beg.run_id)!
+    assert.notEqual(role1Run.peerSessionId, a1Run.peerSessionId)
+    assert.equal(backend.sessionRequests.find((r) => r.peerKind === 'formal_review')?.existingSessionId, null)
+    const persisted = JSON.parse(await fs.promises.readFile(h.peerController.statePath, 'utf8')) as {
+      holders: Record<string, { peerSessionId: string }>
+    }
+    assert.deepEqual(Object.keys(persisted.holders), ['p-role1'])
+    assert.equal(persisted.holders['p-role1']!.peerSessionId, role1Run.peerSessionId)
+
+    // Cross-scope run hijacking is blocked!
+    const crossEx = JSON.parse(
+      (await h.invoke('exec-admitter-iso', 't-adm', 'x-ex', PEER_DISCUSS_TOOL_NAME, {
+        operation: 'exchange',
+        run_id: role1Beg.run_id,
+        expected_revision: 1,
+        message: 'Hijack attempt',
+      })).contentItems[0]!.text,
+    )
+    assert.equal(crossEx.error.code, 'peer_run_holder_mismatch')
+
+    // Closing A1 reviewer's run does NOT unlock admitter or Role1!
+    const admitterStillLocked = await h.invoke('exec-admitter-iso', 't-adm', 'adm-lock', 'rh_mission_admission', {
+      mode: 'submit',
+      disposition: 'authorize_exact_delta',
+    })
+    assert.equal(admitterStillLocked.success, false)
+    assert.equal(JSON.parse(admitterStillLocked.contentItems[0]!.text).error.code, 'peer_deliberation_required')
+
+    const role1StillLocked = await h.invoke('exec-role1', 't-r1', 'r1-lock', 'rh_mission', {
+      operation: 'record_strategy',
+      input: { mission_continuation: 'continue' },
+    })
+    assert.equal(role1StillLocked.success, false)
+    assert.equal(JSON.parse(role1StillLocked.contentItems[0]!.text).error.code, 'peer_deliberation_required')
+  })
+})
+
+test('Formal Review Suite 5: peer quota/unavailability ALWAYS fails closed on gated formal reviews without bypassing or crashing Host', async () => {
+  await withTempDir('rh-peer-formal-failclosed-', async (dir) => {
+    const backend = new FakePeerBackend()
+    // Even with Role1 configured to degrade_to_solo_with_notice AND a throwing pause callback,
+    // gated formal reviews MUST fail closed without bypassing Gemini or crashing the Host!
+    const h = await createFormalReviewHostHarness(dir, PAIRED_POLICY, backend, { pauseThrows: true })
+    await h.addFormalParticipant({
+      executionId: 'exec-a1-quota',
+      participantId: 'p-a1-quota',
+      assignmentId: 'assign-a1-quota',
+      role: 'candidate_a1_reviewer',
+      targetKind: 'candidate',
+      targetIdentity: 'cand-quota-1',
+    })
+
+    backend.nextError = new Error('429 RESOURCE_EXHAUSTED: Gemini peer quota exhausted')
+    const unavailRes = JSON.parse(
+      (await h.invoke('exec-a1-quota', 't1', 'b-quota', PEER_DISCUSS_TOOL_NAME, {
+        operation: 'begin',
+        question: 'Verify cand-quota-1',
+        draft: 'Draft assessment',
+      })).contentItems[0]!.text,
+    )
+    assert.equal(unavailRes.status, 'peer_unavailable')
+    assert.equal(unavailRes.action, 'pause_formal_review')
+    assert.equal(unavailRes.peer_kind, 'formal_review')
+    assert.equal(unavailRes.error_code, 'peer_quota_exhausted')
+    assert.equal(h.pauseRequests.length, 1)
+    assert.equal(h.pauseRequests[0]!.reason, 'formal_review_peer_unavailable')
+    assert.equal(h.pauseRequests[0]!.detail.error_code, 'peer_quota_exhausted')
+
+    // Formal submit MUST STILL BE REJECTED (no silent solo bypass)!
+    const submitBlocked = await h.invoke('exec-a1-quota', 't1', 'sub-quota', 'rh_mission_a1_review', {
+      mode: 'submit',
+      disposition: 'admission_ready',
+    })
+    assert.equal(submitBlocked.success, false)
+    const submitBody = JSON.parse(submitBlocked.contentItems[0]!.text)
+    assert.equal(submitBody.status, 'rejected')
+    assert.equal(submitBody.error.code, 'peer_deliberation_required')
+    assert.equal(submitBody.error.outcome, 'not_executed')
+    assert.equal(submitBody.error.peer_unavailable_error_code, 'peer_quota_exhausted')
+    assert.equal(h.formalCalls.length, 0)
+
+    // Unconfigured backend (null) also fails closed!
+    const dirUnconf = path.join(dir, 'unconfigured')
+    await fs.promises.mkdir(dirUnconf, { recursive: true })
+    const hUnconf = await createFormalReviewHostHarness(dirUnconf, PAIRED_POLICY, null)
+    await hUnconf.addFormalParticipant({
+      executionId: 'exec-adm-unconf',
+      participantId: 'p-adm-unconf',
+      assignmentId: 'assign-adm-unconf',
+      role: 'admitter',
+      targetKind: 'evidence',
+      targetIdentity: `${COMPLETE_CLAIM_ADMISSION_CASE_PREFIX}${'f'.repeat(64)}`,
+    })
+    const unconfBegin = JSON.parse(
+      (await hUnconf.invoke('exec-adm-unconf', 't1', 'b-unconf', PEER_DISCUSS_TOOL_NAME, {
+        operation: 'begin',
+        question: 'Audit Case',
+        draft: 'Draft Decision',
+      })).contentItems[0]!.text,
+    )
+    assert.equal(unconfBegin.status, 'peer_unavailable')
+    assert.equal(unconfBegin.action, 'pause_formal_review')
+    assert.equal(unconfBegin.error_code, 'peer_backend_unconfigured')
+    assert.equal(hUnconf.pauseRequests.length, 1)
+
+    const unconfSubmit = await hUnconf.invoke('exec-adm-unconf', 't1', 'sub-unconf', 'rh_mission_admission', {
+      mode: 'submit',
+      disposition: 'authorize_exact_delta',
+    })
+    assert.equal(unconfSubmit.success, false)
+    assert.equal(JSON.parse(unconfSubmit.contentItems[0]!.text).error.code, 'peer_deliberation_required')
+    assert.equal(hUnconf.formalCalls.length, 0)
   })
 })

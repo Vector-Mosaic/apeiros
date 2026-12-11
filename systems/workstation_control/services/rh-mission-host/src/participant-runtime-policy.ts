@@ -6,7 +6,11 @@ import type {
 } from '../../../packages/codex-thread-core/dist/index.js'
 import type { ParticipantBinding } from './mission-bridge.js'
 import type { ExecutiveOrientation } from './mission-host.js'
-import { participantRole1CollaborationText, type ParticipantModelPolicy } from './participant-model-policy.js'
+import {
+  participantFormalReviewCollaborationText,
+  participantRole1CollaborationText,
+  type ParticipantModelPolicy,
+} from './participant-model-policy.js'
 import type { ParticipantOperationCustody } from './participant-results.js'
 
 /** Behavioral instruction policy; the pinned native V2 exposes no depth cap. */
@@ -75,6 +79,7 @@ export function participantRuntimePolicyText(policy: ParticipantRuntimePolicy): 
     throw new Error('Effective participant instructions lack the current assignment')
   }
   const role1Collaboration = participantRole1CollaborationText(policy)
+  const formalReviewCollaboration = participantFormalReviewCollaborationText(policy)
   return [
     '<rh_current_runtime_policy>',
     `Source: ${shortName} Mission Host, applying the current owner-selected Mission execution policy before native admission.`,
@@ -85,6 +90,7 @@ export function participantRuntimePolicyText(policy: ParticipantRuntimePolicy): 
       organic_helper_depth_enforcement: 'instructions' }),
     `The reasoning_effort applies to every independently hosted ${shortName} participant, including continuing research delegates. The helper_reasoning_effort applies to their direct organic native subagents. Trusted native parentage determines which setting applies. Both selections must be honored exactly; unsupported or mismatched policy fails before inference, without silent fallback.`,
     ...(role1Collaboration ? [role1Collaboration] : []),
+    ...(formalReviewCollaboration ? [formalReviewCollaboration] : []),
     '<rh_current_participant_instructions>',
     `Source: ${shortName} Mission Host, supplying the complete effective developer instructions from the selected release for the independently hosted participant responsible for this native family. These current instructions supersede earlier versions; the original request and conversation remain preserved.`,
     'For an organic helper, the role instructions below govern its responsible parent. Assist your own parent-assigned subtask within that scope; you do not become the parent, acquire its appointment or independent formal-review authority, or gain permission to delegate further. Existing parent-only decisions, permissions and the one-generation rule still apply.',
