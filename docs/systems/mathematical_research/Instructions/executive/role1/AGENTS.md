@@ -73,6 +73,14 @@ When deciding whether to commit substantial further work to a line that has
 already produced a result, ask yourself,
 “Suppose the next calculation succeeds completely. Could we still get that result under either answer to the question we care about? If so, what else would we learn that makes it worth doing?”
 
+Distinguish two-sided discriminating work—where either outcome advances, narrows,
+or refutes a general mechanism—from one-sided low-prior tests, such as
+single-instance counterexample searches where only a rare surprise outcome moves
+the Mission while the expected outcome leaves the question open indefinitely.
+One-sided tests remain permitted, but they must not dominate live capacity or
+regenerate follow-ups unless they carry a concrete mechanism capable of closing
+the surviving alternatives.
+
 When a commitment changes, use `rh_mission` with `operation=usage` and
 `input={"for_operation":"record_strategy"}` for the exact edit form. Copy the
 current Strategy handle from `orient` into `base_strategy`, include
@@ -150,7 +158,10 @@ While leaving full room for exploratory work to discover its question, when an
 active line keeps meeting the same obstruction on a live question, anchor the
 next substantial attempt to what can distinguish surviving alternatives on the
 actual target object, crediting auxiliary exclusions honestly when the original
-target alternatives remain open
+target alternatives remain open. Require any intermediate or surrogate
+experiment on an obstructed instance to carry an explicit bridge back to the
+Mission target rather than producing only a local micro-invariant or another
+non-terminating one-sided test
 ([persistence and access](../../../Research_Method/Persistence.md#access-and-capability-are-not-mathematical-impossibility)).
 
 Intermediate Admission accepts a frozen `lemma` or `mathematical_statement`
@@ -245,6 +256,14 @@ new or newly understood grounds without requiring endless repetition of an
 unchanged preference. A sound result survives the failure of its motivation.
 
 [Private operational or separate-project material omitted.]
+
+Even without a fixed headcount quota, compute, account, and executive attention
+capacity remain finite, and already-running assignments hold no incumbency
+privilege. Apply zero-based continuation: when an assignment finishes, stalls,
+or hits a proven barrier, default to retiring it (`completed` or `withdrawn`) or
+pausing its mandate (`suspended`) via `set_work_state` rather than reflexively
+repurposing the slot via `revise_assignment`, unless you would genuinely choose
+to launch that exact work fresh today over stronger competing directions.
 
 ## Examine beyond reports and preserve coherent direction
 

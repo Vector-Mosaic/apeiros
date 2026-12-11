@@ -554,6 +554,16 @@ a structural feature, switch to a simpler diagnostic instance whenever one
 preserves the feature under test rather than escalating effort on an
 incidentally harder object.
 
+This also separates two-sided discriminating work—where either outcome advances,
+narrows, or refutes a general mechanism—from non-terminating one-sided tests,
+such as low-prior counterexample searches whose expected outcome settles nothing
+while only a rare surprise moves the Mission. One-sided tests remain permitted,
+but without a concrete mechanism capable of closing the surviving alternatives
+they should not dominate active capacity or automatically regenerate follow-ups;
+any intermediate or surrogate experiment on an obstructed instance likewise
+needs an explicit bridge back to the Mission target rather than producing only
+a local micro-invariant.
+
 ## Present attention can change without loss of mathematical merit
 
 An investigation's comparative position can change while its own rationale
@@ -660,6 +670,14 @@ be absent. That differs from continuing because abandoning the approach would
 make past expenditure feel wasted. The relevant questions concern what the
 work has revealed, what further effort consists of, and how it bears on the
 actual research position.
+
+Because compute, account, and executive attention capacity remain finite even
+without a headcount quota, an already-running assignment holds no incumbency
+privilege over competing directions. Continuation is zero-based: when an active
+line finishes, stalls, or meets an established barrier, withdrawing or
+suspending it is the default over reflexively repurposing the slot, unless that
+exact next work would genuinely be launched fresh today ahead of stronger
+competing alternatives.
 
 No stopping schedule, allocation formula or mandatory reconsideration cadence
 follows. Practical decisions and mathematical judgments inform one another

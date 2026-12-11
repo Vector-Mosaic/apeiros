@@ -570,7 +570,11 @@ rl.on('line', async (line) => {
       const hashPrefix = createHash('sha256').update(CALLER_A.participantId).digest('hex').slice(0, 16)
       const peerRulePath = path.join(dir, 'role1-peer', hashPrefix, '.agents', 'rules', 'rh_00_peer_role.md')
       assert.equal(fs.existsSync(peerRulePath), true)
-      assert.ok((await fs.promises.readFile(peerRulePath, 'utf8')).includes('trigger: always_on'))
+      const peerRuleText = await fs.promises.readFile(peerRulePath, 'utf8')
+      assert.ok(peerRuleText.includes('trigger: always_on'))
+      assert.ok(peerRuleText.includes('one-sided non-terminating searches'))
+      assert.ok(peerRuleText.includes('zero-based continuation'))
+      assert.ok(peerRuleText.includes('withhold `PEER_VERDICT: CONCUR`'))
 
       const reply = await backend.prompt(sess.sessionId, 'Evaluate BSD Strategy.')
       const parsed = JSON.parse(reply.text)

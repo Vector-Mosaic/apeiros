@@ -63,10 +63,12 @@ what concrete distinction or capability it can add—for example, a
 point-producing construction (explicitly naming changed hypotheses such as a
 missing rational isogeny when adapting an earlier descent or transfer), a
 global obstruction covering every surviving rank alternative, or a bounded
-intermediate experiment that tests whether a method transfers, establishes a
-useful weaker bound, or builds a missing capability. Credit exclusions at
-auxiliary parameters honestly at their own scope without treating them as
-settling open rank alternatives on the original target curve.
+intermediate experiment that explicitly states what bridge or reusable
+capability transfers to the broader conjecture or closes surviving rank
+alternatives on the target (rather than producing only a local micro-invariant
+or continuing a non-terminating one-sided search on an obstructed single curve).
+Credit exclusions at auxiliary parameters honestly at their own scope without
+treating them as settling open rank alternatives on the original target curve.
 
 On analytic and family questions, require estimates targeting the actual Taylor
 or $L$-function coefficients on the same selected curves, across enough of the
