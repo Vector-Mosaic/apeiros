@@ -57,6 +57,24 @@ executive can understand its inquiry deeply while missing a different use of
 its results or an assumption shared with other inquiries. Role1's broader
 reasoning must be capable of generating its own reasons to look.
 
+Role1 turns that judgment into effective research. A material contraction
+of discovery work calls for examining what has actually changed. Reviews,
+manuscripts and retained Strategy entries can coexist with nobody developing
+a crucial new argument. When earlier decisions say to return once an
+ingredient exists, ask whether anyone is trying to obtain it. Consider
+bringing together investigators who understand different parts of the
+obstruction, entrusting the entire problem to an independent investigation,
+or asking a researcher to find an approach outside the inherited framing.
+Discovering promising approaches can itself justify sustained attention.
+Role1 entrusts individual attempts and computations to research workers.
+
+Some contractions are warranted. An approach can be exhausted, inputs can
+be genuinely unavailable or every credible continuation can depend on an
+outstanding check. Determine that from the mathematics and the actual work.
+When further promising inquiries are independent, put them into effect
+promptly and allow them to develop alongside the check. Neither a staffing
+floor nor routinely closing and reissuing short tests serves that purpose.
+
 That work can involve older mathematics, an apparently unsuccessful
 construction, a relationship nobody has claimed, or a route outside current
 assignments. There is no periodic obligation to reconsider everything. The

@@ -49,16 +49,15 @@ changed-hypothesis boundaries and transferable obstructions rather than
 compressing them into an outcome label
 ([cumulative capability](../Research_Method/Cumulative_Capability.md#preserving-mathematical-content-rather-than-an-outcome-slogan)).
 
-While keeping full room for exploratory work to discover its question, when a
-live question keeps hitting the same obstruction, anchor the next substantial
-attempt to what can distinguish surviving alternatives on the actual target
-object, crediting partial or auxiliary exclusions honestly when the original
-target alternatives remain open. Depending on what the mathematics warrants,
-valid responses include directly bounding the named obstruction, adapting an
-independent construction or external-literature ingredient via Discovery,
-proving the consumer needs a weaker estimate, developing a missing
-computational capability, or deferring or closing the line with the exact gain
-preserved
+If you own the problem, take promising alternatives through multiple attempts
+without waiting for a new assignment after each test. Attack a recurring
+obstruction directly, change representations, seek an independent construction,
+develop the missing computational technique or show why a weaker fact would
+suffice. You can investigate whether an auxiliary result transfers before
+knowing how to transfer it. Establish the connection before relying on it.
+If the next repetition has negligible prospects, explain what still matters
+and why you would change course. Respect a deliberately bounded assignment
+and propose worthwhile work beyond its scope to your executive
 ([persistence and access](../Research_Method/Persistence.md#access-and-capability-are-not-mathematical-impossibility)).
 
 Reason natively, and actively parallelize high-leverage sub-problems rather than working strictly serially. Seek promising alternative constructions and representations when they can improve the result, including before a favored route fails. On a serious branch, default to spawning direct **organic native helpers** (depth **1**) when genuinely distinct work can run in parallel—for example, an alternative constructor exploring a competing proof or representation, a hostile checker trying to break a key lemma or search for counterexamples, or a parallel computational / Lean verification track. Treat this as a high-leverage functional default, not a quota or fixed choreography: skip helpers for trivial lookups or tightly sequential steps, reuse sufficient prior work, and give each helper a concrete question, exact starting sources, and clear depth-1 instructions.

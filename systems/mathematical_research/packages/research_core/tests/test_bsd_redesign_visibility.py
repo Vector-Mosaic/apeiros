@@ -25,6 +25,7 @@ from research_core.executive_orientation import strategy_field_last_changed_revi
 from research_core.json_support import canonical_json_bytes
 from research_core.mission_interface import MissionInterface
 from research_core.mission_operation_contract import (
+    MissionOperationContractError,
     MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
     MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
     RECORD_STRATEGY,
@@ -568,87 +569,37 @@ class AuditRemediationPurePythonTests(unittest.TestCase):
         )
         mission_id = "mission.bsd.marked-moduli"
 
-        def put(kind: str, record_id: str, doc: dict, created_at: str) -> None:
-            connection.execute(
-                "INSERT INTO mission_organization_head VALUES (?, ?, ?, 1)",
-                (mission_id, kind, record_id),
-            )
-            connection.execute(
-                "INSERT INTO mission_organization_revision VALUES (?, ?, ?, 1, ?, ?)",
-                (mission_id, kind, record_id, json.dumps(doc), created_at),
-            )
-
-        put(
-            "responsibility",
-            mission_id + ".role1",
-            {
-                "role": "role1",
-                "parent_responsibility_id": None,
-                "lifecycle": "active",
-                "current_holder_participant_id": "p.role1",
-            },
-            "2026-12-01T00:00:00Z",
-        )
-        put("participant", "p.role1", {"execution_state": "running"}, "2026-12-01T00:00:00Z")
-        put(
-            "responsibility",
-            "investigation.marked-moduli",
-            {
-                "role": "investigation",
-                "parent_responsibility_id": mission_id + ".role1",
-                "lifecycle": "active",
-                "current_holder_participant_id": "p.exec.mm",
-            },
-            "2026-12-01T00:01:00Z",
-        )
-        put("participant", "p.exec.mm", {"execution_state": "running"}, "2026-12-01T00:01:00Z")
-        # 4 active running researchers + 1 active running helper under investigation.marked-moduli.
+        # Include the genuine binding, status and authority-bearing instructions for the
+        # bounded work previews. The legacy count projection needs only the head index.
+        harness = OrganizationHarness()
+        harness.mission_id = mission_id
+        binding = harness.bootstrap()
+        rid = "investigation.marked-moduli"
+        executive = harness.investigation(binding, identity=rid)
         for idx in range(4):
-            aid = f"asgn.mm.researcher.{idx}"
-            pid = f"p.mm.researcher.{idx}"
-            put(
-                "assignment",
-                aid,
-                {
-                    "responsibility_id": "investigation.marked-moduli",
-                    "role": "researcher",
-                    "lifecycle": "active",
-                    "current_holder_participant_id": pid,
-                },
-                f"2026-12-01T00:02:0{idx}Z",
+            harness.assignment(executive, responsibility_id=rid, identity=f"asgn.mm.researcher.{idx}")
+        harness.assignment(executive, responsibility_id=rid, identity="asgn.mm.helper.0", role="helper")
+        for (kind, identity), row in harness.records.items():
+            connection.execute(
+                "INSERT INTO mission_organization_head VALUES (?, ?, ?, ?)",
+                (mission_id, kind, identity, row["revision"]),
             )
-            put("participant", pid, {"execution_state": "running"}, f"2026-12-01T00:02:0{idx}Z")
-        put(
-            "assignment",
-            "asgn.mm.helper.0",
-            {
-                "responsibility_id": "investigation.marked-moduli",
-                "role": "helper",
-                "lifecycle": "active",
-                "current_holder_participant_id": "p.mm.helper.0",
-            },
-            "2026-12-01T00:02:09Z",
-        )
-        put("participant", "p.mm.helper.0", {"execution_state": "running"}, "2026-12-01T00:02:09Z")
+            connection.execute(
+                "INSERT INTO mission_organization_revision VALUES (?, ?, ?, ?, ?, ?)",
+                (mission_id, kind, identity, row["revision"], json.dumps(deep_thaw(row["document"])),
+                 "2026-12-01T00:02:00Z"),
+            )
 
         facade = _OrgSummaryFacade(mission_id, connection)
+        facade._organization_state = lambda: harness.state
         role1_auth = issue_participant_authority(
-            project_id=BSD.project_id,
-            root_identity="root.1",
-            canonical_authority_digest="a" * 64,
-            mission_id=mission_id,
-            binding={
-                "participant_id": "p.role1",
-                "execution_id": "exec.role1",
-                "native_thread_id": "thread.role1",
-            },
-            authorization={
-                "role": "role1",
-                "responsibility_id": mission_id + ".role1",
-                "assignment_id": None,
-            },
+            project_id=BSD.project_id, root_identity="root.1", canonical_authority_digest="a" * 64,
+            mission_id=mission_id, binding=binding,
+            authorization={"role": "role1", "responsibility_id": mission_id + ".role1", "assignment_id": None},
         )
-        summary = facade._organization_summary_in_snapshot(role1_auth)
+        summary = facade._organization_summary_in_snapshot(role1_auth, {})
+        self.assertEqual(summary["research_coverage"]["investigations"][0]["running_researchers"], 4)
+        self.assertEqual(summary["research_coverage"]["counts_by_role"]["helper"]["running"], 1)
         self.assertIsNotNone(summary)
         by_resp = {row["responsibility_id"]: row for row in summary["responsibilities"]}
         mm = by_resp["investigation.marked-moduli"]
@@ -1320,6 +1271,10 @@ class BsdRedesignVisibilityTests(unittest.TestCase):
         )
         self.assertEqual(created_child["status"], "completed", created_child)
 
+        # Entrusted but unexposed treatments stay out of the preview.
+        hidden = self._orient(self.role1)["organization_summary"]["research_coverage"]["investigations"]
+        self.assertEqual((hidden[0]["treatment_count"], hidden[0]["treatment_indices"]), (0, []))
+
         patched_root = self.interface.execute_participant_semantic_operation(
             {
                 "schema_version": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
@@ -1356,7 +1311,12 @@ class BsdRedesignVisibilityTests(unittest.TestCase):
         )
         self.assertEqual(patched_root["status"], "completed", patched_root)
 
-        science2 = self._orient(self.role1)["scientific_inheritance"]["scientific_context"]
+        exposed = self._orient(self.role1)
+        science2 = exposed["scientific_inheritance"]["scientific_context"]
+        lead = exposed["organization_summary"]["research_coverage"]["investigations"][0]
+        self.assertEqual(lead["treatment_count"], 1)
+        self.assertEqual([science2["treatments"][i]["treatment_id"] for i in lead["treatment_indices"]],
+                         ["child-alpha"])
         self.assertGreater(science2["root_updated_at"], science0["root_updated_at"])
         self.assertEqual(
             science2["activity_since_root"],
@@ -1372,6 +1332,28 @@ class BsdRedesignVisibilityTests(unittest.TestCase):
         self.assertEqual(child_head1["treatment_id"], "child-alpha")
         self.assertEqual(child_head1["head_revision"], 1)
         self.assertTrue(child_head1["updated_at"])
+
+        # A real, exposed entrusted treatment connects a prospect to an investigation,
+        # without claiming that the investigator or any researcher is pursuing that bet.
+        child = {"id": "context:" + child_id, "revision": 1}
+        self._record_strategy("vis-link-exposed-treatment", {
+            "base_strategy": self._orient(self.role1)["scientific_inheritance"]["current_strategy"]["handle"],
+            "selected_bets": [{"bet": "Can the exposed argument eliminate this obstruction?", "owner_refs": [child]}],
+            "serious_opportunities": [{"relationship": "alternative", "opportunity": child,
+                                        "qualitative_opportunity_cost": "Another proof could bypass this claim."}],
+        })
+        orient = self._orient(self.role1)
+        coverage = orient["organization_summary"]["research_coverage"]
+        matches = coverage["strategy_links"]["matches"]
+        self.assertEqual({item["field"] for item in matches}, {"selected_bets", "serious_opportunities"})
+        self.assertEqual(len(matches), 2)
+        for link in matches:
+            self.assertEqual(link["investigation_id"], "investigation.admission-fixture")
+            self.assertEqual(link["reference"], child["id"] + "@1")
+            treatment = orient["scientific_inheritance"]["scientific_context"]["treatments"][link["treatment_index"]]
+            self.assertEqual(treatment["treatment_id"], "child-alpha")
+            self.assertEqual(treatment["content"]["qualifications"], ["Scoped to this line."])
+        self.assertEqual(coverage["limits"]["bet_staffing"], "unknown")
 
         # Updating the child advances exposed_child_heads while root stays at rev 2.
         child_row1 = self.h.store.read_context_revision(child_id)
@@ -1416,7 +1398,14 @@ class BsdRedesignVisibilityTests(unittest.TestCase):
         )
         self.assertEqual(updated_child["status"], "completed", updated_child)
 
-        science3 = self._orient(self.role1)["scientific_inheritance"]["scientific_context"]
+        refreshed = self._orient(self.role1)
+        science3 = refreshed["scientific_inheritance"]["scientific_context"]
+        current = refreshed["organization_summary"]["research_coverage"]
+        self.assertEqual(current["strategy_links"]["matches"], [])
+        # The old bet no longer matches, but the current scientific account is still reachable.
+        indices = current["investigations"][0]["treatment_indices"]
+        self.assertEqual([science3["treatments"][i]["content"]["account"] for i in indices],
+                         ["Revised child alpha account."])
         self.assertEqual(science3["root_reference"]["revision"], 2)
         self.assertEqual(len(science3["exposed_child_heads"]), 1)
         child_head2 = science3["exposed_child_heads"][0]
@@ -1596,6 +1585,111 @@ class BsdRedesignVisibilityTests(unittest.TestCase):
         # 3. Researcher gets organization_summary=None.
         researcher_orient = self._orient(a_running)
         self.assertIsNone(researcher_orient["organization_summary"])
+
+        coverage = role1_summary["research_coverage"]
+        self.assertEqual(coverage["counts_by_role"]["researcher"],
+                         {"running": 2, "not_running": 2, "blocked": 1, "ended": 1})
+        self.assertEqual(coverage["counts_by_role"]["investigation"],
+                         {"running": 1, "not_running": 1, "blocked": 0, "ended": 0})
+        self.assertEqual({row["id"] for row in coverage["running_researchers"]},
+                         {"asgn.alpha.running", "asgn.beta.running"})
+        self.assertEqual({row["id"] for row in coverage["recent_inactive"]},
+                         {"asgn.alpha.suspended-holder", "asgn.alpha.stopped-holder", "asgn.alpha.lifecycle-suspended"})
+        beta = next(row for row in coverage["investigations"] if row["id"] == "investigation.beta")
+        self.assertEqual((beta["holder_execution_state"], beta["running_researchers"]), ("stopped", 1))
+        other = exec_summary["research_coverage"]
+        self.assertEqual([row["id"] for row in other["running_researchers"]], ["asgn.alpha.running"])
+        self.assertNotIn("investigation.beta", json.dumps(deep_thaw(other)))
+        guide = self.interface.read_organization({"mode": "usage", "for_operation": "list"}, binding=self.role1)
+        self.assertEqual(guide["research_coverage"]["call"], coverage["details_call"])
+        request = {"mode": "list", **coverage["details_call"]["input"]}
+        page = self.interface.read_organization(request, binding=exec_alpha)
+        self.assertEqual(page["scope"], "responsibility")
+        self.assertEqual(len(page["records"]), 6)
+        self.assertTrue(all(row["responsibility_id"] == "investigation.alpha" for row in page["records"]))
+        with self.assertRaises(PermissionError):
+            self.interface.read_organization(request, binding=a_running)
+        with self.assertRaises(PermissionError):
+            self.interface.read_organization(request)
+        for invalid in ({"id": "investigation.beta"}, {"revision": 1}, {"after": ["assignment", "stale"]},
+                        {"page_size": True}, {"page_size": 201}, {"mode": "read"}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.interface.read_organization({**request, **invalid}, binding=exec_alpha)
+
+    def test_effective_coverage_paging_ancestry_and_manuscript(self):
+        executive = self.h.investigation(self.role1)
+        manuscript = self.h.assignment(executive, identity="assignment.proof-development")
+        long_brief = "Edit the manuscript and check the bibliography. " + "α" * 320 + " end of full text."
+        self.h.apply("revise_assignment", {"assignment_id": "assignment.proof-development",
+            **self.h.expected("assignment", "assignment.proof-development"),
+            "instructions": long_brief, "reason": "The proof requires an additional lemma."}, executive)
+        self.h.assignment(executive, identity="assigned.advisory", role="advisory")
+        self.h.assignment(executive, identity="finished")
+        self.h.change_state(executive, "assignment", "finished", "completed")
+        self.h.assignment(executive, identity="pending", materialize=False)
+        failed = self.h.assignment(executive, identity="failed")
+        self.h.apply("report_execution", {**failed, "execution_state": "failed"}, host=True)
+        parent = self.h.assignment(executive, identity="parent")
+        self.h.assignment(parent, parent="parent", identity="under-parent", role="helper")
+        self.h.change_state(executive, "assignment", "parent", "suspended")
+        initial_commit = self.h.store.read_metadata()["current_project_commit"]
+
+        orient = self._orient(self.role1)
+        self.assertEqual(orient["scientific_inheritance"]["schema_version"],
+                         "mathematical_research.executive_orientation.v3")
+        coverage = orient["organization_summary"]["research_coverage"]
+        self.assertEqual(coverage["limits"]["proof_development"], "unknown")
+        self.assertEqual(coverage["limits"]["scientific_progress"], "unknown")
+        self.assertEqual(coverage["counts_by_role"]["researcher"],
+                         {"running": 1, "not_running": 2, "blocked": 1, "ended": 1})
+        self.assertEqual(coverage["counts_by_role"]["helper"]["blocked"], 1)
+        self.assertEqual(coverage["recent_inactive"][0]["id"], "parent")
+        self.assertEqual(len(coverage["running_researchers"]), 1)
+        row = coverage["running_researchers"][0]
+        self.assertEqual(row["holder_participant_id"], manuscript["participant_id"])
+        self.assertTrue(row["purpose"].startswith("Edit the manuscript"))
+        self.assertTrue(row["purpose"].endswith("…"))
+        self.assertEqual(row["reason"], "The proof requires an additional lemma.")
+        self.assertNotIn("end of full text.", row["purpose"])
+        read = self.interface.read_organization({"mode": "read", **{
+            key: row[key] for key in ("kind", "id", "revision")}}, binding=self.role1)
+        self.assertEqual(read["records"][0]["document"]["instructions"], long_brief)
+        bad = deep_thaw(orient)
+        bad["organization_summary"]["research_coverage"]["limits"]["proof_development"] = "confirmed"
+        with self.assertRaises(MissionOperationContractError):
+            validate_semantic_result("orient", {"schema_version": MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
+                "operation": "orient", "status": "completed", "error": None, "result": {"orientation": bad}})
+
+        request = {"mode": "list", "kind": "research_coverage", "page_size": 2}
+        items = []
+        for _ in range(5):
+            page = self.interface.read_organization(request, binding=self.role1)
+            self.assertEqual(page["project_commit_cut"], initial_commit)
+            items.extend(page["records"])
+            if page["next_after"] is None:
+                break
+            request["after"] = page["next_after"]
+        self.assertIsNone(page["next_after"])
+        self.assertEqual(len(items), 7)
+        by_id = {x["id"]: x for x in items}
+        self.assertEqual(set(by_id), {"assignment.proof-development", "parent", "under-parent",
+                                      "pending", "failed", "finished", "investigation.a"})
+        self.assertEqual(items[-1]["id"], "finished")
+        self.assertEqual(by_id["pending"]["holder_execution_state"], "not_started")
+        self.assertEqual(by_id["failed"]["holder_execution_state"], "failed")
+        child = by_id["under-parent"]
+        self.assertEqual((child["work_disposition"], child["holder_execution_state"]), ("suspend", "running"))
+        self.assertEqual(child["blocked_by"], {"kind": "assignment", "id": "parent",
+                                               "revision": 2, "lifecycle": "suspended"})
+        self.assertEqual(self.h.store.read_metadata()["current_project_commit"], initial_commit)
+
+        # A terminal ancestor overrides a suspension even if the child process still reports running.
+        self.h.change_state(self.role1, "responsibility", "investigation.a", "closed")
+        stopped = self.interface.read_organization({"mode": "list", "kind": "research_coverage"}, binding=self.role1)
+        child = next(row for row in stopped["records"] if row["id"] == "under-parent")
+        self.assertEqual(child["work_disposition"], "stop")
+        self.assertEqual(child["blocked_by"]["id"], "investigation.a")
+        self.assertFalse(self._orient(self.role1)["organization_summary"]["research_coverage"]["running_researchers"])
 
 
 if __name__ == "__main__":

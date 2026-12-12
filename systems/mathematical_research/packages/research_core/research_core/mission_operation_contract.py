@@ -2142,8 +2142,49 @@ _ORGANIZATION_ASSIGNMENT_COUNTS = _closed({
     "completed": {"type": "integer", "minimum": 0},
     "withdrawn": {"type": "integer", "minimum": 0},
 })
+_COVERAGE_COUNT = {"type": "integer", "minimum": 0}
+_COVERAGE_TARGET = {
+    "kind": _enum("assignment", "responsibility"), "id": _TEXT,
+    "revision": {"type": "integer", "minimum": 1},
+    "lifecycle": _enum("active", "suspended", "completed", "withdrawn", "closed"),
+}
+_COVERAGE_ROW = {
+    **_COVERAGE_TARGET,
+    "responsibility_id": _TEXT, "holder_participant_id": _TEXT,
+    "holder_execution_state": _nullable(_enum("running", "stopped", "suspended", "not_started", "failed")),
+    "work_disposition": _enum("continue", "suspend", "stop"),
+    "blocked_by": _nullable(_closed(_COVERAGE_TARGET)),
+    "changed_at": _TEXT, "purpose": _TEXT, "reason": _TEXT,
+}
+_RESEARCH_COVERAGE = _closed({
+    "counts_by_role": _closed({
+        role: _closed({state: _COVERAGE_COUNT for state in ("running", "not_running", "blocked", "ended")})
+        for role in ("investigation", "researcher", "helper")
+    }),
+    "running_researchers": _array(_closed({**_COVERAGE_ROW, "kind": {"const": "assignment"},
+        "role": {"const": "researcher"}, "group": {"const": "running"},
+        "lifecycle": {"const": "active"}, "holder_execution_state": {"const": "running"},
+        "work_disposition": {"const": "continue"}, "blocked_by": {"type": "null"}})),
+    "recent_inactive": _array(_closed({**_COVERAGE_ROW, "kind": {"const": "assignment"},
+        "role": {"const": "researcher"}, "group": _enum("not_running", "blocked")})),
+    "investigations": _array(_closed({**_COVERAGE_ROW, "kind": {"const": "responsibility"},
+        "role": {"const": "investigation"}, "group": _enum("running", "not_running", "blocked"),
+        "running_researchers": _COVERAGE_COUNT, "treatment_indices": _array(_COVERAGE_COUNT),
+        "treatment_count": _COVERAGE_COUNT})),
+    "strategy_links": _closed({
+        "matches": _array(_closed({"investigation_id": _TEXT, "treatment_index": _COVERAGE_COUNT,
+              "field": _enum("selected_bets", "serious_opportunities"), "index": _COVERAGE_COUNT,
+              "reference": _TEXT})),
+        "total": _COVERAGE_COUNT, "basis": _TEXT,
+    }),
+    "limits": _closed({"proof_development": {"const": "unknown"}, "scientific_progress": {"const": "unknown"},
+                       "bet_staffing": {"const": "unknown"}, "interpretation": _TEXT}),
+    "details_call": _closed({"operation": {"const": "list"},
+                             "input": _closed({"kind": {"const": "research_coverage"}})}),
+})
 _ORGANIZATION_SUMMARY = _closed({
     "scope": _enum("mission", "responsibility"),
+    "research_coverage": _RESEARCH_COVERAGE,
     "responsibilities": _array(_closed({
         "responsibility_id": _TEXT,
         "lifecycle": _TEXT,

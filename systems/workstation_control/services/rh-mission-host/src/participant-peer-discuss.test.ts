@@ -95,6 +95,7 @@ async function withTempDir<T>(prefix: string, fn: (dir: string) => Promise<T>): 
 }
 
 class FakePeerBackend implements Role1PeerBackend {
+  strategicInstructionId = () => 'fixture-release'
   readonly sessionRequests: Role1PeerSessionRequest[] = []
   readonly prompts: Array<{ sessionId: string; text: string }> = []
   readonly closedSessions: string[] = []
@@ -288,6 +289,7 @@ function makeHostSnapshot(collaboration: Role1CollaborationPolicy): JsonObject {
 test('Scenario 1: solo mode returns disabled/solo_selected and adds zero instruction text', async () => {
   await withTempDir('rh-peer-s1-', async (dir) => {
     const backend = new FakePeerBackend()
+    backend.strategicInstructionId = () => { throw new Error('Solo mode must never resolve peer instructions') }
     const controller = new Role1PeerDeliberationController({
       missionId: 'mission.example.rh.fixture1',
       runtimeDir: dir,
@@ -450,9 +452,93 @@ test('Scenario 2: paired begin withholds Role1 draft, exchange 1 reveals draft +
   })
 })
 
+function writePeerRelease(root: string, includeProject: boolean) {
+  const owner = 'docs/systems/mathematical_research/Instructions'
+  const sources: [string, string][] = [
+    [owner + '/AGENTS.md', 'Common start.\n' + 'Exact scientific guidance. '.repeat(1700) + 'Common end.\n'],
+    [owner + '/executive/AGENTS.md', 'Shared executive guidance.\n'],
+    [owner + '/executive/role1/AGENTS.md', 'Role1 holder guidance. You decide and write Strategy.\n'],
+  ]
+  if (includeProject) sources.push(['systems/mathematical_research/projects/birch_swinnerton_dyer/AGENTS.md', 'BSD project guide Ω.\n'])
+  for (const [name, content] of sources) {
+    const target = path.join(root, name)
+    fs.mkdirSync(path.dirname(target), { recursive: true })
+    fs.writeFileSync(target, content)
+  }
+  fs.writeFileSync(path.join(root, 'AGENTS.md'), 'PRIVATE_OPERATOR_GUIDANCE')
+  return sources.map(pair => pair[1])
+}
+
+test('Changed or unbound strategic guidance cannot reuse a saved session, split, run or commit window', async () => {
+  await withTempDir('rh-peer-deploy-', async (dir) => {
+    writePeerRelease(dir, true)
+    const release = () => new AcpRole1PeerBackend({
+      runtimeDir: dir, repoRoot: dir, projectId: BSD_PROJECT_ID, agyCliPath: 'never-launched', agyAuthMode: 'gemini_api_key',
+      readOnlyToolHandler: async () => { throw new Error('No provider in this test') },
+    })
+    const missionId = 'mission.deployment'
+    const holderGeneration = CALLER_A.participantId
+    const context = { holderGeneration, caller: CALLER_A, turnId: 't1', policy: PAIRED_POLICY, storeCut: SAMPLE_STORE_CUT }
+    const subject = { ...context, tool: 'rh_mission', operation: 'record_strategy' }
+    const open = { operation: 'begin', question: 'What next?', draft: 'PRIVATE_PRE_CHANGE_DRAFT' }
+    const splitRequest = { ...context, cutFingerprint: 'fp', triggerKind: 'mission_resumed' as const, triggerSummary: 'Resumed' }
+    const backend = new FakePeerBackend()
+    const originalId = release().strategicInstructionId()
+    backend.strategicInstructionId = () => originalId
+    const old = new Role1PeerDeliberationController({ missionId, runtimeDir: dir, backend })
+    const first = await old.execute(open, context)
+    backend.responseFn = () => 'Agreed.\nPEER_VERDICT: CONCUR'
+    await old.execute({ operation: 'exchange', run_id: first.run_id, expected_revision: 1, message: 'Check.' }, context)
+    await old.execute({ operation: 'close', run_id: first.run_id, expected_revision: 2, summary: 'Resolved.' }, context)
+    assert.equal(old.authorizeStrategicWrite(subject).allowed, true)
+    const pending = await old.execute(open, context)
+    const split = await old.startParallelSplit(splitRequest)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(old.readSplit(split.splitId!)?.status, 'ready')
+    await old.close()
+    const saved = fs.readFileSync(old.statePath, 'utf8')
+    const guide = path.join(dir, 'systems/mathematical_research/projects/birch_swinnerton_dyer/AGENTS.md')
+    fs.appendFileSync(guide, 'Changed project guidance.\n')
+    const changedId = release().strategicInstructionId()
+    assert.notEqual(changedId, originalId)
+    for (const legacy of [false, true]) {
+      const copy = JSON.parse(saved)
+      if (legacy) {
+        for (const group of [copy.runs, copy.holders, copy.pendingSplits, copy.turnMarkers]) {
+          for (const key of Object.keys(group)) delete group[key].strategicInstructionId
+        }
+      }
+      fs.writeFileSync(old.statePath, JSON.stringify(copy))
+      const freshBackend = new FakePeerBackend()
+      freshBackend.strategicInstructionId = () => changedId
+      const current = new Role1PeerDeliberationController({ missionId, runtimeDir: dir, backend: freshBackend })
+      assert.equal(current.authorizeStrategicWrite(subject).allowed, false)
+      const status = current.describeCollaborationStatus(holderGeneration, 't1', PAIRED_POLICY)
+      assert.equal(status.open_run, null)
+      assert.equal(status.active_split, null)
+      for (const operation of [{ operation: 'exchange', message: 'Check.' }, { operation: 'close', summary: 'Close.' }]) {
+        const result = await current.execute({ ...operation, run_id: pending.run_id, expected_revision: 1 }, context)
+        assert.equal((result.error as JsonObject).code, 'peer_instructions_changed')
+      }
+      assert.equal(freshBackend.prompts.length, 0)
+      assert.equal((await current.startParallelSplit(splitRequest)).status, 'started')
+      const fresh = await current.execute({ ...open, draft: 'FRESH_PRIVATE_DRAFT' }, context)
+      assert.equal(fresh.parallel_split_attached, true)
+      assert.equal(freshBackend.sessionRequests[0]!.existingSessionId, null)
+      assert.equal(freshBackend.prompts.length, 1)
+      assert.equal(freshBackend.prompts[0]!.text.includes('PRIVATE'), false)
+      assert.ok(current.readRun(String(first.run_id)), 'historical runs remain available')
+      await current.close()
+    }
+    fs.writeFileSync(guide, '')
+    assert.throws(() => release().strategicInstructionId(), /instruction binding/)
+  })
+})
+
 // Scenario 3: Read-only peer enforcement via AcpRole1PeerBackend (both direct handler AND real ACP/MCP wire).
 test('Scenario 3: AcpRole1PeerBackend enforces strict read-only Store access and hard-rejects writes', async () => {
   await withTempDir('rh-peer-s3-', async (dir) => {
+    const sources = writePeerRelease(dir, true)
     const dispatchedCalls: Array<{ tool: string; args: Record<string, unknown> }> = []
     const mockAgyPath = path.join(dir, 'mock-peer-agy')
     await fs.promises.writeFile(
@@ -463,6 +549,12 @@ const readline = require('node:readline');
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 let sid = null;
 let mcpSpec = null;
+const path = require('node:path');
+const fs = require('node:fs');
+const profile = process.argv[process.argv.indexOf('--agent') + 1];
+const configRoot = path.join(process.env.HOME, process.argv[process.argv.indexOf('--gemini-dir') + 1]);
+const remit = fs.readFileSync(path.join(configRoot, 'config', 'agents', profile + '.md'), 'utf8');
+const settings = JSON.parse(fs.readFileSync(path.join(configRoot, 'rh-mission-cli', 'settings.json'), 'utf8'));
 function send(m) { process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\\n'); }
 function callMcp(spec, name, args) {
   return new Promise((resolve, reject) => {
@@ -473,7 +565,7 @@ function callMcp(spec, name, args) {
       const m = JSON.parse(l);
       if (m.id === 1) {
         c.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} }) + '\\n');
-        c.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name, arguments: args } }) + '\\n');
+        c.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: name ? 'tools/call' : 'tools/list', params: name ? { name, arguments: args } : {} }) + '\\n');
       } else if (m.id === 2) {
         crl.close();
         c.stdin.end();
@@ -513,7 +605,18 @@ rl.on('line', async (line) => {
       send({ id: msg.id, result: { stopReason: 'end_turn' } });
       return;
     }
+    if (profile !== 'rh_peer_readonly' || !remit.includes('tools: [call_mcp_tool]') ||
+        !remit.includes('strictly read-only') || !settings.permissions.deny.includes('read_file(*)')) {
+      send({ id: msg.id, error: { code: -32602, message: 'Missing controlling MCP-only profile' } });
+      return;
+    }
+    const catalog = await callMcp(mcpSpec);
+    const tools = catalog.result.tools.map((t) => t.name);
+    if (!tools.includes('rh_mission')) throw new Error('no shared owner tools');
     const orientRes = await callMcp(mcpSpec, 'rh_mission', { operation: 'orient', input: {}, toolSummary: 'orient' });
+    const handle = JSON.parse(orientRes.result.content[0].text).handle;
+    const readRes = await callMcp(mcpSpec, 'rh_mission', { operation: 'retrieve', input: { mode: 'read', ids: [handle], purpose: 'Inspect actual Strategy' } });
+    const inspectAttempt = await callMcp(mcpSpec, 'rh_mission_inspect', { mode: 'participant_history' });
     const writeAttempt = await callMcp(mcpSpec, 'rh_mission', { operation: 'record_strategy', input: { mission_continuation: 'continue' } });
     const orgWriteAttempt = await callMcp(mcpSpec, 'rh_mission_organization', { operation: 'assign_work', input: {} });
     const execAttempt = await callMcp(mcpSpec, 'rh_mission_workspace_exec', { action: 'run_command', command: 'id' });
@@ -523,7 +626,7 @@ rl.on('line', async (line) => {
         sessionId: sid,
         update: {
           sessionUpdate: 'agent_message_chunk',
-          content: { type: 'text', text: JSON.stringify({ orientRes, writeAttempt, orgWriteAttempt, execAttempt }) },
+          content: { type: 'text', text: JSON.stringify({ text, tools, orientRes, readRes, inspectAttempt, writeAttempt, orgWriteAttempt, execAttempt }) },
         },
       },
     });
@@ -538,6 +641,7 @@ rl.on('line', async (line) => {
     const backend = new AcpRole1PeerBackend({
       runtimeDir: dir,
       repoRoot: dir,
+      projectId: BSD_PROJECT_ID,
       agyCliPath: mockAgyPath,
       agyCliSha256: sha,
       agyAuthMode: 'gemini_api_key',
@@ -549,7 +653,8 @@ rl.on('line', async (line) => {
       ],
       readOnlyToolHandler: async (toolName, args) => {
         dispatchedCalls.push({ tool: toolName, args })
-        return { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify({ ok: true, tool: toolName }) }] }
+        const shared = args.operation === 'orient' ? { handle: 'strategy:s@2' } : { shared: 'PUBLIC_STRATEGY' }
+        return { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify(shared) }] }
       },
     })
 
@@ -567,6 +672,7 @@ rl.on('line', async (line) => {
       }
 
       for (const denied of [
+        { tool: 'rh_mission_inspect', args: { mode: 'participant_history' } },
         { tool: 'rh_mission', args: { operation: 'record_strategy', input: {} } },
         { tool: 'rh_mission', args: { operation: 'interpret_material', input: {} } },
         { tool: 'rh_mission_organization', args: { operation: 'assign_work', input: {} } },
@@ -594,12 +700,41 @@ rl.on('line', async (line) => {
       assert.equal(fs.existsSync(peerRulePath), true)
       const peerRuleText = await fs.promises.readFile(peerRulePath, 'utf8')
       assert.ok(peerRuleText.includes('trigger: always_on'))
-      assert.ok(peerRuleText.includes('one-sided non-terminating searches'))
-      assert.ok(peerRuleText.includes('zero-based continuation'))
-      assert.ok(peerRuleText.includes('withhold `PEER_VERDICT: CONCUR`'))
+      assert.ok(peerRuleText.includes('excessive caution'))
+      assert.ok(peerRuleText.includes('waste, duplication'))
+      assert.ok(peerRuleText.includes('neither a veto nor mathematical proof'))
+      assert.ok(!peerRuleText.includes('withhold `PEER_VERDICT: CONCUR`'))
+      assert.ok(Buffer.byteLength(peerRuleText) < 24 * 1024)
 
-      const reply = await backend.prompt(sess.sessionId, 'Evaluate BSD Strategy.')
-      const parsed = JSON.parse(reply.text)
+      const controller = new Role1PeerDeliberationController({ runtimeDir: dir, missionId: 'mission.example.rh.fixture1', backend })
+      const context = {
+        caller: CALLER_A, turnId: 't1', holderGeneration: CALLER_A.participantId, policy: PAIRED_POLICY,
+        storeCut: SAMPLE_STORE_CUT, strategicOrientation: { mission: { purpose: 'EXACT_BSD_PURPOSE' } },
+      }
+      const begin = await controller.execute({ operation: 'begin', question: 'Evaluate BSD Strategy.', draft: 'PRIVATE_WIRE_DRAFT' }, context)
+      assert.equal(begin.status, 'ok')
+      const parsed = JSON.parse(String(begin.peer_independent_draft))
+      assert.ok(parsed.text.includes('EXACT_BSD_PURPOSE'))
+      assert.ok(parsed.text.includes('Evaluate BSD Strategy.'))
+      for (const forbidden of ['PRIVATE_WIRE_DRAFT', 'PRIVATE_OPERATOR_GUIDANCE', 'current_root_digest', dir]) {
+        assert.ok(!parsed.text.includes(forbidden), forbidden)
+      }
+      let previous = parsed.text.indexOf('Your controlling role')
+      assert.ok(previous >= 0)
+      for (const source of sources) {
+        const start = parsed.text.indexOf(source)
+        assert.ok(start > previous && parsed.text.lastIndexOf(source) === start, 'exact ordered source on first real prompt')
+        previous = start
+      }
+      assert.ok(parsed.text.lastIndexOf('Your controlling role') > previous)
+      assert.ok(parsed.text.indexOf('excessive caution') > previous)
+      assert.ok(parsed.text.indexOf('waste, duplication') > previous)
+      assert.deepEqual(parsed.tools.sort(), [
+        'rh_mission', 'rh_mission_organization', 'rh_mission_page', 'rh_mission_research_read', 'rh_mission_research_read_page',
+      ])
+      assert.equal(parsed.inspectAttempt.error.code, -32602)
+      assert.equal(JSON.parse(parsed.readRes.result.content[0].text).shared, 'PUBLIC_STRATEGY')
+      assert.deepEqual(dispatchedCalls.at(-1)?.args.input, { mode: 'read', ids: ['strategy:s@2'], purpose: 'Inspect actual Strategy' })
       assert.equal(parsed.orientRes.result.isError, false)
       assert.equal(parsed.writeAttempt.result.isError, true)
       assert.ok(parsed.writeAttempt.result.content[0].text.includes('peer_read_only_violation'))
@@ -610,6 +745,18 @@ rl.on('line', async (line) => {
 
       // Verify NO write ever reached readOnlyToolHandler.
       assert.equal(dispatchedCalls.some((c) => c.args.operation === 'record_strategy' || c.args.operation === 'assign_work'), false)
+
+      const followup = JSON.parse((await backend.prompt(sess.sessionId, 'A further question.')).text)
+      assert.ok(followup.text.includes('Your controlling role'))
+      assert.equal(followup.text.includes(sources[0]!), false)
+      await backend.closeSession('role1_strategic')
+      const resumed = await backend.ensureSession({
+        missionId: 'mission.example.rh.fixture1', holderGeneration: CALLER_A.participantId,
+        policy: PAIRED_POLICY, existingSessionId: sess.sessionId, caller: CALLER_A,
+      })
+      assert.equal(resumed.resumed, true)
+      const restored = JSON.parse((await backend.prompt(resumed.sessionId, 'Check current sources on resume.')).text)
+      for (const source of sources) assert.ok(restored.text.includes(source))
 
       // Verify agy 1.5.25 quota executor error chunk throws quota error cleanly.
       await assert.rejects(() => backend.prompt(sess.sessionId, '[PEER_QUOTA_CHUNK]'), /429 RESOURCE_EXHAUSTED/)
@@ -1753,6 +1900,10 @@ test('Option 2 Suite 2: Host enforces strategic write lock, allows rote/review w
     const beginBody = JSON.parse(beginRes.contentItems[0]!.text)
     assert.equal(beginBody.status, 'ok')
     assert.equal(beginBody.parallel_split_attached, false)
+    assert.ok(backend.prompts[0]!.text.includes('Exact fixture mathematical objective'))
+    assert.ok(backend.prompts[0]!.text.includes('RH statement.'))
+    assert.ok(backend.prompts[0]!.text.includes('"operation":"orient","input":{}'))
+    assert.ok(!backend.prompts[0]!.text.includes('canonical_authority_digest'))
     const runId = String(beginBody.run_id)
 
     const closeBeforeExchange = await h.invokeRole1('turn-1', 'cl-early', PEER_DISCUSS_TOOL_NAME, {
@@ -2153,6 +2304,10 @@ test('Option 2 Suite 4: 1A parallel auto-split attaches seamlessly on begin, ded
       await drainWork()
       assert.equal(hostBackend.prompts.length, 1)
       assert.ok(hostBackend.prompts[0]!.text.includes('Trigger Kind: mission_resumed'))
+      assert.ok(hostBackend.prompts[0]!.text.includes('Exact fixture mathematical objective'))
+      assert.ok(hostBackend.prompts[0]!.text.includes('"scientific_context":{"state":"unbound"'))
+      assert.ok(!hostBackend.prompts[0]!.text.includes('authorization_cut'))
+      assert.ok(!hostBackend.prompts[0]!.text.includes('custody'))
 
       // Identical poll -> deduplicated (still 1 prompt).
       trigger({ proof_progress_key: 'empty' })
@@ -2553,7 +2708,7 @@ rl.on('line', async (line) => {
         sessionId: sid,
         update: {
           sessionUpdate: 'agent_message_chunk',
-          content: { type: 'text', text: JSON.stringify({ sid, wsName, tag: text.slice(0, 40), readOk: !readRes.result?.isError, formalWriteErr: formalWriteAttempt.error?.code ?? null }) },
+          content: { type: 'text', text: JSON.stringify({ sid, wsName, tag: text.slice(-40), hasRole1Source: text.includes('Role1 holder guidance.'), hasStrategicRemit: text.includes('Your controlling role'), readOk: !readRes.result?.isError, formalWriteErr: formalWriteAttempt.error?.code ?? null }) },
         },
       },
     });
@@ -2572,6 +2727,7 @@ rl.on('line', async (line) => {
     }
     const formalScope = formalReviewScopeKey(formalCaller.executionId)
 
+    writePeerRelease(dir, false)
     const backend = new AcpRole1PeerBackend({
       runtimeDir: dir,
       repoRoot: dir,
@@ -2611,7 +2767,7 @@ rl.on('line', async (line) => {
       const formalRulePath = path.join(dir, 'formal-review-peer', createHash('sha256').update(formalScope).digest('hex').slice(0, 16), '.agents', 'rules', 'rh_00_peer_role.md')
       const role1RuleText = await fs.promises.readFile(role1RulePath, 'utf8')
       const formalRuleText = await fs.promises.readFile(formalRulePath, 'utf8')
-      assert.ok(role1RuleText.includes('zero-based continuation'))
+      assert.ok(role1RuleText.includes('excessive caution'))
       assert.equal(formalRuleText.includes('zero-based continuation'), false)
       assert.ok(formalRuleText.includes('External literature and preprint reliance'))
       assert.ok(formalRuleText.includes('Circular reliance on the target conjecture'))
@@ -2625,6 +2781,9 @@ rl.on('line', async (line) => {
       const parsedFormal = JSON.parse(formalReply.text)
       assert.equal(parsedRole1.sid, role1Sess.sessionId)
       assert.equal(parsedFormal.sid, formalSess.sessionId)
+      assert.equal(parsedRole1.hasRole1Source, true)
+      assert.equal(parsedFormal.hasRole1Source, false)
+      assert.equal(parsedFormal.hasStrategicRemit, false)
       assert.ok(parsedRole1.tag.includes('ROLE1_PROMPT_ALPHA'))
       assert.ok(parsedFormal.tag.includes('FORMAL_PROMPT_BETA'))
       assert.equal(parsedRole1.readOk, true)

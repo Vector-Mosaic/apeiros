@@ -32,6 +32,7 @@ import {
   isFormalReviewPeerEligible,
   isFormalReviewPeerGated,
   isRole1StrategicWriteLocked,
+  strategicPeerOrientation,
   type FormalReviewPeerMetadata,
   type FormalReviewPeerRole,
   type FormalReviewSubmissionDecision,
@@ -3610,7 +3611,7 @@ export class ParticipantMissionHost {
     let triggerSummary: string
     if (!prev || prev.resumeBoundary !== resumeBoundary) {
       triggerKind = 'mission_resumed'
-      triggerSummary = `Role1 active custody boundary ${resumeBoundary} (proof_progress=${proofProgressKey || 'none'}, terminal_or_stalled_lines=${strategicLineTransitions.length})`
+      triggerSummary = `Mission resumed (proof_progress=${proofProgressKey || 'none'}, terminal_or_stalled_lines=${strategicLineTransitions.length})`
     } else if (prev.proofProgressKey !== proofProgressKey) {
       triggerKind = 'proof_progress'
       triggerSummary = `Mission proof progress advanced (${prev.proofProgressKey || 'none'} -> ${proofProgressKey || 'none'})`
@@ -3634,6 +3635,7 @@ export class ParticipantMissionHost {
           caller: binding,
           policy: this.currentRole1Collaboration,
           storeCut,
+          strategicOrientation: strategicPeerOrientation(snapshot.executive_orientation),
           cutFingerprint,
           triggerKind,
           triggerSummary,
@@ -3812,6 +3814,8 @@ export class ParticipantMissionHost {
         holderGeneration: execution.participantId,
         policy: this.currentRole1Collaboration,
         storeCut,
+        strategicOrientation: this.currentRole1Collaboration.mode === 'paired'
+          ? strategicPeerOrientation(snapshot.executive_orientation) : undefined,
         peerKind: 'role1_strategic',
         signal,
         timings,

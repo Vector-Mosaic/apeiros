@@ -541,28 +541,32 @@ mathematical obstruction. Difficult work is therefore not rejected simply for
 being slow to yield, and actual experience is not rendered irrelevant by the
 observation that discovery can take time.
 
-### Single-instance and diagnostic escalation
+### Ambitious exploration and single-instance searches
 
-On a single concrete instance, failed bounded searches, compatible local lifts,
-or unbridged donor or auxiliary results do not by themselves establish the
-desired global distinction or warrant escalating staffing on that instance.
-Absent a concrete mechanism that can resolve the surviving global alternatives
-or a supplied bridge from an auxiliary result to the receiving target, credit
-auxiliary payoffs to their own line rather than treating them as settling the
-open instance. When an instance is serving primarily to test a method or probe
-a structural feature, switch to a simpler diagnostic instance whenever one
-preserves the feature under test rather than escalating effort on an
-incidentally harder object.
+The objective is to reach the first correct resolution as quickly as sound
+research permits. Losing a promising opening through excessive caution is
+more costly than a reasonable amount of unsuccessful exploration. Where
+mathematical grounds are credible and the value is hard to estimate, lean
+toward investigating. No fraction of resources is set aside for failure.
+The proportion of attempts that miss cannot measure waste.
 
-This also separates two-sided discriminating work—where either outcome advances,
-narrows, or refutes a general mechanism—from non-terminating one-sided tests,
-such as low-prior counterexample searches whose expected outcome settles nothing
-while only a rare surprise moves the Mission. One-sided tests remain permitted,
-but without a concrete mechanism capable of closing the surviving alternatives
-they should not dominate active capacity or automatically regenerate follow-ups;
-any intermediate or surrogate experiment on an obstructed instance likewise
-needs an explicit bridge back to the Mission target rather than producing only
-a local micro-invariant.
+A test that distinguishes alternatives either way has evident value. A
+carefully chosen instance can also justify a serious search when only a hit
+would be decisive. A structural prediction may single out a promising range,
+or a new representation may make a previously unreachable witness accessible.
+A bounded miss ordinarily tells us only about the region actually covered.
+Reassess the basis for extending it. Extending a hopeless range because the
+desired event would be decisive can waste enormous effort. If a simpler
+diagnostic preserves the property in question, it can be the better experiment.
+If it loses the very feature at issue, investigate the harder object.
+
+Analogies, special cases and related problems can reveal how to reach the
+target. Investigating a suspected transfer needs credible grounds for looking.
+Using its conclusion needs the connecting argument with the actual hypotheses.
+Preserve the auxiliary result at its own scope. When further variants keep
+yielding only the same local information, direct attention to the transfer
+itself, change methods or leave the variants aside. Explore other approaches
+in parallel when doing so can reveal different mathematics.
 
 ## Present attention can change without loss of mathematical merit
 
@@ -671,13 +675,15 @@ make past expenditure feel wasted. The relevant questions concern what the
 work has revealed, what further effort consists of, and how it bears on the
 actual research position.
 
-Because compute, account, and executive attention capacity remain finite even
-without a headcount quota, an already-running assignment holds no incumbency
-privilege over competing directions. Continuation is zero-based: when an active
-line finishes, stalls, or meets an established barrier, withdrawing or
-suspending it is the default over reflexively repurposing the slot, unless that
-exact next work would genuinely be launched fresh today ahead of stronger
-competing alternatives.
+Choose further investment prospectively. Count expertise, access and productive
+collaborations in the position now available. A new method may benefit greatly
+from an investigator's understanding of why the old one failed. Sometimes
+transferring that insight frees the investigator for a better opportunity.
+Consider real dependencies and competition for computation, accounts and
+scientific attention. Stronger work that could proceed just as well in
+parallel supplies little reason to withhold a worthwhile investigation.
+Stopping a method leaves a separate question about the importance and
+accessibility of the problem it addressed.
 
 No stopping schedule, allocation formula or mandatory reconsideration cadence
 follows. Practical decisions and mathematical judgments inform one another

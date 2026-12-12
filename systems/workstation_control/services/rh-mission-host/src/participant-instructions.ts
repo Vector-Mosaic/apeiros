@@ -113,6 +113,18 @@ export function resolveParticipantInstructions(repoRoot: string, role: Participa
   return { instructionHierarchy, roleInstructions }
 }
 
+/** The same release texts as Role1, without host paths, participant requests, tools or private state. */
+export function strategicPeerSources(repoRoot: string, projectId: string): string {
+  const { inherited, projectBody } = readBinding(repoRoot, 'role1', projectId)
+  const sources = inherited.map(({ name, content }) => ({ name: [...OWNER, name].join('/'), content }))
+  const guide = projectGuidePath(projectId)
+  if (guide && projectBody) sources.push({ name: guide, content: projectBody })
+  if (sources.some(({ content }) => !content.trim())) {
+    throw new ParticipantInstructionBindingError('instruction_source_invalid')
+  }
+  return sources.map(({ name, content }) => `### Reference source ${name}\n\n${content}`).join('\n\n')
+}
+
 /** Recover the actual canonical source root, not the newly selected release. */
 export function participantInstructionSourceRoot(request: ManagedParticipantRequest, role: ParticipantRole): string {
   const retained = request.instructionHierarchy

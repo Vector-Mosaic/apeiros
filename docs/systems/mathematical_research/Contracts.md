@@ -1365,6 +1365,24 @@ with stopped holders alongside both `governed_assignments` and the
 `governed_researchers` subtotal, and compacting active assignments with
 stopped holders into a count while listing active non-stopped assignments.
 
+Within that same executive scope, `organization_summary.research_coverage`
+separates investigation, researcher and managed helper records by current
+disposition and holder activity. It includes bounded previews, Strategy
+references and the detail call. Previewed investigations include the count
+and first matching indices of exposed scientific accounts entrusted to them
+in `scientific_inheritance.scientific_context.treatments`. Matching uses
+current maintenance scope. A Strategy link also requires an exact shared
+reference to a Context or one of its cited recognition or reliance sources.
+Indices apply to this orientation only. `rh_mission_organization` with
+`{"operation":"list","input":{"kind":"research_coverage"}}` pages the
+underlying records. Use `next_after` as `after` and read an exact record by
+kind, ID and revision for the full purpose and reason. Each page observes
+current organization state. An ancestor can block a locally active assignment.
+A running researcher can be preparing a manuscript. Links to Strategy are
+evidence to inspect. Neither a missing link nor a running holder determines
+scientific coverage or progress. These projections create no assignments,
+review judgments or new worker reporting duties.
+
 Historical `pause` and unsolved historical `closeout` revisions remain readable.
 A later explicit owner/operator start may create one undecided Executive Epoch
 that reconsiders either eligible revision from current owner state; start
@@ -1864,6 +1882,16 @@ preserving the peer's verbatim `peer_final_dissent`, and strategic writes
 automatically re-lock on the next turn after commit (preserving an unused closed
 run across pause/resume only while `strategy_reference` is unchanged). Solo mode
 and non-Role1 participants experience zero write-lock or `orient` behavior delta.
+
+The strategic ACP session receives the full selected scientific instruction
+texts in its prompt with the separate read-only role restrictions. The
+independent split supplies Mission orientation and the route to read current
+scientific records. Only the restricted shared-read bridge is available.
+Inspection of participant transcripts, worker control and scientific writes
+remain unavailable. Reuse of a strategic session, split or decision requires
+matching strategic instruction identity. A missing legacy identity cannot
+stand in for a match. These strategic instructions grant no formal review
+role and do not replace the formal review peer's distinct guidance.
 
 The separate owner-only model transition derives one immutable revision of the
 same Mission. Historical two-field target selections (`model`,

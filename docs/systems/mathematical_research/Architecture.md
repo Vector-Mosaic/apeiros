@@ -526,6 +526,16 @@ runtime (preserving v4 fields across later two-field or three-field switches).
 Cross-provider or cross-runtime primary migration on an existing Mission is
 refused (`mission_provider_migration_unsupported`); running another primary
 provider requires creating a new Mission.
+
+The strategic peer receives the release's same common research, executive,
+Role1 and applicable project texts as scientific reference material, within
+a separate read-only remit. The peer weighs avoidable underinvestment and
+missed opportunities as seriously as repetitive or unwarranted work. It can
+consult shared scientific and organizational state independently of the
+proposal. Its access excludes participant inspection and private workspaces.
+Changes to the strategic guidance invalidate reuse of a prior strategic
+session or decision under that guidance. Formal review keeps its own
+instructions and independent authority.
 This is configuration support, not selection of a different effort or provider.
 It adds no model router, automatic upgrade, fallback or authority to change
 provider, account, budget, concurrency, scientific purpose or proof standards.

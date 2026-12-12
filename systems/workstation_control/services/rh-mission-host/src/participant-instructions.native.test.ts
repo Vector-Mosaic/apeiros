@@ -1454,8 +1454,21 @@ test('retained BSD Role1 thread delivers updated Role1 and BSD project guides on
     const parent = requiredPath('RH_MANAGED_NATIVE_FIXTURE_ROOT')
     assert.deepEqual(fs.readdirSync(parent), [])
     const repo = fs.realpathSync(path.resolve(path.dirname(catalog), '../../../../..'))
-    assert.equal(catalog, path.join(repo, CATALOG))
-    const selectedRuntime = { native, catalog, model: MODEL, version: CLI_VERSION }
+    const installed = process.env.VM_RH_TEST_INSTALLED_CALCULATION === '1'
+    const prior = installed ? requiredPath('RH_MANAGED_NATIVE_PREDECESSOR_RELEASE') : null
+    const effort = installed ? 'persistent' as const : 'ultra' as const
+    assert.equal(catalog, path.join(repo, installed ? PINNED_MODEL_CATALOG_RELATIVE_PATH : CATALOG))
+    const selectedRuntime = { native, catalog, model: installed ? PINNED_MODEL : MODEL,
+      version: installed ? PINNED_CODEX_CLI_VERSION : CLI_VERSION }
+    if (prior) {
+      for (const release of [prior, repo]) {
+        const { profile } = readReleaseModelRuntimeProfile(release)
+        assert.equal(profile.model, selectedRuntime.model)
+        assert.equal(profile.native_cli_version, selectedRuntime.version)
+        assert.equal(profile.reasoning_effort, effort)
+        assert.equal(profile.helper_reasoning_effort ?? profile.reasoning_effort, effort)
+      }
+    }
     const modelBase = (() => {
       const models = object(JSON.parse(fs.readFileSync(selectedRuntime.catalog, 'utf8'))).models
       const entries = models.filter((model: Record<string, any>) => model.slug === selectedRuntime.model)
@@ -1473,12 +1486,11 @@ test('retained BSD Role1 thread delivers updated Role1 and BSD project guides on
     const role1Source = path.join(INSTRUCTIONS, 'executive', 'role1', 'AGENTS.md')
     const bsdGuideSource = projectGuidePath(BSD_PROJECT_ID)
     assert.ok(bsdGuideSource, 'BSD project guide path must be configured')
-    const currentRole1Body = fs.readFileSync(path.join(repo, role1Source), 'utf8')
-    const currentBsdBody = fs.readFileSync(path.join(repo, bsdGuideSource), 'utf8')
-    const role1Update = currentRole1Body.split('\n\n').find(p => p.includes('Changing a responsibility\'s lifecycle') && p.includes('`set_work_state`'))
-    const bsdUpdate = currentBsdBody.split('\n\n').find(p => p.includes('Before committing a substantial further attempt on a live rank question'))
-    assert.ok(role1Update, 'current Role1 guide must carry the lifecycle reconciliation guidance')
-    assert.ok(bsdUpdate, 'current BSD project guide must carry the arithmetic and analytic discipline guidance')
+    // Check the entire delivered texts. A change of wording should never
+    // require restoring a retired scientific instruction in a fixture.
+    const role1Update = fs.readFileSync(path.join(repo, role1Source), 'utf8').trim()
+    const bsdUpdate = fs.readFileSync(path.join(repo, bsdGuideSource), 'utf8').trim()
+    assert.ok(role1Update && bsdUpdate)
     for (const directory of [codexHome, workspace, appServerCwd]) fs.mkdirSync(directory, { mode: 0o700 })
     for (const relative of [commonSource, execSource, role1Source, bsdGuideSource]) {
       const original = path.join(repo, relative)
@@ -1487,8 +1499,12 @@ test('retained BSD Role1 thread delivers updated Role1 and BSD project guides on
         const destination = path.join(release, relative)
         fs.mkdirSync(path.dirname(destination), { recursive: true, mode: 0o700 })
         let content: Buffer | string = fs.readFileSync(original)
-        if (release === releaseA && relative === role1Source) content = currentRole1Body.replace(role1Update, '')
-        if (release === releaseA && relative === bsdGuideSource) content = currentBsdBody.replace(bsdUpdate, '')
+        if (release === releaseA) {
+          if (prior) content = fs.readFileSync(path.join(prior, relative))
+          if ((relative === role1Source || relative === bsdGuideSource) && content.equals(fs.readFileSync(original))) {
+            content = '# Prior fixture guide for ' + relative + '\n'
+          }
+        }
         fs.writeFileSync(destination, content, { flag: 'wx', mode: 0o400 })
       }
     }
@@ -1502,8 +1518,8 @@ test('retained BSD Role1 thread delivers updated Role1 and BSD project guides on
       projectId: BSD_PROJECT_ID,
       expectedModelProvider: 'openai',
       expectedModel: selectedRuntime.model,
-      reasoningEffort: 'ultra',
-      helperReasoningEffort: 'ultra',
+      reasoningEffort: effort,
+      helperReasoningEffort: effort,
     } as const
     const openingA = resolveParticipantInstructions(releaseA, 'role1', BSD_PROJECT_ID)
     assert.equal(openingA.roleInstructions.length, 1)
@@ -1612,8 +1628,8 @@ test('retained BSD Role1 thread delivers updated Role1 and BSD project guides on
         expectedCliVersion: selectedRuntime.version,
         expectedModelProvider: 'openai',
         expectedModel: selectedRuntime.model,
-        reasoningEffort: 'ultra',
-        organicHelperReasoningEffort: 'ultra',
+        reasoningEffort: effort,
+        organicHelperReasoningEffort: effort,
         modelCatalogPath: path.join(release, path.basename(selectedRuntime.catalog)),
         appServerCwd,
         protectedRoot: codexHome,

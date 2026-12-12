@@ -7,7 +7,8 @@ the Store inside the committing transaction.
 from __future__ import annotations
 
 import hashlib
-import json
+from collections import Counter
+from dataclasses import dataclass
 from typing import Any, Mapping
 
 from .json_support import canonical_json_bytes
@@ -37,6 +38,219 @@ if (item?.status !== "readable") {
     selected: Object.fromEntries(fields.filter(k => Object.hasOwn(body, k)).map(k => [k, body[k]])),
     missing_fields: fields.filter(k => !Object.hasOwn(body, k))});
 }"""
+
+
+@dataclass(frozen=True, slots=True)
+class _Work:
+    document: dict[str, Any]
+    revision: int
+    created_at: str
+    changed_at: str
+    holder_state: str | None
+    holder_status: str | None
+
+
+def _work_in_snapshot(service, authority: ParticipantAuthority) -> dict[tuple[str, str], _Work]:
+    """Read once for both views. Leave large instructions, grants and prior holders in the Store."""
+    scope = None if authority.role == "role1" else authority.responsibility_id
+    with service._store.snapshot_connection() as connection:
+        rows = connection.execute("""
+            SELECT h.record_kind, h.record_id, h.revision, r.created_at, first.created_at,
+                   json_extract(r.document_json, '$.role'),
+                   json_extract(r.document_json, '$.lifecycle'),
+                   json_extract(r.document_json, '$.parent_assignment_id'),
+                   json_extract(r.document_json, '$.responsibility_id'),
+                   json_extract(r.document_json, '$.current_holder_participant_id'),
+                   p.created_at, json_extract(p.document_json, '$.execution_state'),
+                   json_extract(p.document_json, '$.status')
+              FROM mission_organization_head h
+              JOIN mission_organization_revision r
+                ON (r.mission_id, r.record_kind, r.record_id, r.revision) =
+                   (h.mission_id, h.record_kind, h.record_id, h.revision)
+              LEFT JOIN mission_organization_revision first
+                ON (first.mission_id, first.record_kind, first.record_id, first.revision) =
+                   (h.mission_id, 'assignment', h.record_id, 1) AND h.record_kind = 'assignment'
+              LEFT JOIN mission_organization_head holder
+                ON (holder.mission_id, holder.record_kind, holder.record_id) =
+                   (h.mission_id, 'participant', json_extract(r.document_json, '$.current_holder_participant_id'))
+              LEFT JOIN mission_organization_revision p
+                ON (p.mission_id, p.record_kind, p.record_id, p.revision) =
+                   (holder.mission_id, holder.record_kind, holder.record_id, holder.revision)
+             WHERE h.mission_id = ? AND h.record_kind IN ('responsibility', 'assignment')
+               AND (? IS NULL OR CASE WHEN h.record_kind = 'assignment'
+                       THEN json_extract(r.document_json, '$.responsibility_id') ELSE h.record_id END = ?)
+        """, (service._mission_id, scope, scope)).fetchall()
+    return {
+        (kind, identity): _Work(
+            {"record_kind": kind, "record_id": identity, "role": role, "lifecycle": lifecycle,
+             "parent_assignment_id": parent, "responsibility_id": rid or identity,
+             "current_holder_participant_id": holder},
+            revision, created or updated, max(updated, reported or updated), execution, status,
+        )
+        for kind, identity, revision, updated, created, role, lifecycle, parent, rid, holder,
+            reported, execution, status in rows
+    }
+
+
+class _ResearchCoverage:
+    """Organization facts for the current cut. Scientific assessment stays with the investigators."""
+
+    def __init__(self, service, authority, work):
+        from .mission_organization import _assignment_ancestry, _work_disposition
+
+        self.scope = "mission" if authority.role == "role1" else "responsibility"
+        self.state = service._organization_state()
+        self.binding = authority.binding
+        self.work = work
+        self.counts = {role: dict(running=0, not_running=0, blocked=0, ended=0)
+                       for role in ("researcher", "investigation", "helper")}
+        self.running = Counter()
+        self.rows = []
+        for (kind, identity), item in work.items():
+            doc = item.document
+            role = doc["role"]
+            if role not in self.counts:
+                continue
+            chain = [doc]
+            if kind == "assignment":
+                chain = [record["document"] for record in _assignment_ancestry(
+                    identity, lambda key: {"document": work["assignment", key].document})]
+                chain.append(work["responsibility", doc["responsibility_id"]].document)
+            disposition, cause = _work_disposition(chain)
+            blocked_by = None
+            changed = item.changed_at
+            if cause is not None and cause is not doc:
+                owner = (cause["record_kind"], cause["record_id"])
+                blocked_by = {"kind": owner[0], "id": owner[1], "revision": work[owner].revision,
+                              "lifecycle": cause["lifecycle"]}
+                changed = max(changed, work[owner].changed_at)
+            if doc["lifecycle"] in {"completed", "withdrawn", "closed"}:
+                group = "ended"
+            elif disposition != "continue":
+                group = "blocked"
+            elif item.holder_state == "running" and item.holder_status == "active":
+                group = "running"
+                if role == "researcher":
+                    self.running[doc["responsibility_id"]] += 1
+            else:
+                group = "not_running"
+            self.counts[role][group] += 1
+            self.rows.append({
+                "kind": kind, "id": identity, "revision": item.revision, "role": role,
+                "responsibility_id": doc["responsibility_id"], "lifecycle": doc["lifecycle"],
+                "holder_participant_id": doc["current_holder_participant_id"],
+                "holder_execution_state": item.holder_state, "group": group, "changed_at": changed,
+                "work_disposition": disposition, "blocked_by": blocked_by,
+            })
+        self.rows.sort(key=self._position, reverse=True)
+
+    @staticmethod
+    def _position(row):
+        # Keyset continuation, independent of the last row's current position.
+        tier = {"ended": 0, "running": 1, "blocked": 2, "not_running": 2}[row["group"]]
+        return [f"{tier}/{row['changed_at']}", f"{row['kind']}:{row['id']}"]
+
+    def _details(self, row):
+        from .mission_organization import authorize_inspection
+
+        kind, identity = row["kind"], row["id"]
+        authorize_inspection(self.state, self.binding, kind, identity)
+        target = self.state.read(kind, identity)["document"]
+        purpose = target["mandate"] if kind == "responsibility" else target["instructions"]
+
+        def excerpt(value, length):
+            return value if len(value) <= length else value[:length - 1] + "…"
+
+        result = {**row, "purpose": excerpt(purpose, 200), "reason": excerpt(target["reason"], 144)}
+        if kind == "responsibility":
+            result["running_researchers"] = self.running[identity]
+        return result
+
+    @staticmethod
+    def _limits():
+        return {
+            "proof_development": "unknown", "scientific_progress": "unknown", "bet_staffing": "unknown",
+            "interpretation": "Recorded organization and holder changes only. Researcher roles include manuscript work. "
+                              "Read full purpose and reason with rh_mission_organization read using kind, id, revision. "
+                              "Inspect recorded work with rh_mission_inspect operation=organization, target={kind,id}.",
+        }
+
+    def page(self, after, page_size):
+        if after is not None and (not after[0].startswith(("0/", "1/", "2/"))
+                                  or not after[1].startswith(("assignment:", "responsibility:"))):
+            raise ValueError("Copy next_after from the prior research_coverage page.")
+        rows = [row for row in self.rows if after is None or self._position(row) < after]
+        selected = rows[:page_size]
+        return {
+            "scope": self.scope, "coverage": "current_snapshot", "limits": self._limits(),
+            "state": "present" if selected else "none", "records": [self._details(row) for row in selected],
+            "next_after": self._position(selected[-1]) if len(rows) > page_size else None,
+        }
+
+    def overview(self, inheritance):
+        # Each preview has independent space. A long dormant tail cannot hide running researchers.
+        def preview(role, groups, limit):
+            selected = [row for row in self.rows if row["role"] == role and row["group"] in groups]
+            selected.sort(key=lambda row: row["changed_at"], reverse=True)
+            return [self._details(row) for row in selected[:limit]]
+
+        investigations = preview("investigation", {"running", "blocked", "not_running"}, 4)
+        return {
+            "counts_by_role": self.counts,
+            "running_researchers": preview("researcher", {"running"}, 8),
+            "recent_inactive": preview("researcher", {"not_running", "blocked"}, 4),
+            **self._investigation_context(inheritance, investigations),
+            "limits": self._limits(),
+            "details_call": {"operation": "list", "input": {"kind": "research_coverage"}},
+        }
+
+    def _investigation_context(self, inheritance, investigations):
+        """Point to the exposed science even without a bet. Maintenance never assigns a bet."""
+        from .executive_orientation import retrieval_handle
+        from .mission_organization import _covers
+
+        strategy = inheritance.get("current_strategy", {})
+        sources = {}
+        for field in ("selected_bets", "serious_opportunities"):
+            for index, item in enumerate(strategy.get(field, ())):
+                refs = item["owner_refs"] if field == "selected_bets" else [item["opportunity_ref"]]
+                for ref in refs:
+                    sources.setdefault(f"{ref['id']}@{ref['revision']}", []).append((field, index))
+        treatments = inheritance.get("scientific_context", {}).get("treatments", ())
+        leads, links = [], []
+        link_count = 0
+        for lead in investigations:
+            scopes = self.state.read("responsibility", lead["id"])["document"]["maintenance_scopes"]
+            indices = []
+            for treatment_index, treatment in enumerate(treatments):
+                ref = treatment["context_reference"]
+                subject = {"owner_kind": "context", "owner_id": ref["identity"],
+                           "treatment_ids": [treatment["treatment_id"]]}
+                if not any(_covers(scope, subject) for scope in scopes):
+                    continue
+                indices.append(treatment_index)
+                if not sources:
+                    continue
+                handles = {retrieval_handle(ref)}
+                handles.update(retrieval_handle(source["reference"]) for source in treatment["content"]["sources"]
+                               if {"reliance", "recognition"}.intersection(source["roles"]))
+                for handle in sorted(handles):
+                    for field, index in sources.get(handle, ()):
+                        link_count += 1
+                        if len(links) < 8:
+                            links.append({"investigation_id": lead["id"], "treatment_index": treatment_index,
+                                          "field": field, "index": index, "reference": handle})
+            leads.append({**lead, "treatment_indices": indices[:4], "treatment_count": len(indices)})
+        return {
+            "investigations": leads,
+            "strategy_links": {
+                "matches": links, "total": link_count,
+                "basis": "Investigation treatment_indices preview entrusted scientific_context.treatments. "
+                         "Read their accounts, qualifications and enclosing omissions. Matches share an exact "
+                         "Context or recognition/reliance source with current_strategy. Indices are zero-based "
+                         "in this orientation. Maintenance does not establish pursuit.",
+            },
+        }
 
 
 class ParticipantMissionInterfaceMixin:
@@ -311,19 +525,31 @@ class ParticipantMissionInterfaceMixin:
         if mode not in {"read", "list", "inspect"}:
             raise ValueError("organization read mode must be usage, read, list or inspect")
         kind = request.get("kind")
-        if kind is not None and kind not in ORGANIZATION_KINDS:
+        coverage = mode == "list" and kind == "research_coverage"
+        if kind is not None and not coverage and kind not in ORGANIZATION_KINDS:
             raise ValueError("organization read kind is invalid")
         if mode == "inspect" and kind not in {"responsibility", "assignment", "participant"}:
             raise ValueError("inspection targets a continuing responsibility, assignment or actual participant")
         selected_participant = request.get("participant_id")
         if "participant_id" in request and (mode != "inspect" or not isinstance(selected_participant, str) or not selected_participant):
             raise ValueError("participant_id selects an exact participant within an inspection target")
-        page_size = request.get("page_size", 50)
+        page_size = request.get("page_size", 12 if coverage else 50)
         if type(page_size) is not int or not 1 <= page_size <= 200:
             raise ValueError("organization page_size must be between 1 and 200")
         after = request.get("after")
         if after is not None and (not isinstance(after, list) or len(after) != 2 or not all(isinstance(v, str) for v in after)):
-            raise ValueError("organization after must be the prior page's kind/id continuation")
+            raise ValueError("organization after must be the prior page's next_after pair")
+        if coverage:
+            if set(request) - {"mode", "kind", "after", "page_size"}:
+                raise ValueError("research_coverage accepts only page_size and after")
+            if binding is None:
+                raise PermissionError("research_coverage requires an authenticated executive")
+            authority = self._participant_authority_in_snapshot(binding)
+            if authority.role not in {"role1", "executive"}:
+                raise PermissionError("research_coverage requires Role1 or an investigation executive")
+            view = _ResearchCoverage(self, authority, _work_in_snapshot(self, authority))
+            return {"mission_id": self._mission_id, **view.page(after, page_size),
+                    "project_commit_cut": self._store.read_metadata()["current_project_commit"]}
         state = self._organization_state()
         facts = None
         if binding is not None:
@@ -479,63 +705,13 @@ class ParticipantMissionInterfaceMixin:
             mission_id=self._mission_id, operation_id=operation_id, binding=binding,
         )
 
-    def _organization_summary_in_snapshot(self, authority: ParticipantAuthority) -> dict[str, Any] | None:
+    def _organization_summary_in_snapshot(self, authority: ParticipantAuthority,
+                                          inheritance: Mapping[str, Any]) -> dict[str, Any] | None:
         if authority.role not in {"role1", "executive"}:
             return None
-        is_role1 = authority.role == "role1"
-        responsibilities: dict[str, Mapping[str, Any]] = {}
-        assignments: dict[str, tuple[Mapping[str, Any], str]] = {}
-        participants: dict[str, Mapping[str, Any]] = {}
-        with self._store.snapshot_connection() as connection:
-            rows = connection.execute(
-                "SELECT h.record_kind, h.record_id, r.document_json, r.created_at, r1.created_at "
-                "FROM mission_organization_head h "
-                "JOIN mission_organization_revision r "
-                "  ON r.mission_id = h.mission_id "
-                " AND r.record_kind = h.record_kind "
-                " AND r.record_id = h.record_id "
-                " AND r.revision = h.revision "
-                "LEFT JOIN mission_organization_revision r1 "
-                "  ON r1.mission_id = h.mission_id "
-                " AND r1.record_kind = h.record_kind "
-                " AND r1.record_id = h.record_id "
-                " AND r1.revision = 1 "
-                "WHERE h.mission_id = ? "
-                "  AND h.record_kind IN ('responsibility', 'assignment', 'participant') "
-                "ORDER BY h.record_kind, h.record_id",
-                (self._mission_id,),
-            ).fetchall()
-        for row in rows:
-            kind = str(row[0])
-            record_id = str(row[1])
-            document = json.loads(str(row[2]))
-            if kind == "responsibility":
-                responsibilities[record_id] = document
-            elif kind == "assignment":
-                created_at = str(row[4] if row[4] is not None else row[3])
-                assignments[record_id] = (document, created_at)
-            elif kind == "participant":
-                participants[record_id] = document
-
-        if is_role1:
-            scoped_rids = set(responsibilities)
-        else:
-            children_by_parent: dict[str, list[str]] = {}
-            for rid, doc in responsibilities.items():
-                parent = doc.get("parent_responsibility_id")
-                if isinstance(parent, str) and parent:
-                    children_by_parent.setdefault(parent, []).append(rid)
-            scoped_rids = set()
-            visited: set[str] = set()
-            stack = [authority.responsibility_id]
-            while stack:
-                current_rid = stack.pop()
-                if current_rid in visited:
-                    continue
-                visited.add(current_rid)
-                if current_rid in responsibilities:
-                    scoped_rids.add(current_rid)
-                stack.extend(children_by_parent.get(current_rid, ()))
+        work = _work_in_snapshot(self, authority)
+        coverage = _ResearchCoverage(self, authority, work)
+        scoped_rids = {identity for kind, identity in work if kind == "responsibility"}
 
         def empty_counts() -> dict[str, Any]:
             return {
@@ -558,16 +734,15 @@ class ParticipantMissionInterfaceMixin:
         active_non_stopped: list[dict[str, Any]] = []
         active_stopped_count = 0
 
-        for aid, (doc, created_at) in assignments.items():
-            resp_id = str(doc.get("responsibility_id") or "")
-            if not is_role1 and resp_id not in scoped_rids:
+        for (kind, aid), item in work.items():
+            if kind != "assignment":
                 continue
-            role = str(doc.get("role") or "")
-            lifecycle = str(doc.get("lifecycle") or "")
-            holder_id = str(doc.get("current_holder_participant_id") or "")
-            holder_doc = participants.get(holder_id)
-            raw_exec_state = None if holder_doc is None else holder_doc.get("execution_state")
-            holder_exec_state = None if raw_exec_state is None else str(raw_exec_state)
+            doc = item.document
+            resp_id = doc["responsibility_id"]
+            role, lifecycle = doc["role"], doc["lifecycle"]
+            holder_id = doc["current_holder_participant_id"]
+            holder_exec_state = item.holder_state
+            created_at = item.created_at
             if resp_id in resp_counts:
                 record_assignment(resp_counts[resp_id], lifecycle, holder_exec_state)
                 if role == "researcher":
@@ -591,11 +766,10 @@ class ParticipantMissionInterfaceMixin:
         active_non_stopped.sort(key=lambda item: (item["created_at"], item["assignment_id"]))
         resp_entries: list[dict[str, Any]] = []
         for rid in sorted(scoped_rids):
-            doc = responsibilities[rid]
-            holder_id = str(doc.get("current_holder_participant_id") or "")
-            holder_doc = participants.get(holder_id)
-            raw_exec_state = None if holder_doc is None else holder_doc.get("execution_state")
-            holder_exec_state = None if raw_exec_state is None else str(raw_exec_state)
+            item = work["responsibility", rid]
+            doc = item.document
+            holder_id = doc["current_holder_participant_id"]
+            holder_exec_state = item.holder_state
             resp_entries.append({
                 "responsibility_id": rid,
                 "lifecycle": str(doc.get("lifecycle") or ""),
@@ -605,7 +779,8 @@ class ParticipantMissionInterfaceMixin:
                 "governed_researchers": resp_researcher_counts[rid],
             })
         return {
-            "scope": "mission" if is_role1 else "responsibility",
+            "scope": coverage.scope,
+            "research_coverage": coverage.overview(inheritance),
             "responsibilities": resp_entries,
             "assignments_by_role": {role: assignments_by_role[role] for role in sorted(assignments_by_role)},
             "active_non_stopped_assignments": active_non_stopped,
@@ -617,7 +792,7 @@ class ParticipantMissionInterfaceMixin:
         with self._store.direct_recovery_read_scope():
             authority = self._participant_authority_in_snapshot(binding)
             inheritance = deep_thaw(executive_orientation_in_snapshot(self))
-            organization_summary = self._organization_summary_in_snapshot(authority)
+            organization_summary = self._organization_summary_in_snapshot(authority, inheritance)
             # The old checkpoint remains truthful historical material. It does
             # not appoint this holder or demand a new global terminal cycle.
             return {"schema_version": "mathematical_research.participant_orientation.v1",

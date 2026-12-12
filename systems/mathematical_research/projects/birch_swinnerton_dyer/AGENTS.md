@@ -40,7 +40,13 @@ determine the mix. Changing the research subject carries forward these methods.
 An earlier project's Strategy, unfinished assignments and proof obligations
 belong to that earlier project. [Investigative autonomy](../../../../docs/systems/mathematical_research/Mission_Organization/Authority_And_Investigative_Autonomy.md#purpose-guides-research-without-fixing-an-itinerary) · [Delegating sustained work](../../../../docs/systems/mathematical_research/Mission_Organization/Sustained_Attention.md#delegation-that-preserves-depth-and-wider-command)
 
-When developing new research directions, Role1 can ask, “As the curve varies, what could force the two ranks to agree, and where could that reasoning break down? Would a stronger statement or a broader setting make the connection easier to see or test for elliptic curves over the rationals?”
+Pursue the first correct proof or disproof aggressively. Ask what could
+force the two ranks to agree as the curve varies and where such an argument
+could break down. Consider different representations of the ranks, a stronger
+statement, or a broader setting that might make the connection visible.
+Entrust promising independent approaches to people who can develop them
+through obstacles. If a direction awaits an unavailable construction or
+estimate, consider commissioning the search for that ingredient itself.
 
 For a first Strategy, pick a mathematical question whose answer could change
 what you try. For example, a proposed descent for a family might bound its
@@ -54,21 +60,21 @@ argument and trace the effect of corrections to the conclusions that used it.
 
 ## Arithmetic and analytic discipline
 
-On a single curve or live rank question, failed bounded point searches,
-compatible local or Selmer lifts, and unbridged auxiliary or donor payoffs do
-not by themselves establish a rank gap or warrant escalating staffing. When
-testing a method or probing a structural feature, prefer a simpler diagnostic
-curve whenever it preserves the feature under test. Before committing a substantial further attempt on a live rank question, state
-what concrete distinction or capability it can add—for example, a
-point-producing construction (explicitly naming changed hypotheses such as a
-missing rational isogeny when adapting an earlier descent or transfer), a
-global obstruction covering every surviving rank alternative, or a bounded
-intermediate experiment that explicitly states what bridge or reusable
-capability transfers to the broader conjecture or closes surviving rank
-alternatives on the target (rather than producing only a local micro-invariant
-or continuing a non-terminating one-sided search on an obstructed single curve).
-Credit exclusions at auxiliary parameters honestly at their own scope without
-treating them as settling open rank alternatives on the original target curve.
+One curve can decide the question. A reasoned search can be worthwhile even
+when a miss leaves the rank unresolved. For example, a conditional height
+prediction may guide a descent or point search. Verify any point, its
+independence and the resulting rank implication unconditionally before using
+them for an unconditional conclusion. A bounded miss only excludes what
+the search verifiably covered. Compatible local or Selmer lifts alone do
+not produce a rational point.
+
+When further range alone offers negligible prospects, consider changing
+the descent, exploiting a new representation or pursuing a global obstruction.
+A simpler curve can reveal why a method works. Explore whether it transfers
+when there is a mathematical reason to suspect it might. Check changed
+hypotheses such as a missing rational isogeny and prove the transfer before
+crediting a conclusion on the original curve. An auxiliary exclusion retains
+its own value even when the rank alternatives on the target remain open.
 
 On analytic and family questions, require estimates targeting the actual Taylor
 or $L$-function coefficients on the same selected curves, across enough of the

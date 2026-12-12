@@ -88,7 +88,14 @@ class ParticipantInterfaceTests(unittest.TestCase):
              patch("research_core.mission_organization.authorize_inspection", return_value={"role": "executive"}):
             result = facade.participant_orientation(binding=BINDING)
         self.assertEqual(result["organization"]["records"], [row])
-        self.assertEqual(result["organization_summary"], {
+        summary = dict(result["organization_summary"])
+        coverage = summary.pop("research_coverage")
+        self.assertEqual(coverage["running_researchers"], [])
+        self.assertEqual(coverage["recent_inactive"], [])
+        self.assertEqual(coverage["investigations"], [])
+        self.assertEqual(coverage["strategy_links"]["matches"], [])
+        self.assertEqual(coverage["limits"]["bet_staffing"], "unknown")
+        self.assertEqual(summary, {
             "scope": "responsibility",
             "responsibilities": [],
             "assignments_by_role": {},

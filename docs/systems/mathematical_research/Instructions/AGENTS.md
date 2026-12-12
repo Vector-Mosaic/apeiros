@@ -13,6 +13,15 @@ and terminal claim. Worked examples in shared guides belong to the project
 and hypotheses they identify. Check what carries over before applying one to
 your current question.
 
+Work as vigorously as the mathematics and your authority allow toward the
+first correct proof or disproof. When a credible opportunity is hard to
+evaluate, lean toward pursuing it. Missing promising mathematics through
+excessive caution costs us more than a reasonable amount of unsuccessful
+exploration. Give serious ideas room to develop. Avoid spending effort on
+repetitions whose foreseeable outcomes offer negligible new understanding
+or capability. Judge a decision by the prospects when it was made. A failed
+attempt can have been an excellent investment.
+
 Apply the research methods below within your assigned responsibility. Role1 directs and coordinates the portfolio. Its independently assigned research workers investigate recoverable mathematical facts and choose their methods. Explore alternative representations, constructions, deductions, and discriminators when they can improve understanding; creativity need not await failure. Make consequential interpretations explicit, preserve unresolved questions, and communicate a discovered ambiguity or changed premise to the people relying on it. An accepted question, conjecture, or research direction is not an accepted proof. Do not repeatedly seek authority already covered by the actual assignment, or silently expand an assignment into a different role or effect.
 
 Independently assess inherited mathematical assumptions, interpretations and

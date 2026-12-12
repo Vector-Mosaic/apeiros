@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import re
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from .json_support import canonical_json_bytes
 from .mission_owner import FINITE_EVIDENCE_MISSION_PURPOSE, LEGACY_MISSION_PURPOSE
@@ -347,13 +347,18 @@ def _target(state: OrganizationState, kind: str, identity: str) -> Mapping[str, 
 
 
 def _assignment_chain(state: OrganizationState, assignment_id: str) -> tuple[Mapping[str, Any], ...]:
+    return _assignment_ancestry(assignment_id, lambda identity: state.read("assignment", identity))
+
+
+def _assignment_ancestry(assignment_id: str, read: Callable[[str], Mapping[str, Any]]) -> tuple[Mapping[str, Any], ...]:
+    """Use the same ancestry for authorized effects and the scoped organization view."""
     chain = []
     seen = set()
     while assignment_id is not None:
         if assignment_id in seen:
             _fail("mission_organization_integrity", "assignment ancestry contains a cycle")
         seen.add(assignment_id)
-        record = state.read("assignment", assignment_id)
+        record = read(assignment_id)
         chain.append(record)
         assignment_id = record["document"]["parent_assignment_id"]
     if len({record["document"]["responsibility_id"] for record in chain}) != 1:
@@ -367,11 +372,18 @@ def _disposition(state: OrganizationState, kind: str, identity: str) -> str:
     if kind == "assignment":
         records = [record["document"] for record in _assignment_chain(state, identity)]
         records.append(state.read("responsibility", target["responsibility_id"])["document"])
-    if any(record["lifecycle"] in {"closed", "withdrawn", "completed"} for record in records):
-        return "stop"
-    if any(record["lifecycle"] == "suspended" for record in records):
-        return "suspend"
-    return "continue"
+    return _work_disposition(records)[0]
+
+
+def _work_disposition(records: list[Mapping[str, Any]]) -> tuple[str, Mapping[str, Any] | None]:
+    """First decisive work record, with terminal state taking precedence over suspension."""
+    suspension = None
+    for record in records:
+        if record["lifecycle"] in {"closed", "withdrawn", "completed"}:
+            return "stop", record
+        if record["lifecycle"] == "suspended" and suspension is None:
+            suspension = record
+    return ("suspend", suspension) if suspension is not None else ("continue", None)
 
 
 def pending_formal_assignment(state: OrganizationState, participant: Mapping[str, Any]) -> Mapping[str, Any] | None:
@@ -1139,6 +1151,22 @@ def organization_usage(*, participant: bool, for_operation: str | None = None) -
         "binding": "authenticated by Host; never supplied by the model",
         "authority": "current affected responsibility is checked at commit; original operation recovery does not reissue an effect",
     }
+    if participant and for_operation in {None, "list"}:
+        terms["research_coverage"] = {
+            "call": {"operation": "list", "input": {"kind": "research_coverage"}},
+            "scope": "Role1 sees the Mission. An investigation executive sees its responsibility. "
+                     "Includes investigation leads, researchers and assigned helpers. "
+                     "Review, advisory and closeout remain in ordinary organization reads.",
+            "order": "Blocked or non-running open work, then running work, then ended work. "
+                     "Newest recorded work, blocking record or holder change first in each group. "
+                     "Pass next_after unchanged as after. Each page reads current state. "
+                     "Changes can move records between pages. page_size defaults to 12 and accepts 1 to 200.",
+            "meaning": "Running requires continuing work and a running current holder. "
+                       "Inspect the actual purpose for manuscript versus proof work. "
+                       "Neither assignment counts nor execution state establish mathematical progress.",
+            "details": "Read the full mandate, instructions and reason with operation=read and the row's kind, id and revision. "
+                       "For the work itself use rh_mission_inspect operation=organization with target {kind,id}.",
+        }
     if for_operation is None:
         return {"operations": deep_thaw(operations), **terms}
     read_inputs = {
