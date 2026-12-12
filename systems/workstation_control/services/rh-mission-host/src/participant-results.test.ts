@@ -65,6 +65,23 @@ test('small results remain inline with the original native success value and no 
   await assert.rejects(fs.promises.lstat(directory), { code: 'ENOENT' })
 })
 
+test('inline delivery encodes once, preserves supplemental order and pages by UTF-8 bytes', async t => {
+  const { directory, store } = await fixture(t)
+  const payload = 'ζ'.repeat(Math.floor((PARTICIPANT_RESULT_PAGE_BYTES - Buffer.byteLength('{"text":""}')) / 2)) + 'a'
+  const expected = JSON.stringify({ text: payload })
+  assert.equal(Buffer.byteLength(expected), PARTICIPANT_RESULT_PAGE_BYTES)
+  const extras = [{ type: 'inputText', text: 'fixture metadata' }, { type: 'inputImage', imageUrl: 'fixture-image' }] as const
+  let reads = 0
+  const reply = await store.project({ get text() { reads++; return payload } }, true, caller, 'inline-utf8', extras)
+  assert.equal(reads, 1)
+  assert.deepEqual(reply.contentItems, [{ type: 'inputText', text: expected }, ...extras])
+  await assert.rejects(fs.promises.lstat(directory), { code: 'ENOENT' })
+  const over = { text: payload + 'b' }
+  const paged = await store.project(over, true, caller, 'paged-utf8', extras)
+  assert.deepEqual(paged.contentItems.slice(1), extras)
+  assert.equal(await collect(store, JSON.parse(paged.contentItems[0]!.text)), JSON.stringify(over))
+})
+
 test('large exact JSON survives UTF-8 boundaries, process restart and repeated page access', async (context) => {
   const { directory, store } = await fixture(context)
   const value = largeValue()

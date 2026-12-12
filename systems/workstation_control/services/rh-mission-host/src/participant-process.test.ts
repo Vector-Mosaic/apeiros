@@ -18,6 +18,7 @@ import { PINNED_MODEL, PINNED_MODEL_PROVIDER, PINNED_REASONING_EFFORT, PINNED_CO
 import { runMissionHostProcess } from './main.js'
 import { BSD_PROJECT_ID, scientificProject } from './scientific-project.js'
 import { MissionBridgeError, PythonMissionBridge, type JsonObject } from './mission-bridge.js'
+import { fixtureBridgePython, initializeParticipantWorkspace, resolvePythonExecutable, shellQuote } from './participant-bridge.fixture.js'
 import { ParticipantStateStore } from './participant-state.js'
 import { CalculationDeployment } from './participant-calculation-deployment.js'
 import { ParticipantCalculations, calculationInlineCommand, calculationPlanDigest, type CalculationPlan } from './participant-calculations.js'
@@ -37,7 +38,6 @@ const deferred = () => {
   const promise = new Promise<void>(accept => { resolve = accept })
   return { promise, resolve }
 }
-const shellQuote = (text: string): string => `'${text.replaceAll("'", "'\\''")}'`
 
 /** Only native/model execution is controlled. Core, the Python worker, Runtime,
  * participant state, observation writer, control socket and process lease are real. */
@@ -47,6 +47,7 @@ class ControlledParticipants implements ParticipantBoundaryFactory {
   readonly recoveries: string[] = []
   readonly parked: string[] = []
   readonly operatorInputs: Array<{ threadId: string; deliveryId: string; text: string }> = []
+  readonly replayInputs = new Map<string, string>()
   readonly policies: Array<{ threadId: string; custodyId: string; text: string }> = []
   observeBeforeRelease = false
   readonly closed: string[] = []
@@ -69,6 +70,12 @@ class ControlledParticipants implements ParticipantBoundaryFactory {
   private threadSequence = 0
 
   settle(): void { this.leaderExited = true; this.descendantsSettled = true; this.cellFinished = true }
+
+  replayParticipant(executionId: string) {
+    const entry = this.records.get(executionId), callbacks = this.callbacks.get(executionId)
+    assert.ok(entry && callbacks && !entry.held)
+    return { executionId, threadId: entry.threadId, mode: entry.request.mode, callbacks }
+  }
 
   notifyChanged(executionId: string): void {
     const entry = this.records.get(executionId)
@@ -280,7 +287,18 @@ class ControlledParticipants implements ParticipantBoundaryFactory {
           return { state: 'accepted', deliveryId: input.deliveryId, nativeTurnId: null, nativeInputId: nativeItemId, reason: null }
         }
         assert.equal(actual.control!.held, false)
-        assert.equal(object(object(JSON.parse(input.text)).author).owner, 'mission_operator')
+        const message = object(JSON.parse(input.text)), author = object(message.author)
+        if (message.kind === 'participant_communication' && author.participantId === 'p.replay-sender') {
+          const nativeItemId = randomUUID()
+          await options!.onPrepared!({ version: 1, threadId, executionId: actual.executionId, custodyId,
+            deliveryId: input.deliveryId, nativeItemId, sourceName: 'fixture.jsonl', byteOffset: 0,
+            nextOrdinal: this.replayInputs.size + 1 })
+          assert.ok(typeof message.message_id === 'string' && typeof message.body === 'string')
+          assert.equal(this.replayInputs.has(message.message_id), false, 'same message was presented twice')
+          this.replayInputs.set(message.message_id, message.body)
+          return { state: 'accepted', deliveryId: input.deliveryId, nativeTurnId: null, nativeInputId: nativeItemId, reason: null }
+        }
+        assert.equal(author.owner, 'mission_operator')
         this.operatorInputs.push({ threadId, deliveryId: input.deliveryId, text: input.text })
         return { state: 'accepted', deliveryId: input.deliveryId, nativeTurnId: 'fixture-steered-turn', nativeInputId: null, reason: null }
       },
@@ -302,73 +320,6 @@ class ControlledParticipants implements ParticipantBoundaryFactory {
       reconcileParticipantInput: unexpected, suspendManagedParticipant: unexpected, retireManagedParticipant: unexpected,
     }
   }
-}
-
-function initializeWorkspace(python: string, workspace: string, projectId: string, missionId: string, releaseSha: string, projectionPath: string,
-  nativeRecovery: boolean, ownerRoot = SOURCE_ROOT): JsonObject {
-  const preamble = [
-    'import json,sys', 'from pathlib import Path', 'repo=Path(sys.argv[1])',
-    "research=repo/'systems'/'mathematical_research'/'packages'/'research_core'",
-    "sys.path[:0]=[str(research),str(research/'tests'),str(repo/'systems'/'workstation_control'/'packages')]",
-    'from research_core.canonical_snapshot import load_canonical_snapshot',
-    'from research_core.mission_interface import MissionInterface',
-    'from research_core.mission_operation_contract import project_mission_host_model_projection',
-    'from research_core.research_model import deep_thaw',
-    'from research_core.workspace_paths import WorkspacePaths,attest_current_principal',
-    'from research_core.workspace_schema import IdentityKind,TypedWorkspaceId',
-    'from research_core.workspace_store import WorkspaceStore',
-  ]
-  const initialize = [
-    'workspace=Path(sys.argv[2])',
-    'if sys.argv[8]=="native":',
-    ' import unittest',
-    ' from test_workspace_organization_store import organization_store_fixture',
-    ' from research_core.native_store_profile import requires_runtime',
-    ' harness=organization_store_fixture(unittest.TestCase(),quiesced=True,commissioning_parent=workspace.parent,commissioning_source_commit=sys.argv[5],commissioning_project_id=sys.argv[3])',
-    ' store=harness.store',
-    ' assert store.paths.root==workspace and harness.mission_id==sys.argv[4]',
-    ' with store.snapshot_connection() as connection: assert requires_runtime(connection)',
-    ' owner=MissionInterface.open(workspace,store.project_id,harness.mission_id,canonical_snapshot=harness.fixture.canonical_snapshot)',
-    ' owner.admit_participant_runtime()',
-    'else:',
-    ' loaded=load_canonical_snapshot(repo,project_id=sys.argv[3],source_commit=sys.argv[5])',
-    ' assert loaded.ok and loaded.value is not None, loaded.failure',
-    ' if sys.argv[3]=="project.birch_swinnerton_dyer":',
-    '  seed=json.loads((repo/"systems/mathematical_research/contracts/bsd_autonomous_mission_seed.v1.json").read_text())',
-    ' else:',
-    '  from test_mission_interface_direct import _direct_genesis_fixture',
-    '  seed=_direct_genesis_fixture(project_id=sys.argv[3],mission_id=sys.argv[4])',
-    ' owner=MissionInterface.initialize_from_owner(workspace,project_id=sys.argv[3],mission_id=sys.argv[4],canonical_snapshot=loaded.value,genesis_seed=seed,owner_command_id="participant-process.fixture.bootstrap")',
-    ' store=WorkspaceStore.open(WorkspacePaths.from_root(owner.workspace_root),expected_project_id=owner.project_id)',
-    'metadata=store.read_metadata()',
-    'store.release_writer(store.reissue_writer_lease(attest_current_principal()),expected_project_commit=metadata["current_project_commit"],expected_root_digest=metadata["current_root_digest"],expected_canonical_authority_digest=metadata["canonical_authority_digest"])',
-    'metadata=store.read_metadata()',
-    'cut={key:metadata[key] for key in ("current_root_digest","transition_head_digest","canonical_authority_digest")}',
-    'cut["project_commit"]=metadata["current_project_commit"]',
-    'mission=store.get_head(TypedWorkspaceId(IdentityKind.MISSION,owner.mission_id))',
-    'selection=json.loads(sys.argv[6])',
-    'policy=mission.payload["execution_policy"]',
-    'if any(policy.get(key,policy["reasoning_effort"])!=value for key,value in selection.items()):',
-    ' transition=owner.transition_model_policy_from_owner(expected_mission_revision=mission.reference.revision,expected_mission_payload_sha256=mission.payload_digest,expected_canonical_authority_digest=cut["canonical_authority_digest"],expected_store_cut=cut,target_selection=selection)',
-    ' assert transition["target_selection"]==selection and transition["writer_lifecycle"]=="quiesced",transition',
-    'projection=Path(sys.argv[7])',
-    'projection.write_text(json.dumps(deep_thaw(project_mission_host_model_projection(project_id=sys.argv[3]))),encoding="utf-8")',
-    'projection.chmod(0o600)',
-  ]
-  // The installed BSD fixture uses the same sealed interpreter binding as
-  // the bridge. A bare staging tree keeps its explicit offline test inputs.
-  const installedBsd = projectId === BSD_PROJECT_ID && fs.existsSync(path.join(ownerRoot, '.vector-mosaic-rh-native-runtime.json'))
-  const source = (installedBsd
-    ? [...preamble, 'from research_core.release_native_runtime import release_native_environment',
-      'with release_native_environment(repo):', ...initialize.map(line => ' ' + line)]
-    : [...preamble, ...initialize]).join('\n')
-  const selection = { model: PINNED_MODEL, reasoning_effort: PINNED_REASONING_EFFORT, helper_reasoning_effort: PINNED_REASONING_EFFORT }
-  const done = spawnSync(python, ['-X', 'utf8', '-c', source, ownerRoot, workspace, projectId, missionId, releaseSha, JSON.stringify(selection), projectionPath, nativeRecovery ? 'native' : 'direct'], {
-    cwd: ownerRoot, encoding: 'utf8', windowsHide: true,
-    env: { ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' },
-  })
-  assert.equal(done.status, 0, done.stderr)
-  return object(JSON.parse(fs.readFileSync(projectionPath, 'utf8')))
 }
 
 function projection(value: unknown): MissionModelProjection {
@@ -456,12 +407,7 @@ async function fixture(context: test.TestContext, blockInitialization = false, i
   context.after(() => cleanup())
   const runtimeDir = path.join(root, 'runtime'), goalsRoot = path.join(root, 'goals'), codexHome = path.join(root, 'codex-home')
   for (const directory of [runtimeDir, goalsRoot, codexHome]) await fs.promises.mkdir(directory, { mode: 0o700 })
-  // The Linux staging recipe supplies this exact interpreter; an unversioned
-  // `python` alias is neither required nor installed by this fixture.
-  const resolved = spawnSync('/usr/bin/python3', ['-c', 'import sys; print(sys.executable)'], { cwd: SOURCE_ROOT, encoding: 'utf8', windowsHide: true })
-  assert.equal(resolved.status, 0, resolved.stderr)
-  const python = resolved.stdout.trim()
-  assert.ok(path.isAbsolute(python))
+  const python = resolvePythonExecutable(SOURCE_ROOT)
   const nativeRecovery = installedRecoveryRelease !== undefined
   const releaseSha = installedRecoveryRelease ?? (bsd && /^[a-f0-9]{40}$/.test(path.basename(SOURCE_ROOT)) ? path.basename(SOURCE_ROOT) : 'a'.repeat(40))
   const missionWorkspaceRoot = nativeRecovery ? path.join(root, 'recovery', 'workspace') : path.join(root, 'mission')
@@ -469,8 +415,8 @@ async function fixture(context: test.TestContext, blockInitialization = false, i
   const projectId = bsd ? 'project.birch_swinnerton_dyer' : 'project.riemann_hypothesis'
   const missionId = bsd ? 'mission.example.bsd.fixture1' : (nativeRecovery ? 'mission.1' : `mission.process.${randomUUID()}`)
   const projectionPath = path.join(root, 'model-projection.json')
-  const ownerProjection = initializeWorkspace(python, missionWorkspaceRoot, projectId, missionId,
-    previous?.releaseSha ?? releaseSha, projectionPath, nativeRecovery, previous?.repoRoot)
+  const ownerProjection = initializeParticipantWorkspace(python, missionWorkspaceRoot, projectId, missionId,
+    previous?.releaseSha ?? releaseSha, projectionPath, nativeRecovery, previous?.repoRoot ?? SOURCE_ROOT)
   if (previous) {
     assert.equal(projectId, BSD_PROJECT_ID)
     // The retained native tool interface must be identical at both ends.
@@ -482,23 +428,7 @@ async function fixture(context: test.TestContext, blockInitialization = false, i
   const probe = path.join(root, 'native-probe')
   await fs.promises.writeFile(probe, '#!/bin/sh\nexit 0\n', { mode: 0o700 })
   const entered = path.join(root, 'initialization-entered'), release = path.join(root, 'release-initialization')
-  let pythonPath = python
-  // The real Host intentionally clears the bridge environment. Uninstalled
-  // staging tests need the same explicit native library and digest that Core
-  // admitted during workspace setup. Installed products select their own
-  // sealed release descriptor. Never inherit the rest of the build environment.
-  const setup: string[] = []
-  const library = process.env.RH_NATIVE_INDEX_LIBRARY, digest = process.env.RH_NATIVE_INDEX_SHA256
-  if (library && digest && !fs.existsSync(path.join(SOURCE_ROOT, '.vector-mosaic-rh-native-runtime.json'))
-      && !fs.existsSync(path.join(SOURCE_ROOT, '.vector-mosaic-rh-mission-release.json'))) {
-    assert.ok(path.isAbsolute(library) && /^[a-f0-9]{64}$/.test(digest))
-    setup.push('export RH_NATIVE_INDEX_LIBRARY=' + shellQuote(library), 'export RH_NATIVE_INDEX_SHA256=' + shellQuote(digest))
-  }
-  if (blockInitialization) setup.push(': > ' + shellQuote(entered), 'while [ ! -f ' + shellQuote(release) + ' ]; do /bin/sleep 0.02; done')
-  if (setup.length) {
-    pythonPath = path.join(root, 'fixture-python')
-    await fs.promises.writeFile(pythonPath, ['#!/bin/sh', ...setup, 'exec ' + shellQuote(python) + ' "$@"', ''].join('\n'), { mode: 0o700 })
-  }
+  const pythonPath = await fixtureBridgePython(root, SOURCE_ROOT, python, blockInitialization ? { entered, release } : undefined)
   const config: MissionHostConfig = {
     repoRoot: SOURCE_ROOT, releaseSha, serviceEntrypointPath: fileURLToPath(new URL('./main.js', import.meta.url)),
     missionWorkspaceRoot, goalsRoot, runtimeDir, codexHome, statePath: path.join(runtimeDir, 'old-singleton-state.json'),
@@ -600,6 +530,65 @@ function executions(status: JsonObject): JsonObject[] {
   assert.ok(Array.isArray(participant.executions))
   return participant.executions.map(object)
 }
+
+// Opt in on isolated staging. Use the same two fixture sources on each build.
+// RH_PARTICIPANT_REPLAY=baseline (or candidate) node --test \
+//   --test-name-pattern='provider-free participant performance' dist/participant-process.test.js
+if (process.env.RH_PARTICIPANT_REPLAY) test('provider-free participant performance', async context => {
+  const variant = process.env.RH_PARTICIPANT_REPLAY
+  assert.ok(variant === 'baseline' || variant === 'candidate')
+  assert.equal(process.platform, 'linux')
+  const { replayPerformance } = await import('./participant-performance.js')
+  const h = await fixture(context, false, undefined, true)
+  let run = h.start()
+  const live = await h.awaitStatus(run, status => executions(status).some(row => row.role === 'role1' && row.phase === 'running'))
+  const role1 = executions(live).find(row => row.role === 'role1')!
+  // A researcher can file a Candidate or Evidence. Creating Contexts
+  // independently requires an investigation holder. The writer also shares
+  // just the origin record with Role1 for the deliberate competing edits.
+  const workers = ['p.replay-sender', 'p.replay-writer']
+  for (const id of workers) {
+    const assignment = await h.native.invokeTool(String(role1.executionId), 'rh_mission_organization', {
+      operation: 'establish_investigation', input: {
+        investigation_id: 'investigation.' + id, mandate: 'Exercise the isolated staging calculation fixtures.',
+        maintenance_scopes: id === 'p.replay-writer'
+          ? [{ owner_kind: 'context', owner_id: 'replay-origin', treatment_ids: null }] : [],
+        participant_id: id, launch_id: 'launch.' + id, routine_succession: true,
+      },
+    })
+    assert.equal(assignment.success, true, JSON.stringify(assignment.body))
+  }
+  const identities = [role1.participantId, ...workers]
+  const current = async () => {
+    const running = await h.awaitStatus(run, status => identities.every(id =>
+      executions(status).some(row => row.participantId === id && row.phase === 'running')))
+    return identities.map(id => executions(running).find(row => row.participantId === id)!)
+  }
+  const original = await current()
+  const incarnation = (role1.observationIncarnations as string[])[0]!
+  const stop = async () => { h.signalStop(); await h.finish(run) }
+  await replayPerformance({
+    context, variant, runtimeDir: h.config.runtimeDir, missionId: h.config.missionId, incarnation,
+    participant: index => h.native.replayParticipant(String(original[index]!.executionId)),
+    messages: h.native.replayInputs,
+    restart: async () => {
+      const hold = randomUUID()
+      const paused = await h.request('pause', { reason: 'operator', detail: 'Replay restart check.' }, hold)
+      assert.equal(object(paused.result).state, 'completed')
+      await stop()
+      run = h.start()
+      const frozen = await h.awaitStatus(run, status => executions(status).some(row => row.phase === 'suspended'))
+      assert.deepEqual((object(frozen.state).pauses as JsonObject[]).map(row => row.operation_id), [hold])
+      const resumed = await h.request('resume', { pause_operation_ids: [hold] })
+      assert.equal(object(resumed.result).state, 'completed')
+      const keys = (rows: JsonObject[]) => rows.map(row => [row.participantId, row.executionId, row.nativeThreadId])
+      assert.deepEqual(keys(await current()), keys(original))
+    },
+    awaitObservationDrain: () => waitFor(async () => (await readRhObservationRows(h.config.runtimeDir, incarnation, 0, 1))
+      .manifest.clean_shutdown, 'the replay observation drain'),
+  })
+  await stop()
+})
 
 async function coreOrganization(config: MissionHostConfig): Promise<JsonObject[]> {
   const bridge = new PythonMissionBridge(config)

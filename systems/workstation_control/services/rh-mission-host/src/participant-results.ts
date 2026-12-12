@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { TextDecoder } from 'node:util'
 
-import type { DynamicToolCallResult } from '../../../packages/codex-thread-core/dist/index.js'
+import type { DynamicToolCallResult, DynamicToolContentItem } from '../../../packages/codex-thread-core/dist/index.js'
 import type { JsonObject, ParticipantBinding } from './mission-bridge.js'
 import type { OpeningDeliveryPlan } from './opening-delivery.js'
 
@@ -374,11 +374,18 @@ export class ParticipantResultCustody {
 
   /** Inline responses retain their original owner recovery; only paging creates transport files. */
   async begin(value: JsonObject, caller: ParticipantBinding, operationIdValue: string): Promise<JsonObject> {
+    const reply = await this.prepareReply(value, caller, operationIdValue)
+    return typeof reply === 'string' ? value : reply
+  }
+
+  /** Reuse the exact inline encoding already needed for the byte limit. */
+  private async prepareReply(value: JsonObject, caller: ParticipantBinding, operationIdValue: string): Promise<string | JsonObject> {
     const owner = binding(caller)
     const operationId = text(operationIdValue, 'operationId')
     if (!record(value)) throw new Error('Participant result must be a JSON object')
-    const body = Buffer.from(JSON.stringify(value), 'utf8')
-    if (body.length <= PARTICIPANT_RESULT_PAGE_BYTES) return value
+    const encoded = JSON.stringify(value)
+    if (encoded.length <= PARTICIPANT_RESULT_PAGE_BYTES && Buffer.byteLength(encoded, 'utf8') <= PARTICIPANT_RESULT_PAGE_BYTES) return encoded
+    const body = Buffer.from(encoded, 'utf8')
     const name = resultHandle(owner, operationId)
     return this.serialized(`${bindingKey(owner)}\0${name}`, async () => {
       await this.publish(this.header(name, owner, operationId, 'result', body), body)
@@ -444,8 +451,10 @@ export class ParticipantResultCustody {
   /** Native response shape; success remains the original operation's outcome. */
   async project(
     value: JsonObject, success: boolean, caller: ParticipantBinding, operationId: string,
+    supplemental: readonly DynamicToolContentItem[] = [],
   ): Promise<DynamicToolCallResult> {
-    return { success, contentItems: [{ type: 'inputText', text: JSON.stringify(await this.begin(value, caller, operationId)) }] }
+    const reply = await this.prepareReply(value, caller, operationId)
+    return { success, contentItems: [{ type: 'inputText', text: typeof reply === 'string' ? reply : JSON.stringify(reply) }, ...supplemental] }
   }
 
   /**

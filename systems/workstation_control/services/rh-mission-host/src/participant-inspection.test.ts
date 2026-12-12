@@ -8,6 +8,7 @@ import { ParticipantInspection, type ParticipantInspectionExecution, type Partic
   type ParticipantObservationReader, participantInspectionUsage } from './participant-inspection.js'
 import type { ParticipantCaller } from './participant-communications.js'
 import { ParticipantResultCustody, PARTICIPANT_RESULT_PAGE_BYTES } from './participant-results.js'
+import { ParticipantTimings } from './participant-timing.js'
 
 const caller: ParticipantCaller = { participantId: 'role1', executionId: 'role1-execution', nativeThreadId: 'role1-thread' }
 const target = { kind: 'responsibility', id: 'investigation-A' }
@@ -40,8 +41,11 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
 
 test('diagnostic reader receives only freshly authorized execution scope, never model paths', async (t) => {
   const f = await fixture(t)
-  await f.instance.execute({ operation: 'activity', target, execution_id: execution.executionId, limit: 20 }, caller)
+  const timings = new ParticipantTimings()
+  await f.instance.execute({ operation: 'activity', target, execution_id: execution.executionId, limit: 20 }, caller, timings)
   assert.deepEqual(f.reads[0].source, execution.observation)
+  assert.equal(timings.snapshot().inspection_authorize?.calls, 1)
+  assert.equal(timings.snapshot().inspection_observation?.calls, 1)
   await assert.rejects(f.instance.execute({ operation: 'activity', target, execution_id: execution.executionId, runtime_dir: '/other' }, caller), /request_invalid/)
   await assert.rejects(f.instance.execute({ operation: 'activity', target, execution_id: 'another-execution' }, caller), /not_authorized/)
   assert.equal(f.reads.length, 1)
@@ -51,7 +55,11 @@ test('retained history projects expressed originals and excludes hidden reasonin
   const f = await fixture(t)
   f.setItems([{ turnId: 'turn', item: { type: 'reasoning', id: 'secret', summary: ['PRIVATE_REASONING'] } },
     { turnId: 'turn', item: { type: 'agentMessage', id: 'answer', text: 'The lemma is conditional on G.' } }])
-  const page = await f.instance.execute({ operation: 'history', target, execution_id: execution.executionId }, caller)
+  const timings = new ParticipantTimings()
+  const page = await f.instance.execute({ operation: 'history', target, execution_id: execution.executionId }, caller, timings)
+  assert.equal(timings.snapshot().inspection_native?.calls, 1)
+  assert.equal(timings.snapshot().inspection_content?.calls, 1)
+  assert.equal(timings.snapshot().inspection_observation, undefined)
   assert.equal(page.excluded_reasoning_items, 1)
   assert.ok(!JSON.stringify(page).includes('PRIVATE_REASONING'))
   const rows = page.rows as Array<{ content: Array<{ handle: string }> }>

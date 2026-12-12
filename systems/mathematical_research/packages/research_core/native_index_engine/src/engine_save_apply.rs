@@ -1053,32 +1053,29 @@ impl SaveApply {
         }
         let field: FieldBlock = decode(&bytes)?;
         field.check()?;
-        let rows = crate::native_blocks::range(
+        let facts = Facts::open(view.db, build.namespace.clone())?;
+        // A single step traverses at most one nonempty 512-KiB leaf. SQL
+        // batches remain small without reloading that leaf for every batch.
+        let mut batch = Vec::with_capacity(FACT_BATCH);
+        let after = crate::native_blocks::next_gram_memberships(
             view,
             field.grams.as_ref(),
             build.after.as_deref(),
-            build.after.is_some(),
-            FACT_BATCH,
-            crate::native_blocks::BLOCK_BYTES,
+            &mut |gram| {
+                batch.push((name.clone(), gram));
+                if batch.len() == FACT_BATCH {
+                    facts.insert_batch(&batch)?;
+                    batch.clear();
+                }
+                Ok(())
+            },
         )?;
-        if rows.is_empty() {
+        if after.is_some() {
+            view.count("save_fact_gram_leaves", 1);
+            facts.insert_batch(&batch)?;
+        } else {
             build.field += 1;
-            build.after = None;
-            return Ok(());
         }
-        let facts = Facts::open(view.db, build.namespace.clone())?;
-        let mut previous = None;
-        let mut batch = Vec::new();
-        let mut after = build.after.clone();
-        for row in rows {
-            let (gram, _) = crate::native_blocks::decode_gram(&row.key)?;
-            if previous.as_ref() != Some(&gram) {
-                batch.push((name.clone(), gram.clone()));
-            }
-            after = Some(crate::native_blocks::gram_key(&gram, u64::MAX)?);
-            previous = Some(gram);
-        }
-        facts.insert_batch(&batch)?;
         build.after = after;
         Ok(())
     }
@@ -1095,15 +1092,13 @@ impl SaveApply {
             get(view, HEADS, &key)?.ok_or_else(|| fail("head facts plan absent"))?;
         let before = fact_handle(view, head.before_binding.as_ref())?;
         let after = fact_handle(view, head.after_binding.as_ref())?;
-        let pairs = fact_batch(&[before.clone(), after.clone()], self.fact_after.as_ref())?;
+        let pairs = fact_batch(&[before, after], self.fact_after.as_ref())?;
         if pairs.is_empty() {
             self.finish_item(key);
             return Ok(());
         }
         let changes = ChangeMap::open(view.db, CURRENT.to_vec())?;
-        for pair in pairs {
-            let was = before.contains(&pair)?;
-            let now = after.contains(&pair)?;
+        for (pair, [was, now]) in pairs {
             if was != now {
                 let parts = [
                     &head.owner[..4],
@@ -1141,9 +1136,8 @@ impl SaveApply {
             return Ok(());
         }
         let assignments = AssignmentMap::open(view.db, EVENTS.to_vec())?;
-        for pair in pairs {
-            let present = facts[2].contains(&pair)?;
-            let now = (target.new_current.is_some() && present != facts[3].contains(&pair)?)
+        for (pair, [_, _, present, prior]) in pairs {
+            let now = (target.new_current.is_some() && present != prior)
                 .then(|| json!(present));
             let parts = [
                 &target.identity[..4],
@@ -1215,11 +1209,13 @@ impl SaveApply {
 }
 
 /// A constant-way ordered merge: each namespace contributes only its next row.
-/// No SQL UNION over the entire fact set, aggregate Vec or owner-sized set.
-fn fact_batch(
-    facts: &[Arc<Facts>],
+/// Each validated cursor head proves membership or absence of the minimum in
+/// that immutable namespace. Carry those bits through the batch so current and
+/// event planning never need to seek the same rows a second time.
+fn fact_batch<const N: usize>(
+    facts: &[Arc<Facts>; N],
     after: Option<&(String, String)>,
-) -> Result<Vec<(String, String)>> {
+) -> Result<Vec<((String, String), [bool; N])>> {
     if facts.len() > 4 {
         return Err(fail("fact merge fanout differs"));
     }
@@ -1237,12 +1233,14 @@ fn fact_batch(
         let Some(pair) = heads.iter().flatten().min().cloned() else {
             break;
         };
+        let mut membership = [false; N];
         for (index, head) in heads.iter_mut().enumerate() {
             if head.as_ref() == Some(&pair) {
+                membership[index] = true;
                 *head = cursors[index].next().transpose()?;
             }
         }
-        result.push(pair);
+        result.push((pair, membership));
     }
     Ok(result)
 }

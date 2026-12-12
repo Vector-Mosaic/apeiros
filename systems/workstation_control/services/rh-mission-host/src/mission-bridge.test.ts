@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { readReleaseModelRuntimeProfile } from './config.js'
+import { readReleaseModelRuntimeProfile, RH_PROJECT_ID } from './config.js'
 import { participantResearchReadCorrection } from './mission-host.js'
+import { fixtureBridgePython, initializeParticipantWorkspace, resolvePythonExecutable } from './participant-bridge.fixture.js'
 
 import {
   CheckpointCommittedSourceHandoffBridgeError,
@@ -20,6 +20,7 @@ import {
   type MissionAuthorizationCut,
   type MissionBridgeConfig,
   type OwnerFailureDiagnosticObserver,
+  type OwnerOperationStageTimings,
 } from './mission-bridge.js'
 
 const TEST_AUTHORIZATION_CUT: MissionAuthorizationCut = {
@@ -33,62 +34,6 @@ const SOURCE_REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   '../../../../..',
 )
-
-function resolvePythonExecutable(): string {
-  const completed = spawnSync(
-    process.platform === 'linux' ? '/usr/bin/python3' : 'python',
-    ['-c', 'import sys; print(sys.executable)'],
-    { cwd: SOURCE_REPO_ROOT, encoding: 'utf8', windowsHide: true },
-  )
-  assert.equal(completed.status, 0, completed.stderr)
-  const executable = completed.stdout.trim()
-  assert.equal(path.isAbsolute(executable), true)
-  return executable
-}
-
-function initializeRealMissionWorkspace(
-  pythonPath: string,
-  workspaceRoot: string,
-  projectId: string,
-  missionId: string,
-  releaseSha: string,
-): void {
-  const code = [
-    'import sys',
-    'from pathlib import Path',
-    'repo=Path(sys.argv[1])',
-    'workspace=Path(sys.argv[2])',
-    'project_id=sys.argv[3]',
-    'mission_id=sys.argv[4]',
-    'release_sha=sys.argv[5]',
-    "research_root=repo/'systems'/'mathematical_research'/'packages'/'research_core'",
-    "test_root=research_root/'tests'",
-    "wc_packages=repo/'systems'/'workstation_control'/'packages'",
-    'sys.path[:0]=[str(research_root),str(test_root),str(wc_packages)]',
-    'from research_core.canonical_snapshot import load_canonical_snapshot',
-    'from research_core.mission_interface import MissionInterface',
-    'from test_mission_interface_direct import _direct_genesis_fixture',
-    'loaded=load_canonical_snapshot(repo, source_commit=release_sha)',
-    "assert loaded.ok and loaded.value is not None, loaded.failure",
-    'MissionInterface.initialize_from_owner(',
-    ' workspace, project_id=project_id, mission_id=mission_id,',
-    ' canonical_snapshot=loaded.value,',
-    ' genesis_seed=_direct_genesis_fixture(project_id=project_id, mission_id=mission_id),',
-    " owner_command_id='mission-bridge-cross-language.bootstrap',",
-    ')',
-  ].join('\n')
-  const completed = spawnSync(
-    pythonPath,
-    ['-c', code, SOURCE_REPO_ROOT, workspaceRoot, projectId, missionId, releaseSha],
-    {
-      cwd: SOURCE_REPO_ROOT,
-      encoding: 'utf8',
-      windowsHide: true,
-      env: { ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' },
-    },
-  )
-  assert.equal(completed.status, 0, completed.stderr)
-}
 
 function ownerEnvelope(
   data: Record<string, unknown>,
@@ -148,6 +93,8 @@ test('Python bridge preflights through the pure owner route and keeps diagnostic
   const timings = { semantic_dispatch: { calls: 1, failed_calls: 0,
     wall_inclusive_seconds: 2.5, cpu_inclusive_seconds: 1.75 },
     ...Object.fromEntries([
+      'research_snapshot', 'read_authority', 'read_selection', 'read_records',
+      'read_discovery', 'read_history', 'read_navigation', 'read_search',
       'index_event_preimages', 'index_page_pack', 'index_page_persist', 'index_lifetime_edges',
       'native_apply', 'native_finalize', 'native_read',
       'checkpoint_source_handoff', 'checkpoint_source_copy',
@@ -191,6 +138,7 @@ test('Python bridge preflights through the pure owner route and keeps diagnostic
     assert.deepEqual([...observed], [timings])
     for (const invalid of [
       { arbitrary_scientific_text: 'must not pass as diagnostics' },
+      { ...timings, read_unlisted: { ...timings.semantic_dispatch } },
       { ...timings, checkpoint_source_unlisted: { ...timings.semantic_dispatch } },
       { ...timings, checkpoint_source_verify: { ...timings.semantic_dispatch, failed_calls: 2 } },
       { semantic_dispatch: { ...timings.semantic_dispatch, calls: '1' } },
@@ -1690,18 +1638,15 @@ async function exerciseRole1FormalBridge(installedRoot?: string): Promise<void> 
   const runtimeDir = path.join(fixture.root, 'real-runtime')
   const codexHome = path.join(fixture.root, 'real-codex-home')
   const missionWorkspaceRoot = path.join(fixture.root, 'real-workspace')
-  const projectId = 'project.rh.bridge'
+  // Keep the synthetic Mission isolated under its actual supported scientific target.
+  const projectId = RH_PROJECT_ID
   const missionId = 'mission.rh.bridge'
-  const pythonPath = resolvePythonExecutable()
+  const python = resolvePythonExecutable(SOURCE_REPO_ROOT)
   fs.mkdirSync(runtimeDir, { mode: 0o700 })
   fs.mkdirSync(codexHome, { mode: 0o700 })
-  initializeRealMissionWorkspace(
-    pythonPath,
-    missionWorkspaceRoot,
-    projectId,
-    missionId,
-    releaseSha,
-  )
+  initializeParticipantWorkspace(python, missionWorkspaceRoot, projectId, missionId, releaseSha,
+    path.join(fixture.root, 'model-projection.json'), false, SOURCE_REPO_ROOT)
+  const pythonPath = await fixtureBridgePython(fixture.root, installed?.release_root ?? SOURCE_REPO_ROOT, python)
   const config: MissionBridgeConfig = {
     ...fixture.config,
     repoRoot: releaseRoot,
@@ -1717,6 +1662,9 @@ async function exerciseRole1FormalBridge(installedRoot?: string): Promise<void> 
   }
   const bridge = new PythonMissionBridge(config)
   try {
+    const admission = await bridge.admitParticipantRuntime()
+    assert.equal(admission.status, 'admitted')
+    assert.equal(admission.mission_id, missionId)
     const initialSnapshot = await bridge.hostSnapshot()
     assert.equal(initialSnapshot.schema_version, 'mathematical_research.mission_host_snapshot.v4')
     const initialState = initialSnapshot.current_state as JsonObject
@@ -1778,10 +1726,28 @@ async function exerciseRole1FormalBridge(installedRoot?: string): Promise<void> 
     assert.equal(((orientation.participant as JsonObject).authorization as JsonObject).role, 'role1')
     assert.equal(orientation.historical_checkpoint_is_current_authority, false)
     assert.deepEqual((orientation.scientific_inheritance as JsonObject).scientific_context, initialOrientation.scientific_context)
+    // Exercise the actual read snapshot through Python. The bridge must accept
+    // every stage emitted together, while keeping them out of the returned data.
+    const query = { cursor_mac_key: 'e'.repeat(64) }
+    const valid = { mode: 'retrieve', selection: { mode: 'read', purpose: 'Read the current fixture Strategy.',
+      ids: ['strategy:strategy.theta.1'] } }
+    const observed: OwnerOperationStageTimings[] = []
+    const result = await bridge.executeParticipantResearchRead(valid, binding, undefined, query, undefined,
+      timings => { observed.push(timings) })
+    assert.equal(result.participant_id, participantId)
+    assert.equal((result.result as JsonObject).mode, 'read')
+    assert.equal(Object.hasOwn(result, 'owner_stage_timings'), false)
+    assert.equal(observed.length, 1, 'the complete Python timing snapshot must reach the read observer')
+    for (const stage of ['bridge_dispatch', 'semantic_dispatch', 'research_snapshot', 'read_authority',
+      'read_selection', 'read_records', 'read_navigation']) {
+      const measured = observed[0]![stage]
+      assert.ok(measured, stage)
+      assert.ok(measured.calls > 0, stage)
+      assert.equal(measured.failed_calls, 0, stage)
+    }
     if (installed) {
       const projection = JSON.parse(fs.readFileSync(path.join(releaseRoot, '.vector-mosaic-rh-mission-model-projection.json'), 'utf8'))
       const schema = projection.research_read_tool.request_schema
-      const query = { cursor_mac_key: 'e'.repeat(64) }
       const invalid = { mode: 'retrieve', selection: { mode: 'discover', purpose: 'Find a fixture source.',
         query: 'fixture query', source_families: ['sensitive fixture value'] } }
       await assert.rejects(bridge.executeParticipantResearchRead(invalid, binding, undefined, query), error => {
@@ -1797,11 +1763,6 @@ async function exerciseRole1FormalBridge(installedRoot?: string): Promise<void> 
         assert.deepEqual(correction.usage_call, { tool: 'rh_mission_research_read', arguments: { mode: 'usage' } })
         return true
       })
-      const valid = { mode: 'retrieve', selection: { mode: 'read', purpose: 'Read the current fixture Strategy.',
-        ids: ['strategy:strategy.theta.1'] } }
-      const result = await bridge.executeParticipantResearchRead(valid, binding, undefined, query)
-      assert.equal(result.participant_id, participantId)
-      assert.equal((result.result as JsonObject).mode, 'read')
       const usage = { mode: 'usage' }
       const succeeded = await bridge.executeParticipantResearchRead(usage, binding, undefined, query)
       assert.deepEqual((succeeded.result as JsonObject).selection_schema,

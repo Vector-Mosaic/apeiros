@@ -12,7 +12,9 @@ import type {
   ManagedParticipantState,
 } from '../../../packages/codex-thread-core/dist/index.js'
 import type { MissionHostConfig, Role1CollaborationPolicy } from './config.js'
+import { MissionExecutionObserver } from './execution-observer.js'
 import type { JsonObject, ParticipantBinding, ParticipantMissionOwnerBridge } from './mission-bridge.js'
+import { readRhObservationContent, readRhObservationRows } from './observation-store.js'
 import {
   ParticipantMissionHost,
   type ParticipantBoundaryCallbacks,
@@ -51,6 +53,7 @@ import {
 } from './participant-peer-discuss.js'
 import { participantRuntimeHelperAuthorityText, participantRuntimePolicyText } from './participant-runtime-policy.js'
 import { ParticipantStateStore } from './participant-state.js'
+import { ParticipantTimings } from './participant-timing.js'
 import { BSD_PROJECT_ID, RH_PROJECT_ID } from './scientific-project.js'
 
 const PAIRED_POLICY: PairedRole1CollaborationPolicy = {
@@ -2017,6 +2020,8 @@ test('Option 2 Suite 4: 1A parallel auto-split attaches seamlessly on begin, ded
 
     // Role1 calls begin WHILE split is still running -> awaits the in-flight split and attaches with ZERO 2nd prompt!
     const secretDraft = 'ROLE1_PRIVATE_DRAFT_PARALLEL_42'
+    let clockMs = 0
+    const timings = new ParticipantTimings(() => clockMs)
     const beginPromise = controller.execute(
       {
         operation: 'begin',
@@ -2024,10 +2029,17 @@ test('Option 2 Suite 4: 1A parallel auto-split attaches seamlessly on begin, ded
         draft: secretDraft,
         store_refs: ['candidate:c-9@1'],
       },
-      { caller: CALLER_A, turnId: 'turn-1', holderGeneration: CALLER_A.participantId, policy: PAIRED_POLICY, storeCut: SAMPLE_STORE_CUT },
+      { caller: CALLER_A, turnId: 'turn-1', holderGeneration: CALLER_A.participantId, policy: PAIRED_POLICY, storeCut: SAMPLE_STORE_CUT, timings },
     )
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    clockMs = 450
     resolvePrompt({ text: 'Parallel blind Gemini assessment: verify Lemma 7 hypothesis first.', stopReason: 'end_turn' })
     const beginRes = await beginPromise
+    const stages = timings.snapshot()
+    assert.equal(stages.peer_split_wait?.wall_inclusive_seconds, 0.45)
+    assert.equal(stages.peer_begin?.wall_inclusive_seconds, 0.45)
+    assert.equal(stages.peer_session, undefined)
+    assert.equal(stages.peer_prompt, undefined)
     assert.equal(beginRes.status, 'ok')
     assert.equal(beginRes.parallel_split_attached, true)
     assert.equal(beginRes.split_id, s1.splitId)
@@ -2638,7 +2650,7 @@ async function createFormalReviewHostHarness(
   dir: string,
   initialCollaboration: Role1CollaborationPolicy,
   backend: FakePeerBackend | null,
-  options?: { pauseThrows?: boolean; bsd?: boolean },
+  options?: { pauseThrows?: boolean; bsd?: boolean; observer?: MissionExecutionObserver },
 ) {
   const repoRoot = path.join(dir, 'release')
   const goalsRoot = path.join(dir, 'goals')
@@ -2858,7 +2870,7 @@ async function createFormalReviewHostHarness(
     },
   }
 
-  const host = new ParticipantMissionHost(config, bridge, factory, null, store)
+  const host = new ParticipantMissionHost(config, bridge, factory, options?.observer ?? null, store)
   const control: ParticipantOperationalControl = {
     admit: async (cb) => cb(),
     settle: async (cb) => cb(),
@@ -3033,6 +3045,80 @@ async function createFormalReviewHostHarness(
     setCollaboration: (next: Role1CollaborationPolicy) => { currentCollaboration = next },
   }
 }
+
+test('participant peer timings separate retained exchanges, formal sessions and failure handling', async () => {
+  await withTempDir('rh-peer-timing-', async (dir) => {
+    const observer = new MissionExecutionObserver({ runtimeDir: dir, missionId: 'mission', releaseSha: 'a'.repeat(40) },
+      { limits: { diskReserveBytes: 0 } })
+    try {
+      const backend = new FakePeerBackend()
+      backend.responseFn = () => 'PRIVATE independent assessment.\nPEER_VERDICT: CONCUR'
+      const h = await createFormalReviewHostHarness(dir, PAIRED_POLICY, backend, { observer, bsd: true })
+      await h.addFormalParticipant({
+        executionId: 'formal', participantId: 'p-formal', assignmentId: 'assignment-formal', role: 'admitter',
+        targetKind: 'evidence', targetIdentity: COMPLETE_CLAIM_ADMISSION_CASE_PREFIX + 'e'.repeat(64),
+      })
+      for (const execution of ['exec-role1', 'formal']) {
+        const invoke = async (id: string, args: JsonObject) => {
+          const result = execution === 'exec-role1'
+            ? await h.invoke(execution, 'turn', execution + id, 'rh_mission_organization',
+              { operation: PEER_DISCUSS_ORGANIZATION_OPERATION, input: args })
+            : await h.invoke(execution, 'turn', execution + id, PEER_DISCUSS_TOOL_NAME, args)
+          return JSON.parse(result.contentItems[0]!.text)
+        }
+        const begin = await invoke('-b', { operation: 'begin', question: 'PRIVATE question', draft: 'PRIVATE draft' })
+        assert.equal(begin.draft_withheld, true)
+        const exchanged = await invoke('-e', { operation: 'exchange', run_id: begin.run_id, expected_revision: 1,
+          message: 'PRIVATE challenge' })
+        assert.equal(exchanged.peer_verdict, 'concur')
+        const closed = await invoke('-c', { operation: 'close', run_id: begin.run_id, expected_revision: 2,
+          summary: 'PRIVATE summary' })
+        assert.equal(closed.status, 'closed')
+      }
+      backend.nextError = new Error('PRIVATE session failure')
+      const refusal = await h.invoke('formal', 'turn', 'failed', PEER_DISCUSS_TOOL_NAME,
+        { operation: 'begin', question: 'PRIVATE retry', draft: 'PRIVATE draft' })
+      assert.equal(JSON.parse(refusal.contentItems[0]!.text).action, 'pause_formal_review')
+      await observer.flush()
+      const { observations } = await readRhObservationRows(dir, observer.incarnation)
+      const rows = observations.filter(row => row.source_method === 'rh_mission/participant_operation_timing')
+      assert.equal(rows.length, 7)
+      const read = async (id: string, action: string) => {
+        const row = rows.find(item => item.identity.operation_id === id)
+        assert.ok(row)
+        const { text } = await readRhObservationContent(dir, row.content[0]!)
+        assert.doesNotMatch(text, /PRIVATE|peer-run-/)
+        const snapshot = JSON.parse(text)
+        assert.equal(snapshot.action, action)
+        const measured = snapshot.host_stage_timings as ReturnType<ParticipantTimings['snapshot']>
+        assert.equal(measured.peer_snapshot?.calls, 1)
+        assert.equal(measured.peer_scope_queue?.calls, 1)
+        return measured
+      }
+      const retained = await read('exec-role1-e', 'peer_discuss')
+      assert.equal(retained.peer_formal_metadata, undefined)
+      assert.equal(retained.peer_exchange?.calls, 1)
+      assert.equal(retained.peer_session?.calls, 1)
+      assert.equal(retained.peer_prompt?.calls, 1)
+      assert.equal(retained.peer_persist?.calls, 1)
+      assert.equal(retained.peer_split_wait, undefined)
+      const formal = await read('formal-b', 'begin')
+      assert.equal(formal.peer_formal_metadata?.calls, 1)
+      assert.equal(formal.peer_begin?.calls, 1)
+      assert.equal(formal.peer_prompt?.calls, 1)
+      const closed = await read('formal-c', 'close')
+      assert.equal(closed.peer_close?.calls, 1)
+      assert.equal(closed.peer_session_close?.calls, 1)
+      assert.equal(closed.peer_prompt, undefined)
+      const failed = await read('failed', 'begin')
+      assert.equal(failed.peer_session?.failed_calls, 1)
+      assert.equal(failed.peer_prompt, undefined)
+      assert.equal(failed.peer_pause?.calls, 1)
+    } finally {
+      await observer.close()
+    }
+  })
+})
 
 test('Formal Review Suite 3: routine intermediate admission_reviewer is NOT gated in paired mode; A1 & pivotal reviews ARE gated in paired and unlocked in solo', async () => {
   await withTempDir('rh-peer-formal-gate-', async (dir) => {

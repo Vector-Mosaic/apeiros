@@ -1,6 +1,7 @@
 """Focused ordinary-save diagnosis on disposable RH staging state.
 
-Real facade, Store, CAS and index paths; no production data, provider or checkpoint.
+Fresh BSD participant facade, Store, CAS and index paths on synthetic inputs.
+No production data, provider or checkpoint.
 The four dispatches measure native Store writes and check their scientific readback.
 Importing helper modules does not discover their test suites.
 """
@@ -10,8 +11,8 @@ from collections import defaultdict
 from contextlib import ExitStack, contextmanager
 import cProfile
 import functools
-import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -21,19 +22,18 @@ from unittest import mock
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 TEST_ROOT = Path(__file__).resolve().parent
-REPO_ROOT = Path(__file__).resolve().parents[5]
 for location in (PACKAGE_ROOT, TEST_ROOT):
     if str(location) not in sys.path:
         sys.path.insert(0, str(location))
 
-import test_mission_interface_direct as direct_fixture
-import test_mission_retrieval as retrieval_fixture
+import test_bsd_mission_genesis_cli as genesis
 import test_scientific_publication as publication_fixture
 from research_core import context_revision, evidence_store, mission_interface
 from research_core import owner_content_access, owner_content_capture, native_store
-from research_core import workspace_store
+from research_core import release_native_runtime, workspace_store
 from research_core.json_support import canonical_json_bytes
 from research_core.mission_evidence import read_evidence_meaning, read_raw_capture_artifact
+from research_core.mission_operation_contract import MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION
 from research_core.operation_timing import capture_operation_timing
 
 
@@ -163,22 +163,42 @@ class _Spans:
 
 class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
     # Borrow helpers, never inherit or load another class's tests.
-    setUpClass = classmethod(direct_fixture.DirectMissionInterfaceTests.setUpClass.__func__)
-    setUp = direct_fixture.DirectMissionInterfaceTests.setUp
-    initialize_test_mission = retrieval_fixture.RootRetrievalTests.initialize_test_mission
-    _request = staticmethod(direct_fixture.DirectMissionInterfaceTests._request)
-    _execute = direct_fixture.DirectMissionInterfaceTests._execute
-    _authorize = direct_fixture.DirectMissionInterfaceTests._authorize
-    _bind = direct_fixture.DirectMissionInterfaceTests._bind
-    _start = retrieval_fixture.RootRetrievalTests._start
-    _fail = retrieval_fixture.RootRetrievalTests._fail
-    _successor = retrieval_fixture.RootRetrievalTests._successor
-    _document = staticmethod(publication_fixture.ScientificPublicationTests._document)
+    run_genesis = genesis.BSDMissionGenesisCliTests.run_genesis
+    open_organization = genesis.BSDMissionGenesisCliTests.open_organization
     _treatment = staticmethod(publication_fixture.ScientificPublicationTests._treatment)
     _reference = publication_fixture.ScientificPublicationTests._reference
-    _create = publication_fixture.ScientificPublicationTests._create
     _patch = publication_fixture.ScientificPublicationTests._patch
-    _context = publication_fixture.ScientificPublicationTests._context
+
+    def setUp(self):
+        genesis.BSDMissionGenesisCliTests.setUp(self)
+        library = os.environ.get("RH_NATIVE_INDEX_LIBRARY")
+        self.release_root = Path(library).resolve().parents[1] if library else genesis.REPO_ROOT
+        self.enterContext(release_native_runtime.release_native_environment(self.release_root))
+        self.interface, organization = self.open_organization()
+        self.store, self.cas = self.interface._store, self.interface._cas
+        self.mission_id = genesis.TOOL.BSD_MISSION_ID
+
+        # Bind the synthetic Context before any participant executes. The fresh
+        # Store uses the admitted writer and its own current native witness.
+        metadata = self.store.read_metadata()
+        self.assertEqual(metadata["schema_version"], 13)
+        mission = self.store.get_head(genesis.TOOL.TypedWorkspaceId(genesis.TOOL.IdentityKind.MISSION, self.mission_id))
+        cut = {"project_commit": metadata["current_project_commit"], **{
+            key: metadata[key] for key in ("current_root_digest", "transition_head_digest", "canonical_authority_digest")}}
+        self.store.release_writer(organization.lease, expected_project_commit=cut["project_commit"],
+                                  expected_root_digest=cut["current_root_digest"],
+                                  expected_canonical_authority_digest=cut["canonical_authority_digest"])
+        document = publication_fixture.ScientificPublicationTests._document("ordinary-save-science")
+        document.update(project_id=self.store.project_id, mission_id=self.mission_id,
+                        restrictions=["Synthetic fixture only."])
+        self.interface.initialize_scientific_context_from_owner(
+            expected_mission_revision=mission.reference.revision, expected_mission_payload_sha256=mission.payload_digest,
+            expected_canonical_authority_digest=cut["canonical_authority_digest"], expected_store_cut=cut,
+            context_document=document,
+        )
+        self.interface.admit_participant_runtime()
+        organization.lease = self.interface._writer_lease()
+        self.binding = organization.bootstrap()
 
     @staticmethod
     def _text(label, byte_length):
@@ -186,10 +206,11 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
         return (unit * (byte_length // len(unit) + 1))[:byte_length]
 
     def _capture_payload(self, name, kind, content):
-        return {"binding": {"rootThreadId": self.goal_thread_id, "executiveEpochId": self.epoch},
-                "observation": {"observationId": f"ordinary-save-cost:{name}", "materialKind": kind,
-                    "content": content, "rootThreadId": self.goal_thread_id,
-                    "parentThreadId": self.goal_thread_id, "childThreadId": "child:ordinary-save-cost"}}
+        thread = self.binding["native_thread_id"]
+        return {"binding": self.binding,
+                "observation": {"observation_id": f"ordinary-save-cost:{name}", "material_kind": kind,
+                    "content": content, "native_lineage": {"root_thread_id": thread,
+                    "parent_thread_id": thread, "child_thread_id": "child:ordinary-save-cost"}}}
 
     def _interpretation(self, identity, material):
         return {"evidence_id": f"evidence:{identity}", "capture_scopes": [{
@@ -202,20 +223,22 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
                 "significance": "Retain the qualified source for the next synthetic step."}
 
     def _semantic_payload(self, semantic_input):
-        return {"binding": {"rootThreadId": self.goal_thread_id, "executiveEpochId": self.epoch},
-                "request": self._request("interpret_material", semantic_input)}
+        return {"binding": self.binding, "operation_id": "ordinary-save-cost:" + semantic_input["evidence_id"],
+                "request": {"schema_version": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
+                            "operation": "interpret_material", "input": semantic_input}}
 
     def _measured(self, bridge, action, payload, scale):
         spans = _Spans()
         profiler = cProfile.Profile()
-        # Match ordinary production's default observer. Direct method spans
-        # measure actual work, independently of optional best-effort telemetry.
-        with profiler, capture_operation_timing() as owner_timings, spans.installed(), spans.span("owner_dispatch"):
+        # The bridge admits the native runtime once per invocation. Reset that
+        # scope before timing so no measured call borrows setup's verified bytes.
+        with (release_native_runtime.release_native_environment(self.release_root),
+              profiler, capture_operation_timing() as owner_timings, spans.installed(), spans.span("owner_dispatch")):
             result = bridge._dispatch_host_bridge_attempt(
-                workspace_root=str(self.store.paths.root), project_id="project.rh",
-                mission_id="mission.1", action=action, payload=payload,
+                workspace_root=str(self.store.paths.root), project_id=self.store.project_id,
+                mission_id=self.mission_id, action=action, payload=payload,
             )
-        if action == "capture_native_material_observation":
+        if action == "capture_participant_material_observation":
             self.assertEqual(result["custody_status"], "store_cas_verified", result)
         else:
             self.assertEqual(result["status"], "completed", result)
@@ -227,7 +250,7 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
         for stage in ("transaction", "native_apply", "native_finalize"):
             self.assertGreater(stages[stage]["calls"], 0, stage)
             self.assertEqual(stages[stage]["failed_calls"], 0, stage)
-        if action == "capture_native_material_observation":
+        if action == "capture_participant_material_observation":
             self.assertGreater(stages["capture_cas"]["calls"], 0)
         if scale.get("changed_treatments"):
             self.assertGreater(stages["context_prepare"]["calls"], 0)
@@ -244,24 +267,15 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
                         "request_utf8_bytes": len(canonical_json_bytes(payload))}
 
     def test_fresh_bridge_ordinary_save_stage_costs(self):
-        specification = importlib.util.spec_from_file_location(
-            "rh_ordinary_save_cost_bridge", REPO_ROOT / "scripts/tools/rh_mission.py",
-        )
-        assert specification is not None and specification.loader is not None
-        bridge = importlib.util.module_from_spec(specification)
-        with mock.patch.dict(sys.modules, {specification.name: bridge}):
-            specification.loader.exec_module(bridge)
-
-        self.epoch = self._start()
+        bridge = genesis.TOOL
         source_references = []
         for ordinal in range(4):
-            capture = self.interface.capture_native_material_observation(
-                self._capture_payload(f"source-{ordinal}", "output", self._text(f"source {ordinal}", 2048))["observation"],
-                executive_epoch_id=self.epoch,
+            capture = self.interface.capture_participant_material_observation(
+                **self._capture_payload(f"source-{ordinal}", "output", self._text(f"source {ordinal}", 2048)),
             )
             identity = f"ordinary-save-source-{ordinal}"
-            result = self._execute("interpret_material", self._interpretation(identity, capture["material_id"]),
-                                   executive_epoch_id=self.epoch)
+            result = self.interface.execute_participant_semantic_operation(
+                **self._semantic_payload(self._interpretation(identity, capture["material_id"])))
             self.assertEqual(result["status"], "completed", result)
             evidence = read_evidence_meaning(self.store, evidence_id=identity)
             source_references.append({"kind": "evidence", "identity": identity,
@@ -271,18 +285,13 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
                 "reference": source_references[ordinal % 4], "selection": None,
                 "roles": ["reliance"], "why": "Retain this exact qualified synthetic source.", "dependency": None,
             }]) for ordinal in range(8)}
-        self._context([self._create("ordinary-save-science", self._document("ordinary-save-science", treatments))])
+        prepared = self.interface.execute_participant_semantic_operation({
+            "schema_version": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION, "operation": "record_context",
+            "input": {"mode": "scientific", "updates": [self._patch("ordinary-save-science", insert=treatments)],
+                      "exposure_required": []},
+        }, binding=self.binding, operation_id="ordinary-save-cost:setup")
+        self.assertEqual(prepared["status"], "completed", prepared)
         original_context = context_revision.read_context_revision(self.store, context_id="ordinary-save-science")
-        # Existing stopped scientific binding owner; no checkpoint/source snapshot.
-        self._fail(self.epoch)
-        mission, _ = self.interface._resolve_owner_selector({"id": "mission:mission.1"})
-        self.interface.bind_scientific_context_from_owner(
-            expected_mission_revision=mission["revision"], expected_mission_payload_sha256=mission["payload_sha256"],
-            expected_canonical_authority_digest=self.store.read_metadata()["canonical_authority_digest"],
-            context_id="ordinary-save-science", expected_context_revision=original_context.revision,
-            expected_context_payload_sha256=original_context.payload_digest,
-        )
-        self.epoch = self._successor("ordinary-save-cost-measured")
         scale = {"setup_output_captures": 4, "setup_evidence_owners": 4,
                  "context_owners": 1, "context_treatments": 8, "context_source_edges": 8,
                  "distinct_context_source_references": 4, "setup_source_utf8_bytes": 8192,
@@ -291,20 +300,20 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
         measured_captures = {}
         for label, kind, size in (("assignment_capture", "assignment", 2048), ("output_capture", "output", 4096)):
             content = self._text(label, size)
-            result, measurement = self._measured(bridge, "capture_native_material_observation",
+            result, measurement = self._measured(bridge, "capture_participant_material_observation",
                                                 self._capture_payload(label, kind, content),
                                                 {**scale, "new_capture_utf8_bytes": size})
             self.assertEqual(result["custody_status"], "store_cas_verified", result)
             measured_captures[kind] = result["material_id"]
             artifact = read_raw_capture_artifact(
-                self.store, cas=self.cas, mission_id="mission.1",
+                self.store, cas=self.cas, mission_id=self.mission_id,
                 capture_id=result["material_id"].partition(":")[2], artifact_ordinal=0,
             )
             self.assertEqual(artifact.content_bytes, content.encode("utf-8"))
             records.append({label: measurement})
 
         ordinary = self._interpretation("ordinary-save-measured-evidence", measured_captures["output"])
-        result, measurement = self._measured(bridge, "execute_semantic_operation",
+        result, measurement = self._measured(bridge, "execute_participant_semantic_operation",
                                             self._semantic_payload(ordinary), scale)
         self.assertEqual(result["status"], "completed", result)
         ordinary_evidence = read_evidence_meaning(self.store, evidence_id="ordinary-save-measured-evidence")
@@ -322,7 +331,7 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
                 "why": "This exact Evidence supports the qualified continuation.", "dependency": None,
             }]),
         })], "exposure_required": [{"context_id": "ordinary-save-science", "treatment_id": "treatment_0"}]}
-        result, measurement = self._measured(bridge, "execute_semantic_operation", self._semantic_payload(paired),
+        result, measurement = self._measured(bridge, "execute_participant_semantic_operation", self._semantic_payload(paired),
                                             {**scale, "changed_treatments": 1, "unchanged_treatments": 7})
         self.assertEqual(result["status"], "completed", result)
         updated = context_revision.read_context_revision(self.store, context_id="ordinary-save-science")
@@ -344,7 +353,8 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
         records.append({"paired_evidence_context": measurement})
         print("RH_ORDINARY_SAVE_COST=" + json.dumps({"measurements": records, "limits": [
             "Disposable synthetic fixture, not a replica or causal attribution of production latency.",
-            "Fresh facade per dispatch; Python process startup, imports, Host queue and transport are excluded.",
+            "Each dispatch opens a fresh facade within its own native runtime admission.",
+            "Python startup, imports, runtime scope entry, Host queue and transport are excluded.",
             "Stage times include timing-wrapper overhead; inclusive stages overlap and must not be summed.",
             "Test-only cProfile adds call overhead; function elapsed times are not production CPU attribution or an uninstrumented speed claim.",
             "Exclusive stages subtract immediate measured children; owner_dispatch exclusive is otherwise unclassified work.",

@@ -257,6 +257,7 @@ def working_record_navigation(service: Any, handle: str, *, cut: int, cache: dic
     return notices
 
 
+@operation_timing_stage("read_navigation")
 def _attach_working_record_navigation(service: Any, items: list, *, cut: int, known_current: bool = False) -> None:
     """Keep current working relationships outside the original content and search match."""
     records = [item for item in items if item.get("kind") in {"evidence", "candidate"} and item.get("id")]
@@ -290,6 +291,7 @@ def _display_context_ground_citations(
         ground["why"] += f"\n[{citation}]"
 
 
+@operation_timing_stage("read_records")
 def _ordinary_read_items(service: Any, handles: list[str], *, cut: int) -> list[dict[str, Any]]:
     indexed_cut = cut if service._store.read_metadata()["schema_version"] in {12, 13} else None
     heads: dict[str, int | None] = {}
@@ -1665,6 +1667,7 @@ def _research_selected_context(service: Any, selection: Mapping[str, Any], *, cu
     return {"mode": "selected_context", "purpose": selection["purpose"], "items": [item], "next_cursor": None}
 
 
+@operation_timing_stage("read_selection")
 def research_retrieve(
     service: Any, selection: Mapping[str, Any], *, caller: Mapping[str, Any],
     research_query_context: Mapping[str, Any],
@@ -1756,8 +1759,9 @@ def research_retrieve(
             _error("research_read_cursor_invalid", "Research continuation no longer matches this exact caller/Epoch/query/cut.")
     if mode in DISCOVERY_MODES:
         from .mission_discovery import retrieve
-        result, continuation = retrieve(service, query, cut=cut, position=continuation,
-                                        index_binding=_discovery_index_binding)
+        with operation_timing_stage("read_discovery"):
+            result, continuation = retrieve(service, query, cut=cut, position=continuation,
+                                            index_binding=_discovery_index_binding)
     elif mode == "canonical_items":
         from .canonical_items import canonical_item_page
         page = canonical_item_page(service, cut=cut, after=continuation, limit=query["page_size"])
@@ -1776,7 +1780,8 @@ def research_retrieve(
     elif mode == "selected_context":
         result = _research_selected_context(service, query, cut=cut)
     elif mode == "search":
-        page, continuation, more = _indexed_search_page(service, query, cut=cut, position=continuation)
+        with operation_timing_stage("read_search"):
+            page, continuation, more = _indexed_search_page(service, query, cut=cut, position=continuation)
         result = {"mode": mode, "purpose": query["purpose"],
                   "scope": {"basis": "current_at_first_page", "checkpoint_id": None, "selection": query},
                   "completeness": "page" if more else "exhausted", "state": "present" if page else "none",
@@ -1785,10 +1790,11 @@ def research_retrieve(
         historical_query = deep_thaw(query)
         if continuation is not None:
             historical_query["cursor"] = continuation
-        historical = service._execute_scientific_history_read(
-            historical_query, project_commit_cut=cut,
-            cursor_mac_key=research_query_context["cursor_mac_key"],
-        )
+        with operation_timing_stage("read_history"):
+            historical = service._execute_scientific_history_read(
+                historical_query, project_commit_cut=cut,
+                cursor_mac_key=research_query_context["cursor_mac_key"],
+            )
         result = deep_thaw(historical["result"])
         continuation = result["next_cursor"]
         result["next_cursor"] = None

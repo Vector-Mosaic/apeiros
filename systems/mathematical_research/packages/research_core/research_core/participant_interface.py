@@ -11,6 +11,7 @@ import json
 from typing import Any, Mapping
 
 from .json_support import canonical_json_bytes
+from .operation_timing import operation_timing_stage
 from .participant_authority import (
     ParticipantAuthority, authority_actor, issue_participant_authority,
     validated_participant_binding,
@@ -665,8 +666,9 @@ class ParticipantMissionInterfaceMixin:
         from .mission_operation_contract import validate_research_read_request, RESEARCH_SOURCE_FAMILIES, research_read_selection_schema
         from .mission_retrieval import research_retrieve
         parsed = validate_research_read_request(request)
-        with self._store.direct_recovery_read_scope():
-            authority = self._participant_authority_in_snapshot(binding)
+        with operation_timing_stage("research_snapshot"), self._store.direct_recovery_read_scope():
+            with operation_timing_stage("read_authority"):
+                authority = self._participant_authority_in_snapshot(binding)
             if parsed["mode"] == "usage":
                 result = {"selection_schema": deep_thaw(research_read_selection_schema()),
                           "source_families": list(RESEARCH_SOURCE_FAMILIES),

@@ -4002,14 +4002,14 @@ def _read_continuation_checkpoint_from_connection(
     )
 
 
-def _exact_owner_ref_from_connection(
+def _select_exact_owner_row(
     connection: sqlite3.Connection,
     value: Any,
     *,
     expected_kind: IdentityKind,
     expected_identity: str | None = None,
-    mission_id: str | None = None,
-) -> Mapping[str, Any]:
+) -> tuple[TypedWorkspaceId, sqlite3.Row]:
+    """Select the exact row. Its contents and Mission still require validation."""
     if not isinstance(value, Mapping) or set(value) != {
         "kind",
         "identity",
@@ -4042,23 +4042,38 @@ def _exact_owner_ref_from_connection(
         raise StaleCommandError(
             f"owner revision is absent or stale: {expected_kind.value}:{identity}@{revision}"
         )
-    _validate_typed_revision_row(TypedWorkspaceId(expected_kind, identity), row)
+    return TypedWorkspaceId(expected_kind, identity), row
+
+
+def _require_exact_owner_mission(
+    kind: IdentityKind, document: Mapping[str, Any], mission_id: str,
+) -> None:
+    actual = (_candidate_mission_identity(document)
+              if kind is IdentityKind.CANDIDATE else document.get("mission_id"))
+    if actual != mission_id:
+        raise StaleCommandError(f"{kind.value.title()} owner revision belongs to another Mission")
+
+
+def _exact_owner_ref_from_connection(
+    connection: sqlite3.Connection,
+    value: Any,
+    *,
+    expected_kind: IdentityKind,
+    expected_identity: str | None = None,
+    mission_id: str | None = None,
+) -> Mapping[str, Any]:
+    object_id, row = _select_exact_owner_row(
+        connection, value, expected_kind=expected_kind, expected_identity=expected_identity,
+    )
+    document = _validate_typed_revision_row(object_id, row)
     if mission_id is not None:
-        payload = loads_strict_json_object(str(row["payload_json"]))
-        if expected_kind is IdentityKind.CANDIDATE:
-            owner_mission_id = _candidate_mission_identity(payload)
-        else:
-            owner_mission_id = payload.get("mission_id")
-        if owner_mission_id != mission_id:
-            raise StaleCommandError(
-                f"{expected_kind.value.title()} owner revision belongs to another Mission"
-            )
+        _require_exact_owner_mission(expected_kind, document, mission_id)
     return deep_freeze(
         {
             "kind": expected_kind.value,
-            "identity": identity,
-            "revision": revision,
-            "payload_sha256": digest,
+            "identity": object_id.value,
+            "revision": row["revision"],
+            "payload_sha256": row["payload_digest"],
         }
     )
 
@@ -5100,7 +5115,7 @@ def _scientific_exact_source(
             origin = _require_historical_evidence_revision_origin(connection, project_id=store.project_id, row=row)
             return document, origin
         cas = EvidenceCAS(store.paths)
-        exact = _require_exact_ordinary_evidence_dependency(
+        exact, origin = _exact_ordinary_evidence_with_origin(
             connection, project_id=store.project_id,
             root_digest_version=int(store._metadata(connection)["root_digest_version"]),
             evidence_id=identity, revision=revision, payload_digest=digest,
@@ -5112,9 +5127,6 @@ def _scientific_exact_source(
         _authenticate_published_evidence_source(
             connection, evidence_id=identity, revision=revision, digest=digest, record=document, cas=cas,
         )
-        row = connection.execute("SELECT * FROM evidence_item_revision WHERE evidence_id = ? AND revision = ?",
-                                 (identity, revision)).fetchone()
-        origin = _require_historical_evidence_revision_origin(connection, project_id=store.project_id, row=row)
         return document, origin
     if kind == "capture-annotation":
         row = connection.execute(
@@ -5135,13 +5147,12 @@ def _scientific_exact_source(
         raise ValueError(f"scientific source kind has no authorized exact owner route: {kind}") from exc
     if identity_kind not in _REVISION_TABLES:
         raise ValueError("scientific source kind has no exact typed owner route")
-    _exact_owner_ref_from_connection(connection, reference, expected_kind=identity_kind, mission_id=mission_id)
-    table, _ = _REVISION_TABLES[identity_kind]
-    row = connection.execute(f"SELECT * FROM {table} WHERE object_id = ? AND revision = ?", (identity, revision)).fetchone()
-    origin = _require_historical_typed_revision_origin(
-        connection, project_id=store.project_id, object_id=TypedWorkspaceId(identity_kind, identity), row=row,
+    object_id, row = _select_exact_owner_row(
+        connection, reference, expected_kind=identity_kind, expected_identity=identity,
     )
-    return loads_strict_json_object(str(row["payload_json"])), origin
+    return _read_historical_typed_revision(
+        connection, project_id=store.project_id, object_id=object_id, row=row, mission_id=mission_id,
+    )
 
 
 def _scientific_receipt_from_semantic(
@@ -5267,11 +5278,25 @@ def _validate_scientific_publication_transaction(
     """Check exact preimages, scoped backing and visibility inside the writer."""
     if source.command_kind not in {"commit_scientific_context_publication", *_STOPPED_SCIENTIFIC_COMMAND_KINDS}:
         return
+    from .native_store_profile import _writer_profile_verification
+
+    # All source and exposure reads precede the first publication effect.
+    # On an installed writer the native owner guards this interval against
+    # SQL changes and shares only profile prerequisites. The proofs expire
+    # before index application, rollback or the separate acknowledgement read.
+    with _writer_profile_verification(connection):
+        _validate_scientific_publication_sources(store, connection, source)
+
+
+def _validate_scientific_publication_sources(
+    store: "WorkspaceStore", connection: sqlite3.Connection, source: _SuccessorStorageCommandSource,
+) -> None:
     from .context_revision import (
         _validate_first_class_context_document, _exposure_key, context_reference_projection,
         _scientific_context_dependency_heads,
     )
     semantic = source.semantic_payload
+    stopped_preimage = None
     if source.command_kind == _SCIENTIFIC_INITIALIZATION_COMMAND_KIND:
         document = semantic["context"]
         semantic = {
@@ -5287,6 +5312,7 @@ def _validate_scientific_publication_transaction(
             connection, store=store, mission_id=str(semantic["mission_id"]),
             reference=semantic["update"]["expected_head"],
         )
+        stopped_preimage = previous
         semantic = {
             "mission_id": semantic["mission_id"], "evidence": None,
             "exposure_required": (), "semantic_noop": False,
@@ -5318,9 +5344,10 @@ def _validate_scientific_publication_transaction(
                                            "revision": int(head["revision"]), "payload_sha256": str(head["payload_digest"])}
         if actual != expected:
             raise StaleCommandError(f"scientific Context expected head differs; current_head={actual!r}")
-        before = None
+        before = stopped_preimage
         if expected is not None:
-            before, _ = _scientific_exact_source(connection, store=store, mission_id=mission_id, reference=expected)
+            if before is None:
+                before, _ = _scientific_exact_source(connection, store=store, mission_id=mission_id, reference=expected)
             if before.get("schema_version") != 3:
                 raise ValueError("scientific publication cannot convert a legacy Context")
             previous_documents[identity] = before
@@ -5341,11 +5368,21 @@ def _validate_scientific_publication_transaction(
             guards[key] = normalized
         # Retention checks all exact refs, but only the selected concurrency
         # projection above becomes a mutable-head assertion.
+        # Each projected edge has a validated closed reference. Projection
+        # orders by reference, then selection. Keep at most one parsed source
+        # while checking *all* selections of that exact Context. A different
+        # digest, revision, member or validation starts a fresh authentication.
+        selected_context = None
+        source_document = None
         for edge in context_reference_projection(document, purpose="retention"):
             reference = edge["reference"]
             if evidence is not None and reference == evidence["reference"]:
                 continue
-            source_document, _ = _scientific_exact_source(connection, store=store, mission_id=mission_id, reference=reference)
+            if reference != selected_context:
+                source_document, _ = _scientific_exact_source(
+                    connection, store=store, mission_id=mission_id, reference=reference,
+                )
+                selected_context = reference if reference["kind"] == "context" else None
             selection = edge.get("selection")
             if reference["kind"] == "context" and selection is not None and selection["mode"] == "treatments":
                 if source_document.get("schema_version") != 3 or any(key not in source_document["treatments"] for key in selection["treatment_ids"]):
@@ -10801,6 +10838,7 @@ def _schema12_indexed_typed_origin_journal(
     project_id: str,
     object_id: TypedWorkspaceId,
     row: sqlite3.Row,
+    document: Mapping[str, Any],
     metadata: sqlite3.Row,
 ) -> tuple[_ValidatedTransitionJournalRow | None, int]:
     """Route one origin without replacing the caller's whole-row proof."""
@@ -10808,7 +10846,6 @@ def _schema12_indexed_typed_origin_journal(
     from .owner_content_access import _mission_id
 
     reference = RevisionRef(object_id, int(row["revision"]))
-    document = loads_strict_json_object(str(row["payload_json"]))
     mission_id = _mission_id(document, object_id.kind.value)
     if mission_id is None:
         mission_id = _legacy_branch_mission_hint(
@@ -10980,7 +11017,6 @@ def _typed_owner_mission_scope(
     return hint
 
 
-@operation_timing_stage("history_origin")
 def _require_historical_typed_revision_origin(
     connection: sqlite3.Connection,
     *,
@@ -10989,6 +11025,23 @@ def _require_historical_typed_revision_origin(
     row: sqlite3.Row,
     allow_legacy_fallback: bool = True,
 ) -> int:
+    _, origin = _read_historical_typed_revision(
+        connection, project_id=project_id, object_id=object_id, row=row,
+        allow_legacy_fallback=allow_legacy_fallback,
+    )
+    return origin
+
+
+@operation_timing_stage("history_origin")
+def _read_historical_typed_revision(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    object_id: TypedWorkspaceId,
+    row: sqlite3.Row,
+    mission_id: str | None = None,
+    allow_legacy_fallback: bool = True,
+) -> tuple[Mapping[str, Any], int]:
     """Authenticate one selected historical row at its exact journal origin.
 
     Root6-origin rows carry exact typed-row commitments and remain route-local.
@@ -11013,7 +11066,9 @@ def _require_historical_typed_revision_origin(
     ):
         allow_legacy_fallback = False
 
-    _validate_typed_revision_row(object_id, row)
+    document = _validate_typed_revision_row(object_id, row)
+    if mission_id is not None:
+        _require_exact_owner_mission(object_id.kind, document, mission_id)
     reference = RevisionRef(object_id, int(row["revision"]))
     retained = (
         connection.execute(
@@ -11035,7 +11090,7 @@ def _require_historical_typed_revision_origin(
             scope={"kind": object_id.kind.value, "object_id": object_id.value},
         )
         if marker is not None:
-            return _require_retained_head_binding(
+            return document, _require_retained_head_binding(
                 connection,
                 object_id,
                 row,
@@ -11049,7 +11104,7 @@ def _require_historical_typed_revision_origin(
             connection,
             project_id=project_id,
         )
-        return _require_retained_frontier_binding(
+        return document, _require_retained_frontier_binding(
             project_id,
             transition,
             object_id,
@@ -11184,12 +11239,12 @@ def _require_historical_typed_revision_origin(
             audit_origin = int(audit_journal.row["project_commit_no"])
             if audit_journal.changed_head_rows_by_reference is not None:
                 _require_typed_revision_binding(audit_journal, object_id, row)
-                return audit_origin
+                return document, audit_origin
             if not allow_legacy_fallback:
                 raise WorkspaceIntegrityError(
                     "native root6 historical typed revision has only legacy origin authority"
                 )
-            return require_migrated_source_origin(audit_origin)
+            return document, require_migrated_source_origin(audit_origin)
 
     origins = tuple(
         connection.execute(
@@ -11233,7 +11288,7 @@ def _require_historical_typed_revision_origin(
             and genesis.changed_head_rows_by_reference is not None
         ):
             _require_typed_revision_binding(genesis, object_id, row)
-            return 1
+            return document, 1
     if (
         journal is None
         and int(metadata["schema_version"]) in {12, 13}
@@ -11242,7 +11297,7 @@ def _require_historical_typed_revision_origin(
     ):
         journal, origin_commit = _schema12_indexed_typed_origin_journal(
             connection, project_id=project_id, object_id=object_id,
-            row=row, metadata=metadata,
+            row=row, document=document, metadata=metadata,
         )
     if journal is None:
         # Legacy schema/root transitions can introduce several typed heads in
@@ -11265,16 +11320,16 @@ def _require_historical_typed_revision_origin(
             journal = matching[0]
             origin_commit = int(journal.row["project_commit_no"])
         elif reference.revision == 1:
-            return require_migrated_source_origin(0)
+            return document, require_migrated_source_origin(0)
     if journal is not None and origin_commit is not None:
         if journal.changed_head_rows_by_reference is None:
             if not allow_legacy_fallback:
                 raise WorkspaceIntegrityError(
                     "native root6 historical typed revision has only legacy origin authority"
                 )
-            return require_migrated_source_origin(origin_commit)
+            return document, require_migrated_source_origin(origin_commit)
         _require_typed_revision_binding(journal, object_id, row)
-        return origin_commit
+        return document, origin_commit
     raise WorkspaceIntegrityError(
         "historical typed revision lacks one direct indexed origin"
     )
@@ -24747,6 +24802,27 @@ def _require_exact_ordinary_evidence_dependency(
     journal_index: "_ValidatedJournalIndex | None" = None,
     indexed_origin_commit: int | None = None,
 ) -> Mapping[str, Any]:
+    payload, _ = _exact_ordinary_evidence_with_origin(
+        connection, project_id=project_id, root_digest_version=root_digest_version,
+        evidence_id=evidence_id, revision=revision, payload_digest=payload_digest,
+        label=label, cas=cas, journal_index=journal_index, indexed_origin_commit=indexed_origin_commit,
+    )
+    return payload
+
+
+def _exact_ordinary_evidence_with_origin(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    root_digest_version: int,
+    evidence_id: str,
+    revision: int,
+    payload_digest: str | None,
+    label: str,
+    cas: EvidenceCAS | None = None,
+    journal_index: "_ValidatedJournalIndex | None" = None,
+    indexed_origin_commit: int | None = None,
+) -> tuple[Mapping[str, Any], int]:
     """Authenticate one selected Evidence revision and its exact usable bytes.
 
     The Evidence row and ordered role/source links are bound to their creating
@@ -24904,7 +24980,7 @@ def _require_exact_ordinary_evidence_dependency(
             for source in source_rows
         ],
         "interpreted_inputs": list(interpreted_inputs),
-    }
+    }, origin_commit
 
 
 def _current_dependency_auxiliary_row_digest(

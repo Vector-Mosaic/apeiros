@@ -43,6 +43,7 @@ import { exactOwnerRetrievalHandle, intermediateCaseKindRefusal, intermediateSec
 import { openingMissionHandle, planOpeningDelivery } from './opening-delivery.js'
 import { ParticipantSendRequestError, participantDigest, participantMessageId, type ParticipantCommunications, type ParticipantInputOpportunity } from './participant-communications.js'
 import { ParticipantAdmissionDeniedError } from './participant-control.js'
+import { ParticipantTimings, timedParticipantTool, timeParticipantStage } from './participant-timing.js'
 import { CalculationReadFieldError, calculationReadFieldError, type CalculationRecord } from './participant-calculations.js'
 import { readLostCalculationProof } from './participant-stopped-calculation.js'
 import { ParticipantA1Archive, a1ArchiveIntent, type A1ArchiveInputs, type A1ScientificSource } from './participant-a1-archive.js'
@@ -62,6 +63,7 @@ import {
 } from './participant-state.js'
 
 type RecordRead = { record_kind: string; record_id: string; revision: number; payload_digest: string; document: JsonObject }
+type ParticipantPreflightRefusal = { execution: ParticipantExecutionRecord; error: MissionBridgeError | CalculationReadFieldError; retained: boolean }
 
 /** One actual App Server and original native root per independent participant. */
 export interface ParticipantNativeExecution extends CodexManagedParticipantBoundary {
@@ -96,7 +98,7 @@ export interface ParticipantBoundaryFactory {
 
 /** Operational restrictions are independent of scientific authority and proof state. */
 export interface ParticipantOperationalControl {
-  admit<T>(admission: () => Promise<T>, order?: 'ordered' | 'scientific_material'): Promise<T>
+  admit<T>(admission: () => Promise<T>, order?: 'ordered' | 'scientific_material', timings?: ParticipantTimings): Promise<T>
   settle<T>(settlement: () => Promise<T>, order?: 'ordered' | 'scientific_material' | 'materialization'): Promise<T>
   blocked(): boolean
   isShuttingDown?(): boolean
@@ -110,8 +112,8 @@ export interface ParticipantOperationalControl {
 
 export interface ParticipantToolOwners {
   a1ArchiveHistory?: Pick<A1ArchiveInputs, 'items' | 'turnStatus'>
-  inspect(request: unknown, caller: ParticipantBinding): Promise<JsonObject>
-  communicate(request: unknown, caller: ParticipantBinding): Promise<JsonObject>
+  inspect(request: unknown, caller: ParticipantBinding, timings?: ParticipantTimings): Promise<JsonObject>
+  communicate(request: unknown, caller: ParticipantBinding, timings?: ParticipantTimings): Promise<JsonObject>
   inputOpportunity(opportunity: ParticipantInputOpportunity): Promise<void>
   queueStoppedScientificCall: ParticipantCommunications['queueStoppedScientificCall']
   hasPendingStoppedScientificCalls: ParticipantCommunications['hasPendingStoppedScientificCalls']
@@ -650,6 +652,9 @@ export class ParticipantMissionHost {
   private readonly a1Archive: ParticipantA1Archive
   private readonly nativeOutputs: ParticipantNativeOutputCustody
   private readonly helperToolSessions = new WeakMap<GoalEpochOperationContext, { root: string; helper: string }>()
+  // Core retains the same call for validation and dispatch. Abandoned calls
+  // require no timer cleanup and never leave a retained request in this map.
+  private readonly preflightTimings = new WeakMap<DynamicToolCall, ParticipantTimings>()
   private readonly helperRetirement: ParticipantHelperRetirement
   private readonly pendingDirections = new Map<string, ParticipantDirectionRecord>()
   private readonly activeDirections = new Set<string>()
@@ -2117,8 +2122,11 @@ export class ParticipantMissionHost {
     let request: ReturnType<typeof modelMissionCall>
     try { request = modelMissionCall(call.arguments) } catch { return null }
     if (request.operation !== 'record_candidate' && request.operation !== 'interpret_material') return null
+    const timings = this.observer ? new ParticipantTimings() : undefined
+    if (timings) this.preflightTimings.set(call, timings)
     try {
-      await this.bridge.validateSemanticRequest({ schema_version: this.missionProjection(role).semanticRequestSchemaVersion, ...request }, context.signal, true)
+      await timeParticipantStage(timings, 'preflight_validation', () => this.bridge.validateSemanticRequest({
+        schema_version: this.missionProjection(role).semanticRequestSchemaVersion, ...request }, context.signal, true))
     } catch (error) {
       if (held() || !(error instanceof MissionBridgeError) || error.commandDiagnostic?.action !== 'validate_semantic_request' ||
           error.exitCode !== 1 || error.terminationSignal !== null || error.processDiagnostic.responseError !== null ||
@@ -2204,8 +2212,19 @@ export class ParticipantMissionHost {
   }
 
   private async tool(executionId: string, call: DynamicToolCall, context: GoalEpochOperationContext,
-    preflight?: { execution: ParticipantExecutionRecord; error: MissionBridgeError | CalculationReadFieldError; retained: boolean }): Promise<DynamicToolCallResult> {
+    preflight?: ParticipantPreflightRefusal): Promise<DynamicToolCallResult> {
     const execution = preflight?.execution ?? this.authenticated(executionId, call, context)
+    if (!this.observer || !timedParticipantTool(call.tool)) return this.dispatchTool(execution, call, context, preflight)
+    const timings = this.preflightTimings.get(call) ?? new ParticipantTimings()
+    this.preflightTimings.delete(call)
+    try {
+      return await timeParticipantStage(timings, 'host_total', () => this.dispatchTool(execution, call, context, preflight, timings))
+    } finally { timings.publish(this.observer, executionId, call, context) }
+  }
+
+  private async dispatchTool(execution: ParticipantExecutionRecord, call: DynamicToolCall, context: GoalEpochOperationContext,
+    preflight?: ParticipantPreflightRefusal, timings?: ParticipantTimings): Promise<DynamicToolCallResult> {
+    const executionId = execution.executionId
     const binding = this.binding(execution)
     const helper = context.internalHelper === true
     const recipient = helper ? { ...binding, nativeThreadId: call.threadId } : binding
@@ -2284,6 +2303,7 @@ export class ParticipantMissionHost {
     }
     let responseRecorded = false
     let ownerDispatchStarted = false
+    let finishResearchRead: ((failed?: boolean) => void) | undefined
     try {
       if (execution.role === 'closeout') {
         const allowed = ['rh_mission_page', 'rh_mission_research_read_page', 'rh_mission_research_read'].includes(call.tool)
@@ -2296,7 +2316,9 @@ export class ParticipantMissionHost {
         const nativeSource = { threadId: call.threadId, turnId: call.turnId, callId: call.callId }
         const archiveIntent = a1ArchiveIntent(call.tool, argumentsObject, execution.formalGrant)
         const scientificSubmission = call.tool === 'rh_mission' && ['record_candidate', 'interpret_material', 'synthesize'].includes(String(argumentsObject.operation))
-        const original = await this.operations.begin(originalId, binding, originalRequest, (archiveIntent || scientificSubmission) ? nativeSource : undefined)
+        const original = await timeParticipantStage(timings, 'request_custody', () =>
+          this.operations.begin(originalId, binding, originalRequest, (archiveIntent || scientificSubmission) ? nativeSource : undefined))
+        if (timings && (original.state === 'completed' || original.state === 'pending')) timings.replayed = true
         if (archiveIntent && original.nativeSource) {
           try { await this.a1Archive.track({ ...original.nativeSource, principal: binding, operationId: originalId }) }
           catch { this.a1Archive.issue(originalId, 'private_archive_registration_failed') }
@@ -2309,7 +2331,7 @@ export class ParticipantMissionHost {
           if (preflight) preflight.retained = preflight.error instanceof CalculationReadFieldError
             ? original.success === false && original.response?.status === 'read_failed' && (original.response.error as JsonObject | undefined)?.code === preflight.error.code
             : retainedAdmissionDenial(original)
-          return { success: original.success ?? true, contentItems: [{ type: 'inputText', text: JSON.stringify(await this.pages.begin(object(original.response, 'original participant response'), recipient, originalId)) }] }
+          return await this.pages.project(object(original.response, 'original participant response'), original.success ?? true, recipient, originalId)
         }
         if (original.state === 'pending') {
           return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ status: 'outcome_unresolved', operation_id: originalId,
@@ -2324,9 +2346,14 @@ export class ParticipantMissionHost {
         return { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify(page) }] }
       }
       if (call.tool === 'rh_mission_research_read') {
-        output = await this.bridge.executeParticipantResearchRead(call.arguments, binding, context.signal, { cursor_mac_key: this.state.readQueryCursorKey() })
+        // Include projection and private paging until this caller's reply is ready.
+        finishResearchRead = timings?.start('research_read')
+        const stages = this.observer ? ownerTimingObserver(this.observer, binding, context, call.callId, call.tool) : undefined
+        output = await timeParticipantStage(timings, 'bridge_call', () =>
+          this.bridge.executeParticipantResearchRead(call.arguments, binding, context.signal,
+            { cursor_mac_key: this.state.readQueryCursorKey() }, undefined, stages))
       } else if (call.tool === 'rh_mission_inspect') {
-        output = await this.requireTools().inspect(call.arguments, binding)
+        output = await timeParticipantStage(timings, 'inspection', () => this.requireTools().inspect(call.arguments, binding, timings))
       } else if (call.tool === 'rh_mission_message') {
         if (messageRequest.operation === 'pack_files' || messageRequest.operation === 'unpack_files') {
           const control = this.requireControl()
@@ -2337,9 +2364,9 @@ export class ParticipantMissionHost {
           // Restoring files reads the immutable Capture and writes only inside this
           // worker's workspace. Other participants can keep filing during the copy.
           output = messageRequest.operation === 'unpack_files' && !control.blocked()
-            ? await transfer() : await control.admit(transfer, 'scientific_material')
+            ? await transfer() : await control.admit(transfer, 'scientific_material', timings)
         } else {
-          output = await this.requireTools().communicate(messageRequest, binding)
+          output = await timeParticipantStage(timings, 'communication', () => this.requireTools().communicate(messageRequest, binding, timings))
         }
       } else if (call.tool === 'rh_mission_calculation') {
         const invalidRead = calculationReadFieldError(argumentsObject)
@@ -2367,7 +2394,7 @@ export class ParticipantMissionHost {
           calculationReadReturned = true
         } finally { this.activeToolCalls.delete(originalId) }
       } else if (call.tool === PEER_DISCUSS_TOOL_NAME) {
-        output = await this.executePeerDiscuss(execution, binding, call, call.arguments, helper, context.signal)
+        output = await this.executePeerDiscuss(execution, binding, call, call.arguments, helper, context.signal, timings)
       } else if (call.tool === 'rh_mission_organization') {
         const request = object(call.arguments, 'organization request')
         const operation = text(request.operation, 'organization operation')
@@ -2382,7 +2409,7 @@ export class ParticipantMissionHost {
             : null
           output = await this.organizationUsage(input, binding, context.signal, helper ? null : this.retainedAdmissionGuide(execution), !helper && execution.role === 'role1', peerGuide)
         } else if (operation === PEER_DISCUSS_ORGANIZATION_OPERATION) {
-          output = await this.executePeerDiscuss(execution, binding, call, input, helper, context.signal)
+          output = await this.executePeerDiscuss(execution, binding, call, input, helper, context.signal, timings)
         } else if (operation === 'read' || operation === 'list') {
           output = await this.bridge.readOrganization({ ...input, mode: operation }, binding, context.signal)
         } else if (operation === commissionReviewOperation) {
@@ -2394,7 +2421,7 @@ export class ParticipantMissionHost {
             readOriginal: id => this.bridge.originalParticipantOperation(id, binding, context.signal),
             assign: async request => {
               this.activeDirections.add(request.operation_id)
-              try { return await this.changeOrganization(request, binding, context.signal) }
+              try { return await this.changeOrganization(request, binding, context.signal, timings) }
               finally { this.activeDirections.delete(request.operation_id) }
             } })
         } else if (operation === 'open_intermediate_admission_case' || operation === 'submit_intermediate_review') {
@@ -2483,7 +2510,7 @@ export class ParticipantMissionHost {
           } else {
             authorizedRunId = gate.authorizedRunId
             this.activeDirections.add(originalId)
-            try { output = await this.changeOrganization({ operation_id: originalId, operation, input }, binding, context.signal) }
+            try { output = await this.changeOrganization({ operation_id: originalId, operation, input }, binding, context.signal, timings) }
             finally { this.activeDirections.delete(originalId) }
           }
         }
@@ -2503,9 +2530,9 @@ export class ParticipantMissionHost {
           const action = () => {
             ownerDispatchStarted = true
             // The observation joins the native call. Only the original receipt ID identifies the scientific operation.
-            const timings = this.observer ? ownerTimingObserver(this.observer, binding, context, call.callId, call.tool) : undefined
-            return this.bridge.executeParticipantSemanticOperation(request, binding, context.signal,
-              { cursor_mac_key: this.state.readQueryCursorKey() }, timings, undefined, originalId)
+            const stages = this.observer ? ownerTimingObserver(this.observer, binding, context, call.callId, call.tool) : undefined
+            return timeParticipantStage(timings, 'bridge_call', () => this.bridge.executeParticipantSemanticOperation(request, binding,
+              context.signal, { cursor_mac_key: this.state.readQueryCursorKey() }, stages, undefined, originalId))
           }
           const material = (raw.operation === 'record_candidate' && !Object.hasOwn(raw.input, 'complete_target_claim'))
             || (raw.operation === 'interpret_material' && !['judgment', 'scientific_continuation', 'answers_closed_finding']
@@ -2516,10 +2543,10 @@ export class ParticipantMissionHost {
               output = gate.rejection
             } else {
               authorizedRunId = gate.authorizedRunId
-              output = await this.requireControl().admit(action, 'ordered')
+              output = await this.requireControl().admit(action, 'ordered', timings)
             }
           } else {
-            output = read ? await action() : await this.requireControl().admit(action, material ? 'scientific_material' : 'ordered')
+            output = read ? await action() : await this.requireControl().admit(action, material ? 'scientific_material' : 'ordered', timings)
             if (
               raw.operation === 'orient' &&
               !helper &&
@@ -2566,7 +2593,10 @@ export class ParticipantMissionHost {
       if (call.tool === 'rh_mission_calculation' && admittedRequestDigest !== null) output = { ...output,
         custody_reference: { reference: `participant-operation:${executionId}#${originalId}`, identity: `sha256:${admittedRequestDigest}` } }
       const success = output.error === null || output.error === undefined
-      if (!readOnly) { await this.operations.complete(originalId, binding, originalRequest, output, success); responseRecorded = true }
+      if (!readOnly) {
+        await timeParticipantStage(timings, 'response_custody', () => this.operations.complete(originalId, binding, originalRequest, output, success))
+        responseRecorded = true
+      }
       if (success && !helper && execution.role === 'role1' && this.toolOwners?.peerDiscuss) {
         const opName = String(argumentsObject.operation ?? '')
         const isRole1ConsequentialWrite =
@@ -2613,12 +2643,17 @@ export class ParticipantMissionHost {
       }
       if (a1ArchiveIntent(call.tool, argumentsObject, execution.formalGrant)) { void this.a1Archive.refresh(); this.wake() }
       if (call.tool === 'rh_mission') this.notifications?.observeSemanticResult(output)
-      const delivery = call.tool === 'rh_mission_research_read' || (call.tool === 'rh_mission' && argumentsObject.operation === 'retrieve')
-        ? researchPageImages(output) : { metadata: output, images: [] }
-      return { success, contentItems: [{ type: 'inputText',
-        text: JSON.stringify(await this.pages.begin(delivery.metadata, recipient, originalId)) }, ...delivery.images],
-        ...(success && launchDirective ? { nativeCalculationLaunch: launchDirective } : {}) }
+      const result = await timeParticipantStage<DynamicToolCallResult>(timings, 'response_delivery', async () => {
+        const delivery = call.tool === 'rh_mission_research_read' || (call.tool === 'rh_mission' && argumentsObject.operation === 'retrieve')
+          ? researchPageImages(output) : { metadata: output, images: [] }
+        const reply = await this.pages.project(delivery.metadata, success, recipient, originalId, delivery.images)
+        if (success && launchDirective) reply.nativeCalculationLaunch = launchDirective
+        return reply
+      })
+      finishResearchRead?.()
+      return result
     } catch (error) {
+      finishResearchRead?.(true)
       let response: JsonObject
       const grantRefusal = call.tool === 'rh_mission_formal_grant' && admittedRequestDigest !== null && ownerDispatchStarted && !responseRecorded
         ? participantFormalGrantRefusal(error) : null
@@ -2714,7 +2749,10 @@ export class ParticipantMissionHost {
         response.quota_evidence_notice = await queueQuotaEvidence()
       }
       if (admittedRequestDigest !== null && !responseRecorded) {
-        try { await this.operations.complete(originalId, binding, originalRequest, response, false); responseRecorded = true }
+        try {
+          await timeParticipantStage(timings, 'response_custody', () => this.operations.complete(originalId, binding, originalRequest, response, false))
+          responseRecorded = true
+        }
         catch { response.response_custody = 'unconfirmed' }
       }
       if (preflight && error === preflight.error) preflight.retained = responseRecorded
@@ -2813,10 +2851,16 @@ export class ParticipantMissionHost {
     return [...ids]
   }
 
-  private async changeOrganization(request: Parameters<ParticipantMissionOwnerBridge['executeOrganizationOperation']>[0], binding: ParticipantBinding, signal: AbortSignal): Promise<JsonObject> {
+  private async changeOrganization(request: Parameters<ParticipantMissionOwnerBridge['executeOrganizationOperation']>[0], binding: ParticipantBinding,
+    signal: AbortSignal, timings?: ParticipantTimings): Promise<JsonObject> {
+    return timeParticipantStage(timings, 'organization_change', () => this.commitOrganization(request, binding, signal, timings))
+  }
+
+  private async commitOrganization(request: Parameters<ParticipantMissionOwnerBridge['executeOrganizationOperation']>[0], binding: ParticipantBinding,
+    signal: AbortSignal, timings?: ParticipantTimings): Promise<JsonObject> {
     // This is a no-effect owner derivation with current authority and exact
     // revisions. Inspection permission alone never licenses a native hold.
-    const proposed = await this.bridge.readOrganization({ mode: 'prepare_operation', request }, binding, signal)
+    const proposed = await timeParticipantStage(timings, 'bridge_call', () => this.bridge.readOrganization({ mode: 'prepare_operation', request }, binding, signal))
     if (proposed.state === 'not_prepared') {
       const refusal = intermediateSecondJudgmentUnneeded(proposed.error, 'not_executed')
       if (!refusal || proposed.operation_id !== request.operation_id || proposed.operation !== request.operation
@@ -2853,8 +2897,8 @@ export class ParticipantMissionHost {
       await this.holdDirection(planned)
       const committed = await this.requireControl().admit(() => {
         this.directionsNotDispatchedHere.delete(request.operation_id)
-        return this.bridge.executeOrganizationOperation(request, binding, false, signal)
-      })
+        return timeParticipantStage(timings, 'bridge_call', () => this.bridge.executeOrganizationOperation(request, binding, false, signal))
+      }, 'ordered', timings)
       const original = await this.directions.committed(request.operation_id, committed)
       this.pendingDirections.set(request.operation_id, original)
       this.applyChanges(committed)
@@ -3738,6 +3782,7 @@ export class ParticipantMissionHost {
     rawArgs: unknown,
     helper: boolean,
     signal: AbortSignal,
+    timings?: ParticipantTimings,
   ): Promise<JsonObject> {
     if (helper) {
       return {
@@ -3749,7 +3794,8 @@ export class ParticipantMissionHost {
       }
     }
     if (execution.role === 'role1') {
-      const snapshot = requireMissionHostSnapshot(await this.bridge.hostSnapshot(), this.config)
+      const snapshot = requireMissionHostSnapshot(
+        await timeParticipantStage(timings, 'peer_snapshot', () => this.bridge.hostSnapshot()), this.config)
       const storeCut = this.updateRole1CollaborationFromSnapshot(snapshot)
       const peerOwner = this.toolOwners?.peerDiscuss
       if (!peerOwner) {
@@ -3768,6 +3814,7 @@ export class ParticipantMissionHost {
         storeCut,
         peerKind: 'role1_strategic',
         signal,
+        timings,
         onPauseRole1Required: async (reason, detail) => {
           if (peerOwner.requestPause) {
             await peerOwner.requestPause(reason, detail)
@@ -3782,7 +3829,8 @@ export class ParticipantMissionHost {
     }
 
     if (PEER_FORMAL_REVIEW_ROLES.has(execution.role)) {
-      const formalMeta = await this.resolveFormalReviewMetadata(execution, binding, signal)
+      const formalMeta = await timeParticipantStage(timings, 'peer_formal_metadata',
+        () => this.resolveFormalReviewMetadata(execution, binding, signal))
       if (!formalMeta || !isFormalReviewPeerEligible(formalMeta.role, formalMeta.targetIdentity)) {
         return {
           status: 'error',
@@ -3793,7 +3841,8 @@ export class ParticipantMissionHost {
           },
         }
       }
-      const snapshot = requireMissionHostSnapshot(await this.bridge.hostSnapshot(), this.config)
+      const snapshot = requireMissionHostSnapshot(
+        await timeParticipantStage(timings, 'peer_snapshot', () => this.bridge.hostSnapshot()), this.config)
       const baseCut = this.updateRole1CollaborationFromSnapshot(snapshot)
       const storeCut: JsonObject = {
         ...baseCut,
@@ -3824,6 +3873,7 @@ export class ParticipantMissionHost {
         peerKind: 'formal_review',
         formalReview: formalMeta,
         signal,
+        timings,
         onPauseRole1Required: async (reason, detail) => {
           if (peerOwner.requestPause) {
             try {

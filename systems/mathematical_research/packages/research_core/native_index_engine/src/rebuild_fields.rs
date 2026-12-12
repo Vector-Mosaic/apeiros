@@ -700,7 +700,9 @@ mod tests {
         }
     }
     fn folder() -> Folder {
-        Folder::from_config(serde_json::json!({"unicode_version":"reduction-fixture","mappings":[[223,"ss"],[88,""]]})).unwrap()
+        Folder::from_config(serde_json::json!({
+            "unicode_version":"reduction-fixture", "mappings":[[88,""], [223,"ss"]]
+        })).unwrap()
     }
     fn setup(raw: &[u8], sizes: &[usize]) -> (Memory, Cursor) {
         let binding = FieldBinding {

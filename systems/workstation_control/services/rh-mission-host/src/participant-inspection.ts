@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import path from 'node:path'
+import { timeParticipantStage, type ParticipantTimings } from './participant-timing.js'
 
 import { projectNativeObservation } from '../../../packages/codex-thread-core/dist/native-observation.js'
 import { scrubObservationText, scrubObservationValue } from '../../../packages/codex-remote-core/dist/observation-content.js'
@@ -215,10 +216,12 @@ export class ParticipantInspection {
     this.contents = new ParticipantRecordDirectory(directory, 'inspection-content')
   }
 
-  async execute(input: unknown, caller: ParticipantCaller): Promise<Record<string, unknown>> {
+  async execute(input: unknown, caller: ParticipantCaller, timings?: ParticipantTimings): Promise<Record<string, unknown>> {
     const request = object(input)
     const operation = text(request.operation)
     const destination = target(request.target)
+    const authorize = (selection: ParticipantInspectionSelection) =>
+      timeParticipantStage(timings, 'inspection_authorize', () => this.owners.authorize(caller, destination, selection))
     if (operation === 'organization') {
       fields(request, ['operation', 'target', 'after', 'limit'], ['operation', 'target'])
       let after: readonly [string, string] | undefined
@@ -227,7 +230,7 @@ export class ParticipantInspection {
         after = [text(request.after[0]), text(request.after[1])]
       }
       const limit = boundedInteger(request.limit, 50, 1, 200)
-      const authorized = await this.owners.authorize(caller, destination, { ...(after ? { after } : {}), limit })
+      const authorized = await authorize({ ...(after ? { after } : {}), limit })
       return { operation, target: destination, organization: authorized.organization,
         executions: authorized.executions.map((execution) => ({ ...this.source(execution),
           observation_available: observationSources(execution).length > 0, source_selection: execution.observation?.selection ?? null,
@@ -236,16 +239,16 @@ export class ParticipantInspection {
     }
     if (operation === 'history_content') {
       fields(request, ['operation', 'target', 'handle', 'offset_bytes', 'max_bytes'], ['operation', 'target', 'handle'])
-      const content = await this.contents.load(text(request.handle))
+      const content = await timeParticipantStage(timings, 'inspection_content', () => this.contents.load(text(request.handle)))
       if (!content) throw new Error('participant_history_content_unavailable')
-      const authorized = await this.owners.authorize(caller, destination, { executionId: content.source.executionId })
+      const authorized = await authorize({ executionId: content.source.executionId })
       return this.readRetained(request, authorized, content)
     }
     const executionId = text(request.execution_id)
-    const authorized = await this.owners.authorize(caller, destination, { executionId })
+    const authorized = await authorize({ executionId })
     const execution = authorized.executions.find((candidate) => candidate.executionId === executionId)
     if (!execution) throw new Error('participant_inspection_source_not_authorized')
-    if (operation === 'history') return this.history(request, execution)
+    if (operation === 'history') return this.history(request, execution, timings)
     if (operation === 'activity' || operation === 'snapshot' || operation === 'content') {
       const allowed = operation === 'activity' ? ['cursor', 'limit'] : operation === 'snapshot' ? ['limit']
         : ['content_id', 'revision', 'offset_bytes', 'max_bytes']
@@ -263,7 +266,7 @@ export class ParticipantInspection {
         alternative: 'Use supported native history for retained expressed conversation; absence here is not evidence that no work occurred.' }
       const readerRequest: Record<string, unknown> = { operation }
       for (const key of allowed) if (request[key] !== undefined) readerRequest[key] = request[key]
-      const result = await this.reader.read(observation, readerRequest)
+      const result = await timeParticipantStage(timings, 'inspection_observation', () => this.reader.read(observation, readerRequest))
       return { operation, source: this.source(execution), source_selection: observation.selection, observation: result,
         limitations: ['Diagnostic retention and declared gaps apply. A snapshot is not historical coverage.',
           'Current source authorization does not revive a predecessor private page handle.'] }
@@ -277,7 +280,8 @@ export class ParticipantInspection {
       responsibilityId: execution.responsibilityId, assignmentId: execution.assignmentId }
   }
 
-  private async history(request: Record<string, unknown>, execution: ParticipantInspectionExecution): Promise<Record<string, unknown>> {
+  private async history(request: Record<string, unknown>, execution: ParticipantInspectionExecution,
+    timings?: ParticipantTimings): Promise<Record<string, unknown>> {
     fields(request, ['operation', 'target', 'execution_id', 'cursor', 'limit', 'turn_id', 'direction'], ['operation', 'target', 'execution_id'])
     const limit = boundedInteger(request.limit, 30, 1, 100)
     const turnId = request.turn_id === undefined ? null : text(request.turn_id)
@@ -286,7 +290,8 @@ export class ParticipantInspection {
     const source = this.source(execution)
     const sourceId = participantDigest(source)
     const cursor = decodeCursor(request.cursor, sourceId, turnId, direction)
-    const result = await this.owners.listNativeItems(execution, { cursor, limit, ...(turnId ? { turnId } : {}), sortDirection: direction })
+    const result = await timeParticipantStage(timings, 'inspection_native', () =>
+      this.owners.listNativeItems(execution, { cursor, limit, ...(turnId ? { turnId } : {}), sortDirection: direction }))
     if (!Array.isArray(result.data) || (result.nextCursor !== null && typeof result.nextCursor !== 'string')) throw new Error('participant_history_page_invalid')
     const rows: Record<string, unknown>[] = []
     let excludedReasoningItems = 0
@@ -312,8 +317,10 @@ export class ParticipantInspection {
           const identity = { source, turn_id: native.turnId, item_id: item.id, content_key: content.content_key,
             field: content.field, sha256: sha(sanitized.text), complete: content.complete }
           const handle = participantDigest(identity)
-          if (!(await this.contents.load(handle))) await this.contents.save(handle, { schema_version: 1, handle, ...identity,
-            text: sanitized.text, redactions: sanitized.reasons, collected_at: collected })
+          await timeParticipantStage(timings, 'inspection_content', async () => {
+            if (!(await this.contents.load(handle))) await this.contents.save(handle, { schema_version: 1, handle, ...identity,
+              text: sanitized.text, redactions: sanitized.reasons, collected_at: collected })
+          })
           handles.push({ handle, field: content.field, sha256: identity.sha256, bytes: Buffer.byteLength(sanitized.text, 'utf8'),
             complete: content.complete, redacted: sanitized.redactionCount > 0 })
         }

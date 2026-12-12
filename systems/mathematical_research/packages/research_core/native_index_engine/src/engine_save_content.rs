@@ -9,7 +9,7 @@
 //! finalization until `done()`. SQL errors rejected before the callback still
 //! require caller rollback; they cannot be observed by this Rust driver.
 use super::*;
-use crate::bulk_prepare::{self, FoldCursor, PrepareJob};
+use crate::bulk_prepare::{self, FoldCursor, Gram, PrepareJob};
 use crate::{native_blocks as blocks, native_fields as fields, native_json};
 use std::sync::atomic::AtomicBool;
 
@@ -21,6 +21,10 @@ const SQL_BATCH: usize = 128;
 const MAX_STEP: usize = 4096;
 const PREP_MEMORY: usize = 8 * 1024 * 1024;
 const RAW_CHUNK: usize = 64 * 1024;
+// Additional residency for the single active field, separate from its current
+// bounded preparation chunk. Oversized fields use the same transaction's TEMP
+// table and retain the full accepted input domain.
+const RESIDENT_GRAMS: usize = PREP_MEMORY / std::mem::size_of::<Gram>();
 
 fn fail(reason: &str, detail: &str) -> String {
     // Callers pass only static, closed explanations; never source/header bytes.
@@ -132,7 +136,7 @@ fn gram_keys(db: Db, limit: usize) -> Result<Vec<Vec<u8>>> {
     Ok(result)
 }
 
-fn insert_grams(db: Db, grams: &[bulk_prepare::Gram]) -> Result<()> {
+fn insert_grams(db: Db, grams: &[Gram]) -> Result<()> {
     // One prepared statement per bounded batch, not per occurrence. SQLite's
     // unique key performs the disk-backed short-gram deduplication.
     for batch in grams.chunks(SQL_BATCH) {
@@ -152,6 +156,75 @@ fn insert_grams(db: Db, grams: &[bulk_prepare::Gram]) -> Result<()> {
         db.execute(&sql, &bindings)?;
     }
     Ok(())
+}
+
+/// Folded scalar ordering is the order of the canonical escaped UTF-8 keys.
+/// The unused slots in Gram are NUL. Width breaks ties for a genuine trailing
+/// NUL, placing a prefix before any extension. Membership uses position zero
+/// for short grams, while trigrams preserve every folded offset.
+fn order_grams(grams: &mut Vec<Gram>) {
+    for gram in &mut *grams {
+        if gram.width < 3 {
+            gram.start = 0;
+        }
+    }
+    grams.sort_unstable_by_key(|gram| (gram.scalars, gram.width, gram.start));
+    grams.dedup();
+}
+
+enum GramRun {
+    Input(Vec<Gram>),
+    Ordered(std::vec::IntoIter<Gram>),
+    Spilled,
+}
+
+impl GramRun {
+    fn append(
+        &mut self,
+        mut chunk: Vec<Gram>,
+        final_chunk: bool,
+        capacity: usize,
+        mut spill: impl FnMut(&[Gram]) -> Result<()>,
+    ) -> Result<()> {
+        if let Self::Ordered(_) = self {
+            return Err(fail("invalid_cursor", "gram input is already closed"));
+        }
+        if let Self::Input(pending) = self {
+            if chunk.len() <= capacity.saturating_sub(pending.len()) {
+                // No growth beyond the resident limit. Move a single prepared
+                // chunk directly when its reservation also fits that limit.
+                if pending.is_empty() && chunk.capacity() <= capacity {
+                    *pending = chunk;
+                } else {
+                    let needed = pending.len() + chunk.len();
+                    if needed > pending.capacity() {
+                        let target = needed
+                            .max(pending.capacity().saturating_mul(2))
+                            .min(capacity);
+                        pending
+                            .try_reserve_exact(target - pending.len())
+                            .map_err(|_| {
+                                fail("resource_budget", "cannot reserve active gram run")
+                            })?;
+                    }
+                    pending.append(&mut chunk);
+                }
+                if final_chunk {
+                    order_grams(pending);
+                    *self = Self::Ordered(std::mem::take(pending).into_iter());
+                }
+                return Ok(());
+            }
+            // Once a field spills, the SQL key owns cross-run deduplication.
+            // Sorting each bounded input run first avoids sending duplicate
+            // short memberships and improves locality in the scratch tree.
+            order_grams(pending);
+            spill(pending)?;
+            *self = Self::Spilled;
+        }
+        order_grams(&mut chunk);
+        spill(&chunk)
+    }
 }
 
 fn remove_grams(db: Db, keys: &[Vec<u8>]) -> Result<()> {
@@ -195,6 +268,7 @@ struct Field {
     cursor: FoldCursor,
     text: fields::TextBuilder,
     grams: fields::GramBuilder,
+    run: GramRun,
     manifest: Option<blocks::FieldManifest>,
     raw_capture: Option<blocks::JsonBuilder>,
     descriptor: Option<blocks::JsonValueRef>,
@@ -252,6 +326,7 @@ impl Source {
             cursor: FoldCursor::default(),
             text: fields::TextBuilder::default(),
             grams: fields::GramBuilder::default(),
+            run: GramRun::Input(Vec::new()),
             manifest: None,
             raw_capture: capture.then(blocks::JsonBuilder::default),
             descriptor: None,
@@ -307,7 +382,14 @@ impl Source {
         field
             .text
             .append(view, scalar, byte, &prepared.folded_utf8)?;
-        insert_grams(view.db, &prepared.grams)?;
+        view.count("save_gram_occurrences", prepared.grams.len() as u64);
+        field
+            .run
+            .append(prepared.grams, final_chunk, RESIDENT_GRAMS, |run| {
+                insert_grams(view.db, run)?;
+                view.count("save_gram_spill_candidates", run.len() as u64);
+                Ok(())
+            })?;
         if let Some(builder) = &mut field.raw_capture {
             if !chunk.is_empty() {
                 builder.append(view, offset, chunk)?;
@@ -335,17 +417,32 @@ impl Source {
             return Err(fail("invalid_cursor", "field requires its final chunk"));
         }
         if field.manifest.is_none() {
-            let keys = gram_keys(view.db, budget)?;
-            for key in &keys {
-                let (gram, position) = blocks::decode_gram(key)?;
-                field.grams.push(view, &gram, position)?;
-            }
-            remove_grams(view.db, &keys)?;
+            let processed = match &mut field.run {
+                GramRun::Input(_) => return Err(fail("invalid_cursor", "missing final gram run")),
+                GramRun::Ordered(rows) => {
+                    let count = rows.len().min(budget);
+                    for gram in rows.by_ref().take(count) {
+                        field.grams.push(view, &gram.text(), gram.start)?;
+                    }
+                    view.count("save_gram_resident_rows", count as u64);
+                    count
+                }
+                GramRun::Spilled => {
+                    let keys = gram_keys(view.db, budget)?;
+                    for key in &keys {
+                        let (gram, position) = blocks::decode_gram(key)?;
+                        field.grams.push(view, &gram, position)?;
+                    }
+                    remove_grams(view.db, &keys)?;
+                    view.count("save_gram_spill_rows", keys.len() as u64);
+                    keys.len()
+                }
+            };
             field.grams_completed = field
                 .grams_completed
-                .checked_add(keys.len() as u64)
+                .checked_add(processed as u64)
                 .ok_or_else(|| fail("resource_budget", "gram progress overflow"))?;
-            if keys.len() == budget {
+            if processed == budget {
                 let mut response = progress("field_finalize");
                 response["field_ready"] = json!(false);
                 response["grams_completed"] = json!(field.grams_completed);
@@ -635,6 +732,102 @@ impl Driver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gram_runs_match_encoded_unique_keys_at_every_utf8_split_and_spill_boundary() {
+        let folder = model::Folder::from_config(
+            json!({"unicode_version":"test","mappings":[[65,"a"],[88,""],[223,"ss"]]}),
+        )
+        .unwrap();
+        for source in ["", "XX", "A", "A\0\0A\0ßßaXA🦀é\0\0\0\0a\u{10ffff}"] {
+            // Independent whole-field reference for the original SQL primary
+            // key. A shorter gram always denotes presence at position zero.
+            let chars = folder.fold(source).chars().collect::<Vec<_>>();
+            let mut expected = std::collections::BTreeSet::new();
+            let mut occurrences = 0;
+            for width in 1..=3 {
+                for (start, text) in chars.windows(width).enumerate() {
+                    let position = if width < 3 { 0 } else { start as u64 };
+                    expected.insert(
+                        blocks::gram_key(&text.iter().collect::<String>(), position).unwrap(),
+                    );
+                    occurrences += 1usize;
+                }
+            }
+            let expected = expected.into_iter().collect::<Vec<_>>();
+            for split in 0..=source.len() {
+                let (left, right) = source.as_bytes().split_at(split);
+                let chunk = |cursor, bytes: &[u8], final_chunk| {
+                    bulk_prepare::prepare_chunk(
+                        &folder,
+                        &PrepareJob {
+                            unit: 0,
+                            source: 0,
+                            field: 0,
+                            segment: 0,
+                            request_digest: [0; 32],
+                            cursor,
+                            final_chunk,
+                            bytes: bytes.to_vec(),
+                        },
+                        &AtomicBool::new(false),
+                    )
+                    .unwrap()
+                };
+                let first = chunk(FoldCursor::default(), left, false);
+                let second = chunk(first.next, right, true);
+                let encode = |g: &Gram| blocks::gram_key(&g.text(), g.start).unwrap();
+                for capacity in [
+                    0,
+                    occurrences.saturating_sub(1),
+                    occurrences,
+                    RESIDENT_GRAMS,
+                ] {
+                    let mut scratch = std::collections::BTreeSet::new();
+                    let mut spill = |batch: &[Gram]| {
+                        let keys = batch.iter().map(encode).collect::<Vec<_>>();
+                        assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
+                        scratch.extend(keys);
+                        Ok(())
+                    };
+                    let mut run = GramRun::Input(Vec::new());
+                    run.append(first.grams.clone(), false, capacity, &mut spill)
+                        .unwrap();
+                    run.append(second.grams.clone(), true, capacity, &mut spill)
+                        .unwrap();
+                    let actual = match run {
+                        GramRun::Ordered(rows) => {
+                            assert!(scratch.is_empty() && occurrences <= capacity);
+                            rows.map(|gram| encode(&gram)).collect::<Vec<_>>()
+                        }
+                        GramRun::Spilled => {
+                            assert!(occurrences > capacity);
+                            scratch.into_iter().collect()
+                        }
+                        GramRun::Input(_) => panic!("final input was not ordered"),
+                    };
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn failure_flushing_pending_grams_reaches_the_caller() {
+        let mut run = GramRun::Input(Vec::new());
+        let gram = Gram {
+            scalars: ['a', 'b', 'c'],
+            width: 3,
+            start: 0,
+        };
+        run.append(vec![gram], false, 1, |_| panic!("premature spill"))
+            .unwrap();
+        let failure = run.append(vec![gram], false, 1, |batch| {
+            assert_eq!(batch, &[gram]);
+            Err("forced scratch failure".into())
+        });
+        assert_eq!(failure.unwrap_err(), "forced scratch failure");
+    }
+
     #[test]
     fn controls_are_closed_and_only_chunks_accept_bytes() {
         assert!(control(&json!({"action":"finish"}), b"").is_ok());

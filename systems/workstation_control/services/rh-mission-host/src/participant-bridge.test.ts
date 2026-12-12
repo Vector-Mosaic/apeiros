@@ -234,6 +234,35 @@ test('participant bridge preserves scientific requests and sends only the authen
   }
 })
 
+test('participant research timing is a private opt-in and observer faults do not replay or change reads', async () => {
+  const local = fixture()
+  const research = { mode: 'retrieve', selection: { mode: 'inventory' } }
+  const query = { cursor_mac_key: 'ab'.repeat(32) }
+  const scientific = { result: 'unchanged owner projection' }
+  const timings = { semantic_dispatch: { calls: 1, failed_calls: 0,
+    wall_inclusive_seconds: 1.5, cpu_inclusive_seconds: 0.25 } }
+  const observed: unknown[] = []
+  let calls = 0
+  const bridge = new PythonMissionBridge(local.config, async (_executable, args) => {
+    const input = readRequest(args)
+    calls++
+    assert.equal(input.action, 'execute_participant_research_read')
+    assert.equal(input.include_owner_stage_timings, true)
+    assert.equal(input.include_owner_failure_diagnostic, true)
+    assert.deepEqual(input.payload, { request: research, binding: WIRE_PARTICIPANT, participant_query_context: query })
+    writeResponse(args, { ...envelope(scientific), owner_stage_timings: calls === 2 ? { unexpected: 'ignored' } : timings })
+    return SUCCESS
+  })
+  try {
+    for (let i = 0; i < 3; i++) {
+      assert.deepEqual(await bridge.executeParticipantResearchRead(research, PARTICIPANT, undefined, query, undefined,
+        value => { observed.push(value); if (i === 2) throw new Error('diagnostic unavailable') }), scientific)
+    }
+    assert.equal(calls, 3)
+    assert.deepEqual(observed, [timings, timings])
+  } finally { await bridge.close(); fs.rmSync(local.root, { recursive: true, force: true }) }
+})
+
 test('organization participant and private Host routes remain explicit and cannot combine identities', async () => {
   const local = fixture()
   const calls: JsonObject[] = []

@@ -308,6 +308,24 @@ absence from that cut. The Store’s existing transaction publishes the new nati
 descriptor with the source, receipt and scientific revision. Independently
 submitted sources retain their individual commits.
 
+During an ordinary save the writer orders the active field’s character
+grams by their canonical keys. One- and two-character memberships have
+position zero. Trigrams retain every distinct folded position. The field
+can keep up to 8 MiB of gram slots in addition to the bounded preparation
+chunk. Larger fields spill sorted runs to the transaction’s TEMP table,
+where the unique key removes duplicates across runs. Both routes produce
+the same ordered stream, including prefixes that end in an actual NUL.
+The rule bounds work in memory and imposes no length limit on the field.
+
+To recover membership facts the writer authenticates each visited position
+leaf against its full tree reference. It emits one membership per gram and
+can resume past that gram’s entire run of positions, including a run split
+across leaves. The ordered merge of the old and new fact cursors records
+presence in each input as it selects the next key. Current uses those bits
+to plan membership changes. Events uses them to derive the desired value
+while its ordered editor still verifies the actual indexed preimage.
+This changes neither the saved posting format nor the transaction boundary.
+
 For an existing v4 Mission, an optional census can establish that an owner
 has no postings in either frozen ordinary map. The native census walks the
 original current and revision-event roots in bounded ordinal ranges. It
@@ -556,6 +574,14 @@ and discards the proofs before returning to the writer on success or error.
 The next verification starts fresh, including after any write or rollback.
 Connections with separate filesystem admissions or an existing caller
 authorizer retain their original verification path.
+
+The same guard covers the source and exposure checks before a scientific
+publication. The exact revision read returns its validated document and
+authenticated origin together. Consecutive selections of that same Context
+can share the document while each selection is checked separately. A change
+of identity, revision or digest requires a fresh read. Verification ends
+before the first publication effect. Any response reconciliation reads the
+committed state afresh.
 
 Within the native Store's owned immutable direct-read snapshot, successful
 schema10/12 transition, root6-start and exact writer-row proofs can be reused.

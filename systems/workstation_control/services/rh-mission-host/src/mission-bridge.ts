@@ -40,6 +40,8 @@ export type JsonObject = Record<string, unknown>
 const OWNER_TIMING_STAGES = new Set([
   'bridge_dispatch', 'owner_open', 'host_binding', 'capture_cas',
   'semantic_dispatch', 'transaction', 'current_boundary',
+  'research_snapshot', 'read_authority', 'read_selection', 'read_records',
+  'read_discovery', 'read_history', 'read_navigation', 'read_search',
   'scientific_validation', 'interpreted_evidence_validation', 'exact_source',
   'context_prepare', 'index_prepare', 'capture_projection', 'index_update',
   'index_event_preimages', 'index_page_pack', 'index_page_persist', 'index_lifetime_edges',
@@ -461,6 +463,7 @@ export interface ParticipantMissionOwnerBridge extends MissionOwnerBridge {
   executeParticipantResearchRead(
     request: unknown, binding: ParticipantBinding, signal: AbortSignal | undefined,
     participantQueryContext: Readonly<{ cursor_mac_key: string }>, failureObserver?: OwnerFailureDiagnosticObserver,
+    timingObserver?: OwnerOperationTimingObserver,
   ): Promise<JsonObject>
   shareParticipantFiles(request: JsonObject, binding: ParticipantBinding, workspaceRoot: string,
     operationId: string, signal?: AbortSignal): Promise<JsonObject>
@@ -2270,10 +2273,11 @@ export class PythonMissionBridge implements ParticipantMissionOwnerBridge {
   executeParticipantResearchRead(
     request: unknown, binding: ParticipantBinding, signal: AbortSignal | undefined,
     participantQueryContext: Readonly<{ cursor_mac_key: string }>, failureObserver?: OwnerFailureDiagnosticObserver,
+    timingObserver?: OwnerOperationTimingObserver,
   ): Promise<JsonObject> {
     return this.invoke('execute_participant_research_read', {
       request, binding: participantWireBinding(binding), participant_query_context: participantQueryPayload(participantQueryContext),
-    }, signal, undefined, undefined, failureObserver)
+    }, signal, undefined, timingObserver, failureObserver)
   }
 
   captureParticipantMaterialObservation(

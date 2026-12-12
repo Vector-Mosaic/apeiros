@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { role1ResponsibilityId, validateParticipantRecoveryReference, type ParticipantRecoveryReference } from './participant-state.js'
 import type { JsonObject, OrganizationReadRequest } from './mission-bridge.js'
 import type { Role1ProofNotice } from './participant-proof-attention.js'
+import { timeParticipantStage, type ParticipantTimings } from './participant-timing.js'
 
 export interface ParticipantCaller {
   participantId: string
@@ -566,13 +567,15 @@ export class ParticipantCommunications {
     private readonly now: () => string = () => new Date().toISOString(),
   ) { this.records = new ParticipantRecordDirectory(directory, 'communication') }
 
-  private async ensureInitialized(): Promise<void> {
+  private async ensureInitialized(timings?: ParticipantTimings): Promise<void> {
     if (this.initialized) return
-    await this.serial(async () => undefined)
+    await this.serial(async () => undefined, timings)
   }
 
-  private serial<T>(work: () => Promise<T>): Promise<T> {
+  private serial<T>(work: () => Promise<T>, timings?: ParticipantTimings): Promise<T> {
+    const dequeued = timings?.start('communication_queue')
     const next = this.queue.then(async () => {
+      dequeued?.()
       if (!this.initialized) {
         // Reconstruct once from the owner records after restart. Ordinary input
         // opportunities and target listings never rescan every historical correspondence file.
@@ -644,8 +647,8 @@ export class ParticipantCommunications {
     return !('owner' in message.author) || message.author.owner !== PROOF_OWNER || this.currentProofMessages.has(message.message_id)
   }
 
-  private async save(message: ParticipantCommunication): Promise<void> {
-    await this.records.save(message.message_id, message)
+  private async save(message: ParticipantCommunication, timings?: ParticipantTimings): Promise<void> {
+    await timeParticipantStage(timings, 'communication_store', () => this.records.save(message.message_id, message))
     this.remember(message)
   }
 
@@ -656,8 +659,12 @@ export class ParticipantCommunications {
     return value
   }
 
-  async execute(input: unknown, caller: ParticipantCaller): Promise<Record<string, unknown>> {
+  async execute(input: unknown, caller: ParticipantCaller, timings?: ParticipantTimings): Promise<Record<string, unknown>> {
     caller = { participantId: text(caller.participantId), executionId: text(caller.executionId), nativeThreadId: text(caller.nativeThreadId) }
+    const authorize = (destination: ParticipantTarget, effect: 'communicate' | 'inspect' | 'attention', captureScope?: boolean) =>
+      timeParticipantStage(timings, 'communication_authorize', () => this.owners.authorize(caller, destination, effect, captureScope))
+    const deliver = (message: ParticipantCommunication) => timeParticipantStage(timings, 'communication_delivery', () =>
+      this.deliver(message, undefined, undefined, timings))
     const request = record(input)
     const operation = text(request.operation)
     if (operation === 'send') {
@@ -665,14 +672,14 @@ export class ParticipantCommunications {
       return this.serial(async () => {
         const captureScope = destination.kind === 'responsibility'
           && destination.id === this.owners.formalOutcomes?.role1ResponsibilityId
-        const authority = await this.owners.authorize(caller, destination, 'communicate', captureScope)
+        const authority = await authorize(destination, 'communicate', captureScope)
         const id = participantMessageId(caller, operationId)
         const immutable = { author: caller, target: destination, body, attention, references: references ?? [] }
-        const existing = await this.records.load(id)
+        const existing = await timeParticipantStage(timings, 'communication_store', () => this.records.load(id))
         if (existing) {
           assertMessage(existing, id)
           if (existing.body_digest !== participantDigest(immutable)) throw new Error('participant_communication_operation_conflict')
-          await this.recordRetiredRecipient(existing, authority?.personal_recipient)
+          await this.recordRetiredRecipient(existing, authority?.personal_recipient, timings)
           return { operation, ...personalDeliveryReceipt(existing, authority?.personal_recipient), communication: participantMessage(existing), replay: true }
         }
         const message: ParticipantCommunication = { schema_version: 1, message_id: id, operation_id: operationId,
@@ -684,39 +691,39 @@ export class ParticipantCommunications {
         if (destination.kind === 'participant' && isObject(authority?.personal_recipient) && authority.personal_recipient.reason === 'recipient_retired') {
           message.personal_recipient_retired = true
         }
-        await this.save(message)
-        await this.deliver(message)
+        await this.save(message, timings)
+        await deliver(message)
         // A transfer can commit between authorization and native resolution.
         let disposition = authority?.personal_recipient
         if (destination.kind === 'participant' && !message.personal_recipient_retired &&
             !message.deliveries.some(attempt => participantEffectiveInputOutcome(attempt).state !== 'unavailable')) {
-          disposition = (await this.owners.authorize(caller, destination, 'communicate'))?.personal_recipient
-          await this.recordRetiredRecipient(message, disposition)
+          disposition = (await authorize(destination, 'communicate'))?.personal_recipient
+          await this.recordRetiredRecipient(message, disposition, timings)
         }
         return { operation, ...personalDeliveryReceipt(message, disposition), communication: participantMessage(message), replay: false }
-      })
+      }, timings)
     }
     if (operation === 'read') {
       exactKeys(request, ['operation', 'message_id', 'receipt_only'], ['operation', 'message_id'])
-      const message = await this.load(text(request.message_id))
+      const message = await timeParticipantStage(timings, 'communication_store', () => this.load(text(request.message_id)))
       if (message.held_author) throw new Error('participant_communication_unavailable')
       if (request.receipt_only !== undefined && typeof request.receipt_only !== 'boolean') throw new Error('participant_request_invalid')
       if (request.receipt_only === true) {
         if (message.target.kind !== 'participant' || !isDeepStrictEqual(caller, message.author)) throw new Error('participant_communication_unavailable')
-        const authority = await this.owners.authorize(caller, message.target, 'communicate')
+        const authority = await authorize(message.target, 'communicate')
         return { operation, ...personalDeliveryReceipt(message, authority?.personal_recipient) }
       }
-      const authority = await this.owners.authorize(caller, message.target, 'inspect')
+      const authority = await authorize(message.target, 'inspect')
       return { operation, ...personalDeliveryReceipt(message, authority?.personal_recipient), communication: participantMessage(message, authority?.personal_recipient) }
     }
     if (operation === 'list') {
       exactKeys(request, ['operation', 'target', 'after', 'limit'], ['operation', 'target'])
       const destination = target(request.target)
-      const authority = await this.owners.authorize(caller, destination, 'inspect')
+      const authority = await authorize(destination, 'inspect')
       const limit = request.limit ?? 50
       if (!Number.isSafeInteger(limit) || Number(limit) < 1 || Number(limit) > 200) throw new Error('participant_page_limit_invalid')
       const after = request.after === undefined || request.after === null ? null : text(request.after)
-      await this.ensureInitialized()
+      await this.ensureInitialized(timings)
       const indexed = this.messagesByTarget.get(`${destination.kind}:${destination.id}`)
       const candidateIds = indexed
         ? [...indexed].filter(id => after === null || id > after).sort()
@@ -727,7 +734,8 @@ export class ParticipantCommunications {
       let hasMore = false
       const batchSize = pageLimit + 1
       for (let offset = 0; offset < candidateIds.length && !hasMore; offset += batchSize) {
-        const loaded = await this.records.loadMany(candidateIds.slice(offset, offset + batchSize))
+        const loaded = await timeParticipantStage(timings, 'communication_store', () =>
+          this.records.loadMany(candidateIds.slice(offset, offset + batchSize)))
         for (const { id, value: message } of loaded) {
           if (!message) throw new Error('participant_communication_unavailable')
           assertMessage(message, id)
@@ -743,24 +751,24 @@ export class ParticipantCommunications {
       exactKeys(request, ['operation', 'message_id', 'text', 'carry_forward'], ['operation', 'message_id', 'text', 'carry_forward'])
       if (typeof request.carry_forward !== 'boolean') throw new Error('participant_request_invalid')
       return this.serial(async () => {
-        const message = await this.load(text(request.message_id))
+        const message = await timeParticipantStage(timings, 'communication_store', () => this.load(text(request.message_id)))
         if (message.held_author) throw new Error('participant_communication_unavailable')
-        await this.owners.authorize(caller, message.target, 'attention')
+        await authorize(message.target, 'attention')
         message.attention_notes.push({ author: { ...caller }, text: text(request.text), carry_forward: request.carry_forward as boolean, recorded_at: this.now() })
-        await this.save(message)
-        if (request.carry_forward) await this.deliver(message)
+        await this.save(message, timings)
+        if (request.carry_forward) await deliver(message)
         return { operation, communication: participantMessage(message), meaning: 'Attributed handling only; no scientific record, assignment or execution changed.' }
-      })
+      }, timings)
     }
     throw new Error('participant_communication_operation_invalid')
   }
 
-  private async recordRetiredRecipient(message: ParticipantCommunication, disposition: unknown): Promise<void> {
+  private async recordRetiredRecipient(message: ParticipantCommunication, disposition: unknown, timings?: ParticipantTimings): Promise<void> {
     if (message.target.kind !== 'participant' || message.personal_recipient_retired || !isObject(disposition)
       || disposition.reason !== 'recipient_retired') return
     message.personal_recipient_retired = true
     delete message.awaiting_current_recipient
-    await this.save(message)
+    await this.save(message, timings)
   }
 
   /** Only actual owner events chosen by the Host call this, not every tool completion. */
@@ -934,18 +942,19 @@ export class ParticipantCommunications {
   }
 
   private async deliver(message: ParticipantCommunication, opportunityExecutionId?: string,
-    authorOpportunity?: { author: ParticipantCaller; activeHelperTurn?: ParticipantActiveHelperTurn }): Promise<void> {
+    authorOpportunity?: { author: ParticipantCaller; activeHelperTurn?: ParticipantActiveHelperTurn }, timings?: ParticipantTimings): Promise<void> {
     if (!this.proofMessageCurrent(message) || message.personal_recipient_retired) return
     const activeOriginal = !authorOpportunity && naturalRootNotice(message)
     if (!activeOriginal && !isDeepStrictEqual(message.held_author, authorOpportunity?.author)) return
-    const recipient = authorOpportunity ? { ...authorOpportunity.author, acceptsInput: true } : await this.owners.resolve(message.target)
+    const recipient = authorOpportunity ? { ...authorOpportunity.author, acceptsInput: true } :
+      await timeParticipantStage(timings, 'delivery_resolve', () => this.owners.resolve(message.target))
     if (activeOriginal && (!recipient || recipient.participantId !== message.held_author!.participantId
       || recipient.executionId !== message.held_author!.executionId || recipient.nativeThreadId !== message.held_author!.nativeThreadId)) return
     if (opportunityExecutionId !== undefined && recipient?.executionId !== opportunityExecutionId) return
     if (!authorOpportunity && message.attention_notes.at(-1)?.carry_forward === false) return
     const prior = recipient ? message.deliveries.filter((item) => item.target.executionId === recipient.executionId).at(-1) : undefined
     if (prior && participantEffectiveInputOutcome(prior).state === 'accepted') {
-      if (message.awaiting_current_recipient) { delete message.awaiting_current_recipient; await this.save(message) }
+      if (message.awaiting_current_recipient) { delete message.awaiting_current_recipient; await this.save(message, timings) }
       return
     }
     // Ordinary correspondence remains inspectable, but is not a perpetual succession
@@ -953,7 +962,7 @@ export class ParticipantCommunications {
     // stay eligible until their handling changes; no mandatory acknowledgement.
     if (!prior && message.attention === 'normal' && message.attention_notes.at(-1)?.carry_forward !== true) {
       if (message.deliveries.some(item => participantEffectiveInputOutcome(item).state === 'accepted')) {
-        if (message.awaiting_current_recipient) { delete message.awaiting_current_recipient; await this.save(message) }
+        if (message.awaiting_current_recipient) { delete message.awaiting_current_recipient; await this.save(message, timings) }
         return
       }
       // A different holder cannot settle whether the original operator request already reached Role1.
@@ -961,20 +970,20 @@ export class ParticipantCommunications {
         && message.deliveries.some(item => participantEffectiveInputOutcome(item).state === 'uncertain')) return
     }
     if (!recipient || !recipient.acceptsInput) {
-      if (!message.awaiting_current_recipient) { message.awaiting_current_recipient = true; await this.save(message) }
+      if (!message.awaiting_current_recipient) { message.awaiting_current_recipient = true; await this.save(message, timings) }
       return
     }
     if (prior && participantEffectiveInputOutcome(prior).state === 'uncertain') {
       if (opportunityExecutionId !== undefined) return
-      const outcome = await this.owners.reconcile(prior.target, prior.delivery_id,
-        prior.native_prepared === undefined ? undefined : { text: prior.presentation!, locator: prior.native_prepared }, prior.active_helper_turn)
+      const outcome = await timeParticipantStage(timings, 'delivery_reconcile', () => this.owners.reconcile(prior.target, prior.delivery_id,
+        prior.native_prepared === undefined ? undefined : { text: prior.presentation!, locator: prior.native_prepared }, prior.active_helper_turn))
       // Persist a known rejection before any future presentation. An author
       // might have just this one delivery opportunity. Missing evidence
       // never establishes non-submission.
       if (outcome.state !== 'uncertain') {
         prior.outcome = outcome
         if (outcome.state === 'accepted') delete message.awaiting_current_recipient
-        await this.save(message)
+        await this.save(message, timings)
       }
       if (!authorOpportunity || outcome.state !== 'unavailable') return
     }
@@ -995,20 +1004,24 @@ export class ParticipantCommunications {
       outcome: { state: 'uncertain' as const, reason: 'presentation_outcome_not_yet_reconciled' } as ParticipantInputOutcome }
     // Intent is durable before the native mutation. A crash after submission must not duplicate input.
     message.deliveries.push(attempt)
-    await this.save(message)
+    await this.save(message, timings)
     const admission = authorOpportunity?.activeHelperTurn ? { activeHelperTurn: authorOpportunity.activeHelperTurn }
       : authorOpportunity ? { requireHeld: true as const } : {}
-    try { attempt.outcome = await this.owners.present(recipient, { deliveryId, text: presentation, ...admission }, async locator => {
-      record(locator)
-      if (attempt.native_prepared !== undefined && participantCanonical(attempt.native_prepared) !== participantCanonical(locator)) {
-        throw new Error('participant_communication_prepared_input_changed')
-      }
-      attempt.native_prepared = structuredClone(locator)
-      await this.save(message)
-    }) }
+    try {
+      attempt.outcome = await timeParticipantStage(timings, 'delivery_present', () =>
+        this.owners.present(recipient, { deliveryId, text: presentation, ...admission }, locator =>
+          timeParticipantStage(timings, 'delivery_prepare', async () => {
+            record(locator)
+            if (attempt.native_prepared !== undefined && participantCanonical(attempt.native_prepared) !== participantCanonical(locator)) {
+              throw new Error('participant_communication_prepared_input_changed')
+            }
+            attempt.native_prepared = structuredClone(locator)
+            await this.save(message, timings)
+          })))
+    }
     catch { attempt.outcome = { state: 'uncertain', reason: 'presentation_reply_unavailable' } }
     if (attempt.outcome.state === 'accepted') delete message.awaiting_current_recipient
-    await this.save(message)
+    await this.save(message, timings)
   }
 
   /** Settles only previously attempted original input, including an old holder's

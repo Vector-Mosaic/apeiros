@@ -14,6 +14,7 @@ import {
 import type { DynamicToolCallResult, DynamicToolSpec } from '../../../packages/codex-thread-core/dist/index.js'
 import type { Role1CollaborationPolicy } from './config.js'
 import type { JsonObject, ParticipantBinding } from './mission-bridge.js'
+import { timeParticipantStage, type ParticipantTimings } from './participant-timing.js'
 
 export const PEER_DISCUSS_TOOL_NAME = 'rh_mission_peer_discuss'
 export const PEER_DISCUSS_ORGANIZATION_OPERATION = 'peer_discuss'
@@ -389,6 +390,7 @@ export interface Role1PeerBackend {
 
 export interface Role1PeerExecutionContext {
   readonly caller: ParticipantBinding
+  readonly timings?: ParticipantTimings
   readonly turnId: string
   readonly holderGeneration: string
   readonly policy: Role1CollaborationPolicy
@@ -1416,8 +1418,15 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
     }
   }
 
-  private persist(): void {
-    atomicWriteJsonSync(this.statePath, this.state)
+  private persist(timings?: ParticipantTimings): void {
+    const finish = timings?.start('peer_persist')
+    try {
+      atomicWriteJsonSync(this.statePath, this.state)
+    } catch (error) {
+      finish?.(true)
+      throw error
+    }
+    finish?.()
   }
 
   /** Serialize operations per independent scope so Role1 and concurrent formal reviews never block each other. */
@@ -1819,16 +1828,21 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
     return { status: 'started', splitId, cutFingerprint: req.cutFingerprint }
   }
 
-  private async awaitAnyInFlightSplits(signal?: AbortSignal): Promise<void> {
+  private async awaitAnyInFlightSplits(signal?: AbortSignal, timings?: ParticipantTimings): Promise<void> {
     if (this.inFlightSplits.size === 0) return
     const pending = [...this.inFlightSplits.values()].map((entry) => entry.promise)
-    await waitForPromiseOrAbort(Promise.allSettled(pending).then(() => undefined), signal)
+    await timeParticipantStage(timings, 'peer_split_wait',
+      () => waitForPromiseOrAbort(Promise.allSettled(pending).then(() => undefined), signal))
   }
 
   execute(rawArgs: unknown, context: Role1PeerExecutionContext): Promise<JsonObject> {
     const scopeKey =
       (context.peerKind ?? 'role1_strategic') === 'formal_review' ? context.holderGeneration : ROLE1_SLOT_KEY
-    return this.serializedForScope(scopeKey, () => this.executeUnlocked(rawArgs, context))
+    const dequeue = context.timings?.start('peer_scope_queue')
+    return this.serializedForScope(scopeKey, () => {
+      dequeue?.()
+      return this.executeUnlocked(rawArgs, context)
+    })
   }
 
   private async executeUnlocked(
@@ -1971,13 +1985,15 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
     }
 
     const policy = context.policy
+    // These inclusive spans expose the same phase for both native and retained
+    // organization calls. Child spans count only the work this caller awaited.
     if (operation === 'begin') {
-      return this.handleBegin(rawArgs, context, policy)
+      return timeParticipantStage(context.timings, 'peer_begin', () => this.handleBegin(rawArgs, context, policy))
     }
     if (operation === 'exchange') {
-      return this.handleExchange(rawArgs, context, policy)
+      return timeParticipantStage(context.timings, 'peer_exchange', () => this.handleExchange(rawArgs, context, policy))
     }
-    return this.handleClose(rawArgs, context)
+    return timeParticipantStage(context.timings, 'peer_close', () => this.handleClose(rawArgs, context))
   }
 
   private async handlePeerUnavailable(
@@ -2009,7 +2025,7 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
       reason,
       updatedAt: now,
     }
-    this.persist()
+    this.persist(context.timings)
 
     if (peerKind === 'formal_review') {
       const detail: JsonObject = {
@@ -2031,9 +2047,11 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
       }
       try {
         if (context.onPauseRole1Required) {
-          await context.onPauseRole1Required('formal_review_peer_unavailable', detail)
+          await timeParticipantStage(context.timings, 'peer_pause',
+            () => context.onPauseRole1Required!('formal_review_peer_unavailable', detail))
         } else if (this.requestPause) {
-          await this.requestPause('formal_review_peer_unavailable', detail)
+          await timeParticipantStage(context.timings, 'peer_pause',
+            () => this.requestPause!('formal_review_peer_unavailable', detail))
         }
       } catch (pauseError) {
         // Fail closed without crashing the Host if the pause notification callback rejects.
@@ -2068,9 +2086,11 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
         reason,
       }
       if (context.onPauseRole1Required) {
-        await context.onPauseRole1Required('role1_peer_unavailable', detail)
+        await timeParticipantStage(context.timings, 'peer_pause',
+          () => context.onPauseRole1Required!('role1_peer_unavailable', detail))
       } else if (this.requestPause) {
-        await this.requestPause('role1_peer_unavailable', detail)
+        await timeParticipantStage(context.timings, 'peer_pause',
+          () => this.requestPause!('role1_peer_unavailable', detail))
       }
       return {
         status: 'peer_unavailable',
@@ -2134,7 +2154,8 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
       storeRefs = parsed
     }
 
-    if (!this.backend) {
+    const backend = this.backend
+    if (!backend) {
       return this.handlePeerUnavailable(context, policy, new Error('No peer backend is configured on this Host'))
     }
 
@@ -2152,7 +2173,7 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
       try {
         // CRITICAL ISOLATION INVARIANT: Formal reviews ALWAYS start a fresh ephemeral session
         // (`existingSessionId: null`) keyed to `formal-review:<executionId>` and NEVER read/write Role1's `holders`!
-        session = await this.backend.ensureSession(
+        session = await timeParticipantStage(context.timings, 'peer_session', () => backend.ensureSession(
           {
             missionId: this.missionId,
             holderGeneration: context.holderGeneration,
@@ -2163,10 +2184,11 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
             formalReviewRole: formalReview.role,
           },
           context.signal,
-        )
+        ))
         // CRITICAL INDEPENDENT-FIRST INVARIANT: Adjudicator's `draft` is NEVER passed in the begin prompt!
         const blindPrompt = buildFormalReviewBeginPrompt(formalReview, question, context.storeCut, storeRefs)
-        promptResult = await this.backend.prompt(session.sessionId, blindPrompt, context.signal)
+        promptResult = await timeParticipantStage(context.timings, 'peer_prompt',
+          () => backend.prompt(session.sessionId, blindPrompt, context.signal))
       } catch (error) {
         return this.handlePeerUnavailable(context, policy, error)
       }
@@ -2224,7 +2246,7 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
         runId,
         updatedAt: now,
       }
-      this.persist()
+      this.persist(context.timings)
 
       return {
         status: 'ok',
@@ -2248,7 +2270,8 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
       const inFlight = this.inFlightSplits.get(candidateSplit.splitId)
       if (inFlight) {
         try {
-          await waitForPromiseOrAbort(inFlight.promise, context.signal)
+          await timeParticipantStage(context.timings, 'peer_split_wait',
+            () => waitForPromiseOrAbort(inFlight.promise, context.signal))
         } catch (error) {
           return this.handlePeerUnavailable(context, policy, error)
         }
@@ -2329,7 +2352,7 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
         runId,
         updatedAt: now,
       }
-      this.persist()
+      this.persist(context.timings)
 
       return {
         status: 'ok',
@@ -2350,7 +2373,7 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
 
     // Wait for any unrelated in-flight background split before using Role1's ACP slot.
     try {
-      await this.awaitAnyInFlightSplits(context.signal)
+      await this.awaitAnyInFlightSplits(context.signal, context.timings)
     } catch (error) {
       return this.handlePeerUnavailable(context, policy, error)
     }
@@ -2369,7 +2392,7 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
     let promptResult: { text: string; stopReason: string }
     this.foregroundPromptActive = true
     try {
-      session = await this.backend.ensureSession(
+      session = await timeParticipantStage(context.timings, 'peer_session', () => backend.ensureSession(
         {
           missionId: this.missionId,
           holderGeneration: context.holderGeneration,
@@ -2379,7 +2402,7 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
           peerKind: 'role1_strategic',
         },
         context.signal,
-      )
+      ))
       this.state.holders[context.holderGeneration] = {
         holderGeneration: context.holderGeneration,
         peerSessionId: session.sessionId,
@@ -2389,10 +2412,11 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
         peerReasoningEffort: policy.peer_reasoning_effort,
         updatedAt: new Date().toISOString(),
       }
-      this.persist()
+      this.persist(context.timings)
       // CRITICAL INDEPENDENT-FIRST INVARIANT: Role1's `draft` is NEVER passed in the begin prompt!
       const neutralPrompt = buildIndependentBeginPrompt(question, context.storeCut, storeRefs)
-      promptResult = await this.backend.prompt(session.sessionId, neutralPrompt, context.signal)
+      promptResult = await timeParticipantStage(context.timings, 'peer_prompt',
+        () => backend.prompt(session.sessionId, neutralPrompt, context.signal))
     } catch (error) {
       return this.handlePeerUnavailable(context, policy, error)
     } finally {
@@ -2457,7 +2481,7 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
       runId,
       updatedAt: now,
     }
-    this.persist()
+    this.persist(context.timings)
 
     return {
       status: 'ok',
@@ -2553,7 +2577,8 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
         },
       }
     }
-    if (!this.backend) {
+    const backend = this.backend
+    if (!backend) {
       return this.handlePeerUnavailable(
         context,
         policy,
@@ -2568,7 +2593,7 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
 
     if (peerKind === 'formal_review') {
       try {
-        session = await this.backend.ensureSession(
+        session = await timeParticipantStage(context.timings, 'peer_session', () => backend.ensureSession(
           {
             missionId: this.missionId,
             holderGeneration: context.holderGeneration,
@@ -2579,22 +2604,23 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
             formalReviewRole: run.formalReviewRole ?? context.formalReview?.role,
           },
           context.signal,
-        )
+        ))
         const prompt = buildFormalReviewExchangePrompt(run, message, revealDraftNow)
-        promptResult = await this.backend.prompt(session.sessionId, prompt, context.signal)
+        promptResult = await timeParticipantStage(context.timings, 'peer_prompt',
+          () => backend.prompt(session.sessionId, prompt, context.signal))
       } catch (error) {
         return this.handlePeerUnavailable(context, policy, error, runId)
       }
     } else {
       try {
-        await this.awaitAnyInFlightSplits(context.signal)
+        await this.awaitAnyInFlightSplits(context.signal, context.timings)
       } catch (error) {
         return this.handlePeerUnavailable(context, policy, error, runId)
       }
 
       this.foregroundPromptActive = true
       try {
-        session = await this.backend.ensureSession(
+        session = await timeParticipantStage(context.timings, 'peer_session', () => backend.ensureSession(
           {
             missionId: this.missionId,
             holderGeneration: context.holderGeneration,
@@ -2604,9 +2630,10 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
             peerKind: 'role1_strategic',
           },
           context.signal,
-        )
+        ))
         const prompt = buildExchangePrompt(run, message, revealDraftNow)
-        promptResult = await this.backend.prompt(session.sessionId, prompt, context.signal)
+        promptResult = await timeParticipantStage(context.timings, 'peer_prompt',
+          () => backend.prompt(session.sessionId, prompt, context.signal))
       } catch (error) {
         return this.handlePeerUnavailable(context, policy, error, runId)
       } finally {
@@ -2651,7 +2678,7 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
       runId,
       updatedAt: now,
     }
-    this.persist()
+    this.persist(context.timings)
 
     const canClose = parsedVerdict.verdict === 'concur' || run.rounds.length >= run.maxRounds
     return {
@@ -2824,11 +2851,12 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
       resolution,
       updatedAt: now,
     }
-    this.persist()
+    this.persist(context.timings)
 
-    if (peerKind === 'formal_review') {
+    if (peerKind === 'formal_review' && this.backend?.closeSession) {
       // Ephemeral formal-review ACP session is no longer needed once deliberation closes.
-      await this.backend?.closeSession?.(context.holderGeneration).catch(() => undefined)
+      await timeParticipantStage(context.timings, 'peer_session_close',
+        () => this.backend!.closeSession!(context.holderGeneration)).catch(() => undefined)
     }
 
     return {

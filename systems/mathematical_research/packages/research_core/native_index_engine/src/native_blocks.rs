@@ -974,6 +974,59 @@ pub(crate) fn decode_gram(key: &[u8]) -> Result<(String, u64)> {
     Ok((gram, position))
 }
 
+/// Emit distinct gram memberships from the next occupied immutable leaf.
+/// One authenticated block can contain many runs of positions. Resuming at a
+/// maximum-position fence also skips later leaves devoted to that same gram.
+/// The caller retains only the fence across steps. Every visited body is
+/// authenticated and matched against the complete TreeRef in this invocation.
+pub(crate) fn next_gram_memberships<I: BlockIo + ?Sized>(
+    io: &mut I,
+    root: Option<&TreeRef>,
+    after: Option<&[u8]>,
+    emit: &mut impl FnMut(String) -> Result<()>,
+) -> Result<Option<Vec<u8>>> {
+    let Some(root) = root else { return Ok(None) };
+    checked_ref(root)?;
+    if after.is_some_and(|a| root.last.as_slice() <= a) {
+        return Ok(None);
+    }
+    match &load(io, root)?.inner.node {
+        Node::Branch(children) => {
+            let at =
+                children.partition_point(|child| after.is_some_and(|a| child.last.as_slice() <= a));
+            let child = children
+                .get(at)
+                .ok_or_else(|| fail("missing successor gram subtree"))?;
+            next_gram_memberships(io, Some(child), after, emit)
+        }
+        Node::Leaf(rows) => {
+            let at = rows.partition_point(|row| after.is_some_and(|a| row.key.as_slice() <= a));
+            let mut previous = None;
+            for row in &rows[at..] {
+                // Once the prefix has passed canonical decoding, any further
+                // key with that exact prefix and eight more bytes differs only
+                // in its position. Leaf authentication checks strict ordering.
+                let end = row
+                    .key
+                    .len()
+                    .checked_sub(8)
+                    .ok_or_else(|| fail("short gram key"))?;
+                let prefix = &row.key[..end];
+                if previous != Some(prefix) {
+                    let (gram, _) = decode_gram(&row.key)?;
+                    emit(gram)?;
+                    previous = Some(prefix);
+                }
+            }
+            let mut fence = previous
+                .ok_or_else(|| fail("missing successor gram row"))?
+                .to_vec();
+            fence.extend_from_slice(&u64::MAX.to_be_bytes());
+            Ok(Some(fence))
+        }
+    }
+}
+
 #[cfg(test)]
 mod verified_block_tests {
     use super::*;
@@ -1030,6 +1083,105 @@ mod verified_block_tests {
                 value: b"second".to_vec(),
             },
         ])
+    }
+
+    #[test]
+    fn distinct_memberships_match_range_steps_across_position_runs_and_leaf_splits() {
+        let mut io = Memory::default();
+        let mut builder = Builder::default();
+        for name in ["\0", "a", "a\0", "a\0\0"] {
+            builder
+                .push(&mut io, gram_key(name, 0).unwrap(), Vec::new())
+                .unwrap();
+        }
+        for position in 0..50_000 {
+            builder
+                .push(&mut io, gram_key("aaa", position).unwrap(), Vec::new())
+                .unwrap();
+        }
+        for suffix in 0..1024 {
+            let gram = format!("ab{}", char::from_u32(suffix).unwrap());
+            builder
+                .push(&mut io, gram_key(&gram, 0).unwrap(), Vec::new())
+                .unwrap();
+        }
+        let root = builder.finish(&mut io).unwrap().unwrap();
+        assert!(root.height > 0);
+        let mut expected = Vec::new();
+        let mut fence = None;
+        loop {
+            let batch = range(
+                &mut io,
+                Some(&root),
+                fence.as_deref(),
+                true,
+                256,
+                BLOCK_BYTES,
+            )
+            .unwrap();
+            if batch.is_empty() {
+                break;
+            }
+            for row in batch {
+                let (name, _) = decode_gram(&row.key).unwrap();
+                fence = Some(gram_key(&name, u64::MAX).unwrap());
+                if expected.last() != Some(&name) {
+                    expected.push(name);
+                }
+            }
+        }
+        let range_reads = io.reads;
+        io.reads = 0;
+        let mut actual = Vec::new();
+        let mut after = None;
+        while let Some(fence) =
+            next_gram_memberships(&mut io, Some(&root), after.as_deref(), &mut |name| {
+                actual.push(name);
+                Ok(())
+            })
+            .unwrap()
+        {
+            assert!(after.as_ref().is_none_or(|prior| prior < &fence));
+            after = Some(fence);
+        }
+        assert_eq!(actual, expected);
+        assert_eq!(after, fence);
+        assert_eq!(actual.len(), 1029);
+        assert!(io.reads < range_reads);
+    }
+
+    #[test]
+    fn membership_walk_preserves_key_summary_digest_and_emitter_errors() {
+        let mut io = Memory::default();
+        for key in [vec![0], vec![0xff; 13]] {
+            let malformed = save(
+                &mut io,
+                Node::Leaf(vec![Record {
+                    key,
+                    value: Vec::new(),
+                }]),
+            )
+            .unwrap();
+            assert!(
+                next_gram_memberships(&mut io, Some(&malformed), None, &mut |_| Ok(())).is_err()
+            );
+        }
+        let valid = save(
+            &mut io,
+            Node::Leaf(vec![Record {
+                key: gram_key("a", 0).unwrap(),
+                value: Vec::new(),
+            }]),
+        )
+        .unwrap();
+        let failure =
+            next_gram_memberships(&mut io, Some(&valid), None, &mut |_| Err("scratch".into()));
+        assert_eq!(failure.unwrap_err(), "scratch");
+        let mut changed = valid.clone();
+        changed.count += 1;
+        assert!(next_gram_memberships(&mut io, Some(&changed), None, &mut |_| Ok(())).is_err());
+        io.bodies.get_mut(&valid.digest).unwrap()[0] ^= 1;
+        assert!(next_gram_memberships(&mut io, Some(&valid), None, &mut |_| Ok(())).is_err());
     }
 
     #[test]

@@ -18,6 +18,8 @@ from typing import Iterator
 OPERATION_TIMING_STAGES = frozenset({
     "bridge_dispatch", "owner_open", "host_binding", "capture_cas",
     "semantic_dispatch", "transaction", "current_boundary",
+    "research_snapshot", "read_authority", "read_selection", "read_records",
+    "read_discovery", "read_history", "read_navigation", "read_search",
     "scientific_validation", "interpreted_evidence_validation", "exact_source",
     "context_prepare", "index_prepare", "capture_projection", "index_update",
     "index_event_preimages", "index_page_pack", "index_page_persist", "index_lifetime_edges",

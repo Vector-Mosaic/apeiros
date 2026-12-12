@@ -10,6 +10,7 @@ import { ParticipantCommunications, type ParticipantActiveHelperTurn, type Parti
   participantCommunicationUsage, participantDigest, participantEffectiveInputOutcome } from './participant-communications.js'
 import type { ParticipantRecoveryReference } from './participant-state.js'
 import { role1ProofNotices } from './participant-proof-attention.js'
+import { ParticipantTimings } from './participant-timing.js'
 
 const caller: ParticipantCaller = { participantId: 'author', executionId: 'author-execution', nativeThreadId: 'author-thread' }
 const target = { kind: 'responsibility' as const, id: 'mission.role1' }
@@ -429,6 +430,53 @@ test('A1 instructions distinguish exact reviews, correction and canonical rebind
   assert.match(corrected.body, /favorable Review requires a separate admitter/)
   assert.match(build('awaiting_external_canonical_rebind').body, /separate canonical writer/)
   assert.throws(() => role1ProofNotices('another-mission', [{ ...current, stage: 'awaiting_a1_review' }]))
+})
+
+test('message timing separates the queued send, current authority, recipient and native preparation', async t => {
+  const f = await fixture(t)
+  let enter!: () => void, unblock!: () => void
+  const entered = new Promise<void>(resolve => { enter = resolve })
+  const blocked = new Promise<void>(resolve => { unblock = resolve })
+  let clock = 0
+  const timings = new ParticipantTimings(() => clock)
+  const present = f.owners.present
+  f.owners.present = async (...args) => {
+    if (!f.calls.length) { enter(); await blocked }
+    else {
+      await args[2]({ version: 1, deliveryId: args[1].deliveryId })
+      clock += 500
+    }
+    return present(...args)
+  }
+  const send = (operation_id: string, measurement?: ParticipantTimings) =>
+    f.instance.execute({ operation: 'send', operation_id, target, body: 'fixture payload' }, caller, measurement)
+  const first = send('first')
+  await entered
+  const second = send('second', timings)
+  const waiting = timings.snapshot()
+  clock += 3000
+  unblock()
+  const [, result] = await Promise.all([first, second])
+  assert.deepEqual(waiting, {})
+  const stages = timings.snapshot()
+  assert.equal(stages.communication_queue?.wall_inclusive_seconds, 3)
+  assert.equal(stages.communication_authorize?.calls, 1)
+  assert.equal(stages.communication_store?.calls, 5) // original lookup, new message, intent, preparation and outcome
+  assert.equal(stages.communication_delivery?.wall_inclusive_seconds, 0.5)
+  assert.equal(stages.delivery_resolve?.calls, 1)
+  assert.equal(stages.delivery_present?.wall_inclusive_seconds, 0.5)
+  assert.equal(stages.delivery_prepare?.calls, 1)
+  assert.equal(stages.delivery_reconcile, undefined)
+  assert.equal(JSON.stringify(result).includes('wall_inclusive_seconds'), false)
+  const replay = new ParticipantTimings()
+  assert.equal((await send('second', replay)).replay, true)
+  assert.equal(replay.snapshot().communication_authorize?.calls, 1)
+  assert.equal(replay.snapshot().communication_delivery, undefined)
+  assert.equal(f.calls.length, 2)
+  f.deny()
+  await assert.rejects(send('denied', replay), /caller_not_authorized/)
+  assert.equal(replay.snapshot().communication_authorize?.failed_calls, 1)
+  assert.equal(f.calls.length, 2)
 })
 
 test('durable exact operation replay does not duplicate native input; changed body conflicts', async (t) => {
