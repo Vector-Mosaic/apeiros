@@ -70,6 +70,7 @@ import {
   type MissionOwnerBridge,
   type OwnerFailureDiagnosticObserver,
   type OwnerOperationTimingObserver,
+  type ParticipantBinding,
 } from './mission-bridge.js'
 
 export const HOST_STATE_SCHEMA_VERSION = 'workstation_control.rh_mission_host_state.v7'
@@ -4017,6 +4018,37 @@ export function inspectMissionGoalLaunch(
   }
 }
 
+/** Use the native call or capture identity for both Host modes so timings join the Core observation. */
+export function ownerTimingObserver(
+  observer: MissionExecutionObserver | null,
+  binding: ExecutiveEpochBinding | ParticipantBinding,
+  context: GoalEpochOperationContext,
+  operationId: string,
+  tool: string,
+  timingScope?: 'checkpoint_invocation_terminal',
+): OwnerOperationTimingObserver {
+  const epochId = 'executionId' in binding ? binding.executionId : binding.executiveEpochId
+  const rootThreadId = 'nativeThreadId' in binding ? binding.nativeThreadId : binding.rootThreadId
+  return (timings) => {
+    try {
+      observer?.observe({
+        phase: 'processed', kind: 'tool', source_method: 'rh_mission/owner_operation_timing',
+        received_at: new Date().toISOString(), source_time: null, caused_by: null,
+        identity: { root_thread_id: rootThreadId, thread_id: context.callerThreadId,
+          parent_thread_id: context.parentThreadId, turn_id: context.turnId,
+          item_id: null, operation_id: operationId },
+        summary: timingScope === undefined ? 'Owner operation numeric stage timings'
+          : 'Checkpoint terminal invocation stage timings, after semantic acknowledgement',
+        details: { tool_name: tool, ...(timingScope === undefined ? {} : { timing_scope: timingScope }) }, contents: [{
+          content_key: `${epochId}:${context.callerThreadId}:${operationId}:owner-stage-timings${timingScope === undefined ? '' : `:${timingScope}`}`,
+          field: 'result', text: JSON.stringify({ owner_stage_timings: timings }),
+          update_mode: 'snapshot', complete: true,
+        }],
+      }, epochId)
+    } catch { /* Optional operator diagnostics cannot change research behavior. */ }
+  }
+}
+
 export class MissionHost {
   private readonly rootQueryCursorKey = randomBytes(32).toString('hex')
   private state: MissionHostState | null = null
@@ -5989,7 +6021,7 @@ export class MissionHost {
         // releases the lifetime, so an in-flight authorize/start guard cannot race it.
         if (fatal) this.finalizerFailure ??= finalizer.error ?? new Error('checkpoint source finalizer safety is unverified')
         if (finalizer.ownerStageTimings !== undefined) {
-          this.ownerTimingObserver(binding, context, operationId, MISSION_TOOL_NAME,
+          ownerTimingObserver(this.executionObserver, binding, context, operationId, MISSION_TOOL_NAME,
             'checkpoint_invocation_terminal')(finalizer.ownerStageTimings)
         }
         observe('checkpoint_source_finalizer', {
@@ -6035,33 +6067,6 @@ export class MissionHost {
         void this.finalizerContainment.catch(() => undefined)
         return this.finalizerContainment
       },
-    }
-  }
-
-  private ownerTimingObserver(
-    binding: ExecutiveEpochBinding,
-    context: GoalEpochOperationContext,
-    operationId: string,
-    tool: string,
-    timingScope?: 'checkpoint_invocation_terminal',
-  ): OwnerOperationTimingObserver {
-    return (timings) => {
-      try {
-        this.executionObserver?.observe({
-          phase: 'processed', kind: 'tool', source_method: 'rh_mission/owner_operation_timing',
-          received_at: new Date().toISOString(), source_time: null, caused_by: null,
-          identity: { root_thread_id: binding.rootThreadId, thread_id: context.callerThreadId,
-            parent_thread_id: context.parentThreadId, turn_id: context.turnId,
-            item_id: null, operation_id: operationId },
-          summary: timingScope === undefined ? 'Owner operation numeric stage timings'
-            : 'Checkpoint terminal invocation stage timings, after semantic acknowledgement',
-          details: { tool_name: tool, ...(timingScope === undefined ? {} : { timing_scope: timingScope }) }, contents: [{
-            content_key: `${binding.executiveEpochId}:${context.callerThreadId}:${operationId}:owner-stage-timings${timingScope === undefined ? '' : `:${timingScope}`}`,
-            field: 'result', text: JSON.stringify({ owner_stage_timings: timings }),
-            update_mode: 'snapshot', complete: true,
-          }],
-        }, binding.executiveEpochId)
-      } catch { /* Optional operator diagnostics cannot change research behavior. */ }
     }
   }
 
@@ -6449,7 +6454,7 @@ export class MissionHost {
                 this.executionObserver?.observeCheckpointSourceFailure(warning, semanticBinding)
               } catch { /* operational visibility cannot reject a completed checkpoint */ }
             },
-            this.ownerTimingObserver(semanticBinding, context, call.callId, call.tool),
+            ownerTimingObserver(this.executionObserver, semanticBinding, context, call.callId, call.tool),
             this.ownerFailureObserver(semanticBinding, context, call.callId, call.tool),
             this.checkpointSourceObserver(semanticBinding, context, call.callId),
           )
@@ -6931,7 +6936,7 @@ export class MissionHost {
           },
           binding,
           operationSignal(this.operatorSignal, context),
-          this.ownerTimingObserver(binding, context, observation.observationId, 'rh_native_material_capture'),
+          ownerTimingObserver(this.executionObserver, binding, context, observation.observationId, 'rh_native_material_capture'),
           this.ownerFailureObserver(binding, context, observation.observationId, 'rh_native_material_capture'),
         ),
       )

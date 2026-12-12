@@ -1,9 +1,9 @@
-# Level-90 center calculations on staging
+# Level-90 center calculations
 
 This package evaluates a caller-supplied signed combination of level-90
 weight-two forms at one center. It also provides controlled experiments for
-coefficient generation, character sums and polynomial evaluation. It runs
-in the provider-free staging guest under the [RH staging rules](../../../../../docs/systems/workstation_control/Operations/remote-host_RH_Staging.md).
+coefficient generation, character sums and polynomial evaluation. Build
+and test in the provider-free staging guest under the [RH staging rules](../../../../../docs/systems/workstation_control/Operations/remote-host_RH_Staging.md).
 No database, live Mission, provider credentials or GPU are needed by the CPU runner.
 
 ## Build and check
@@ -366,6 +366,14 @@ The checker verifies both components with common denominator
 center and excludes a global external sort or a new lattice generation method.
 
 ## Recovery and evidence
+
+Parallel chart, jet and control work uses forked workers with a private
+pair of pipes per worker. This works in a Goal with read-only `/dev/shm`.
+The coordinator admits at most one active block to each worker, verifies
+the returned index and commits completed jet blocks. Ordered reductions use
+the original input order regardless of completion order. A worker exit or
+publication failure aborts the run. Inspect the committed material before
+continuing.
 
 Use a separate output directory per identity and repeat the identical invocation
 for resume. Signal the runner with SIGINT or SIGTERM. It stops dispatching new

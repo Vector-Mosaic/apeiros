@@ -5,6 +5,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 
 import type { ManagedParticipantCommandOutcome } from '../../../packages/codex-thread-core/dist/index.js'
 import { CalculationDeployment } from './participant-calculation-deployment.js'
@@ -313,6 +314,102 @@ test('shared physical headroom requires a fresh independently selected observati
   await publish({})
   await fs.promises.chmod(headroom, 0o666)
   assert.deepEqual(await physical(), { state: 'invalid' })
+})
+
+test('sealed CPU package requires the selected release marker, full inventory, runtime and exact operation versions',
+  { skip: process.platform !== 'linux' }, async t => {
+    const temporary = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'calculation-product-'))
+    const revision = 'a'.repeat(40), release = path.join(temporary, revision)
+    const native = path.join(release, 'native'), root = path.join(native, 'research-calculation')
+    t.after(async () => {
+      for (const directory of [release, native, root]) {
+        if (fs.existsSync(directory)) await fs.promises.chmod(directory, 0o700)
+      }
+      await fs.promises.rm(temporary, { recursive: true, force: true })
+    })
+    const deployment = new CalculationDeployment({ root, product: { rehearsal: false } }, process.getuid!())
+    assert.deepEqual(await deployment.tools(), { state: 'unconfigured' })
+    await fs.promises.mkdir(root, { recursive: true, mode: 0o700 })
+    const hash = (value: string) => createHash('sha256').update(value).digest('hex')
+    const record = { schema_version: 'wc.rh_mission_host_release.v1', release_sha: revision,
+      service_package: '@workstation-control/rh-mission-host' }
+    const python = await fs.promises.realpath('/usr/bin/python3')
+    const operations = ['level90', 'eight', 'assess'].map(id => ({ id, backend: 'cpu', version: revision, description: id, entrypoint: 'calculate.py' }))
+    const manifest = { schemaVersion: 'mathematical_research.calculation_package.v1', packageId: 'rh-calculations',
+      sourceRevision: revision, gpuRelease: null, operations,
+      runtime: [{ path: python, identity: 'sha256:' + await fileDigest(python) }],
+      files: [{ path: 'calculate.py', identity: 'sha256:' + hash('program') }] }
+    const member = async (name: string, text: string, mode = 0o444) => {
+      const file = path.join(release, name)
+      if (fs.existsSync(file)) await fs.promises.chmod(file, 0o600)
+      await fs.promises.writeFile(file, text, { mode: 0o600 })
+      await fs.promises.chmod(file, mode)
+      return { path: name, mode, type: 'file', bytes: Buffer.byteLength(text), sha256: hash(text) }
+    }
+    const program = 'native/research-calculation/calculate.py'
+    // The release metadata exceeds the package file limit and one ordinary
+    // read buffer. Projecting it must not truncate or relax package checks.
+    const unrelated = Array.from({ length: 2400 }, (_, i) =>
+      ({ path: 'rest/' + i, type: 'file', mode: 0o444, bytes: 0, sha256: hash('') }))
+    const install = async (changes: JsonObject = {}, marker: JsonObject = {}, includeProgram = true) => {
+      const entries = [...unrelated,
+        await member('.vector-mosaic-rh-mission-release.json', JSON.stringify({ ...record, ...marker })),
+        await member('native/research-calculation/manifest.json', JSON.stringify({ ...manifest, ...changes }))]
+      if (includeProgram) entries.push(await member(program, 'program', 0o555))
+      await member('built-artifact.json', JSON.stringify({ schema_version: 'wc.rh_mission_built_installation.v1',
+        manifest: { schema_version: 'wc.rh_mission_built_artifact.v1', release_sha: revision, entries } }))
+    }
+    await install()
+    for (const directory of [release, native, root]) await fs.promises.chmod(directory, 0o555)
+    const tools = await deployment.tools()
+    assert.equal(tools.state, 'installed')
+    const pin = { packageId: manifest.packageId, identity: 'sha256:' + hash(JSON.stringify(manifest)) }
+    assert.deepEqual(tools.calculationPackage, pin)
+    assert.deepEqual(tools.operations, operations.map(row => ({ ...row, entrypoint: path.join(release, program) })))
+    await deployment.checkPackage({ calculationPackage: pin })
+    for (const value of [pin.identity, null, { ...pin, root }, { ...pin, identity: 'bad' }]) {
+      await assert.rejects(deployment.checkPackage({ calculationPackage: value }), /calculation_package_pin_invalid/)
+    }
+    await member(program, 'changed', 0o555)
+    await assert.rejects(deployment.checkPackage({ calculationPackage: pin }), /calculation_package_unavailable/)
+    await install({}, {}, false)
+    assert.deepEqual(await deployment.tools(), { state: 'invalid' })
+    await install({}, { release_sha: 'b'.repeat(40) })
+    assert.deepEqual(await deployment.tools(), { state: 'invalid' })
+    for (const change of [{ sourceRevision: 'b'.repeat(40) }, { gpuRelease: 'c'.repeat(64) },
+      { operations: operations.map(row => ({ ...row, version: 'old' })) },
+      { operations: [...operations, { ...operations[0], id: 'moments128', backend: 'gpu' }] },
+      { runtime: [{ path: python, identity: 'sha256:' + hash('other') }] }]) {
+      await install(change)
+      assert.deepEqual(await deployment.tools(), { state: 'invalid' })
+    }
+    await install()
+    await deployment.checkPackage({ calculationPackage: pin })
+    await fs.promises.chmod(root, 0o755)
+    assert.deepEqual(await deployment.tools(), { state: 'invalid' })
+  })
+
+test('a broken optional package preserves old work and permits new unpinned workspace calculations', async t => {
+  const f = await fixture(t)
+  await f.store.requestLaunch('original', caller, f.plan)
+  f.launch()
+  f.finish()
+  await f.receipt('completed')
+  const original = await f.store.readCurrent(caller.executionId, f.plan.calculationId)
+  assert.equal(original?.observation?.disposition, 'completed')
+  const root = path.join(f.root, 'native', 'research-calculation')
+  await fs.promises.mkdir(root, { recursive: true, mode: 0o700 })
+  const deployment = new CalculationDeployment({ root, product: { rehearsal: false } }, process.getuid!())
+  const reopened = new ParticipantCalculations({ ...f.options, deployment })
+  assert.deepEqual((await reopened.capabilities(caller)).calculationTools, { state: 'invalid' })
+  assert.deepEqual(await reopened.readCurrent(caller.executionId, f.plan.calculationId), original)
+  const repeated = await reopened.requestLaunch('again', caller, f.plan)
+  assert.equal(repeated.status, 'existing_launch')
+  assert.equal(repeated.managed_calculation_launch, undefined)
+  assert.equal((await reopened.continuation(caller.executionId, f.plan.calculationId)).state, 'completed')
+  const fresh = await fixture(t)
+  const store = new ParticipantCalculations({ ...fresh.options, deployment })
+  assert.equal((await store.requestLaunch('fresh', caller, fresh.plan)).status, 'launch_requested')
 })
 
 test('manifest identities cover entrypoint and dependencies on admission and retry while original results survive upgrades', async t => {
@@ -1491,11 +1588,14 @@ test('actual inline calculation binds qualified saved-work resumption and keeps 
 test('installed staging level90 calculation supports measured interruption, qualified automatic launch and exact saved resumption', {
   skip: process.env.VM_RH_TEST_INSTALLED_CALCULATION !== '1',
 }, async t => {
-  const root = process.env.VM_RH_CALCULATION_ROOT
-  assert.ok(root && path.isAbsolute(root), 'select the installed staging calculation root explicitly')
-  const deployment = CalculationDeployment.selected(path.dirname(path.dirname(root)))
+  const selected = process.env.VM_RH_CALCULATION_ROOT
+  const release = selected === undefined ? path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../..')
+    : path.dirname(path.dirname(selected))
+  if (selected !== undefined) assert.equal(selected, path.join(release, 'native', 'research-calculation'))
+  const deployment = CalculationDeployment.selected(release)
   const tools = await deployment.tools()
   assert.equal(tools.state, 'installed', 'the staging Host must verify the installed manifest and every file')
+  if (selected === undefined) assert.ok(tools.operations.every(row => row.backend === 'cpu' && row.version === path.basename(release)))
   const operation = tools.operations.find(op => op.id === 'level90' && op.backend === 'cpu')
   assert.ok(operation && path.isAbsolute(operation.entrypoint))
   const program = 'exec /usr/bin/python3 -I -B ' + shellQuote(operation.entrypoint) + ' managed'

@@ -16,6 +16,7 @@ import unittest
 from fractions import Fraction
 from itertools import islice
 from types import SimpleNamespace
+from unittest.mock import patch
 
 if __package__:
     from . import geometry as geo
@@ -57,6 +58,50 @@ def example_plan():
 
 
 class Geometry(unittest.TestCase):
+    def test_private_pipes_preserve_order_and_drain_only_admitted_work(self):
+        parent = os.getpid()
+        # Larger than a typical pipe buffer, like an actual 64-row Q144 block.
+        size = 64 * geo.COLUMNS * geo.WIDTH
+
+        def compute(i):
+            return os.getpid(), bytes([i]) * size
+
+        with patch.object(os, "sched_getaffinity", return_value={0, 1}):
+            rows = geo.ordered_blocks(range(6), compute)
+            self.assertEqual(len({pid for pid, _ in rows}), 2)
+            self.assertNotIn(parent, {pid for pid, _ in rows})
+            self.assertEqual([v for _, v in rows], [bytes([i]) * size for i in range(6)])
+            completed = {}
+            geo.process_blocks(range(6), compute, completed.__setitem__, lambda: bool(completed))
+            self.assertEqual(set(completed), {0, 1})
+            for index, (_, value) in completed.items():
+                self.assertEqual(value, bytes([index]) * size)
+
+    def test_private_pipe_failure_is_terminal_and_reaps_children(self):
+        parent = os.getpid()
+
+        def fail(i):
+            if i:
+                return i
+            raise ArithmeticError("invalid mask")
+
+        def abandon(_):
+            if os.getpid() == parent:
+                raise AssertionError("expected child process")
+            os._exit(2)
+
+        def reject(index, value):
+            raise ValueError("publication failed")
+
+        before = {child.pid for child in geo.multiprocessing.active_children()}
+        with self.assertRaisesRegex(ArithmeticError, "invalid mask"):
+            geo.ordered_blocks([0, 1], fail)
+        with self.assertRaisesRegex(RuntimeError, "without its block"):
+            geo.ordered_blocks([0], abandon)
+        with self.assertRaisesRegex(ValueError, "publication failed"):
+            geo.process_blocks([1, 2], fail, reject)
+        self.assertFalse({child.pid for child in geo.multiprocessing.active_children()} - before)
+
     def test_private_plan_validation_and_mask_control(self):
         raw = qualify.canonical(example_plan())
         plan = geo.parse_plan(raw)

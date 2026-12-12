@@ -1,4 +1,4 @@
-"""Evaluate ordered private level-90 plans with one active center on staging."""
+"""Evaluate ordered private level-90 plans with one active center at a time."""
 
 from __future__ import annotations
 

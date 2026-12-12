@@ -7,7 +7,7 @@ import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import type { ManagedParticipantRequest, ManagedParticipantState, ManagedParticipantIdentity, ManagedParticipantClosedCustody,
   ManagedParticipantAdmittedToolCall, ManagedParticipantCommand, GoalEpochOperationContext } from '../../../packages/codex-thread-core/dist/index.js'
@@ -16,6 +16,7 @@ import { projectNativeObservation } from '../../../packages/codex-thread-core/di
 import { PINNED_MODEL, PINNED_MODEL_PROVIDER, PINNED_REASONING_EFFORT, PINNED_CODEX_CLI_VERSION, PINNED_MODEL_CATALOG_RELATIVE_PATH,
   acquireRuntimeLock, type MissionHostConfig, type MissionModelProjection } from './config.js'
 import { runMissionHostProcess } from './main.js'
+import { BSD_PROJECT_ID, scientificProject } from './scientific-project.js'
 import { MissionBridgeError, PythonMissionBridge, type JsonObject } from './mission-bridge.js'
 import { ParticipantStateStore } from './participant-state.js'
 import { CalculationDeployment } from './participant-calculation-deployment.js'
@@ -46,6 +47,8 @@ class ControlledParticipants implements ParticipantBoundaryFactory {
   readonly recoveries: string[] = []
   readonly parked: string[] = []
   readonly operatorInputs: Array<{ threadId: string; deliveryId: string; text: string }> = []
+  readonly policies: Array<{ threadId: string; custodyId: string; text: string }> = []
+  observeBeforeRelease = false
   readonly closed: string[] = []
   readonly closedCustodies = new Map<string, ManagedParticipantClosedCustody>()
   closeStarted = 0
@@ -150,6 +153,10 @@ class ControlledParticipants implements ParticipantBoundaryFactory {
         ...(refreshed?.initialContextText === undefined ? {} : { initialContextText: refreshed.initialContextText ?? undefined }) }
       if (activation === 'recover') this.recoveries.push(executionId)
       else {
+        if (this.observeBeforeRelease) {
+          assert.equal(entry.held, true)
+          await callbacks.onManagedParticipantBeforeRelease({ ...identity, custodyId })
+        }
         entry.held = false
         this.activations.push({ executionId, kind: activation })
         for (const row of projectNativeObservation({ method: 'item/completed', params: {
@@ -260,9 +267,18 @@ class ControlledParticipants implements ParticipantBoundaryFactory {
             runtimeResponse: { content: [{ type: 'text', text: 'Controlled terminal cell result; not scientific evidence.' }], isError: false } } : null }
       },
       listManagedParticipantItems: unexpected, listRetainedParticipantItems: unexpected,
-      presentParticipantInput: async (threadId, input) => {
+      presentParticipantInput: async (threadId, input, options) => {
         const actual = current()
         assert.equal(threadId, actual.threadId)
+        if (this.observeBeforeRelease && input.inputKind === 'runtime_policy') {
+          assert.equal(actual.control!.held, true)
+          const nativeItemId = randomUUID()
+          await options!.onPrepared!({ version: 1, threadId, executionId: actual.executionId, custodyId,
+            deliveryId: input.deliveryId, nativeItemId, sourceName: 'fixture.jsonl', byteOffset: 0,
+            nextOrdinal: this.policies.length + 1, inputKind: 'runtime_policy' })
+          this.policies.push({ threadId, custodyId, text: input.text })
+          return { state: 'accepted', deliveryId: input.deliveryId, nativeTurnId: null, nativeInputId: nativeItemId, reason: null }
+        }
         assert.equal(actual.control!.held, false)
         assert.equal(object(object(JSON.parse(input.text)).author).owner, 'mission_operator')
         this.operatorInputs.push({ threadId, deliveryId: input.deliveryId, text: input.text })
@@ -288,7 +304,8 @@ class ControlledParticipants implements ParticipantBoundaryFactory {
   }
 }
 
-function initializeWorkspace(python: string, workspace: string, projectId: string, missionId: string, releaseSha: string, projectionPath: string, nativeRecovery: boolean): JsonObject {
+function initializeWorkspace(python: string, workspace: string, projectId: string, missionId: string, releaseSha: string, projectionPath: string,
+  nativeRecovery: boolean, ownerRoot = SOURCE_ROOT): JsonObject {
   const preamble = [
     'import json,sys', 'from pathlib import Path', 'repo=Path(sys.argv[1])',
     "research=repo/'systems'/'mathematical_research'/'packages'/'research_core'",
@@ -335,19 +352,19 @@ function initializeWorkspace(python: string, workspace: string, projectId: strin
     ' transition=owner.transition_model_policy_from_owner(expected_mission_revision=mission.reference.revision,expected_mission_payload_sha256=mission.payload_digest,expected_canonical_authority_digest=cut["canonical_authority_digest"],expected_store_cut=cut,target_selection=selection)',
     ' assert transition["target_selection"]==selection and transition["writer_lifecycle"]=="quiesced",transition',
     'projection=Path(sys.argv[7])',
-    'projection.write_text(json.dumps(deep_thaw(project_mission_host_model_projection())),encoding="utf-8")',
+    'projection.write_text(json.dumps(deep_thaw(project_mission_host_model_projection(project_id=sys.argv[3]))),encoding="utf-8")',
     'projection.chmod(0o600)',
   ]
   // The installed BSD fixture uses the same sealed interpreter binding as
   // the bridge. A bare staging tree keeps its explicit offline test inputs.
-  const installedBsd = projectId === 'project.birch_swinnerton_dyer' && fs.existsSync(path.join(SOURCE_ROOT, '.vector-mosaic-rh-native-runtime.json'))
+  const installedBsd = projectId === BSD_PROJECT_ID && fs.existsSync(path.join(ownerRoot, '.vector-mosaic-rh-native-runtime.json'))
   const source = (installedBsd
     ? [...preamble, 'from research_core.release_native_runtime import release_native_environment',
       'with release_native_environment(repo):', ...initialize.map(line => ' ' + line)]
     : [...preamble, ...initialize]).join('\n')
   const selection = { model: PINNED_MODEL, reasoning_effort: PINNED_REASONING_EFFORT, helper_reasoning_effort: PINNED_REASONING_EFFORT }
-  const done = spawnSync(python, ['-X', 'utf8', '-c', source, SOURCE_ROOT, workspace, projectId, missionId, releaseSha, JSON.stringify(selection), projectionPath, nativeRecovery ? 'native' : 'direct'], {
-    cwd: SOURCE_ROOT, encoding: 'utf8', windowsHide: true,
+  const done = spawnSync(python, ['-X', 'utf8', '-c', source, ownerRoot, workspace, projectId, missionId, releaseSha, JSON.stringify(selection), projectionPath, nativeRecovery ? 'native' : 'direct'], {
+    cwd: ownerRoot, encoding: 'utf8', windowsHide: true,
     env: { ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' },
   })
   assert.equal(done.status, 0, done.stderr)
@@ -373,7 +390,61 @@ async function waitFor(check: () => boolean | Promise<boolean>, description: str
   }
 }
 
-async function fixture(context: test.TestContext, blockInitialization = false, installedRecoveryRelease?: string, bsd = false, fixtureParent?: string) {
+interface PreviousHost {
+  repoRoot: string
+  releaseSha: string
+  serviceEntrypointPath: string
+  run: typeof runMissionHostProcess
+  bridgeError: typeof MissionBridgeError
+}
+
+/** Use the actual installed pre-package Host with the same isolated test
+ * principal, workspace and provider boundary. A selector is a sibling release
+ * SHA, never an executable path. Both products are installed by the operator. */
+async function previousInstalledHost(releaseSha: string): Promise<PreviousHost> {
+  assert.equal(os.hostname(), 'staging.example.invalid')
+  assert.match(releaseSha, /^[0-9a-f]{40}$/)
+  assert.match(path.basename(SOURCE_ROOT), /^[0-9a-f]{40}$/)
+  assert.notEqual(releaseSha, path.basename(SOURCE_ROOT))
+  const repoRoot = path.join(path.dirname(SOURCE_ROOT), releaseSha)
+  const relative = path.relative(SOURCE_ROOT, fileURLToPath(new URL('./main.js', import.meta.url)))
+  const serviceEntrypointPath = path.join(repoRoot, relative)
+  for (let dir = path.dirname(serviceEntrypointPath); dir !== '/'; dir = path.dirname(dir)) {
+    const stat = await fs.promises.lstat(dir)
+    assert.ok(stat.isDirectory() && stat.uid === 0 && (stat.mode & 0o022) === 0)
+    if (dir === repoRoot || dir.startsWith(repoRoot + '/')) assert.equal(stat.mode & 0o7777, 0o555)
+  }
+  const sealed = async (name: string) => {
+    const filename = path.join(repoRoot, name), stat = await fs.promises.lstat(filename)
+    assert.ok(stat.isFile() && stat.uid === 0 && stat.nlink === 1 && [0o444, 0o555].includes(stat.mode & 0o7777))
+    return fs.promises.readFile(filename)
+  }
+  const envelope = object(JSON.parse((await sealed('built-artifact.json')).toString()))
+  assert.equal(envelope.schema_version, 'wc.rh_mission_built_installation.v1')
+  const manifest = object(envelope.manifest)
+  assert.equal(manifest.schema_version, 'wc.rh_mission_built_artifact.v1')
+  assert.equal(manifest.release_sha, releaseSha)
+  const check = async (name: string) => {
+    const record = (manifest.entries as JsonObject[]).find(item => item.path === name)
+    assert.equal(record?.type, 'file')
+    const body = await sealed(name)
+    assert.equal(calculationHash(body), 'sha256:' + record!.sha256)
+    return body
+  }
+  const record = object(JSON.parse((await check('.vector-mosaic-rh-mission-release.json')).toString()))
+  assert.equal(record.schema_version, 'wc.rh_mission_host_release.v1')
+  assert.equal(record.service_package, '@workstation-control/rh-mission-host')
+  assert.equal(record.release_sha, releaseSha)
+  await check(relative)
+  const run = (await import(pathToFileURL(serviceEntrypointPath).href) as typeof import('./main.js')).runMissionHostProcess
+  const bridge = path.join(path.dirname(serviceEntrypointPath), 'mission-bridge.js')
+  const bridgeError = (await import(pathToFileURL(bridge).href) as typeof import('./mission-bridge.js')).MissionBridgeError
+  assert.notEqual(run, runMissionHostProcess)
+  return { repoRoot, releaseSha, serviceEntrypointPath, run, bridgeError }
+}
+
+async function fixture(context: test.TestContext, blockInitialization = false, installedRecoveryRelease?: string, bsd = false,
+  fixtureParent?: string, previous?: PreviousHost) {
   // These Linux process cases exercise a real pathname socket. The staging
   // recipe's long TMPDIR would exceed sun_path before the socket filename.
   const root = await fs.promises.mkdtemp(path.join(fixtureParent ?? (process.platform === 'linux' ? '/tmp' : os.tmpdir()), 'rh-participant-process-'))
@@ -394,7 +465,16 @@ async function fixture(context: test.TestContext, blockInitialization = false, i
   const projectId = bsd ? 'project.birch_swinnerton_dyer' : 'project.riemann_hypothesis'
   const missionId = bsd ? 'mission.example.bsd.fixture1' : (nativeRecovery ? 'mission.1' : `mission.process.${randomUUID()}`)
   const projectionPath = path.join(root, 'model-projection.json')
-  const ownerProjection = initializeWorkspace(python, missionWorkspaceRoot, projectId, missionId, releaseSha, projectionPath, nativeRecovery)
+  const ownerProjection = initializeWorkspace(python, missionWorkspaceRoot, projectId, missionId,
+    previous?.releaseSha ?? releaseSha, projectionPath, nativeRecovery, previous?.repoRoot)
+  if (previous) {
+    assert.equal(projectId, BSD_PROJECT_ID)
+    // The retained native tool interface must be identical at both ends.
+    for (const ownerRoot of [previous.repoRoot, SOURCE_ROOT]) {
+      const installed = path.join(ownerRoot, scientificProject(projectId).projectionName)
+      assert.deepEqual(JSON.parse(await fs.promises.readFile(installed, 'utf8')), ownerProjection)
+    }
+  }
   const probe = path.join(root, 'native-probe')
   await fs.promises.writeFile(probe, '#!/bin/sh\nexit 0\n', { mode: 0o700 })
   const entered = path.join(root, 'initialization-entered'), release = path.join(root, 'release-initialization')
@@ -435,6 +515,7 @@ async function fixture(context: test.TestContext, blockInitialization = false, i
     reasoningEffort: PINNED_REASONING_EFFORT, observationLimits: { diskReserveBytes: 0, flushMilliseconds: 20 },
   }
   const native = new ControlledParticipants()
+  native.observeBeforeRelease = !!previous
   const socketPath = path.join(runtimeDir, 'mission-control.sock'), proofPath = path.join(runtimeDir, 'participant-quiescence.json')
   const binding = { mission_id: missionId, release_sha: releaseSha, workspace_root: missionWorkspaceRoot }
   type Running = { done: boolean; error: unknown; result: Promise<void> }
@@ -442,8 +523,15 @@ async function fixture(context: test.TestContext, blockInitialization = false, i
   const baselineSignals = process.listenerCount('SIGTERM')
   const start = (): Running => {
     const run: Running = { done: false, error: null, result: Promise.resolve() }
-    run.result = runMissionHostProcess({}, { config, participantBoundaries: native }).then(() => { run.done = true }, error => {
-      if (error instanceof MissionBridgeError) context.diagnostic(JSON.stringify({ fixtureOwnerErrors: error.ownerErrors,
+    const prior = running.length === 0 ? previous : undefined
+    const selected = prior ? { ...config, repoRoot: prior.repoRoot, releaseSha: prior.releaseSha,
+      serviceEntrypointPath: prior.serviceEntrypointPath,
+      modelCatalogPath: path.join(prior.repoRoot, PINNED_MODEL_CATALOG_RELATIVE_PATH),
+      missionScriptPath: path.join(prior.repoRoot, 'scripts', 'tools', 'rh_mission.py'),
+      missionModelProjectionPath: path.join(prior.repoRoot, scientificProject(projectId).projectionName) } : config
+    binding.release_sha = selected.releaseSha
+    run.result = (prior?.run ?? runMissionHostProcess)({}, { config: selected, participantBoundaries: native }).then(() => { run.done = true }, error => {
+      if (error instanceof (prior?.bridgeError ?? MissionBridgeError)) context.diagnostic(JSON.stringify({ fixtureOwnerErrors: error.ownerErrors,
         exitCode: error.exitCode, terminationSignal: error.terminationSignal }))
       run.done = true; run.error = error
     })
@@ -1080,9 +1168,11 @@ async function verifyInstalledCenter(plan: CalculationPlan, calculation: JsonObj
 }
 
 async function retainedCalculation(context: test.TestContext, installed: boolean) {
-  const h = await fixture(context, false, undefined, true)
+  const predecessor = installed ? process.env.VM_RH_TEST_PREVIOUS_RELEASE : undefined
+  const previous = predecessor !== undefined ? await previousInstalledHost(predecessor) : undefined
+  const h = await fixture(context, false, undefined, true, undefined, previous)
   let deployment = new CalculationDeployment({})
-  const selection = context.mock.method(CalculationDeployment, 'selected', () => deployment)
+  const selection = previous ? undefined : context.mock.method(CalculationDeployment, 'selected', () => deployment)
   const first = h.start()
   const live = await h.awaitStatus(first, value => executions(value).some(item => item.phase === 'running'))
   const original = executions(live)[0]!
@@ -1090,21 +1180,64 @@ async function retainedCalculation(context: test.TestContext, installed: boolean
   const call = (input: JsonObject) => h.native.invokeTool(executionId, 'rh_mission_calculation', input)
   const before = await call({ action: 'usage' })
   assert.equal(before.success, true, JSON.stringify(before.body))
-  assert.equal(object(before.body.calculationTools).state, 'unconfigured')
+  const hold = randomUUID()
+  const state = () => new ParticipantStateStore(path.join(h.config.runtimeDir, 'participants.json'), h.config.missionId).load()
+  const originalRequest = h.native.records.get(executionId)!.request
+  const guidance = /rh_mission_calculation.{1,45}"action":"usage".{1,75}installed/s
+  if (previous) {
+    assert.equal(h.binding.release_sha, previous.releaseSha)
+    assert.equal(before.body.calculationTools, undefined)
+    assert.ok(originalRequest.dynamicTools?.some(tool => tool.name === 'rh_mission_calculation'))
+    assert.equal(originalRequest.instructionHierarchy?.authorityRoot, path.join(previous.repoRoot, 'docs/systems/mathematical_research/Instructions'))
+    assert.equal(h.native.policies.length, 1)
+    assert.doesNotMatch(h.native.policies[0]!.text, guidance)
+    const pause = await h.request('pause', { reason: 'operator', detail: 'Retain the calculation participant across release selection.' }, hold)
+    assert.equal(pause.error, undefined)
+    assert.equal(object(pause.result).state, 'completed')
+  } else assert.equal(object(before.body.calculationTools).state, 'unconfigured')
   h.signalStop()
   await h.finish(first)
+  const closed = previous ? await state() : undefined
 
   const root = path.join(installed ? SOURCE_ROOT : h.root, 'native', 'research-calculation')
   if (installed) {
-    assert.equal(process.env.VM_RH_CALCULATION_ROOT, root, 'select the package inside this staging release')
-    selection.mock.restore() // Let the restarted Host select and check its own deployment.
+    if (process.env.VM_RH_CALCULATION_ROOT !== undefined) assert.equal(process.env.VM_RH_CALCULATION_ROOT, root)
+    selection?.mock.restore() // Let the restarted Host select and check its own deployment.
   } else deployment = await prepareFixturePackage(root)
   const second = h.start()
+  if (previous) {
+    const paused = await h.awaitStatus(second, value => executions(value).some(item => item.phase === 'suspended'))
+    assert.equal(h.binding.release_sha, h.config.releaseSha)
+    assert.deepEqual((object(paused.state).pauses as JsonObject[]).map(row => row.operation_id), [hold])
+    assert.equal(executions(paused)[0]!.executionId, executionId)
+    assert.equal(executions(paused)[0]!.nativeThreadId, original.nativeThreadId)
+    assert.equal(h.native.activations.length, 1)
+    const resume = await h.request('resume', { pause_operation_ids: [hold] })
+    assert.equal(resume.error, undefined)
+    assert.equal(object(resume.result).state, 'completed')
+  }
   const resumed = await h.awaitStatus(second, value => executions(value).some(item => item.phase === 'running'))
   const execution = executions(resumed)[0]!
   assert.equal(execution.executionId, executionId)
   assert.equal(execution.nativeThreadId, original.nativeThreadId)
   assert.equal(h.native.activations.filter(item => item.kind === 'resume' && item.executionId === executionId).length, 1)
+  if (previous) {
+    assert.equal(execution.participantId, original.participantId)
+    assert.equal(execution.workspaceRoot, original.workspaceRoot)
+    assert.notEqual(execution.nativeCustodyId, original.nativeCustodyId)
+    const current = h.native.records.get(executionId)!.request
+    assert.equal(current.instructionHierarchy?.authorityRoot, path.join(SOURCE_ROOT, 'docs/systems/mathematical_research/Instructions'))
+    assert.deepEqual(current.dynamicTools, originalRequest.dynamicTools)
+    assert.equal(current.objective, originalRequest.objective)
+    assert.equal(h.native.policies.length, 2)
+    const policy = h.native.policies[1]!
+    assert.equal(policy.threadId, original.nativeThreadId)
+    assert.equal(policy.custodyId, execution.nativeCustodyId)
+    assert.match(policy.text, guidance)
+    assert.match(policy.text, /[Pp]in the package/)
+    context.diagnostic(JSON.stringify({ previousHost: previous.releaseSha, currentHost: h.config.releaseSha,
+      retainedExecution: executionId, unchangedToolInterface: true, heldPolicyUpdated: true }))
+  }
   const usage = await call({ action: 'usage' })
   assert.equal(usage.success, true, JSON.stringify(usage.body))
   const tools = object(usage.body.calculationTools)
@@ -1113,7 +1246,12 @@ async function retainedCalculation(context: test.TestContext, installed: boolean
   const pin = object(tools.calculationPackage)
   assert.deepEqual(pin, { packageId: installed ? 'rh-calculations' : 'fixture', identity: calculationHash(manifest) })
   if (!installed) assert.equal(object(object(usage.body.storage).physical).state, 'unconfigured')
-  const operation = (tools.operations as unknown[]).map(object).find(item => item.id === (installed ? 'level90' : 'multiply') && item.backend === 'cpu')
+  const operations = (tools.operations as unknown[]).map(object)
+  if (installed && process.env.VM_RH_CALCULATION_ROOT === undefined) {
+    assert.deepEqual(operations.map(item => item.id).sort(), ['assess', 'eight', 'level90'])
+    assert.ok(operations.every(item => item.backend === 'cpu' && item.version === h.config.releaseSha))
+  }
+  const operation = operations.find(item => item.id === (installed ? 'level90' : 'multiply') && item.backend === 'cpu')
   assert.ok(operation)
   assert.equal(operation.entrypoint, path.join(root, installed ? 'calculate.py' : 'run.cjs'))
   const inline = installed ? 'exec /usr/bin/python3 -I -B ' + shellQuote(String(operation.entrypoint)) + ' managed'
@@ -1145,6 +1283,16 @@ async function retainedCalculation(context: test.TestContext, installed: boolean
   })
   const request = { action: 'register', plan: { ...plan, launch: true } }
   h.native.calculationCommand = plan.command
+  if (installed) {
+    const stale = { ...plan, parameters: { ...plan.parameters,
+      calculationPackage: { ...pin, identity: calculationHash('superseded calculation kit') } } }
+    stale.command = calculationInlineCommand(inline, stale)
+    const refused = await call({ action: 'register', plan: { ...stale, launch: true } })
+    assert.equal(refused.success, false)
+    assert.equal(object(refused.body.error).code, 'calculation_package_changed')
+    assert.equal(refused.body.registration_effect, 'none')
+    assert.equal(refused.directive, undefined)
+  }
   const launch = await call(request)
   assert.equal(launch.success, true, JSON.stringify(launch.body))
   assert.equal(launch.body.status, 'launch_requested')
@@ -1178,6 +1326,13 @@ async function retainedCalculation(context: test.TestContext, installed: boolean
   assert.deepEqual(repeated.body.target, calculation.target)
   h.signalStop()
   await h.finish(second)
+  if (closed) {
+    const latest = await state()
+    assert.equal(latest.bootstrapOperationId, closed.bootstrapOperationId)
+    assert.equal(latest.queryCursorKey, closed.queryCursorKey)
+    assert.deepEqual(latest.executions[executionId]!.request, closed.executions[executionId]!.request,
+      'Applying the selected release policy must leave the original request intact')
+  }
 }
 
 test('retained BSD thread discovers a calculation package, launches via register and reads the original result',

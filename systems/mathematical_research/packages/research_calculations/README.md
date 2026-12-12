@@ -1,6 +1,6 @@
 # Checked calculations for Mathematical Research
 
-This is a provider-free staging capability for the existing
+These are optional, release-bound CPU operations for the existing
 `rh_mission_calculation` tool. A researcher chooses the question, acceptable
 evidence and stopping rule. The Host binds the program, materials and original
 execution. The numerical code checks a finite computation. Only the research
@@ -11,9 +11,9 @@ owner can interpret the findings or decide what to do next.
 | Question | Entry point | What to check |
 |---|---|---|
 | What would make this calculation practical? | `calculate.py assess` | Pilot units, unmeasured phases, peak additional space, interruption cost and the decision the result could change. |
-| Can a rigorous enclosure settle a sign? | [eight](eight/README.md) | Physical curve, conductor, parity, frontier, complete block audit, omitted terms and whether the interval excludes zero. |
+| Can an enclosure settle the sign of the first derivative? | [eight](eight/README.md) | Physical curve, conductor, odd functional equation, frontier, complete block audit, omitted terms and whether the interval excludes zero. |
 | What is a signed sum of specified level-90 evaluations? | [level90](centers/README.md) | All required orbit rows, supplied transformations and terms, exact finite sum, arithmetic and Taylor error, and any outer errors still to supply. |
-| Could this exact reduction run faster on the GPU? | [Blackwell tiles](blackwell/README.md) | Byte equality with an independent reference and time through delivery, including conversion, transfers and checking. |
+| Could this exact reduction run faster on the GPU in a staging experiment? | [Blackwell tiles](blackwell/README.md) | Byte equality with an independent reference and time through delivery, including conversion, transfers and checking. |
 
 The reproducible controls use public curves or generated schedules. They are
 useful for checking implementations. They do not select a research problem.
@@ -28,7 +28,7 @@ derivative or rank.
    offers no installed package. With an invalid installation stop relying on
    its files and have the operator check the selected deployment.
 2. Use the listed absolute entrypoint. The examples below call it `$entry`.
-   Run in a private staging workspace. The two format choices are compact
+   Run in the owning private workspace. The two format choices are compact
    JSON and indented JSON with the same meaning.
 
 ```sh
@@ -51,6 +51,13 @@ derivative or rank.
    makes no scientific write. A pilot projection assumes the same rates
    for the named phases only.
 
+Forecast `total`, `done` and `peakAdditionalBytes` accept unsigned decimal
+strings. Use these for integers exceeding 9,007,199,254,740,991. For example,
+`"peakAdditionalBytes":"65000000000000000000"` describes 65 decimal exabytes
+exactly. Measured pilot counts and storage observations remain safe numeric
+values. An overflowing phase or sequential duration is null with an explanation
+in the draft. With no measurements the sequential duration is unknown.
+
 ## Launch, check and share
 
 Use the program bytes from `check.program` unchanged, including quoting.
@@ -69,6 +76,23 @@ measurements. For `eight` use physical model rows, bad-prime data and the
 optional stronger frontier. Use fresh absolute progress and state receipt
 paths in the workspace. Select `workstation_control.rh_calculation_progress.v1`
 as the progress identity.
+
+Workspace programs remain independent of the installed package. For a new
+program that wants the same progress display, use the Host's
+`custody.read.progress` identity in the plan. Atomically replace its fresh
+progress file with an object like this, copying the three invocation fields
+from `RH_CALCULATION_STATE` and reporting actual counters.
+
+```json
+{"schemaVersion":"workstation_control.rh_calculation_progress.v1",
+ "calculationId":"example","runToken":"example-run","sourceIdentity":"example-source",
+ "unit":"blocks","completed":48,"total":240,"initialCompleted":40,"elapsedSeconds":16}
+```
+
+Here 40 blocks came from a saved basis and eight more took 16 seconds in
+this invocation. Choose a countable unit that fits the numeric progress
+fields. Never repurpose an existing registration, receipt or progress path.
+The progress file is separate from the durable state receipt.
 
 Use `action=launch` or, for a retained schema, `action=register` with
 `plan.launch=true`. Preserve the stable calculation ID on a lost reply.
@@ -94,6 +118,6 @@ For paired reuse, [choice.py](choice.py) compares the actual checked bytes
 or the common statement independently established by each certificate.
 Keep each certificate. A winning name in an old report cannot select code.
 
-## Staging operators
+## Installation and staging experiments
 
 [Private operational or separate-project material omitted.]

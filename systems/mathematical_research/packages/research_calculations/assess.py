@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from fractions import Fraction
 import math
 import re
 
@@ -28,6 +29,20 @@ def natural(x, name):
     return x
 
 
+def planned_integer(value, name):
+    """Keep large forecasts lossless across clients that read JSON numbers as doubles."""
+    if type(value) is str and re.fullmatch(r"0|[1-9][0-9]*", value):
+        return int(value)
+    return natural(value, name)
+
+
+def duration(value):
+    try:
+        return float(value)
+    except OverflowError:
+        return None
+
+
 def storage(snapshot, peak):
     # Observations from calculation usage are informational only and confer no resource rights.
     physical = snapshot.get("physical", {})
@@ -43,7 +58,7 @@ def storage(snapshot, peak):
     known = [value for value in (available, local) if value is not None]
     check = "unknown"
     if peak is not None and known:
-        if peak > min(known):
+        if planned_integer(peak, "peakAdditionalBytes") > min(known):
             check = "exceeds_observed_space"
         elif len(known) == 2:
             check = "within_both_observations"
@@ -66,29 +81,38 @@ def assess(data):
     measurements = data.get("phases", [])
     require(type(measurements) is list, "phases must be a list")
     projected = []
+    total_time = Fraction(0)
     for item in measurements:
         require(type(item) is dict and set(PHASE) == set(item), "provide a complete measured phase")
         for field in ("name", "unit"):
             require(type(item[field]) is str and item[field].strip(), f"supply phase {field}")
-        for field in ("total", "done", "pilotUnits"):
-            natural(item[field], field)
+        total = planned_integer(item["total"], "total")
+        done = planned_integer(item["done"], "done")
+        units = natural(item["pilotUnits"], "pilotUnits")
         seconds = item["pilotSeconds"]
-        require(item["done"] <= item["total"] and item["total"] and item["pilotUnits"] and
+        require(done <= total and total and units and
                 type(seconds) in (int, float) and 0 < seconds < 2**53, "invalid scope or pilot")
-        rate = item["pilotUnits"] / seconds
+        rate = units / seconds
         require(math.isfinite(rate), "invalid measured rate")
-        projected.append(dict(item, ratePerSecond=rate, remainingSecondsAtPilotRate=(
-            item["total"] - item["done"]) / rate))
-    peak = natural(data["peakAdditionalBytes"], "peakAdditionalBytes") if "peakAdditionalBytes" in data else None
+        phase_time = (total - done) * Fraction(seconds) / units
+        total_time += phase_time
+        projected.append(dict(item, ratePerSecond=rate, remainingSecondsAtPilotRate=duration(phase_time)))
+    peak = data.get("peakAdditionalBytes")
+    if "peakAdditionalBytes" in data:
+        planned_integer(peak, "peakAdditionalBytes")
     snapshot = data.get("storage", {})
     require(type(snapshot) is dict, "supply storage from calculation usage or omit it")
-    remaining = sum(row["remainingSecondsAtPilotRate"] for row in projected) if projected else None
+    remaining = duration(total_time) if projected else None
     lines = [f"Calculation {disposition} [calculation-{obstacle}]", data["question"],
              f'The decision requires {data["settles"]}.']
     for row in projected:
+        seconds = row["remainingSecondsAtPilotRate"]
+        estimate = (f"{seconds:.5g} seconds remain in this phase." if seconds is not None
+                    else "the remaining time exceeds the numeric range.")
         lines.append(f"{row['name']} has {row['done']}/{row['total']} {row['unit']} complete. "
-                     f"At {row['ratePerSecond']:.5g} per second, "
-                     f"{row['remainingSecondsAtPilotRate']:.5g} seconds remain in this phase.")
+                     f"At {row['ratePerSecond']:.5g} per second, {estimate}")
+    if projected and remaining is None:
+        lines.append("The sequential estimate exceeds the numeric range.")
     if peak is not None:
         lines.append(f"Estimated additional peak storage is {peak} bytes.")
     if "recovery" in data:

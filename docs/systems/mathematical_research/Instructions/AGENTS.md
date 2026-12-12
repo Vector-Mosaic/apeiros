@@ -227,12 +227,24 @@ An interval containing zero can leave the sign undecided. A witness may be
 checked directly. An exhaustive exclusion must also account for every candidate.
 Include preparation, transfers, verification and recoverable work in the comparison.
 
-Call `rh_mission_calculation` with `{"action":"usage"}` to discover any installed
-operations and fresh storage observations. Use an available entrypoint's usage
-for inputs, checks and fallback. Pin the package in your plan and include the
-version, applicable inputs, dependencies and independent check when sharing the
-method. With no installed operation, use the appropriate workspace tools.
-A device comparison may require an operator. Respect the supplied environment.
+Call `rh_mission_calculation` with `{"action":"usage"}` for installed operations,
+their entrypoints and separate guest and physical storage observations. Read
+the entrypoint's usage. Where available, `assess` projects measured phases and
+drafts Evidence without filing it. Give large forecast counts and byte estimates
+as exact decimal strings. Neither storage observation reserves space.
+
+Check the mathematical scope before reusing a method. For example, `eight`
+encloses a first derivative for odd sign. Its polynomial degree controls
+approximation. Higher derivatives need a different calculation. A `level90`
+sum covers the supplied terms and errors. Account separately for any missing
+terms and outer errors needed for the decision.
+
+For an installed method, pin the package in your plan. Keep using your own
+workspace programs where appropriate. For new programs, the progress format
+in `custody.read.progress` makes counts, rates and failures visible on read.
+Keep existing registrations intact. Share versions, applicable inputs,
+dependencies and independent checks with a reusable method. Respect the
+supplied environment for device access.
 
 All work started by Role1, investigation executives, researchers, or other workers that
 could take more than **10 minutes of runtime** must maximize effective use of

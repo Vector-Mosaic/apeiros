@@ -1,14 +1,12 @@
-"""Run bounded staging comparisons. See README.md for the numerical contract."""
+"""Check a finite center or compare methods. See README.md for the numerical contract."""
 
 from __future__ import annotations
 
 import argparse
-import concurrent.futures
 import fcntl
 import hashlib
 import json
 import math
-import multiprocessing
 import os
 from pathlib import Path
 import signal
@@ -198,11 +196,9 @@ def partition(count, center):
     if count <= workers:
         return {f"jet-{i}": [i] for i in range(count)}, None
     ranges = [(i, min(count, i+width)) for i in range(0, count, width)]
-    with concurrent.futures.ProcessPoolExecutor(
-            max_workers=workers, mp_context=multiprocessing.get_context("fork")) as pool:
-        for chunk in pool.map(partial(chart_keys, center=center), ranges):
-            for chart, index in chunk:
-                groups.setdefault(chart, []).append(index)
+    for chunk in geo.ordered_blocks(ranges, partial(chart_keys, center=center)):
+        for chart, index in chunk:
+            groups.setdefault(chart, []).append(index)
     bins = []
     for group in sorted(groups.values(), key=len, reverse=True):
         for i in range(0, len(group), size):
@@ -237,29 +233,14 @@ def generate_jets(state, blocks, center):
     remaining = [(name, bounds) for name, bounds in blocks.items() if name not in state.done]
     if not remaining or stopping:
         return
-    with concurrent.futures.ProcessPoolExecutor(
-        max_workers=min(len(remaining), len(os.sched_getaffinity(0))),
-        mp_context=multiprocessing.get_context("fork"),
-    ) as pool:
-        jobs = {}
-        iterator = iter(remaining)
 
-        def feed():
-            if not stopping and (item := next(iterator, None)):
-                key, bounds = item
-                jobs[pool.submit(jet_part, bounds, center)] = key
+    def commit(index, result):
+        key, _ = remaining[index]
+        payload, record = result
+        publish(state.parts / (key + ".q144"), payload)
+        state.save(key, record)
 
-        for _ in range(min(len(remaining), len(os.sched_getaffinity(0)))):
-            feed()
-        while jobs:
-            finished, _ = concurrent.futures.wait(
-                jobs, return_when=concurrent.futures.FIRST_COMPLETED)
-            for future in finished:
-                key = jobs.pop(future)
-                payload, record = future.result()
-                publish(state.parts / (key + ".q144"), payload)
-                state.save(key, record)
-                feed()
+    geo.process_blocks(remaining, lambda item: jet_part(item[1], center), commit, lambda: stopping)
 
 
 def collect_jets(state, blocks):

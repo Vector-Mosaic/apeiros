@@ -1,9 +1,8 @@
-"""Level-90 orbit geometry and independent exact controls for staged tiles."""
+"""Level-90 orbit geometry and independent exact controls for finite sums."""
 
 from __future__ import annotations
 
 import array
-import concurrent.futures
 import hashlib
 import json
 import math
@@ -11,9 +10,11 @@ import multiprocessing
 import os
 import struct
 import sys
+from contextlib import ExitStack
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import lru_cache
+from multiprocessing.connection import wait
 
 L = 8 * 7 * 11 * 83
 DIVISORS = (1, 7, 11, 77, 83, 581, 913, 6391)
@@ -173,15 +174,95 @@ def distinct_charts(count, n):
     raise ValueError("insufficient distinct character tensors in the chart period")
 
 
-def _bind_worker(operation, inputs):
-    # Set only in a child process. Under fork the immutable input arrays stay
-    # shared. Tasks send short pattern identifiers instead of whole matrices.
-    global _operation, _inputs
-    _operation, _inputs = operation, inputs
+def _compute_blocks(jobs, operation, commands, results, unused):
+    # Close even the inherited command writers for siblings. Loss of the
+    # parent must release every idle reader without a shared stop flag.
+    for connection in unused:
+        connection.close()
+    with commands, results:
+        while True:
+            try:
+                index = commands.recv()
+            except EOFError:
+                return
+            try:
+                value = operation(jobs[index])
+            except Exception as error:
+                results.send((index, error, None))
+                return
+            results.send((index, None, value))
+            del value
 
 
-def _batch(ids):
-    return _operation(ids, *_inputs)
+def process_blocks(jobs, operation, accept, stopping=lambda: False):
+    """Keep one block per forked worker, using only private anonymous pipes.
+
+    The Goal has read-only /dev/shm. Multiprocessing queues need named
+    semaphores there. Fork shares the input matrices and chart data by
+    copy-on-write, so only indices and checked results cross the pipes.
+    """
+    context = multiprocessing.get_context("fork")
+    active = {}
+    workers = []
+    endpoints = []
+    indices = iter(range(len(jobs)))
+
+    def feed(reader, writer):
+        index = None if stopping() else next(indices, None)
+        if index is None:
+            writer.close()
+        else:
+            writer.send(index)
+            active[reader] = index, writer
+
+    with ExitStack() as stack:
+        try:
+            for _ in range(min(len(jobs), len(os.sched_getaffinity(0)))):
+                if stopping():
+                    break
+                commands, writer = context.Pipe(duplex=False)
+                stack.enter_context(writer)
+                with commands:
+                    reader, results = context.Pipe(duplex=False)
+                    stack.enter_context(reader)
+                    endpoints.extend((writer, reader))
+                    with results:
+                        process = context.Process(target=_compute_blocks,
+                                                  args=(jobs, operation, commands, results, endpoints))
+                        process.start()
+                        workers.append(process)
+                feed(reader, writer)
+            while active:
+                for reader in wait(active):
+                    expected, writer = active.pop(reader)
+                    try:
+                        index, error, value = reader.recv()
+                    except EOFError as exc:
+                        raise RuntimeError("center worker exited without its block") from exc
+                    if index != expected:
+                        raise RuntimeError("center worker returned a different block")
+                    if error is not None:
+                        raise error
+                    accept(index, value)
+                    feed(reader, writer)
+            for process in workers:
+                process.join()
+                if process.exitcode != 0:
+                    raise RuntimeError("center worker failed")
+        finally:
+            # An operator stop drains all admitted blocks above. Only a
+            # failed compute, transport or publication can leave a live child.
+            for process in workers:
+                if process.is_alive():
+                    process.kill()
+                process.join()
+                process.close()
+
+
+def ordered_blocks(jobs, operation):
+    values = [None] * len(jobs)
+    process_blocks(jobs, operation, values.__setitem__)
+    return values
 
 
 def _ranges(operation, ids, inputs, parallel):
@@ -189,10 +270,8 @@ def _ranges(operation, ids, inputs, parallel):
         return operation(ids, *inputs)
     workers = min(len(ids), len(os.sched_getaffinity(0)))
     jobs = [ids[len(ids)*i//workers:len(ids)*(i+1)//workers] for i in range(workers)]
-    with concurrent.futures.ProcessPoolExecutor(
-            max_workers=len(jobs), mp_context=multiprocessing.get_context("fork"),
-            initializer=_bind_worker, initargs=(operation, inputs)) as pool:
-        return [value for block in pool.map(_batch, jobs) for value in block]
+    blocks = ordered_blocks(jobs, lambda shard: operation(shard, *inputs))
+    return [value for block in blocks for value in block]
 
 
 def _each(ids, operation, inputs):

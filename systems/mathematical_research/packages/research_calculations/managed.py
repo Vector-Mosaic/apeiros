@@ -26,6 +26,15 @@ else:
 ROOT = Path(__file__).resolve().parent
 PROGRESS = "workstation_control.rh_calculation_progress.v1"
 STATE = "workstation_control.rh_calculation_state.v1"
+FIRST_DERIVATIVE = (
+    "First derivative L'(E,1) only, root number -1. Degree 3 or 8 selects the Taylor polynomial. "
+    "Neither setting evaluates a second or third derivative. An interval containing zero is inconclusive."
+)
+FINITE_CENTER = (
+    "Finite signed level-90 sum over the supplied terms, including arithmetic and Taylor error. "
+    "Outer quadrature and the complete derivative require separate justification."
+)
+CONTROL_CENTER = "Generated level-90 control for measurement. Its synthetic terms have no research conclusion."
 # Only committed, domain-specific members can cross a saved-state boundary.
 MEMBERS = {
     "level90": re.compile(r"binding\.json|partial/jet-\d+\.(?:json|q144)"),
@@ -336,10 +345,13 @@ class Monitor:
 
 
 def receipt(spec, destination, row, files, code):
+    params = spec["parameters"]
+    scope = (FIRST_DERIVATIVE if params["operation"] == "eight" else
+             FINITE_CENTER if "plan" in params or "batch" in params else CONTROL_CENTER)
     data = {k: spec[k] for k in ("calculationId", "runToken", "sourceIdentity", "parameters", "inputs")}
     data.update(schemaVersion=STATE, revision=1, disposition="saved" if code == 75 else "completed",
                 exitCode=code, files=[file_row(path) for path in files],
-                progress=dict(row, calculationBinding=binding(spec)),
+                progress=dict(row, calculationBinding=binding(spec), mathematicalScope=scope),
                 resumedFrom=spec["resumeFrom"], resumedMaterials=spec["resumeMaterials"],
                 continuation=("Run this exact package and parameters with the saved basis, new token and "
                               "fresh output paths. Supply verified delivery if the workspace changed."

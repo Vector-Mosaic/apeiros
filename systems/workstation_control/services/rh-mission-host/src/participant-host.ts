@@ -39,7 +39,7 @@ import {
   type Role1PeerDeliberationOwner,
 } from './participant-peer-discuss.js'
 import { commissionReviewGuide, commissionReviewOperation, ParticipantReviewCommission } from './participant-review-commission.js'
-import { exactOwnerRetrievalHandle, intermediateCaseKindRefusal, intermediateSecondJudgmentUnneeded, missionLaunchContract, modelMissionCall, modelMissionUsage, participantFormalGrantRefusal, participantRequestCorrection, participantResearchReadCorrection, participantShapeRejectedBeforeDispatch, requireMissionHostSnapshot } from './mission-host.js'
+import { exactOwnerRetrievalHandle, intermediateCaseKindRefusal, intermediateSecondJudgmentUnneeded, missionLaunchContract, modelMissionCall, modelMissionUsage, ownerTimingObserver, participantFormalGrantRefusal, participantRequestCorrection, participantResearchReadCorrection, participantShapeRejectedBeforeDispatch, requireMissionHostSnapshot } from './mission-host.js'
 import { openingMissionHandle, planOpeningDelivery } from './opening-delivery.js'
 import { ParticipantSendRequestError, participantDigest, participantMessageId, type ParticipantCommunications, type ParticipantInputOpportunity } from './participant-communications.js'
 import { ParticipantAdmissionDeniedError } from './participant-control.js'
@@ -2502,7 +2502,10 @@ export class ParticipantMissionHost {
           const read = raw.operation === 'orient' || raw.operation === 'retrieve'
           const action = () => {
             ownerDispatchStarted = true
-            return this.bridge.executeParticipantSemanticOperation(request, binding, context.signal, { cursor_mac_key: this.state.readQueryCursorKey() }, undefined, undefined, originalId)
+            // The observation joins the native call. Only the original receipt ID identifies the scientific operation.
+            const timings = this.observer ? ownerTimingObserver(this.observer, binding, context, call.callId, call.tool) : undefined
+            return this.bridge.executeParticipantSemanticOperation(request, binding, context.signal,
+              { cursor_mac_key: this.state.readQueryCursorKey() }, timings, undefined, originalId)
           }
           const material = (raw.operation === 'record_candidate' && !Object.hasOwn(raw.input, 'complete_target_claim'))
             || (raw.operation === 'interpret_material' && !['judgment', 'scientific_continuation', 'answers_closed_finding']

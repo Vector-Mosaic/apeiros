@@ -1,8 +1,10 @@
 # Eight-curve signed derivative replay
 
-This provider-free staging package reconstructs the coefficients of elliptic
-curves over the rationals. It checks a finite computation for a sign decision
-under the input model, conductor and odd functional equation. It does not
+This CPU operation reconstructs the coefficients of elliptic curves over
+the rationals. It checks a finite computation for the sign of the first
+derivative `L'(E,1)` under the input model, conductor and odd functional
+equation. The polynomial degree controls approximation accuracy. A question
+about the third derivative requires another method. This operation does not
 publish a Mission result, infer a rank, or certify zero when an interval
 contains zero. The historical Mission inputs stay outside the repository.
 
