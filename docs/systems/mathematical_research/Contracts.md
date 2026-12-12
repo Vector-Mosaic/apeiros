@@ -943,6 +943,19 @@ An incomplete extraction cannot claim that replacement. Queries pinned before
 the new extraction retain their earlier selection. Text matching and lexical
 ordering remain unchanged over the selected passages.
 
+Discovery retains exact Strategy extractions from before the addition of
+`portfolio_metrics`. Core authenticates the selected Mission-wide revision at
+the requested cut. If the current rendering differs from the indexed digest,
+Core can reproduce the earlier rendering by omitting only those derived
+counts and lengths. The source, revision, original commit, owner payload
+digest and complete extraction must match, including the digest of the
+reconstructed bytes. All authored fields and formal requests remain intact.
+This rule applies while those immutable extractions remain readable. Branch
+capsules and conversion placeholders retain their own formats. Direct
+Strategy reads continue to include the metrics for Mission-wide revisions.
+Repeated matches may reuse verification of the same exact descriptor only
+within one held read. Current standing and source notices remain per match.
+
 Ordinary discovery factors identical acquisition-declaration fields once per
 corpus in `coverage.declared_input_groups`. Each declaration inherits its group's
 `shared` fields; combining them reconstructs the complete declaration without

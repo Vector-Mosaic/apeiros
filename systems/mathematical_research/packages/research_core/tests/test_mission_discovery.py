@@ -343,6 +343,96 @@ class DiscoveryCoreTests(unittest.TestCase):
                         self.assertEqual(item["newer_revision"]["handle"], f"evidence:{first.evidence_id}@{second.revision}")
                         self.assertEqual(item["newer_revision"]["as_of_project_commit"], cut)
 
+    @staticmethod
+    def _indexed_strategy_projection(source, document):
+        from research_core.discovery_semantic import semantic_passages
+        from research_core.json_support import canonical_json_bytes
+
+        source = deep_thaw(source)
+        digest = hashlib.sha256(canonical_json_bytes(document)).hexdigest()
+        source["original"]["sha256"] = digest
+        source["metadata"]["discovery_extraction"]["source_projection_sha256"] = digest
+        source["passages"] = semantic_passages(document, kind="strategy", representation="semantic_owner_projection")
+        return source
+
+    def _strategy_discovery_sources(self):
+        from research_core.discovery_feed import source_from_selector
+        from research_core.mission_operation_contract import RECORD_STRATEGY
+
+        sources = []
+        for comparison in ("Check the finite estimate.", "Investigate the uniform estimate."):
+            written = self.fixture._execute(RECORD_STRATEGY, {
+                "mission_continuation": "continue", "integrated_comparison": comparison,
+                "reconsideration_conditions": [{"condition": "New mathematical evidence changes the plan."}],
+            }, executive_epoch_id=self.epoch)
+            self.assertEqual(written["status"], "completed", written)
+            with self.service._store.direct_recovery_read_scope():
+                cut = self.service._store.read_root_retrieval_cut()["project_commit"]
+                sources.append(source_from_selector(self.service, {"source_family": "strategies",
+                    "identity": "strategy.theta.1", "revision": written["result"]["revision"]}, cut=cut))
+        first, current = sources
+        handle = first["metadata"]["source_handle"]
+        item, = self.fixture._query(self.epoch, "read", ids=[handle])["items"]
+        self.assertEqual(hashlib.sha256(item["readable_content"].encode()).hexdigest(), first["original"]["sha256"])
+        historical = json.loads(item["readable_content"])
+        # The earlier feed used the same semantic units, with just the derived metrics absent.
+        del historical["portfolio_metrics"]
+        return self._indexed_strategy_projection(first, historical), historical, current, cut
+
+    def test_strategy_discovery_preserves_pre_metrics_and_current_projections(self):
+        old, historical, current, cut = self._strategy_discovery_sources()
+        hits = [{"source": source, "passage": source["passages"][0],
+                 "handle": "rd1:" + source["original"]["sha256"] + ":p1"} for source in (old, current)]
+        query = {"mode": "discover", "purpose": "Compare successive estimates.",
+                 "query": "estimate", "corpora": ["internal"]}
+        with self.service._store.direct_recovery_read_scope():
+            with mock.patch.object(discovery, "_request", return_value=self.response(deep_thaw(hits))):
+                page, _ = discovery.retrieve(self.service, query, cut=cut, position=None)
+            self.assertEqual([item["passage"] for item in page["items"]], [hit["passage"] for hit in hits])
+            selection = page["items"][0]["read"]
+            with mock.patch.object(discovery, "_request", return_value={
+                    "status": "ok", "index_id": "index.test", "snapshot": 3, **deep_thaw(hits[0])}):
+                read, _ = discovery.retrieve(self.service, selection, cut=cut, position=None)
+            self.assertEqual(read["items"][0]["passage"], hits[0]["passage"])
+            self.assertEqual(read["items"][0]["source"]["original"], old["original"])
+            with mock.patch.object(discovery, "_request", return_value=self.response(deep_thaw(hits))):
+                latest, _ = discovery.retrieve(self.service, {**query, "revision_scope": "current"}, cut=cut, position=None)
+            self.assertEqual([item["passage"] for item in latest["items"]], [hits[1]["passage"]])
+        for mode, options in (("read", {}), ("history_read", {"include_raw_bodies": False})):
+            item, = self.fixture._query(self.epoch, mode, ids=[old["metadata"]["source_handle"]], **options)["items"]
+            document = json.loads(item["readable_content"])
+            self.assertIn("selected_bet_count", document.pop("portfolio_metrics"))
+            self.assertEqual(document, historical)
+
+    def test_strategy_discovery_rejects_altered_pre_metrics_sources(self):
+        old, historical, current, cut = self._strategy_discovery_sources()
+        metadata = old["metadata"]
+        extraction = metadata["discovery_extraction"]
+        # Even internally consistent re-hashes cannot change the authenticated scientific content.
+        defects = {
+            "comparison": self._indexed_strategy_projection(old, {**historical, "integrated_comparison": "Altered."}),
+            "requests": self._indexed_strategy_projection(old, {**historical, "formal_requests": [{"bet": "Altered."}]}),
+            "payload": {**old, "metadata": {**metadata, "payload_sha256": current["metadata"]["payload_sha256"]}},
+            "identity": {**old, "source_id": current["source_id"]},
+            "work": {**old, "work_id": "internal-" + "a" * 64},
+            "binding": {**old, "metadata": {**metadata, "source_binding": current["metadata"]["source_binding"]}},
+            "revision": {**old, "metadata": {**metadata, "source_handle": current["metadata"]["source_handle"]}},
+            "origin": {**old, "source_commit": current["source_commit"],
+                       "metadata": {**metadata, "source_binding": current["metadata"]["source_binding"]}},
+            "extraction": {**old, "metadata": {**metadata, "discovery_extraction": {
+                **extraction, "source_projection_sha256": current["original"]["sha256"]}}},
+        }
+        with self.service._store.direct_recovery_read_scope():
+            checked = {}
+            read = self.service._store.read_indexed_observation_owner
+            with mock.patch.object(self.service._store, "read_indexed_observation_owner", wraps=read) as lookup:
+                for hit in (old, deep_thaw(old)):
+                    self.assertTrue(discovery._source_authorized(self.service, hit, cut, canonical_cache=checked))
+                self.assertEqual(lookup.call_count, 1)
+            for defect, source in defects.items():
+                with self.subTest(defect=defect), self.assertRaises(WorkspaceIntegrityError):
+                    discovery._source_authorized(self.service, source, cut, canonical_cache=checked)
+
     def test_canonical_discovery_exposes_complete_authenticated_record_read(self):
         from research_core.discovery_feed import _scope, source_from_canonical_record
         from research_core.discovery_semantic import canonical_records

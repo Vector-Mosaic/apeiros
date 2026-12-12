@@ -124,6 +124,44 @@ def _external_library_request(payload: Mapping[str, Any], *, source_read: bool =
     return result
 
 
+def _strategy_before_metrics(service: Any, source: Mapping[str, Any], item: Mapping[str, Any],
+                             cut: int, digest: str) -> bool:
+    """Verify the one earlier Mission-wide Strategy projection still held by Discovery."""
+    from .discovery_feed import _scope, source_identity
+    from .json_support import canonical_json_bytes, loads_strict_json
+
+    metadata = source["metadata"]
+    handle = metadata["source_handle"]
+    kind, identity, revision = service._parse_retrieval_id(handle)
+    if (kind != "strategy" or revision is None or item["id"] != handle
+            or metadata.get("owner_handle") != handle or metadata.get("source_family") != "strategies"
+            or source.get("version") != str(revision) or source["original"].get("locator") != handle
+            or metadata.get("discovery_extraction") != {
+                "recipe": "core-authorized-linked-semantic-units-v3", "complete": True,
+                "source_projection_sha256": digest}):
+        return False
+    # _exact_read authenticated the body at this cut. Bind the old extraction
+    # to its exact revision and origin without a second scientific body read.
+    selected = service._store.read_indexed_observation_reference(
+        mission_id=service._mission_id, kind=kind, identity=identity,
+        revision=revision, source_project_commit=cut)
+    if (selected is None or selected[0]["payload_sha256"] != metadata.get("payload_sha256")
+            or selected[1] != source["source_commit"]):
+        return False
+    origin = _scope(service, service._store.read_observation_cut(cut_project_commit=selected[1]))
+    if (metadata.get("source_binding") != scientific_binding(origin)
+            or source.get("source_id") != source_identity(origin, handle)
+            or source.get("work_id") != source_identity(origin, handle, work=True)):
+        return False
+    # Reconstruct from Core's own rendering, never from text supplied by the
+    # reader. The older projection contains every bet and formal request.
+    document = loads_strict_json(item["readable_content"])
+    if "portfolio_metrics" not in document:
+        return False
+    del document["portfolio_metrics"]
+    return hashlib.sha256(canonical_json_bytes(document)).hexdigest() == digest
+
+
 def _source_authorized(service: Any, source: Mapping[str, Any], cut: int, *, current: bool = False,
                        canonical_cache: dict[str, Any] | None = None) -> bool:
     """Recheck live source custody before exposing any cached internal body."""
@@ -193,14 +231,25 @@ def _source_authorized(service: Any, source: Mapping[str, Any], cut: int, *, cur
             if bound["blob_sha256"] != expected_digest:
                 raise WorkspaceIntegrityError("derived discovery source differs from committed Capture bytes")
             return True
-        item = _exact_read(service, handle, source_project_commit=cut, include_publication_standing=False)
-        if item.get("status") != "readable":
-            return False
-        if handle.startswith(("candidate:", "evidence:")) and item["id"] != handle:
-            raise WorkspaceIntegrityError("internal discovery working record lacks its exact revision")
-        actual = hashlib.sha256(item["readable_content"].encode("utf-8")).hexdigest()
-        if actual != expected_digest:
-            raise WorkspaceIntegrityError("derived discovery projection differs from its exact scientific source")
+        # Many matches can come from one large Strategy. Reuse only a verified
+        # source descriptor within this single held read. Current standing and
+        # all passage-specific qualifications still apply to each occurrence.
+        strategy_key = None
+        if canonical_cache is not None and handle.startswith("strategy:"):
+            from .json_support import canonical_json_bytes
+            strategy_key = ("strategy_projection", cut, hashlib.sha256(canonical_json_bytes(source)).digest())
+        if strategy_key is None or canonical_cache is None or strategy_key not in canonical_cache:
+            item = _exact_read(service, handle, source_project_commit=cut, include_publication_standing=False)
+            if item.get("status") != "readable":
+                return False
+            if handle.startswith(("candidate:", "evidence:", "strategy:")) and item["id"] != handle:
+                raise WorkspaceIntegrityError("internal discovery working record lacks its exact revision")
+            actual = hashlib.sha256(item["readable_content"].encode("utf-8")).hexdigest()
+            if actual != expected_digest and not (handle.startswith("strategy:") and
+                    _strategy_before_metrics(service, source, item, cut, expected_digest)):
+                raise WorkspaceIntegrityError("derived discovery projection differs from its exact scientific source")
+            if strategy_key is not None and canonical_cache is not None:
+                canonical_cache[strategy_key] = True
         if current:
             kind, identity, revision = service._parse_retrieval_id(handle)
             head = _owner(service, kind, identity, None, source_project_commit=cut)
