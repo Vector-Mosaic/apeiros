@@ -7,6 +7,7 @@ import path from 'node:path'
 import test from 'node:test'
 
 import type { ManagedParticipantCommandOutcome } from '../../../packages/codex-thread-core/dist/index.js'
+import { CalculationDeployment } from './participant-calculation-deployment.js'
 import { CalculationRegistrationAttempt, ParticipantCalculations, calculationPlanDigest, calculationInlineCommand, calculationSavedBasis, hasUnverifiedLocalExit, isFailedCalculationWithoutReceipt, matchesFailedCalculationExit, parseCalculationPlan, verifyCalculationPlanSupport, verifyRetainedCompletedCalculation,
   type CalculationOwners, type CalculationPlan, type CalculationOriginal, type CalculationTarget, type CalculationDemonstrationWitness, type CalculationDisposition } from './participant-calculations.js'
 import { ParticipantOperationCustody } from './participant-results.js'
@@ -229,6 +230,135 @@ test('actual runtime preserves saved closed-custody work and rejects changed mat
   assert.deepEqual(unavailable.files, [], 'changed files cannot be returned as usable saved work')
   assert.deepEqual(f.calls, calls, 'reconciliation never polls, interrupts or resurrects a closed Session')
   assert.equal(f.stops(), 0)
+})
+
+test('a calculation reports only matching progress and keeps a settled failure separate from its result', async t => {
+  const f = await fixture(t)
+  const { plan, store } = f
+  plan.progress.identity = 'workstation_control.rh_calculation_progress.v1'
+  const inspect = async () => (await store.inspect(caller.executionId, plan.calculationId)).diagnostics!
+  await store.requestLaunch('launch', caller, plan)
+  assert.equal((await inspect()).progress.state, 'unavailable')
+  f.launch()
+  const progress = { schemaVersion: plan.progress.identity, calculationId: plan.calculationId, runToken: plan.runToken,
+    sourceIdentity: plan.source.identity, unit: 'segments', completed: 60, total: 100, initialCompleted: 40, elapsedSeconds: 5 }
+  const publish = (changes: JsonObject) => fs.promises.writeFile(plan.progress.reference, JSON.stringify({ ...progress, ...changes }))
+  await publish({})
+  const sample = await inspect()
+  assert.equal(sample.execution.state, 'continuing')
+  assert.equal(sample.progress.ratePerSecond, 4)
+  assert.equal(sample.progress.estimatedRemainingSecondsAtSample, 10)
+  assert.equal(sample.progress.runToken, undefined)
+  assert.equal(typeof sample.storage.workspaceAvailableBytes, 'number')
+  assert.deepEqual(sample.storage.physical, { state: 'unconfigured' })
+  for (const changes of [{ calculationId: 'other' }, { runToken: 'prior' }, { sourceIdentity: 'new' }]) {
+    await publish(changes)
+    assert.deepEqual((await inspect()).progress, { state: 'binding_mismatch' })
+  }
+  for (const changes of [{ initialCompleted: 65 }, { total: 55 }, { total: 100.1 }, { elapsedSeconds: -1 },
+    { unit: 'secret/path' }, { failureCode: 'private diagnostic text' }, { payload: 'private diagnostic text' }]) {
+    await publish(changes)
+    assert.deepEqual((await inspect()).progress, { state: 'invalid' })
+  }
+  await publish({ elapsedSeconds: 0 })
+  assert.equal((await inspect()).progress.estimatedRemainingSecondsAtSample, null)
+  await fs.promises.writeFile(plan.progress.reference, 'a'.repeat(65537))
+  assert.deepEqual((await inspect()).progress, { state: 'invalid' })
+  const external = path.join(f.root, 'outside')
+  await fs.promises.rename(plan.progress.reference, external)
+  await fs.promises.writeFile(external, JSON.stringify(progress))
+  await fs.promises.symlink(external, plan.progress.reference)
+  assert.deepEqual((await inspect()).progress, { state: 'invalid' })
+  await fs.promises.unlink(plan.progress.reference)
+  await publish({ failureCode: 'check_failed' })
+  f.finish(1)
+  f.descendants('unestablished')
+  assert.equal((await inspect()).execution.nativeExit, 'unconfirmed')
+  f.descendants('settled')
+  const failure = await inspect()
+  assert.equal(failure.execution.nativeExit, 'nonzero_without_verified_result')
+  assert.equal(failure.execution.issue, 'receipt_absent')
+  assert.equal(failure.execution.result, 'unresolved')
+  assert.equal(failure.execution.exitCode, 1)
+  assert.equal(failure.progress.failureCode, 'check_failed')
+  assert.equal(failure.progress.estimatedRemainingSecondsAtSample, null)
+  await fs.promises.writeFile(plan.stateReceiptPath, '{bad')
+  assert.equal((await inspect()).execution.issue, 'invalid_receipt_json')
+  assert.equal((await store.continuation(caller.executionId, plan.calculationId)).resume, null)
+  assert.equal(f.stops(), 0)
+})
+
+test('shared physical headroom requires a fresh independently selected observation', async t => {
+  const f = await fixture(t)
+  const headroom = path.join(f.root, 'headroom.json')
+  const deployment = new CalculationDeployment({ headroom }, process.getuid!())
+  const store = new ParticipantCalculations({ ...f.options, deployment })
+  const physical = async () => ((await store.capabilities(caller)).storage as JsonObject).physical as JsonObject
+  const sample = { schemaVersion: 'workstation_control.rh_calculation_headroom.v1', sampledAt: new Date().toISOString(),
+    physicalAvailableBytes: 12345, volume: '/example/research-data' }
+  const publish = (changes: JsonObject) => fs.promises.writeFile(headroom, JSON.stringify({ ...sample, ...changes }), { mode: 0o600 })
+  assert.equal((await physical()).state, 'unavailable')
+  await publish({})
+  assert.deepEqual(await physical(), { state: 'observed', sampledAt: sample.sampledAt, physicalAvailableBytes: 12345, volume: '/example/research-data' })
+  for (const [delta, state] of [[-125_000, 'stale'], [60_000, 'future']] as const) {
+    await publish({ sampledAt: new Date(Date.now() + delta).toISOString() })
+    const result = await physical()
+    assert.equal(result.state, state)
+    assert.equal(result.physicalAvailableBytes, undefined)
+  }
+  for (const change of [{ volume: '/' }, { sampledAt: '2026-02-30T20:00:00Z' }, { physicalAvailableBytes: -1 }, { schemaVersion: 'v2' }]) {
+    await publish(change)
+    assert.deepEqual(await physical(), { state: 'invalid' })
+  }
+  await publish({})
+  await fs.promises.chmod(headroom, 0o666)
+  assert.deepEqual(await physical(), { state: 'invalid' })
+})
+
+test('manifest identities cover entrypoint and dependencies on admission and retry while original results survive upgrades', async t => {
+  const f = await fixture(t)
+  const root = path.join(f.root, 'release')
+  await fs.promises.mkdir(root, { mode: 0o755 })
+  const deployment = new CalculationDeployment({ root }, process.getuid!())
+  const store = new ParticipantCalculations({ ...f.options, deployment })
+  const manifest = path.join(root, 'manifest.json'), dependency = path.join(root, 'table.bin')
+  const identity = (data: string) => 'sha256:' + createHash('sha256').update(data).digest('hex')
+  const contents = 'input'.repeat(70000)
+  await fs.promises.writeFile(path.join(root, 'run'), 'program', { mode: 0o555 })
+  await fs.promises.writeFile(dependency, contents, { mode: 0o600 })
+  const operation = { id: 'sum', version: '1', description: 'Integer sum', backend: 'cpu', entrypoint: 'run' }
+  const files = [{ path: 'run', identity: identity('program') }, { path: 'table.bin', identity: identity(contents) }]
+  const data = { schemaVersion: 'mathematical_research.calculation_package.v1', packageId: 'stage-1', files, operations: [operation] }
+  const publish = (change: JsonObject) => fs.promises.writeFile(manifest, JSON.stringify({ ...data, ...change }), { mode: 0o600 })
+  for (const change of [{ files: [files[0], files[0]] }, { files: [files[1]] }, { operations: [operation, operation] },
+    { runtime: [] }, { runtime: [{ ...files[0], path: dependency }] },
+    { runtime: [{ path: '/usr/bin/python3.12', identity: identity('changed') }] },
+    { operations: [{ ...operation, entrypoint: '../run' }] }, { files: [...files, { ...files[0], path: './run' }] }]) {
+    await publish(change)
+    assert.deepEqual(await deployment.tools(), { state: 'invalid' })
+  }
+  await publish({})
+  const calculationPackage = { packageId: data.packageId, identity: identity(JSON.stringify(data)) }
+  assert.deepEqual((await store.capabilities(caller)).calculationTools, { state: 'installed', calculationPackage,
+    operations: [{ ...operation, entrypoint: path.join(root, 'run') }] })
+  f.plan.parameters = { calculationPackage }
+  await assert.rejects(f.store.requestLaunch('missing', caller, f.plan), /calculation_package_unavailable/)
+  await assert.rejects(store.requestLaunch('wrong', caller, { ...f.plan,
+    parameters: { calculationPackage: { ...calculationPackage, identity: identity('other') } } }), /calculation_package_changed/)
+  assert.equal(await store.read(caller.executionId, f.plan.calculationId), null)
+  assert.equal((await store.requestLaunch('one', caller, f.plan)).status, 'launch_requested')
+  f.owners.canRetryUnlaunched = async () => true
+  await fs.promises.writeFile(dependency, contents.slice(1) + 'x')
+  await assert.rejects(store.requestLaunch('retry', caller, f.plan), /calculation_package_unavailable/)
+  f.launch()
+  f.finish(0)
+  await f.receipt('completed')
+  assert.equal((await store.requestLaunch('recover', caller, f.plan)).status, 'existing_launch')
+  assert.equal((await store.inspect(caller.executionId, f.plan.calculationId)).diagnostics!.execution.result, 'completed')
+  await fs.promises.unlink(dependency)
+  await fs.promises.writeFile(path.join(f.root, 'outside'), contents)
+  await fs.promises.symlink(path.join(f.root, 'outside'), dependency)
+  assert.deepEqual(await deployment.tools(), { state: 'invalid' })
 })
 
 test('prelaunch custody is attributed and cannot be registered after launch or silently rebound', async t => {
@@ -1176,10 +1306,11 @@ function canonicalFixture(value: unknown): string {
   return encoded
 }
 
-test('actual inline calculation binds qualified saved-work resumption and keeps its arithmetic through Host stopping', { skip: process.platform !== 'linux' }, async t => {
+async function inlineLifecycle(t: test.TestContext, program: string, deployment?: CalculationDeployment) {
   const f = await fixture(t)
+  if (deployment) f.store = new ParticipantCalculations({ ...f.options, deployment })
   f.nativeSession('fixture-native-session')
-  await fs.promises.writeFile(f.source, cooperativeSource, { mode: 0o400 })
+  await fs.promises.writeFile(f.source, program, { mode: 0o400 })
   const sourceText = await fs.promises.readFile(f.source, 'utf8')
   const source = { reference: 'capture-artifact:fixture-program#0', identity: 'sha256:' + createHash('sha256').update(sourceText).digest('hex') }
   const materialReadback = { mission_id: 'rh', materials: [{ reference: source.reference, requested_identity: source.identity,
@@ -1214,7 +1345,8 @@ test('actual inline calculation binds qualified saved-work resumption and keeps 
     // Use the native tool's real outer-shell shape, not a direct env launch
     // that bypasses the command wrapper. Both exec boundaries preserve the
     // cooperative workload's actual exit status after group SIGINT.
-    const child = spawn('/bin/sh', ['-c', plan.command], { cwd: plan.cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn('/bin/sh', ['-c', plan.command], { cwd: plan.cwd, detached: true, stdio: ['ignore', 'ignore', 'pipe'],
+      ...(deployment ? { env: { PATH: '/usr/bin:/bin' } } : {}) })
     const original: CalculationOriginal = { command: plan.command, cwd: plan.cwd, sourceCommandMatches: true,
       target: { ...actor, turnId: 'turn-' + plan.runToken, itemId: 'item-' + plan.runToken, processId: String(child.pid) } }
     const run = { original, child, done: Promise.resolve<number | null>(null), exited: false, exitCode: null as number | null, errors: '' }
@@ -1267,6 +1399,11 @@ test('actual inline calculation binds qualified saved-work resumption and keeps 
     return { reference: { reference: 'participant-operation:' + encodeURIComponent(caller.executionId) + '#' + encodeURIComponent(operationId), identity: 'sha256:' + original.requestDigest },
       original, command: run.original, terminal: await f.store.readDemonstrationReceipt(sourceText, run.original, response) } satisfies CalculationDemonstrationWitness
   }
+  return { f, sourceText, source, materialReadback, witnesses, makePlan, launch, progress, witness, interrupts: () => interrupts }
+}
+
+test('actual inline calculation binds qualified saved-work resumption and keeps its arithmetic through Host stopping', { skip: process.platform !== 'linux' }, async t => {
+  const { f, sourceText, materialReadback, witnesses, makePlan, launch, progress, witness, interrupts } = await inlineLifecycle(t, cooperativeSource)
   const demoPlan = makePlan('demonstration-stopped')
   const demo = launch(demoPlan)
   await progress(demoPlan)
@@ -1283,6 +1420,10 @@ test('actual inline calculation binds qualified saved-work resumption and keeps 
   assert.match(await fs.promises.readFile(demoResumePlan.progress.reference, 'utf8'), new RegExp('^resumed-through:' + savedBasis.progress.completed + '\\n'))
   const plan = makePlan('actual-registered', 900)
   assert.equal(verifyCalculationPlanSupport('rh', plan, materialReadback, witnesses).state, 'supported')
+  const changedPackage = { ...plan, parameters: { ...plan.parameters,
+    calculationPackage: { packageId: 'changed', identity: 'sha256:' + 'a'.repeat(64) } } }
+  changedPackage.command = calculationInlineCommand(sourceText, changedPackage)
+  assert.equal(verifyCalculationPlanSupport('rh', changedPackage, materialReadback, witnesses).evidence.reason, 'demonstration_calculation_package_changed')
   assert.equal(verifyCalculationPlanSupport('rh', { ...plan, command: 'python mutable.py ' + plan.runToken }, materialReadback, witnesses).state, 'unverified')
   const changedInput = { ...plan, inputs: [{ reference: 'capture-artifact:missing-input#0', identity: 'sha256:' + '0'.repeat(64) }] }
   changedInput.command = calculationInlineCommand(sourceText, changedInput)
@@ -1302,7 +1443,7 @@ test('actual inline calculation binds qualified saved-work resumption and keeps 
   assert.equal(running.state, 'continuing')
   assert.equal(running.target?.processId, String(actual.child.pid))
   await progress(plan, (await fs.promises.stat(plan.progress.reference)).size)
-  assert.equal(interrupts, 1, 'the only interrupt so far was the qualification demonstration')
+  assert.equal(interrupts(), 1, 'the only interrupt so far was the qualification demonstration')
   await f.store.stop(caller.executionId, plan.calculationId, 'account-switch')
   assert.equal(await actual.done, 75, actual.errors)
   const saved = await f.store.stop(caller.executionId, plan.calculationId, 'account-switch')
@@ -1344,7 +1485,142 @@ test('actual inline calculation binds qualified saved-work resumption and keeps 
   assert.deepEqual(completed.receipt!.resumedFrom, basis)
   assert.deepEqual(completed.receipt!.resumedMaterials, localMaterials)
   assert.equal((await f.store.continuation(successor.executionId, actualResume.calculationId)).resume, null)
-  assert.equal(interrupts, 2, 'demonstration stop and registered stop only; completed work is not restarted')
+  assert.equal(interrupts(), 2, 'demonstration stop and registered stop only; completed work is not restarted')
+})
+
+test('installed staging level90 calculation supports measured interruption, qualified automatic launch and exact saved resumption', {
+  skip: process.env.VM_RH_TEST_INSTALLED_CALCULATION !== '1',
+}, async t => {
+  const root = process.env.VM_RH_CALCULATION_ROOT
+  assert.ok(root && path.isAbsolute(root), 'select the installed staging calculation root explicitly')
+  const deployment = CalculationDeployment.selected(path.dirname(path.dirname(root)))
+  const tools = await deployment.tools()
+  assert.equal(tools.state, 'installed', 'the staging Host must verify the installed manifest and every file')
+  const operation = tools.operations.find(op => op.id === 'level90' && op.backend === 'cpu')
+  assert.ok(operation && path.isAbsolute(operation.entrypoint))
+  const program = 'exec /usr/bin/python3 -I -B ' + shellQuote(operation.entrypoint) + ' managed'
+  const { f, source, witnesses, launch, witness, interrupts } = await inlineLifecycle(t, program, deployment)
+  const parameters = { calculationPackage: tools.calculationPackage, operation: 'level90', samples: 4096 }
+  const makePlan = (name: string, resumeFrom: CalculationPlan['resumeFrom'] = null) => {
+    const plan: CalculationPlan = { ...f.plan, purpose: 'Check the sampled level-90 center against its exact controls.',
+      calculationId: name, runToken: randomUUID(), source, parameters, inputs: [], resumeFrom,
+      progress: { reference: path.join(f.workspace, name + '.progress.json'), identity: 'workstation_control.rh_calculation_progress.v1' },
+      stateReceiptPath: path.join(f.workspace, name + '.receipt.json'),
+      qualification: { sourceIdentity: source.identity, evidence: witnesses.map(row => row.reference),
+        stoppingMechanism: 'SIGINT to the managed group saves completed blocks.',
+        resumptionMechanism: 'Read the archive in the original saved basis.',
+        repeatedWorkBound: 'Uncommitted blocks and the final center comparison.',
+        compatibility: 'Same package, sample selection and source.' },
+      resume: { owner: 'current participant', instructions: 'Supply the original checkpoint and exact parameters.', needed: [] } }
+    plan.command = calculationInlineCommand(program, plan)
+    return plan
+  }
+  const awaitWork = async (plan: CalculationPlan, run: ReturnType<typeof launch>) => {
+    const limit = Date.now() + 120_000
+    while (!run.exited && Date.now() < limit) {
+      try {
+        const sample = JSON.parse(await fs.promises.readFile(plan.progress.reference, 'utf8'))
+        assert.equal(sample.schemaVersion, plan.progress.identity)
+        assert.equal(sample.sourceIdentity, plan.source.identity)
+        assert.equal(sample.calculationId, plan.calculationId)
+        assert.equal(sample.runToken, plan.runToken)
+        if (sample.completed > 0 && sample.completed < sample.total) return
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      }
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    assert.fail('No partial level90 progress before interruption. Exit=' + run.exitCode + ' ' + run.errors)
+  }
+  const verifyFiles = async (files: CalculationDisposition['files']) => {
+    for (const file of files) {
+      assert.equal((await fs.promises.stat(file.path)).size, file.size)
+      assert.equal('sha256:' + await fileDigest(file.path), file.identity)
+    }
+  }
+  const checkedResult = async (files: CalculationDisposition['files']) => {
+    await verifyFiles(files)
+    const reportFile = files.find(file => path.basename(file.path) === 'report.json')
+    assert.ok(reportFile)
+    const report = JSON.parse(await fs.promises.readFile(reportFile.path, 'utf8'))
+    assert.equal(report.schema, 'center-comparison.v1')
+    assert.equal(report.profile, 'jet')
+    assert.equal(report.generation.rows, parameters.samples)
+    assert.ok(report.generation.resumed_blocks > 0)
+    assert.equal(report.cases.length, 1)
+    const result = report.cases[0]
+    assert.ok(result.trials.length > 0)
+    assert.match(result.input_sha256, /^[0-9a-f]{64}$/)
+    assert.match(result.response_sha256, /^[0-9a-f]{64}$/)
+    return { input: result.input_sha256, response: result.response_sha256, outer: result.outer }
+  }
+  // Establish the qualification from an actual controlled stop and resumption,
+  // including the native command comparison and the retained operation evidence.
+  const demoPlan = makePlan('level90-demo')
+  const demo = launch(demoPlan)
+  await awaitWork(demoPlan, demo)
+  witnesses.push(await witness(demo, 'interrupt', 'level90-interrupt'))
+  assert.equal(await demo.done, 75, demo.errors)
+  const stopped = await witness(demo, 'poll', 'level90-saved')
+  witnesses.push(stopped)
+  assert.equal(stopped.terminal?.receipt.disposition, 'saved')
+  await verifyFiles(stopped.terminal!.files)
+  const replay = launch(makePlan('level90-demo-resume', calculationSavedBasis(stopped.terminal!.receipt, caller.executionId)))
+  assert.equal(await replay.done, 0, replay.errors)
+  const verified = await witness(replay, 'poll', 'level90-completed')
+  witnesses.push(verified)
+  assert.equal(verified.terminal?.receipt.disposition, 'completed')
+  const expected = await checkedResult(verified.terminal!.files)
+
+  const start = async (plan: CalculationPlan) => {
+    const permit = await f.store.requestLaunch(randomUUID(), caller, plan)
+    assert.equal(permit.status, 'launch_requested')
+    assert.deepEqual(permit.managed_calculation_launch, { command: plan.command, cwd: plan.cwd,
+      calculation_id: plan.calculationId, run_token: plan.runToken })
+    assert.equal((await f.store.read(caller.executionId, plan.calculationId))?.admission.state, 'supported')
+    return launch(plan)
+  }
+  const first = makePlan('level90-registered')
+  const running = await start(first)
+  await awaitWork(first, running)
+  const sample = (await f.store.inspect(caller.executionId, first.calculationId)).diagnostics!.progress
+  assert.equal(sample.state, 'reported')
+  assert.ok(Number(sample.completed) > 0 && Number(sample.ratePerSecond) > 0)
+  await f.store.stop(caller.executionId, first.calculationId, 'stage-stop')
+  assert.equal(await running.done, 75, running.errors)
+  const saved = await f.store.stop(caller.executionId, first.calculationId, 'stage-stop')
+  assert.equal(saved.disposition, 'saved')
+  assert.equal(saved.receipt!.exitCode, 75)
+  assert.equal(saved.files.length, 1)
+  assert.equal(path.basename(saved.files[0]!.path), 'checkpoint.tar')
+  await verifyFiles(saved.files)
+  const basis = calculationSavedBasis(saved.receipt!, caller.executionId)
+  const continuation = await f.store.continuation(caller.executionId, first.calculationId)
+  assert.deepEqual((continuation.resume as JsonObject).resumeFrom, basis)
+  const changed = makePlan('level90-mismatched', basis)
+  changed.parameters = { ...parameters, calculationPackage: { ...tools.calculationPackage,
+    identity: 'sha256:' + createHash('sha256').update('different package').digest('hex') } }
+  changed.command = calculationInlineCommand(program, changed)
+  await assert.rejects(f.store.requestLaunch('wrong-package', caller, changed), /calculation_package_changed/)
+  assert.equal(await f.store.read(caller.executionId, changed.calculationId), null)
+  const next = makePlan('level90-resumed', basis)
+  const final = await start(next)
+  assert.equal(await final.done, 0, final.errors)
+  const { calculation, diagnostics } = await f.store.inspect(caller.executionId, next.calculationId)
+  assert.equal(diagnostics?.execution.result, 'completed')
+  assert.equal(diagnostics?.progress.state, 'reported')
+  assert.equal(diagnostics?.progress.completed, diagnostics?.progress.total)
+  assert.ok(Number(diagnostics?.progress.initialCompleted) > 0)
+  const terminal = calculation?.retainedTerminal
+  assert.ok(terminal)
+  assert.equal(terminal.receipt.exitCode, 0)
+  assert.equal(terminal.receipt.progress.completed, terminal.receipt.progress.total)
+  assert.deepEqual(terminal.receipt.resumedFrom, basis)
+  assert.deepEqual(terminal.receipt.parameters, parameters)
+  assert.deepEqual(await checkedResult(terminal.files), expected)
+  assert.equal(interrupts(), 2)
+  t.diagnostic(JSON.stringify({ operation: operation.id, package: tools.calculationPackage.identity,
+    interruptedAt: sample, resumed: diagnostics?.progress, verifiedResponse: expected.response }))
 })
 
 test('stoppedByServiceExit settles pre-crash failed_without_receipt and not_launched lost-session calculations while checking receipt absence on disk', async t => {

@@ -1,0 +1,169 @@
+"""Small storage, recovery and aggregation controls. The installed run exercises real centers."""
+
+from __future__ import annotations
+
+import copy
+import io
+import json
+from contextlib import redirect_stdout
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+if __package__:
+    from . import stream as batch
+else:
+    import stream as batch
+
+q = batch.q
+
+
+def example():
+    plan = {"schema": "level90-plan.v1", "center": {"x": [1, 8], "y": [1, 1]}, "n": 1009,
+            "characters": [{"j": 4, "b": 0, "c": 0}],
+            "terms": [{"pattern": 0, "x": 4, "y": 2, "sign": 1}]}
+    other = copy.deepcopy(plan)
+    other["center"]["x"] = [-2, 7]
+    return {"schema": "level90-batch.v1", "plans": [plan, other, plan]}
+
+
+class StreamTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.args = SimpleNamespace(out=root / "run", batch=root / "input",
+                                    binary=Path(sys.executable), comparator=None)
+        self.args.out.mkdir()
+        self.args.batch.write_bytes(q.canonical(example()))
+        self.invoked = []
+        self.stop = None
+        self.enterContext(patch.object(batch.geo, "ROWS", 2))
+        self.enterContext(patch.object(batch, "STEPS", 3))
+        self.enterContext(patch.object(batch, "invoke", self.simulate_center))
+        self.enterContext(redirect_stdout(io.StringIO()))
+
+    def simulate_center(self, args, index, plan, progress):
+        # Exercise the actual numerical checkpoint format on two tiny rows.
+        # No simulated arithmetic is used as numerical qualification.
+        active = args.out / "active"
+        active.mkdir(exist_ok=True)
+        cases = [dict(plan_sha256=plan[1], rows=2, labels="plan")]
+        blocks = {"jet-0": [0], "jet-1": [1]}
+        state = q.Checkpoints(active, {"cases": cases, "blocks": blocks}, [*blocks, "jets"])
+        self.invoked.append((index, state.finished_jets))
+        data = bytes(batch.geo.WIDTH * batch.geo.COLUMNS)
+        for key in blocks:
+            if key not in state.done:
+                q.publish(state.parts / (key + ".q144"), data)
+                state.save(key, {"errors": ["0"], "sha256": q.sha(data)})
+                if self.stop == index:
+                    return None
+        for name in ("center.request", "center.expected"):
+            q.publish(active / name, data)
+        real = 2**210 if index != 1 else 7 - 2**211
+        outer = dict(real=str(real), imag="-9", denominator_bits=879, error_numerator="19",
+                     error_denominator_bits=192, error_scope=dict(finite_error_numerator="17",
+                     taylor_tail_upper_numerator="2", charged_jet_occurrences=batch.geo.SUPPORT))
+        case = dict(**cases[0], patterns=1, records=1, outer=outer, input_sha256=q.sha(data),
+                    response_sha256=q.sha(data), executed={"method": "sparse-fused", "sha256": q.sha(data)})
+        state.save("jets", case)
+        report = dict(cases=[case], binding_sha256=state.identity, input_kind="level-90-research-center",
+                      outer_kind="research-plan")
+        raw = q.canonical(report)
+        q.publish(active / "report.json", raw)
+        state.progress("completed")
+        return {"status": "completed", "verified_cases": 1, "sha256": q.sha(raw)}
+
+    def test_reject_invalid_batches_before_launch(self):
+        for raw in (b'{"schema":"level90-batch.v1","plans":[]}',
+                    b'{"schema":"level90-batch.v1","plans":[],"plans":[]}',
+                    q.canonical(dict(example(), extra=True)),
+                    q.canonical(dict(example(), plans=[*example()["plans"], {}]))):
+            self.args.batch.write_bytes(raw)
+            with self.assertRaises(ValueError):
+                batch.run(self.args)
+        self.assertEqual(self.invoked, [])
+
+    def test_transfer_mid_center_and_exact_ordered_sum(self):
+        self.stop = 1
+        self.assertEqual(batch.run(self.args), 75)
+        old = self.args.out
+        self.assertEqual(batch.read(old / "progress.json")["completed"], 4)
+        self.assertEqual(self.invoked, [(0, 0), (1, 0)])
+        self.args.batch.write_bytes(q.canonical(example()) + b"\n")
+        with self.assertRaisesRegex(ValueError, "batch differs"):
+            batch.run(self.args)
+        self.args.batch.write_bytes(q.canonical(example()))
+        # Restore just the transferable members in a fresh workspace.
+        self.args.out = old.parent / "restored"
+        out = self.args.out
+        out.mkdir()
+        (out / "active").mkdir()
+        for name in ("binding.json", "active/binding.json"):
+            shutil.copyfile(old / name, out / name)
+        for name in ("partial", "active/partial"):
+            shutil.copytree(old / name, out / name)
+        self.stop = None
+        self.assertEqual(batch.run(self.args), 0)
+        self.assertEqual(self.invoked, [(0, 0), (1, 0), (1, 1), (2, 0)])
+        snap = batch.read(out / "progress.json")
+        self.assertEqual((snap["initialCompleted"], snap["completed"], snap["total"]), (4, 9, 9))
+        report = batch.read(out / "report.json")
+        self.assertEqual([e["index"] for e in report["center_results"]], [0, 1, 2])
+        self.assertEqual(report["outer"]["real"], "7")
+        self.assertEqual(report["outer"]["imag"], "-27")
+        self.assertEqual(report["outer"]["error_numerator"], "57")
+        self.assertEqual(report["max_active_allocated_bytes_before_release"],
+                         max(e["active_allocated_bytes_before_release"] for e in report["center_results"]))
+        self.assertFalse((out / "active").exists())
+        self.assertFalse((out / "commit.json").exists())
+        self.assertEqual(batch.run(self.args), 0)
+        self.assertEqual(len(self.invoked), 4)
+        part = out / "partial/center-1.json"
+        changed = json.loads(part.read_bytes())
+        changed["entry"]["outer"]["real"] = "100"
+        part.write_bytes(q.canonical(changed))
+        with self.assertRaisesRegex(ValueError, "partial digest"):
+            batch.run(self.args)
+
+    def test_restart_interrupted_cleanup_never_charges_center_twice(self):
+        unlink = Path.unlink
+
+        def interrupt(path, *args, **kwargs):
+            if path == self.args.out / "active/center.request":
+                raise OSError("interrupted cleanup")
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", interrupt), self.assertRaisesRegex(OSError, "interrupted"):
+            batch.run(self.args)
+        self.assertTrue((self.args.out / "partial/center-0.json").exists())
+        self.assertTrue((self.args.out / "commit.json").exists())
+        self.assertEqual(batch.run(self.args), 0)
+        self.assertEqual(self.invoked, [(0, 0), (1, 0), (2, 0)])
+
+    def test_unexpected_files_and_corrupt_payload_stop_cleanup(self):
+        out = self.args.out
+        retire = batch.retire
+
+        def extra(*args):
+            (out / "active/unrelated").write_bytes(b"keep")
+            return retire(*args)
+
+        with patch.object(batch, "retire", extra), self.assertRaisesRegex(ValueError, "unexpected"):
+            batch.run(self.args)
+        self.assertEqual((out / "active/unrelated").read_bytes(), b"keep")
+        (out / "active/unrelated").unlink()
+        (out / "active/center.request").write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "changed center scratch"):
+            batch.run(self.args)
+        self.assertTrue((out / "active/center.expected").is_file())
+        self.assertFalse((out / "partial/center-0.json").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

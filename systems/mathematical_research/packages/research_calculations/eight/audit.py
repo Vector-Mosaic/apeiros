@@ -1,0 +1,240 @@
+"""Read-only audit of completed staged blocks and the independent GP frontier."""
+
+from __future__ import annotations
+
+import argparse
+from array import array
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, replace
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import tempfile
+import time
+
+from controls import reference_moments
+from native import Native, SCALE, STRIDE, bins, curves_from, gp_check, hash_bytes, hash_file, read_rows, require
+from replay import canonical, plan, private_read, publish, stream_hash
+from tail import wheel_bound
+
+
+class Progress:
+    """A single new, job-owned mirror outside the read-only evidence."""
+
+    def __init__(self, args, tick, total):
+        self.path = getattr(args, "progress_file", None)
+        self.started, self.total, self.completed = tick, total, 0
+        self.previous = None
+        if self.path is not None:
+            destination = self.path.resolve()
+            require(self.path.parent.is_dir() and not self.path.is_symlink() and
+                    not destination.is_relative_to(args.state.resolve()) and
+                    destination not in {p.resolve() for p in
+                                        (args.lib, args.curves, args.bad, args.fallback) if p},
+                    "audit progress aliases a protected path")
+            self.path = destination
+            self.write("running")
+
+    def write(self, status):
+        if self.path is None:
+            return
+        data = canonical(dict(unit="audited_curves", completed=self.completed, total=self.total,
+                              elapsedSeconds=round(time.monotonic()-self.started, 6),
+                              status=status)) + b"\n"
+        if self.previous is None:
+            # Publish the complete first record exclusively. A prior file,
+            # including another audit's progress, must never be replaced.
+            with tempfile.NamedTemporaryFile(dir=self.path.parent) as tmp:
+                tmp.write(data)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+                os.link(tmp.name, self.path)
+        else:
+            require(private_read(self.path, 65536) == self.previous, "audit progress path changed")
+            publish(self.path, data)
+        self.previous = data
+
+    def row(self):
+        self.completed += 1
+        self.write("running")
+
+
+def member(state, identity, job):
+    data = private_read(state / "blocks" / job.name)
+    checksum, frame = data[:32], data[32:]
+    require(checksum == hashlib.sha256(frame).digest(), "corrupt block digest")
+    header, payload = frame.split(b"\n", 1)
+    record = json.loads(header)
+    require(record["job"] == asdict(job) and record["run"] == identity, "block identity mismatch")
+    require(hash_bytes(payload) == record["result"]["payload"], "block payload mismatch")
+    return record["result"], payload
+
+
+def audit_one(state, manifest, identity, row, model, native, window, pool):
+    c = replace(model, P=row["P"], T=row["T"])
+    degree = row["degree"]
+    require(degree in (3, 8) and (degree == 3 or c.P == c.T), "unsupported frontier")
+    jobs = plan(c, degree, manifest["traceSpan"], manifest["termSpan"])
+    start = max(2, c.P-window+1)
+    kmax = c.T//(c.P+1)
+    prefix = max(kmax, min(c.P, 98304))
+    expected, high = gp_check(c, prefix, [(start, c.P+1)])
+    gp_bytes = array("q", expected).tobytes()
+    require(row["verifiedPrefix"] == min(98304, c.P) and
+            hash_bytes(gp_bytes[:8*row["verifiedPrefix"]]) == row["referenceSha256"],
+            "independent GP prefix differs")
+    gp_primes = array("i", high).tobytes()
+    require(len(high) == native.pi(c.P)-native.pi(start-1), "GP frontier count mismatch")
+    last = 1
+    for _, end in bins(1, c.T+1):
+        if end > prefix+1:
+            break
+        last = end
+    reference = reference_moments(array("q", expected[:last-1]), 1, degree)
+
+    def check(job):
+        item, raw = member(state, identity, job)
+        sample = b""
+        if job.phase == "primes":
+            count = native.count(job.lo, job.end)
+            require(4*count == len(raw) and count == item["count"], "wrong prime block size")
+            if job.end > start:
+                sample = raw
+        elif job.phase == "coefficients":
+            require(len(raw) == job.bins * STRIDE[degree], "wrong moment block size")
+            bounds = native.weighted(c, job.lo, job.end, degree, raw)
+            require(bounds == (item["left"], item["right"]), "moment recontraction mismatch")
+            if job.lo < last:
+                sample = raw
+        else:
+            n = bound = 0
+            at = job.lo
+            while at < job.end:
+                end = min(job.end, c.T//(c.T//at)+1, at + min(262144, max(at//512, 1)))
+                count, allowance = native.omitted(c, at, end, gp_bytes)
+                n += count
+                bound += allowance
+                at = end
+            require(not raw and (n, bound) == (item["count"], item["error"]),
+                    "missing-prime bound mismatch")
+        return item, sample
+
+    digest = hashlib.sha256()
+    positions = {"primes": 2, "coefficients": 1, "omitted": c.P+1}
+    trace_window, moment_prefix = bytearray(), bytearray()
+    count = omitted = error = left = right = bin_count = 0
+    for job, (item, sample) in zip(jobs, pool.map(check, jobs), strict=True):
+        require(job.lo == positions[job.phase] and job.lo < job.end, "gap or duplicate block")
+        positions[job.phase] = job.end
+        digest.update(canonical([job.phase, job.lo, job.end, item["payload"]]))
+        if job.phase == "primes":
+            count += item["count"]
+            trace_window.extend(sample)
+        elif job.phase == "coefficients":
+            left += item["left"]
+            right += item["right"]
+            bin_count += job.bins
+            moment_prefix.extend(sample)
+        else:
+            omitted += item["count"]
+            error += item["error"]
+    require(positions == {"primes": c.P+1, "coefficients": c.T+1, "omitted": c.T+1},
+            "incomplete phase coverage")
+    require(count == row["includedPrimes"] == native.pi(c.P) and omitted == row["omittedPrimes"] and
+            count + omitted == native.pi(c.T), "prime count discrepancy")
+    require(len(trace_window) >= len(gp_primes) and
+            trace_window[len(trace_window)-len(gp_primes):] == gp_primes, "independent GP frontier disagrees")
+    require(moment_prefix[:len(reference)] == reference, "independent GP moment prefix disagrees")
+    require(digest.hexdigest() == row["blocksSha256"] and bin_count == row["binCount"],
+            "wrong ordered digest or bin count")
+
+    tail = native.remainder(c)
+    if manifest.get("tailPolicy", "divisor") == "wheel30":
+        wheel = wheel_bound(c)
+        require(str(tail) == row["divisorNumerator"] and str(wheel) == row["wheelNumerator"],
+                "alternate tail bound mismatch")
+        tail = min(tail, wheel)
+    lo, hi = left-error-tail, right+error+tail
+    expected_decision = "positive" if lo > 0 else "negative" if hi < 0 else "inconclusive"
+    require(row["denominator"] == str(SCALE) and row["signedNumerators"] == list(map(str, (left, right))) and
+            row["omissionNumerator"] == str(error) and row["tailNumerator"] == str(tail) and
+            row["enclosureNumerators"] == list(map(str, (lo, hi))) and row["decision"] == expected_decision,
+            "reported enclosure or decision mismatch")
+    return dict(label=c.d, blocks=len(jobs), degree=degree, primes=count, momentBins=bin_count,
+                independentPrefixTerms=last-1, gpFrontier=[start,c.P], gpFrontierPrimes=len(high),
+                decision=expected_decision)
+
+
+def audit(args):
+    tick = time.monotonic()
+    state = args.state
+    require(not state.is_symlink() and not (state / "blocks").is_symlink(), "unexpected state link")
+    manifest = json.loads(private_read(state / "run.json"))
+    identity = stream_hash(manifest)
+    report = json.loads(private_read(state / "result.json"))
+    require(manifest["schema"] == "rh.eight.v1" and report["run"] == identity and
+            report["status"] == "completed", "expected a completed eight-curve run")
+    require(hash_file(args.lib) == manifest["native"], "use the original numerical library")
+    require(hash_file(args.curves) == manifest["models"] and hash_file(args.bad) == manifest["localFactors"],
+            "different fixture data")
+    require((hash_file(args.fallback) if args.fallback else None) == manifest["fallback"],
+            "different fallback input")
+    fallback = dict(read_rows(args.fallback, 2)) if args.fallback else {}
+    curves = {c.d: c for c in curves_from(args.curves, args.bad)}
+    selected = {r["label"]: r for r in manifest["curves"]}
+    require(len(selected) == len(manifest["curves"]) and set(selected) == set(curves), "different model set")
+    primary = {r["label"]: r for r in report["results"] if r["degree"] == manifest["degree"]}
+    require(set(primary) == set(selected), "missing primary row")
+    needed = {(d,manifest["degree"]):(m["P"],m["T"]) for d,m in selected.items()}
+    for d,m in fallback.items():
+        if primary[d]["decision"] == "inconclusive":
+            needed[d,8] = m,m
+    summary = []
+    kernel = Native(args.lib, "scalar")
+    progress = Progress(args, tick, len(needed))
+    try:
+        with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            for row in report["results"]:
+                d = row["label"]
+                require(needed.pop((d,row["degree"]), None) == (row["P"], row["T"]),
+                        "duplicate, missing or unexpected row")
+                summary.append(audit_one(state, manifest, identity, row, curves[d], kernel, args.window, pool))
+                progress.row()
+        n = sum(r["blocks"] for r in summary)
+        require(not needed and n == report["total"] == report["completed"], "incomplete result coverage")
+        with os.scandir(state / "blocks") as files:
+            require(sum(e.name.endswith(".block") for e in files) == n, "unexpected checkpoint count")
+        # Old completed results remain auditable with a newer Python reader.
+        # This path never authorizes mutation or continuation of that run.
+        same = all(manifest["program"].get(name) == hash_file(Path(__file__).with_name(name))
+                   for name in ["native.py", "controls.py", "replay.py", "tail.py", "footprint.py"])
+    except BaseException:
+        progress.write("failed")
+        raise
+    progress.write("completed")
+    return dict(run=identity, status="checked", samePythonDriver=same, blocks=n,
+                seconds=time.monotonic()-tick, checks=summary)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--state", type=Path, required=True)
+    parser.add_argument("--lib", type=Path, required=True)
+    parser.add_argument("--curves", type=Path, required=True)
+    parser.add_argument("--bad", type=Path, required=True)
+    parser.add_argument("--fallback", type=Path)
+    parser.add_argument("--progress-file", type=Path,
+                        help="Publish atomic progress at a new private path outside the audited state")
+    parser.add_argument("--window", type=int, default=131072, help="Number of positions ending at P")
+    parser.add_argument("--workers", type=int, default=len(os.sched_getaffinity(0)))
+    options = parser.parse_args()
+    require(1 <= options.window <= 1 << 20 and 0 < options.workers <= len(os.sched_getaffinity(0)),
+            "invalid audit shape")
+    lock = os.open(options.state / ".lock", os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        print(json.dumps(audit(options)))
+    finally:
+        os.close(lock)

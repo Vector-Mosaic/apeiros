@@ -214,6 +214,26 @@ Individual artifacts remain available through scientific research read.
 
 ## Use available compute efficiently
 
+Before giving up on a valuable calculation because of cost, state what result
+would settle the question. Look for a cheaper mathematical formulation and
+measure a representative piece of the best available implementations. If you
+narrow or defer the work, preserve what remains unsettled and what improvement
+would make another attempt worthwhile.
+
+For a consequential decision, keep the required scale, pilot, cost and checks
+in ordinary scientific Evidence. Include a searchable term such as
+`calculation-memory` or `calculation-time` and the condition for revisiting it.
+An interval containing zero can leave the sign undecided. A witness may be
+checked directly. An exhaustive exclusion must also account for every candidate.
+Include preparation, transfers, verification and recoverable work in the comparison.
+
+Call `rh_mission_calculation` with `{"action":"usage"}` to discover any installed
+operations and fresh storage observations. Use an available entrypoint's usage
+for inputs, checks and fallback. Pin the package in your plan and include the
+version, applicable inputs, dependencies and independent check when sharing the
+method. With no installed operation, use the appropriate workspace tools.
+A device comparison may require an operator. Respect the supplied environment.
+
 All work started by Role1, investigation executives, researchers, or other workers that
 could take more than **10 minutes of runtime** must maximize effective use of
 the available compute for speed and efficiency. Estimate the complete job before

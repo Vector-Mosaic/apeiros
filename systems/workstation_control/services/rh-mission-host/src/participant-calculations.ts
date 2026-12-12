@@ -5,6 +5,7 @@ import { TextDecoder } from 'node:util'
 
 import type { ManagedParticipantCommandOperation, ManagedParticipantCommandOutcome } from '../../../packages/codex-thread-core/dist/index.js'
 import { MissionBridgeError, type JsonObject, type ParticipantBinding } from './mission-bridge.js'
+import { CalculationDeployment } from './participant-calculation-deployment.js'
 import { ParticipantOperationCustody, type ParticipantOperationState } from './participant-results.js'
 import type { LostCalculationProof } from './participant-stopped-calculation.js'
 import type { ParticipantClosedNativeCustody } from './participant-state.js'
@@ -188,6 +189,9 @@ const RECORD_LIMIT = 1024 * 1024
 const DESCRIPTOR_LIMIT = 64 * 1024
 const RECEIPT_LIMIT = RECORD_LIMIT
 const SCHEMA = 'workstation_control.rh_calculation_custody.v1' as const
+const PROGRESS_SCHEMA = 'workstation_control.rh_calculation_progress.v1'
+const FAILURE_CODES = ['input_invalid', 'dependency_mismatch', 'check_failed', 'arithmetic_overflow',
+  'out_of_memory', 'memory_estimate_exceeds_available', 'storage_full', 'device_unavailable', 'interrupted', 'internal_error']
 const CALCULATION_READ_FIELDS = ['action', 'execution_id', 'calculation_id'] as const
 const LIST_FIELDS = ['action', 'execution_id'] as const
 const COMMAND_LIST_FIELDS = [...LIST_FIELDS, 'native_thread_id'] as const
@@ -352,6 +356,9 @@ export function verifyCalculationPlanSupport(
         actual.result.sourceCommandMatches !== true) return unverified('demonstration_command_binding_changed')
     const metadata = inlineMetadata(source.text, command.command)
     if (!metadata || metadata.sourceIdentity !== plan.source.identity) return unverified('demonstration_program_not_same_retained_source')
+    if (canonical(object(metadata.parameters).calculationPackage ?? null) !== canonical(plan.parameters.calculationPackage ?? null)) {
+      return unverified('demonstration_calculation_package_changed')
+    }
     outcomes.push({ target: command.target, action: String(arguments_.action), chars: typeof arguments_.chars === 'string' ? arguments_.chars : undefined,
       result: actual.result, runToken: string(metadata.runToken), resumedFrom: savedBasis(metadata.resumeFrom), terminal: witness.terminal })
   }
@@ -478,6 +485,7 @@ export function parseCalculationPlan(value: unknown): CalculationPlan {
 // Only stable owner codes cross the participant boundary. An exception may otherwise contain
 // command text, a private path, provider output or implementation details.
 const registrationCodes = new Set([
+  'calculation_package_pin_invalid', 'calculation_package_unavailable', 'calculation_package_changed', 'calculation_resume_package_changed',
   'calculation_launch_support_required', 'calculation_launch_workspace_invalid',
   'participant_calculation_fields_invalid', 'calculation_object_required', 'calculation_string_required',
   'calculation_fields_invalid', 'calculation_materials_required', 'calculation_saved_basis_invalid',
@@ -660,6 +668,57 @@ export async function isFailedCalculationWithoutReceipt(record: CalculationRecor
   return isReceiptAbsentOnDisk(record)
 }
 
+/** Describe what was observed. A nonzero exit alone cannot establish a
+ * timeout, a resource limit or a negative mathematical result. */
+async function executionFacts(record: CalculationRecord): Promise<JsonObject> {
+  const observation = record.observation
+  if (!observation) return { state: 'unobserved', result: 'unresolved' }
+  const facts = { state: observation.state, result: observation.disposition }
+  if (!hasSettledOriginal(record, observation)) {
+    return { ...facts, nativeExit: 'unconfirmed', ...(observation.reason === 'calculation_tree_unestablished'
+      ? { descendants: 'unestablished' } : {}) }
+  }
+  const native = observation.nativeOutcome!
+  const result = native.result!
+  const exit = { ...facts, nativeExit: 'settled', exitCode: result.exitCode, operationId: native.operationId,
+    outputBytes: result.totalOutputBytes, omittedOutputBytes: result.omittedOutputBytes }
+  if (observation.receipt || record.retainedTerminal) return exit
+  const missing = observation.reason === 'calculation_workload_receipt_or_material_missing'
+  const issue = missing && await isReceiptAbsentOnDisk(record) ? 'receipt_absent'
+    : missing ? 'receipt_or_material_unavailable'
+    : observation.reason === 'calculation_workload_receipt_invalid_json' ? 'invalid_receipt_json'
+    : observation.reason === 'calculation_receipt_exit_mismatch' || observation.reason === 'calculation_nonzero_completion_exit'
+      ? 'receipt_exit_mismatch' : 'result_unverified'
+  return { ...exit, issue, nativeExit: result.exitCode === 0 ? 'zero_without_verified_result' : 'nonzero_without_verified_result' }
+}
+
+function progressFacts(raw: unknown, plan: CalculationPlan): JsonObject {
+  const value = object(raw)
+  const required = ['schemaVersion', 'calculationId', 'runToken', 'sourceIdentity', 'unit', 'completed', 'total', 'elapsedSeconds']
+  keys(value, [...required, 'initialCompleted', 'failureCode'], required)
+  if (value.schemaVersion !== PROGRESS_SCHEMA || value.calculationId !== plan.calculationId
+      || value.runToken !== plan.runToken || value.sourceIdentity !== plan.source.identity) return { state: 'binding_mismatch' }
+  const { unit, completed, total, elapsedSeconds, failureCode } = value
+  const initialCompleted = value.initialCompleted ?? (plan.resumeFrom ? null : 0)
+  if (typeof unit !== 'string' || !/^[a-zA-Z][a-zA-Z0-9._-]{0,63}$/.test(unit)
+      || typeof completed !== 'number' || !Number.isSafeInteger(completed) || completed < 0
+      || typeof total !== 'number' || !Number.isSafeInteger(total) || total < completed || total <= 0
+      || typeof elapsedSeconds !== 'number' || !Number.isFinite(elapsedSeconds) || elapsedSeconds < 0
+      || (initialCompleted !== null && (typeof initialCompleted !== 'number' || !Number.isSafeInteger(initialCompleted)
+        || initialCompleted < 0 || initialCompleted > completed))
+      || (failureCode !== undefined && (typeof failureCode !== 'string' || !FAILURE_CODES.includes(failureCode)))) {
+    return { state: 'invalid' }
+  }
+  // Use only work done in the timed invocation. A predecessor's saved units
+  // cannot inflate a successor's throughput.
+  const rate = initialCompleted !== null && elapsedSeconds > 0 ? (completed - initialCompleted) / elapsedSeconds : 0
+  const ratePerSecond = Number.isFinite(rate) && rate > 0 ? rate : null
+  const eta = ratePerSecond === null ? NaN : (total - completed) / ratePerSecond
+  return { state: 'reported', unit, completed, total, initialCompleted, elapsedSeconds, ratePerSecond,
+    estimatedRemainingSecondsAtSample: Number.isFinite(eta) && !failureCode ? eta : null,
+    ...(failureCode ? { failureCode } : {}) }
+}
+
 /** Current material availability is separate from a previously verified terminal.
  * A checkpoint requested by this pause still has to deliver its own usable state. */
 export function isPriorTerminalMaterialUnavailable(record: CalculationRecord, outcome: CalculationDisposition, currentPauseId: string): boolean {
@@ -695,10 +754,12 @@ function availableTerminal(prior: CalculationDisposition, actual: NonNullable<Ca
 export class ParticipantCalculations {
   private readonly tails = new Map<string, Promise<void>>()
   private readonly deliveryOperations: ParticipantOperationCustody
-  constructor(readonly options: { directory: string; missionId: string; owners: CalculationOwners }) {
+  private readonly deployment: CalculationDeployment
+  constructor(readonly options: { directory: string; missionId: string; owners: CalculationOwners; deployment?: CalculationDeployment }) {
     if (!path.isAbsolute(options.directory)) throw new Error('calculation_directory_invalid')
     string(options.missionId)
     this.deliveryOperations = new ParticipantOperationCustody(path.join(options.directory, 'delivery-operations'))
+    this.deployment = options.deployment ?? new CalculationDeployment({})
   }
   private locked<T>(id: string, action: () => Promise<T>): Promise<T> {
     const result = (this.tails.get(id) ?? Promise.resolve()).then(action)
@@ -754,7 +815,7 @@ export class ParticipantCalculations {
     await this.writePrivate(record.registeredBy.executionId, this.filename(record.registeredBy.executionId, record.plan.calculationId), record, registration)
   }
   private async readJson(filename: string, limit: number, privateFile: boolean, confinementRoot?: string): Promise<unknown> {
-    const file = await fs.promises.open(filename, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0))
+    const file = await fs.promises.open(filename, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0))
     try {
       if (confinementRoot) {
         // Linux is the execution platform. Resolve the opened descriptor, not
@@ -827,6 +888,9 @@ export class ParticipantCalculations {
       if (issue === 'original_launch_not_observed' && !current.stop && !current.retainedTerminal
           && current.automaticLaunch.operationId !== operationId
           && await this.options.owners.canRetryUnlaunched?.(caller, operationId, current.automaticLaunch.scope)) {
+        // A recovered, already-issued dispatch retains its original custody. Only a
+        // new dispatch needs the executable package to still match this plan.
+        await this.deployment.checkPackage(current.plan.parameters)
         current.automaticLaunch.operationId = operationId
         await this.options.owners.publishRegistration(caller, current.plan.stop.action, () => this.write(current))
         return dispatch
@@ -863,11 +927,15 @@ export class ParticipantCalculations {
       await this.options.owners.authorizeRegistration(caller, plan.stop.action)
       if (!(await this.options.owners.admissionHeld(caller))) throw new Error('calculation_registration_requires_native_hold')
       attempt.stage = 'plan_support'
+      await this.deployment.checkPackage(plan.parameters)
       const admission = await this.options.owners.readPlanSupport(caller, plan)
       if (!['supported', 'unverified'].includes(admission.state) || admission.planDigest !== digest(plan)) throw new Error('calculation_source_support_binding_changed')
       if (plan.resumeFrom) {
         attempt.stage = 'resume_materials'
         const prior = await this.read(plan.resumeFrom.executionId, plan.resumeFrom.calculationId)
+        if (prior && canonical(prior.plan.parameters.calculationPackage ?? null) !== canonical(plan.parameters.calculationPackage ?? null)) {
+          throw new Error('calculation_resume_package_changed')
+        }
         if (!prior?.retainedTerminal || prior.retainedTerminal.receipt.disposition !== 'saved' ||
             canonical(calculationSavedBasis(prior.retainedTerminal.receipt, prior.registeredBy.executionId)) !== canonical(plan.resumeFrom)) {
           admission.state = 'unverified'
@@ -1269,6 +1337,31 @@ export class ParticipantCalculations {
       }
       return this.recordObservation(record, compactOutcome(current))
     })
+  }
+  /** Read only after the ordinary participant authorization. No package or
+   * storage observation grants execution, quota or a reservation. */
+  async capabilities(caller: ParticipantBinding): Promise<JsonObject> {
+    const [calculationTools, storage] = await Promise.all([
+      this.deployment.tools(), this.deployment.storage(this.options.owners.workspaceRoot(caller)),
+    ])
+    return { calculationTools, storage }
+  }
+  private async progress(record: CalculationRecord): Promise<JsonObject> {
+    const { plan, workspaceRoot } = record
+    if (plan.progress.identity !== PROGRESS_SCHEMA) return { state: 'not_selected' }
+    const filename = plan.progress.reference
+    if (path.resolve(filename) !== filename || !inside(workspaceRoot, filename)) return { state: 'invalid' }
+    try {
+      return progressFacts(await this.readJson(filename, DESCRIPTOR_LIMIT, false, workspaceRoot), plan)
+    } catch (error) { return { state: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'unavailable' : 'invalid' } }
+  }
+  async inspect(executionId: string, calculationId: string) {
+    const calculation = await this.readCurrent(executionId, calculationId)
+    if (!calculation) return { calculation: null, diagnostics: null }
+    const [execution, progress, storage] = await Promise.all([
+      executionFacts(calculation), this.progress(calculation), this.deployment.storage(calculation.workspaceRoot),
+    ])
+    return { calculation, diagnostics: { execution, progress, storage } }
   }
   /** Poll the authenticated original without sending it input or requesting a stop.
    * A running command may finish between quota release and the researcher's next read. */
@@ -1933,6 +2026,8 @@ export class ParticipantCalculations {
 export function participantCalculationCustodyUsage(): JsonObject {
   return {
     actions: ['launch', 'register', 'read', 'list', 'continuation', 'delivery_prepare', 'delivery_read', 'delivery_advance', 'delivery_run'],
+    calculationTools: 'The usage response lists verified installed entrypoints. Copy calculationTools.calculationPackage into plan.parameters.calculationPackage to pin the same package ID and manifest SHA-256 through qualification, launch and resume. Use the listed entrypoint in your retained program. Installation establishes file identities only. Device dispatch, mathematical checks and useful performance are separate.',
+    storage: 'workspaceAvailableBytes is free space on the guest filesystem. physical.physicalAvailableBytes is shared backing space only when physical.state is observed. Neither quantity is a reservation.',
     launch: { required: ['action', 'plan'], fields: 'Use the registration plan below. Supply a stable calculationId and the applicable evidence for stopping and resuming. For bound inline source, the Host can fill command, runToken and cwd.',
       meaning: 'Launch the supported calculation in your current workspace with one call. The Host records the plan before the native command starts. finish_local is the default. If a reply is lost, repeat the same launch with the same calculationId and inputs.',
       result: 'Use execution_id and calculation_id to read the original run and its result. A confirmed existing launch returns its native target. An uncertain original stays unresolved until its state can be established.',
@@ -1955,7 +2050,12 @@ export function participantCalculationCustodyUsage(): JsonObject {
       metadata: 'The inline program receives RH_CALCULATION_STATE JSON with calculationId, runToken, sourceIdentity, parameters, inputs, progress, stateReceiptPath, resumeFrom and resumeMaterials (both null for fresh work). Source bytes, including whitespace, are preserved exactly.',
       scope: 'Exact inline bytes and invocation metadata are bound. Transitive mutable dependencies and semantic safety are not certified. Other calculation owners require their actual supported bindings.',
     },
-    read: { required: CALCULATION_READ_FIELDS, meaning: 'Read a registered calculation using its owning execution_id and plan.calculationId. Use list with that execution_id to discover its registrations.' },
+    read: { required: CALCULATION_READ_FIELDS, meaning: 'Read a registered calculation using its owning execution_id and plan.calculationId. Use list with that execution_id to discover its registrations.',
+      diagnostics: 'execution reports the observed command and receipt state. Inspect the original command for unverified results. progress is workload-reported, with estimates at the sample, never proof of liveness, saved work or mathematical correctness.',
+      progress: { identity: PROGRESS_SCHEMA, reference: 'Absolute workspace path. Atomically replace one JSON object at this path, with schemaVersion equal to the progress identity.',
+        fields: ['schemaVersion', 'calculationId', 'runToken', 'sourceIdentity', 'unit', 'completed', 'total', 'elapsedSeconds'],
+        rate: 'Use cumulative integer counts for one unit, elapsedSeconds for this invocation and initialCompleted for recovered units on resume.',
+        optional_failureCode: FAILURE_CODES } },
     list: { required: LIST_FIELDS, optional: ['native_thread_id', ...COMMAND_FILTERS], meaning: LIST_GUIDANCE },
     continuation: { required: ['action', 'execution_id', 'calculation_id'], meaning: 'Read verified saved or completed material. historical_material_unavailable preserves a prior terminal outcome whose files are no longer available. For a finish_local command that exited with settled descendants and an unverifiable workload result, exited_without_verified_result gives the original target, exit code and diagnostic. Resume instructions are returned only for a verified saved checkpoint.' },
     delivery_prepare: { required: ['action', 'source_execution_id', 'calculation_id'], meaning: 'Selects the exact retained saved outcome and reports size before copying all its needed files into the authorized current execution workspace. Same-filesystem publication only.' },

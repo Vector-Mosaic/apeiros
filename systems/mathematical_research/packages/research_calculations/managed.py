@@ -1,0 +1,475 @@
+"""Managed calculation adapter. Executes a closed set of installed guest programs."""
+from __future__ import annotations
+
+import errno
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+if __package__:
+    from .assess import require
+    from .choice import encode, identity
+else:
+    from assess import require
+    from choice import encode, identity
+
+ROOT = Path(__file__).resolve().parent
+PROGRESS = "workstation_control.rh_calculation_progress.v1"
+STATE = "workstation_control.rh_calculation_state.v1"
+# Only committed, domain-specific members can cross a saved-state boundary.
+MEMBERS = {
+    "level90": re.compile(r"binding\.json|partial/jet-\d+\.(?:json|q144)"),
+    "eight": re.compile(r"run\.json|blocks/-?[0-9]+\.[38]\.(?:primes|coefficients|omitted)\.\d+\.\d+\.block"),
+}
+BATCH_MEMBERS = re.compile(
+    r"binding\.json|partial/center-\d+\.json|active/(?:binding\.json|partial/jet-\d+\.(?:json|q144))")
+BOOTSTRAP = """import runpy,sys
+from pathlib import Path
+script = Path(sys.argv[1])
+sys.path[:0] = [str(script.parent), str(script.parents[1] / 'python')]
+sys.argv = sys.argv[1:]
+runpy.run_path(str(script), run_name='__main__')
+"""
+
+
+def private(path: Path, *, leaf=False) -> Path:
+    require(path.is_absolute() and path.is_relative_to(Path.cwd()) and path != Path.cwd()
+            and path.resolve() == path and not path.is_symlink(), "expected a private canonical path")
+    require(path.parent.is_dir(), "missing workspace directory")
+    if leaf:
+        require(stat.S_ISREG(path.stat().st_mode), "expected a regular workspace file")
+    return path
+
+
+def sync(path):
+    fd = os.open(path, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def publish(path, data, *, replace=False):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as fd:
+        temp = Path(fd.name)
+        try:
+            fd.write(encode(data))
+            fd.flush()
+            os.fsync(fd.fileno())
+            if replace:
+                os.replace(temp, path)
+            else:
+                os.link(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+    sync(path.parent)
+
+
+def file_row(path):
+    private(path, leaf=True)
+    return {"path": str(path), "size": path.stat().st_size, "identity": identity(path)}
+
+
+def declared_file(work, name, path, item):
+    require(isinstance(path, str) and not Path(path).is_absolute(), "use a relative input file")
+    original = private(Path.cwd() / path, leaf=True)
+    selected = work / (name + ".txt")
+    digest = hashlib.sha256()
+    with original.open("rb") as source, selected.open("xb") as dest:
+        while chunk := source.read(1 << 20):
+            digest.update(chunk)
+            dest.write(chunk)
+    require("sha256:" + digest.hexdigest() == item["identity"], "declared input bytes differ")
+    selected.chmod(0o400)
+    return str(selected)
+
+
+def shapes(spec, work, run):
+    parameters, inputs = spec["parameters"], spec["inputs"]
+    operation = parameters["operation"]
+    common = {"operation", "calculationPackage"}
+    require(isinstance(inputs, list) and operation in MEMBERS, "unknown managed operation or inputs")
+    if operation == "level90":
+        if "batch" in parameters:
+            require(set(parameters) == common | {"batch"} and len(inputs) == 1,
+                    "declare one ordered center batch without single-center controls")
+            path = declared_file(work, "batch", parameters["batch"], inputs[0])
+            return ("centers/stream.py", ["--batch", path, "--out", str(run),
+                                          "--binary", str(ROOT / "bin/contract")]), None
+        require(set(parameters) <= common | {"samples", "compare", "patterns", "emitFolded", "reuse", "plan"},
+                "wrong level90 fields")
+        supplied = [name for name in ("plan", "reuse") if name in parameters]
+        require(len(inputs) == len(supplied), "declare the center plan, then the comparison report, when supplied")
+        count = parameters["samples"]
+        compare = parameters.get("compare", False)
+        require(type(count) is int and 8 <= count <= 64512 and type(compare) is bool,
+                "invalid level90 sample count or comparison")
+        args = ["--out", str(run), "--binary", str(ROOT / "bin/contract"),
+                "--profile", "jet", "--samples", str(count)]
+        if "plan" in parameters:
+            require(count == 64512 and "patterns" not in parameters, "use a complete orbit with a supplied plan")
+            args.extend(["--plan", declared_file(work, "center", parameters["plan"], inputs[0])])
+        if "patterns" in parameters:
+            n = parameters["patterns"]
+            require(type(n) is int and n > 0 and n & (n - 1) == 0 and n * 19680 < 2**32
+                    and count == 64512, "invalid pattern arrangement")
+            args.extend(["--patterns", str(n)])
+        if "emitFolded" in parameters:
+            require(type(parameters["emitFolded"]) is bool, "invalid emitFolded")
+            if parameters["emitFolded"]:
+                require(count == 64512, "export needs all orbit rows")
+                args.append("--emit-folded")
+        if "reuse" in parameters:
+            require(not compare, "choose compare or reuse")
+            report = declared_file(work, "evidence", parameters["reuse"], inputs[-1])
+            args.extend(["--reuse", report])
+        if compare or "reuse" in parameters:
+            args.extend(["--comparator", str(ROOT / "bin/vm-performance")])
+        return ("centers/qualify.py", args), None
+
+    declared, selectors = eight_options(parameters)
+    require(len(declared) == len(inputs), "wrong inputs for eight")
+    material = ["--lib", str(ROOT / "lib/libeight.so"), "--state", str(run)]
+    for key, item in zip(declared, inputs, strict=True):
+        material += ["--" + key, declared_file(work, key, parameters[key], item)]
+    return (("eight/replay.py", ["run", *material, *selectors]),
+            ("eight/audit.py", [*material, "--progress-file", str(work / "verify.progress")]))
+
+
+def eight_options(parameters):
+    common = {"operation", "calculationPackage"}
+    options = {"layout": str, "priority": int, "workers": int, "lanes": int, "schedule": str, "degree": int,
+               "backend": str, "tail": str, "prefix": int, "pilotDivisor": int, "fraction": str,
+               "traceSpan": int, "termSpan": int}
+    declared = ["curves", "bad"] + (["fallback"] if "fallback" in parameters else [])
+    require(set(declared) <= set(parameters) <= common | set(options) | set(declared),
+            "wrong parameters for eight")
+    args = []
+    for key, kind in options.items():
+        if key in parameters:
+            value = parameters[key]
+            require(type(value) is kind and (kind is int or re.fullmatch(r"[a-z0-9/]+", value)),
+                    "invalid numerical selector")
+            args.append("--" + re.sub("[A-Z]", lambda m: "-" + m[0].lower(), key) + "=" + str(value))
+    return declared, args
+
+
+def estimate(parameters):
+    require(parameters.get("operation") == "eight", "estimate expects eight parameters")
+    names, args = eight_options(parameters)
+    for name in names:
+        require(isinstance(parameters[name], str) and not Path(parameters[name]).is_absolute(),
+                "use a relative input file")
+        file = private(Path.cwd() / parameters[name], leaf=True)
+        args.extend(["--" + name, str(file)])
+    command = ["/usr/bin/python3", "-I", "-B", "-c", BOOTSTRAP, str(ROOT / "eight/replay.py"),
+               "estimate", *args]
+    result = subprocess.run(command, env=native_env(), stdout=subprocess.PIPE)
+    require(result.returncode == 0, "cannot estimate these inputs")
+    return json.loads(result.stdout)
+
+
+def native_env():
+    return {"PATH": str(ROOT / "bin") + ":/usr/bin:/bin",
+            "LANG": "C.UTF-8", "LD_LIBRARY_PATH": str(ROOT / "lib")}
+
+
+def basis(spec):
+    return {"program": spec["sourceIdentity"], "parameters": spec["parameters"],
+            "materials": [row["identity"] for row in spec["inputs"]]}
+
+
+def checkpoint_members(spec):
+    params = spec["parameters"]
+    if params["operation"] == "level90" and "batch" in params:
+        return BATCH_MEMBERS
+    return MEMBERS[params["operation"]]
+
+
+def archive(spec, output, run):
+    # Keep the Host receipt small even for tens of thousands of blocks.
+    pattern = checkpoint_members(spec)
+    with output.open("xb") as raw:
+        with tarfile.open(fileobj=raw, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+            for path in sorted(run.rglob("*")):
+                relative = str(path.relative_to(run))
+                if not pattern.fullmatch(relative):
+                    continue
+                private(path, leaf=True)
+                info = tarfile.TarInfo(relative)
+                info.size = path.stat().st_size
+                with path.open("rb") as f:
+                    tar.addfile(info, f)
+        raw.flush()
+        os.fsync(raw.fileno())
+    sync(output.parent)
+
+
+def restore(spec, run):
+    prior, delivered = spec["resumeFrom"], spec["resumeMaterials"]
+    if prior is None:
+        require(delivered is None, "missing predecessor")
+        return 0
+    require(prior["runToken"] != spec["runToken"] and prior["sourceIdentity"] == spec["sourceIdentity"],
+            "unexpected predecessor")
+    previous = prior["progress"]
+    require(previous["calculationBinding"] == binding(spec), "changed inputs, package or parameters")
+    original, = prior["files"]
+    path = original["path"]
+    if delivered is not None:
+        entry, = delivered["files"]
+        require(entry["sourcePath"] == path and entry["identity"] == original["identity"]
+                and entry["size"] == original["size"], "delivery differs")
+        path = entry["path"]
+    source = private(Path(path), leaf=True)
+    require(source.stat().st_size == original["size"], "checkpoint size differs")
+    operation = spec["parameters"]["operation"]
+    required = ("binding.json", "partial") if operation == "level90" else ("run.json", "blocks")
+    (run / required[1]).mkdir()
+    pattern = checkpoint_members(spec)
+    with source.open("rb") as stream:
+        require("sha256:" + hashlib.file_digest(stream, "sha256").hexdigest() == original["identity"],
+                "checkpoint identity differs")
+        stream.seek(0)
+        with tarfile.open(fileobj=stream, mode="r:") as package:
+            for entry in package:
+                require(pattern.fullmatch(entry.name) and entry.type == tarfile.REGTYPE
+                        and entry.size >= 0 and not entry.sparse, "unexpected checkpoint item")
+                if entry.name.startswith("active/"):
+                    # Only the exact, regular members above can create this tree.
+                    (run / "active/partial").mkdir(mode=0o700, parents=True, exist_ok=True)
+                with package.extractfile(entry) as src, (run / entry.name).open("xb") as dst:
+                    shutil.copyfileobj(src, dst)
+        stream.seek(0)
+        require("sha256:" + hashlib.file_digest(stream, "sha256").hexdigest() == original["identity"],
+                "checkpoint changed during restore")
+    require((run / required[0]).is_file(), "incomplete checkpoint")
+    return previous.get("computed", previous["completed"])
+
+
+def binding(spec):
+    return "sha256:" + hashlib.sha256(encode(basis(spec))).hexdigest()
+
+
+class Monitor:
+    def __init__(self, state, path):
+        self.state = state
+        self.path = path
+        self.started = time.monotonic()
+        self.initial = 0
+        self.latest = {"completed": 0, "total": 1, "unit": "setup"}
+        self.stopping = False
+        self.sent = False
+        self.published = False
+
+    def stop(self, *_):
+        self.stopping = True
+
+    def sample(self, *, failure=None):
+        row = dict(self.latest, initialCompleted=0 if self.latest["unit"] == "setup" else self.initial,
+                   elapsedSeconds=time.monotonic() - self.started)
+        if failure:
+            row["failureCode"] = failure
+        record = {k: self.state[k] for k in ("calculationId", "runToken", "sourceIdentity")}
+        record.update(row, schemaVersion=PROGRESS)
+        publish(self.path, record, replace=self.published)
+        self.published = True
+        return row
+
+    def update(self, path):
+        if not path.exists():
+            return
+        raw = json.loads(path.read_bytes())
+        # Recovery validates formerly committed blocks. It cannot count them again
+        # as fresh throughput in this invocation.
+        total, completed = raw["total"], raw["completed"]
+        require(type(total) is int and type(completed) is int and
+                0 <= completed <= total and total > 0, "invalid numerical progress")
+        if completed < self.initial:
+            return
+        sample = dict(unit=raw["unit"], completed=completed, total=total)
+        if sample != self.latest:
+            self.latest = sample
+            self.sample()
+
+    def execute(self, invocation, work, source_progress=None):
+        program, args = invocation
+        executable = ROOT / program
+        env = native_env()
+        argv = ["/usr/bin/python3", "-I", "-B", "-c", BOOTSTRAP, str(executable), *args]
+        self.sent = False
+        with (work / (executable.stem + ".json")).open("xb") as log, (
+                work / (executable.stem + ".stderr")).open("xb") as err:
+            with subprocess.Popen(argv, cwd=work, env=env, stdin=subprocess.DEVNULL,
+                                  stdout=log, stderr=err) as child:
+                try:
+                    while True:
+                        if source_progress:
+                            self.update(source_progress)
+                        if self.stopping and not self.sent:
+                            # A group interrupt may already have reached the numerical
+                            # runner. Its handlers are idempotent and finish active blocks.
+                            child.terminate()
+                            self.sent = True
+                        try:
+                            code = child.wait(timeout=0.06)
+                            break
+                        except subprocess.TimeoutExpired:
+                            pass
+                except BaseException:
+                    if child.poll() is None:
+                        child.terminate()
+                    raise
+            if source_progress:
+                self.update(source_progress)
+        return code
+
+
+def receipt(spec, destination, row, files, code):
+    data = {k: spec[k] for k in ("calculationId", "runToken", "sourceIdentity", "parameters", "inputs")}
+    data.update(schemaVersion=STATE, revision=1, disposition="saved" if code == 75 else "completed",
+                exitCode=code, files=[file_row(path) for path in files],
+                progress=dict(row, calculationBinding=binding(spec)),
+                resumedFrom=spec["resumeFrom"], resumedMaterials=spec["resumeMaterials"],
+                continuation=("Run this exact package and parameters with the saved basis, new token and "
+                              "fresh output paths. Supply verified delivery if the workspace changed."
+                              if code == 75 else None))
+    publish(destination, data)
+    print(json.dumps(dict(disposition=data["disposition"], stateReceiptPath=str(destination),
+                          progress=data["progress"], files=data["files"])))
+    return code
+
+
+def run(get_installation):
+    os.umask(0o077)
+    spec = json.loads(os.environ["RH_CALCULATION_STATE"])
+    require(all(type(spec[k]) is str and spec[k] for k in ("calculationId", "runToken", "sourceIdentity")),
+            "invalid managed binding")
+    progress = private(Path(spec["progress"]["reference"]))
+    destination = private(Path(spec["stateReceiptPath"]))
+    require(spec["progress"]["identity"] == PROGRESS and progress != destination and
+            not progress.exists() and not destination.exists(), "use fresh progress and receipt paths")
+    monitor = Monitor(spec, progress)
+    signal.signal(signal.SIGINT, monitor.stop)
+    signal.signal(signal.SIGTERM, monitor.stop)
+    issue = "dependency_mismatch"
+    work = None
+    try:
+        pin, _ = get_installation()
+        require(pin == spec["parameters"]["calculationPackage"], "calculation package changed")
+        issue = "input_invalid"
+        work = Path(tempfile.mkdtemp(dir=destination.parent, prefix="rh-calc-"))
+        data = work / "state"
+        data.mkdir()
+        computation, audit = shapes(spec, work, data)
+        monitor.sample()
+        monitor.initial = restore(spec, data)
+        issue = "check_failed"
+        code = monitor.execute(computation, work, data / "progress.json")
+        if code == 75:
+            output = work / "checkpoint.tar"
+            archive(spec, output, data)
+            return receipt(spec, destination, monitor.sample(failure="interrupted"), [output], 75)
+        if code == 78 and audit:
+            issue = "memory_estimate_exceeds_available"
+        elif code == 2:
+            issue = "input_invalid"
+        elif code == 71:
+            issue = "out_of_memory"
+        elif monitor.stopping and code in (-signal.SIGINT, -signal.SIGTERM):
+            issue = "interrupted"
+        require(code == 0, "calculation failed")
+        require(monitor.latest["completed"] == monitor.latest["total"], "partial output")
+        if audit:
+            files = [data / "result.json", data / "run.json", work / "audit.json"]
+            # Index the exact state before advertising completion. If this
+            # check is interrupted, a later invocation rechecks committed work.
+            numerical = monitor.latest["completed"]
+            monitor.initial = 0
+            monitor.started = time.monotonic()
+            monitor.latest = dict(unit="audited_curves", completed=0, total=len(json.loads(
+                (data / "result.json").read_bytes())["results"]))
+            monitor.sample()
+            audited = monitor.execute(audit, work, work / "verify.progress")
+            if monitor.stopping and audited != 0:
+                output = work / "checkpoint.tar"
+                archive(spec, output, data)
+                saved = dict(monitor.sample(failure="interrupted"), computed=numerical)
+                return receipt(spec, destination, saved, [output], 75)
+            require(audited == 0, "independent check failed")
+            result = json.loads(files[0].read_bytes())
+            checked = json.loads(files[-1].read_bytes())
+            require(checked["status"] == "checked" and result["status"] == "completed"
+                    and checked["samePythonDriver"] and result["run"] == checked["run"]
+                    and result["total"] == checked["blocks"],
+                    "audit identity differs")
+        elif "batch" in spec["parameters"]:
+            files = [data / "report.json", data / "binding.json"]
+            report = json.loads(files[0].read_bytes())
+            require(report["schema"] == "level90-sum.v1"
+                    and "sha256:" + report["batch_sha256"] == spec["inputs"][0]["identity"]
+                    and "sha256:" + report["binding_sha256"] == identity(files[1])
+                    and report["centers"] == len(report["center_results"]) > 0
+                    and monitor.latest["total"] == report["centers"] * 64513
+                    and report["outer"]["denominator_bits"] == 879
+                    and report["outer"]["error_denominator_bits"] == 192
+                    and int(report["outer"]["error_numerator"]) >= 0, "batch coverage or enclosure differs")
+        else:
+            files = [data / "report.json", data / "binding.json", data / "center.request", data / "center.expected"]
+            report = json.loads(files[0].read_bytes())
+            record, = report["cases"]
+            p = spec["parameters"]
+            require(report["profile"] == "jet" and report["generation"]["rows"] == p["samples"]
+                    and record["rows"] == p["samples"]
+                    and ("comparison" in record) == p.get("compare", False)
+                    and ("reuse" in record) == ("reuse" in p)
+                    and ("folded_export" in record) == p.get("emitFolded", False)
+                    and identity(files[2]) == "sha256:" + record["input_sha256"]
+                    and identity(files[3]) == "sha256:" + record["response_sha256"], "center payload differs")
+            if "plan" in p:
+                original = json.loads((work / "center.txt").read_bytes())
+                require(record["labels"] == "plan" and report["input_kind"] == "level-90-research-center"
+                        and report["outer_kind"] == "research-plan"
+                        and record["patterns"] == len(original["characters"])
+                        and record["records"] == len(original["terms"])
+                        and "sha256:" + record["plan_sha256"] == spec["inputs"][0]["identity"],
+                        "declared center differs from computed center")
+            else:
+                require(record["patterns"] == p.get("patterns", 8) and record["records"] == p.get("patterns", 512)
+                        and record["labels"] == ("distinct" if "patterns" in p else "repeated"),
+                        "generated control differs")
+            if "reuse" in p:
+                require("sha256:" + record["reuse"]["report_sha256"] == spec["inputs"][-1]["identity"],
+                        "comparison evidence changed")
+            if record.get("folded_export", {}).get("eligible"):
+                folded = record["folded_export"]
+                alternate = [data / "center.folded.request", data / "center.folded.expected"]
+                require(identity(alternate[0]) == "sha256:" + folded["input_sha256"]
+                        and identity(alternate[1]) == identity(files[3]), "folded payload differs")
+                files.extend(alternate)
+        require(monitor.latest["completed"] == monitor.latest["total"], "incomplete check")
+        return receipt(spec, destination, monitor.sample(), files, 0)
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, MemoryError, tarfile.TarError) as exc:
+        if isinstance(exc, MemoryError) or getattr(exc, "errno", None) == errno.ENOMEM:
+            issue = "out_of_memory"
+        elif getattr(exc, "errno", None) == errno.ENOSPC:
+            issue = "storage_full"
+        elif isinstance(exc, OverflowError):
+            issue = "arithmetic_overflow"
+        try:
+            monitor.sample(failure=issue)
+        except OSError:
+            pass
+        print(json.dumps({"failureCode": issue, "detail": str(exc),
+                          "work": str(work) if work else None}), file=sys.stderr)
+        return 1

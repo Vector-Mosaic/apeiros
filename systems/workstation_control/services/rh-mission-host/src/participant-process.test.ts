@@ -18,7 +18,8 @@ import { PINNED_MODEL, PINNED_MODEL_PROVIDER, PINNED_REASONING_EFFORT, PINNED_CO
 import { runMissionHostProcess } from './main.js'
 import { MissionBridgeError, PythonMissionBridge, type JsonObject } from './mission-bridge.js'
 import { ParticipantStateStore } from './participant-state.js'
-import { ParticipantCalculations } from './participant-calculations.js'
+import { CalculationDeployment } from './participant-calculation-deployment.js'
+import { ParticipantCalculations, calculationInlineCommand, calculationPlanDigest, type CalculationPlan } from './participant-calculations.js'
 import { createParticipantRuntime, type ParticipantRuntime } from './participant-runtime.js'
 import { ParticipantControl } from './participant-control.js'
 import type { ParticipantBoundaryFactory, ParticipantBoundaryCallbacks, ParticipantNativeExecution } from './participant-host.js'
@@ -50,6 +51,7 @@ class ControlledParticipants implements ParticipantBoundaryFactory {
   closeStarted = 0
   closeBarrier: ReturnType<typeof deferred> | null = null
   commandAdmitted = false
+  calculationCommand?: string
   leaderExited = false
   descendantsSettled = false
   goalComplete = false
@@ -206,12 +208,13 @@ class ControlledParticipants implements ParticipantBoundaryFactory {
         const actual = current()
         assert.equal(threadId, actual.threadId)
         assert.equal(request.custodyId, custodyId)
-        assert.equal(request.expectedSourceCommand, undefined, 'this lifecycle fixture does not prove a scientific source command')
+        if (request.expectedSourceCommand !== undefined) assert.equal(request.expectedSourceCommand, this.calculationCommand)
         const through = request.throughCommandSequence ?? actual.control!.commandSequence
         assert.ok(request.afterCommandSequence <= through && through <= actual.control!.commandSequence)
         const commands = actual.commands.filter(command => command.processId !== null)
           .map((command, index) => ({ ...command, processId: command.processId!, commandSequence: index + 1,
-            cwd: workspaceRoot, sourceCommandMatches: null }))
+            cwd: workspaceRoot, sourceCommandMatches: request.expectedSourceCommand === undefined ? null
+              : request.expectedSourceCommand === this.calculationCommand }))
           .filter(command => command.commandSequence > request.afterCommandSequence && command.commandSequence <= through)
           .slice(0, request.limit ?? 100)
         const next = commands.at(-1)?.commandSequence ?? request.afterCommandSequence
@@ -265,13 +268,28 @@ class ControlledParticipants implements ParticipantBoundaryFactory {
         this.operatorInputs.push({ threadId, deliveryId: input.deliveryId, text: input.text })
         return { state: 'accepted', deliveryId: input.deliveryId, nativeTurnId: 'fixture-steered-turn', nativeInputId: null, reason: null }
       },
-      reconcileParticipantInput: unexpected, controlManagedCommand: unexpected, suspendManagedParticipant: unexpected, retireManagedParticipant: unexpected,
+      controlManagedCommand: async (threadId, operation) => {
+        if (!this.calculationCommand || operation.action !== 'poll') return unexpected()
+        const actual = current()
+        assert.equal(threadId, actual.threadId)
+        assert.equal(operation.expectedSourceCommand, this.calculationCommand)
+        const command = actual.commands[0]
+        assert.ok(command?.processId)
+        assert.equal(command.itemId, operation.itemId)
+        assert.equal(command.processId, operation.processId)
+        return { executionId: actual.executionId, custodyId, operationId: operation.operationId, state: 'completed', reason: null,
+          result: { itemId: command.itemId, processId: command.processId, turnId: command.turnId,
+            output: '', totalOutputBytes: 0, omittedOutputBytes: 0, outputScope: 'retained_head_tail_snapshot',
+            exited: this.leaderExited, exitCode: command.exitCode, controlApplied: false, descendantStatus: command.descendantStatus,
+            error: null, snapshotMode: 'current', sourceCommandMatches: true } }
+      },
+      reconcileParticipantInput: unexpected, suspendManagedParticipant: unexpected, retireManagedParticipant: unexpected,
     }
   }
 }
 
 function initializeWorkspace(python: string, workspace: string, projectId: string, missionId: string, releaseSha: string, projectionPath: string, nativeRecovery: boolean): JsonObject {
-  const source = [
+  const preamble = [
     'import json,sys', 'from pathlib import Path', 'repo=Path(sys.argv[1])',
     "research=repo/'systems'/'mathematical_research'/'packages'/'research_core'",
     "sys.path[:0]=[str(research),str(research/'tests'),str(repo/'systems'/'workstation_control'/'packages')]",
@@ -282,7 +300,8 @@ function initializeWorkspace(python: string, workspace: string, projectId: strin
     'from research_core.workspace_paths import WorkspacePaths,attest_current_principal',
     'from research_core.workspace_schema import IdentityKind,TypedWorkspaceId',
     'from research_core.workspace_store import WorkspaceStore',
-    'from test_mission_interface_direct import _direct_genesis_fixture',
+  ]
+  const initialize = [
     'workspace=Path(sys.argv[2])',
     'if sys.argv[8]=="native":',
     ' import unittest',
@@ -297,7 +316,11 @@ function initializeWorkspace(python: string, workspace: string, projectId: strin
     'else:',
     ' loaded=load_canonical_snapshot(repo,project_id=sys.argv[3],source_commit=sys.argv[5])',
     ' assert loaded.ok and loaded.value is not None, loaded.failure',
-    ' seed=json.loads((repo/"systems/mathematical_research/contracts/bsd_autonomous_mission_seed.v1.json").read_text()) if sys.argv[3]=="project.birch_swinnerton_dyer" else _direct_genesis_fixture(project_id=sys.argv[3],mission_id=sys.argv[4])',
+    ' if sys.argv[3]=="project.birch_swinnerton_dyer":',
+    '  seed=json.loads((repo/"systems/mathematical_research/contracts/bsd_autonomous_mission_seed.v1.json").read_text())',
+    ' else:',
+    '  from test_mission_interface_direct import _direct_genesis_fixture',
+    '  seed=_direct_genesis_fixture(project_id=sys.argv[3],mission_id=sys.argv[4])',
     ' owner=MissionInterface.initialize_from_owner(workspace,project_id=sys.argv[3],mission_id=sys.argv[4],canonical_snapshot=loaded.value,genesis_seed=seed,owner_command_id="participant-process.fixture.bootstrap")',
     ' store=WorkspaceStore.open(WorkspacePaths.from_root(owner.workspace_root),expected_project_id=owner.project_id)',
     'metadata=store.read_metadata()',
@@ -314,7 +337,14 @@ function initializeWorkspace(python: string, workspace: string, projectId: strin
     'projection=Path(sys.argv[7])',
     'projection.write_text(json.dumps(deep_thaw(project_mission_host_model_projection())),encoding="utf-8")',
     'projection.chmod(0o600)',
-  ].join('\n')
+  ]
+  // The installed BSD fixture uses the same sealed interpreter binding as
+  // the bridge. A bare staging tree keeps its explicit offline test inputs.
+  const installedBsd = projectId === 'project.birch_swinnerton_dyer' && fs.existsSync(path.join(SOURCE_ROOT, '.vector-mosaic-rh-native-runtime.json'))
+  const source = (installedBsd
+    ? [...preamble, 'from research_core.release_native_runtime import release_native_environment',
+      'with release_native_environment(repo):', ...initialize.map(line => ' ' + line)]
+    : [...preamble, ...initialize]).join('\n')
   const selection = { model: PINNED_MODEL, reasoning_effort: PINNED_REASONING_EFFORT, helper_reasoning_effort: PINNED_REASONING_EFFORT }
   const done = spawnSync(python, ['-X', 'utf8', '-c', source, SOURCE_ROOT, workspace, projectId, missionId, releaseSha, JSON.stringify(selection), projectionPath, nativeRecovery ? 'native' : 'direct'], {
     cwd: SOURCE_ROOT, encoding: 'utf8', windowsHide: true,
@@ -358,7 +388,7 @@ async function fixture(context: test.TestContext, blockInitialization = false, i
   const python = resolved.stdout.trim()
   assert.ok(path.isAbsolute(python))
   const nativeRecovery = installedRecoveryRelease !== undefined
-  const releaseSha = installedRecoveryRelease ?? 'a'.repeat(40)
+  const releaseSha = installedRecoveryRelease ?? (bsd && /^[a-f0-9]{40}$/.test(path.basename(SOURCE_ROOT)) ? path.basename(SOURCE_ROOT) : 'a'.repeat(40))
   const missionWorkspaceRoot = nativeRecovery ? path.join(root, 'recovery', 'workspace') : path.join(root, 'mission')
   if (nativeRecovery) await fs.promises.mkdir(path.dirname(missionWorkspaceRoot), { mode: 0o700 })
   const projectId = bsd ? 'project.birch_swinnerton_dyer' : 'project.riemann_hypothesis'
@@ -369,9 +399,21 @@ async function fixture(context: test.TestContext, blockInitialization = false, i
   await fs.promises.writeFile(probe, '#!/bin/sh\nexit 0\n', { mode: 0o700 })
   const entered = path.join(root, 'initialization-entered'), release = path.join(root, 'release-initialization')
   let pythonPath = python
-  if (blockInitialization) {
-    pythonPath = path.join(root, 'python-with-start-barrier')
-    await fs.promises.writeFile(pythonPath, `#!/bin/sh\n: > ${shellQuote(entered)}\nwhile [ ! -f ${shellQuote(release)} ]; do /bin/sleep 0.02; done\nexec ${shellQuote(python)} "$@"\n`, { mode: 0o700 })
+  // The real Host intentionally clears the bridge environment. Uninstalled
+  // staging tests need the same explicit native library and digest that Core
+  // admitted during workspace setup. Installed products select their own
+  // sealed release descriptor. Never inherit the rest of the build environment.
+  const setup: string[] = []
+  const library = process.env.RH_NATIVE_INDEX_LIBRARY, digest = process.env.RH_NATIVE_INDEX_SHA256
+  if (library && digest && !fs.existsSync(path.join(SOURCE_ROOT, '.vector-mosaic-rh-native-runtime.json'))
+      && !fs.existsSync(path.join(SOURCE_ROOT, '.vector-mosaic-rh-mission-release.json'))) {
+    assert.ok(path.isAbsolute(library) && /^[a-f0-9]{64}$/.test(digest))
+    setup.push('export RH_NATIVE_INDEX_LIBRARY=' + shellQuote(library), 'export RH_NATIVE_INDEX_SHA256=' + shellQuote(digest))
+  }
+  if (blockInitialization) setup.push(': > ' + shellQuote(entered), 'while [ ! -f ' + shellQuote(release) + ' ]; do /bin/sleep 0.02; done')
+  if (setup.length) {
+    pythonPath = path.join(root, 'fixture-python')
+    await fs.promises.writeFile(pythonPath, ['#!/bin/sh', ...setup, 'exec ' + shellQuote(python) + ' "$@"', ''].join('\n'), { mode: 0o700 })
   }
   const config: MissionHostConfig = {
     repoRoot: SOURCE_ROOT, releaseSha, serviceEntrypointPath: fileURLToPath(new URL('./main.js', import.meta.url)),
@@ -952,6 +994,197 @@ test('the Host routes new and retained tool schemas to one managed launch and ke
   h.signalStop()
   await h.finish(running)
 })
+
+const calculationHash = (data: string | Buffer) => 'sha256:' + createHash('sha256').update(data).digest('hex')
+
+async function prepareFixturePackage(root: string) {
+  await fs.promises.mkdir(root, { recursive: true, mode: 0o700 })
+  const program = [
+    'const fs = require("node:fs")',
+    'const state = JSON.parse(process.env.RH_CALCULATION_STATE)',
+    'const {calculationId, runToken, sourceIdentity, parameters, inputs} = state',
+    'const result = String(6 * 7)',
+    'const path = require("node:path").resolve("answer.txt")',
+    'const identity = "sha256:" + require("node:crypto").createHash("sha256").update(result).digest("hex")',
+    'const progress = {unit:"blocks", completed:2, total:2, elapsedSeconds:1}',
+    'fs.writeFileSync(path, result)',
+    'fs.writeFileSync(state.progress.reference, JSON.stringify({schemaVersion:state.progress.identity,',
+    '  calculationId, runToken, sourceIdentity, ...progress}))',
+    'fs.writeFileSync(state.stateReceiptPath, JSON.stringify({schemaVersion:"workstation_control.rh_calculation_state.v1",',
+    '  calculationId, runToken, sourceIdentity, parameters, inputs, revision:1, disposition:"completed", exitCode:0, progress,',
+    '  files:[{path,size:result.length,identity}], continuation:null, resumedFrom:null, resumedMaterials:null}))',
+  ].join('\n')
+  await fs.promises.writeFile(path.join(root, 'run.cjs'), program, { mode: 0o555 })
+  const manifest = JSON.stringify({ schemaVersion: 'mathematical_research.calculation_package.v1', packageId: 'fixture',
+    files: [{ path: 'run.cjs', identity: calculationHash(program) }],
+    operations: [{ id: 'multiply', version: '1', backend: 'cpu', description: 'Multiply two integers.', entrypoint: 'run.cjs' }] })
+  await fs.promises.writeFile(path.join(root, 'manifest.json'), manifest, { mode: 0o600 })
+  return new CalculationDeployment({ root }, process.getuid!())
+}
+
+async function verifyInstalledCenter(plan: CalculationPlan, calculation: JsonObject, diagnostics: JsonObject) {
+  const receipt = object(object(calculation.retainedTerminal).receipt)
+  assert.deepEqual(receipt, JSON.parse(await fs.promises.readFile(plan.stateReceiptPath, 'utf8')))
+  assert.equal(receipt.calculationId, plan.calculationId)
+  assert.equal(receipt.runToken, plan.runToken)
+  assert.equal(receipt.sourceIdentity, plan.source.identity)
+  assert.deepEqual(receipt.parameters, plan.parameters)
+  assert.deepEqual(receipt.inputs, [])
+  assert.equal(receipt.disposition, 'completed')
+  assert.equal(receipt.exitCode, 0)
+  const progress = object(diagnostics.progress)
+  const observed = object(receipt.progress)
+  assert.equal(progress.state, 'reported')
+  assert.equal(progress.initialCompleted, 0)
+  assert.ok(Number(progress.ratePerSecond) > 0)
+  assert.equal(progress.estimatedRemainingSecondsAtSample, 0)
+  assert.equal(progress.completed, progress.total)
+  for (const field of ['unit', 'completed', 'total', 'initialCompleted', 'elapsedSeconds']) {
+    assert.equal(progress[field], observed[field])
+  }
+  // Reconstruct the managed runner's sorted JSON binding from the actual
+  // invocation rather than relying on the receipt's own declaration.
+  const pin = object(plan.parameters.calculationPackage)
+  const expected = { materials: [], parameters: { calculationPackage: { identity: pin.identity, packageId: pin.packageId },
+    operation: plan.parameters.operation, samples: plan.parameters.samples }, program: plan.source.identity }
+  assert.equal(observed.calculationBinding, calculationHash(JSON.stringify(expected)))
+  const digests = new Map<string, string>()
+  let report: JsonObject | undefined
+  assert.ok(Array.isArray(receipt.files))
+  for (const row of receipt.files.map(object)) {
+    const filename = String(row.path)
+    const bytes = await fs.promises.readFile(filename)
+    const name = path.basename(filename)
+    assert.equal(bytes.length, row.size)
+    const digest = calculationHash(bytes)
+    assert.equal(row.identity, digest)
+    assert.equal(digests.has(name), false)
+    digests.set(name, digest)
+    if (name === 'report.json') report = object(JSON.parse(bytes.toString('utf8')))
+  }
+  assert.ok(report)
+  assert.equal(report.schema, 'center-comparison.v1')
+  assert.equal(report.profile, 'jet')
+  assert.equal(report.input_kind, 'level-90-sampled-jets')
+  assert.equal(object(report.generation).rows, plan.parameters.samples)
+  assert.equal(object(report.generation).resumed_blocks, 0)
+  assert.equal(progress.completed, Number(object(report.generation).blocks) + 1)
+  assert.equal(digests.get('binding.json'), 'sha256:' + report.binding_sha256)
+  assert.ok(Array.isArray(report.cases) && report.cases.length === 1)
+  const result = object(report.cases[0])
+  assert.equal(result.rows, plan.parameters.samples)
+  assert.ok(Array.isArray(result.trials) && result.trials.length > 0)
+  assert.equal(digests.get('center.request'), 'sha256:' + result.input_sha256)
+  assert.equal(digests.get('center.expected'), 'sha256:' + result.response_sha256)
+  return { identity: digests.get('report.json'), response: digests.get('center.expected'), rows: result.rows }
+}
+
+async function retainedCalculation(context: test.TestContext, installed: boolean) {
+  const h = await fixture(context, false, undefined, true)
+  let deployment = new CalculationDeployment({})
+  const selection = context.mock.method(CalculationDeployment, 'selected', () => deployment)
+  const first = h.start()
+  const live = await h.awaitStatus(first, value => executions(value).some(item => item.phase === 'running'))
+  const original = executions(live)[0]!
+  const executionId = String(original.executionId)
+  const call = (input: JsonObject) => h.native.invokeTool(executionId, 'rh_mission_calculation', input)
+  const before = await call({ action: 'usage' })
+  assert.equal(before.success, true, JSON.stringify(before.body))
+  assert.equal(object(before.body.calculationTools).state, 'unconfigured')
+  h.signalStop()
+  await h.finish(first)
+
+  const root = path.join(installed ? SOURCE_ROOT : h.root, 'native', 'research-calculation')
+  if (installed) {
+    assert.equal(process.env.VM_RH_CALCULATION_ROOT, root, 'select the package inside this staging release')
+    selection.mock.restore() // Let the restarted Host select and check its own deployment.
+  } else deployment = await prepareFixturePackage(root)
+  const second = h.start()
+  const resumed = await h.awaitStatus(second, value => executions(value).some(item => item.phase === 'running'))
+  const execution = executions(resumed)[0]!
+  assert.equal(execution.executionId, executionId)
+  assert.equal(execution.nativeThreadId, original.nativeThreadId)
+  assert.equal(h.native.activations.filter(item => item.kind === 'resume' && item.executionId === executionId).length, 1)
+  const usage = await call({ action: 'usage' })
+  assert.equal(usage.success, true, JSON.stringify(usage.body))
+  const tools = object(usage.body.calculationTools)
+  assert.equal(tools.state, 'installed')
+  const manifest = await fs.promises.readFile(path.join(root, 'manifest.json'))
+  const pin = object(tools.calculationPackage)
+  assert.deepEqual(pin, { packageId: installed ? 'rh-calculations' : 'fixture', identity: calculationHash(manifest) })
+  if (!installed) assert.equal(object(object(usage.body.storage).physical).state, 'unconfigured')
+  const operation = (tools.operations as unknown[]).map(object).find(item => item.id === (installed ? 'level90' : 'multiply') && item.backend === 'cpu')
+  assert.ok(operation)
+  assert.equal(operation.entrypoint, path.join(root, installed ? 'calculate.py' : 'run.cjs'))
+  const inline = installed ? 'exec /usr/bin/python3 -I -B ' + shellQuote(String(operation.entrypoint)) + ' managed'
+    : 'exec ' + shellQuote(process.execPath) + ' ' + shellQuote(String(operation.entrypoint))
+  const workspace = String(execution.workspaceRoot)
+  const source = { reference: 'fixture-program', identity: calculationHash(inline) }
+  const progress = object(object(object(usage.body.custody).read).progress)
+  assert.equal(progress.identity, 'workstation_control.rh_calculation_progress.v1')
+  const plan: CalculationPlan = {
+    calculationId: 'retained-' + operation.id, runToken: randomUUID(), purpose: 'Exercise worker discovery and original receipts.',
+    command: '', cwd: workspace, source, inputs: [], parameters: { calculationPackage: pin,
+      ...(installed ? { operation: operation.id, samples: 16 } : {}) },
+    progress: { reference: path.join(workspace, 'progress.json'), identity: String(progress.identity) },
+    stop: { action: 'interrupt' }, stateReceiptPath: path.join(workspace, 'state.json'),
+    qualification: { sourceIdentity: source.identity, evidence: [{ reference: 'fixture', identity: 'controlled' }],
+      stoppingMechanism: 'Fixture', resumptionMechanism: 'Fixture', repeatedWorkBound: 'One product', compatibility: 'Same operands' },
+    resume: { owner: 'current participant', instructions: 'Read the original receipt.', needed: [] },
+  }
+  plan.command = calculationInlineCommand(inline, plan)
+  // Actual qualification witnesses have their own interrupted/resumed inline test.
+  // Supply that owner here and exercise real registration, publication and readback.
+  const requestLaunch = ParticipantCalculations.prototype.requestLaunch
+  context.mock.method(ParticipantCalculations.prototype, 'requestLaunch', async function (this: ParticipantCalculations,
+    ...args: Parameters<typeof requestLaunch>) {
+    this.options.owners.readPlanSupport = async (_caller, proposed) => ({
+      state: 'supported', planDigest: calculationPlanDigest(proposed), evidence: { owner: 'controlled fixture' },
+    })
+    return requestLaunch.apply(this, args)
+  })
+  const request = { action: 'register', plan: { ...plan, launch: true } }
+  h.native.calculationCommand = plan.command
+  const launch = await call(request)
+  assert.equal(launch.success, true, JSON.stringify(launch.body))
+  assert.equal(launch.body.status, 'launch_requested')
+  assert.ok(launch.directive)
+  assert.equal(launch.directive.command, plan.command)
+  assert.equal(launch.directive.cwd, workspace)
+  const done = spawnSync('/bin/sh', ['-c', launch.directive.command], {
+    cwd: launch.directive.cwd, encoding: 'utf8', env: { PATH: '/usr/bin:/bin' },
+  })
+  assert.equal(done.status, 0, done.stderr)
+  h.native.commandAdmitted = true
+  h.native.settle()
+  const read = await call({ action: 'read', execution_id: executionId, calculation_id: plan.calculationId })
+  assert.equal(read.success, true, JSON.stringify(read.body))
+  const diagnostics = object(read.body.diagnostics)
+  assert.equal(object(diagnostics.execution).result, 'completed')
+  const calculation = object(read.body.calculation)
+  assert.deepEqual(object(calculation.plan).parameters, plan.parameters)
+  if (installed) {
+    const report = await verifyInstalledCenter(plan, calculation, diagnostics)
+    context.diagnostic(JSON.stringify({ operation: operation.id, package: pin.identity, report, progress: diagnostics.progress }))
+  } else {
+    assert.equal(object(diagnostics.progress).ratePerSecond, 2)
+    assert.equal(await fs.promises.readFile(path.join(workspace, 'answer.txt'), 'utf8'), '42')
+  }
+  const repeated = await call(request)
+  assert.equal(repeated.success, true, JSON.stringify(repeated.body))
+  assert.equal(repeated.body.status, 'existing_launch')
+  assert.equal(repeated.directive, undefined)
+  assert.equal(repeated.body.registration_operation_id, launch.body.registration_operation_id)
+  assert.deepEqual(repeated.body.target, calculation.target)
+  h.signalStop()
+  await h.finish(second)
+}
+
+test('retained BSD thread discovers a calculation package, launches via register and reads the original result',
+  processOptions, context => retainedCalculation(context, false))
+test('retained BSD thread runs the installed staging level90 package after restart without a second launch',
+  { ...processOptions, skip: processOptions.skip || process.env.VM_RH_TEST_INSTALLED_CALCULATION !== '1' },
+  context => retainedCalculation(context, true))
 
 test('researcher sends to the current Role1 responsibility and Role1 reads the original held input', {
   ...processOptions, skip: !process.env.RH_MANAGED_NATIVE_CODEX || 'linux' !== process.platform,
