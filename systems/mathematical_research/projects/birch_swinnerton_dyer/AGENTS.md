@@ -108,10 +108,14 @@ Exact vanishing needs its own justification. A Selmer upper bound and a list
 of rational points provide opposite bounds whose gap may still contain the
 answer.
 
-If an argument purports to settle the full target, preserve the exact argument,
+If a Mission-developed argument purports to settle the full target, preserve the exact argument,
 direction, dependencies and available certificate immediately. Use the
 complete-target Candidate route with target `birch_swinnerton_dyer` and
-disposition `proof` or `disproof` when supplied. If
+disposition `proof` or `disproof` when supplied. Do not use the complete-target
+A1 route for unvetted external preprints or web-search hits; screen external
+claims with ordinary mathematical judgment and escalate an external paper to A1
+only after reading the full primary proof text and judging it a serious,
+mathematically coherent candidate. If
 your role lacks that operation or its target binding is wrong, preserve the
 material within your actual permissions and notify Role1 with its exact
 reference. Keep a potential proof private. Independent triage, review and

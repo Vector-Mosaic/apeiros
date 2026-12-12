@@ -120,9 +120,13 @@ including useful material outside current Strategy and older failed routes.
 Identify the gap, if any, and assign a worker to develop or check a missing
 mathematical step. Do not rely solely on local labels, producer
 interpretations or inherited descriptions of what is missing. Preserve
-consequential unfinished connections through context changes. Record a purported
-complete claim immediately through the ordinary structured Candidate/A1 route
-with its known sources, without waiting for a handoff. Investigate originality
+consequential unfinished connections through context changes. Record a Mission-developed
+purported complete claim immediately through the ordinary structured Candidate/A1 route
+with its known sources, without waiting for a handoff. Do not open A1s or private
+manuscripts for unvetted external preprints or web-search hits; broad literature
+searches should remain unobstructed, and external complete-proof claims enter the A1
+route only after reading the full primary proof text and judging it a serious,
+mathematically coherent candidate. Investigate originality
 and priority before claiming discovery.
 
 [Private operational or separate-project material omitted.]

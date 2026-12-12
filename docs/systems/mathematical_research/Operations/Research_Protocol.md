@@ -684,13 +684,17 @@ or historical owner mathematics those changes make applicable. This is
 ordinary executive judgment, not a mandatory review, persisted recognition
 fact, completeness assertion, or checkpoint precondition. If there was no
 consequential target-facing mathematical change, create no recognition record
-or completion ceremony. When a Candidate
+or completion ceremony. When a Mission-developed Candidate
 purports to prove or disprove that conjecture, set the participant-authored
 Candidate's `complete_target_claim` to the current Mission's target and the
 claimed direction. Filing preserves the Candidate and opens its A1 atomically. Do not wait for proof-material linkage, review preparation,
 confidence, source readiness, formal output, or a green test before triage.
 Those facts belong to the verification that follows. Structural authority,
-atomicity, and Store integrity still apply.
+atomicity, and Store integrity still apply. Unvetted external papers, abstracts,
+or web-search preprints are excluded from automatic A1 intake; screen them in
+ordinary literature work and file an external complete-target Candidate only
+after reading the full primary proof text and judging it mathematically coherent
+enough to warrant independent A1 reconstruction and a private manuscript.
 
 Use a fresh-context advisory maximum-reach review only when material
 uncertainty or a consequential narrowing, rejection, or abandonment warrants
