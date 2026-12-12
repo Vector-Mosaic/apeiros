@@ -393,12 +393,13 @@ async function waitFor(check: () => boolean | Promise<boolean>, description: str
 interface PreviousHost {
   repoRoot: string
   releaseSha: string
+  calculationIdentity: string | null
   serviceEntrypointPath: string
   run: typeof runMissionHostProcess
   bridgeError: typeof MissionBridgeError
 }
 
-/** Use the actual installed pre-package Host with the same isolated test
+/** Use the actual preceding Host with the same isolated test
  * principal, workspace and provider boundary. A selector is a sibling release
  * SHA, never an executable path. Both products are installed by the operator. */
 async function previousInstalledHost(releaseSha: string): Promise<PreviousHost> {
@@ -435,12 +436,15 @@ async function previousInstalledHost(releaseSha: string): Promise<PreviousHost> 
   assert.equal(record.schema_version, 'wc.rh_mission_host_release.v1')
   assert.equal(record.service_package, '@workstation-control/rh-mission-host')
   assert.equal(record.release_sha, releaseSha)
+  const packagePath = 'native/research-calculation/manifest.json'
+  const calculationIdentity = (manifest.entries as JsonObject[]).some(item => item.path === packagePath)
+    ? calculationHash(await check(packagePath)) : null
   await check(relative)
   const run = (await import(pathToFileURL(serviceEntrypointPath).href) as typeof import('./main.js')).runMissionHostProcess
   const bridge = path.join(path.dirname(serviceEntrypointPath), 'mission-bridge.js')
   const bridgeError = (await import(pathToFileURL(bridge).href) as typeof import('./mission-bridge.js')).MissionBridgeError
   assert.notEqual(run, runMissionHostProcess)
-  return { repoRoot, releaseSha, serviceEntrypointPath, run, bridgeError }
+  return { repoRoot, releaseSha, calculationIdentity, serviceEntrypointPath, run, bridgeError }
 }
 
 async function fixture(context: test.TestContext, blockInitialization = false, installedRecoveryRelease?: string, bsd = false,
@@ -1186,11 +1190,19 @@ async function retainedCalculation(context: test.TestContext, installed: boolean
   const guidance = /rh_mission_calculation.{1,45}"action":"usage".{1,75}installed/s
   if (previous) {
     assert.equal(h.binding.release_sha, previous.releaseSha)
-    assert.equal(before.body.calculationTools, undefined)
     assert.ok(originalRequest.dynamicTools?.some(tool => tool.name === 'rh_mission_calculation'))
     assert.equal(originalRequest.instructionHierarchy?.authorityRoot, path.join(previous.repoRoot, 'docs/systems/mathematical_research/Instructions'))
     assert.equal(h.native.policies.length, 1)
-    assert.doesNotMatch(h.native.policies[0]!.text, guidance)
+    if (previous.calculationIdentity === null) {
+      assert.equal(before.body.calculationTools, undefined)
+      assert.doesNotMatch(h.native.policies[0]!.text, guidance)
+    } else {
+      const previousTools = object(before.body.calculationTools)
+      assert.equal(previousTools.state, 'installed')
+      assert.deepEqual(previousTools.calculationPackage,
+        { packageId: 'rh-calculations', identity: previous.calculationIdentity })
+      assert.match(h.native.policies[0]!.text, guidance)
+    }
     const pause = await h.request('pause', { reason: 'operator', detail: 'Retain the calculation participant across release selection.' }, hold)
     assert.equal(pause.error, undefined)
     assert.equal(object(pause.result).state, 'completed')
@@ -1310,8 +1322,10 @@ async function retainedCalculation(context: test.TestContext, installed: boolean
   const request = { action: 'register', plan: { ...plan, launch: true } }
   h.native.calculationCommand = plan.command
   if (installed) {
+    const oldIdentity = previous?.calculationIdentity ?? calculationHash('superseded calculation kit')
+    assert.notEqual(pin.identity, oldIdentity)
     const stale = { ...plan, parameters: { ...plan.parameters,
-      calculationPackage: { ...pin, identity: calculationHash('superseded calculation kit') } } }
+      calculationPackage: { ...pin, identity: oldIdentity } } }
     stale.command = calculationInlineCommand(inline, stale)
     const previewStale = await call({ action: 'usage', plan: { trialCommand: { program: inline,
       metadata: { ...metadata, parameters: stale.parameters } } } })

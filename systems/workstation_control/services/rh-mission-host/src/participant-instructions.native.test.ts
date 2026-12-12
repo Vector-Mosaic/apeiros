@@ -1099,7 +1099,9 @@ test('first native requests after held recovery carry complete current Role1 ins
             .map((item: Record<string, any>) => item.content.map((part: Record<string, any>) => part.text ?? '').join('\n')).join('\n')
           assert.equal(developerText.split(originalDeveloperInstructions).length - 1, 1,
             'first root and fork-none requests must each contain one complete copy of the configured instructions')
-          assert.ok(!developerText.includes(installed ? compute! : shellWait), 'retained family must start on the preceding guidance')
+          const discovery = installed ? compute! : shellWait
+          assert.equal(developerText.includes(discovery), originalDeveloperInstructions.includes(discovery),
+            'the original family receives exactly the preceding release’s guidance, including any existing discovery')
           if (threadId === rootId && sameProfile) {
             assert.ok(developerText.includes(originalPolicy.policyRevision), 'fresh root must also receive the checked runtime policy')
             const seedPolicy = body.input.filter((item: Record<string, any>) => item.type === 'message' && item.role === 'developer'
@@ -1132,7 +1134,7 @@ test('first native requests after held recovery carry complete current Role1 ins
         assert.ok(developerMessages.some((text: string) => text.includes(currentModelBase)),
           'retained request omitted the complete selected catalog model instructions at developer authority')
         assert.equal(developerMessages.join('\n').split(currentDeveloperInstructions).length - 1, 1,
-          'first recovered root/helper request must contain one full copy of the exact changed configuration')
+          'first recovered root/helper request must contain one full copy of the exact selected configuration')
         assert.equal(currentDeveloperInstructions.split(shellWait).length, 2,
           'the retained root and organic helper must receive the new shell wait choices in their current developer instructions')
         if (installed) {
