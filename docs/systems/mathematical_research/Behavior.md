@@ -481,9 +481,17 @@ record other exact sources in its finding prose.
 
 The reviewer submits only `invalidated` or `admission_ready`. `invalidated`
 must identify a concrete mathematical defect and why it defeats the exact
-complete-target claim. The captured submission makes that defect preserved and
-inspectable without requiring a preexisting Evidence item. Generic skepticism,
-uncertainty, missing confirmation, author withdrawal, confidence, theorem
+complete-target claim. Because triage evaluates the frozen Candidate revision
+and its actually preserved authored closure rather than unrecovered external
+material outside that closure, a frozen complete-target claim whose preserved
+authored closure contains no mathematical proof or derivation establishing the
+claim (such as a bare assertion, metadata stub, or pointer to an unavailable
+or restricted external file) is itself concretely defective and warrants
+`invalidated` for that exact revision without prejudging any future revision
+that actually supplies a proof. The captured submission makes that defect
+preserved and inspectable without requiring a preexisting Evidence item.
+Generic skepticism, uncertainty, missing independent confirmation of an
+actually supplied argument, author withdrawal, confidence, theorem
 significance, or desire for another review cannot resolve A1.
 `admission_ready` records no remaining material objection at this boundary but
 keeps the exact A1 OPEN for a later Admission. No second mandatory review

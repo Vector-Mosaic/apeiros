@@ -721,17 +721,24 @@ silently change the exact reviewed claim or any later Admission delta.
 The reviewer may submit only:
 
 - `invalidated`, with a concrete mathematical defect and exact explanation of
-  why it defeats that complete-target claim; or
+  why it defeats that complete-target claim—including when the frozen
+  Candidate revision asserts a proof or disproof while its preserved authored
+  closure contains no mathematical proof or derivation establishing that claim
+  (such as a bare assertion, metadata stub, or pointer to an unavailable or
+  restricted external file), since A1 evaluates the frozen revision as
+  authored rather than unrecovered external material outside that closure; or
 - `admission_ready`, with no remaining material objection at this triage
   boundary and no concrete defect.
 
 Generic skepticism, uncertainty, low confidence, theorem significance, desire
-for more review, author withdrawal, or missing independent confirmation cannot
-invalidate or otherwise resolve A1. Do not add a second mandatory reviewer,
-quorum, score, or review round. `invalidated` resolves only the exact reviewed
-A1 while preserving immutable history. `admission_ready` leaves the A1 OPEN
-for the separate Admission authority. Neither disposition changes Strategy,
-canonical mathematics, Mission lifecycle, or public state.
+for more review, author withdrawal, or missing independent confirmation of an
+actually supplied argument cannot invalidate or otherwise resolve A1. Do not
+add a second mandatory reviewer, quorum, score, or review round. `invalidated`
+resolves only the exact reviewed A1 while preserving immutable history and
+without prejudging any future Candidate revision that actually supplies a
+proof. `admission_ready` leaves the A1 OPEN for the separate Admission
+authority. Neither disposition changes Strategy, canonical mathematics,
+Mission lifecycle, or public state.
 
 <a id="private-manuscript-at-a1"></a>
 **Private manuscript at A1.** On opening, Role1 assigns a researcher to start
