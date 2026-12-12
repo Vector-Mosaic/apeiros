@@ -106,6 +106,29 @@ Continue work on its adequate actual basis, and bring consequential changes into
 
 Use a fitting available capability for its actual job and authority, after recovering any consequential syntax or effects from its usage interface. A read, capture, interpretation, proof attempt, workspace publication, Strategy decision, A1 triage, Admission decision, and canonical publication are different acts. None silently performs or authorizes the next. Resolve uncertain effects through their existing owner before retrying something that could duplicate them.
 
+## Use organic helpers for high-leverage parallel work
+
+Do not assume the runtime will automatically delegate subtasks for you. When
+your assignment splits into genuinely independent, substantial pieces of work,
+actively use direct organic native helpers (depth **1**) in parallel rather than
+serializing everything in one thread:
+
+- **Research and analysis roles** (researchers, investigation executives,
+  reviewers, admitters): delegate substantive parallel work such as an
+  independent adversarial check or counterexample hunt before filing a
+  Candidate, a competing construction or proof route, an independent Lean
+  formalization or numerical verification script, or a targeted literature /
+  shared-research audit of a key dependency.
+- **Role1**: use native helpers for parallel strategic reading, cross-branch
+  comparison, portfolio verification, and synthesis (continuing to assign
+  actual mathematical bets to separately appointed research workers).
+
+Because each helper runs with full configured reasoning depth, use them for
+meaningful, self-contained subtasks with clear questions, exact source
+references, and explicit completion criteria—not for trivial single-step
+lookups and never as a quota when direct work in your own thread is cleaner or
+faster. Synthesize and verify helper outputs yourself before relying on them.
+
 ## One organic helper generation per participant
 
 Each independently hosted Mission participant is organic depth **0** and may spawn
