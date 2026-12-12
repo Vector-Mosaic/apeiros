@@ -28,7 +28,9 @@ import {
   type ManagedParticipantState,
   type ThreadGoal,
 } from '../../../packages/codex-thread-core/dist/index.js'
-import { readReleaseModelRuntimeProfile, RELEASE_CODEX_CLI_RELATIVE_PATH } from './config.js'
+import { PINNED_CODEX_CLI_VERSION, PINNED_MODEL, PINNED_MODEL_CATALOG_RELATIVE_PATH,
+  readReleaseModelRuntimeProfile, RELEASE_CODEX_CLI_RELATIVE_PATH } from './config.js'
+import { CalculationDeployment } from './participant-calculation-deployment.js'
 import { effectiveParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
 import { effectiveParticipantModelRequest } from './participant-model-policy.js'
 import { deliverCurrentMissionPurpose, deliverParticipantRuntimePolicy, participantRuntimeHelperAuthorityText, participantRuntimePolicyText } from './participant-runtime-policy.js'
@@ -918,6 +920,8 @@ test('first native requests after held recovery carry complete current Role1 ins
   const calls: FamilyProviderCall[] = []
   const counts = new Map<string, number>()
   const firstUpdated = new Set<string>()
+  const usageDispatched = new Set<string>()
+  const usageObserved = new Set<string>()
   const originalPolicyIds = new Set<string>()
   const sockets = new Set<Duplex>()
   const histories = new Map<string, ManagedParticipantItemPage['data']>()
@@ -951,11 +955,18 @@ test('first native requests after held recovery carry complete current Role1 ins
     assert.deepEqual(fs.readdirSync(parent), [])
     assert.ok(fs.statSync(native).isFile() && fs.statSync(path.join(path.dirname(native), 'codex-code-mode-host')).isFile())
     const repo = fs.realpathSync(path.resolve(path.dirname(catalog), '../../../../..'))
-    assert.equal(catalog, path.join(repo, CATALOG))
-    const selectedRuntime = { native, catalog, model: MODEL, version: CLI_VERSION }
+    // The installed case uses the two sealed products exactly as built. The
+    // original synthetic carrier/profile-change case stays independently runnable.
+    const installed = process.env.VM_RH_TEST_INSTALLED_CALCULATION === '1'
+    const previous = installed || process.env.RH_MANAGED_NATIVE_PREDECESSOR_RELEASE
+      ? requiredPath('RH_MANAGED_NATIVE_PREDECESSOR_RELEASE') : null
+    const effort = installed ? 'persistent' as const : 'ultra' as const
+    const wireEffort = installed ? 'disabled' : 'xhigh'
+    assert.equal(catalog, path.join(repo, installed ? PINNED_MODEL_CATALOG_RELATIVE_PATH : CATALOG))
+    const selectedRuntime = { native, catalog, model: installed ? PINNED_MODEL : MODEL,
+      version: installed ? PINNED_CODEX_CLI_VERSION : CLI_VERSION }
     let seedRuntime = selectedRuntime
-    if (process.env.RH_MANAGED_NATIVE_PREDECESSOR_RELEASE) {
-      const previous = requiredPath('RH_MANAGED_NATIVE_PREDECESSOR_RELEASE')
+    if (previous) {
       const { profile } = readReleaseModelRuntimeProfile(previous)
       seedRuntime = {
         native: path.join(previous, RELEASE_CODEX_CLI_RELATIVE_PATH),
@@ -963,9 +974,29 @@ test('first native requests after held recovery carry complete current Role1 ins
         model: profile.model,
         version: profile.native_cli_version,
       }
-      assert.notEqual(seedRuntime.version, selectedRuntime.version)
-      assert.notEqual(seedRuntime.model, selectedRuntime.model)
+      if (installed) {
+        assert.equal(process.env.VM_RH_CALCULATION_ROOT, undefined)
+        assert.notEqual(previous, repo)
+        assert.equal(path.dirname(previous), path.dirname(repo))
+        const current = readReleaseModelRuntimeProfile(repo)
+        assert.equal(current.native_runtime.cli_path, native)
+        assert.equal(current.catalog.path, catalog)
+        for (const selection of [profile, current.profile]) {
+          assert.equal(selection.provider, 'openai')
+          assert.equal(selection.model, selectedRuntime.model)
+          assert.equal(selection.native_cli_version, selectedRuntime.version)
+          assert.equal(selection.reasoning_effort, effort)
+          assert.equal(selection.helper_reasoning_effort ?? selection.reasoning_effort, effort)
+        }
+      } else {
+        assert.notEqual(seedRuntime.version, selectedRuntime.version)
+        assert.notEqual(seedRuntime.model, selectedRuntime.model)
+      }
     }
+    const sameProfile = installed || seedRuntime === selectedRuntime
+    const deployment = installed ? CalculationDeployment.selected(repo) : null
+    const expectedPin = installed ? 'sha256:' + createHash('sha256')
+      .update(fs.readFileSync(path.join(repo, 'native/research-calculation/manifest.json'))).digest('hex') : null
     const baseInstructions = (runtime: typeof selectedRuntime): string => {
       const models = object(JSON.parse(fs.readFileSync(runtime.catalog, 'utf8'))).models
       const entries = models.filter((model: Record<string, any>) => model.slug === runtime.model)
@@ -976,21 +1007,25 @@ test('first native requests after held recovery carry complete current Role1 ins
     }
     const originalModelBase = baseInstructions(seedRuntime)
     const currentModelBase = baseInstructions(selectedRuntime)
-    if (seedRuntime !== selectedRuntime) assert.notEqual(originalModelBase, currentModelBase)
+    if (sameProfile) assert.equal(originalModelBase, currentModelBase)
+    else assert.notEqual(originalModelBase, currentModelBase)
     root = fs.mkdtempSync(path.join(parent, 'instruction-family-'))
     const codexHome = path.join(root, 'codex-home')
     const workspace = path.join(root, 'participant-workspace')
     const appServerCwd = path.join(root, 'app-server')
-    const releaseA = path.join(root, 'release-a')
-    const releaseB = path.join(root, 'release-b')
+    const releaseA = installed ? previous! : path.join(root, 'release-a')
+    const releaseB = installed ? repo : path.join(root, 'release-b')
     const commonSource = path.join(INSTRUCTIONS, 'AGENTS.md')
     const selectedCommon = fs.readFileSync(path.join(repo, commonSource), 'utf8')
+    const compute = selectedCommon.split('\n\n').find(paragraph => paragraph.includes('rh_mission_calculation')
+      && paragraph.includes('{"action":"usage"}'))
+    if (installed) assert.ok(compute, 'current guidance must explain how to discover installed operations')
     const shellWait = selectedCommon.split('\n\n').find(paragraph => paragraph.includes('on `tools.exec_command`'))
     assert.ok(shellWait, 'selected common guidance must identify the shell command wait')
     assert.ok(shellWait.includes('omit `yield_time_ms`') && shellWait.includes('independent work')
       && shellWait.includes('`tools.write_stdin`'), 'selected common guidance must cover the foreground wait, early return and collection')
     for (const directory of [codexHome, workspace, appServerCwd]) fs.mkdirSync(directory, { mode: 0o700 })
-    for (const relative of [commonSource, path.join(INSTRUCTIONS, 'executive', 'AGENTS.md'),
+    if (!installed) for (const relative of [commonSource, path.join(INSTRUCTIONS, 'executive', 'AGENTS.md'),
       path.join(INSTRUCTIONS, 'executive', 'role1', 'AGENTS.md')]) {
       const original = path.join(repo, relative)
       assert.ok(fs.lstatSync(original).isFile() && !fs.lstatSync(original).isSymbolicLink())
@@ -1002,7 +1037,7 @@ test('first native requests after held recovery carry complete current Role1 ins
         fs.writeFileSync(destination, content, { flag: 'wx', mode: 0o400 })
       }
     }
-    for (const [runtime, release] of [[seedRuntime, releaseA], [selectedRuntime, releaseB]] as const) {
+    if (!installed) for (const [runtime, release] of [[seedRuntime, releaseA], [selectedRuntime, releaseB]] as const) {
       const destination = path.join(release, path.basename(runtime.catalog))
       fs.copyFileSync(runtime.catalog, destination, fs.constants.COPYFILE_EXCL)
       fs.chmodSync(destination, 0o400)
@@ -1010,13 +1045,19 @@ test('first native requests after held recovery carry complete current Role1 ins
     const originalAssignment = 'Credentialless instruction-delivery fixture; continue only until explicitly parked.'
     const revisedAssignment = 'Resume the same instruction-delivery fixture with its revised scoped assignment.'
     const runtimeSelection = { expectedModelProvider: 'openai', expectedModel: selectedRuntime.model,
-      reasoningEffort: 'ultra', helperReasoningEffort: 'ultra' } as const
+      reasoningEffort: effort, helperReasoningEffort: effort, ...(installed ? { projectId: BSD_PROJECT_ID } : {}) } as const
+    const opening = resolveParticipantInstructions(releaseA, 'role1', runtimeSelection.projectId)
     const originalRequest = effectiveParticipantModelRequest({
       executionId: 'retained-instruction-family', mode: 'goal',
       objective: originalAssignment,
-      developerInstructions: 'Isolated scripted engineering fixture.',
-      instructionHierarchy: resolveParticipantInstructions(releaseA, 'role1').instructionHierarchy,
-      initialContextText: rootContext, allowInternalHelpers: true, dynamicTools: [],
+      developerInstructions: [...opening.roleInstructions, 'Isolated scripted engineering fixture.'].join('\n'),
+      instructionHierarchy: opening.instructionHierarchy,
+      initialContextText: rootContext, allowInternalHelpers: true,
+      // Exercise the retained read capability without granting this scripted
+      // provider command launch, registration or other Mission operations.
+      dynamicTools: installed ? [{ type: 'function', name: 'rh_mission_calculation', description: 'Begin with action=usage.',
+        inputSchema: { type: 'object', properties: { action: { enum: ['usage'] } },
+          required: ['action'], additionalProperties: false } }] : [],
       environments: [{ environmentId: 'local', cwd: workspace }],
       selectedCapabilities: { localRoots: [], mcpServers: [], apps: [], browser: null },
     }, { ...runtimeSelection, expectedModel: seedRuntime.model }, originalAssignment)
@@ -1043,7 +1084,7 @@ test('first native requests after held recovery carry complete current Role1 ins
         assert.equal(typeof threadId, 'string')
         assert.equal(body.client_metadata?.thread_id, threadId)
         assert.equal(body.model, phase === 'seed_original_family' ? seedRuntime.model : selectedRuntime.model)
-        assert.equal(body.reasoning?.effort, 'xhigh', 'Ultra must retain the pinned explicit native mapping')
+        assert.equal(body.reasoning?.effort, wireEffort, 'requested effort must retain its pinned explicit native mapping')
         if (phase !== 'seed_original_family') assert.equal(body.reasoning?.summary, 'auto',
           'the original root and recovered helper must both request public summaries on their next turn')
         assert.ok(identity && threadId)
@@ -1058,8 +1099,8 @@ test('first native requests after held recovery carry complete current Role1 ins
             .map((item: Record<string, any>) => item.content.map((part: Record<string, any>) => part.text ?? '').join('\n')).join('\n')
           assert.equal(developerText.split(originalDeveloperInstructions).length - 1, 1,
             'first root and fork-none requests must each contain one complete copy of the configured instructions')
-          assert.ok(!developerText.includes(shellWait), 'retained family starts on the previous shell guidance')
-          if (threadId === rootId && seedRuntime === selectedRuntime) {
+          assert.ok(!developerText.includes(installed ? compute! : shellWait), 'retained family must start on the preceding guidance')
+          if (threadId === rootId && sameProfile) {
             assert.ok(developerText.includes(originalPolicy.policyRevision), 'fresh root must also receive the checked runtime policy')
             const seedPolicy = body.input.filter((item: Record<string, any>) => item.type === 'message' && item.role === 'developer'
               && item.content.some((part: Record<string, any>) => part.text?.startsWith('<rh_current_runtime_policy>')))
@@ -1084,7 +1125,8 @@ test('first native requests after held recovery carry complete current Role1 ins
         }
         assert.equal(phase, 'first_updated_requests', 'inference escaped the held recovery boundary')
         assert.ok(threadId === rootId || threadId === childId, 'recovery created a replacement native participant')
-        assert.ok(sequence <= (threadId === rootId ? 4 : 2))
+        const first = threadId === rootId ? 3 : 2
+        assert.ok(sequence <= (threadId === rootId ? 4 : 2) + Number(installed))
         const developerMessages = body.input.filter((item: Record<string, any>) => item.type === 'message' && item.role === 'developer')
           .map((item: Record<string, any>) => item.content.map((part: Record<string, any>) => part.text ?? '').join('\n'))
         assert.ok(developerMessages.some((text: string) => text.includes(currentModelBase)),
@@ -1093,6 +1135,10 @@ test('first native requests after held recovery carry complete current Role1 ins
           'first recovered root/helper request must contain one full copy of the exact changed configuration')
         assert.equal(currentDeveloperInstructions.split(shellWait).length, 2,
           'the retained root and organic helper must receive the new shell wait choices in their current developer instructions')
+        if (installed) {
+          assert.equal(currentDeveloperInstructions.split(compute!).length, 2)
+          assert.ok(developerMessages.some((text: string) => text.includes(compute!)))
+        }
         const equivalentPolicy = currentPolicyText.replace(currentDeveloperInstructions,
           'Use the identical developer instructions already supplied above.')
         // The previous receipt remains in history. If only the role body changed,
@@ -1112,7 +1158,28 @@ test('first native requests after held recovery carry complete current Role1 ins
         const retainedSeed = threadId === rootId ? rootContext : childAssignment
         assert.equal(JSON.stringify(body).split(retainedSeed).length - 1, 1, 'original scientific context was lost or replayed')
         firstUpdated.add(threadId as string)
-        if (threadId === rootId && sequence === 3) answerFamily(call, familyTool(call, 'followup_task', {
+        if (installed) {
+          const usageId = threadId === rootId ? 'root-calculation-usage' : 'helper-calculation-usage'
+          if (sequence === first) {
+            const offered = body.input.filter((item: Record<string, any>) => item.type === 'additional_tools')
+              .flatMap((item: Record<string, any>) => item.tools ?? [])
+            const functions = offered.find((tool: Record<string, any>) => tool.type === 'namespace' && tool.name === 'functions')
+            assert.equal(functions?.tools?.find((tool: Record<string, any>) => tool.name === 'exec')?.type, 'custom')
+            answerFamily(call, { type: 'custom_tool_call', call_id: usageId, namespace: 'functions', name: 'exec',
+              input: 'text(await tools.rh_mission_calculation({action:"usage"}))' })
+            return
+          }
+          if (sequence === first + 1) {
+            const returned = body.input.filter((item: Record<string, any>) =>
+              item.type === 'custom_tool_call_output' && item.call_id === usageId)
+            assert.equal(returned.length, 1)
+            assert.ok(usageDispatched.has(call.threadId))
+            const result = JSON.stringify(returned[0].output)
+            for (const value of [expectedPin!, 'rh-calculations', 'assess', 'eight', 'level90']) assert.ok(result.includes(value))
+            usageObserved.add(call.threadId)
+          }
+        }
+        if (threadId === rootId && sequence === 3 + Number(installed)) answerFamily(call, familyTool(call, 'followup_task', {
           target: 'instruction_child', message: 'Continue the same fixture assignment once using the current instructions.',
         }))
       })().catch(error => {
@@ -1141,11 +1208,41 @@ test('first native requests after held recovery carry complete current Role1 ins
     const make = (release: string, runtime: typeof selectedRuntime) => new InstructionFamilyBoundary(runtime.native, workspace, {
       restartOnUnexpectedExit: false,
       goalPolicy: { permissionProfileId: 'managed-native-instruction-family', expectedCliVersion: runtime.version,
-        expectedModelProvider: 'openai', expectedModel: runtime.model, reasoningEffort: 'ultra', organicHelperReasoningEffort: 'ultra',
+        expectedModelProvider: 'openai', expectedModel: runtime.model, reasoningEffort: effort, organicHelperReasoningEffort: effort,
         ...(release === releaseB ? { publicReasoningSummary: 'auto' as const } : {}),
-        modelCatalogPath: path.join(release, path.basename(runtime.catalog)), appServerCwd, protectedRoot: codexHome,
-        readOnlyRoots: [release, path.dirname(runtime.native)], networkAccess: false },
+        modelCatalogPath: installed ? runtime.catalog : path.join(release, path.basename(runtime.catalog)),
+        appServerCwd, protectedRoot: codexHome,
+        readOnlyRoots: installed ? [release] : [release, path.dirname(runtime.native)], networkAccess: false },
       trustedMcpServerIds: [], trustedAppIds: [], onGoalTermination: async () => undefined, onMissionFence: async () => undefined,
+      async dynamicToolHandler(call, context) {
+        try {
+          assert.ok(deployment && release === releaseB && phase === 'first_updated_requests')
+          assert.equal(call.tool, 'rh_mission_calculation')
+          assert.deepEqual(call.arguments, { action: 'usage' })
+          assert.ok(call.threadId === rootId || call.threadId === childId)
+          assert.equal(context.executionId, originalRequest.executionId)
+          assert.equal(context.rootThreadId, rootId)
+          assert.equal(context.callerThreadId, call.threadId)
+          assert.equal(context.turnId, call.turnId)
+          assert.equal(context.parentThreadId, call.threadId === rootId ? null : rootId)
+          assert.equal(Boolean(context.internalHelper), call.threadId === childId)
+          assert.ok(!usageDispatched.has(call.threadId))
+          usageDispatched.add(call.threadId)
+          const tools = await deployment.tools()
+          assert.equal(tools.state, 'installed')
+          assert.deepEqual(tools.calculationPackage, { packageId: 'rh-calculations', identity: expectedPin })
+          assert.deepEqual(tools.operations.map(op => op.id).sort(), ['assess', 'eight', 'level90'])
+          for (const op of tools.operations) {
+            assert.equal(op.backend, 'cpu')
+            assert.equal(op.version, path.basename(repo))
+            assert.equal(op.entrypoint, path.join(repo, 'native/research-calculation/calculate.py'))
+          }
+          return { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify({ calculationTools: tools }) }] }
+        } catch (error) {
+          failure ??= error
+          throw error
+        }
+      },
       onManagedParticipantIdentityMaterialized: async value => {
         identity = value
         assert.equal(value.executionId, originalRequest.executionId)
@@ -1161,7 +1258,7 @@ test('first native requests after held recovery carry complete current Role1 ins
         }
       },
       onManagedParticipantBeforeRelease: async ({ threadId }) => {
-        if (phase === 'seed_original_family' && seedRuntime === selectedRuntime) {
+        if (phase === 'seed_original_family' && sameProfile) {
           await deliverParticipantRuntimePolicy({ boundary: boundary!, operations,
             binding: { participantId: 'fixture-role1', executionId: originalRequest.executionId, nativeThreadId: threadId },
             policy: originalPolicy })
@@ -1199,9 +1296,8 @@ test('first native requests after held recovery carry complete current Role1 ins
         executionId: originalRequest.executionId, closedAt: new Date().toISOString(),
         finalCommandSequence: member.control!.commandSequence, commands: member.commands })
     }
-    // Both full canonical carriers change. Exact full text, not only these
-    // sentinels, must reach each first real request after held cold recovery.
-    for (const [relative, addition] of [
+    // Only the synthetic case needs artificial changes to its temporary carriers.
+    if (!installed) for (const [relative, addition] of [
       ['AGENTS.md', 'Current common fixture instruction: preserve joint mathematical compatibility.'],
       [path.join('executive', 'role1', 'AGENTS.md'), 'Current Role1 fixture instruction: recognize combined complete RH reach.'],
     ]) {
@@ -1210,18 +1306,18 @@ test('first native requests after held recovery carry complete current Role1 ins
       fs.appendFileSync(source, `\n${addition}\n`)
       fs.chmodSync(source, 0o400)
     }
-    const effective = effectiveParticipantModelRequest(effectiveParticipantInstructions(originalRequest, 'role1', releaseB),
+    const effective = effectiveParticipantModelRequest(effectiveParticipantInstructions(originalRequest, 'role1', releaseB, runtimeSelection.projectId),
       runtimeSelection, revisedAssignment)
     const rendered = resolveGoalEpochInstructions(effective, [releaseB])
     assert.equal(rendered.instructionSources.length, 3)
     for (const source of rendered.instructionSources) assert.ok(rendered.developerInstructions.includes(source.content))
     const policy = { ...runtimeSelection, assignmentInstructions: revisedAssignment,
-      policyRevision: seedRuntime === selectedRuntime ? 'fixture-mission@1:unchanged-mission-selection' : 'fixture-mission@2:updated-mission-selection', allowInternalHelpers: true,
+      policyRevision: sameProfile ? 'fixture-mission@1:unchanged-mission-selection' : 'fixture-mission@2:updated-mission-selection', allowInternalHelpers: true,
       developerInstructions: rendered.developerInstructions } as const
     currentDeveloperInstructions = rendered.developerInstructions
     currentPolicyText = participantRuntimePolicyText(policy)
     assert.ok(currentPolicyText.includes(rendered.developerInstructions))
-    assert.equal(currentPolicyText.split(participantRuntimeHelperAuthorityText(true)).length - 1, 1)
+    assert.equal(currentPolicyText.split(participantRuntimeHelperAuthorityText(true, runtimeSelection.projectId)).length - 1, 1)
     assert.equal(currentPolicyText.split('<rh_current_assignment>').length - 1, 1)
     assert.ok(currentPolicyText.includes(JSON.stringify({ instructions: revisedAssignment })))
     assert.ok(!currentPolicyText.includes(originalAssignment))
@@ -1249,8 +1345,10 @@ test('first native requests after held recovery carry complete current Role1 ins
     }
     phase = 'first_updated_requests'
     await boundary.resumeManagedParticipant(rootId, effective, t.signal)
-    await until(() => calls.some(call => call.threadId === rootId && call.sequence === 4)
-      && calls.some(call => call.threadId === childId && call.sequence === 2))
+    await until(() => calls.some(call => call.threadId === rootId && call.sequence === 4 + Number(installed))
+      && calls.some(call => call.threadId === childId && call.sequence === 2 + Number(installed)))
+    if (failure) throw failure
+    if (installed) assert.deepEqual([...usageObserved].sort(), [rootId, childId].sort())
     await boundary.parkManagedParticipant(rootId, 'operator_stop')
     for (const call of calls.filter(call => !call.answered)) answerFamily(call, 'Updated fixture turn finished; preserve the original research history.')
     await until(settled)
@@ -1267,14 +1365,18 @@ test('first native requests after held recovery carry complete current Role1 ins
     await until(() => physicallyClosed === 2)
     passed = true
     t.diagnostic(JSON.stringify({ scope: 'Credentialless scripted native first-request instruction delivery; no model understanding or production claim.',
-      original_model: seedRuntime.model, original_native: seedRuntime.version, recovered_model: MODEL, recovered_native: CLI_VERSION,
-      retained_root_and_organic_helper: true, current_instructions_once_per_request: true, fresh_held_root_checked: seedRuntime === selectedRuntime,
+      original_model: seedRuntime.model, original_native: seedRuntime.version,
+      recovered_model: selectedRuntime.model, recovered_native: selectedRuntime.version,
+      retained_root_and_organic_helper: true, current_instructions_once_per_request: true, fresh_held_root_checked: sameProfile,
+      ...(installed ? { original_release: path.basename(releaseA), selected_release: path.basename(releaseB),
+        calculation_usage_members: usageObserved.size, installed_cpu_package: expectedPin,
+        calculation_scope: 'Retained usage-only native tool and installed deployment; no launch or scientific effects.' } : {}),
       original_history_preserved: true,
       public_reasoning_summary_on_both_recovered_requests: 'auto',
       changed_purpose_once_at_owner_data_authority_on_executive: true,
       original_model_base_sha256: createHash('sha256').update(originalModelBase).digest('hex'),
       current_model_base_sha256: createHash('sha256').update(currentModelBase).digest('hex'),
-      duplicate_delivery_count_per_request: 1, provider_requests: calls.length, requested_effort: 'ultra', wire_effort: 'xhigh',
+      duplicate_delivery_count_per_request: 1, provider_requests: calls.length, requested_effort: effort, wire_effort: wireEffort,
       full_instructions_sha256: createHash('sha256').update(rendered.developerInstructions).digest('hex'),
       policy_sha256: createHash('sha256').update(currentPolicyText).digest('hex') }))
   } catch (error) {

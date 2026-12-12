@@ -1,4 +1,4 @@
-"""Estimate staging memory before allocating trace indexes or materializing jobs."""
+"""Estimate working memory before allocating trace indexes or materializing jobs."""
 
 from __future__ import annotations
 

@@ -369,7 +369,7 @@ def compare(config, state, case, result, request, answer, expected, outer):
             versions={"binding": state.trial_binding, "filesystem": request.stat().st_dev},
             shape=f'{case["rows"]}x{geo.COLUMNS}, {case["patterns"]} patterns, {case["records"]} labels',
             meaning="Q144 signed LE 192-bit coefficients, exact Q879 complex sum",
-            scope="Staging CPU launch, validated request, contraction, routing, evaluation, synced output and exact comparison",
+            scope="CPU launch, validated request, contraction, routing, evaluation, synced output and exact comparison",
             implementations={method: partial(invoke, method) for method in methods},
             baseline="sparse-fused", oracle=target, verify=lambda exact: exact)
         if config.prior is None:
@@ -682,7 +682,7 @@ def run(config):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", required=True, type=Path, help="staging-built contract executable")
+    parser.add_argument("--binary", required=True, type=Path, help="compiled contract executable")
     parser.add_argument("--out", required=True, type=Path, help="dedicated directory, also used for resume")
     parser.add_argument("--profile", choices=("smoke", "benchmark", "diversity", "jet"), default="smoke",
                         help="public controls, many repeated labels, unique labels or analytic jets")
@@ -696,7 +696,7 @@ def main():
                              "Omit for 8 patterns with 512 repeated labels")
     parser.add_argument("--emit-folded", action="store_true",
                         help="export the last complete orbit as an additional checked dyadic-folded tile")
-    parser.add_argument("--comparator", type=Path, help="staging vm-performance for paired selection and checked dispatch")
+    parser.add_argument("--comparator", type=Path, help="vm-performance for paired selection and checked dispatch")
     parser.add_argument("--method", choices=("sparse-fused", "folded-fused"),
                         help="execute a single checked route for a declared plan, without comparison rounds")
     parser.add_argument("--reuse", type=Path,

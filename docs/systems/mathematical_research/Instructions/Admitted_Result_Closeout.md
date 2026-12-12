@@ -15,7 +15,7 @@ authority merely to populate the Strategy.
 
 [Private operational or separate-project material omitted.]
 
-Ultra and native subagents remain available in this assignment. Use internal
+Use the configured reasoning depth. You can use native subagents as internal
 helpers to read, check, draft and help complete the exact finalization within
 your existing permissions. Give each helper the actual closeout scope and
 preserve its true authorship. You retain responsibility for the integrated

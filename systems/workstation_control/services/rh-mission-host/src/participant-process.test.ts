@@ -1271,6 +1271,32 @@ async function retainedCalculation(context: test.TestContext, installed: boolean
     resume: { owner: 'current participant', instructions: 'Read the original receipt.', needed: [] },
   }
   plan.command = calculationInlineCommand(inline, plan)
+  // Use the retained schema before consuming a launch ID. The reply is an
+  // inspection and cannot be interpreted as a managed launch directive.
+  const route = object(object(usage.body.custody).inline_source_route)
+  const preview = object(object(route.trial).command)
+  const metadata = { calculationId: plan.calculationId, runToken: plan.runToken, sourceIdentity: source.identity,
+    inputs: plan.inputs, parameters: plan.parameters, progress: plan.progress, stateReceiptPath: plan.stateReceiptPath,
+    resumeFrom: null, resumeMaterials: null }
+  assert.deepEqual((preview.metadata_fields as string[]).slice().sort(), Object.keys(metadata).sort())
+  const trial = { action: 'usage', plan: { trialCommand: { program: inline, metadata } } }
+  const trialCall = randomUUID()
+  const formatted = await h.native.invokeTool(executionId, 'rh_mission_calculation', trial, trialCall)
+  assert.equal(formatted.success, true, JSON.stringify(formatted.body))
+  assert.equal(formatted.body.source_command, plan.command)
+  assert.equal(formatted.directive, undefined)
+  assert.deepEqual(await h.native.invokeTool(executionId, 'rh_mission_calculation', trial, trialCall), formatted)
+  for (const invalid of [{ ...trial.plan, launch: true },
+    { trialCommand: { program: inline + '\n', metadata } },
+    { trialCommand: { program: inline, metadata: { ...metadata, runToken: 'short' } } }]) {
+    const refused = await call({ action: 'usage', plan: invalid })
+    assert.equal(refused.success, false)
+    assert.equal(object(refused.body.error).code, 'calculation_trial_invalid')
+    assert.equal(refused.directive, undefined)
+    assert.ok(!JSON.stringify(refused.body).includes(inline))
+  }
+  await missing(plan.stateReceiptPath)
+  await missing(plan.progress.reference)
   // Actual qualification witnesses have their own interrupted/resumed inline test.
   // Supply that owner here and exercise real registration, publication and readback.
   const requestLaunch = ParticipantCalculations.prototype.requestLaunch
@@ -1287,6 +1313,11 @@ async function retainedCalculation(context: test.TestContext, installed: boolean
     const stale = { ...plan, parameters: { ...plan.parameters,
       calculationPackage: { ...pin, identity: calculationHash('superseded calculation kit') } } }
     stale.command = calculationInlineCommand(inline, stale)
+    const previewStale = await call({ action: 'usage', plan: { trialCommand: { program: inline,
+      metadata: { ...metadata, parameters: stale.parameters } } } })
+    assert.equal(previewStale.success, false)
+    assert.equal(object(previewStale.body.error).code, 'calculation_package_changed')
+    assert.equal(previewStale.directive, undefined)
     const refused = await call({ action: 'register', plan: { ...stale, launch: true } })
     assert.equal(refused.success, false)
     assert.equal(object(refused.body.error).code, 'calculation_package_changed')

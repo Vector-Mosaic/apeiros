@@ -1,87 +1,255 @@
 # Checked calculations for Mathematical Research
 
-These are optional, release-bound CPU operations for the existing
-`rh_mission_calculation` tool. A researcher chooses the question, acceptable
-evidence and stopping rule. The Host binds the program, materials and original
-execution. The numerical code checks a finite computation. Only the research
-owner can interpret the findings or decide what to do next.
+The Mission Host can offer these CPU operations through `rh_mission_calculation`.
+Choose the question, acceptable evidence and stopping rule for your own work.
+The Host records the program, materials and original execution. The numerical
+code checks a finite computation. Its interpretation belongs to the researcher.
 
 ## Choose a calculation
 
-| Question | Entry point | What to check |
+| Question | Use | Check before drawing a conclusion |
 |---|---|---|
-| What would make this calculation practical? | `calculate.py assess` | Pilot units, unmeasured phases, peak additional space, interruption cost and the decision the result could change. |
-| Can an enclosure settle the sign of the first derivative? | [eight](eight/README.md) | Physical curve, conductor, odd functional equation, frontier, complete block audit, omitted terms and whether the interval excludes zero. |
-| What is a signed sum of specified level-90 evaluations? | [level90](centers/README.md) | All required orbit rows, supplied transformations and terms, exact finite sum, arithmetic and Taylor error, and any outer errors still to supply. |
-| Could this exact reduction run faster on the GPU in a staging experiment? | [Blackwell tiles](blackwell/README.md) | Byte equality with an independent reference and time through delivery, including conversion, transfers and checking. |
+| Could I finish this calculation at the proposed scale? | [`assess`](#assess-feasibility) on any proposed workload | Pilot units, unmeasured phases, additional storage, interruption cost and the decision the answer could change. |
+| What is the sign of `L'(E,1)` for a curve with odd functional equation? | [`eight`](eight/README.md) for one or more curves | Physical model, conductor, root number, cutoffs, complete block audit and whether the enclosure excludes zero. Degrees 3 and 8 are polynomial degrees. |
+| What is a signed sum of specified level-90 evaluations? | [`level90`](centers/README.md) with a plan or ordered batch | Complete orbit, transformations, supplied terms, exact finite sum, arithmetic and Taylor error, and any remaining outer errors. |
 
-The reproducible controls use public curves or generated schedules. They are
-useful for checking implementations. They do not select a research problem.
-Do not turn an incomplete range into an exclusion, a sample into a complete
-orbit, an inconclusive sign into zero or a bounded sum into a proof of a
+Public curves and generated schedules let you check the implementation.
+A sample cannot exclude cases outside its range. An enclosure containing
+zero leaves the sign open. A finite sum alone cannot establish a complete
 derivative or rank.
 
-## Discover and decide
+## Discover and verify the installation
 
-1. Request `{"action":"usage"}` from `rh_mission_calculation`. Read
-   `calculationTools`, `storage` and `custody`. An unconfigured installation
-   offers no installed package. With an invalid installation stop relying on
-   its files and have the operator check the selected deployment.
-2. Use the listed absolute entrypoint. The examples below call it `$entry`.
-   Run in the owning private workspace. The two format choices are compact
-   JSON and indented JSON with the same meaning.
+Request `{"action":"usage"}` from `rh_mission_calculation`. Read
+`calculationTools`, `storage` and `custody`. The package is optional.
+Existing workspace programs have their own qualification and custody.
+
+| `calculationTools.state` | Next step |
+|---|---|
+| `installed` | Find the requested CPU operation in `calculationTools.operations` and use its absolute `entrypoint`. Keep `calculationTools.calculationPackage`, the package ID and manifest identity. |
+| `unconfigured` | This release offers no installed package. Use an independently supported program if appropriate, or request the capability. |
+| `invalid` | Stop using the package and report the installation problem for the operator to resolve. Preserve any original work and receipts. |
+
+In the owning private calculation directory, let `entry` be that reported
+absolute path. The entrypoint's `usage` describes parameters, examples and
+guides. Its `check` rehashes the installation and numerical dependencies.
+The default format is compact JSON. `--format text` indents the same data.
 
 ```sh
 /usr/bin/python3 -I -B "$entry" usage --format text
 /usr/bin/python3 -I -B "$entry" check
-/usr/bin/python3 -I -B "$entry" assess < decision.json
-/usr/bin/python3 -I -B "$entry" estimate < eight-parameters.json
 ```
 
-3. Use the question, decision criterion and measured phases in
-   `usage.assessment.example` as a shape. Replace every example value.
-   For storage, pass the Host's actual usage observation. Missing or stale
-   physical headroom stays unknown. A smaller guest or host observation can
-   rule a run out. A positive fit never reserves space. `estimate` separately
-   checks working **memory** for the supplied eight-curve parameters and
-   actual input files. Include active competing work in the decision.
-4. Keep important decisions, including declined or reduced ones, in the
-   ordinary scientific Evidence record with the pilot identity and checks.
-   `evidenceDraft` uses a searchable `calculation-<obstacle>` term. The command
-   makes no scientific write. A pilot projection assumes the same rates
-   for the named phases only.
+Compare `check.calculationPackage` with the **whole** Host pin. Match the
+operation and `check.program` with the installed usage. If checking fails
+or the pins differ, refresh Host usage and check the newly listed entrypoint.
+Report any persistent mismatch. Preserve the old binding for work already
+registered. A changed package needs a fresh assessment of compatibility and
+applicable stop and resume evidence. Substituting a new pin cannot make an
+old checkpoint compatible.
 
-Forecast `total`, `done` and `peakAdditionalBytes` accept unsigned decimal
-strings. Use these for integers exceeding 9,007,199,254,740,991. For example,
+## Assess feasibility
+
+Use the entrypoint's `assessment.example` as the shape of `decision.json`.
+Replace its question, decision criterion, obstacle, disposition, unresolved
+result and reason to revisit. Include recovery costs when relevant. Supply
+only phases with a representative pilot, using the same unit for the counts
+and a positive elapsed time in seconds. The dispositions are `planned`,
+`reduced`, `deferred`, `declined` and `completed`.
+
+```sh
+/usr/bin/python3 -I -B "$entry" assess < decision.json
+```
+
+For storage pass the Host's actual `storage` object and estimate
+`peakAdditionalBytes`. Either the available guest space or shared backing
+space can rule out a run. A missing or stale physical observation leaves that
+part unknown. For `eight`, [estimate memory separately](eight/README.md#memory-storage-and-scale)
+with the same private files and parameters. Estimates reserve no resources.
+Account for concurrent work.
+
+`total`, `done` and `peakAdditionalBytes` accept canonical unsigned decimal
+strings. Use these above 9,007,199,254,740,991. For example,
 `"peakAdditionalBytes":"65000000000000000000"` describes 65 decimal exabytes
-exactly. Measured pilot counts and storage observations remain safe numeric
-values. An overflowing phase or sequential duration is null with an explanation
-in the draft. With no measurements the sequential duration is unknown.
+exactly. Pilot counts and storage observations remain safe numeric values.
+The projection assumes sequential measured phases at their pilot rates.
+An overflowing phase or sequential duration is null with an explanation in
+the draft. With no measurements the sequential duration is unknown.
+
+`assess` writes no scientific record. Keep consequential decisions, including
+reduced or declined runs, with their pilot identities and checks in ordinary
+scientific Evidence. `evidenceDraft` includes a searchable
+`calculation-<obstacle>` term.
+
+## Retain the program and inputs
+
+For a managed run, retain the **decoded string** `check.program` as UTF-8,
+including its exact quoting and spaces. Do not append a newline. The JSON
+wrapper and its output line ending are outside the program. Its identity
+is `sha256:` followed by the lowercase hexadecimal SHA-256 of those UTF-8
+bytes. In a fresh private workspace this writes the source once and prints
+the pin to verify against Host usage.
+
+```sh
+/usr/bin/python3 -I -B - "$entry" <<'PY'
+import json, subprocess, sys
+check = json.loads(subprocess.check_output([sys.executable, "-I", "-B", sys.argv[1], "check"]))
+with open("program.sh", "xb") as output:
+    output.write(check["program"].encode("utf-8"))
+print(json.dumps(check["calculationPackage"]))
+PY
+```
+
+Use `rh_mission_message` with `operation=pack_files` to capture this file
+and the actual input files. The following example assumes the workspace root
+as the calculation directory and uses the [public curve example](eight/README.md#input-files).
+
+```json
+{"operation":"pack_files","paths":["program.sh","models.txt","bad.txt"]}
+```
+
+Check for `status=packed` and match each returned `files[]` row by `path`.
+For each row set `reference` to its `artifact_handle` and `identity` to
+`"sha256:" + row.sha256`. The top-level `capture_handle` addresses the whole
+Capture for sharing. Each plan material needs its individual file handle.
+
+| Plan field | Value in this example |
+|---|---|
+| `source` | The reference and identity from `program.sh`. |
+| `qualification.sourceIdentity` | The same `source.identity`. |
+| `inputs` | The reference and identity objects for `models.txt` then `bad.txt`. |
+| `resume.needed` | Include the same retained input objects and the reference and identity of any other retained material needed for continuation. |
+| `parameters` | Start with the entrypoint's `managed.eight`. Use `curves="models.txt"` and `bad="bad.txt"` and add `calculationPackage` with the verified pin. |
+
+The `pack_files` paths are relative to your private workspace. The paths in
+`parameters` are relative to the calculation working directory. Keep real
+files there with the captured bytes. A retained handle alone supplies no
+local file. For `eight` declare the optional fallback file last. For
+`level90` declare the plan followed by any comparison report, or declare just
+the batch file. Generated controls take no plan. If reusing a report for a
+control, declare that report.
+
+## Format a first stop and resume trial
+
+Reuse applicable demonstrations when the same source and package are
+supported and the recovery behavior applies. For a first demonstration,
+the assigned owner can ask `rh_mission_calculation` to format the commands
+without a local Host installation. **The Host retains the request and reply
+for both inspections.** Keep credentials out. The formatter reads no worker
+files, registers and launches nothing, and establishes no qualification
+or new authority. `trialCommand` checks the supplied package pin against
+the installed release. If that fails, [refresh usage and check the installation](#discover-and-verify-the-installation).
+
+Let `usage` and `check` be the entrypoint's decoded replies and `packed`
+the `pack_files` reply. The Python example builds tool arguments in the
+private calculation directory. Choose authorized inputs with enough work
+to observe a stop. The small public curve can finish too quickly. Use a new
+token of at least 16 non-space characters and fresh paths. Include exactly
+the nine metadata fields, with both initial `None` values set to `null`
+in JSON. Keep the program and metadata together within 64 KiB.
+
+```python
+import hashlib
+from pathlib import Path
+from uuid import uuid4
+
+def material(path):
+    row, = [f for f in packed["files"] if f["path"] == path]
+    return {"reference": row["artifact_handle"], "identity": "sha256:" + row["sha256"]}
+
+source = material("program.sh")
+program_digest = hashlib.sha256(check["program"].encode("utf-8")).hexdigest()
+if source["identity"] != "sha256:" + program_digest:
+    raise ValueError("Captured program differs from check.program")
+inputs = [material("models.txt"), material("bad.txt")]
+parameters = dict(usage["managed"]["eight"], calculationPackage=check["calculationPackage"])
+metadata = {
+    "calculationId": "curve-trial", "runToken": uuid4().hex,
+    "sourceIdentity": source["identity"], "parameters": parameters, "inputs": inputs,
+    "progress": {"identity": "workstation_control.rh_calculation_progress.v1",
+                 "reference": str(Path.cwd() / "trial.progress")},
+    "stateReceiptPath": str(Path.cwd() / "trial.receipt"),
+    "resumeFrom": None, "resumeMaterials": None,
+}
+request = {"action": "usage", "plan": {"trialCommand": {
+    "program": check["program"], "metadata": metadata}}}
+```
+
+Submit `request` to the tool. Inspect the program. The original owner runs
+the exact returned `source_command` string in the assigned native workspace.
+For the managed interruption, an authorized director in a separate execution
+holds the target assignment with `set_work_state`, waits for admitted tools
+to settle, interrupts and polls with the same `source_command`, then verifies
+the saved receipt, exit 75 and settled descendants before resuming the
+assignment. A raw terminal interrupt supplies no managed control receipt.
+
+Format the second request with the **owning execution ID** and actual saved
+receipt object of up to 1 MiB. Pass the entire decoded object to the tool.
+Do not hash raw JSON or substitute a filename. Formatting a supplied object
+cannot authenticate the underlying checkpoint.
+
+```python
+request = {"action": "usage", "plan": {"trialResume": {
+    "executionId": owning_execution_id, "receipt": saved_receipt}}}
+```
+
+Copy the returned `resumeFrom` object into the trial metadata. Use a new
+token and fresh progress and receipt paths. Keep `resumeMaterials` null
+for the same workspace. Format another `trialCommand` with the unchanged
+program, inputs and parameters. The owner runs the resumed trial from
+that basis. Retain the managed stop and source-matched terminal polls for
+both runs, including the actual `custody_reference` objects for
+`qualification.evidence`. Confirm the resumed calculation completed and
+its descendants settled. Describe why the demonstration covers this work
+and how much computation may repeat.
 
 ## Launch, check and share
 
-Use the program bytes from `check.program` unchanged, including quoting.
-Capture those bytes with the existing inline source route. Supply its exact
-reference, SHA-256 and actual stop and resume qualification. Set
-`parameters.calculationPackage` to the verified package pin returned by
-usage and check. The Host checks this pin again when admitting work. A
-new product needs its own identity. Pinning does not qualify an untested
-invocation, authenticate arbitrary files or give permission to use the GPU.
+Follow the Host's current `custody` contract for the full plan, including
+actual evidence of stopping, saving and resuming the retained inline source
+with the same package. The Host checks the pin again when admitting work.
+Pinning establishes identities only. The Host can derive the command from
+the captured program and supplies
+`RH_CALCULATION_STATE` to it. For the same two input files as above, use
+`source` as the plan source and `inputs` for both `plan.inputs` and
+`plan.resume.needed`. If the inputs change, capture and bind the actual
+files. Use fresh, distinct absolute paths for
+`progress.reference` and `stateReceiptPath` in the calculation directory.
+Set `progress.identity` to `workstation_control.rh_calculation_progress.v1`.
 
-Choose parameters from `usage.managed`. Declare each input's exact identity
-in order. Use paths relative to the private calculation directory. For
-`level90` use one plan, optionally followed by matching paired evidence, or
-one ordered batch of plans. Omit the plan and batch only for controlled
-measurements. For `eight` use physical model rows, bad-prime data and the
-optional stronger frontier. Use fresh absolute progress and state receipt
-paths in the workspace. Select `workstation_control.rh_calculation_progress.v1`
-as the progress identity.
+Use `action=launch` or, for a retained schema, `action=register` with
+`plan.launch=true`. Reconcile a lost reply using the original calculation ID
+and unchanged request. Use `read` with the original `execution_id` and
+`calculation_id`. Check the native outcome, verified receipt, named files,
+mathematical scope and error bounds. Even a 100% progress sample can precede
+a failed check. Exit 0 needs a completed receipt.
 
-Workspace programs remain independent of the installed package. For a new
-program that wants the same progress display, use the Host's
-`custody.read.progress` identity in the plan. Atomically replace its fresh
-progress file with an object like this, copying the three invocation fields
-from `RH_CALCULATION_STATE` and reporting actual counters.
+A stop via SIGINT or SIGTERM can produce a saved receipt with exit 75.
+Read `continuation` for the verified saved basis. Preserve the program,
+input identities, package and parameters. Use a new run token and fresh
+paths. If the workspace changed, use the calculation tool's verified
+delivery and keep the completed mapping separate from the original basis.
+The numerical launcher accepts only declared checkpoint members. The
+operation guides explain what may repeat. An error without a verified
+receipt needs diagnosis before another attempt.
+
+For authorized sharing, give the recipient the `capture_handle`, applicable
+scope, commands, pin, checks and fallback. `rh_mission_message` with
+`operation=unpack_files` verifies the files at a private destination.
+Inspect received material and independently check the installed pin.
+Checkpoint delivery across executions still uses `rh_mission_calculation`.
+For [CPU comparison reuse](centers/README.md#compare-and-reuse-cpu-methods),
+retain the checked evidence and each certificate. The [selector](choice.py)
+compares exact bytes or the common statement established independently by
+each certificate. It rechecks the result on each use.
+
+## Progress for a workspace program
+
+The installed launcher reports progress itself. An independently authored
+program can use the same display by choosing the Host's
+`custody.read.progress` identity and atomically replacing its fresh progress
+file with an object like this. Copy the three invocation fields from
+`RH_CALCULATION_STATE` and supply the actual counts.
 
 ```json
 {"schemaVersion":"workstation_control.rh_calculation_progress.v1",
@@ -93,31 +261,3 @@ Here 40 blocks came from a saved basis and eight more took 16 seconds in
 this invocation. Choose a countable unit that fits the numeric progress
 fields. Never repurpose an existing registration, receipt or progress path.
 The progress file is separate from the durable state receipt.
-
-Use `action=launch` or, for a retained schema, `action=register` with
-`plan.launch=true`. Preserve the stable calculation ID on a lost reply.
-Use the original execution ID and calculation ID for `read`. The native
-command and retained receipt determine the outcome. A sampled rate,
-even at 100%, cannot certify a completed result. Confirm the package,
-input scope, checked result and error bound before relying on a conclusion.
-
-SIGINT and SIGTERM request a checkpoint. Use `continuation` for a saved
-receipt with exit 75. For another execution use the Host's verified
-delivery and keep its completed mapping separate from the original basis.
-Use a new run token, fresh output paths, the same program, input identities,
-package and parameters. Only declared checkpoint members are accepted.
-The numerical owners describe repeated work and recovery. An error without
-a verified receipt needs diagnosis before another attempt.
-
-Share private inputs and inspected source using the existing
-`rh_mission_message` file capture and delivery, together with the commands,
-package identity, applicable scope, checks and fallback. A recipient checks
-the installed pin independently. A calculation checkpoint crossing an
-execution boundary still needs the calculation tool's delivery route.
-For paired reuse, [choice.py](choice.py) compares the actual checked bytes
-or the common statement independently established by each certificate.
-Keep each certificate. A winning name in an old report cannot select code.
-
-## Installation and staging experiments
-
-[Private operational or separate-project material omitted.]

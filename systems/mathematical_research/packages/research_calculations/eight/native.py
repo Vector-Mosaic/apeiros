@@ -1,4 +1,4 @@
-"""Typed access to the staging numerical kernels and physical input checks."""
+"""Typed access to the numerical kernels and physical input checks."""
 
 from __future__ import annotations
 

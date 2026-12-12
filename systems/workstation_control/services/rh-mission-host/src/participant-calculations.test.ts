@@ -1499,6 +1499,44 @@ async function inlineLifecycle(t: test.TestContext, program: string, deployment?
   return { f, sourceText, source, materialReadback, witnesses, makePlan, launch, progress, witness, interrupts: () => interrupts }
 }
 
+test('trial formatting preserves exact shell quoting, saved basis and invocation scope without registration', async t => {
+  const f = await fixture(t)
+  const program = "printf '%s\\n' \"$RH_CALCULATION_STATE\"\n"
+  const sourceIdentity = 'sha256:' + createHash('sha256').update(program).digest('hex')
+  const runToken = randomUUID()
+  const metadata = { calculationId: 'pilot', runToken, sourceIdentity, parameters: { name: "a'b", scale: 1e-5 },
+    inputs: [], progress: { identity: runToken, reference: path.join(f.workspace, 'progress') },
+    stateReceiptPath: path.join(f.workspace, 'receipt'), resumeFrom: null, resumeMaterials: null }
+  const request = { trialCommand: { program, metadata } }
+  const expected = 'exec env RH_CALCULATION_STATE=' + shellQuote(canonicalFixture(metadata)) + ' /bin/sh -c ' + shellQuote(program)
+  assert.deepEqual(await f.store.trial(request), { source_command: expected })
+  const receipt = { schemaVersion: 'workstation_control.rh_calculation_state.v1', calculationId: 'pilot', runToken, sourceIdentity,
+    parameters: metadata.parameters, inputs: [], revision: 1, disposition: 'saved', exitCode: 75,
+    progress: { elapsedSeconds: 1e-5, completed: 2 }, continuation: 'Read checked prefix',
+    files: [{ path: path.join(f.workspace, 'saved'), size: 1, identity: 'owned-by-workload' }],
+    resumedFrom: null, resumedMaterials: null }
+  const owner = 'prior-execution'
+  const formatted = await f.store.trial({ trialResume: { executionId: owner, receipt } })
+  const receiptDigest = 'sha256:' + createHash('sha256').update(canonicalFixture(receipt)).digest('hex')
+  assert.deepEqual(formatted, { resumeFrom: { executionId: owner, calculationId: 'pilot', runToken, sourceIdentity,
+    receiptDigest, files: receipt.files, progress: receipt.progress } })
+  assert.notEqual(receiptDigest, 'sha256:' + createHash('sha256').update(JSON.stringify(receipt)).digest('hex'))
+  const trialResume = { executionId: owner, receipt }
+  for (const invalid of [{}, { ...request, trialResume }, { trialResume: { ...trialResume, extra: 1 } },
+    { trialCommand: { ...request.trialCommand, program: program.trim() } },
+    ...[{ launch: true }, { stateReceiptPath: 'relative' }, { stateReceiptPath: metadata.progress.reference },
+      { resumeFrom: formatted.resumeFrom }, { parameters: { large: 'x'.repeat(65536) } },
+      { inputs: [{}] }, { progress: null }, { runToken: 'long but has space' }].map(fields =>
+      ({ trialCommand: { program, metadata: { ...metadata, ...fields } } })),
+    ...[{ revision: 0 }, { files: [] }, { files: [{ ...receipt.files[0], path: 'relative' }] },
+      { disposition: 'completed' }, { extra: true }, { continuation: '' }, { progress: [] },
+      { continuation: 'x'.repeat(1048576) }].map(fields => ({ trialResume: { executionId: owner, receipt: { ...receipt, ...fields } } }))]) {
+    await assert.rejects(f.store.trial(invalid), { code: 'calculation_trial_invalid' })
+  }
+  assert.deepEqual(f.calls, [])
+  await assert.rejects(fs.promises.lstat(f.options.directory), { code: 'ENOENT' })
+})
+
 test('actual inline calculation binds qualified saved-work resumption and keeps its arithmetic through Host stopping', { skip: process.platform !== 'linux' }, async t => {
   const { f, sourceText, materialReadback, witnesses, makePlan, launch, progress, witness, interrupts } = await inlineLifecycle(t, cooperativeSource)
   const demoPlan = makePlan('demonstration-stopped')
@@ -1510,6 +1548,7 @@ test('actual inline calculation binds qualified saved-work resumption and keeps 
   witnesses.push(savedWitness)
   assert.equal(savedWitness.terminal?.receipt.disposition, 'saved')
   const savedBasis = calculationSavedBasis(savedWitness.terminal!.receipt, caller.executionId)
+  assert.deepEqual(await f.store.trial({ trialResume: { executionId: caller.executionId, receipt: savedWitness.terminal!.receipt } }), { resumeFrom: savedBasis })
   const demoResumePlan = makePlan('demonstration-resumed', 600, savedBasis)
   const resumedDemo = launch(demoResumePlan)
   assert.equal(await resumedDemo.done, 0, resumedDemo.errors)
@@ -1665,7 +1704,13 @@ test('installed staging level90 calculation supports measured interruption, qual
   witnesses.push(stopped)
   assert.equal(stopped.terminal?.receipt.disposition, 'saved')
   await verifyFiles(stopped.terminal!.files)
-  const replay = launch(makePlan('level90-demo-resume', calculationSavedBasis(stopped.terminal!.receipt, caller.executionId)))
+  const trial = await f.store.trial({ trialResume: { executionId: caller.executionId, receipt: stopped.terminal!.receipt } })
+  const resuming = makePlan('level90-demo-resume', trial.resumeFrom as CalculationPlan['resumeFrom'])
+  const formatted = await f.store.trial({ trialCommand: { program, metadata: { calculationId: resuming.calculationId,
+    runToken: resuming.runToken, sourceIdentity: source.identity, inputs: resuming.inputs, parameters: resuming.parameters,
+    progress: resuming.progress, stateReceiptPath: resuming.stateReceiptPath, resumeFrom: trial.resumeFrom, resumeMaterials: null } } })
+  assert.equal(formatted.source_command, resuming.command)
+  const replay = launch({ ...resuming, command: String(formatted.source_command) })
   assert.equal(await replay.done, 0, replay.errors)
   const verified = await witness(replay, 'poll', 'level90-completed')
   witnesses.push(verified)

@@ -1,29 +1,24 @@
 # Level-90 center calculations
 
-This package evaluates a caller-supplied signed combination of level-90
-weight-two forms at one center. It also provides controlled experiments for
-coefficient generation, character sums and polynomial evaluation. Build
-and test in the provider-free staging guest under the [RH staging rules](../../../../../docs/systems/workstation_control/Operations/remote-host_RH_Staging.md).
-No database, live Mission, provider credentials or GPU are needed by the CPU runner.
+Use `level90` to evaluate a **finite signed sum** of specified level-90
+weight-two form evaluations. You can supply one plan or an ordered batch.
+Each plan uses all 64,512 Hermite normal form (HNF) rows. The reported
+bound covers arithmetic error and the remaining Taylor tail for the supplied
+terms. Other centers, outer quadrature, discretization and any complete
+derivative or nonvanishing claim require their own evidence.
 
-## Build and check
+Use the [installed program, captured files and verified package pin](../README.md#retain-the-program-and-inputs).
+Start from the entrypoint's `managed.level90` or `managed.level90Batch`,
+then add `calculationPackage`. The input files below belong in the private
+calculation directory.
 
-[Private operational or separate-project material omitted.]
-
-```sh
-g++ -O3 -march=native -std=c++20 -fopenmp contract.cpp -lgmp -o "$OUT/contract"
-CENTER_CONTRACT="$OUT/contract" CENTER_COMPARATOR="$VM_PERFORMANCE" python3 -B test_centers.py -v
-python3 -B test_jet_inputs.py -v
-python3 -B test_stream.py -v
-python3 -B qualify.py --help
-python3 -B stream.py --help
-python3 -B qualify.py --binary "$OUT/contract" --out "$OUT/smoke" --profile smoke
-```
-
-The smoke run exercises all three routes and the held-out comparison using
-513 rows. The tests independently check all HNF signs on complete controls,
-a projective chart in every divisor stratum, rounding near ties, empty supports,
-long carry chains, rejected wire inputs, actual signal recovery and corruption.
+| Task | Parameters before adding the pin | Declared inputs in order |
+|---|---|---|
+| One supplied center | `{"operation":"level90","samples":64512,"plan":"center.json"}` | `center.json` |
+| Compare CPU methods | Add `"compare":true` to the single-center parameters | The same plan |
+| Reuse a checked CPU comparison | Add `"reuse":"previous.json"` to the original single-center parameters | Plan, then the original paired report saved as `previous.json` |
+| Sum several plans | `{"operation":"level90","batch":"centers.json"}` | `centers.json` only |
+| Measure a generated control | `{"operation":"level90","samples":256}` | None |
 
 ## A researcher-supplied calculation
 
@@ -47,23 +42,10 @@ uses two character transformations and evaluates the second one twice.
 }
 ```
 
-```sh
-python3 -B qualify.py --profile jet --plan "$PRIVATE_PLAN" \
-    --binary "$OUT/contract" --out "$OUT/research" \
-    --comparator "$VM_PERFORMANCE" --emit-folded
-```
-
-For the installed [managed calculation](../calculate.py), select operation
-`level90`, set `samples` to 64512, set `plan` to the relative plan path and
-declare its file identity first. Use `compare=true` for a new comparison or
-`reuse` with the relative path of an earlier comparison report and its file
-identity second. The optional `emitFolded=true` requests the extra tile.
-Keep the installed package pin, declared inputs and checked evidence together.
-
 * `center` is the identity-sheet point `z0 = X0 + iY0`. Each coordinate
   is an integer pair [numerator, positive denominator], with `Y0 > 0`.
-  The computation uses all 64,512 rows. Omit `--patterns`. The only valid
-  explicit `--samples` value here is 64512.
+  The computation uses all 64,512 rows. Omit `patterns` and set
+  `samples` to 64512.
 * `n` is an integer greater than one and coprime to 51,128. Each integer
   triple selects `gamma = [[1+bc,b],[c,1]]`, with `c` divisible by 90.
   At each local modulus right-multiply the HNF representative by
@@ -84,16 +66,13 @@ all rows for the selected pattern. Multiply that result by the term's
 `sign` and sum over the supplied terms. The runner compares exact integer
 results across the selected CPU methods, including sorted, fused and folded
 routes. It verifies the finite sum independently by monomial moments.
-For a single checked CPU route on a declared plan, replace `--comparator`
-with `--method sparse-fused` or `--method folded-fused`. The calculation
-still checks all character masks, coefficients, evaluations and bounds.
 
 The report identifies `input_kind=level-90-research-center` and
 `outer_kind=research-plan`. The exact input bytes determine
 `cases[0].plan_sha256`, the checkpoint identity and the measurement key.
-Changing the plan requires a new output directory even if only whitespace
-changes. The report omits the raw plan. Protect the plan, checked outputs
-and saved computation state as research inputs and results.
+Changing the plan, even just the whitespace, requires a fresh calculation.
+The report omits the raw plan. Protect the plan, checked outputs and saved
+computation state as research inputs and results.
 
 Read `cases[0].outer` as a complex numerator `real + i imag` over
 `2^denominator_bits`. Its absolute error bound is
@@ -141,19 +120,12 @@ is one center regardless of the number of plans.
 }
 ```
 
-For a direct staging exercise run the same file through the stream runner.
-
-```sh
-python3 -B stream.py --batch "$PRIVATE_BATCH" --binary "$OUT/contract" \
-    --out "$OUT/stream"
-```
-
-The runner validates the full batch first and runs the checked analytic
-calculation on one center at a time. The default uses the sparse fused CPU
-method for fewer than 256 patterns and the folded fused method from 256.
-This is a dispatch heuristic from the staged comparisons. To compare the
-local alternatives afresh at each center, add `--comparator "$VM_PERFORMANCE"`
-to the direct command. This increases cost by the paired measurement rounds.
+The [stream runner](stream.py) computes one center at a time using the
+sparse fused CPU method for fewer than 256 patterns and the folded fused
+method from 256. This heuristic comes from measured comparisons. The
+managed batch takes only `operation`, `batch` and `calculationPackage`.
+To compare methods on an individual center, use a separate single-center
+calculation.
 
 In `report.json`, `schema=level90-sum.v1` identifies the sum of the supplied
 analytic evaluations. The integer `outer.real` and `outer.imag` numerators
@@ -163,123 +135,80 @@ opposite signs. `center_results` contains the ordered, checked contributions.
 The reported `batch_sha256` binds the exact supplied bytes and each
 `plan_sha256` binds a canonical encoding of one embedded object.
 
-The active working storage includes one center's jet blocks, its term
-schedule and its operation 3 tile. The runner retains compact partials
-under `partial/center-<zero-based-index>.json` and rebuilds the sum from
-exactly one receipt per index. Before removing the active center it verifies
-the expected files and hashes and commits that partial durably. A transient
-`commit.json` lets the next invocation finish a disrupted cleanup. Unexpected
-files, links, changed payloads, missing coverage and conflicting receipts
-stop processing. Inspect the reported directory before any manual recovery.
-Use the single-center route to retain tiles for GPU comparison.
+The runner durably commits a compact checked contribution in
+`partial/center-<zero-based-index>.json` before removing the active
+center's working files. It verifies hashes and rebuilds the sum from
+exactly one receipt per index. A transient `commit.json` records a cleanup
+in progress. Unexpected files, links, changed payloads, missing coverage
+or conflicting receipts stop processing. Preserve the reported directory
+for diagnosis.
+
 The sum report's `max_active_allocated_bytes_before_release` is the largest
 guest allocation observed among active-center files at these commit points.
-Temporary work during an earlier stage can require more space, and host
-storage accounting differs from guest file blocks.
+Earlier temporary work can require more space. Shared backing storage and
+guest file allocations measure different quantities.
 
-Read `progress.json` for the current count and `progress.jsonl` for compact
-quarter-center milestones and lifecycle events. Each center accounts for
-64,512 saved jets and one committed
-sum. Send SIGINT or SIGTERM for a saved exit 75. Active chart blocks finish
-before stop. An interrupted contraction can repeat that center's finite
-check while reusing its saved rows. A completed center is never recomputed
-on ordinary resume. Repeat the same invocation to continue in place.
-Managed transfer carries the batch binding, committed partials, and the
-active center binding and checked jet blocks when present. The same batch,
-source, runtime and binary are required.
+## Compare and reuse CPU methods
 
-## Representative work
+The single-center runner uses the [shared paired selector](../choice.py)
+when you request `compare=true` or give a `reuse` path. Choose at most one.
+The default single-center run checks one round of the applicable methods
+and reports descriptive measurements. The selected method and timings of
+a fresh checked dispatch appear under `cases[0].executed` only when using
+comparison or reuse.
 
-```sh
-python3 -B qualify.py --binary "$OUT/contract" --out "$OUT/scale" \
-    --profile benchmark --reader compare --comparator "$VM_PERFORMANCE"
-python3 -B qualify.py --binary "$OUT/contract" --out "$OUT/distinct" \
-    --profile diversity --comparator "$VM_PERFORMANCE"
-python3 -B qualify.py --binary "$OUT/contract" --out "$OUT/analytic" \
-    --profile jet --samples 256
-python3 -B qualify.py --binary "$OUT/contract" --out "$OUT/full" \
-    --profile jet --samples 64512 --patterns 1024 --emit-folded \
-    --comparator "$VM_PERFORMANCE"
-python3 -B qualify.py --binary "$OUT/contract" --out "$OUT/replay" \
-    --profile jet --patterns 1024 --comparator "$VM_PERFORMANCE" \
-    --reuse "$OUT/full/report.json"
-```
+* **Compare.** Eight balanced rounds compare complete calls on one prepared
+  input and the same exact control. Timing includes process startup, file
+  reads, output synchronization and checking. The runner verifies a fresh
+  invocation of the selected method. An inconclusive comparison retains
+  `sparse-fused`. Preparation and the independent control have separate
+  timings. Retain the complete paired `report.json`.
+* **Reuse.** Put the trusted paired report at the declared private path.
+  Match the original input bytes and parameters affecting the work.
+  Declare the report after the plan if there is one. The runner recomputes
+  the input and exact control. It evaluates `comparison.measured` afresh,
+  ignoring the saved winner. Its key covers input, implementation and
+  checker versions, host and boot, affinity, storage device, reader and
+  candidate set. The specific output path, prior report and measurement
+  count are outside that key. Stale evidence falls back to `sparse-fused`.
+  A malformed report fails validation. In every case that runs, the
+  returned coefficients and signed sum must match the fresh control.
+  A replay has `reuse.report_sha256`, an empty `trials` array and one checked
+  dispatch. Keep the original paired report for later replays.
 
-* **benchmark** uses three independently seeded full-orbit analytic controls.
-  The normalized finite series comes from a geometric function with pole at
-  radius two. The three centers have 3, 24 and 48 active character patterns
-  and 512, 8,192 and 32,768 outer records respectively. Production of these
-  exact controls is intentionally different from constructing modular forms.
-  The first two predict the third before its generation. The report separates
-  contraction, the complete native call including output validation, and
-  preparation through independent checking. The forecast varies pattern and
-  record counts at a fixed orbit size, with a separate sort cost. Relative
-  error is predicted / observed minus one. An unobserved change of cache,
-  contention, occupancy or I/O regime may invalidate any extrapolation.
-* **diversity** uses independently seeded geometric inputs and 64, 256 and
-  1,024 character patterns. Every outer record uses a different pattern.
-  The last center is held out using the same forecasting procedure. The
-  four local character vectors determine a signed tensor on the entire
-  Chinese remainder product. Normalize each by its first nonzero sign to
-  select genuinely distinct tensors up to sign, then permute the record
-  assignment bijectively. The original chart indices are in `chart_ids`.
-  Disjoint pattern ranges are generated by child processes and reassembled
-  in wire order. The independent Python checker distributes pole sums over
-  the same ranges with exact integer arithmetic. `support_seconds` measures
-  character setup within `prepare_seconds`. Both timings include the
-  relevant worker startup and result collection costs.
-  This measures an extreme with no repetition of full patterns inside
-  a center. It does not estimate how frequently such centers occur.
-* Without `--plan`, **jet** evaluates an actual weight-two curve form at the fixed center in
-  [jet_inputs.py](jet_inputs.py). With the staged controls, change the sample
-  count to `--samples 64512` for one complete center. The replay groups selected
-  rows by the exact reduced sheet and rational chart coordinates. Each process
-  reuses its expensive chart table while processing its group. Reassembly puts
-  the rows back in the declared wire order. The independent balanced-radix
-  checker consumes those same bytes. A shorter sample visits all eight
-  HNF strata and contracts only the selected rows. It supplies no numerical
-  bound on the contribution from missing rows. These controls use synthetic
-  character parameters and synthetic dyadic evaluation points. In particular
-  these trials do not sum a target lattice, establish nonvanishing or evaluate
-  a complete derivative. The sum bounds do not include the remaining Taylor
-  tail of the actual form, outer quadrature or discretization error.
-* On the **jet** control, omitting `--patterns` keeps eight character patterns with
-  512 repeated labels. Supplying it selects the distinct-label comparison
-  on a complete center, including the folded CPU method. Use a positive
-  power of two for the bijection and ensure the total number of signed
-  indices fits a 32-bit unsigned offset. Here `--samples` defaults to 64,512.
-  The analytic oracle reuses the checked rows in their original full layout.
-  Independent processes each contract disjoint ranges of patterns using
-  arbitrary-precision integer arithmetic, then the parent checks the signed
-  finite evaluation by summing monomial moments.
-* Supply the staged `vm-performance` executable via `--comparator` for the
-  [shared paired selector](../choice.py). The default is eight balanced rounds.
-  It compares complete calls on one prepared input and the exact oracle,
-  including process startup, file reads, output sync and checking. Each fresh
-  dispatch rechecks the result. An inconclusive comparison retains the
-  sparse fused baseline. The separate preparation and oracle measurements
-  expose the shared cost before those calls. Without the comparator the
-  report is descriptive. The benchmark and diversity profiles default
-  to three rounds, the others to one. `--rounds` adjusts the measurement design.
-* Use **reuse** on a single jet case with an earlier paired report from
-  a trusted calculation. Supply the same staged comparator and a new output
-  directory. The runner recomputes the input and independent oracle and
-  passes only the previous `comparison.measured` to the shared selector.
-  It ignores the saved winner. Matching evidence is evaluated again, and
-  stale evidence falls back to the sparse fused baseline. The application
-  always compares the returned coefficients and signed sum to the fresh
-  exact control. No paired rounds are run, so omit `--rounds`. A malformed
-  report fails validation. Use the original paired report for later replays.
-  The report digest binds the replay checkpoint. The performance key covers
-  the input, implementation and checker versions, host, affinity, storage
-  device, reader and candidate set. The specific output path, prior report,
-  measurement count and optional subsequent tile export are outside that key.
-* The default `--reader parallel` copies disjoint file regions into private
-  memory with positional reads for signed selectors and complete rows.
-  `--reader serial` uses one stream read path.
-  Both validate the entire input and check for file changes. The optional
-  `--reader compare` measures the serial reader on the same sparse fused
-  implementation alongside the three default paths.
+`dispatch_seconds` includes selection and verification. On a fresh run,
+`generation.cold_input_seconds` covers partitioning, generation, durable
+partial results and reassembly. Each trial's `cold_through_check_seconds`
+adds preparation, the exact control and that checked invocation.
+`executed.cold_through_check_seconds` covers this work for the dispatch,
+excluding earlier measurement rounds or later exports. Cold times are
+unavailable when blocks were recovered. `aggregate_shard_seconds` sums
+durations across workers generating and quantizing chart blocks. This
+can exceed elapsed time and does not measure CPU seconds.
+
+## Generated controls and scale
+
+Without `plan` or `batch`, `level90` evaluates an actual weight-two form at
+the fixed center in [jet_inputs.py](jet_inputs.py) using synthetic character
+parameters and dyadic points. The control takes `samples` from 8 to 64,512.
+A shorter sample visits all eight HNF strata but bounds no missing rows.
+Even at full size these generated terms cannot establish a result about
+a caller's lattice. The control excludes the Taylor tail above degree 105,
+outer quadrature and discretization.
+
+The default control uses eight patterns with 512 repeated labels. On a
+complete orbit, setting `patterns` selects distinct signed character tensors
+up to sign, with one record per pattern. Choose a positive power of two such
+that 19,680 times the count fits a 32-bit unsigned offset. The distinct
+comparison includes the folded CPU method. Controls also accept `compare`
+or `reuse`. For a control with `reuse` the only declared input is the report.
+
+The analytic computation groups rows by exact reduced sheet and rational
+chart coordinates. Each worker reuses its chart table. Reassembly restores
+the declared wire order. The balanced-radix checker consumes the same rows
+in the original layout. Independent processes can contract disjoint ranges
+of patterns using arbitrary-precision integers. The parent then checks the
+finite evaluation by summing monomial moments.
 
 Keep aggregate physical pressure and shared-volume availability visible while
 timing. Guest allocated blocks measure only the local file. They do not measure
@@ -307,10 +236,10 @@ through degree 105. Divide term j by `4^j` and scale each component by
 `2^144`. Use 320-bit enclosing arithmetic to charge the absolute distance
 from the actual quantized integer, including input radius and rounding.
 Add the analytic model allowance once per contributing jet and round the
-sum outward to units of `2^-192`. The geometric fixtures instead account for
-their whole remaining geometric tail. On the evaluation disk `|4v| ≤ 1`
-these are valid bounds by the triangle inequality. Retain the exact complex
-numerator and bound numerator as decimal strings in each case's `outer`.
+sum outward to units of `2^-192`. On the evaluation disk `|4v| ≤ 1`,
+the triangle inequality gives the bound for the finite polynomial. Retain
+the exact complex numerator and bound numerator as decimal strings in each
+case's `outer`.
 
 For the level-90 form, the compact 180-point chart uses a separate
 `1.93e-39` allowance for truncation and aliasing in the first 106 transported
@@ -323,17 +252,24 @@ arithmetic and rounding errors. The latter is rounded upward in units of
 bound. Use `outer.error_numerator` and `outer.error_denominator_bits` for
 the combined bound. The chart charge covers no terms beyond degree 105.
 
-The controlled [operation 3 wire format](../blackwell/README.md#operation-3-signed-sparse-contraction)
-uses 212 columns of little-endian signed 192-bit integers. This benchmark
-additionally requires increasing unique indices within each support. Check
-input magnitudes below `2^174` and fewer than `2^16` additions. Every intermediate
-sum is smaller than `2^190` in magnitude. The dense implementation carries
-at every addition. The sparse implementation accumulates signed 32-bit
-digits into 64-bit lanes and carries only at the end of each block. The
-independent checker groups the geometric terms by pole or evaluates all
-the real-jet columns as one balanced-radix integer.
+The CPU contraction input (`center.request`) begins with `RHMATH01`,
+followed by four little-endian unsigned 32-bit integers for operation 3,
+pattern count, row count and 212 columns. For `p` patterns, the next `p + 1`
+unsigned 32-bit offsets start at zero and delimit the signed 32-bit selectors.
+A selector's sign is its weight and its magnitude is a one-based row number.
+Within each support the row numbers increase strictly. The row-major matrix
+follows the selectors. Columns alternate real and imaginary signed 192-bit
+little-endian integers for degrees 0 through 105. `center.expected` holds
+the independently checked coefficient sums by pattern and column.
 
-The diversity, distinct-label and plan comparisons add a fourth candidate,
+Input magnitudes stay below `2^174` with fewer than `2^16` additions. Every
+intermediate sum is smaller than `2^190` in magnitude. The dense method
+carries at every addition. The sparse method accumulates signed 32-bit
+digits into 64-bit lanes and carries only at the end of each block. The
+independent checker evaluates all the real-jet columns as one balanced-radix
+integer.
+
+The distinct-label and plan comparisons add a fourth candidate,
 `folded-fused`. Group by
 `(m, k mod (6391/m))`, leaving eight rows indexed by `t = k/m mod 8`.
 Here `c` is even, so replacing `t` by `t+4` leaves the transformed first
@@ -358,9 +294,8 @@ Both perform exact Horner evaluation at `(x+iy)/128` with integer
 components in −90 through 90. Repeated labels reuse decoded coefficients.
 When each pattern occurs once the evaluator decodes directly into private
 scratch while applying Horner's rule. The independent control accumulates signed
-monomial moments first for the actual level-90 input. On the geometric
-fixtures the four poles allow an exact Gaussian integer division for each
-distinct evaluation point. Tests compare these divisions to direct sums.
+monomial moments first for the actual level-90 input.
+
 The checker verifies both components with common denominator
 `2^(144+7×105)`. This comparison includes routing and evaluation within a
 center and excludes a global external sort or a new lattice generation method.
@@ -371,62 +306,32 @@ Parallel chart, jet and control work uses forked workers with a private
 pair of pipes per worker. This works in a Goal with read-only `/dev/shm`.
 The coordinator admits at most one active block to each worker, verifies
 the returned index and commits completed jet blocks. Ordered reductions use
-the original input order regardless of completion order. A worker exit or
-publication failure aborts the run. Inspect the committed material before
-continuing.
+the original input order regardless of completion order. An unexpected
+worker exit or publication failure aborts the run. Inspect the committed
+material before continuing.
 
-Use a separate output directory per identity and repeat the identical invocation
-for resume. Signal the runner with SIGINT or SIGTERM. It stops dispatching new
-blocks, finishes active blocks, synchronizes checked partials and exits 75 on
-a saved partial run. The next invocation checks source, executable, sample
-order and record digests. A committed center is never added again. The
-remaining work can include one uncommitted center comparison and interrupted
-analytic blocks, each covering at most 64 rows. Partitioning is repeatable.
-An abrupt process kill can strand a private scratch directory. Reconcile
-ownership and the checkpoint before any cleanup.
+Use the [Host's progress and continuation route](../README.md#launch-check-and-share).
+Read `center_steps` in the context of the operation. A single center counts
+committed chart blocks and a checked comparison. A batch counts 64,512
+saved jets and one committed contribution per center. Private
+`progress.json` and `progress.jsonl` give the latest observation and
+phase history. The batch keeps quarter-center milestones and lifecycle
+events. Jet counts show analytic work completed. Measure the cost of the
+remaining comparisons separately.
 
-For a supervised diversity restart, interrupt after the first checked case
-appears in `partial/sparse.json`. Repeat the same command and check
-`initialCompleted` in `progress.json` and the unchanged first checkpoint.
-The forecast is committed before the held case. An interrupted comparison
-restarts that case, including all its paired rounds, so selector comparisons
-never combine incomplete pairs.
+On a requested stop the coordinator drains active chart blocks, synchronizes
+checked partials and can return a saved receipt with exit 75. A verified
+`checkpoint.tar` carries the binding and saved jet blocks. For a batch it
+also carries committed center contributions and any active center's binding
+and checked jets. Resume with the same inputs, program, package and parameters
+and fresh receipt and progress paths. The runner checks source, executable,
+sample order and record digests. A committed center contributes exactly once.
+Uncommitted chart blocks of at most 64 rows can repeat. An interrupted
+contraction or comparison can repeat in full, including its paired rounds,
+while reusing saved rows. Reconcile ownership and the checkpoint before
+cleaning up any private scratch after an abrupt interruption.
 
-* `progress.json` and `progress.jsonl` expose completed steps, process time
-  and phase. Use the jet counts to assess remaining analytic work. Center
-  comparison costs need their own measurements.
-* `binding.json` and `partial/` bind the run and its committed work.
-* `report.json` contains timings, exact controls, digests and measured
-  working storage. The final stdout record identifies the report's SHA-256.
-  A replay records `reuse.report_sha256`, an empty `trials` array and
-  the one checked dispatch under `executed`. `dispatch_seconds` includes the
-  selector and verification. `executed.cold_through_check_seconds` sums
-  input generation, preparation, the oracle and that dispatch on a fresh
-  invocation. It excludes any preceding paired rounds or subsequent export.
-* `center.request` and `center.expected` contain the final checked input and
-  all exact contraction output bytes for separate staging GPU qualification.
-  Match the retained digests before reuse. A device-only duration covers
-  the contraction alone. Include transport and verification for a worker
-  comparison.
-* With `--emit-folded` the last full orbit is also exported to
-  `center.folded.request` and `center.folded.expected`. The smaller ordinary
-  operation 3 request has 32,256 rows and 4,920 indices per pattern.
-  The 1,024-pattern tile occupies 184,274,972 bytes. The original answer
-  remains the independent oracle. Before publication the runner reads
-  back the serialized tile and checks its sparse contraction and signed
-  evaluation. It also writes the identical answer as a separate regular file.
-  If any folded digit has magnitude at least `2^174`, the original tile
-  remains available and the folded export records `eligible=false`.
-  `folded_export` reports process and native export times separately
-  from the complete export through replay and digest checks. Include the
-  export cost when judging a smaller GPU transfer. For staging diagnostics,
-  `contract fold REQUEST NEW_OUTPUT` performs just the conversion,
-  returning exit code 3 on an out-of-bound folded component. This direct
-  command omits the independent replay and publication checks.
-
-For a fresh analytic run, `generation.cold_input_seconds` includes partitioning,
-generation, durable partials and reassembly. Each trial's `cold_through_check_seconds`
-also includes preparation, the exact oracle and that checked invocation. These
-cold times are unavailable on resume. `aggregate_shard_seconds` sums the worker
-durations of generating and quantizing individual chart blocks. It is neither
-elapsed time nor a measurement of process CPU seconds.
+A completed receipt lists `binding.json` and `report.json`. A single center
+also returns `center.request` and `center.expected`. Match the receipt's
+digests, the report's binding and inputs, the reported scope and bounds.
+A batch retains its checked contributions in the report.

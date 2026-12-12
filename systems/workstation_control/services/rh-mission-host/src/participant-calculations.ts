@@ -267,7 +267,8 @@ export function calculationPlanDigest(plan: CalculationPlan): string { return di
  * the Host neither runs it as root nor guesses a restart invocation. Binding
  * inline bytes does not prove undeclared/transitive files immutable or certify
  * the investigator's interpretation of their stop/resume demonstration. */
-export function calculationInlineCommand(programText: string, plan: Omit<CalculationPlan, 'command'>): string {
+export function calculationInlineCommand(programText: string, plan: Pick<CalculationPlan,
+  'calculationId' | 'runToken' | 'source' | 'parameters' | 'inputs' | 'progress' | 'stateReceiptPath' | 'resumeFrom' | 'resumeMaterials'>): string {
   if (typeof programText !== 'string' || programText.length === 0 || programText.includes('\u0000')) throw new Error('calculation_inline_source_invalid')
   const quote = (value: string): string => "'" + value.replaceAll("'", "'\"'\"'") + "'"
   const metadata = {
@@ -296,6 +297,10 @@ export function parseCalculationDemonstrationReference(value: CalculationMateria
   if (!match || !hash) throw new Error('calculation_demonstration_reference_invalid')
   return { executionId: string(decodeURIComponent(match[1]!)), operationId: string(decodeURIComponent(match[2]!)), requestDigest: hash[1]! }
 }
+const INLINE_FIELDS = ['calculationId', 'runToken', 'sourceIdentity', 'parameters', 'inputs', 'progress', 'stateReceiptPath', 'resumeFrom', 'resumeMaterials']
+const RECEIPT_FIELDS = ['schemaVersion', 'calculationId', 'runToken', 'sourceIdentity', 'parameters', 'inputs', 'revision',
+  'disposition', 'exitCode', 'progress', 'files', 'continuation', 'resumedFrom', 'resumedMaterials']
+
 function inlineMetadata(program: string, command: string): JsonObject | null {
   const quote = (value: string): string => "'" + value.replaceAll("'", "'\"'\"'") + "'"
   const prefix = 'exec env RH_CALCULATION_STATE='
@@ -307,7 +312,7 @@ function inlineMetadata(program: string, command: string): JsonObject | null {
   if (quote(decoded) !== quoted) return null
   try {
     const metadata = object(JSON.parse(decoded))
-    keys(metadata, ['calculationId', 'runToken', 'sourceIdentity', 'parameters', 'inputs', 'progress', 'stateReceiptPath', 'resumeFrom', 'resumeMaterials'])
+    keys(metadata, INLINE_FIELDS)
     string(metadata.calculationId); string(metadata.runToken); string(metadata.sourceIdentity); string(metadata.stateReceiptPath)
     object(metadata.parameters); materials(metadata.inputs); material(metadata.progress)
     savedBasis(metadata.resumeFrom); resumeMaterials(metadata.resumeMaterials)
@@ -421,6 +426,76 @@ export function calculationSavedBasis(receipt: CalculationStateReceipt, executio
   if (receipt.disposition !== 'saved') throw new Error('completed_calculation_has_no_resume_basis')
   return { executionId: string(executionId), calculationId: receipt.calculationId, runToken: receipt.runToken, sourceIdentity: receipt.sourceIdentity, receiptDigest: 'sha256:' + digest(receipt),
     files: structuredClone(receipt.files), progress: structuredClone(receipt.progress) }
+}
+
+/** Format the two exact values a researcher needs *before* qualification.
+ * No filesystem, command, registration, or evidence owner is available here.
+ * The Host retains this inspection like other calculation usage calls. */
+function formatCalculationTrial(value: unknown): JsonObject {
+  const invalid = (message: string): never => {
+    throw new CalculationReadFieldError('plan', 'calculation_trial_invalid', message, ['action', 'plan'], null)
+  }
+  try {
+    const plan = object(value)
+    if (Object.hasOwn(plan, 'trialResume')) {
+      keys(plan, ['trialResume'])
+      const trial = object(plan.trialResume)
+      keys(trial, ['executionId', 'receipt'])
+      const receipt = object(trial.receipt)
+      keys(receipt, RECEIPT_FIELDS)
+      if (receipt.schemaVersion !== 'workstation_control.rh_calculation_state.v1' ||
+          receipt.disposition !== 'saved' || !Number.isSafeInteger(receipt.revision) || Number(receipt.revision) < 1 ||
+          !Number.isSafeInteger(receipt.exitCode) || !Array.isArray(receipt.files) || !receipt.files.length ||
+          Buffer.byteLength(canonical(receipt)) > RECEIPT_LIMIT) {
+        return invalid('Supply the complete original saved state receipt and owning execution ID. A progress sample or completion cannot be resumed.')
+      }
+      string(receipt.continuation); materials(receipt.inputs); object(receipt.progress)
+      const parameters = object(receipt.parameters)
+      if (!/^sha256:[0-9a-f]{64}$/.test(string(receipt.sourceIdentity)) ||
+          string(receipt.runToken).length < 16 || /\s/.test(string(receipt.runToken))) return invalid('Supply the original source digest and token.')
+      // Other calculation owners can use opaque checkpoint identities.
+      if (Object.hasOwn(parameters, 'calculationPackage') && (receipt.exitCode !== 75 ||
+          receipt.files.some(file => !/^sha256:[0-9a-f]{64}$/.test(string(object(file).identity))))) {
+        return invalid('The installed program saves with exit 75 and a sha256: identity for each file.')
+      }
+      const prior = savedBasis(receipt.resumedFrom)
+      if (resumeMaterials(receipt.resumedMaterials) && !prior) return invalid('Delivery requires a saved predecessor.')
+      const basis = calculationSavedBasis(receipt as unknown as CalculationStateReceipt, string(trial.executionId))
+      return { resumeFrom: savedBasis(basis) }
+    }
+    keys(plan, ['trialCommand'])
+    const trial = object(plan.trialCommand)
+    keys(trial, ['program', 'metadata'])
+    const data = object(trial.metadata)
+    keys(data, INLINE_FIELDS)
+    const program = trial.program
+    if (typeof program !== 'string' || !program.length || program.includes('\0') || Buffer.byteLength(program) > DESCRIPTOR_LIMIT ||
+        Buffer.from(program).toString() !== program ||
+        'sha256:' + createHash('sha256').update(program).digest('hex') !== data.sourceIdentity) {
+      return invalid('Match sourceIdentity to the exact UTF-8 inline program including whitespace. Use sha256: plus its lowercase digest.')
+    }
+    const runToken = string(data.runToken), progress = material(data.progress), stateReceiptPath = string(data.stateReceiptPath)
+    if (runToken.length < 16 || /\s/.test(runToken) || !path.isAbsolute(stateReceiptPath) || stateReceiptPath.includes('\0') ||
+        !path.isAbsolute(progress.reference) || progress.reference.includes('\0') || path.resolve(progress.reference) === path.resolve(stateReceiptPath)) {
+      return invalid('Use a new token of at least 16 non-space characters and distinct fresh absolute progress and state receipt paths in the workspace.')
+    }
+    const prior = savedBasis(data.resumeFrom), delivery = resumeMaterials(data.resumeMaterials)
+    if ((delivery && !prior) || (prior && (prior.runToken === runToken || prior.sourceIdentity !== data.sourceIdentity))) {
+      return invalid('Resume from the same program under a fresh token. Delivery requires the saved basis.')
+    }
+    if (Buffer.byteLength(canonical(data)) + Buffer.byteLength(program) > DESCRIPTOR_LIMIT) {
+      return invalid('Keep the program and metadata together within 64 KiB. Use retained material references for large inputs.')
+    }
+    const command = calculationInlineCommand(program, {
+      calculationId: string(data.calculationId), runToken, source: { reference: 'trial', identity: string(data.sourceIdentity) },
+      parameters: object(data.parameters), inputs: materials(data.inputs), progress, stateReceiptPath,
+      resumeFrom: prior, resumeMaterials: delivery,
+    })
+    return { source_command: command }
+  } catch (error) {
+    if (error instanceof CalculationReadFieldError) throw error
+    return invalid('Use exactly one trialCommand or trialResume as described by custody.inline_source_route.trial. No calculation was registered or launched.')
+  }
 }
 function binding(value: unknown): ParticipantBinding {
   const item = object(value)
@@ -1149,8 +1224,7 @@ export class ParticipantCalculations {
     const actual = await fs.promises.realpath(record.plan.stateReceiptPath)
     if (!inside(root, actual) || actual !== path.resolve(record.plan.stateReceiptPath)) throw new Error('calculation_receipt_path_changed')
     const value = object(await this.readJson(actual, RECEIPT_LIMIT, false, root))
-    keys(value, ['schemaVersion', 'calculationId', 'runToken', 'sourceIdentity', 'parameters', 'inputs', 'revision',
-      'disposition', 'exitCode', 'progress', 'files', 'continuation', 'resumedFrom', 'resumedMaterials'])
+    keys(value, RECEIPT_FIELDS)
     if (value.schemaVersion !== 'workstation_control.rh_calculation_state.v1' ||
         value.calculationId !== record.plan.calculationId || value.runToken !== record.plan.runToken ||
         value.sourceIdentity !== record.plan.source.identity || canonical(value.parameters) !== canonical(record.plan.parameters) ||
@@ -1345,6 +1419,23 @@ export class ParticipantCalculations {
       this.deployment.tools(), this.deployment.storage(this.options.owners.workspaceRoot(caller)),
     ])
     return { calculationTools, storage }
+  }
+  async trial(plan: unknown): Promise<JsonObject> {
+    const formatted = formatCalculationTrial(plan)
+    // Check a command against this release before a director arranges a
+    // demonstration. Historical saved receipts remain independently readable.
+    if (formatted.source_command !== undefined) {
+      const request = object(object(plan).trialCommand)
+      try {
+        await this.deployment.checkPackage(object(object(request.metadata).parameters))
+      } catch (error) {
+        const issue = error instanceof Error && ['calculation_package_changed', 'calculation_package_pin_invalid'].includes(error.message)
+          ? error.message : 'calculation_package_unavailable'
+        throw new CalculationReadFieldError('plan', issue,
+          'Refresh calculation usage and check the selected program and pin. Preserve prior receipts. No trial was launched.', ['action', 'plan'], null)
+      }
+    }
+    return formatted
   }
   private async progress(record: CalculationRecord): Promise<JsonObject> {
     const { plan, workspaceRoot } = record
@@ -2026,7 +2117,7 @@ export class ParticipantCalculations {
 export function participantCalculationCustodyUsage(): JsonObject {
   return {
     actions: ['launch', 'register', 'read', 'list', 'continuation', 'delivery_prepare', 'delivery_read', 'delivery_advance', 'delivery_run'],
-    calculationTools: 'The usage response lists verified installed entrypoints. Copy calculationTools.calculationPackage into plan.parameters.calculationPackage to pin the same package ID and manifest SHA-256 through qualification, launch and resume. Use the listed entrypoint in your retained program. Installation establishes file identities only. Device dispatch, mathematical checks and useful performance are separate.',
+    calculationTools: 'Read calculationTools.operations when calculationTools.state is installed. Run /usr/bin/python3 -I -B "$entry" usage with the listed entrypoint and follow managed.guides.start. Use check to get the exact program and pin. If unavailable, keep using suitable workspace programs. Copy calculationTools.calculationPackage into plan.parameters.calculationPackage to pin the same package ID and manifest SHA-256 through qualification, launch and resume. Use the listed entrypoint in your retained program. Installation establishes file identities only. Device dispatch, mathematical checks and useful performance are separate.',
     storage: 'workspaceAvailableBytes is free space on the guest filesystem. physical.physicalAvailableBytes is shared backing space only when physical.state is observed. Neither quantity is a reservation.',
     launch: { required: ['action', 'plan'], fields: 'Use the registration plan below. Supply a stable calculationId and the applicable evidence for stopping and resuming. For bound inline source, the Host can fill command, runToken and cwd.',
       meaning: 'Launch the supported calculation in your current workspace with one call. The Host records the plan before the native command starts. finish_local is the default. If a reply is lost, repeat the same launch with the same calculationId and inputs.',
@@ -2045,9 +2136,18 @@ export function participantCalculationCustodyUsage(): JsonObject {
       resume: { owner: 'actual continuation owner', instructions: 'exact supported use of saved computation', needed: 'retained material references' },
       meaning: 'Prepare one single-use plan before native launch. Exact command includes a unique runToken. Native history binds actual item/process separately; ambiguous or unavailable binding remains unresolved.' },
     inline_source_route: {
+      trial: {
+        effect: 'Format a bounded qualification trial. The Host retains the request and reply. A supplied package pin is checked for trialCommand. No trial file reads, launch, registration or qualification. Keep credentials out.',
+        command: { call: { action: 'usage', plan: { trialCommand: { program: 'exact inline text', metadata: 'object with metadata_fields' } } },
+          metadata_fields: INLINE_FIELDS,
+          fields: 'Supply exactly those keys. Limit program plus metadata to 64 KiB. Use the sha256: identity of the exact UTF-8 program, a fresh runToken of at least 16 non-space characters, ordered input materials and distinct absolute progress.reference and stateReceiptPath. For a fresh trial use null for both resume fields.',
+          result: 'Use the decoded source_command unchanged for the authorized private trial and for the original source comparison in the director control and polls. Inspect the program yourself before running it.' },
+        resume: { call: { action: 'usage', plan: { trialResume: { executionId: 'original execution ID', receipt: 'full saved receipt object up to 1 MiB' } } },
+          result: 'After a settled saved trial, use the returned resumeFrom in trialCommand with fresh token and paths. Keep the original source, parameters and pin. Use actual delivery when needed. Match a successful resumed terminal poll. For already registered work use continuation instead.' },
+      },
       source: 'capture-artifact:<capture id>#<artifact ordinal>, identity sha256:<actual blob digest>; reusable inline program, distinct from its invocation',
       command: 'The Host can derive the exact command from retained program bytes. With action=launch the researcher’s native session runs it. Plain register prepares the plan for a separate native launch.',
-      metadata: 'The inline program receives RH_CALCULATION_STATE JSON with calculationId, runToken, sourceIdentity, parameters, inputs, progress, stateReceiptPath, resumeFrom and resumeMaterials (both null for fresh work). Source bytes, including whitespace, are preserved exactly.',
+      metadata: 'The inline program receives RH_CALCULATION_STATE JSON with calculationId, runToken, sourceIdentity, parameters, inputs, progress, stateReceiptPath, resumeFrom and resumeMaterials (both null for fresh work). Store program bytes unchanged, including whitespace. Use rh_mission_message pack_files for the program, inputs and resume.needed materials. For each, reference is files[].artifact_handle and identity is sha256: followed by files[].sha256. Local filenames are separate from retained references.',
       scope: 'Exact inline bytes and invocation metadata are bound. Transitive mutable dependencies and semantic safety are not certified. Other calculation owners require their actual supported bindings.',
     },
     read: { required: CALCULATION_READ_FIELDS, meaning: 'Read a registered calculation using its owning execution_id and plan.calculationId. Use list with that execution_id to discover its registrations.',

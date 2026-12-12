@@ -1,37 +1,23 @@
-# Eight-curve signed derivative replay
+# First derivative sign for elliptic curves
 
-This CPU operation reconstructs the coefficients of elliptic curves over
-the rationals. It checks a finite computation for the sign of the first
-derivative `L'(E,1)` under the input model, conductor and odd functional
-equation. The polynomial degree controls approximation accuracy. A question
-about the third derivative requires another method. This operation does not
-publish a Mission result, infer a rank, or certify zero when an interval
-contains zero. The historical Mission inputs stay outside the repository.
+The `eight` CPU operation accepts **one or more** elliptic curves over the
+rationals. It encloses `L'(E,1)` for the supplied physical model, conductor and
+odd functional equation (root number −1). Degree 3 or 8 selects a Taylor
+polynomial. Second and third derivatives require a different computation.
+An interval containing zero leaves the sign inconclusive. This calculation
+establishes no rank and publishes no Mission result.
 
-## Invocation
+Use the [installed launcher and calculation plan](../README.md). The
+entrypoint's `usage` gives `managed.eight`, `managed.eightRows` and
+`managed.eightExampleFiles`. The example below uses a public curve and
+does not require historical Mission materials.
 
-Read [the RH staging procedure](../../../../../docs/systems/workstation_control/Operations/remote-host_RH_Staging.md#focused-development-verification-and-explicit-full-qualification).
-Compile and test on the selected staging guest, under the unprivileged build
-account. Use read-only source and input files, a private writable directory
-per job, provider-free network isolation, and staged versions of the actual
-dependencies. Set `E` to this source directory, `S` to the writable job directory and
-`D` to the private fixture directory. Use the configured Python 3.11+ interpreter
-with python-flint, PARI/GP on PATH, a C++20 compiler, FLINT 3, GMP and MPFR
-development files. C++ directly accesses IFMA instructions and FLINT's
-outward-rounded real arithmetic. Python owns durable tasks, multiprecision
-control calculations and the separate PARI interpreter.
+## Input files
 
-```sh
-python3 "$E/replay.py" --help
-python3 "$E/replay.py" run --help
-make -j4 -C "$E" OUT="$S/libeight.so"
-python3 "$E/test_eight.py" --lib "$S/libeight.so" -v
-python3 "$E/controls.py" --lib "$S/libeight.so"
-```
-
-The last two commands have self-contained controls based on
-\(y^2+y=x^3-x\) and its twist by 101. The input files consist entirely of
-whitespace-separated decimal integers, one row per line, without headers.
+Write one row of whitespace-separated ASCII decimal integers per line,
+without headers. Declare captures for `curves`, `bad` and optional
+`fallback` in that order. Keep file paths relative to the private
+calculation directory.
 
 | File | Fields | Meaning |
 |---|---|---|
@@ -39,76 +25,101 @@ whitespace-separated decimal integers, one row per line, without headers.
 | bad | d p a_p | Every prime dividing N and its bad Euler trace, including zero. |
 | fallback | d M | Optional full coefficient and prime cutoff for a stronger check if the previous enclosure includes zero. |
 
-The arithmetic domain is \(3\le P\le T<2^{36}\), \(T<(P+1)^2\).
-The optional fallback frontier must be at least T. Input order defines the
-priority batch. Verify input custody separately. The numerical controls check
-the equation, minimality, conductor, root number, every bad local factor
-and sampled prime traces against [PARI/GP](https://pari.math.u-bordeaux.fr/dochtml/html/Elliptic_curves.html#ellminimalmodel).
-They cannot identify whether the caller supplied the intended twist.
+For the public curve \(y^2+y=x^3-x\), put the following row in `models.txt`.
 
-```sh
-python3 "$E/controls.py" --lib "$S/libeight.so" \
-  --curves "$D/models" --bad "$D/bad" --gpu-fixtures "$S/vectors"
-python3 "$E/replay.py" estimate --curves "$D/models" --bad "$D/bad" \
-  --workers 64 --schedule dynamic --pilot-divisor 32
-python3 "$E/replay.py" run --lib "$S/libeight.so" \
-  --curves "$D/models" --bad "$D/bad" --state "$S/probe" \
-  --workers 64 --schedule dynamic --pilot-divisor 32
-python3 "$E/replay.py" status --state "$S/probe"
+```text
+1 0 0 1 -1 0 37 98304 98304
 ```
 
-The pilot reduces both real cutoffs, leaving the conductor unchanged. Its
-decision has the scope of its own bounds. To exercise the exact 192-bit
-branch use a fresh state path and replace the pilot selector with
-`--degree 8 --prefix 98304`. A prefix control sets both cutoffs equal.
-Degree eight always includes every prime through its selected T. The
-optional fallback file applies during a degree-three run. The later stage
-only starts for a listed row whose first enclosure includes zero.
+Put this row in `bad.txt`.
 
-For a separate earlier-stopping experiment supply a fresh directory,
-`--fraction 7/8 --tail wheel30` and the original models. The program takes
-the floor of each scaled P and T, keeps the physical conductor, and
-recomputes the complete omitted-prime and tail bounds at that scope. Choose
-a positive fraction less than one. The ratio is a candidate to test on
-these inputs, selected after inspecting the original margins. It has no
-universal significance. A weaker endpoint that excludes zero still settles
-the requested sign. If the result is inconclusive, the original or stronger
-frontier is a separate way to proceed.
+```text
+1 37 -1
+```
 
-Each fresh state directory represents one choice of inputs and schedule.
-Compare like numerical scopes. The serial schedule runs one curve at a time
-with as many as `--lanes` numerical threads. The groups schedule assigns
-curves in descending P order to fixed teams of that size. The dynamic
-schedule lets available lanes take independent trace or coefficient blocks
-across the ready curves in their current phase. The first two rows precede
-the others unless `--priority` changes that order. The reference comparisons
-use sixteen lanes per fixed team. This is a benchmark setting. Choose workers
-from actual available resources. Dynamic defaults to the guest affinity set.
-The two CPU implementations share the Hasse search, with a portable scalar
-path and an eight-prime AVX-512 IFMA path selected at runtime where supported.
+A corresponding `eight-parameters.json` for the read-only estimate is
+
+```json
+{"operation":"eight","curves":"models.txt","bad":"bad.txt","priority":2,
+ "layout":"sparse","schedule":"dynamic","tail":"wheel30"}
+```
+
+Add the verified `calculationPackage` to the parameters for the managed
+run. The [program and input instructions](../README.md#retain-the-program-and-inputs)
+show how to bind both files and the source separately.
+
+The arithmetic domain is \(3\le P\le T<2^{36}\), \(T<(P+1)^2\).
+Both original rows and selected cutoffs must satisfy it. Check that the
+data represent the intended twist. The numerical controls check the equation,
+minimality, conductor, root number, every bad local factor and sampled
+prime traces against [PARI/GP](https://pari.math.u-bordeaux.fr/dochtml/html/Elliptic_curves.html#ellminimalmodel).
+These checks cannot identify which curve the research question intended.
+
+## Choose bounds and execution
+
+Omitting scale selectors requests the supplied cutoffs. Choose at most one
+of these changes to the primary calculation. They leave the physical
+conductor unchanged.
+
+| Parameter | Effect |
+|---|---|
+| `prefix` | Override both cutoffs with one integer. For a degree-eight control use `"degree":8,"prefix":98304`. |
+| `pilotDivisor` | Divide each cutoff by an integer greater than one, rounding down. Check the resulting range before using a pilot. |
+| `fraction` | Multiply both by a positive fraction below one, such as `"7/8"`, rounding down. Choose the fraction for the particular margins under study. |
+
+Degree three is the default. Degree eight raises the selected prime
+frontier to the selected T and includes every prime through T. With degree
+three, `fallback` can name a file of unique `d M` rows. Each label must occur
+in the models. Use \(\text{selected }T \le M < 2^{36}\). A listed curve
+gets a second pass with degree eight and `P=T=M` only if its primary
+enclosure contains zero. The pilot selectors do **not** shrink M. Check
+the resulting fallback cost. A forced degree-eight run takes no fallback file.
+
+Each choice recomputes omitted-prime and tail bounds at its actual scope.
+A weaker enclosure that excludes zero still settles the sign. If it is
+inconclusive, the original or stronger frontier is a separate calculation.
+Preserve the bound and the inputs behind each decision.
+
+The default `schedule="dynamic"` lets available lanes take trace or
+coefficient blocks across ready curves in the current phase. `"serial"`
+handles one curve at a time. `"groups"` assigns curves in descending P
+order to fixed teams. `lanes` is the requested team size for the last two
+schedules, default 16, bounded by the selected `workers` count. Workers
+default to the guest affinity set. The first `priority` input rows run
+before the rest, including their triggered fallbacks. The default is two.
+
+`backend="auto"` selects the eight-prime AVX-512 IFMA path where supported.
+`"scalar"` uses the portable path. `"ifma"` requires processor support.
+Both use the same Hasse search. `traceSpan` defaults to 262,144 prime
+positions per checkpoint and `termSpan` to 1,048,576 coefficient positions
+before bin alignment. They must be positive and at most \(2^{24}\)
+and \(2^{24}-32768\) respectively. Keep the schedule and choices with
+the inputs for recovery. Compare like numerical scopes.
 
 ## Memory, storage and scale
 
-Use `estimate` with the same numerical flags as `run` and omit the
-library, progress and state paths. For Python callers,
-`replay.preview(argv)` accepts those flags as a sequence of strings.
-The estimate reads model data and memory availability, without generating
-trace blocks. It includes every declared fallback even if a stronger
-early sign might avoid it. It reports the two layouts, the selected
-schedule, the serial alternative, per-row costs, candidate batches and
-the current fit decision. For a large fallback, use the actual per-row
-selector or a prefix with degree eight to examine the all-prime shape.
+Use the same parameters and actual files in the calculation directory.
+Set `entry` to the absolute CPU entrypoint returned by the Host.
 
-The default `--layout auto` prefers the dense index if it fits. Otherwise
-it selects the smaller footprint. Set `--layout sparse` or `--layout dense`
-for comparisons. The durable identity records the chosen layout. Resuming
-in auto mode retains that choice. The calculation refuses an estimated
-overcommit before materializing the job lists and tables. The estimate
-includes major in-flight buffers, an allowance based on the interpreter's
-actual checkpoint object sizes and the active index sets. It uses Linux
-available memory, visible cgroup v2 limits and a finite process address
-space limit when present. This is a point-in-time estimate. Operating
-system changes, allocator overhead and competing workloads can change
+```sh
+/usr/bin/python3 -I -B "$entry" estimate < eight-parameters.json
+```
+
+The estimate reads the models and memory availability without generating
+trace blocks. It includes every declared fallback. Compare `estimatedPeakBytes`
+with `availableBytes`, then inspect `fits`, `byLayoutBytes`,
+`serialByLayoutBytes`, `rows` and `batches` to see the alternatives.
+A large fallback can dominate the estimate.
+
+`layout="auto"` prefers the dense index if it fits, then the smaller
+footprint. `"sparse"` and `"dense"` request a particular layout. On resume
+auto retains the recorded layout. A run reporting
+`memory_estimate_exceeds_available` declined the projected working set
+before constructing the job lists and tables. The estimate includes
+major in-flight buffers, an allowance based on the interpreter's actual
+checkpoint object sizes and active index sets. It uses Linux available
+memory, visible cgroup v2 limits and a finite process address space limit
+when present. Allocator overhead and competing workloads can change
 whether a job fits. Check actual pressure and recovery on a representative
 pilot before increasing scale.
 
@@ -143,63 +154,51 @@ operation, resource-policy change or production data transfer.
 
 ## Recovery and observations
 
-The command emits JSON. Durable state contains the source/input identity in
-`run.json`, one checksummed checkpoint file per completed numerical block
-under `blocks/`, an append-only progress log in `events.jsonl`, the latest
-atomic `progress.json`, and a successful `result.json`. The progress mirror
-option requires a separate job-owned destination. A checkpoint digest detects
-damage and binds the run and range. Trust still depends on ownership of
-the directory and its producer.
+Read the [managed calculation](../README.md#launch-check-and-share) by its
+original identifiers. The computation reports `checked_blocks`. Its total
+can grow when an inconclusive primary row activates a declared fallback.
+The audit starts a new counter in `audited_curves` including each triggered
+fallback. Use the matching unit and elapsed time. A trace block, coefficient
+block and omitted-prime block can have very different costs. The latest
+sample alone cannot establish liveness or completion.
 
-Each status includes a phase, timestamp, total planned and completed block
-counts, recovered block count, and covered integer positions in each phase.
-Trace positions, coefficient indices and omitted-prime positions have
-different costs. Use their separate rates and actual timings. A fallback
-adds specifically selected work to the plan. Status is the latest recorded
-observation. Check live process ownership independently.
+The private numerical state contains `run.json`, checksummed `blocks/`,
+`events.jsonl` and `progress.json`. After a stop request the runner stops
+admitting blocks. At most one active block per numerical lane can still
+finish, plus pending short checks. A verified saved receipt includes
+`checkpoint.tar` with the run binding and committed blocks. Resume through
+the Host with the original parameters, code, package and inputs. Recovery
+checks identities, hashes and ranges, rebuilds the temporary index and
+computes missing blocks. An unpublished block may repeat. If stopped
+during the audit, the saved calculation supports repeating the audit.
+Investigate mismatches, duplicate contributions or corruption before
+attempting to continue. Preserve suspect material.
 
-Use SIGTERM or SIGINT to stop cleanly. No additional work is admitted after
-a stop is observed. At most one active block per numerical lane can still
-finish, plus pending short independent checks. Exit 75 means saved, 0 means
-the computation completed and other nonzero exits require inspection. To
-continue, run the same command against the private state directory with
-the original executable, dependencies and inputs. The invocation verifies
-the run identity, block hashes and ranges, reconstructs the temporary index,
-rechecks coverage, and computes absent blocks. An interrupted unpublished
-block can be repeated. Preserve both the run identity and all committed
-blocks for continuation. A missing checkpoint after unclean interruption
-is recomputed from the exact plan. A mismatched identity, duplicate
-contribution or corrupt block fails closed. Do not overwrite suspect state.
+## Check the result
 
-To audit a completed state, supply its original native library and fixtures
-to `audit.py --state DIR --lib LIB --curves MODELS --bad BAD`. Include the
-same fallback file when applicable. The audit takes a shared lock. It checks
-every committed block and the ordering of all intervals, repeats the
-contractions and error calculations, and repeats the final decision with
-integer endpoints. It also compares the recorded trace stream in a high
-window ending at each actual P against PARI, and the recorded moment prefix
-against PARI coefficients and unbounded integer arithmetic. The full
-recontraction uses the original native mathematics. The independent checks
-cover the selected windows. The read-only audit can examine a completed
-run from a previous Python driver. This does not enable resuming a run
-under different program bytes. A repeated execution against a complete,
-matching state preserves the original timing record.
+A completed receipt lists `run.json`, `result.json` and `audit.json`.
+Match `run` across result and audit, check `status="completed"` on the result
+and `status="checked"` with `samePythonDriver=true` on the audit. Match
+`completed` and `total` to the audit's `blocks`. Compare `results` against
+`checks` in order by `label`, `degree` and `decision`. Preserve the primary
+and any fallback rows and verify the selected P and T against the intended
+scope.
 
-For live audit readback add `--progress-file NEW_PRIVATE_PATH`. Select
-a new job-owned file outside the entire evidence directory and separate
-from the inputs. The atomic JSON record starts at zero and counts
-`audited_curves` after each fully checked result row, including any
-fallback rows. It includes `completed`, `total`, `elapsedSeconds` and
-`status`. A final `completed` status follows the aggregate checks. An
-error during the audit produces `failed` where the mirror remains
-writable. A hard interruption can leave the last `running` observation.
-An existing mirror is never reused for another invocation.
+The [audit](audit.py) checks every committed block, coverage and order,
+repeats contractions and error calculations and repeats the decision using
+integer endpoints. It compares the recorded trace stream in a high window
+ending at each P with PARI, and the moment prefix with PARI coefficients
+and unbounded integer arithmetic. The full recontraction uses the original
+native mathematics. The independent checks cover the selected windows
+reported as `gpFrontier` and `independentPrefixTerms`.
 
-The decision uses signed integer endpoints over \(2^{192}\). Decimal values
-are an approximate display. The result includes the finite, omitted-prime
-and tail contributions, exact output digests and the time in parallel lanes.
-Lane seconds can exceed wall time. For end-to-end comparisons include launch,
-setup, independent checks and collection.
+Use the two signed `enclosureNumerators` over `denominator`, \(2^{192}\).
+The decimal `approximate` fields are for display. A strictly positive lower
+endpoint certifies a positive sign. A strictly negative upper endpoint
+certifies a negative sign. Otherwise the program reports `inconclusive`.
+The result retains the finite, omitted-prime and tail contributions, exact
+digests and aggregate lane seconds. Lane seconds can exceed elapsed time.
+For end-to-end comparisons include launch, setup, audit and collection.
 
 ## Arithmetic and controls
 
@@ -256,7 +255,7 @@ reports inconclusive.
 ### Optional sharper tail
 
 The unrestricted divisor bound remains available for every run. With
-`--tail wheel30` the driver also evaluates the following bound using
+`tail="wheel30"` the driver also evaluates the following bound using
 224-bit real balls and uses the smaller of the two outward upper endpoints.
 This improves the bound when the local factors at small primes force a
 large fraction of the coefficients to be zero or small.
@@ -297,27 +296,3 @@ are bounded by \(\sum_{i>32}(i+1)r^i\), with \(r=1/p\) for R and
 \(r=1/\sqrt p\) for V. A bad prime uses its exact geometric series.
 The finite tests check the wheel discrepancy, direct weighted samples
 and the saved decision independently of the choice of cutoff.
-
-`controls.py` checks the first 98,304 coefficients against GP by default,
-all their bin moments against unbounded integers, direct point counts through
-600, selected direct finite sums, and independent scalar, IFMA where available,
-and GP traces on high windows. Its optional GPU export writes raw request
-and expected response files for both precisions. The wide case uses 128
-bins of width 32,768 beginning at \(2^{30}\). These are P-smooth subproblem
-values. Every term with a larger prime factor contributes zero to this
-particular stream. Neither these controls nor the optional vector export
-executes any GPU code.
-
-For a paired CPU comparison supply the existing qualified comparator.
-
-```sh
-python3 "$E/paired.py" --curves "$D/models" --bad "$D/bad" \
-  --lib "$S/libeight.so" --comparator "$COMPARATOR" --evidence "$S/trial.json"
-```
-
-The eight balanced rounds measure trace generation, lookup reconstruction,
-prefix coefficients, two high windows, stream assembly and comparison with
-a separately prepared GP oracle. The GP preparation is outside the paired
-timing. Substitute `--reuse` for `--evidence` to dispatch from a retained,
-matching comparison and repeat the byte check. This trial establishes
-nothing about the unmeasured cost of full signed contractions.

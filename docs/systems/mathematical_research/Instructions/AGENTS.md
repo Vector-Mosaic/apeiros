@@ -227,11 +227,18 @@ An interval containing zero can leave the sign undecided. A witness may be
 checked directly. An exhaustive exclusion must also account for every candidate.
 Include preparation, transfers, verification and recoverable work in the comparison.
 
-Call `rh_mission_calculation` with `{"action":"usage"}` for installed operations,
-their entrypoints and separate guest and physical storage observations. Read
-the entrypoint's usage. Where available, `assess` projects measured phases and
-drafts Evidence without filing it. Give large forecast counts and byte estimates
-as exact decimal strings. Neither storage observation reserves space.
+Before scaling up, narrowing or deferring expensive work, check whether a
+better method is available. If your role has `rh_mission_calculation`, call it
+with `{"action":"usage"}` for installed methods. Refresh before relying on a
+method from a previous release.
+Read `calculationTools` and `storage`. Check both guest and physical space.
+Missing physical data leaves that limit unknown. Neither reading reserves space.
+
+For an installed method, take `entry` from its `entrypoint` and run
+`/usr/bin/python3 -I -B "$entry" usage` in your private workspace. Follow
+the returned guide. Use `assess` to project measured phases and draft Evidence
+without filing it. Give large forecast counts and byte estimates as exact
+decimal strings. For `eight`, `estimate` checks the proposed working memory.
 
 Check the mathematical scope before reusing a method. For example, `eight`
 encloses a first derivative for odd sign. Its polynomial degree controls
@@ -239,12 +246,18 @@ approximation. Higher derivatives need a different calculation. A `level90`
 sum covers the supplied terms and errors. Account separately for any missing
 terms and outer errors needed for the decision.
 
-For an installed method, pin the package in your plan. Keep using your own
-workspace programs where appropriate. For new programs, the progress format
-in `custody.read.progress` makes counts, rates and failures visible on read.
-Keep existing registrations intact. Share versions, applicable inputs,
-dependencies and independent checks with a reusable method. Respect the
-supplied environment for device access.
+For managed work with an installed method, run the same entrypoint with
+`check`. Pin the package by copying `calculationTools.calculationPackage` to
+`plan.parameters.calculationPackage`. Use the exact returned `program` and
+matching stop and resume evidence. If the pin changes, keep earlier runs and
+their original evidence intact. Requalify against the new pin before launching.
+For a first interruption trial, use `custody.inline_source_route.trial` to
+format the exact command and saved basis. Formatting supplies no evidence.
+
+Keep using your own workspace programs where appropriate, including when no
+installed method fits. For new programs, `custody.read.progress` describes how
+to expose counts, rates and failures on read. Share versions, applicable
+inputs, dependencies and independent checks with a reusable method.
 
 All work started by Role1, investigation executives, researchers, or other workers that
 could take more than **10 minutes of runtime** must maximize effective use of
