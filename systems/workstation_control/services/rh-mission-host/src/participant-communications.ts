@@ -559,6 +559,9 @@ export class ParticipantCommunications {
   private readonly pendingByTarget = new CommunicationIndex()
   private readonly uncertainByExecution = new CommunicationIndex()
   private readonly continuingByResponsibility = new CommunicationIndex()
+  // Rebuilt from the same checked receipts as continuingByResponsibility. Keep
+  // only the last settled address, never message bodies or permission to deliver.
+  private readonly acceptedCarried = new Map<string, Pick<ParticipantDeliveryTarget, 'participantId' | 'executionId' | 'nativeThreadId'>>()
   // On startup only the latest committed Core state may reactivate proof notices.
   private readonly currentProofMessages = new Set<string>()
   constructor(
@@ -640,6 +643,10 @@ export class ParticipantCommunications {
       current && pending && !message.personal_recipient_retired)
     if (message.target.kind === 'responsibility') {
       this.continuingByResponsibility.update(message.target.id, message.message_id, current && (carry || pending))
+      if (current && carry && !pending && latest && participantEffectiveInputOutcome(latest).state === 'accepted') {
+        const { participantId, executionId, nativeThreadId } = latest.target
+        this.acceptedCarried.set(message.message_id, { participantId, executionId, nativeThreadId })
+      } else this.acceptedCarried.delete(message.message_id)
     }
   }
 
@@ -648,6 +655,9 @@ export class ParticipantCommunications {
   }
 
   private async save(message: ParticipantCommunication, timings?: ParticipantTimings): Promise<void> {
+    // A failed directory sync can leave a replacement visible. Never reuse a
+    // pre-write acceptance after a save with an unknown outcome.
+    this.acceptedCarried.delete(message.message_id)
     await timeParticipantStage(timings, 'communication_store', () => this.records.save(message.message_id, message))
     this.remember(message)
   }
@@ -822,6 +832,7 @@ export class ParticipantCommunications {
       for (const id of this.currentProofMessages) {
         if (wanted.has(id)) continue
         this.currentProofMessages.delete(id)
+        this.acceptedCarried.delete(id)
         this.pendingByTarget.update(`responsibility:${recipient.id}`, id, false)
         this.continuingByResponsibility.update(recipient.id, id, false)
       }
@@ -1128,7 +1139,20 @@ export class ParticipantCommunications {
 
   async onResponsibilityChanged(responsibilityId: string): Promise<void> {
     await this.serial(async () => {
+      // A new maintenance scope and a cold start both republish a responsibility.
+      // A single live address can rule out repeat work for prior acceptances,
+      // including while input is held. Actual deliveries still resolve afresh.
+      let observed: ParticipantDeliveryTarget | null | undefined
       for (const id of this.continuingByResponsibility.ids(responsibilityId)) {
+        const accepted = this.acceptedCarried.get(id)
+        if (accepted) {
+          if (observed === undefined) {
+            try { observed = await this.owners.resolve({ kind: 'responsibility', id: responsibilityId }) }
+            catch { observed = null } // Preserve the normal durable pending path on an unavailable read.
+          }
+          if (observed && observed.participantId === accepted.participantId
+              && observed.executionId === accepted.executionId && observed.nativeThreadId === accepted.nativeThreadId) continue
+        }
         const message = await this.load(id)
         if (message.target.kind === 'responsibility' && message.target.id === responsibilityId) {
           // Preserve the pending transition before resolution. A temporarily

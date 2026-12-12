@@ -595,6 +595,105 @@ test('95 pending messages across 58 recipients rebuild once and only matching op
   assert.deepEqual(f.calls.slice(2).map(call => JSON.parse(call.text).body), ['first new message', 'second new message'])
 })
 
+test('a held restart and scope revisions resolve 233 settled messages once per batch without rewrites', async t => {
+  const f = await fixture(t)
+  for (let i = 0; i < 233; ++i) {
+    await f.instance.execute({ operation: 'send', operation_id: 'carried-' + i, target,
+      body: 'Retained result ' + i, attention: 'next_input' }, caller)
+  }
+  const held = { ...beforeOpportunity, nativeThreadId: 'before-thread', acceptsInput: false }
+  f.setCurrent(held)
+  const resolved: string[] = []
+  const restarted = new ParticipantCommunications(f.directory, { ...f.owners, resolve: async destination => {
+    resolved.push(destination.id)
+    return f.owners.resolve(destination)
+  } })
+  const open = fs.open.bind(fs)
+  let reads = 0
+  t.mock.method(fs, 'open', async (...args: Parameters<typeof fs.open>) => {
+    if (path.dirname(String(args[0])) === f.directory && String(args[0]).endsWith('.json')) ++reads
+    return open(...args)
+  })
+  const writes = t.mock.method(fs, 'rename')
+  await restarted.onResponsibilityChanged(target.id)
+  assert.equal(reads, 233)
+  assert.deepEqual(resolved, [target.id])
+  f.setCurrent({ ...held, acceptsInput: true })
+  await Promise.all(Array.from({ length: 9 }, () => restarted.onResponsibilityChanged(target.id)))
+  assert.deepEqual(resolved, Array(10).fill(target.id))
+  assert.equal(reads, 233)
+  assert.equal(writes.mock.callCount(), 0)
+  assert.equal(f.calls.length, 233)
+  await Promise.all([restarted.onResponsibilityChanged(target.id), restarted.execute({
+    operation: 'send', operation_id: 'other', target: { kind: 'participant', id: 'other' }, body: 'New result' }, caller)])
+  assert.deepEqual(resolved.slice(10), [target.id, 'other'])
+  assert.equal(f.calls.length, 234)
+  assert.equal(f.calls.at(-1)!.recipient.participantId, 'other')
+})
+
+test('a changed address is resolved afresh and a failed lookup still leaves recoverable work', async t => {
+  const f = await fixture(t)
+  const sent = await f.instance.execute({ operation: 'send', operation_id: 'carry', target,
+    body: 'Correct this step', attention: 'next_input' }, caller)
+  const id = (sent.communication as ParticipantCommunication).message_id
+  const original = { ...beforeOpportunity, nativeThreadId: 'before-thread', acceptsInput: true }
+  const resolve = f.owners.resolve
+  let calls = 0
+  f.owners.resolve = async destination => { ++calls; return resolve(destination) }
+  for (const changed of [{ participantId: 'other' }, { nativeThreadId: 'different' }]) {
+    calls = 0
+    f.setCurrent({ ...original, ...changed })
+    await f.instance.onResponsibilityChanged(target.id)
+    assert.equal(calls, 2, 'an incomplete identity match cannot skip the normal delivery path')
+  }
+  assert.equal(f.calls.length, 1)
+  f.owners.resolve = async () => { throw new Error('owner_unavailable') }
+  await assert.rejects(f.instance.onResponsibilityChanged(target.id), /owner_unavailable/)
+  const read = async () => (await f.instance.execute({ operation: 'read', message_id: id }, caller)).communication as ParticipantCommunication
+  assert.equal((await read()).awaiting_current_recipient, true)
+  f.owners.resolve = resolve
+  f.setCurrent({ ...successorOpportunity, nativeThreadId: 'new-thread', acceptsInput: true })
+  const cold = new ParticipantCommunications(f.directory, f.owners)
+  await cold.onParticipantInputOpportunity(successorOpportunity)
+  await cold.onResponsibilityChanged(target.id)
+  assert.equal(f.calls.length, 2)
+  assert.equal(f.calls.at(-1)!.recipient.nativeThreadId, 'new-thread')
+  assert.equal((await read()).awaiting_current_recipient, undefined)
+})
+
+test('an interrupted replacement cannot leave an old acceptance eligible for a skip', async t => {
+  const f = await fixture(t)
+  const result = await f.instance.execute({ operation: 'send', operation_id: 'interrupted', target,
+    body: 'Still relevant', attention: 'next_input' }, caller)
+  const id = (result.communication as ParticipantCommunication).message_id
+  const rename = fs.rename.bind(fs)
+  const replace = t.mock.method(fs, 'rename', async (...args: Parameters<typeof fs.rename>) => {
+    await rename(...args)
+    throw new Error('sync_failed_after_replace')
+  })
+  f.setCurrent({ ...successorOpportunity, nativeThreadId: 'successor-thread', acceptsInput: false })
+  await assert.rejects(f.instance.onResponsibilityChanged(target.id), /sync_failed_after_replace/)
+  replace.mock.restore()
+  f.setCurrent({ ...beforeOpportunity, nativeThreadId: 'before-thread', acceptsInput: false })
+  await f.instance.onResponsibilityChanged(target.id)
+  const read = await f.instance.execute({ operation: 'read', message_id: id }, caller)
+  assert.equal((read.communication as ParticipantCommunication).awaiting_current_recipient, undefined)
+  assert.equal(f.calls.length, 1)
+})
+
+test('a change between the batch lookup and actual delivery cannot redirect a presentation', async t => {
+  const f = await fixture(t)
+  for (const key of ['first', 'second']) {
+    await f.instance.execute({ operation: 'send', operation_id: key, target, body: key, attention: 'next_input' }, caller)
+  }
+  const resolutions = [afterOpportunity, successorOpportunity, successorOpportunity]
+  f.owners.resolve = async () => ({ ...resolutions.shift()!, nativeThreadId: 'current', acceptsInput: true })
+  await f.instance.onResponsibilityChanged(target.id)
+  assert.equal(resolutions.length, 0)
+  assert.deepEqual(f.calls.slice(2).map(c => [c.recipient.participantId, JSON.parse(c.text).body]),
+    [['successor', 'first'], ['successor', 'second']])
+})
+
 test('opportunities select exact and governing targets in order and recheck the current execution', async t => {
   const f = await fixture(t)
   let reachable = false
