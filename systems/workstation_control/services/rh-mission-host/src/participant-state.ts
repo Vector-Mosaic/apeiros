@@ -271,6 +271,11 @@ function controlOf(value: ParticipantExecutionRecord): ExecutionControl {
     })) }) }
 }
 
+function serializeControl(missionId: string, executionId: string, immutablePayloadSha256: string, execution: ParticipantExecutionRecord): string {
+  return json({ schemaVersion: 'workstation_control.rh_participant_control.v1', missionId, executionId,
+    immutablePayloadSha256, control: controlOf(execution) })
+}
+
 function composeExecution(control: ExecutionControl, payload: ExecutionPayload): ParticipantExecutionRecord {
   const { nativeHelperClosedCustodies, ...originalPayload } = payload
   const { nativeHelpers, ...mutable } = control
@@ -357,6 +362,7 @@ const closedNativeCommandFields = ['itemId', 'turnId', 'processId', 'status', 'e
 const comparableClosedCommandFields = [...closedNativeCommandFields, 'canonicalStartupFailureSha256'] as const
 
 function sameClosedNativeCustody(left: ParticipantClosedNativeCustody, right: ParticipantClosedNativeCustody): boolean {
+  if (left === right) return true
   return left.custodyId === right.custodyId && left.executionId === right.executionId && left.nativeThreadId === right.nativeThreadId
     && left.unsubmittedInitialTurnSha256 === right.unsubmittedInitialTurnSha256
     && left.lostSession?.evidenceSha256 === right.lostSession?.evidenceSha256 && left.lostSession?.basis === right.lostSession?.basis
@@ -411,7 +417,8 @@ function validateClosedNativeCustodies(value: unknown, executionId: string, nati
   }
 }
 
-function validateNativeHelpers(value: unknown, executionId: string, rootThreadId: unknown, rootCustodyId: unknown): void {
+function validateNativeHelpers(value: unknown, executionId: string, rootThreadId: unknown, rootCustodyId: unknown,
+  previous?: ParticipantExecutionRecord['nativeHelpers']): void {
   if (value === undefined) return
   if (!record(value) || typeof rootThreadId !== 'string') throw new Error('Invalid native helper inventory')
   const custodies = new Set<unknown>([rootCustodyId])
@@ -424,7 +431,11 @@ function validateNativeHelpers(value: unknown, executionId: string, rootThreadId
     }
     custodies.add(helper.nativeCustodyId)
     validateCodeModeCollections(helper.nativeCodeModeCollections)
-    validateClosedNativeCustodies(helper.closedNativeCustodies, executionId, id)
+    // A published closure map is deeply frozen and was checked against this
+    // exact execution and helper. A replacement must pass the full check.
+    if (!previous || !Object.hasOwn(previous, id) || helper.closedNativeCustodies !== previous[id]!.closedNativeCustodies) {
+      validateClosedNativeCustodies(helper.closedNativeCustodies, executionId, id)
+    }
     const seen = new Set<string>([id])
     let parent = helper.parentThreadId as string
     while (parent !== rootThreadId) {
@@ -437,7 +448,7 @@ function validateNativeHelpers(value: unknown, executionId: string, rootThreadId
   }
 }
 
-function validateState(value: unknown, missionId: string): asserts value is ParticipantHostState {
+function validateState(value: unknown, missionId: string, previous?: ParticipantHostState): asserts value is ParticipantHostState {
   if (!record(value) || value.schemaVersion !== 'workstation_control.rh_participant_host_state.v1' ||
       value.missionId !== missionId || typeof value.queryCursorKey !== 'string' ||
       !/^[0-9a-f]{64}$/.test(value.queryCursorKey) || !record(value.executions) ||
@@ -458,8 +469,11 @@ function validateState(value: unknown, missionId: string): asserts value is Part
     if (execution.pendingStoppedRecovery !== undefined) validateParticipantRecoveryReference(execution.pendingStoppedRecovery)
     // Closure is supplied by the actual Host boundary. Storage checks retained
     // facts; it does not infer closure from a phase, thread ID or current session.
-    validateClosedNativeCustodies(execution.closedNativeCustodies, id, execution.nativeThreadId)
-    validateNativeHelpers(execution.nativeHelpers, id, execution.nativeThreadId, execution.nativeCustodyId)
+    const prior = previous && Object.hasOwn(previous.executions, id) ? previous.executions[id] : undefined
+    if (!prior || prior.nativeThreadId !== execution.nativeThreadId || prior.closedNativeCustodies !== execution.closedNativeCustodies) {
+      validateClosedNativeCustodies(execution.closedNativeCustodies, id, execution.nativeThreadId)
+    }
+    validateNativeHelpers(execution.nativeHelpers, id, execution.nativeThreadId, execution.nativeCustodyId, prior?.nativeHelpers)
     if (execution.unstartedTurnFailure !== undefined) {
       validateParticipantRecoveryReference(execution.unstartedTurnFailure)
       const closures = execution.closedNativeCustodyRecovery
@@ -490,6 +504,9 @@ export class ParticipantStateStore {
   private tail: Promise<void> = Promise.resolve()
   private loading: Promise<ParticipantHostState> | null = null
   private needsReconciliation = false
+  // Older v2 records hydrate fields that must reach disk at the first real
+  // publication. A read alone must never rewrite their original bytes.
+  private normalizeOnUpdate: string[] = []
   private payloads = new Map<string, PayloadReference>()
   private controls = new Map<string, ControlReference>()
 
@@ -600,6 +617,7 @@ export class ParticipantStateStore {
   private async loadState(stoppedIndexText?: string, pinnedControls?: ReadonlyMap<string,string>): Promise<ParticipantHostState> {
     let value: unknown
     let publish = false
+    const normalize: string[] = []
     try {
       value = JSON.parse(stoppedIndexText ?? await this.readPrivate(this.filename))
     } catch (error) {
@@ -665,6 +683,11 @@ export class ParticipantStateStore {
         // Reconcile leftover compact candidates from an interrupted index write.
         await this.confirmIndexDurability()
         for (const [id, current] of controls) {
+          // Compare with the writer's own representation once at startup.
+          // Only hydrated or legacy rows need joining to the first edit.
+          const execution = executions[id]!, payload = payloads.get(id)!
+          if (!samePayloadIdentity(execution, payload.payload)
+              || serializeControl(this.missionId, id, payload.sha256, execution) !== current.text) normalize.push(id)
           const directory = path.dirname(this.contentPath(id, 'control', current.sha256))
           const names = await fs.promises.readdir(directory)
           let removed = false
@@ -687,9 +710,9 @@ export class ParticipantStateStore {
       // current records survive in the split files; no execution is discarded.
       publish = true
     }
-    validateState(value, this.missionId)
     if (stoppedIndexText !== undefined) return value
     if (publish) await this.persist(value)
+    this.normalizeOnUpdate = normalize
     this.state = value
     this.needsReconciliation = false
     return this.snapshot()
@@ -724,16 +747,30 @@ export class ParticipantStateStore {
     return this.currentState().queryCursorKey
   }
 
-  async update<T>(change: (next: ParticipantHostState) => T): Promise<T> {
+  update<T>(change: (next: ParticipantHostState) => T): Promise<T> {
+    return this.publishChange(change)
+  }
+
+  /** The callback receives just the selected mutable copy. It cannot alter
+   * another participant. The complete index remains the one commit point. */
+  updateExecution<T>(executionId: string, change: (execution: ParticipantExecutionRecord) => T): Promise<T> {
+    if (typeof executionId !== 'string') return Promise.reject(new Error('Unknown execution identity'))
+    return this.publishChange(state => change(state.executions[executionId]!), executionId)
+  }
+
+  private async publishChange<T>(change: (next: ParticipantHostState) => T, executionId?: string): Promise<T> {
     let result!: T
     const next = this.tail.then(async () => {
-      const previous = this.currentState()
+      const base = this.currentState()
+      if (executionId !== undefined && !Object.hasOwn(base.executions, executionId)) throw new Error('Unknown execution identity')
+      const previous = executionId === undefined ? base : { ...base,
+        executions: Object.fromEntries([...this.normalizeOnUpdate, executionId].map(id => [id, base.executions[id]!])) }
       const candidate = this.copyState(previous)
       result = change(candidate)
       // Asynchronous mutation could continue after the publication boundary.
       if (result !== null && typeof result === 'object' && 'then' in result) throw new Error('Participant state change must be synchronous')
       candidate.updatedAt = new Date().toISOString()
-      validateState(candidate, this.missionId)
+      validateState(candidate, this.missionId, previous)
       if (candidate.queryCursorKey !== previous.queryCursorKey || candidate.bootstrapOperationId !== previous.bootstrapOperationId) {
         throw new Error('Participant bootstrap and query identities cannot change')
       }
@@ -780,19 +817,23 @@ export class ParticipantStateStore {
           }
         }
       }
-      // A newly supplied execution can be caller-owned. Detach its shell before
-      // persist installs the privately cloned immutable payload. Existing payload
-      // objects remain shared; ordinary phase updates do not recopy closed facts.
+      // Detach all mutable callback inputs before the first await. Otherwise
+      // a retained reference could change an execution while an unrelated
+      // update reuses its published control digest.
       const executions: Record<string, ParticipantExecutionRecord> = {}
       for (const [id, execution] of Object.entries(candidate.executions)) {
-        Object.defineProperty(executions, id, { value: { ...execution }, enumerable: true, configurable: true, writable: true })
+        const prior = this.payloads.get(id)
+        const payload = prior && samePayloadIdentity(execution, prior.payload) ? prior.payload : freeze(structuredClone(payloadOf(execution)))
+        const owned = composeExecution(structuredClone(controlOf(execution)), payload)
+        Object.defineProperty(executions, id, { value: owned, enumerable: true, configurable: true, writable: true })
       }
-      candidate.executions = executions
-      try { await this.persist(candidate) } catch (error) {
+      const publication = { ...candidate, executions, materialCustodyFailures: structuredClone(candidate.materialCustodyFailures) }
+      try { await this.persist(publication, previous === base ? undefined : base) } catch (error) {
         this.needsReconciliation = true
         throw error
       }
-      this.state = candidate
+      this.state = publication
+      this.normalizeOnUpdate = []
     })
     this.tail = next.catch(() => undefined)
     await next
@@ -814,7 +855,7 @@ export class ParticipantStateStore {
       seen.add(member.threadId)
     }
     await this.drain()
-    const current = this.snapshot().executions[input.executionId]
+    const current = this.readExecution(input.executionId)
     if (current?.nativeThreadId !== input.rootNativeThreadId || current.nativeCustodyId !== input.rootCustodyId) {
       throw new Error('Native helper census root custody changed')
     }
@@ -822,8 +863,7 @@ export class ParticipantStateStore {
       const helper = current.nativeHelpers?.[member.threadId]
       return helper?.parentThreadId === member.parentThreadId && helper.nativeCustodyId === member.custodyId
     })) return
-    await this.update(state => {
-      const execution = state.executions[input.executionId]
+    await this.updateExecution(input.executionId, execution => {
       if (!execution || execution.nativeThreadId !== input.rootNativeThreadId || execution.nativeCustodyId !== input.rootCustodyId) {
         throw new Error('Native helper census root custody changed')
       }
@@ -853,8 +893,7 @@ export class ParticipantStateStore {
     closed: readonly ParticipantClosedNativeCustody[] }): Promise<void> {
     input = structuredClone(input)
     for (const closed of input.closed) validateClosedNativeCustodies({ [closed.custodyId]: closed }, input.executionId, closed.nativeThreadId)
-    await this.update(state => {
-      const execution = state.executions[input.executionId]
+    await this.updateExecution(input.executionId, execution => {
       if (!execution || execution.nativeThreadId !== input.rootNativeThreadId || execution.nativeCustodyId !== input.rootCustodyId) {
         throw new Error('Native helper close root custody changed')
       }
@@ -1002,28 +1041,31 @@ export class ParticipantStateStore {
     return { ...state, executions, materialCustodyFailures: structuredClone(state.materialCustodyFailures) }
   }
 
-  private async persist(value: ParticipantHostState): Promise<void> {
-    const payloads = new Map<string, PayloadReference>()
-    const controls = new Map<string, ControlReference>()
+  private async persist(value: ParticipantHostState, retained?: ParticipantHostState): Promise<void> {
+    const payloads = new Map<string, PayloadReference>(retained && this.payloads)
+    const controls = new Map<string, ControlReference>(retained && this.controls)
     const references: DiskIndex['executions'] = {}
     for (const [id, execution] of Object.entries(value.executions)) {
       const prior = this.payloads.get(id)
       let payload = prior
       if (!prior || !samePayloadIdentity(execution, prior.payload)) {
-        const immutable = freeze(structuredClone(payloadOf(execution)))
+        // Rows are detached by publishChange or parsed from the legacy file.
+        const immutable = freeze(payloadOf(execution))
         const text = json({ schemaVersion: 'workstation_control.rh_participant_payload.v1', missionId: this.missionId, executionId: id, payload: immutable })
         payload = { payload: immutable, sha256: digest(text) }
         await this.writeContent(id, 'payload', payload.sha256, text)
       }
       const selected = payload!
       Object.assign(execution, composeExecution(controlOf(execution), selected.payload))
-      const controlText = json({ schemaVersion: 'workstation_control.rh_participant_control.v1', missionId: this.missionId, executionId: id,
-        immutablePayloadSha256: selected.sha256, control: controlOf(execution) })
+      const controlText = serializeControl(this.missionId, id, selected.sha256, execution)
       const priorControl = this.controls.get(id)
       const control = priorControl?.text === controlText ? priorControl : { sha256: digest(controlText), text: controlText }
       if (control !== priorControl) await this.writeContent(id, 'control', control.sha256, control.text)
       payloads.set(id, selected)
       controls.set(id, control)
+    }
+    if (retained) value.executions = { ...retained.executions, ...value.executions }
+    for (const [id, control] of controls) {
       Object.defineProperty(references, id, { value: { controlSha256: control.sha256 }, enumerable: true })
     }
     const index: DiskIndex = { ...value, schemaVersion: 'workstation_control.rh_participant_host_index.v2', executions: references }

@@ -553,6 +553,8 @@ export class RhObservationStore {
     this.dirty = false
     let committed = false
     let publicationAttempted = false
+    let oldMetadata: string[]
+    let retired: RhObservationStoreSegment[]
     try {
       await this.initialize()
       await this.requireDiskReserve(reserved)
@@ -598,7 +600,7 @@ export class RhObservationStore {
         if (rowBytes >= this.limits.segmentBytes) await publishRows()
       }
       await publishRows()
-      const oldMetadata = await this.compactSegments(segments)
+      oldMetadata = await this.compactSegments(segments)
       const workers = this.projectWorkers(batch)
       const next: RhObservationStoreManifest = {
         ...this.manifest, segments, clean_shutdown: false, updated_at: new Date().toISOString(),
@@ -609,17 +611,13 @@ export class RhObservationStore {
             .map((gap) => ({ ...gap, to_sequence: gap.to_sequence === null ? null : Math.min(gap.to_sequence, through) }))],
         workers,
       }
-      const retired = this.trimManifest(next, Math.max(0, this.limits.retainedBytes - this.manifestOverhead(next) - 2 * ALLOCATION_BYTES))
+      retired = this.trimManifest(next, Math.max(0, this.limits.retainedBytes - this.manifestOverhead(next) - 2 * ALLOCATION_BYTES))
       publicationAttempted = true
       await this.publishManifest(next, () => {
         this.manifest = next
         committed = true
         this.uncommittedFiles.clear()
       })
-      for (const file of oldMetadata) await unlinkPrivateFile(this.directory, file)
-      for (const segment of retired) await this.removeSegment(this.directory, segment)
-      await this.rotateOlderIncarnations()
-      this.notify(this.coverage.length ? 'degraded' : 'healthy', null)
     } catch (error) {
       if (!committed && this.initialized) {
         // rename may have committed the manifest before a directory-sync failure.
@@ -647,7 +645,16 @@ export class RhObservationStore {
         this.uncommittedFiles.clear()
       }
       throw error
-    } finally { this.queueBytes -= reserved }
+    } finally {
+      // Publication or failure recovery has finished with the payloads.
+      // Retirement reads its own files and can run while new observations arrive.
+      batch.length = 0
+      this.queueBytes -= reserved
+    }
+    for (const file of oldMetadata) await unlinkPrivateFile(this.directory, file)
+    for (const segment of retired) await this.removeSegment(this.directory, segment)
+    await this.rotateOlderIncarnations()
+    this.notify(this.coverage.length ? 'degraded' : 'healthy', null)
   }
 
   private projectWorkers(batch: QueuedObservation[]): RhObservationStoredWorker[] {

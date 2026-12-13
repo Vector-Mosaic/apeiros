@@ -1013,9 +1013,8 @@ export class ParticipantMissionHost {
 
   attachedAccountBoundary(): ParticipantNativeExecution | null {
     if (!this.initialized || this.stopping || this.closing || this.boundaries.size === 0) return null
-    const executions = this.state.snapshot().executions
     for (const [id, boundary] of this.boundaries) {
-      const execution = executions[id]
+      const execution = this.lookupExecution(id)
       if (!this.starts.has(id) && execution?.nativeThreadId
           && (['materialized', 'running', 'suspended'].includes(execution.phase) || this.heldForQuota(execution))) return boundary
     }
@@ -1148,10 +1147,11 @@ export class ParticipantMissionHost {
     }
     const retained = bound(this.lookupExecution(executionId)).formalGrant
     if (retained !== null) return retained
-    return this.state.update(state => {
-      const execution = bound(state.executions[executionId])
+    return this.state.updateExecution(executionId, current => {
+      const execution = bound(current)
       if (execution.formalGrant === null) {
-        state.executions[executionId] = { ...execution, formalGrant: grant, updatedAt: new Date().toISOString() }
+        execution.formalGrant = grant
+        execution.updatedAt = new Date().toISOString()
         return grant
       }
       return execution.formalGrant
@@ -1340,11 +1340,9 @@ export class ParticipantMissionHost {
 
   private async updateExecution(id: string, update: Partial<ParticipantExecutionRecord>,
     applies?: (current: ParticipantExecutionRecord) => boolean): Promise<void> {
-    await this.state.update(state => {
-      const existing = state.executions[id]
-      if (!existing) throw new Error('Unknown execution identity')
+    await this.state.updateExecution(id, existing => {
       if (applies && !applies(existing)) return
-      state.executions[id] = { ...existing, ...update, updatedAt: new Date().toISOString() }
+      Object.assign(existing, update, { updatedAt: new Date().toISOString() })
     })
   }
 
@@ -3231,8 +3229,7 @@ export class ParticipantMissionHost {
     if (retained.helpers.length > 0) await this.state.recordClosedNativeHelpers({ executionId,
       rootNativeThreadId: completed.nativeThreadId, rootCustodyId: completed.custodyId,
       closed: retained.helpers.map(helper => ({ ...helper, closedAt: completed.closedAt })) })
-    await this.state.update(state => {
-      const current = state.executions[executionId]
+    await this.state.updateExecution(executionId, current => {
       if (!current || current.nativeThreadId !== completed.nativeThreadId || current.nativeCustodyId !== completed.custodyId) {
         throw new Error('Native close binding changed before publication')
       }
@@ -4582,7 +4579,11 @@ export class ParticipantMissionHost {
                 && (this.closeoutAssignmentId === null || launch.document.target_id === this.closeoutAssignmentId)) this.queue(`launch:${launch.record_id}`, () => this.launch(launch))
           }
         }
-        for (const execution of this.executions()) {
+        // Retired executions remain in custody. Polling only needs their
+        // phase, so avoid copying every historical native state on each pass.
+        for (const [id, phase] of this.state.executionPhases()) {
+          if (phase === 'retired') continue
+          const execution = this.lookupExecution(id)!
           if (execution.phase === 'failed' && execution.unstartedTurnFailure) {
             // The stopped owner closed this custody before its first turn. Only
             // the ordinary Host can report that fact to Core after restart.
@@ -4591,7 +4592,7 @@ export class ParticipantMissionHost {
             }
             continue
           }
-          if (!['retired', 'failed'].includes(execution.phase)
+          if (execution.phase !== 'failed'
               && (this.closeoutAssignmentId === null || execution.assignmentId === this.closeoutAssignmentId)) this.queue(`execution:${execution.executionId}`, () => this.reconcileExecution(execution, parkedThisPass))
         }
         await this.waitForNextPoll()

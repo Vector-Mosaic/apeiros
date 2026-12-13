@@ -183,8 +183,7 @@ export class ParticipantNativeOutputCustody {
 
   private async changeHead(executionId: string, key: string, expected: ParticipantCodeModeCollection,
     changes: Partial<ParticipantCodeModeCollection>, memberThreadId?: string): Promise<void> {
-    await this.state.update(state => {
-      const execution = state.executions[executionId]
+    await this.state.updateExecution(executionId, execution => {
       const owner = memberThreadId === undefined ? execution : execution?.nativeHelpers?.[memberThreadId]
       const current = owner?.nativeCodeModeCollections[key]
       if (!execution || !owner || !current || collectionKey(current) !== key || current.ordinal !== expected.ordinal
@@ -219,8 +218,7 @@ export class ParticipantNativeOutputCustody {
       && cells.filter(cell => cell.turnId === head.turnId && cell.callId === head.callId && cell.cellId !== null).length === 1
       && !cells.some(cell => cell.turnId === head.turnId && cell.callId === head.callId && cell.cellId === null))
     if (!additions.some(head => !old[collectionKey(head)]) && resolvedNulls.length === 0) return
-    await this.state.update(state => {
-      const current = state.executions[execution.executionId]
+    await this.state.updateExecution(execution.executionId, current => {
       const owner = memberThreadId === undefined ? current : current?.nativeHelpers?.[memberThreadId]
       if (!current || !owner || owner.nativeThreadId !== execution.nativeThreadId || owner.nativeCustodyId !== custodyId) {
         throw new Error('participant_native_output_execution_binding_changed')

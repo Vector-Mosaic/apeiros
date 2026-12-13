@@ -134,6 +134,47 @@ test('slow sink retains in-flight reservation, drops bounded admissions and allo
   assert.ok(manifest.coverage.some((gap) => gap.reason === 'queue_full' && gap.from_sequence === 2 && gap.to_sequence === 2))
 })
 
+for (const failCleanup of [false, true]) {
+  test(`a committed batch frees admission space before segment retirement ${failCleanup ? 'fails' : 'succeeds'}`, async (t) => {
+    const directory = await runtime(t)
+    const writer = store(directory, 'retiring', { queueBytes: 10_000, maxSegments: 1 })
+    t.after(() => writer.close())
+    assert.equal(writer.admit(observation('retiring', 1)), true)
+    await writer.flush()
+    assert.equal(writer.admit(observation('retiring', 2), [content('x'.repeat(1000))]), true)
+    const reserved = writer.health().queued_bytes
+    assert.ok(2 * reserved > writer.limits.queueBytes)
+
+    const unlink = fs.promises.unlink.bind(fs.promises)
+    let atRetirement = writer.health()
+    let admitted = false
+    const mock = t.mock.method(fs.promises, 'unlink', async (file: fs.PathLike) => {
+      if (path.basename(String(file)) === 'segment.1.1.jsonl') {
+        atRetirement = writer.health()
+        admitted = writer.admit(observation('retiring', 3), [content('y'.repeat(1000), 1000)])
+        if (failCleanup) throw new Error('fixture retirement failure')
+      }
+      return unlink(file)
+    })
+    await writer.flush()
+    mock.mock.restore()
+    assert.equal(atRetirement.committed_sequence, 2)
+    assert.equal(atRetirement.queued_bytes, 0)
+    assert.equal(admitted, true)
+    assert.equal(writer.health().error_code, failCleanup ? 'write_failed' : null)
+    assert.equal(writer.health().queued_bytes, reserved)
+    assert.deepEqual((await readRhObservationRows(directory, 'retiring')).observations.map((row) => row.sequence), [2])
+
+    await writer.flush()
+    assert.equal(writer.health().queued_bytes, 0)
+    assert.equal(writer.health().dropped_observations, 0)
+    const { manifest, observations } = await readRhObservationRows(directory, 'retiring')
+    assert.deepEqual(manifest.coverage.map((gap) => gap.kind), ['cursor_expired'])
+    assert.deepEqual(observations.map((row) => row.sequence), [3])
+    assert.equal((await readRhObservationContent(directory, observations[0].content[0])).text, 'y'.repeat(1000))
+  })
+}
+
 test('failed publication preserves old cut and reports exact loss, without admitting orphan content', async (t) => {
   const directory = await runtime(t)
   const writer = store(directory, 'failure')
