@@ -15,7 +15,7 @@ import { CodexAppServerBoundary } from '../../../packages/codex-thread-core/dist
 import { projectNativeObservation } from '../../../packages/codex-thread-core/dist/native-observation.js'
 import { PINNED_MODEL, PINNED_MODEL_PROVIDER, PINNED_REASONING_EFFORT, PINNED_CODEX_CLI_VERSION, PINNED_MODEL_CATALOG_RELATIVE_PATH,
   acquireRuntimeLock, type MissionHostConfig, type MissionModelProjection } from './config.js'
-import { runMissionHostProcess } from './main.js'
+import { probeMissionSandbox, runMissionHostProcess } from './main.js'
 import { BSD_PROJECT_ID, scientificProject } from './scientific-project.js'
 import { MissionBridgeError, PythonMissionBridge, type JsonObject } from './mission-bridge.js'
 import { fixtureBridgePython, initializeParticipantWorkspace, resolvePythonExecutable, shellQuote } from './participant-bridge.fixture.js'
@@ -1296,6 +1296,16 @@ async function retainedCalculation(context: test.TestContext, installed: boolean
   const operation = operations.find(item => item.id === (installed ? 'level90' : 'multiply') && item.backend === 'cpu')
   assert.ok(operation)
   assert.equal(operation.entrypoint, path.join(root, installed ? 'calculate.py' : 'run.cjs'))
+  if (installed) {
+    const lookup = spawnSync('/usr/bin/python3', ['-IB', String(operation.entrypoint), 'usage'], {
+      cwd: String(execution.workspaceRoot), encoding: 'utf8', env: { PATH: '/usr/bin:/bin' },
+    })
+    assert.equal(lookup.status, 0, lookup.stderr)
+    const guides = object(object(object(JSON.parse(lookup.stdout)).managed).guides)
+    const assistance = path.join(root, 'engineering', 'assistance.md')
+    assert.equal(guides.assistance, assistance)
+    assert.match(await fs.promises.readFile(assistance, 'utf8'), /collaboration\.spawn_agent/)
+  }
   const inline = installed ? 'exec /usr/bin/python3 -I -B ' + shellQuote(String(operation.entrypoint)) + ' managed'
     : 'exec ' + shellQuote(process.execPath) + ' ' + shellQuote(String(operation.entrypoint))
   const workspace = String(execution.workspaceRoot)
@@ -1436,9 +1446,15 @@ test('retained BSD thread runs the installed staging level90 package after resta
   { ...processOptions, skip: processOptions.skip || process.env.VM_RH_TEST_INSTALLED_CALCULATION !== '1' },
   context => retainedCalculation(context, true))
 
-test('researcher sends to the current Role1 responsibility and Role1 reads the original held input', {
-  ...processOptions, skip: !process.env.RH_MANAGED_NATIVE_CODEX || 'linux' !== process.platform,
-}, async context => {
+const nativeResearchOptions = { ...processOptions, skip: !process.env.RH_MANAGED_NATIVE_CODEX || 'linux' !== process.platform }
+
+/** A private loopback provider scripts the decisions. The Host, Core, native
+ * actors, commands, material custody and dynamic tool calls are real. */
+async function nativeResearchSession(context: test.TestContext, workspaceCommands = false) {
+  // Write only fixture steps. Node buffers TestContext diagnostics until the
+  // test is over, which loses the failing step if teardown itself stalls.
+  const progress = (step: string, data: JsonObject = {}) =>
+    process.stdout.write(JSON.stringify({ native_research: step, ...data }) + '\n')
   const native = process.env.RH_MANAGED_NATIVE_CODEX!
   const parent = process.env.RH_MANAGED_NATIVE_FIXTURE_ROOT
   assert.ok(parent && path.isAbsolute(parent))
@@ -1447,14 +1463,18 @@ test('researcher sends to the current Role1 responsibility and Role1 reads the o
   for (const key of ['OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_ACCESS_TOKEN']) assert.equal(Boolean(process.env[key]), false)
   const h = await fixture(context, false, undefined, true, parent)
   const config = { ...h.config, codexCliPath: native }
+  // A source test may select a separate installed runtime. The inner
+  // sandbox re-execs that binary, so include just its runtime directory.
+  const readOnlyRoots = [config.repoRoot]
+  if (workspaceCommands && !native.startsWith(config.repoRoot + path.sep)) readOnlyRoots.push(path.dirname(native))
   const target = { kind: 'responsibility', id: config.missionId + '.role1' }
-  const operationId = randomUUID()
-  const body = 'Staging correspondence ' + operationId + '. The coefficient is conditional on the stated hypothesis.'
   type Request = { threadId: string; input: JsonObject[]; response: http.ServerResponse }
   const inbox: Request[] = []
+  const pending = new Set<Request>()
   const finalItem = () => ({ type: 'message', id: randomUUID(), role: 'assistant',
     content: [{ type: 'output_text', text: 'Staging turn finished.' }] })
   const answer = (request: Request, item: JsonObject) => {
+    assert.ok(pending.delete(request), 'native request already answered')
     const id = randomUUID()
     const events = [{ type: 'response.created', response: { id } }, { type: 'response.output_item.done', item },
       { type: 'response.completed', response: { id, usage: { input_tokens: 0, input_tokens_details: null,
@@ -1473,6 +1493,12 @@ test('researcher sends to the current Role1 responsibility and Role1 reads the o
       const threadId = object(wire.client_metadata).thread_id
       assert.ok(typeof threadId === 'string' && Array.isArray(wire.input))
       const request = { threadId, input: wire.input.map(object), response: res }
+      pending.add(request)
+      res.once('close', () => {
+        pending.delete(request)
+        const position = inbox.indexOf(request)
+        if (position >= 0) inbox.splice(position, 1)
+      })
       if (closing) answer(request, finalItem())
       else inbox.push(request)
     })().catch(error => { failure = error; res.destroy() })
@@ -1481,14 +1507,16 @@ test('researcher sends to the current Role1 responsibility and Role1 reads the o
     socket.on('error', () => socket.destroy())
     socket.end('HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
   })
-  const check = (condition: () => boolean | Promise<boolean>, label: string) => waitFor(condition, label, () => failure)
+  const check = (condition: () => boolean | Promise<boolean>, label: string) =>
+    waitFor(condition, label, () => failure ?? context.signal.reason)
   const take = async (select: (request: Request) => boolean, label: string) => {
     await check(() => inbox.some(select), label)
     return inbox.splice(inbox.findIndex(select), 1)[0]!
   }
-  const call = (request: Request, name: string, args: JsonObject) => {
+  const call = (request: Request, name: string, args: JsonObject, namespace?: string) => {
     const callId = randomUUID()
-    answer(request, { type: 'function_call', call_id: callId, name, arguments: JSON.stringify(args) })
+    progress(name, { operation: args.operation })
+    answer(request, { type: 'function_call', call_id: callId, name, namespace, arguments: JSON.stringify(args) })
     return callId
   }
   const responses = new Map<string, { success: boolean; body: JsonObject }>()
@@ -1521,6 +1549,43 @@ test('researcher sends to the current Role1 responsibility and Role1 reads the o
   const stop = new AbortController()
   let runtime: ParticipantRuntime | undefined, running: Promise<unknown> | undefined
   const lock = await acquireRuntimeLock(config.lockPath, config.releaseSha)
+  const close = async () => {
+    progress('shutdown', { unanswered: pending.size })
+    closing = true
+    // Close admission synchronously, then let the original Host run finish
+    // its own pause. No second pause request or durable operator hold.
+    runtime?.beginShutdown()
+    stop.abort()
+    for (const request of pending) if (!request.response.destroyed) answer(request, finalItem())
+    const pendingReport = setTimeout(async () => {
+      const state = await runtime?.host.readStatus()
+      const rows = (state?.executions ?? []) as JsonObject[]
+      progress('shutdown_pending', { owners: rows.map(row => {
+        const last = (row.lastNativeState ?? {}) as JsonObject
+        const member = (last.participant ?? last) as unknown as ManagedParticipantState
+        return { role: row.role, phase: row.phase, state: last.state,
+          calculations: (last.calculations as JsonObject | undefined)?.status,
+          outputs: (last.nativeOutputs as JsonObject | undefined)?.status,
+          inferences: member.control?.familyActiveInference,
+          tools: member.control?.familyAdmittedTools,
+          commands: [member, ...(member.internalHelpers ?? [])].flatMap(actor =>
+            actor.commands?.map(cmd => [cmd.status, cmd.exitCode, cmd.descendantStatus]) ?? []) }
+      }) })
+    }, 5000)
+    try {
+      await running
+      progress('host_stopped')
+      if (runtime) await runtime.close(); else await bridge.close()
+      if (failure) throw failure
+    } finally {
+      clearTimeout(pendingReport)
+      if (priorHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = priorHome
+      server.closeAllConnections()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+      await lock.release()
+      progress('closed')
+    }
+  }
   try {
     await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
     const address = server.address(); assert.ok(address && typeof address !== 'string')
@@ -1528,13 +1593,19 @@ test('researcher sends to the current Role1 responsibility and Role1 reads the o
       'model_provider = "openai"', 'cli_auth_credentials_store = "file"', 'project_root_markers = []',
       `openai_base_url = "http://127.0.0.1:${address.port}/v1"`, ''].join('\n'), { flag: 'wx', mode: 0o600 })
     process.env.CODEX_HOME = config.codexHome
+    // As at real Host startup, prove the selected executable can enter its
+    // sandbox under this unit before opening managed command custody.
+    if (workspaceCommands) {
+      await probeMissionSandbox(config)
+      progress('sandbox_ready')
+    }
     runtime = await createParticipantRuntime(config, bridge, { create(workspace, cb, exclusions) {
       return new CodexAppServerBoundary(native, workspace, {
         restartOnUnexpectedExit: false, managedDynamicToolExclusions: exclusions,
         goalPolicy: { permissionProfileId: config.permissionProfileId, expectedCliVersion: config.expectedCliVersion,
           expectedModelProvider: 'openai', expectedModel: config.expectedModel, reasoningEffort: config.reasoningEffort,
           modelCatalogPath: config.modelCatalogPath, appServerCwd: config.runtimeDir, protectedRoot: config.codexHome,
-          readOnlyRoots: [config.repoRoot], networkAccess: false }, trustedMcpServerIds: [], trustedAppIds: [],
+          readOnlyRoots, networkAccess: false }, trustedMcpServerIds: [], trustedAppIds: [],
         ...cb, dynamicToolHandler: async (nativeCall, binding) => {
           const output = await cb.onDynamicToolCall(nativeCall, binding)
           responses.set(nativeCall.callId, { success: output.success, body: object(JSON.parse(output.contentItems[0]!.text)) })
@@ -1548,6 +1619,19 @@ test('researcher sends to the current Role1 responsibility and Role1 reads the o
     assert.equal(typeof holderId, 'string')
     const holder = await org('participant', String(holderId))
     assert.equal(holder.native_thread_id, first.threadId)
+    return { runtime, first, holder, holderId, target, org, call, result, take, inbox, answer, finalItem, close, progress }
+  } catch (error) {
+    await close()
+    throw error
+  }
+}
+
+test('researcher sends to the current Role1 responsibility and Role1 reads the original held input', nativeResearchOptions, async context => {
+  const { runtime, first, holder, holderId, target, org, call, result, take, inbox, answer, finalItem, close } =
+    await nativeResearchSession(context)
+  try {
+    const operationId = randomUUID()
+    const body = 'Staging correspondence ' + operationId + '. The coefficient is conditional on the stated hypothesis.'
     const workerId = 'p.mail-sender'
     const assigned = call(first, 'rh_mission_organization', { operation: 'assign_work', input: {
       assignment_id: 'assignment.mail', responsibility_id: target.id, parent_assignment_id: null, role: 'researcher',
@@ -1602,21 +1686,168 @@ test('researcher sends to the current Role1 responsibility and Role1 reads the o
       holder_execution: holder.execution_id, holder_thread: first.threadId, message_id: message.message_id, body,
       native_held_input_id: outcome.nativeInputId, delivery_id: delivery.delivery_id, native_input_and_mailbox_read: true }))
   } finally {
-    closing = true
-    const pause = runtime?.control.execute({ operation_id: randomUUID(), operation: 'pause', binding: h.binding,
-      input: { reason: 'operator', detail: 'The staging correspondence fixture is stopping its two native participants.' } })
-    for (const request of inbox.splice(0)) if (!request.response.destroyed) answer(request, finalItem())
-    try {
-      await pause
-      stop.abort()
-      await running
-      if (runtime) await runtime.close(); else await bridge.close()
-    } finally {
-      if (priorHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = priorHome
-      server.closeAllConnections()
-      await new Promise<void>(resolve => server.close(() => resolve()))
-      await lock.release()
+    await close()
+  }
+})
+
+test('researcher obtains computational engineering help and another researcher reuses the checked return',
+  nativeResearchOptions, async context => {
+  const installed = path.join(SOURCE_ROOT, 'native/research-calculation')
+  const kit = fs.existsSync(path.join(installed, 'manifest.json')) ? installed
+    : path.join(SOURCE_ROOT, 'systems/mathematical_research/packages/research_calculations')
+  const guide = await fs.promises.readFile(path.join(kit, 'engineering/assistance.md'), 'utf8')
+  const blocks = (language: string) => Array.from(guide.matchAll(/^```(sh|json)\n([\s\S]*?)^```$/gm))
+    .filter(match => match[1] === language).map(match => match[2]!)
+  const [prepare, implement, verify] = blocks('sh')
+  const [spawn, pack, unpack] = blocks('json').map(text => object(JSON.parse(text)))
+  assert.ok(prepare && implement && verify && spawn && pack && unpack)
+  const { first, target, org, call, result, take, answer, finalItem, close, progress } = await nativeResearchSession(context, true)
+  const next = (request: typeof first, label: string) => take(row => row.threadId === request.threadId, label)
+  const wireOutput = (request: typeof first, id: string) => {
+    const reply = request.input.find(item => item.call_id === id
+      && (item.type === 'custom_tool_call_output' || item.type === 'function_call_output'))
+    assert.ok(reply, 'missing original tool response on native input')
+    return Array.isArray(reply.output) ? reply.output.filter(part => part.type === 'input_text')
+      .map(part => String(part.text)).join('\n') : String(reply.output)
+  }
+  const tool = async (request: typeof first, name: string, args: JsonObject) => {
+    const id = call(request, name, args)
+    const body = await result(id)
+    const after = await next(request, name)
+    assert.deepEqual(JSON.parse(wireOutput(after, id)), body)
+    return { after, body }
+  }
+  const shell = async (request: typeof first, cmd: string) => {
+    const id = randomUUID()
+    progress('workspace_command')
+    answer(request, { type: 'custom_tool_call', call_id: id, name: 'exec', namespace: 'functions',
+      input: '// @exec: {"yield_time_ms":30000}\n'
+        + 'let run = await tools.exec_command(' + JSON.stringify({ cmd, login: false, shell: '/bin/sh', yield_time_ms: 10000 })
+        + '); let output = run.output; while (run.session_id) {'
+        + 'run = await tools.write_stdin({session_id:run.session_id,chars:""}); output += run.output }'
+        + 'text(JSON.stringify({status:run.exit_code,stdout:output}))' })
+    const after = await next(request, 'workspace command')
+    const line = wireOutput(after, id).split('\n').find(item => item.startsWith('{"status":'))
+    assert.ok(line, 'the workspace command did not return a terminal result')
+    const receipt = object(JSON.parse(line))
+    const error = receipt.status === 0 ? undefined : String(receipt.stdout).slice(0, 1024)
+    progress('workspace_return', { status: receipt.status, error })
+    assert.equal(receipt.status, 0, error)
+    return { after, stdout: String(receipt.stdout) }
+  }
+  const assign = async (request: typeof first, name: string, instructions: string) => {
+    const id = 'p.' + name
+    await result(call(request, 'rh_mission_organization', { operation: 'assign_work', input: {
+      assignment_id: 'assignment.' + name, responsibility_id: target.id, parent_assignment_id: null,
+      role: 'researcher', instructions, participant_id: id, launch_id: 'launch.' + name, routine_succession: true,
+    } }))
+    const worker = await take(row => row.threadId !== first.threadId, 'independently assigned ' + name)
+    assert.equal((await org('participant', id)).native_thread_id, worker.threadId)
+    return worker
+  }
+  try {
+    const researcher = await assign(first, 'sieve', 'Size a point search by counting x passing the specified local square tests.')
+    const peer = await assign(await next(first, 'second assignment'), 'reuse', 'Check the local sieve on a second interval.')
+    const initial = await shell(researcher, prepare)
+    assert.ok(initial.stdout.includes('four of the first five survive'))
+    const reference = /^([a-f0-9]{64})  reference\.py$/m.exec(initial.stdout)?.[1]
+    assert.ok(reference)
+    call(initial.after, 'spawn_agent', spawn, 'collaboration')
+    const roots = new Set([first.threadId, researcher.threadId, peer.threadId])
+    const child = await take(row => !roots.has(row.threadId), 'direct computational helper')
+    progress('helper_started')
+    const assignment = child.input.find(item => item.type === 'agent_message' && item.author === '/root'
+      && item.recipient === '/root/' + spawn.task_name)
+    assert.ok(JSON.stringify(assignment)?.includes(String(spawn.message)), 'the exact assignment did not reach its helper')
+    call(await next(researcher, 'parent after delegation'), 'wait_agent', { timeout_ms: 60000 }, 'collaboration')
+    const built = await shell(child, implement)
+    const report = object(JSON.parse(built.stdout))
+    assert.equal(report.limit, 10_000_000_019)
+    assert.equal(report.period, 107_113)
+    assert.equal(report.per_period, 23 * 25 * 21)
+    assert.equal(object(report.sha256)['reference.py'], reference)
+    assert.ok(Number(object(report.seconds).combined) > 0 && Number(report.peak_KiB) > 0)
+    const packed = await tool(built.after, 'rh_mission_message', pack)
+    assert.equal(packed.body.status, 'packed')
+    const handle = String(packed.body.capture_handle)
+    assert.match(handle, /^capture:raw-capture:[a-f0-9]{48}$/)
+    const files = (packed.body.files as unknown[]).map(object)
+    assert.deepEqual(files.map(item => item.path), pack.paths)
+    const sources = files.map((file, ordinal) => {
+      const name = path.basename(String(file.path))
+      assert.equal(file.artifact_handle, handle.replace('capture:', 'capture-artifact:') + '#' + ordinal)
+      assert.equal(file.sha256, name === 'qualification.json' ? calculationHash(built.stdout).slice(7)
+        : object(report.sha256)[name])
+      return { captured_material_id: handle, artifact_ordinal: ordinal,
+        exact_scope: 'Checked local sieve replay input ' + name, coverage: 'complete_artifact' }
+    })
+    const contribution = 'For x^3 - x, the masks and CRT count ' + report.count + ' hits below ' + report.limit
+      + '. Each valid residue occurs once per period plus once in the tail if present. The direct square test agrees. '
+      + handle + ' contains the Python source and costs. Replay python3 -B methods.py in sieve/. Local conditions only.'
+    answer(packed.after, { ...finalItem(), content: [{ type: 'output_text', text: contribution }] })
+    const returned = await next(researcher, 'helper return to its own researcher')
+    progress('helper_finished')
+    assert.ok(JSON.stringify(returned.input).includes(handle), 'missing Capture handle in the native helper return')
+    const restore = async (request: typeof first, capture: string) => {
+      const reply = await tool(request, 'rh_mission_message', { ...unpack, capture_handle: capture })
+      assert.equal(reply.body.status, 'unpacked')
+      assert.deepEqual(reply.body.files, files)
+      return reply.after
     }
+    const replay = await shell(await restore(returned, handle), verify)
+    const [prior, observed] = replay.stdout.trimEnd().split('\n').slice(-2)
+    assert.deepEqual(JSON.parse(prior!), report)
+    const checked = object(JSON.parse(observed!))
+    for (const field of ['limit', 'count', 'period', 'per_period', 'tail_length', 'tail_hits', 'sha256']) {
+      assert.deepEqual(checked[field], report[field], field)
+    }
+    const evidenceId = 'evidence:local-square-sieve'
+    const saved = await tool(replay.after, 'rh_mission', { operation: 'interpret_material', input: {
+      evidence_id: evidenceId, capture_scopes: [...sources, { adopted_root_material: { channel: 'shell', content: replay.stdout },
+        exact_scope: 'Replayed the restored reference, methods and qualification report.', coverage: 'complete_artifact' }],
+      interpretation: 'calculation-memory. Replayed the implementation from helper ' + child.threadId + '. ' + contribution,
+      scope: 'Integer x in [0,10000000019) with square x^3-x, including zero, modulo 43, 47 and 53.',
+      strength: 'exact_finite_identity', limitations: ['These conditions alone do not establish a rational point.'],
+      significance: 'The next search can use this cardinality without storing a byte for every candidate.',
+    } })
+    assert.equal(saved.body.status, 'completed')
+    const record = (object(saved.body.result).records as unknown[]).map(object).find(row => row.record_id === evidenceId)
+    assert.ok(record && Number.isSafeInteger(record.revision) && Number(record.revision) > 0)
+    const references = [{ id: evidenceId, revision: record.revision }]
+    const sent = await tool(saved.after, 'rh_mission_message', { operation: 'send', operation_id: randomUUID(),
+      target: { kind: 'participant', id: 'p.reuse' }, body: contribution, references, attention: 'next_input' })
+    const message = object(sent.body.communication)
+    assert.equal(object(sent.body.delivery_receipt).state, 'accepted')
+    // The peer's first request predates delivery. An active turn can be
+    // steered or superseded. Read only from the request carrying the mail.
+    if (!peer.response.destroyed) answer(peer, finalItem())
+    const delivered = await next(peer, 'shared calculation in the peer’s own input')
+    const presentation = object((message.deliveries as unknown[])[0]).presentation
+    const original = delivered.input.filter(item => item.type === 'message' && item.role === 'user' && Array.isArray(item.content))
+      .flatMap(item => (item.content as JsonObject[]).filter(part => part.type === 'input_text' && part.text === presentation))
+    assert.equal(original.length, 1)
+    const mail = object(JSON.parse(String(original[0]!.text)))
+    assert.equal(mail.message_id, message.message_id)
+    assert.deepEqual(mail.references, references)
+    const received = await tool(delivered, 'rh_mission_message', { operation: 'read', message_id: mail.message_id })
+    const shared = object(received.body.communication)
+    assert.deepEqual(shared.references, references)
+    const sharedHandle = /capture:raw-capture:[a-f0-9]{48}/.exec(String(shared.body))?.[0]
+    assert.equal(sharedHandle, handle)
+    const second = await shell(await restore(received.after, sharedHandle!), 'cd replay/sieve && python3 -B methods.py 107114')
+    const changed = object(JSON.parse(second.stdout))
+    assert.equal(changed.limit, 107114)
+    assert.equal(changed.count, Number(report.per_period) + 1)
+    assert.deepEqual(changed.sha256, report.sha256)
+    context.diagnostic(JSON.stringify({ count: report.count, bound: report.limit, seconds: report.seconds,
+      peak_KiB: report.peak_KiB, helper_return_replayed: true, evidence: references, second_count: changed.count,
+      delivery: sent.body.delivery_receipt, scripted_decisions: true }))
+  } catch (error) {
+    progress('exercise_failed', { reason: error instanceof Error ? error.name : 'unknown',
+      site: /participant-process\.test\.js:\d+:\d+/.exec(error instanceof Error ? error.stack ?? '' : '')?.[0] })
+    throw error
+  } finally {
+    await close()
   }
 })
 

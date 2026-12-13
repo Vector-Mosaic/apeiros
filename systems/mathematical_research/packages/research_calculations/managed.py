@@ -10,6 +10,7 @@ import re
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -128,6 +129,46 @@ def jet_methods(manifest):
     return methods
 
 
+def projected_available(manifest):
+    required = {CHART_LIBRARY, "bin/project-cpu", "lib/libproject_oracle.so", "centers/projected.py",
+                "centers/project_inputs.py", "centers/project_histogram.py"}
+    return bool(manifest) and required.issubset(item["path"] for item in manifest["files"])
+
+
+def plan_counts(path, declared):
+    """Check coverage after the numerical owner has validated the exact plan.
+
+    An accepted plan has only integer values below characters and terms,
+    with one j per character and one pattern per term. Avoid materializing
+    millions of Python dictionaries a second time just to count them.
+    Escaped field names require JSON decoding.
+    """
+    raw = path.read_bytes()
+    require("sha256:" + hashlib.sha256(raw).hexdigest() == declared, "center input changed")
+    if b"\\" not in raw:
+        return raw.count(b'"j"'), raw.count(b'"pattern"')
+    obj = json.loads(raw)
+    return len(obj["characters"]), len(obj["terms"])
+
+
+def check_projection(request, response, occurrences, record):
+    projection, outer = record["projection"], record["outer"]
+    with request.open("rb") as f:
+        header = f.read(24)
+    require(len(header) == 24, "incomplete projection header")
+    magic, operation, count, groups, heads = struct.unpack("<8s4I", header)
+    require(magic == b"RHMATH01" and operation == 5 and count == occurrences
+            and 0 < heads <= groups <= count
+            and request.stat().st_size == 24 + 64512*212*24 + 16*(heads+groups) + 32*count
+            and projection["schema"] == "level90-projected.v1"
+            and projection["operation"] == operation and projection["group_size"] == 256
+            and projection["plan_sha256"] == record["plan_sha256"]
+            and projection["blocks"] == (count+255)//256
+            and response.stat().st_size == projection["response_bytes"] == projection["blocks"]*256
+            and outer["denominator_bits"] == 879 and outer["error_denominator_bits"] == 192
+            and int(outer["error_numerator"]) >= 0, "projected coverage or enclosure differs")
+
+
 def parallel_batch(parameters, manifest):
     require(set(parameters) <= {"operation", "calculationPackage", "batch", "jetMethod", "parallelCenters"}
             and parameters["operation"] == "level90" and isinstance(parameters.get("batch"), str)
@@ -174,9 +215,10 @@ def shapes(spec, work, run, manifest=None):
             args.extend(["--plan", declared_file(work, "center", parameters["plan"], inputs[0])])
         if "contraction" in parameters:
             choice = parameters["contraction"]
-            require("plan" in parameters and choice in ("sparse-fused", "folded-fused", "tensor-fused")
+            require("plan" in parameters and choice in ("sparse-fused", "folded-fused", "tensor-fused", "projected")
                     and not compare and not parameters.get("emitFolded") and "reuse" not in parameters
-                    and (choice != "tensor-fused" or method == "chart-fixed"),
+                    and (choice not in ("tensor-fused", "projected") or method == "chart-fixed")
+                    and (choice != "projected" or projected_available(manifest)),
                     "select one compatible contraction for a full plan without comparison, export or reuse")
             args.extend(["--method", choice])
         if "patterns" in parameters:
@@ -290,11 +332,12 @@ def archive(spec, output, run):
     sync(output.parent)
 
 
-def restore(spec, run):
+def checkpoint_source(spec):
+    """Validate the original basis and location. The consuming reader checks the payload hash."""
     prior, delivered = spec["resumeFrom"], spec["resumeMaterials"]
     if prior is None:
         require(delivered is None, "missing predecessor")
-        return 0
+        return None
     require(prior["runToken"] != spec["runToken"] and prior["sourceIdentity"] == spec["sourceIdentity"],
             "unexpected predecessor")
     previous = prior["progress"]
@@ -308,6 +351,14 @@ def restore(spec, run):
         path = entry["path"]
     source = private(Path(path), leaf=True)
     require(source.stat().st_size == original["size"], "checkpoint size differs")
+    return source, original, previous
+
+
+def restore(spec, run):
+    checkpoint = checkpoint_source(spec)
+    if checkpoint is None:
+        return 0
+    source, original, previous = checkpoint
     operation = spec["parameters"]["operation"]
     required = ("binding.json", "partial") if operation == "level90" else ("run.json", "blocks")
     pattern = checkpoint_members(spec)
@@ -424,10 +475,12 @@ def checked_report(files, expected):
     return report
 
 
-def receipt(spec, destination, row, files, code, *, expected=None):
+def receipt(spec, destination, row, files, code, *, expected=None, scope=None):
     params = spec["parameters"]
-    scope = (FIRST_DERIVATIVE if params["operation"] == "eight" else
-             FINITE_CENTER if "plan" in params or "batch" in params else CONTROL_CENTER)
+    if scope is None:
+        require(params["operation"] in ("eight", "level90"), "missing mathematical scope")
+        scope = (FIRST_DERIVATIVE if params["operation"] == "eight" else
+                 FINITE_CENTER if "plan" in params or "batch" in params else CONTROL_CENTER)
     data = {k: spec[k] for k in ("calculationId", "runToken", "sourceIdentity", "parameters", "inputs")}
     data.update(schemaVersion=STATE, revision=1, disposition="saved" if code == 75 else "completed",
                 exitCode=code, files=[file_row(path) for path in files],
@@ -448,7 +501,7 @@ def receipt(spec, destination, row, files, code, *, expected=None):
     return code
 
 
-def run(get_installation):
+def begin():
     os.umask(0o077)
     spec = json.loads(os.environ["RH_CALCULATION_STATE"])
     require(all(type(spec[k]) is str and spec[k] for k in ("calculationId", "runToken", "sourceIdentity")),
@@ -460,6 +513,11 @@ def run(get_installation):
     monitor = Monitor(spec, progress)
     signal.signal(signal.SIGINT, monitor.stop)
     signal.signal(signal.SIGTERM, monitor.stop)
+    return spec, destination, monitor
+
+
+def run(get_installation):
+    spec, destination, monitor = begin()
     issue = "dependency_mismatch"
     work = None
     try:
@@ -545,11 +603,10 @@ def run(get_installation):
                     and ("reuse" in record) == ("reuse" in p)
                     and ("folded_export" in record) == p.get("emitFolded", False), "center payload differs")
             if "plan" in p:
-                original = json.loads((work / "center.txt").read_bytes())
+                patterns, records = plan_counts(work / "center.txt", spec["inputs"][0]["identity"])
                 require(record["labels"] == "plan" and report["input_kind"] == "level-90-research-center"
                         and report["outer_kind"] == "research-plan"
-                        and record["patterns"] == len(original["characters"])
-                        and record["records"] == len(original["terms"])
+                        and record["patterns"] == patterns and record["records"] == records
                         and "sha256:" + record["plan_sha256"] == spec["inputs"][0]["identity"],
                         "declared center differs from computed center")
                 if "contraction" in p:
@@ -558,6 +615,8 @@ def run(get_installation):
                             and record["nonzeros"] == 19680 * record["patterns"]
                             and record["outer"]["error_scope"]["charged_jet_occurrences"] == 19680 * record["records"],
                             "installed contraction coverage differs")
+                    if p["contraction"] == "projected":
+                        check_projection(files[2], files[3], records, record)
             else:
                 require(record["patterns"] == p.get("patterns", 8) and record["records"] == p.get("patterns", 512)
                         and record["labels"] == ("distinct" if "patterns" in p else "repeated"),

@@ -321,8 +321,10 @@ test('sealed CPU package requires the selected release marker, full inventory, r
     const temporary = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'calculation-product-'))
     const revision = 'a'.repeat(40), release = path.join(temporary, revision)
     const native = path.join(release, 'native'), root = path.join(native, 'research-calculation')
+    const sdk = path.join(native, 'research-sdk'), metadata = 'native/research-sdk/sdk.json'
+    await fs.promises.mkdir(sdk, { recursive: true, mode: 0o700 })
     t.after(async () => {
-      for (const directory of [release, native, root]) {
+      for (const directory of [release, native, root, sdk]) {
         if (fs.existsSync(directory)) await fs.promises.chmod(directory, 0o700)
       }
       await fs.promises.rm(temporary, { recursive: true, force: true })
@@ -351,11 +353,12 @@ test('sealed CPU package requires the selected release marker, full inventory, r
     // read buffer. Projecting it must not truncate or relax package checks.
     const unrelated = Array.from({ length: 2400 }, (_, i) =>
       ({ path: 'rest/' + i, type: 'file', mode: 0o444, bytes: 0, sha256: hash('') }))
-    const install = async (changes: JsonObject = {}, marker: JsonObject = {}, includeProgram = true) => {
+    const install = async (changes: JsonObject = {}, marker: JsonObject = {}, includeProgram = true, sdkText?: string) => {
       const entries = [...unrelated,
         await member('.vector-mosaic-rh-mission-release.json', JSON.stringify({ ...record, ...marker })),
         await member('native/research-calculation/manifest.json', JSON.stringify({ ...manifest, ...changes }))]
       if (includeProgram) entries.push(await member(program, 'program', 0o555))
+      if (sdkText !== undefined) entries.push(await member(metadata, sdkText))
       await member('built-artifact.json', JSON.stringify({ schema_version: 'wc.rh_mission_built_installation.v1',
         manifest: { schema_version: 'wc.rh_mission_built_artifact.v1', release_sha: revision, entries } }))
     }
@@ -383,6 +386,21 @@ test('sealed CPU package requires the selected release marker, full inventory, r
       await install(change)
       assert.deepEqual(await deployment.tools(), { state: 'invalid' })
     }
+    // The Host selects a companion only through the immutable product and
+    // matching package. The staging SDK verifier checks the toolchain tree.
+    const descriptor = JSON.stringify({ target: 'fixture' })
+    const paired = { nativeSdk: 'sha256:' + hash(descriptor) }
+    await install(paired)
+    assert.deepEqual(await deployment.tools(), { state: 'invalid' })
+    await install({}, {}, true, descriptor)
+    await fs.promises.chmod(sdk, 0o555)
+    assert.deepEqual(await deployment.tools(), { state: 'invalid' })
+    await install(paired, {}, true, descriptor)
+    assert.equal((await deployment.tools()).state, 'installed')
+    await member(metadata, descriptor.replace('fixture', 'changed'))
+    assert.deepEqual(await deployment.tools(), { state: 'invalid' })
+    await install(paired, {}, true, '{}')
+    assert.deepEqual(await deployment.tools(), { state: 'invalid' })
     await install()
     await deployment.checkPackage({ calculationPackage: pin })
     await fs.promises.chmod(root, 0o755)
@@ -1624,9 +1642,68 @@ test('actual inline calculation binds qualified saved-work resumption and keeps 
   assert.equal(interrupts(), 2, 'demonstration stop and registered stop only; completed work is not restarted')
 })
 
-test('installed staging level90 calculation supports measured interruption, qualified automatic launch and exact saved resumption', {
-  skip: process.env.VM_RH_TEST_INSTALLED_CALCULATION !== '1',
-}, async t => {
+function rangeStudy(entrypoint: string) {
+  const discriminant = -100000003
+  const range = { start: 1, stop: Math.floor(Math.sqrt(-discriminant / 3)) + 1, span: 127 }
+  const parameters = { operation: 'range', range, options: { discriminant, modulus: 5, residue: 1 }, workers: 2 }
+  // Keep a partially computed fresh run observable even on a fast guest.
+  // The delay exercises the interruption path and has no bearing on the answer.
+  const program = `exec /usr/bin/python3 -I -B - <<'PY'
+import json, os, sys, time
+sys.path.insert(0, ${JSON.stringify(path.dirname(entrypoint))})
+from engineering.range import run
+from engineering.range_example import forms
+fresh = json.loads(os.environ["RH_CALCULATION_STATE"])["resumeFrom"] is None
+def compute(lo, hi, options, inputs):
+    if fresh and lo > 1:
+        time.sleep(0.5)
+    rows = forms(lo, hi, {"discriminant": options["discriminant"]}, inputs)
+    return [row for row in rows if row[1] % options["modulus"] == options["residue"]]
+raise SystemExit(run(compute))
+PY`
+  // Independently enumerate by signed middle coefficient, factoring ac
+  // into divisor pairs. All integers in this finite comparison are safe.
+  const gcd = (a: number, b: number): number => b === 0 ? a : gcd(b, a % b)
+  const expected: number[][] = []
+  for (let b = 1 - range.stop; b < range.stop; b++) {
+    if ((b - 1) % 5 !== 0) continue
+    const product = (b * b - discriminant) / 4
+    if (!Number.isInteger(product)) continue
+    for (let a = Math.max(1, Math.abs(b)); a * a <= product; a++) {
+      if (product % a !== 0) continue
+      const c = product / a
+      if (b < 0 && (Math.abs(b) === a || a === c)) continue
+      if (gcd(gcd(a, Math.abs(b)), c) === 1) expected.push([a, b, c])
+    }
+  }
+  expected.sort((x, y) => x[0]! - y[0]! || x[1]! - y[1]!)
+  assert.ok(expected.length > 0 && (range.stop - range.start) % range.span !== 0)
+  const check = async (files: CalculationDisposition['files'], basis: NonNullable<CalculationPlan['resumeFrom']>) => {
+    assert.equal(files.length, 1)
+    const stream = await fs.promises.readFile(files[0]!.path, 'utf8')
+    const prefix = await fs.promises.readFile(basis.files[0]!.path, 'utf8')
+    assert.ok(stream.startsWith(prefix), 'resumption did not preserve the saved records')
+    assert.equal(prefix.split('\n').length - 2, basis.progress.completed)
+    const [header, ...records] = stream.trimEnd().split('\n')
+    assert.deepEqual(JSON.parse(header!), { schema: 'mathematical_research.range.v1',
+      calculationBinding: basis.progress.calculationBinding })
+    const rows = records.map(row => JSON.parse(row)).sort((x, y) => Number(x[0]) - Number(y[0]))
+    let index = 0, found = 0
+    for (let lo = range.start; lo < range.stop; lo += range.span) {
+      const hi = Math.min(lo + range.span, range.stop)
+      const before = found
+      while (found < expected.length && expected[found]![0]! < hi) found++
+      assert.deepEqual(rows[index++], [String(lo), String(hi), expected.slice(before, found)],
+        'incorrect reduced forms or interval boundary in [' + lo + ', ' + hi + ')')
+    }
+    assert.equal(index, rows.length)
+    assert.equal(found, expected.length)
+    return { response: createHash('sha256').update(JSON.stringify(rows)).digest('hex'), intervals: index, forms: found }
+  }
+  return { program, parameters, check }
+}
+
+async function exerciseInstalledCalculation(t: test.TestContext, name: 'level90' | 'range') {
   const selected = process.env.VM_RH_CALCULATION_ROOT
   const release = selected === undefined ? path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../..')
     : path.dirname(path.dirname(selected))
@@ -1635,27 +1712,35 @@ test('installed staging level90 calculation supports measured interruption, qual
   const tools = await deployment.tools()
   assert.equal(tools.state, 'installed', 'the staging Host must verify the installed manifest and every file')
   if (selected === undefined) assert.ok(tools.operations.every(row => row.backend === 'cpu' && row.version === path.basename(release)))
-  const operation = tools.operations.find(op => op.id === 'level90' && op.backend === 'cpu')
+  // The range program uses the package alongside its advertised CPU entrypoint.
+  const operation = tools.operations.find(op => op.backend === 'cpu' && (name === 'range' || op.id === name))
   assert.ok(operation && path.isAbsolute(operation.entrypoint))
-  const program = 'exec /usr/bin/python3 -I -B ' + shellQuote(operation.entrypoint) + ' managed'
+  const study = name === 'range' ? rangeStudy(operation.entrypoint) : null
+  const program = study?.program ?? 'exec /usr/bin/python3 -I -B ' + shellQuote(operation.entrypoint) + ' managed'
   const { f, source, witnesses, launch, witness, interrupts } = await inlineLifecycle(t, program, deployment)
-  const parameters = { calculationPackage: tools.calculationPackage, operation: 'level90', samples: 4096 }
-  const makePlan = (name: string, resumeFrom: CalculationPlan['resumeFrom'] = null) => {
-    const plan: CalculationPlan = { ...f.plan, purpose: 'Check the sampled level-90 center against its exact controls.',
-      calculationId: name, runToken: randomUUID(), source, parameters, inputs: [], resumeFrom,
-      progress: { reference: path.join(f.workspace, name + '.progress.json'), identity: 'workstation_control.rh_calculation_progress.v1' },
-      stateReceiptPath: path.join(f.workspace, name + '.receipt.json'),
+  const center = { operation: 'level90', samples: 4096 }
+  const parameters = { calculationPackage: tools.calculationPackage, ...(study?.parameters ?? center) }
+  const makePlan = (suffix: string, resumeFrom: CalculationPlan['resumeFrom'] = null) => {
+    const calculationId = name + '-' + suffix
+    const plan: CalculationPlan = { ...f.plan,
+      purpose: study ? 'Enumerate primitive reduced forms with b congruent to 1 modulo 5.'
+        : 'Check the sampled level-90 center against its exact controls.',
+      calculationId, runToken: randomUUID(), source, parameters, inputs: [], resumeFrom,
+      progress: { reference: path.join(f.workspace, calculationId + '.progress.json'), identity: 'workstation_control.rh_calculation_progress.v1' },
+      stateReceiptPath: path.join(f.workspace, calculationId + '.receipt.json'),
       qualification: { sourceIdentity: source.identity, evidence: witnesses.map(row => row.reference),
         stoppingMechanism: 'SIGINT to the managed group saves completed blocks.',
-        resumptionMechanism: 'Read the archive in the original saved basis.',
-        repeatedWorkBound: 'Uncommitted blocks and the final center comparison.',
-        compatibility: 'Same package, sample selection and source.' },
+        resumptionMechanism: study ? 'Verify the original interval stream and compute only missing shards.'
+          : 'Read the archive in the original saved basis.',
+        repeatedWorkBound: study ? 'Drain one interval per worker and recheck the saved stream.'
+          : 'Uncommitted blocks and the final center comparison.',
+        compatibility: 'Same package, parameters and source.' },
       resume: { owner: 'current participant', instructions: 'Supply the original checkpoint and exact parameters.', needed: [] } }
     plan.command = calculationInlineCommand(program, plan)
     return plan
   }
   const awaitWork = async (plan: CalculationPlan, run: ReturnType<typeof launch>) => {
-    const limit = Date.now() + 120_000
+    const limit = Date.now() + (study ? 20_000 : 120_000)
     while (!run.exited && Date.now() < limit) {
       try {
         const sample = JSON.parse(await fs.promises.readFile(plan.progress.reference, 'utf8'))
@@ -1663,13 +1748,13 @@ test('installed staging level90 calculation supports measured interruption, qual
         assert.equal(sample.sourceIdentity, plan.source.identity)
         assert.equal(sample.calculationId, plan.calculationId)
         assert.equal(sample.runToken, plan.runToken)
-        if (sample.completed > 0 && sample.completed < sample.total) return
+        if ((!study || sample.unit === 'range_shards') && sample.completed > 0 && sample.completed < sample.total) return
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
       }
       await new Promise(resolve => setTimeout(resolve, 10))
     }
-    assert.fail('No partial level90 progress before interruption. Exit=' + run.exitCode + ' ' + run.errors)
+    assert.fail('No partial ' + name + ' progress before interruption. Exit=' + run.exitCode + ' ' + run.errors)
   }
   const verifyFiles = async (files: CalculationDisposition['files']) => {
     for (const file of files) {
@@ -1677,14 +1762,15 @@ test('installed staging level90 calculation supports measured interruption, qual
       assert.equal('sha256:' + await fileDigest(file.path), file.identity)
     }
   }
-  const checkedResult = async (files: CalculationDisposition['files']) => {
+  const checkedResult = async (files: CalculationDisposition['files'], basis: NonNullable<CalculationPlan['resumeFrom']>) => {
     await verifyFiles(files)
+    if (study) return study.check(files, basis)
     const reportFile = files.find(file => path.basename(file.path) === 'report.json')
     assert.ok(reportFile)
     const report = JSON.parse(await fs.promises.readFile(reportFile.path, 'utf8'))
     assert.equal(report.schema, 'center-comparison.v1')
     assert.equal(report.profile, 'jet')
-    assert.equal(report.generation.rows, parameters.samples)
+    assert.equal(report.generation.rows, center.samples)
     assert.ok(report.generation.resumed_blocks > 0)
     assert.equal(report.cases.length, 1)
     const result = report.cases[0]
@@ -1695,27 +1781,28 @@ test('installed staging level90 calculation supports measured interruption, qual
   }
   // Establish the qualification from an actual controlled stop and resumption,
   // including the native command comparison and the retained operation evidence.
-  const demoPlan = makePlan('level90-demo')
+  const demoPlan = makePlan('demo')
   const demo = launch(demoPlan)
   await awaitWork(demoPlan, demo)
-  witnesses.push(await witness(demo, 'interrupt', 'level90-interrupt'))
+  witnesses.push(await witness(demo, 'interrupt', name + '-interrupt'))
   assert.equal(await demo.done, 75, demo.errors)
-  const stopped = await witness(demo, 'poll', 'level90-saved')
+  const stopped = await witness(demo, 'poll', name + '-saved')
   witnesses.push(stopped)
   assert.equal(stopped.terminal?.receipt.disposition, 'saved')
   await verifyFiles(stopped.terminal!.files)
   const trial = await f.store.trial({ trialResume: { executionId: caller.executionId, receipt: stopped.terminal!.receipt } })
-  const resuming = makePlan('level90-demo-resume', trial.resumeFrom as CalculationPlan['resumeFrom'])
+  assert.deepEqual(trial.resumeFrom, calculationSavedBasis(stopped.terminal!.receipt, caller.executionId))
+  const resuming = makePlan('demo-resume', trial.resumeFrom as CalculationPlan['resumeFrom'])
   const formatted = await f.store.trial({ trialCommand: { program, metadata: { calculationId: resuming.calculationId,
     runToken: resuming.runToken, sourceIdentity: source.identity, inputs: resuming.inputs, parameters: resuming.parameters,
     progress: resuming.progress, stateReceiptPath: resuming.stateReceiptPath, resumeFrom: trial.resumeFrom, resumeMaterials: null } } })
   assert.equal(formatted.source_command, resuming.command)
   const replay = launch({ ...resuming, command: String(formatted.source_command) })
   assert.equal(await replay.done, 0, replay.errors)
-  const verified = await witness(replay, 'poll', 'level90-completed')
+  const verified = await witness(replay, 'poll', name + '-completed')
   witnesses.push(verified)
   assert.equal(verified.terminal?.receipt.disposition, 'completed')
-  const expected = await checkedResult(verified.terminal!.files)
+  const expected = await checkedResult(verified.terminal!.files, resuming.resumeFrom!)
 
   const start = async (plan: CalculationPlan) => {
     const permit = await f.store.requestLaunch(randomUUID(), caller, plan)
@@ -1725,7 +1812,7 @@ test('installed staging level90 calculation supports measured interruption, qual
     assert.equal((await f.store.read(caller.executionId, plan.calculationId))?.admission.state, 'supported')
     return launch(plan)
   }
-  const first = makePlan('level90-registered')
+  const first = makePlan('registered')
   const running = await start(first)
   await awaitWork(first, running)
   const sample = (await f.store.inspect(caller.executionId, first.calculationId)).diagnostics!.progress
@@ -1737,18 +1824,18 @@ test('installed staging level90 calculation supports measured interruption, qual
   assert.equal(saved.disposition, 'saved')
   assert.equal(saved.receipt!.exitCode, 75)
   assert.equal(saved.files.length, 1)
-  assert.equal(path.basename(saved.files[0]!.path), 'checkpoint.tar')
+  assert.equal(path.basename(saved.files[0]!.path), study ? 'ranges.jsonl' : 'checkpoint.tar')
   await verifyFiles(saved.files)
   const basis = calculationSavedBasis(saved.receipt!, caller.executionId)
   const continuation = await f.store.continuation(caller.executionId, first.calculationId)
   assert.deepEqual((continuation.resume as JsonObject).resumeFrom, basis)
-  const changed = makePlan('level90-mismatched', basis)
+  const changed = makePlan('mismatched', basis)
   changed.parameters = { ...parameters, calculationPackage: { ...tools.calculationPackage,
     identity: 'sha256:' + createHash('sha256').update('different package').digest('hex') } }
   changed.command = calculationInlineCommand(program, changed)
   await assert.rejects(f.store.requestLaunch('wrong-package', caller, changed), /calculation_package_changed/)
   assert.equal(await f.store.read(caller.executionId, changed.calculationId), null)
-  const next = makePlan('level90-resumed', basis)
+  const next = makePlan('resumed', basis)
   const final = await start(next)
   assert.equal(await final.done, 0, final.errors)
   const { calculation, diagnostics } = await f.store.inspect(caller.executionId, next.calculationId)
@@ -1762,11 +1849,24 @@ test('installed staging level90 calculation supports measured interruption, qual
   assert.equal(terminal.receipt.progress.completed, terminal.receipt.progress.total)
   assert.deepEqual(terminal.receipt.resumedFrom, basis)
   assert.deepEqual(terminal.receipt.parameters, parameters)
-  assert.deepEqual(await checkedResult(terminal.files), expected)
+  if (study) {
+    assert.equal(diagnostics?.progress.initialCompleted, basis.progress.completed)
+    assert.ok(Number(basis.progress.completed) < Number(basis.progress.total))
+  }
+  assert.deepEqual(await checkedResult(terminal.files, basis), expected)
   assert.equal(interrupts(), 2)
-  t.diagnostic(JSON.stringify({ operation: operation.id, package: tools.calculationPackage.identity,
+  t.diagnostic(JSON.stringify({ operation: name, package: tools.calculationPackage.identity,
+    ...('intervals' in expected ? { intervals: expected.intervals, forms: expected.forms } : {}),
     interruptedAt: sample, resumed: diagnostics?.progress, verifiedResponse: expected.response }))
-})
+}
+
+test('installed staging level90 calculation supports measured interruption, qualified automatic launch and exact saved resumption', {
+  skip: process.env.VM_RH_TEST_INSTALLED_CALCULATION !== '1',
+}, async t => exerciseInstalledCalculation(t, 'level90'))
+
+test('installed staging range calculation qualifies and resumes a researcher-owned interval program', {
+  skip: process.env.VM_RH_TEST_INSTALLED_CALCULATION !== '1', timeout: 60_000,
+}, async t => exerciseInstalledCalculation(t, 'range'))
 
 test('stoppedByServiceExit settles pre-crash failed_without_receipt and not_launched lost-session calculations while checking receipt absence on disk', async t => {
   const f = await fixture(t)

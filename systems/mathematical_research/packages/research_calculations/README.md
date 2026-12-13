@@ -5,6 +5,14 @@ Choose the question, acceptable evidence and stopping rule for your own work.
 The Host records the program, materials and original execution. The numerical
 code checks a finite computation. Its interpretation belongs to the researcher.
 
+## When you need your own computation
+
+Use the [engineering guide](engineering/README.md) to work out what
+would settle the question. You can write your own program, request help,
+compare methods, run a checked search in pieces and share what works.
+Keep the exact inputs, mathematical scope, checks and limitations with the
+result. The supplied operations cover specific questions.
+
 ## Choose a calculation
 
 | Question | Use | Check before drawing a conclusion |
@@ -25,6 +33,18 @@ coefficients per row independently of the optional
 If `chart-fixed` is listed and the CPU supports it, try it on a full
 representative center. Compare time through verification and the final
 error bound. Keep the method fixed through recovery.
+
+For one dense plan, first decide which output you need. If the checked
+total and error suffice, try [`managed.level90Projected`](centers/README.md#signed-projection)
+when advertised. If you need the polynomial coefficients too, select
+[`managed.level90Tensor`](centers/README.md#compact-character-products).
+The two methods cover the same supplied terms. Their output files differ.
+Measure a complete call on representative data, including verification and
+disk use. Many repeated points on very few patterns can favor keeping the
+polynomials. If the geometry, weights or requested derivative differ from
+the guide, use an appropriate program for that calculation. The pilot,
+capture, interruption and sharing procedures below also apply to your own
+programs.
 
 For many independent centers, look for `managed.level90Parallel`. Use
 `estimate` with the proposed batch and package pin in the directory of

@@ -19,7 +19,8 @@ calculation directory.
 | Reuse a checked CPU comparison | Add `"reuse":"previous.json"` to the original single-center parameters | Plan, then the original paired report saved as `previous.json` |
 | Sum several plans | `{"operation":"level90","batch":"centers.json"}` | `centers.json` only |
 | Use Cartesian Fourier charts | Add `"jetMethod":"chart-fixed"` to a supplied plan or batch on a package with this capability | The same declared inputs |
-| Check a plan with many patterns | Add `"jetMethod":"chart-fixed","contraction":"tensor-fused"` to the single-center parameters | The same plan |
+| Check just the signed total and error for one dense plan | Add `"jetMethod":"chart-fixed","contraction":"projected"` if the installed usage offers it | The same plan |
+| Keep every polynomial for many patterns | Add `"jetMethod":"chart-fixed","contraction":"tensor-fused"` to the single-center parameters | The same plan |
 | Measure a generated control | `{"operation":"level90","samples":256}` | None |
 
 ## A researcher-supplied calculation
@@ -457,6 +458,56 @@ coefficient, schedule and error checking and the overlapping response
 digest. Compare complete calls through verification when comparing with
 other encodings. They place the coefficient comparison in different
 timing intervals.
+
+### Signed projection
+
+Use this method only when `usage` lists `managed.level90Projected` and
+the final sum and error for one complete plan are the deliverable. If the
+method is absent, use the [compact character products](#compact-character-products)
+for the full polynomials and their signed sum. Check the mathematical fit first.
+The projection
+uses the 106 coefficients on the identity sheet, the transformations
+above and the specified dyadic points. A calculation on another sheet
+or with other phases, coordinates or weights needs its own derivation.
+Conductor 90 alone is insufficient.
+
+Copy `managed.level90Projected` from the installed entrypoint's `usage`,
+set the relative plan name and add the whole package pin. For example,
+the parameters before adding the pin are
+
+```json
+{"operation":"level90","samples":64512,"plan":"center.json","jetMethod":"chart-fixed","contraction":"projected"}
+```
+
+Declare only the plan as input. Omit `compare`, `reuse`, `emitFolded`
+and batch options. Use the [ordinary trial and launch procedure](../README.md#format-a-first-stop-and-resume-trial).
+The optional `projected.py` runner checks the original labels, the order and
+multiplicity of the terms and the complete 64,512-row matrix. It groups
+terms by common signed local factors, evaluates them at their own points
+and reduces up to 256 consecutive occurrences in that grouped order.
+An independent calculation uses the original physical HNF rows and
+monomial arithmetic. It must agree on every block, including an incomplete
+last block. Every occurrence carries its full positive error charge even
+when signed contributions cancel.
+
+Read the final result in `cases[0].outer` as above. The case also records
+`patterns` (declared characters), `records` (occurrences), the plan digest
+and `projection` with the block count, ordering and error identities.
+`center.expected` contains one 256-byte block per group. Its signed
+little-endian 128-byte real and imaginary numerators both use denominator
+2^879. These blocks do not give individual polynomials. Use
+`tensor-fused` for those. Compare totals and errors on the same plan
+when choosing between them. For sparse plans or many repetitions per
+character, measure both through the final receipt.
+
+Allow room for the plan, chart files, scratch, temporary verification
+data and the complete request even when the answer is small. With N
+occurrences, H distinct first pairs of local factors and G three-factor
+groups, the operation 5 request takes 24 + 328,237,056 + 16(H+G) + 32N
+bytes. The count and request must fit the checked wire format. Keep a
+representative plan to measure peak RAM and storage. The chart checkpoints
+are reusable on a matching resume. A stop during projection can require
+repeating the entire projection and independent check for this center.
 
 ### Integer contraction and evaluation
 

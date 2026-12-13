@@ -241,6 +241,14 @@ def tensor_module():
     return tensor_inputs
 
 
+def projected_module():
+    if __package__:
+        from . import projected
+    else:
+        import projected
+    return projected
+
+
 def jet_binding(library):
     if library is not None:
         return chart_driver().binding(library)
@@ -554,6 +562,15 @@ def export_folded(config, case, request, answer, expected, outer):
 
 
 def run_case(config, state, case, jets, last):
+    if config.method == "projected":
+        # Only a complete signed plan can use the grouped answer format.
+        # The supplied program sees no provisional result after a soft stop.
+        def phase(name):
+            if stopping:
+                raise Stopped()
+            state.progress(case["name"] + "." + name)
+
+        return projected_module().run(config, case, jets, phase)
     seed, rows, patterns, count = (case[k] for k in ("seed", "rows", "patterns", "records"))
     research = config.research
     n = research.n if research else jets_module().ODDFAC if jets is not None else 1009
@@ -703,6 +720,11 @@ def plan(config):
         else:
             blocks, charts = partition(count, config.center)
         if config.research:
+            if config.method == "projected":
+                plans = config.research
+                return blocks, [dict(name="jets", seed=1, rows=count, patterns=plans.characters,
+                                     records=plans.count, labels="plan", distinct_charts=charts,
+                                     plan_sha256=plans.terms[0][0])]
             return blocks, [dict(name="jets", seed=1, rows=count, patterns=len(config.research.characters),
                                  records=len(config.research.terms), labels="plan", distinct_charts=charts,
                                  plan_sha256=config.research.sha256)]
@@ -726,6 +748,8 @@ def run(config):
     owner_files = [Path(__file__), Path(geo.__file__), config.binary]
     if config.method == "tensor-fused":
         owner_files.append(Path(tensor_module().__file__))
+    elif config.method == "projected":
+        owner_files.extend(projected_module().dependencies(config.binary, config.jet_library))
     identity = {"schema": "center-comparison.v1", "profile": config.profile,
                 "rounds": config.rounds, "cases": cases, "blocks": {k: list(v) for k, v in blocks.items()},
                 "python": sys.version, "reader": config.reader, "emit_folded": config.emit_folded}
@@ -850,7 +874,10 @@ def run(config):
         state.progress("saved")
         return 75
     except Exception as exc:
-        if stopping and isinstance(exc, subprocess.CalledProcessError) and exc.returncode < 0:
+        # A group stop reaches both this coordinator and the native program.
+        # An unrelated native crash must still surface during a requested stop.
+        if (stopping and isinstance(exc, subprocess.CalledProcessError)
+                and exc.returncode in (-signal.SIGINT, -signal.SIGTERM)):
             state.progress("saved")
             return 75
         state.progress("failed", type(exc).__name__)
@@ -876,8 +903,10 @@ def main():
     parser.add_argument("--emit-folded", action="store_true",
                         help="export the last complete orbit as an additional checked dyadic-folded tile")
     parser.add_argument("--comparator", type=Path, help="vm-performance for paired selection and checked dispatch")
-    parser.add_argument("--method", choices=("sparse-fused", "folded-fused", "tensor-fused"),
-                        help="execute a single checked route for a declared plan, without comparison rounds")
+    parser.add_argument("--method", choices=("sparse-fused", "folded-fused", "tensor-fused", "projected"),
+                        help="execute a single checked route for a declared plan. With --jet-library, "
+                             "projected retains signed sums per group instead of per-character coefficients. "
+                             "It uses project-cpu beside --binary and libproject_oracle.so beside --jet-library.")
     parser.add_argument("--reuse", type=Path,
                         help="prior paired jet report.json, requires --comparator. Recompute the oracle "
                              "and dispatch one checked method, falling back to sparse-fused on mismatch")
@@ -890,21 +919,26 @@ def main():
     if config.method and (not config.plan or config.comparator or config.rounds is not None
                           or config.reuse or config.reader == "compare"):
         parser.error("--method requires --plan without comparisons, reuse or rounds")
-    compact = config.method == "tensor-fused"
+    compact = config.method in ("tensor-fused", "projected")
     if compact and (not config.jet_library or config.reader != "parallel" or config.emit_folded):
-        parser.error("tensor-fused requires the fixed library and parallel reader without tile export")
+        parser.error(f"{config.method} requires the fixed library and parallel reader without tile export")
     if config.reuse and (config.profile != "jet" or not config.comparator):
         parser.error("--reuse requires --profile jet and --comparator")
     if config.reuse and config.rounds is not None:
         parser.error("--rounds applies only to new measurements")
     config.prior = prior_comparison(config.reuse) if config.reuse else None
     config.research = None
+    signal.signal(signal.SIGINT, request_stop)
+    signal.signal(signal.SIGTERM, request_stop)
     if config.plan:
         if config.profile != "jet" or config.patterns is not None or config.samples not in (None, geo.ROWS):
             parser.error("--plan requires a full jet center without --patterns")
         if config.plan.is_symlink() or not config.plan.is_file():
             parser.error("expected a regular private plan")
-        config.research = geo.parse_plan(config.plan.read_bytes(), compact=compact)
+        if config.method == "projected":
+            config.research = projected_module().load(config.plan, config.jet_library)
+        else:
+            config.research = geo.parse_plan(config.plan.read_bytes(), compact=compact)
         config.samples = geo.ROWS
     if config.profile == "jet":
         module = jets_module()
@@ -931,8 +965,6 @@ def main():
         parser.error("use positive rounds and a valid HNF sample count in 8..64512")
     if config.prior is not None:
         config.rounds = 0
-    signal.signal(signal.SIGINT, request_stop)
-    signal.signal(signal.SIGTERM, request_stop)
     config.binary = config.binary.resolve(strict=True)
     config.out.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(config.out, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
