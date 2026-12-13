@@ -104,6 +104,13 @@ fn normal_point(raw: &[u8]) -> Result<Point> {
 fn normal_value(v: &[u8]) -> Result<Selected> {
     Ok(normal_value_ref(v)?.map(<[u8]>::to_vec))
 }
+// The issuer must cover every physical key, including deletions. Neither
+// a run's consumption frontier nor its current visibility clips this read.
+pub(crate) fn normal_entry(raw: &[u8], value: &[u8]) -> Result<(Vec<u8>, u64)> {
+    let p = normal_point(raw)?;
+    normal_value_ref(value)?;
+    Ok((p.key, p.cut))
+}
 fn normal_value_ref(v: &[u8]) -> Result<Option<&[u8]>> {
     match v.split_first() {
         Some((&0, [])) => Ok(None),
@@ -673,6 +680,9 @@ impl Segments {
             )
         })
     }
+    pub(crate) fn normal_roots(&self) -> impl Iterator<Item = &Root> {
+        self.visible().flat_map(|run| run.normal.roots.iter())
+    }
     fn horizon(&self, cut: u64) -> Result<()> {
         if cut < self.base_cut || cut > self.latest_cut {
             Err(error("selection outside segment horizon"))
@@ -813,9 +823,26 @@ impl Segments {
         io: &mut I,
         keys: &[&[u8]],
         cut: u64,
+        visit: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[u8], Option<Selected>) -> Result<()>,
+    {
+        self.selections_with_gaps(io, keys, cut, |_, _, _| false, visit)
+    }
+
+    // The optional proof operates on the exact physical subtree, at the
+    // original batch indices. Wide lanes and scalar paths never use it.
+    pub(crate) fn selections_with_gaps<I: PageIo + ?Sized, F, Exclude>(
+        &self,
+        io: &mut I,
+        keys: &[&[u8]],
+        cut: u64,
+        mut exclude: Exclude,
         mut visit: F,
     ) -> Result<()>
     where
+        Exclude: FnMut(&Root, usize, &[pages::SeekWindow<'_>]) -> bool,
         F: FnMut(&[u8], Option<Selected>) -> Result<()>,
     {
         self.horizon(cut)?;
@@ -829,7 +856,7 @@ impl Segments {
         // different cut. Preserve the complete two-lane selection in that
         // case, and for keys whose normal framing would truncate a bound.
         let wide = self.visible().any(|run| run.wide.start != run.wide.end);
-        for batch in keys.chunks(LOOKUP_BATCH_KEYS) {
+        for (index, batch) in keys.chunks(LOOKUP_BATCH_KEYS).enumerate() {
             if cut == self.base_cut {
                 for key in batch {
                     visit(key, None)?;
@@ -839,20 +866,29 @@ impl Segments {
                     visit(key, self.selection(io, key, cut)?)?;
                 }
             } else {
-                self.normal_selections(io, batch, cut, &mut visit)?;
+                let offset = index * LOOKUP_BATCH_KEYS;
+                self.normal_selections(
+                    io,
+                    batch,
+                    cut,
+                    &mut |root, windows| exclude(root, offset, windows),
+                    &mut visit,
+                )?;
             }
         }
         Ok(())
     }
 
-    fn normal_selections<I: PageIo + ?Sized, F>(
+    fn normal_selections<I: PageIo + ?Sized, F, Exclude>(
         &self,
         io: &mut I,
         keys: &[&[u8]],
         cut: u64,
+        exclude: &mut Exclude,
         visit: &mut F,
     ) -> Result<()>
     where
+        Exclude: FnMut(&Root, &[pages::SeekWindow<'_>]) -> bool,
         F: FnMut(&[u8], Option<Selected>) -> Result<()>,
     {
         // Ordinary booleans and temporal digests fit in 32 bytes. Never
@@ -907,30 +943,36 @@ impl Segments {
                     upper,
                 });
             }
-            pages::visit_predecessors(io, &run.normal.roots, &windows, &mut |i, raw, value| {
-                if floor.is_some_and(|f| raw <= f) {
-                    return Ok(());
-                }
-                let upper = &queries[i].0;
-                if raw.len() != upper.len() || !raw.starts_with(&upper[..upper.len() - 8]) {
-                    return Err(error("normal coordinate framing"));
-                }
-                let at = u64::from_be_bytes(raw[raw.len() - 8..].try_into().unwrap());
-                let selected = normal_value_ref(value)?;
-                if let Some(winner) = &winners[i] {
-                    match winner.cut.cmp(&at) {
-                        Ordering::Equal => return Err(error("duplicate selected posting cut")),
-                        Ordering::Greater => return Ok(()),
-                        Ordering::Less => (),
+            pages::visit_predecessors(
+                io,
+                &run.normal.roots,
+                &windows,
+                exclude,
+                &mut |i, raw, value| {
+                    if floor.is_some_and(|f| raw <= f) {
+                        return Ok(());
                     }
-                }
-                let payload = match selected {
-                    Some(bytes) if bytes.len() > 32 => Payload::Revisit,
-                    _ => Payload::Buffered(selected.map(<[u8]>::to_vec)),
-                };
-                winners[i] = Some(Winner { cut: at, payload });
-                Ok(())
-            })?;
+                    let upper = &queries[i].0;
+                    if raw.len() != upper.len() || !raw.starts_with(&upper[..upper.len() - 8]) {
+                        return Err(error("normal coordinate framing"));
+                    }
+                    let at = u64::from_be_bytes(raw[raw.len() - 8..].try_into().unwrap());
+                    let selected = normal_value_ref(value)?;
+                    if let Some(winner) = &winners[i] {
+                        match winner.cut.cmp(&at) {
+                            Ordering::Equal => return Err(error("duplicate selected posting cut")),
+                            Ordering::Greater => return Ok(()),
+                            Ordering::Less => (),
+                        }
+                    }
+                    let payload = match selected {
+                        Some(bytes) if bytes.len() > 32 => Payload::Revisit,
+                        _ => Payload::Buffered(selected.map(<[u8]>::to_vec)),
+                    };
+                    winners[i] = Some(Winner { cut: at, payload });
+                    Ok(())
+                },
+            )?;
         }
         for (&key, winner) in keys.iter().zip(winners) {
             let selected = match winner.map(|w| w.payload) {

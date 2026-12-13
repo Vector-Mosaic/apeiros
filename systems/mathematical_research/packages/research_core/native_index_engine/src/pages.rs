@@ -840,14 +840,16 @@ pub(crate) struct SeekWindow<'a> {
 /// least that first key, strictly greater than every key of an earlier root.
 /// If its last key precedes the lower bound, the authenticated fences alone
 /// prove absence. The same partition applies at every checked branch.
-pub(crate) fn visit_predecessors<I, F>(
+pub(crate) fn visit_predecessors<I, F, Exclude>(
     io: &mut I,
     roots: &[Root],
     windows: &[SeekWindow<'_>],
+    exclude: &mut Exclude,
     visit: &mut F,
 ) -> PageResult<()>
 where
     I: PageIo + ?Sized,
+    Exclude: FnMut(&Root, &[SeekWindow<'_>]) -> bool,
     F: FnMut(usize, &[u8], &[u8]) -> PageResult<()>,
 {
     for (i, window) in windows.iter().enumerate() {
@@ -858,18 +860,20 @@ where
         }
     }
     let Some(last) = windows.last() else { return Ok(()) };
-    visit_predecessor_forest(io, roots, windows, last.upper, visit)
+    visit_predecessor_forest(io, roots, windows, last.upper, exclude, visit)
 }
 
-fn visit_predecessor_forest<I, F>(
+fn visit_predecessor_forest<I, F, Exclude>(
     io: &mut I,
     roots: &[Root],
     windows: &[SeekWindow<'_>],
     through: &[u8],
+    exclude: &mut Exclude,
     visit: &mut F,
 ) -> PageResult<()>
 where
     I: PageIo + ?Sized,
+    Exclude: FnMut(&Root, &[SeekWindow<'_>]) -> bool,
     F: FnMut(usize, &[u8], &[u8]) -> PageResult<()>,
 {
     let Some(first) = roots.first() else {
@@ -890,6 +894,13 @@ where
             continue;
         }
         let selected = &group[..keep];
+        // Only the caller with a proof for this exact summary and every
+        // selected key can establish a tighter gap than the two fences.
+        // An exclusion says nothing about this root's siblings.
+        if root.height > 0 && exclude(root, selected) {
+            validate_root(root)?;
+            continue;
+        }
         // Ordered windows visit each subtree once. Only a subtree reaching
         // the high edge of this batch can serve a following, higher key.
         // An unrelated later read can still reauthenticate any cold page.
@@ -905,7 +916,7 @@ where
         };
         match page.as_ref() {
             Page::Branch { children, .. } => {
-                visit_predecessor_forest(io, children, selected, through, visit)?;
+                visit_predecessor_forest(io, children, selected, through, exclude, visit)?;
             }
             Page::Leaf(rows) => {
                 let mut rest = rows.as_slice();
@@ -1703,7 +1714,7 @@ mod tests {
         let windows = [SeekWindow { ordinal: 0, lower: &[1], upper: &[1] },
             SeekWindow { ordinal: 1, lower: &[3], upper: &[3] }];
         let mut found = Vec::new();
-        visit_predecessors(&mut writer, roots, &windows, &mut |i, k, v| {
+        visit_predecessors(&mut writer, roots, &windows, &mut |_, _| false, &mut |i, k, v| {
             found.push((i, k[0], v[0]));
             Ok(())
         }).unwrap();
@@ -1717,7 +1728,7 @@ mod tests {
         let mut corrupt = writer.inner.get(left.id).unwrap();
         *corrupt.last_mut().unwrap() ^= 1;
         writer.put(left.id, corrupt).unwrap();
-        assert!(visit_predecessors(&mut writer, roots, &windows, &mut |_, _, _| panic!()).is_err());
+        assert!(visit_predecessors(&mut writer, roots, &windows, &mut |_, _| false, &mut |_, _, _| panic!()).is_err());
         assert!(writer.cache.resident.pages.is_empty());
     }
 

@@ -1,6 +1,6 @@
 //! Native current and revision-event inverse maps after a posting-profile adoption.
 //! Preserve each frozen ordinary root and the role's original edit semantics.
-use super::engine_frozen_owner_set::{admitted, key_owner, FrozenOwnerSet};
+use super::engine_frozen_owner_set::{FrozenOwnerSet, admitted, key_owner};
 use super::*;
 use crate::native_save_scratch::AssignmentMap;
 use crate::posting_segments::{LOOKUP_BATCH_KEYS, Segments};
@@ -130,6 +130,8 @@ impl Update {
 struct FrozenLookups {
     proved_absent: u64,
     physical: u64,
+    normal_gaps: u64,
+    excluded_windows: u64,
 }
 
 impl FrozenLookups {
@@ -146,6 +148,14 @@ impl FrozenLookups {
         io.count(
             &format!("ordinary_{name}_frozen_physical_keys"),
             self.physical,
+        );
+        io.count(
+            &format!("ordinary_{name}_normal_census_gaps"),
+            self.normal_gaps,
+        );
+        io.count(
+            &format!("ordinary_{name}_normal_census_windows"),
+            self.excluded_windows,
         );
     }
 }
@@ -170,6 +180,7 @@ where
     let mut ready = VecDeque::new();
     let mut previous = None;
     let mut lookups = FrozenLookups::default();
+    let normal = frozen_owners.and_then(|set| set.normal(name));
     overlay.apply_sorted(io, cut, |io, segments| {
         loop {
             if let Some(row) = ready.pop_front() {
@@ -195,15 +206,31 @@ where
             }
             let mut changed = vec![false; batch.len()];
             let mut missing = Vec::new();
-            // The set covers only the frozen roots. Consult the selected
-            // mutable state first, including its explicit tombstones.
+            // Resolve the mutable state first, including explicit tombstones.
+            // Its subtree coverage and the frozen proof are independent.
             let mut absent_by_owner = HashMap::new();
             let probes = batch
                 .iter()
                 .map(|row| row.key.as_slice())
                 .collect::<Vec<_>>();
+            // The pinned normal census covers a union of physical subtrees.
+            // A negative in the union applies to a surviving subtree only
+            // after the entire current summary matches one of its anchors.
+            // Mixed windows containing any possible hit descend normally.
+            let absent = normal.map(|set| probes.iter().map(|k| set.absent(k)).collect::<Vec<_>>());
+            let exclude = |root: &pages::Root, offset: usize, windows: &[pages::SeekWindow<'_>]| {
+                let (Some(set), Some(negative)) = (normal, absent.as_ref()) else {
+                    return false;
+                };
+                if set.covers(root) && windows.iter().all(|w| negative[offset + w.ordinal]) {
+                    lookups.normal_gaps += 1;
+                    lookups.excluded_windows += windows.len() as u64;
+                    return true;
+                }
+                false
+            };
             let mut index = 0;
-            segments.selections(io, &probes, source, |key, actual| {
+            segments.selections_with_gaps(io, &probes, source, exclude, |key, actual| {
                 let i = index;
                 index += 1;
                 let row = batch.get(i).ok_or("extra ordinary overlay result")?;
@@ -529,6 +556,183 @@ mod tests {
     }
 
     #[test]
+    fn complete_normal_absence_skips_only_unchanged_subtrees_and_preserves_the_store() {
+        use super::super::engine_frozen_owner_set::{ANCHOR_HEIGHT, bind_for_test};
+        use super::super::engine_normal_census::census;
+        // Force equal suffix-filter hits for different owners. The long
+        // middle field creates a real height-eight tree with few rows.
+        let key = |i: usize, owner: &str| {
+            model::encode_key(&[
+                json!("p"),
+                json!("m"),
+                json!("kind"),
+                json!("capture"),
+                json!("f".repeat(4000)),
+                json!(format!("{i:05}")),
+                json!(format!("{owner}-{}", "q".repeat(40))),
+            ])
+            .unwrap()
+        };
+        let mut io = TestPages::default();
+        let mut m = with_root(&mut io, "current", &[]);
+        let mut source = (0..4096).map(|i| (key(i, "old"), Some(b"true".to_vec())));
+        let ordinary = m.ordinary_posting_segments.as_mut().unwrap();
+        ordinary
+            .current
+            .apply_sorted(&mut io, 6, |_, _| Ok(source.next()))
+            .unwrap();
+        ordinary
+            .events
+            .apply_sorted(&mut io, 6, |_, _| Ok(None))
+            .unwrap();
+        let r = ordinary
+            .current
+            .normal_roots()
+            .filter(|r| r.height >= ANCHOR_HEIGHT)
+            .max_by_key(|r| r.count)
+            .expect("substantial tree")
+            .clone();
+        let first = crate::posting_segments::normal_entry(&r.first, &[0])
+            .unwrap()
+            .0;
+        let start: usize = model::decode_key(&first).unwrap()[5]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut asset = json!({
+            "schema":"rhx.frozen-ordinary-owner-set.v2", "projection_profile_digest":m.profile,
+            "base_cut":5, "roots":{"current":null,"events":null},
+            "row_counts":{"current":0,"events":0}, "owner_sha256":[],
+            "normal":{"snapshot_cut":6},
+        });
+        for role in ["current", "events"] {
+            let page = census(
+                &mut io,
+                &m,
+                &json!({
+                    "op":"audit_normal_ordinary_owner_census","role":role,
+                    "offset":0,"limit":65536,"root_sha256":null,
+                }),
+                ANCHOR_HEIGHT,
+            )
+            .unwrap();
+            assert_eq!(page["complete"], true);
+            asset["normal"][role] = json!({
+                "anchors": page["anchors"], "owner_sha256":page["owner_sha256"],
+                "root_sha256":page["root_sha256"], "total_rows": page["total_rows"],
+            });
+        }
+        let set = bind_for_test(&asset, &m).unwrap();
+        assert!(set.normal("events").is_none());
+        let current = set.normal("current").unwrap();
+        assert!(current.covers(&r));
+        assert!(!current.absent(&first));
+        for (pointer, value) in [
+            ("/schema", json!("rhx.frozen-ordinary-owner-set.v1")),
+            ("/normal", json!(null)),
+            ("/normal/snapshot_cut", json!(7)),
+            ("/normal/snapshot_cut", json!(5)),
+            ("/normal/current/root_sha256", json!("unbound")),
+            ("/normal/current/total_rows", json!(0)),
+            ("/normal/current/owner_sha256", json!([])),
+            ("/normal/current/anchors/0/0", json!(0)),
+            ("/normal/current/anchors/0/1", json!("bad")),
+        ] {
+            let mut damaged = asset.clone();
+            *damaged.pointer_mut(pointer).unwrap() = value;
+            assert!(bind_for_test(&damaged, &m).is_none(), "{pointer}");
+        }
+        let edits = |id, old: Option<&[u8]>| {
+            (start + 2..start + 10)
+                .map(|i| exact(&key(i, id), old, Some(b"true")))
+                .collect::<Vec<_>>()
+        };
+        let mut physical = io.clone();
+        let mut control = m.clone();
+        // An unvisited sibling can be damaged. A key with the certified
+        // identity still has to select and authenticate its actual pages.
+        let mut bad = io.clone();
+        bad.data.remove(&r.id).unwrap();
+        assert!(
+            with_census(
+                &mut bad,
+                &mut m.clone(),
+                "current",
+                7,
+                edits("old", Some(b"true")),
+                Some(&set)
+            )
+            .is_err()
+        );
+        // A negative cannot satisfy a positive preimage asserted in error.
+        assert!(
+            with_census(
+                &mut io.clone(),
+                &mut m.clone(),
+                "current",
+                7,
+                edits("new", Some(b"true")),
+                Some(&set)
+            )
+            .is_err()
+        );
+        let stats = with_census(
+            &mut io,
+            &mut m,
+            "current",
+            7,
+            edits("new", None),
+            Some(&set),
+        )
+        .unwrap();
+        assert!(stats.normal_gaps > 0 && stats.excluded_windows >= 8);
+        change(
+            &mut physical,
+            &mut control,
+            "current",
+            7,
+            edits("new", None),
+        )
+        .unwrap();
+        assert_eq!(encode(&m).unwrap(), encode(&control).unwrap());
+        assert_eq!(io.data, physical.data);
+        // The previously absent owner now exists at a newer cut. The
+        // retained certificate cannot hide it, even after a fresh open.
+        let mut reopened = io.clone();
+        assert!(
+            with_census(
+                &mut reopened,
+                &mut m.clone(),
+                "current",
+                8,
+                edits("new", None),
+                Some(&set)
+            )
+            .is_err()
+        );
+        with_census(
+            &mut io,
+            &mut m,
+            "current",
+            8,
+            edits("new", Some(b"true")),
+            Some(&set),
+        )
+        .unwrap();
+        change(
+            &mut physical,
+            &mut control,
+            "current",
+            8,
+            edits("new", Some(b"true")),
+        )
+        .unwrap();
+        assert_eq!(encode(&m).unwrap(), encode(&control).unwrap());
+        assert_eq!(io.data, physical.data);
+    }
+
+    #[test]
     fn frozen_owner_absence_preserves_strict_preimages_and_subsequent_overlay_hits() {
         let existing = inverse_key("current", "A-known");
         let fresh = inverse_key("current", "B-new");
@@ -556,14 +760,16 @@ mod tests {
             .unwrap(),
             FrozenLookups {
                 proved_absent: 0,
-                physical: 2
+                physical: 2,
+                ..FrozenLookups::default()
             },
         );
         assert_eq!(
             with_census(&mut io, &mut m, "current", 6, edits(), Some(&owners)).unwrap(),
             FrozenLookups {
                 proved_absent: 1,
-                physical: 1
+                physical: 1,
+                ..FrozenLookups::default()
             },
         );
         assert_eq!(encode(&m).unwrap(), encode(&ordinary_m).unwrap());
@@ -582,15 +788,17 @@ mod tests {
         assert_eq!(io.data, ordinary_io.data);
 
         let mut aborted = io.clone();
-        assert!(with_census(
-            &mut aborted,
-            &mut m.clone(),
-            "current",
-            8,
-            vec![exact(&other, Some(b"true"), None)],
-            Some(&owners)
-        )
-        .is_err());
+        assert!(
+            with_census(
+                &mut aborted,
+                &mut m.clone(),
+                "current",
+                8,
+                vec![exact(&other, Some(b"true"), None)],
+                Some(&owners)
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -615,7 +823,8 @@ mod tests {
             counts,
             FrozenLookups {
                 proved_absent: 1,
-                physical: 2
+                physical: 2,
+                ..FrozenLookups::default()
             }
         );
         change(&mut ordinary_io, &mut ordinary_m, "events", 6, edits()).unwrap();
@@ -631,15 +840,17 @@ mod tests {
         for key in [existing.as_slice(), raw.as_slice()] {
             let mut damaged = TestPages::default();
             let mut m = with_root(&mut damaged, "events", &[(key, b" false")]);
-            assert!(with_census(
-                &mut damaged,
-                &mut m,
-                "events",
-                6,
-                vec![observed(key, None)],
-                Some(&owners)
-            )
-            .is_err());
+            assert!(
+                with_census(
+                    &mut damaged,
+                    &mut m,
+                    "events",
+                    6,
+                    vec![observed(key, None)],
+                    Some(&owners)
+                )
+                .is_err()
+            );
         }
     }
 
@@ -708,11 +919,13 @@ mod tests {
             ]
         );
         let mut rest = Vec::new();
-        assert!(visit_after(&mut io, &m, "events", Some(b"c"), &mut |k, v| {
-            rest.push((k.to_vec(), v.to_vec()));
-            Ok(true)
-        })
-        .unwrap());
+        assert!(
+            visit_after(&mut io, &m, "events", Some(b"c"), &mut |k, v| {
+                rest.push((k.to_vec(), v.to_vec()));
+                Ok(true)
+            })
+            .unwrap()
+        );
         assert_eq!(rest, vec![(b"e".to_vec(), b"true".to_vec())]);
 
         change(
@@ -745,14 +958,16 @@ mod tests {
     fn ordinary_posting_preimages_preserve_exact_and_observed_contracts() {
         let mut io = TestPages::default();
         let mut m = with_root(&mut io, "current", &[(b"a", b"true"), (b"d", b"true")]);
-        assert!(change(
-            &mut io,
-            &mut m.clone(),
-            "current",
-            6,
-            vec![exact(b"a", None, None)]
-        )
-        .is_err());
+        assert!(
+            change(
+                &mut io,
+                &mut m.clone(),
+                "current",
+                6,
+                vec![exact(b"a", None, None)]
+            )
+            .is_err()
+        );
         change(
             &mut io,
             &mut m,
@@ -764,33 +979,39 @@ mod tests {
             ],
         )
         .unwrap();
-        assert!(change(
-            &mut io,
-            &mut m.clone(),
-            "current",
-            7,
-            vec![exact(b"a", Some(b"true"), Some(b"true"))]
-        )
-        .is_err());
-        assert!(change(
-            &mut io,
-            &mut m.clone(),
-            "current",
-            7,
-            vec![exact(b"b", None, None)]
-        )
-        .is_err());
-        assert!(change(
-            &mut io,
-            &mut m.clone(),
-            "current",
-            7,
-            vec![
-                exact(b"d", Some(b"true"), Some(b"true")),
-                exact(b"d", Some(b"true"), Some(b"true"))
-            ]
-        )
-        .is_err());
+        assert!(
+            change(
+                &mut io,
+                &mut m.clone(),
+                "current",
+                7,
+                vec![exact(b"a", Some(b"true"), Some(b"true"))]
+            )
+            .is_err()
+        );
+        assert!(
+            change(
+                &mut io,
+                &mut m.clone(),
+                "current",
+                7,
+                vec![exact(b"b", None, None)]
+            )
+            .is_err()
+        );
+        assert!(
+            change(
+                &mut io,
+                &mut m.clone(),
+                "current",
+                7,
+                vec![
+                    exact(b"d", Some(b"true"), Some(b"true")),
+                    exact(b"d", Some(b"true"), Some(b"true"))
+                ]
+            )
+            .is_err()
+        );
         assert_eq!(
             get(&mut io, &m, "current", b"d").unwrap(),
             Some(b"true".to_vec())
@@ -798,14 +1019,16 @@ mod tests {
 
         for malformed in [&b" true"[..], &b"yes"[..]] {
             let m = with_root(&mut io, "events", &[(b"x", malformed)]);
-            assert!(change(
-                &mut io,
-                &mut m.clone(),
-                "events",
-                6,
-                vec![observed(b"x", None)]
-            )
-            .is_err());
+            assert!(
+                change(
+                    &mut io,
+                    &mut m.clone(),
+                    "events",
+                    6,
+                    vec![observed(b"x", None)]
+                )
+                .is_err()
+            );
         }
     }
 
@@ -857,18 +1080,24 @@ mod tests {
         );
         assert_eq!(seen, keys.len());
         change(&mut io, &mut m, "current", 7, prepare(false)).unwrap();
-        assert!(seek(&mut io, &m, "current", None, false, false)
-            .unwrap()
-            .is_none());
-        assert!(seek(&mut io, &m, "current", None, true, false)
-            .unwrap()
-            .is_none());
+        assert!(
+            seek(&mut io, &m, "current", None, false, false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            seek(&mut io, &m, "current", None, true, false)
+                .unwrap()
+                .is_none()
+        );
         let mut count = 0;
-        assert!(visit_after(&mut io, &m, "current", None, &mut |_, _| {
-            count += 1;
-            Ok(true)
-        })
-        .unwrap());
+        assert!(
+            visit_after(&mut io, &m, "current", None, &mut |_, _| {
+                count += 1;
+                Ok(true)
+            })
+            .unwrap()
+        );
         assert_eq!(count, 0);
     }
 }

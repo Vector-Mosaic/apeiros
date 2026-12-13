@@ -37,6 +37,8 @@ use crate::posting_segments;
 mod engine_posting_segments;
 #[path = "engine_ordinary_owner_census.rs"]
 mod engine_ordinary_owner_census;
+#[path = "engine_normal_census.rs"]
+mod engine_normal_census;
 #[path = "engine_frozen_owner_set.rs"]
 mod engine_frozen_owner_set;
 use temporal_index::{TemporalState, TemporalImport, OwnerTransition};
@@ -1577,6 +1579,7 @@ impl State {
             return graph_audit::read(&mut view,&manifest,request,&mut self.graph_audit_cache);
         }
         if op=="audit_frozen_ordinary_owner_census" {return engine_ordinary_owner_census::read(&mut view,&manifest,request);}
+        if op=="audit_normal_ordinary_owner_census" {return engine_normal_census::read(&mut view,&manifest,request);}
         if op=="audit_content" {return content::audit_content(&mut view,request);}
         if op=="json_value" {return content::json_value(&mut view,request);}
         if op=="json_values" {return content::json_values(&mut view,request);}

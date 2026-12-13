@@ -346,6 +346,36 @@ existing lookup. The census is a release asset. Store backups, historical
 readers, graph verification and recovery continue to operate on the original
 scientific cuts and native pages.
 
+An optional second part of the same release asset can prove a second,
+narrower kind of absence. At one authenticated snapshot the issuer counts
+the physical keys in both roles' normal posting trees with root height at
+least eight. These contain the large sorted runs accumulated since the
+frozen cut. Each role's inventory includes every deletion and every
+physically retained row before a merge frontier. It groups fields and
+grams under the same typed owner identity, retaining the revision for
+Events. It also records a digest of the role and the complete summary of
+each subtree at or above the same height. Height controls the inventory's
+size and coverage. A smaller tree needs the ordinary lookup.
+
+On a later save, an absent identity cannot occur in **any** of those
+certified subtrees. The writer can skip a subtree only when its current
+page ID, body digest, key bounds, count, height and role all match and
+every selected key has an absent identity. Moving a subtree beneath a
+new parent or exposing it when a prefix is retired preserves the proof.
+A changed or uncovered subtree takes the ordinary path. A matching
+identity, an unknown tuple, a mixed group with any possible hit or a
+wide lane retains physical selection as needed. The writer still checks
+all other runs and the required preimage. An identity absent at the
+inventory cut can be present or deleted at a later cut. The release
+asset supplies no posting values, current presence or general conclusion
+about a newer commit.
+
+This can change which pages a particular negative search needs to read.
+Damage on an excluded path may first surface at audit or a later lookup.
+A corrupt or missing page on a selected path still fails. The Store
+format, digest rules, allocation order, transaction, recovery and
+historical reads are independent of this optional acceleration.
+
 To check many ordinary keys at once, the writer groups requests in canonical
 order. Each key has a disjoint interval in the normal posting encoding. Its
 upper endpoint includes the requested cut. Within a visible run the last
