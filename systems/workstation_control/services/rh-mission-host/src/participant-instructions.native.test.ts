@@ -998,18 +998,35 @@ test('interrupted organic helper reaches its original parent once after a native
     const child = calls.find(call => call.threadId !== rootId)!
     const parent = calls.find(call => call.threadId === rootId && !call.answered)!
     assert.ok(parent && child)
+    // Holding admission can precede publication of the final turn. Wait for
+    // one coherent family snapshot, including the deliberately unfinished
+    // child on the first close, before asking the physical guard to close.
+    const parkFamily = async (unfinished: boolean): Promise<ManagedParticipantState> => {
+      let parked: ManagedParticipantState | undefined
+      await until(async () => {
+        const park = await boundary!.parkManagedParticipant(rootId, 'operator_stop')
+        const state = park.participant, helper = state.internalHelpers?.[0]
+        if (park.state !== 'parked' || state.goal?.status !== 'paused'
+          || state.internalHelpers?.length !== 1 || helper?.threadId !== child.threadId
+          || ![state, helper].every(member => member.freshness === 'fresh' && member.control?.held === true
+            && member.control.activeInference === 0 && member.control.admittedTools === 0
+            && member.control.activeOwnerOperations === 0 && member.pendingOwnerOperations === 0)) return false
+        const completed = (member: ManagedParticipantState) => member.activeTurnId === null
+          && member.latestTurn?.status === 'completed' && member.control?.waitingInference === 0
+        if (!completed(state)) return false
+        if (unfinished ? (helper.latestTurn?.status !== 'inProgress' || helper.activeTurnId !== helper.latestTurn.id
+          || !helper.control?.waitingInference) : !completed(helper)) return false
+        parked = state
+        return true
+      })
+      assert.ok(parked)
+      return parked
+    }
     phase = 'parking an unfinished helper'
     await boundary.parkManagedParticipant(rootId, 'operator_stop')
     answerFamily(parent, 'Original root reaching a stop.')
     answerFamily(child, familyTool(child, 'send_message', { target: '/root', message: 'Partial result before the pause.' }))
-    await until(async () => {
-      const state = await boundary!.readManagedParticipantState(rootId)
-      return state.control?.familyActiveInference === 0 && state.control.familyAdmittedTools === 0
-        && state.control.familyActiveOwnerOperations === 0 && (state.internalHelpers?.[0]?.control?.waitingInference ?? 0) > 0
-    })
-    const park = await boundary.parkManagedParticipant(rootId, 'operator_stop')
-    assert.equal(park.state, 'parked')
-    const original = park.participant, helper = original.internalHelpers![0]!
+    const original = await parkFamily(true), helper = original.internalHelpers![0]!
     assert.equal(helper.threadId, child.threadId)
     assert.equal(helper.latestTurn?.status, 'inProgress')
     assert.equal(helper.activeTurnId, helper.latestTurn!.id)
@@ -1078,7 +1095,7 @@ test('interrupted organic helper reaches its original parent once after a native
     phase = 'settling the fixture'
     await boundary.parkManagedParticipant(rootId, 'operator_stop')
     for (const call of calls) if (!call.answered) answerFamily(call, 'Finished this staging check.')
-    await until(async () => (await boundary!.parkManagedParticipant(rootId, 'operator_stop')).state === 'parked')
+    await parkFamily(false)
     await boundary.stop()
     await until(() => closed === 2)
     if (failure) throw failure
@@ -1203,8 +1220,14 @@ test('first native requests after held recovery carry complete current Role1 ins
     }
     const sameProfile = installed || seedRuntime === selectedRuntime
     const deployment = installed ? CalculationDeployment.selected(repo) : null
+    const kit = path.join(repo, 'native/research-calculation')
     const expectedPin = installed ? 'sha256:' + createHash('sha256')
-      .update(fs.readFileSync(path.join(repo, 'native/research-calculation/manifest.json'))).digest('hex') : null
+      .update(fs.readFileSync(path.join(kit, 'manifest.json'))).digest('hex') : null
+    const sdk = path.join(repo, 'native/research-sdk/sdk.json')
+    const nativeSdk = installed && fs.existsSync(sdk)
+      ? 'sha256:' + createHash('sha256').update(fs.readFileSync(sdk)).digest('hex') : null
+    const engineering = { guide: path.join(kit, 'engineering/README.md'), nativeSdk,
+      ...(nativeSdk ? { expressionCpu: path.join(kit, 'engineering/expression_cpu.md') } : {}) }
     const baseInstructions = (runtime: typeof selectedRuntime): string => {
       const models = object(JSON.parse(fs.readFileSync(runtime.catalog, 'utf8'))).models
       const entries = models.filter((model: Record<string, any>) => model.slug === runtime.model)
@@ -1228,8 +1251,8 @@ test('first native requests after held recovery carry complete current Role1 ins
     const compute = selectedCommon.split('\n\n').find(paragraph => paragraph.includes('rh_mission_calculation')
       && paragraph.includes('{"action":"usage"}'))
     if (installed) assert.ok(compute, 'current guidance must explain how to discover installed operations')
-    const currentChoices = installed ? ['computational engineering', 'managed.guides.start', 'what blocks it',
-      'interrupted_helpers', 'artifact_handle',
+    const currentChoices = installed ? ['computational engineering', 'calculationTools.engineering',
+      'managed.guides.assistance', 'what blocks it', 'interrupted_helpers', 'artifact_handle', 'SIGTERM',
       '"operation":"pack_files"', 'carry it through', 'actions `read` and `continuation`'].map(cue => {
       const paragraph = selectedCommon.split('\n\n').find(text => text.includes(cue))
       assert.ok(paragraph, 'current worker guidance missing ' + cue)
@@ -1399,7 +1422,9 @@ test('first native requests after held recovery carry complete current Role1 ins
             assert.equal(returned.length, 1)
             assert.ok(usageDispatched.has(call.threadId))
             const result = JSON.stringify(returned[0].output)
-            for (const value of [expectedPin!, 'rh-calculations', 'assess', 'eight', 'level90']) assert.ok(result.includes(value))
+            for (const value of [expectedPin!, 'rh-calculations', 'assess', 'eight', 'level90', ...Object.values(engineering)]) {
+              if (typeof value === 'string') assert.ok(result.includes(value), 'native usage omitted an installed calculation identity or guide')
+            }
             usageObserved.add(call.threadId)
           }
         }
@@ -1455,6 +1480,7 @@ test('first native requests after held recovery carry complete current Role1 ins
           const tools = await deployment.tools()
           assert.equal(tools.state, 'installed')
           assert.deepEqual(tools.calculationPackage, { packageId: 'rh-calculations', identity: expectedPin })
+          assert.deepEqual(tools.engineering, engineering)
           assert.deepEqual(tools.operations.map(op => op.id).sort(), ['assess', 'eight', 'level90'])
           for (const op of tools.operations) {
             assert.equal(op.backend, 'cpu')

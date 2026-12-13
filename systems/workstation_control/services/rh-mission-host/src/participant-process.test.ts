@@ -1301,7 +1301,13 @@ async function retainedCalculation(context: test.TestContext, installed: boolean
       cwd: String(execution.workspaceRoot), encoding: 'utf8', env: { PATH: '/usr/bin:/bin' },
     })
     assert.equal(lookup.status, 0, lookup.stderr)
-    const guides = object(object(object(JSON.parse(lookup.stdout)).managed).guides)
+    const usage = object(JSON.parse(lookup.stdout))
+    const guides = object(object(usage.managed).guides)
+    const sdk = object(usage.engineering).nativeSdk
+    assert.equal(guides.engineering, path.join(root, 'engineering', 'README.md'))
+    assert.deepEqual(tools.engineering, { guide: guides.engineering, nativeSdk: sdk,
+      ...(sdk ? { expressionCpu: path.join(root, 'engineering', 'expression_cpu.md') } : {}) })
+    assert.equal(object(tools.engineering).expressionCpu, guides.expressionCpu)
     const assistance = path.join(root, 'engineering', 'assistance.md')
     assert.equal(guides.assistance, assistance)
     assert.match(await fs.promises.readFile(assistance, 'utf8'), /collaboration\.spawn_agent/)

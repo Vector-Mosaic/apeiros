@@ -103,8 +103,10 @@ test('fresh and retained BSD roles receive the current calculation and recovery 
   const guidance = common.replace(/\s+/g, ' ')
   for (const cue of ['your own program', 'computational engineering', 'useful parallelism',
     'representative pilot', 'time through verification', 'exact arithmetic', 'what blocks it',
-    'managed.guides.start', 'share the comparison', '"operation":"pack_files"',
-    'custody.inline_source_route.trial', 'artifact_handle', 'interrupted_helpers', 'followup_task']) {
+    'calculationTools.engineering', 'nativeSdk', 'expressionCpu', 'managed.guides.start',
+    'managed.guides.engineering', 'managed.guides.assistance', 'share the comparison', '"operation":"pack_files"',
+    'custody.inline_source_route.trial', 'SIGTERM', 'without waiting for another signal',
+    'a fresh `plan.calculationId`', 'resumeFrom', 'artifact_handle', 'interrupted_helpers', 'followup_task']) {
     assert.ok(guidance.includes(cue), 'missing worker guidance for ' + cue)
   }
   for (const role of ['role1', 'executive', 'researcher', 'helper', 'advisory', 'candidate_a1_reviewer',

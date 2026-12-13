@@ -19,11 +19,11 @@ import time
 
 if __package__:
     from .assess import require
-    from .choice import encode, identity
+    from .choice import encode, identity, native_env
     from .eight.block_groups import BLOCK_NAME, PACK_NAME
 else:
     from assess import require
-    from choice import encode, identity
+    from choice import encode, identity, native_env
     from eight.block_groups import BLOCK_NAME, PACK_NAME
 
 ROOT = Path(__file__).resolve().parent
@@ -292,11 +292,6 @@ def estimate(parameters, manifest=None):
     result = subprocess.run(command, env=native_env(), stdout=subprocess.PIPE)
     require(result.returncode == 0, "cannot estimate these inputs")
     return json.loads(result.stdout)
-
-
-def native_env():
-    return {"PATH": str(ROOT / "bin") + ":/usr/bin:/bin",
-            "LANG": "C.UTF-8", "LD_LIBRARY_PATH": str(ROOT / "lib")}
 
 
 def basis(spec):

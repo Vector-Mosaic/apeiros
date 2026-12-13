@@ -19,6 +19,14 @@ from typing import Callable
 from uuid import uuid4
 
 
+ROOT = Path(__file__).resolve().parent
+
+
+def native_env():
+    return {"PATH": str(ROOT / "bin") + ":/usr/bin:/bin",
+            "LANG": "C.UTF-8", "LD_LIBRARY_PATH": str(ROOT / "lib")}
+
+
 def encode(value) -> bytes:
     return json.dumps(value, allow_nan=False, ensure_ascii=False, sort_keys=True,
                       separators=(",", ":")).encode()
@@ -79,7 +87,11 @@ class Trial:
     def _selection(self, request: dict) -> dict:
         if set(request) != {"action", "evidence"} or request["action"] != "compare":
             raise ValueError("only passive comparison is supported")
+        # A standalone engineering trial starts outside the managed adapter.
+        # Select the sealed comparator's private compiler runtime there too.
+        installed = self.comparator.resolve() == ROOT / "bin/vm-performance"
         result = subprocess.run([str(self.comparator), "variants", "--format", "json"],
+                                env=native_env() if installed else None,
                                 input=encode(request), stdout=subprocess.PIPE, check=True)
         return json.loads(result.stdout)["selection"]
 

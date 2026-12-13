@@ -34,15 +34,13 @@ If `chart-fixed` is listed and the CPU supports it, try it on a full
 representative center. Compare time through verification and the final
 error bound. Keep the method fixed through recovery.
 
-For one dense plan, first decide which output you need. If the checked
-total and error suffice, try [`managed.level90Projected`](centers/README.md#signed-projection)
-when advertised. If you need the polynomial coefficients too, select
+For one dense plan, look for
 [`managed.level90Tensor`](centers/README.md#compact-character-products).
-The two methods cover the same supplied terms. Their output files differ.
-Measure a complete call on representative data, including verification and
-disk use. Many repeated points on very few patterns can favor keeping the
-polynomials. If the geometry, weights or requested derivative differ from
-the guide, use an appropriate program for that calculation. The pilot,
+It keeps each pattern's polynomial and checks the signed sum and error.
+Measure a representative call through verification, including disk use.
+The installed entrypoint lists guides for the available methods under
+`managed.guides`. If the geometry, weights or requested derivative differ
+from the guide, use an appropriate program for that calculation. The pilot,
 capture, interruption and sharing procedures below also apply to your own
 programs.
 
@@ -61,13 +59,20 @@ Existing workspace programs have their own qualification and custody.
 
 | `calculationTools.state` | Next step |
 |---|---|
-| `installed` | Find the requested CPU operation in `calculationTools.operations` and use its absolute `entrypoint`. Keep `calculationTools.calculationPackage`, the package ID and manifest identity. |
+| `installed` | Use the absolute `entrypoint` in a current `calculationTools.operations` row. Keep `calculationTools.calculationPackage`, the package ID and manifest identity. |
 | `unconfigured` | This release offers no installed package. Use an independently supported program if appropriate, or request the capability. |
 | `invalid` | Stop using the package and report the installation problem for the operator to resolve. Preserve any original work and receipts. |
 
-In the owning private calculation directory, let `entry` be that reported
-absolute path. The entrypoint's `usage` describes parameters, examples and
-guides. Its `check` rehashes the installation and numerical dependencies.
+For your own programs, look for `calculationTools.engineering` even when
+no listed operation fits. Its `guide` explains how to build and compare methods.
+A non-null `nativeSdk` identifies the companion C++ and Rust toolkit.
+When present, `expressionCpu` points to the CPU recurrence guide.
+
+In your private calculation directory, set `entry` to the absolute path
+from current Host usage. For details, including on older releases, use
+the entrypoint's `usage` for parameters, examples and `managed.guides`.
+Look for `engineering`, `assistance` and `native` there. The `check` command
+rehashes the installation and numerical dependencies.
 The default format is compact JSON. `--format text` indents the same data.
 
 ```sh
@@ -75,13 +80,21 @@ The default format is compact JSON. `--format text` indents the same data.
 /usr/bin/python3 -I -B "$entry" check
 ```
 
-Compare `check.calculationPackage` with the **whole** Host pin. Match the
-operation and `check.program` with the installed usage. If checking fails
-or the pins differ, refresh Host usage and check the newly listed entrypoint.
-Report any persistent mismatch. Preserve the old binding for work already
-registered. A changed package needs a fresh assessment of compatibility and
-applicable stop and resume evidence. Substituting a new pin cannot make an
-old checkpoint compatible.
+Compare `check.calculationPackage` with the **whole** Host pin. For supplied
+methods match the operation and `check.program` to the installed usage.
+If checking fails or the pins differ, refresh Host usage and check the
+newly listed entrypoint. Report any persistent mismatch.
+
+After a release change, keep earlier results, checkpoints and trials with
+their original pin and evidence. Read registered work by its original IDs.
+`continuation` can return a saved basis and `trialResume` can format an old
+receipt even when the corresponding package is no longer available.
+Neither permits resumption under a different pin. Preserve useful blocked
+checkpoints and tell the responsible researcher or executive. For new work
+capture the current program, including any changed absolute paths, and
+qualify it under the current pin. Stop and resume evidence must match both
+the exact program and the pin. Reuse applicable demonstrations, including
+those for independent programs unaffected by the release change.
 
 ## Assess feasibility
 
@@ -125,7 +138,11 @@ scientific Evidence. `evidenceDraft` includes a searchable
 
 ## Retain the program and inputs
 
-For a managed run, retain the **decoded string** `check.program` as UTF-8,
+For your own program, retain your exact source, dependencies and inputs.
+The [range example](engineering/range.md) shows how to use the installed
+library with a different inline program and its own source identity.
+
+For supplied methods retain the **decoded string** `check.program` as UTF-8,
 including its exact quoting and spaces. Do not append a newline. The JSON
 wrapper and its output line ending are outside the program. Its identity
 is `sha256:` followed by the lowercase hexadecimal SHA-256 of those UTF-8
@@ -227,10 +244,10 @@ assignment. A raw terminal interrupt supplies no managed control receipt.
 
 A trial runs before registration. A Mission pause can stop the director
 and send SIGTERM to the trial while the director is unable to interrupt
-it. Handle that stop in the entire program, including the supervising
-wrapper. Settle children, finish any safe checkpoint and exit promptly,
-without waiting for another signal or a message. Use 75 only for a valid
-saved receipt. Keep this saved work separate from proof of the directed
+it. Check that even a reused wrapper handles that stop. Settle children,
+finish any safe checkpoint and exit promptly without waiting for another
+signal or a message. Use 75 only for a valid saved receipt.
+Keep this saved work separate from proof of the directed
 interruption. If that proof is missing, arrange the controlled trial again
 when the director can act.
 
@@ -277,9 +294,11 @@ a failed check. Exit 0 needs a completed receipt.
 
 A stop via SIGINT or SIGTERM can produce a saved receipt with exit 75.
 Read `continuation` for the verified saved basis. Preserve the program,
-input identities, package and parameters. Use a new run token and fresh
-paths. If the workspace changed, use the calculation tool's verified
-delivery and keep the completed mapping separate from the original basis.
+input identities, package and parameters. A successor needs its own
+`plan.calculationId`, run token and fresh paths. Keep the predecessor's
+ID inside the unchanged `resumeFrom` object. If the workspace changed,
+use the calculation tool's verified delivery and keep the completed
+mapping separate from the original basis.
 The numerical launcher accepts only declared checkpoint members. The
 operation guides explain what may repeat. An error without a verified
 receipt needs diagnosis before another attempt.

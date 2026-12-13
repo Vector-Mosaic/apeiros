@@ -263,9 +263,17 @@ may be checked directly. An exhaustive exclusion must also account for every
 candidate. Within your assignment, if a decisive run is feasible and
 worthwhile, carry it through and check the result.
 
-For an installed method, take `entry` from its `calculationTools.operations`
-entrypoint. Run `/usr/bin/python3 -I -B "$entry" usage` in your workspace and
-follow `managed.guides.start`. Use only options the installation offers.
+Even when no listed operation fits, look for `calculationTools.engineering`
+in Host usage. Its `guide` covers building and checking your own programs.
+A non-null `nativeSdk` identifies the C++ and Rust toolkit. If present,
+`expressionCpu` points to the guide for compiling exact recurrences.
+
+For details, including on older releases, take `entry` from the `entrypoint`
+of a current `calculationTools.operations` row. In your workspace run
+`/usr/bin/python3 -I -B "$entry" usage`.
+Follow `managed.guides.start` for supplied methods and,
+where available, `managed.guides.engineering` and `managed.guides.assistance`
+for custom work and a worked helper request. Use only advertised options.
 Check that the method's assumptions, outputs and error bounds fit the question.
 Where offered, use `estimate` for supported inputs and `assess` to project
 measured phases of any program and draft Evidence. Pass very large counts
@@ -280,15 +288,18 @@ Include a searchable term such as `calculation-memory` or `calculation-time`.
 If a worthwhile question still exceeds reach, tell the responsible parent or
 executive what blocks it and which capability or gain could change the answer.
 
-For managed work with an installed method, run the entrypoint's `check` and
+For managed work using the package, run the entrypoint's `check` and
 match its pin to `calculationTools.calculationPackage`. Pin the package by
 copying that entire value to `plan.parameters.calculationPackage`.
-Pack the actual inputs and the exact
-decoded `program` without adding a newline. For each file use its
+Pack the actual inputs and exact source. For supplied methods use the
+decoded `program` without adding a newline. For a custom calculation pack
+your own source and dependencies. For each file use its
 `files[].artifact_handle` as `reference` and `sha256:` followed by its
 `files[].sha256` digest as `identity`.
-Keep local filenames in parameters. Preserve earlier runs with their original
-pin and evidence. Requalify a changed package before launching new work.
+Keep local filenames in parameters. Preserve earlier runs and trials with
+their original pin and evidence. A pinned checkpoint cannot resume under
+a different pin. Report blocked checkpoints and requalify changed programs
+or packages before launching new work.
 For a first interruption trial, `custody.inline_source_route.trial` formats
 the exact command and saved basis. You still need actual stop and resume
 evidence. For your own programs, `custody.read.progress` describes how to
@@ -332,7 +343,10 @@ using `action: "list"`, `execution_id`, and the launching member's
 `native_thread_id`. To select one process, pass its native session ID as a
 string in `process_id`. If you launched it with `tty:true`, you can send
 Ctrl-C to that session with `write_stdin`. Give an intentionally waiting
-trial a way to finish if its controller disappears.
+trial a way to finish if its controller disappears. A Mission stop can
+pause the director too. Make sure even a reused trial wrapper handles
+SIGTERM by settling its children, preserving any safe checkpoint and
+exiting promptly without waiting for another signal or message.
 
 When the trial must qualify a substantial calculation for automatic stopping,
 arrange for a researcher in a separate assignment to launch it. Its director

@@ -323,8 +323,9 @@ test('sealed CPU package requires the selected release marker, full inventory, r
     const native = path.join(release, 'native'), root = path.join(native, 'research-calculation')
     const sdk = path.join(native, 'research-sdk'), metadata = 'native/research-sdk/sdk.json'
     await fs.promises.mkdir(sdk, { recursive: true, mode: 0o700 })
+    const lib = path.join(root, 'lib'), engineering = path.join(root, 'engineering')
     t.after(async () => {
-      for (const directory of [release, native, root, sdk]) {
+      for (const directory of [release, native, root, sdk, lib, engineering]) {
         if (fs.existsSync(directory)) await fs.promises.chmod(directory, 0o700)
       }
       await fs.promises.rm(temporary, { recursive: true, force: true })
@@ -340,7 +341,9 @@ test('sealed CPU package requires the selected release marker, full inventory, r
     const manifest = { schemaVersion: 'mathematical_research.calculation_package.v1', packageId: 'rh-calculations',
       sourceRevision: revision, gpuRelease: null, operations,
       runtime: [{ path: python, identity: 'sha256:' + await fileDigest(python) }],
-      files: [{ path: 'calculate.py', identity: 'sha256:' + hash('program') }] }
+      files: [{ path: 'calculate.py', identity: 'sha256:' + hash('program') },
+        { path: 'lib/libfixture.so', identity: 'sha256:' + hash('numeric') },
+        { path: 'engineering/README.md', identity: 'sha256:' + hash('private programs') }] }
     const member = async (name: string, text: string, mode = 0o444) => {
       const file = path.join(release, name)
       if (fs.existsSync(file)) await fs.promises.chmod(file, 0o600)
@@ -349,12 +352,16 @@ test('sealed CPU package requires the selected release marker, full inventory, r
       return { path: name, mode, type: 'file', bytes: Buffer.byteLength(text), sha256: hash(text) }
     }
     const program = 'native/research-calculation/calculate.py'
+    for (const directory of [lib, engineering]) await fs.promises.mkdir(directory, { mode: 0o700 })
+    const numeric = await member('native/research-calculation/lib/libfixture.so', 'numeric')
+    const guide = await member('native/research-calculation/engineering/README.md', 'private programs')
+    for (const directory of [lib, engineering]) await fs.promises.chmod(directory, 0o555)
     // The release metadata exceeds the package file limit and one ordinary
     // read buffer. Projecting it must not truncate or relax package checks.
     const unrelated = Array.from({ length: 2400 }, (_, i) =>
       ({ path: 'rest/' + i, type: 'file', mode: 0o444, bytes: 0, sha256: hash('') }))
     const install = async (changes: JsonObject = {}, marker: JsonObject = {}, includeProgram = true, sdkText?: string) => {
-      const entries = [...unrelated,
+      const entries = [...unrelated, numeric, guide,
         await member('.vector-mosaic-rh-mission-release.json', JSON.stringify({ ...record, ...marker })),
         await member('native/research-calculation/manifest.json', JSON.stringify({ ...manifest, ...changes }))]
       if (includeProgram) entries.push(await member(program, 'program', 0o555))
@@ -369,6 +376,7 @@ test('sealed CPU package requires the selected release marker, full inventory, r
     const pin = { packageId: manifest.packageId, identity: 'sha256:' + hash(JSON.stringify(manifest)) }
     assert.deepEqual(tools.calculationPackage, pin)
     assert.deepEqual(tools.operations, operations.map(row => ({ ...row, entrypoint: path.join(release, program) })))
+    assert.deepEqual(tools.engineering, { guide: path.join(release, guide.path), nativeSdk: null })
     await deployment.checkPackage({ calculationPackage: pin })
     for (const value of [pin.identity, null, { ...pin, root }, { ...pin, identity: 'bad' }]) {
       await assert.rejects(deployment.checkPackage({ calculationPackage: value }), /calculation_package_pin_invalid/)
@@ -388,15 +396,27 @@ test('sealed CPU package requires the selected release marker, full inventory, r
     }
     // The Host selects a companion only through the immutable product and
     // matching package. The staging SDK verifier checks the toolchain tree.
-    const descriptor = JSON.stringify({ target: 'fixture' })
+    const external = '/usr/lib/x86_64-linux-gnu/libmvec.so.1'
+    const runtime = { [external]: 'sha256:' + await fileDigest(external) }
+    const numerical = { 'libfixture.so': 'sha256:' + numeric.sha256 }
+    const descriptor = JSON.stringify({ target: 'fixture', runtime, numerical })
     const paired = { nativeSdk: 'sha256:' + hash(descriptor) }
     await install(paired)
     assert.deepEqual(await deployment.tools(), { state: 'invalid' })
     await install({}, {}, true, descriptor)
     await fs.promises.chmod(sdk, 0o555)
     assert.deepEqual(await deployment.tools(), { state: 'invalid' })
+    for (const mismatch of [{ runtime: { [external]: 'sha256:' + hash('different') }, numerical },
+      { runtime, numerical: { 'libfixture.so': 'sha256:' + hash('wrong') } },
+      { runtime: { ['/tmp/foreign']: runtime[external] }, numerical }, { runtime, numerical: {} }]) {
+      const data = JSON.stringify(mismatch)
+      await install({ nativeSdk: 'sha256:' + hash(data) }, {}, true, data)
+      assert.deepEqual(await deployment.tools(), { state: 'invalid' })
+    }
     await install(paired, {}, true, descriptor)
-    assert.equal((await deployment.tools()).state, 'installed')
+    const configured = await deployment.tools()
+    assert.equal(configured.state, 'installed')
+    assert.deepEqual(configured.engineering, { guide: path.join(release, guide.path), nativeSdk: paired.nativeSdk })
     await member(metadata, descriptor.replace('fixture', 'changed'))
     assert.deepEqual(await deployment.tools(), { state: 'invalid' })
     await install(paired, {}, true, '{}')
