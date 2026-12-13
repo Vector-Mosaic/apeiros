@@ -272,6 +272,9 @@ function retainedAdmissionDenial(original: ParticipantOperationState): boolean {
   if (tool === 'rh_mission_formal_grant' && (error?.code === 'participant_formal_case_decided' || error?.code === 'participant_formal_second_judgment_unneeded'
     || error?.code === 'participant_formal_grant_launch_pending')) return error.outcome === 'grant_not_issued'
   if (error?.outcome !== 'not_executed') return false
+  if (tool === 'rh_mission_admission' && error.code === 'participant_admission_empty_request') {
+    return isDeepStrictEqual(request?.arguments, {})
+  }
   if (tool === 'rh_mission_organization' && (error.code === 'participant_organization_input_invalid' || error.code === 'participant_formal_second_judgment_unneeded')) return true
   if ((tool === 'rh_mission_admission' || retainedReview) && error.code === 'intermediate_admission_terminal_field') return true
   if (tool === 'rh_mission' && error.code === 'mission_operation_request_invalid') return true
@@ -325,6 +328,10 @@ function organizationReadBusy(error: unknown, mode: 'mission_execution' | 'origi
     (owner as JsonObject).code === 'mission_operation_unavailable'
 }
 
+function formalPacketOpening(tool: string) {
+  return { tool, arguments: { mode: 'retrieve', page_size: 1 } }
+}
+
 function formalCursorFailure(error: unknown, tool: string, request: JsonObject): JsonObject | null {
   if (request.mode !== 'retrieve' || typeof request.cursor !== 'string' ||
       !(error instanceof MissionBridgeError) || error.exitCode !== 1 || error.terminationSignal !== null ||
@@ -336,7 +343,7 @@ function formalCursorFailure(error: unknown, tool: string, request: JsonObject):
   if (!code || !issue || typeof issue !== 'object' || Array.isArray(issue) || (issue as JsonObject).code !== code) return null
   return { error: { code }, correction: {
     message: 'Use the previous page’s continue_packet request unchanged. Each cursor is bound to its grant and page_size. If the request is unavailable or stale, reopen this assigned packet.',
-    reopen_call: { tool, arguments: { mode: 'retrieve', page_size: 1 } },
+    reopen_call: formalPacketOpening(tool),
   }, meaning: 'No page was returned.' }
 }
 
@@ -1439,9 +1446,8 @@ export class ParticipantMissionHost {
       ? planOpeningDelivery(snapshot.executive_orientation as unknown as JsonObject, continuity, workspaceRoot)
       : { initialContextText: JSON.stringify({ participant_continuity: continuity, assignment: target,
           ...(formalScope ? { target_retrieval_handle: exactOwnerRetrievalHandle(object(formalScope.target, 'formal assignment target')) } : {}),
-          ...(specialist ? { first_formal_call: {
-            tool: role === 'candidate_a1_reviewer' ? 'rh_mission_a1_review' : 'rh_mission_admission',
-            arguments: { mode: 'retrieve', page_size: 1 } } } : {}),
+          ...(specialist ? { first_formal_call: formalPacketOpening(
+            role === 'candidate_a1_reviewer' ? 'rh_mission_a1_review' : 'rh_mission_admission') } : {}),
           scientific_read: { tool: 'rh_mission_research_read', arguments: { mode: 'usage' } },
           meaning: 'The assignment is an attributed request, not mathematical authority. Shared scientific records remain available through deliberate exact reads.' }), portions: [] }
     const { instructionHierarchy, roleInstructions } = resolveParticipantInstructions(this.config.repoRoot, role, this.config.projectId)
@@ -2577,6 +2583,15 @@ export class ParticipantMissionHost {
             }
           }
         }
+      } else if (call.tool === 'rh_mission_admission' && (execution.role === 'admission_reviewer' || execution.role === 'admitter')
+          && isDeepStrictEqual(call.arguments, {})) {
+        // Only a new authenticated call reaches here. A retained receipt or a
+        // pending dispatch takes precedence over the shape of the old input.
+        output = { status: 'rejected', operation_id: originalId,
+          error: { code: 'participant_admission_empty_request', outcome: 'not_executed' },
+          owner_read: originalOperationRead(originalId),
+          correction: { message: 'Admission requires a mode. To open your assigned Case, use this call from your root thread.',
+            reopen_call: formalPacketOpening(call.tool) } }
       } else {
         const isFormalSubmit =
           (call.tool === 'rh_mission_a1_review' && String(argumentsObject.mode) === 'submit' && execution.role === 'candidate_a1_reviewer') ||
