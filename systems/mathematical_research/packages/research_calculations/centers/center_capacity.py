@@ -44,8 +44,8 @@ def cost(plan):
     # The independent checker scatters signed references in each active
     # process. Include the per-wire list heads and the cost of separate
     # interpreters. Allow for pointer arrays and decoded answers per
-    # pattern. Signed JSON is parsed in the coordinator, participant and
-    # independent calculation. The increments include observed transient
+    # pattern. The coordinator validates the signed JSON. The independent
+    # calculation reads it again. The increments include observed transient
     # copies on complete 8,192-pattern and 364,484-term worker runs.
     processes = min(patterns, len(os.sched_getaffinity(0)))
     scratch = processes * (geo.ROWS*64 + (4 << 20))

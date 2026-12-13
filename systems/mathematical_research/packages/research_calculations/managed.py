@@ -92,7 +92,16 @@ def publish(path, data, *, replace=False):
 
 def file_row(path):
     private(path, leaf=True)
-    return {"path": str(path), "size": path.stat().st_size, "identity": identity(path)}
+
+    def snapshot():
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode), "unexpected output type")
+        return info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mtime_ns
+
+    before = snapshot()
+    observed = identity(path)
+    require(snapshot() == before, "output changed while hashing")
+    return {"path": str(path), "size": before[2], "identity": observed}
 
 
 def declared_file(work, name, path, item):
@@ -407,7 +416,15 @@ class Monitor:
         return code
 
 
-def receipt(spec, destination, row, files, code):
+def checked_report(files, expected):
+    raw = files[0].read_bytes()
+    report = json.loads(raw)
+    expected[files[0]] = "sha256:" + hashlib.sha256(raw).hexdigest()
+    expected[files[1]] = "sha256:" + report["binding_sha256"]
+    return report
+
+
+def receipt(spec, destination, row, files, code, *, expected=None):
     params = spec["parameters"]
     scope = (FIRST_DERIVATIVE if params["operation"] == "eight" else
              FINITE_CENTER if "plan" in params or "batch" in params else CONTROL_CENTER)
@@ -419,6 +436,12 @@ def receipt(spec, destination, row, files, code):
                 continuation=("Run this exact package and parameters with the saved basis, new token and "
                               "fresh output paths. Supply verified delivery if the workspace changed."
                               if code == 75 else None))
+    if expected:
+        # Compare the identities actually delivered. Hashing separately here
+        # would both reread large matrices and let the two snapshots differ.
+        delivered = {Path(item["path"]): item["identity"] for item in data["files"]}
+        require(all(delivered.get(path) == value for path, value in expected.items()),
+                "receipt payload differs from checked calculation")
     publish(destination, data)
     print(json.dumps(dict(disposition=data["disposition"], stateReceiptPath=str(destination),
                           progress=data["progress"], files=data["files"])))
@@ -471,6 +494,7 @@ def run(get_installation):
             issue = "interrupted"
         require(code == 0, "calculation failed")
         require(monitor.latest["completed"] == monitor.latest["total"], "partial output")
+        expected = {}
         if audit:
             files = [data / "result.json", data / "run.json", work / "audit.json"]
             # Index the exact state before advertising completion. If this
@@ -496,11 +520,10 @@ def run(get_installation):
                     "audit identity differs")
         elif "batch" in spec["parameters"]:
             files = [data / "report.json", data / "binding.json"]
-            report = json.loads(files[0].read_bytes())
+            report = checked_report(files, expected)
             require(report["schema"] == "level90-sum.v1"
                     and report["jet_method"] == spec["parameters"].get("jetMethod", "literal")
                     and "sha256:" + report["batch_sha256"] == spec["inputs"][0]["identity"]
-                    and "sha256:" + report["binding_sha256"] == identity(files[1])
                     and report["centers"] == len(report["center_results"]) > 0
                     and ("parallel" in report) == parallel
                     and all(entry["index"] == i for i, entry in enumerate(report["center_results"]))
@@ -510,17 +533,17 @@ def run(get_installation):
                     and int(report["outer"]["error_numerator"]) >= 0, "batch coverage or enclosure differs")
         else:
             files = [data / "report.json", data / "binding.json", data / "center.request", data / "center.expected"]
-            report = json.loads(files[0].read_bytes())
+            report = checked_report(files, expected)
             record, = report["cases"]
+            expected[files[2]] = "sha256:" + record["input_sha256"]
+            expected[files[3]] = "sha256:" + record["response_sha256"]
             p = spec["parameters"]
             require(report["profile"] == "jet" and report["generation"]["rows"] == p["samples"]
                     and report["generation"]["method"] == p.get("jetMethod", "literal")
                     and record["rows"] == p["samples"]
                     and ("comparison" in record) == p.get("compare", False)
                     and ("reuse" in record) == ("reuse" in p)
-                    and ("folded_export" in record) == p.get("emitFolded", False)
-                    and identity(files[2]) == "sha256:" + record["input_sha256"]
-                    and identity(files[3]) == "sha256:" + record["response_sha256"], "center payload differs")
+                    and ("folded_export" in record) == p.get("emitFolded", False), "center payload differs")
             if "plan" in p:
                 original = json.loads((work / "center.txt").read_bytes())
                 require(record["labels"] == "plan" and report["input_kind"] == "level-90-research-center"
@@ -545,11 +568,11 @@ def run(get_installation):
             if record.get("folded_export", {}).get("eligible"):
                 folded = record["folded_export"]
                 alternate = [data / "center.folded.request", data / "center.folded.expected"]
-                require(identity(alternate[0]) == "sha256:" + folded["input_sha256"]
-                        and identity(alternate[1]) == identity(files[3]), "folded payload differs")
+                expected[alternate[0]] = "sha256:" + folded["input_sha256"]
+                expected[alternate[1]] = expected[files[3]]
                 files.extend(alternate)
         require(monitor.latest["completed"] == monitor.latest["total"], "incomplete check")
-        return receipt(spec, destination, monitor.sample(), files, 0)
+        return receipt(spec, destination, monitor.sample(), files, 0, expected=expected)
     except (OSError, ValueError, TypeError, KeyError, OverflowError, MemoryError, tarfile.TarError) as exc:
         if isinstance(exc, MemoryError) or getattr(exc, "errno", None) == errno.ENOMEM:
             issue = "out_of_memory"

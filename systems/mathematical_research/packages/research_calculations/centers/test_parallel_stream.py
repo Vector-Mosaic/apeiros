@@ -171,6 +171,39 @@ class Parallel(unittest.TestCase):
     def fail_unexpected(self):
         raise AssertionError("completed center was rescheduled")
 
+    def test_singleton_uses_inherited_plan_and_exact_canonical_binding(self):
+        parse = s.parse_batch
+        coordinator = os.getpid()
+
+        def once(raw, *, compact):
+            self.assertEqual(os.getpid(), coordinator, "participant decoded an inherited plan")
+            return parse(raw, compact=compact)
+
+        self.args.batch.write_bytes(self.raw + b"\n")
+        with patch.object(s, "parse_batch", side_effect=once) as decode:
+            self.assertEqual(self.run_with(lambda *_: 3), 0)
+            decode.assert_called_once_with(self.raw + b"\n", compact=True)
+        root = s.read(self.args.out / "binding.json")
+        self.assertEqual(root["stream"]["batch_sha256"], q.sha(self.raw + b"\n"))
+        for i, sign in enumerate((1, -1, 1)):
+            single = q.canonical({"schema": "level90-batch.v1", "plans": [plan(sign)]})
+            path = self.args.out / f"part-{i}/binding.json"
+            self.assertEqual(s.read(path)["batch_sha256"], q.sha(single))
+            self.assertEqual(root["parts"][i], [i, q.sha(q.canonical(plan(sign))), q.file_sha(path)])
+
+    def test_participant_checks_plan_and_runtime_against_slot_before_launch(self):
+        plans = s.parse_batch(self.raw, compact=True)
+        binding = parallel.identity(self.args, self.raw, plans)
+        run = binding["parts"][0][2]
+        with patch.object(parallel.os, "setsid"), patch.object(parallel.signal, "signal"):
+            with self.assertRaisesRegex(ValueError, "singleton binding"):
+                parallel.participant(self.args, 0, plans[1], run)
+            self.args.binary = self.args.batch
+            with self.assertRaisesRegex(ValueError, "singleton binding"):
+                parallel.participant(self.args, 0, plans[0], run)
+        self.assertFalse((self.root / "calls-0").exists())
+        self.assertFalse((self.args.out / "part-0/binding.json").exists())
+
     def test_saved_transfer_rebuilds_only_missing_rows(self):
         self.pause = 1
         self.assertEqual(self.run_with(lambda _, active, out: 1-len(active)), 75)

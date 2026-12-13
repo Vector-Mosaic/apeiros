@@ -444,13 +444,13 @@ def compare(config, state, case, result, request, answer, expected, outer):
             raise ArithmeticError("native shape or coverage mismatch")
         observed = canonical({k: stats.pop(k) for k in fields})
         if compact:
-            actual = tensor_module().compare_answer(answer, expected, suffix, observed)
+            result["response_sha256"], actual = tensor_module().compare_answer(answer, expected, suffix, observed)
         else:
             payload = answer.read_bytes()
             actual = payload + observed
             if len(payload) != len(expected) or actual != target:
                 raise ArithmeticError("native result disagrees with exact independent control")
-        answer.unlink()
+            answer.unlink()
         elapsed = time.perf_counter() - begin
         stats.update(method=method, measured_call_seconds=elapsed,
                      prepared_through_check_seconds=generation + elapsed)
@@ -606,7 +606,7 @@ def run_case(config, state, case, jets, last):
         result = {**case, "schedule_bytes": schedule_bytes,
                   "nonzeros": geo.SUPPORT*patterns if compact else sum(map(len, masks)),
                   "input_bytes": request.stat().st_size, "input_sha256": request_digest,
-                  "response_sha256": sha(expected), "outer": outer,
+                  "response_sha256": None if compact else sha(expected), "outer": outer,
                   "prepare_seconds": generation, "support_seconds": support_seconds,
                   "oracle_seconds": verification,
                   "trials": []}
@@ -621,7 +621,15 @@ def run_case(config, state, case, jets, last):
                 result["folded_export"] = export_folded(config, case, request, answer, expected, outer)
             # Only the original operation 3 can also serve as a GPU tile.
             os.replace(request, config.out / "center.request")
-            publish(config.out / "center.expected", expected)
+            destination = config.out / "center.expected"
+            if compact:
+                # The native writer already synced this private file. Every
+                # byte matched the independent result. A recovered run checks
+                # the final file against the same digest before reporting.
+                os.replace(answer, destination)
+                sync_directory(config.out)
+            else:
+                publish(destination, expected)
         return result
 
 

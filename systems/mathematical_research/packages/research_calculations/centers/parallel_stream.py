@@ -7,6 +7,7 @@ from collections import deque
 from contextlib import contextmanager, redirect_stdout
 import errno
 import fcntl
+import hashlib
 import io
 import json
 import multiprocessing
@@ -41,13 +42,17 @@ def locked(path):
         os.close(fd)
 
 
-def singleton(plan):
-    # parse_batch already checked and canonicalized these exact UTF-8 bytes.
-    return b'{"plans":[' + plan[0] + b'],"schema":"level90-batch.v1"}'
+def singleton_digest(plan):
+    # Bind the exact canonical singleton without copying the potentially
+    # large payload to wrap it in a temporary one-element batch.
+    digest = hashlib.sha256(b'{"plans":[')
+    digest.update(plan[0])
+    digest.update(b'],"schema":"level90-batch.v1"}')
+    return digest.hexdigest()
 
 
 def child_binding(base, plan):
-    return {**base, "batch_sha256": q.sha(singleton(plan))}
+    return {**base, "batch_sha256": singleton_digest(plan)}
 
 
 def identity(args, raw, plans):
@@ -62,7 +67,7 @@ def identity(args, raw, plans):
             "sources": {Path(f).name: q.file_sha(Path(f)) for f in sources}}
 
 
-def participant(args, i, plan):
+def participant(args, i, plan, expected_run):
     # Linux fork inherits the outer directory lock, so the parent cannot be
     # replaced while a participant still owns its slot. Route group stops via
     # the coordinator and the stream's own orderly stop protocol.
@@ -70,10 +75,14 @@ def participant(args, i, plan):
     signal.signal(signal.SIGINT, stream.request_stop)
     os.setsid()
     path = args.out / f"part-{i}"
-    child = SimpleNamespace(binary=args.binary, out=path, comparator=None, jet_library=args.jet_library,
-                            batch=SimpleNamespace(read_bytes=lambda: singleton(plan)))
+    child = SimpleNamespace(binary=args.binary, out=path, comparator=None, jet_library=args.jet_library)
     with locked(path), redirect_stdout(io.StringIO()):
-        code = stream.run(child)
+        # The tuple inherited by fork contains only immutable values. Check
+        # its exact singleton bytes and the current runtime independently
+        # against the parent's slot. qualify.py still parses current.plan.
+        binding = stream.identity_for_digest(child, singleton_digest(plan))
+        require(q.sha(q.canonical(binding)) == expected_run, "singleton binding mismatch")
+        code = stream.run_validated(child, [plan], binding)
     raise SystemExit(code)
 
 
@@ -104,7 +113,6 @@ def recover(root, i, plan, binding, run, *, finished=False):
         if not names and not finished:
             return 0, None
         base = binding["stream"]
-        slot = child_binding(base, plan)
         index, digest, child_run = binding["parts"][i]
         require(index == i and digest == plan[1] and "binding.json" in names
                 and q.file_sha(path / "binding.json") == child_run, "singleton binding mismatch")
@@ -130,7 +138,7 @@ def recover(root, i, plan, binding, run, *, finished=False):
             return rows, None
         require(not (path / "active").exists() and "current.plan" not in names, "unexpected finished scratch")
         if finished or "report.json" in names:
-            report = summary(entries, slot["batch_sha256"], child_run, base["jet"])
+            report = summary(entries, singleton_digest(plan), child_run, base["jet"])
             require("report.json" in names and (path / "report.json").read_bytes() == q.canonical(report),
                     "singleton report differs from checked contribution")
         result = dict(entries[0], run=run, index=i, part_binding_sha256=child_run)
@@ -229,7 +237,8 @@ def dispatch(args, plans, binding, run, results, progress):
                         if stream.stopping:
                             break
                         i = pending.popleft()
-                        process = context.Process(target=participant, args=(args, i, plans[i]))
+                        process = context.Process(target=participant,
+                                                  args=(args, i, plans[i], binding["parts"][i][2]))
                         process.start()
                         active[i] = process
                         progress.stats["launched"] += 1
@@ -296,6 +305,7 @@ def run(args):
     raw = args.batch.read_bytes()
     plans = stream.parse_batch(raw, compact=True)
     binding = identity(args, raw, plans)
+    del raw
     root = args.out
     encoded = q.canonical(binding)
     run_id = q.sha(encoded)

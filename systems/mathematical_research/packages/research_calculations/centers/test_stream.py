@@ -80,14 +80,41 @@ class StreamTests(unittest.TestCase):
         return {"status": "completed", "verified_cases": 1, "sha256": q.sha(raw)}
 
     def test_reject_invalid_batches_before_launch(self):
+        sample = q.canonical(example())
         for raw in (b'{"schema":"level90-batch.v1","plans":[]}',
                     b'{"schema":"level90-batch.v1","plans":[],"plans":[]}',
+                    sample.replace(b'"c":0', b'"c":0,"\\u0063":0', 1),
+                    sample.replace(b'"pattern":0', b'"pattern":0,"pattern":0', 1),
+                    sample.replace(b'"x":[1,8]', b'"x":[1,8],"x":[1,8]', 1),
+                    sample.replace(b'"sign":1', b'"spare":1', 1),
+                    sample.replace(b'"j":4', b'"j":true', 1),
+                    sample.replace(b'"y":2', b'"y":2.0', 1),
+                    q.canonical(dict(example(), plans=[["payload", "digest", 1, 1]])),
                     q.canonical(dict(example(), extra=True)),
                     q.canonical(dict(example(), plans=[*example()["plans"], {}]))):
             self.args.batch.write_bytes(raw)
             with self.assertRaises(ValueError):
                 batch.run(self.args)
         self.assertEqual(self.invoked, [])
+
+    def test_decode_once_preserves_canonical_order_and_compact_policy(self):
+        sample = example()
+        tail = sample["plans"][1]
+        tail["characters"].append({"j": -3, "b": 5, "c": -90})
+        tail["terms"].extend([{"pattern": 1, "x": -90, "y": 90, "sign": sign} for sign in (1, -1)])
+        raw = json.dumps(sample, indent=2).encode()
+        expected = []
+        for obj in sample["plans"]:
+            payload = q.canonical(obj)
+            plan = batch.geo.parse_plan(payload)
+            expected.append((payload, plan.sha256, len(plan.characters), len(plan.terms)))
+        with patch.object(batch.geo, "parse_plan", side_effect=AssertionError("reparsed canonical plan")):
+            self.assertEqual(batch.parse_batch(raw), expected)
+            # Only the second center exceeds an expanded selector count.
+            with patch.object(batch.geo, "SUPPORT", 1 << 31):
+                with self.assertRaisesRegex(ValueError, "32-bit coverage"):
+                    batch.parse_batch(raw)
+                self.assertEqual(batch.parse_batch(raw, compact=True), expected)
 
     def test_transfer_mid_center_and_exact_ordered_sum(self):
         self.stop = 1

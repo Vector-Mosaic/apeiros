@@ -72,26 +72,32 @@ def unpack(path):
 
 
 def parse_batch(raw, *, compact=False):
-    def unique(pairs):
+    def decode_object(pairs):
         obj = dict(pairs)
         require(len(obj) == len(pairs), "duplicate batch or plan field")
-        return obj
+        if obj.get("schema") != "level90-plan.v1":
+            return obj
+        # JSON decodes bottom up. Retain only the immutable payload and
+        # validated counts as each center closes, so its character and term
+        # dictionaries can be released before the next center is decoded.
+        _, _, characters, terms = geo.plan_fields(obj, compact=compact)
+        payload = q.canonical(obj)
+        return payload, q.sha(payload), len(characters), len(terms)
 
-    data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+    data = json.loads(raw.decode("utf-8"), object_pairs_hook=decode_object)
+    # Only decode_object can produce a tuple. Arrays on the wire are lists.
     require(type(data) is dict and set(data) == {"schema", "plans"}
             and data["schema"] == "level90-batch.v1" and type(data["plans"]) is list
-            and data["plans"], "expected a nonempty level90-batch.v1")
-    # Validate all centers before the first launch. Preserve duplicates and
-    # the original ordering, with canonical per-plan bytes for the jet reader.
-    plans = []
-    for obj in data["plans"]:
-        payload = q.canonical(obj)
-        plan = geo.parse_plan(payload, compact=compact)
-        plans.append((payload, plan.sha256, len(plan.characters), len(plan.terms)))
-    return plans
+            and data["plans"] and all(type(plan) is tuple for plan in data["plans"]),
+            "expected a nonempty level90-batch.v1")
+    return data["plans"]
 
 
 def identity(args, raw):
+    return identity_for_digest(args, q.sha(raw))
+
+
+def identity_for_digest(args, batch_sha):
     import flint
     files = [Path(__file__), Path(geo.__file__), Path(q.__file__),
              Path(q.jets_module().__file__), args.binary, Path(sys.executable)]
@@ -99,7 +105,7 @@ def identity(args, raw):
         files += [args.comparator, HERE.parent / "choice.py"]
     elif getattr(args, "jet_library", None):
         files.append(Path(q.tensor_module().__file__))
-    return {"schema": "level90-stream.v1", "batch_sha256": q.sha(raw),
+    return {"schema": "level90-stream.v1", "batch_sha256": batch_sha,
             "python": sys.version, "flint": flint.__version__,
             "bootstrap": q.sha(BOOTSTRAP.encode()) if sys.flags.isolated else None,
             "versions": [q.file_sha(path) for path in files],
@@ -406,6 +412,12 @@ def run(args):
     raw = args.batch.read_bytes()
     plans = parse_batch(raw, compact=bool(getattr(args, "jet_library", None) and not args.comparator))
     binding = identity(args, raw)
+    del raw
+    return run_validated(args, plans, binding)
+
+
+def run_validated(args, plans, binding):
+    """Run coordinator-validated plan tuples under the caller's directory lock."""
     jet = binding["jet"]
     run_id = q.sha(q.canonical(binding))
     out = args.out

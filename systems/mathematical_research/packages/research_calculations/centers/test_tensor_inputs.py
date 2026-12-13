@@ -66,7 +66,8 @@ class TensorInputs(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory)/"out"
             out.write_bytes(expected)
-            result = tensor.compare_answer(out, expected, b"123", b"123")
+            body, result = tensor.compare_answer(out, expected, b"123", b"123")
+            self.assertEqual(body, hashlib.sha256(expected).hexdigest())
             self.assertEqual(result, hashlib.sha256(expected+b"123").hexdigest())
             with self.assertRaises(ArithmeticError):
                 tensor.compare_answer(out, expected, b"123", b"124")
@@ -74,6 +75,29 @@ class TensorInputs(unittest.TestCase):
                 out.write_bytes(wrong)
                 with self.assertRaises(ArithmeticError):
                     tensor.compare_answer(out, expected, b"123", b"123")
+
+    def test_reject_shared_or_changed_output_during_comparison(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)/"out"
+            out.write_bytes(b"123")
+            alias = Path(directory)/"alias"
+            alias.hardlink_to(out)
+            with self.assertRaisesRegex(ArithmeticError, "private file"):
+                tensor.compare_answer(out, b"123", b"", b"")
+            alias.unlink()
+            alias.symlink_to(out)
+            with self.assertRaisesRegex(ArithmeticError, "private file"):
+                tensor.compare_answer(alias, b"123", b"", b"")
+            alias.unlink()
+
+            class Replaced(bytes):
+                def __getitem__(self, key):
+                    alias.write_bytes(b"123")
+                    alias.replace(out)
+                    return super().__getitem__(key)
+
+            with self.assertRaisesRegex(ArithmeticError, "changed"):
+                tensor.compare_answer(out, Replaced(b"123"), b"", b"")
 
     def test_lazy_columns_keep_the_entire_signed_value(self):
         rows = [[(2**173+j)*(-1)**(i+j) for j in range(geo.COLUMNS)] for i in (0,1,2)]

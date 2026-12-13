@@ -8,6 +8,7 @@ import hashlib
 import mmap
 import multiprocessing
 import os
+import stat
 import struct
 import sys
 
@@ -148,11 +149,20 @@ def oracle(plan, masks, jets, library, resources):
 
 
 def compare_answer(answer, expected, exact, observed):
-    """Match the complete response, using a bounded read for even the largest plans."""
-    if observed != exact or os.stat(answer).st_size != len(expected):
+    """Match all bytes and return the response and response-plus-sum digests."""
+    def snapshot(info):
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ArithmeticError("tensor answer must be one private file")
+        return info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mtime_ns
+
+    original = answer.lstat()
+    version = snapshot(original)
+    if observed != exact or original.st_size != len(expected):
         raise ArithmeticError("tensor outer result or coverage differs")
     digest = hashlib.sha256()
-    with answer.open("rb") as stream:
+    with os.fdopen(os.open(answer, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        if snapshot(os.fstat(stream.fileno())) != version:
+            raise ArithmeticError("tensor answer replaced before comparison")
         offset = 0
         while payload := stream.read(1 << 20):
             if payload != expected[offset:offset+len(payload)]:
@@ -163,5 +173,8 @@ def compare_answer(answer, expected, exact, observed):
             offset += len(payload)
         if offset != len(expected):
             raise ArithmeticError("incomplete tensor answer")
+        if snapshot(answer.lstat()) != version or snapshot(os.fstat(stream.fileno())) != version:
+            raise ArithmeticError("tensor answer changed during comparison")
+    response = digest.hexdigest()
     digest.update(exact)
-    return digest.hexdigest()
+    return response, digest.hexdigest()

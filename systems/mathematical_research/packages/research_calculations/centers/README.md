@@ -432,6 +432,14 @@ Compare every response byte and the exact outer value. Expect the same
 response digest, signed result and error terms as the expanded control
 on identical rows. The request digests differ by encoding.
 
+For a compact plan the native writer syncs a private output file.
+Compare it in bounded pieces against the independently generated matrix.
+Record the matrix digest before extending the same hash with the signed
+sum. Move that checked file into place and sync the directory. Recheck
+the published files on completion or recovery. The managed adapter must
+match the report, binding and payloads to the digests in the actual
+receipt. A changed file invalidates the result.
+
 ### Integer contraction and evaluation
 
 The expanded CPU input (`center.request`) begins with `RHMATH01`,

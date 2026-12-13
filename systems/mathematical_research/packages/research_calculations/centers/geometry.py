@@ -53,25 +53,30 @@ def parse_plan(data, *, compact=False):
             raise ValueError("duplicate plan field")
         return obj
 
+    obj = json.loads(data.decode("utf-8"), object_pairs_hook=unique)
+    center, n, characters, terms = plan_fields(obj, compact=compact)
+    descriptions = tuple((d["j"], d["b"], d["c"]) for d in characters)
+    schedule = tuple((t["pattern"], t["x"], t["y"], t["sign"]) for t in terms)
+    return Plan(hashlib.sha256(data).hexdigest(), center, n, descriptions, schedule)
+
+
+def plan_fields(obj, *, compact=False):
+    """Validate one duplicate-checked JSON object without copying either large list."""
     def fields(obj, names):
         if type(obj) is not dict or set(obj) != set(names):
             raise ValueError("invalid plan fields")
         return tuple(obj[k] for k in names)
 
-    def integers(items):
-        if not all(type(i) is int for i in items):
-            raise ValueError("expected integer plan fields")
-        return items
-
     def fraction(pair):
         if type(pair) is not list or len(pair) != 2:
             raise ValueError("expected rational coordinate pair")
-        num, den = integers(pair)
+        num, den = pair
+        if type(num) is not int or type(den) is not int:
+            raise ValueError("expected integer plan fields")
         if den <= 0:
             raise ValueError("nonpositive denominator")
         return Fraction(num, den)
 
-    obj = json.loads(data.decode("utf-8"), object_pairs_hook=unique)
     schema, point, n, characters, terms = fields(obj, ("schema", "center", "n", "characters", "terms"))
     if schema != "level90-plan.v1" or type(n) is not int or n <= 1 or math.gcd(n, L) != 1:
         raise ValueError("invalid center plan schema or character modulus")
@@ -82,18 +87,28 @@ def parse_plan(data, *, compact=False):
             or (not compact and len(characters) * SUPPORT >= 1 << 32)
             or type(terms) is not list or not 0 < len(terms) < 1 << 32):
         raise ValueError("invalid plan count or 32-bit coverage")
-    descriptions = tuple(integers(fields(c, ("j", "b", "c"))) for c in characters)
-    if any(c % 90 for _, _, c in descriptions):
-        raise ValueError("character transformation outside Gamma0(90)")
-    schedule = tuple(integers(fields(t, ("pattern", "x", "y", "sign"))) for t in terms)
-    seen = set()
-    for p, x, y, sign in schedule:
-        if not 0 <= p < len(descriptions) or abs(x) > 90 or abs(y) > 90 or sign not in (-1, 1):
+    # Exact arity plus required integer values excludes both missing and
+    # extra fields without a temporary set and tuple per character or term.
+    for d in characters:
+        if type(d) is not dict or len(d) != 3:
+            raise ValueError("invalid plan fields")
+        if type(d.get("j")) is not int or type(d.get("b")) is not int or type(d.get("c")) is not int:
+            raise ValueError("expected integer plan fields")
+        if d["c"] % 90:
+            raise ValueError("character transformation outside Gamma0(90)")
+    seen = bytearray(len(characters))
+    for t in terms:
+        if type(t) is not dict or len(t) != 4:
+            raise ValueError("invalid plan fields")
+        p, x, y, sign = t.get("pattern"), t.get("x"), t.get("y"), t.get("sign")
+        if type(p) is not int or type(x) is not int or type(y) is not int or type(sign) is not int:
+            raise ValueError("expected integer plan fields")
+        if not 0 <= p < len(characters) or abs(x) > 90 or abs(y) > 90 or sign not in (-1, 1):
             raise ValueError("invalid evaluation index, point or sign")
-        seen.add(p)
-    if len(seen) != len(descriptions):
+        seen[p] = 1
+    if 0 in seen:
         raise ValueError("unreferenced character in plan")
-    return Plan(hashlib.sha256(data).hexdigest(), (x0, y0), n, descriptions, schedule)
+    return (x0, y0), n, characters, terms
 
 
 @lru_cache(maxsize=1)
