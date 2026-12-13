@@ -34,6 +34,12 @@ PROGRAM = ("native.py", "controls.py", "replay.py", "tail.py", "footprint.py",
            "twists.py", "block_groups.py")
 
 
+def program_digests():
+    files = [Path(__file__).with_name(name) for name in PROGRAM]
+    files.append(Path(__file__).resolve().parents[1] / "guest_capacity.py")
+    return {path.name: hash_file(path) for path in files}
+
+
 class Stopping(Exception):
     pass
 
@@ -242,7 +248,7 @@ class Run:
         from flint import __version__ as flint_version
         provenance = {
             "schema": "rh.eight.v1",
-            "program": {k: hash_file(Path(__file__).with_name(k)) for k in PROGRAM},
+            "program": program_digests(),
             "checkpoints": args.checkpoints,
             "native": hash_file(args.lib),
             "gp": hash_file(Path(shutil.which("gp"))),

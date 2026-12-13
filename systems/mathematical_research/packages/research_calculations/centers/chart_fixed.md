@@ -14,7 +14,7 @@ Use the workstation staging environment from [the Cartesian benchmark](chart_fou
 on an x86-64-v4 CPU exposing AVX-512 IFMA. Use the explicit ISA below
 to match the library's CPU check. Build only the translation unit
 below. It includes the original Cartesian source so both native entry
-points use the same unmodified eta and Fourier routines. Set PLAN to a
+points use the same validation, eta and Fourier routines. Set PLAN to a
 private level90-plan.v1 and use a fresh directory per invocation.
 
 ~~~sh
@@ -50,16 +50,42 @@ uses the same fixed kernel and [sheet orbits](sheet_orbits.py), with
 durable groups, selective recovery and a tighter analytic certificate.
 The standalone comparison here retains its original common model charge.
 
+## Chart storage and timings
+
+For each band and degree j the [shared transform](chart_fourier.cpp)
+computes the finite 320-bit ball for j! Hⱼ. Each chart index belongs
+to exactly one band. Before the next transform overwrites those balls,
+the thread running that band checks both components and encodes Hⱼ
+in slot j of the target chart. Its private [preparation worker](chart_fixed_prepare.hpp)
+multiplies by a ball for 2¹⁸⁰/j! and checks the full rounding discrepancy
+described below. All threads finish their checks before any transport.
+A failed band or nonfinite ball returns code 4. An out-of-range or
+insufficiently accurate fixed conversion returns code 5.
+
+The fixed chart table takes 180 × 64 bytes per chart, or 88,876,800
+bytes for 7,715 charts. It requires no parallel table of all 320-bit
+chart coefficients. The sample and spectrum arrays, the temporary
+folded modes and transform outputs on active threads, the wire matrix
+and the other working storage still contribute to peak memory. The
+independent 320-bit transport retains its own full ball table.
+
 Read the following times in report.json.
 
 * The literal control runs once. The native trials alternate which method
   runs first. The native spectrum and charts are regenerated on each call.
   The same exact mapping of HNFs to charts is computed once.
-* The median transport time for each method includes its own data
-  preparation after chart generation, the actual transform and the final
-  Q144 integers and Q192 radii. In the fixed case this includes removing
-  the factorials, verifying all 320-bit balls, encoding the constants and
-  running the vector arithmetic.
+* The native `sample` and `spectrum` phases evaluate the cusp samples
+  and form their normalized Fourier coefficients. The `horizontal`
+  phase includes chart allocation, folding, transforms and checked
+  chart storage. In the fixed path this includes removing the factorials,
+  verifying the balls and encoding Q180. The control copies the weighted
+  balls in reverse degree order for its convolution.
+* The median `transport` time covers coordinate preparation, the
+  polynomial transform and the final Q144 integers and Q192 radii.
+  It starts with a ready chart table. For comparisons against a method
+  that converts a whole ball table during transport, add `horizontal`
+  and `transport` within each trial before computing a median. Compare
+  full calls to include setup, final cleanup and Python unpacking.
 * The method median including geometry adds the entire shared geometry
   cost to each median call time. The CPU totals include completed child
   work. External measurement of publication, filesystem checkpoints or
@@ -178,4 +204,6 @@ inside the allowed magnitude. A separate scalar calculation on unbounded
 integers emulates the discarded products, negative carries, final
 rounding and radius. Malformed fixed digits, unsupported coordinates,
 invalid row selectors and an error hidden by the common analytic
-allowance must be detected.
+allowance must be detected. A physical multi-band test compares the
+two Fourier paths after reordering and repeating wires. A synthetic
+oversized Fourier coefficient must fail before transport.

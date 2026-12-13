@@ -169,6 +169,30 @@ class Transport(unittest.TestCase):
         self.assertLess(magnitude,1<<27)
         self.assertLess(error,F(1,1<<146))
 
+    def test_horizontal_conversion_and_wire_order(self):
+        # Real bands in a permuted wire order, repeating the first row
+        # in a partial final vector. Exercise the actual DFT output path.
+        ids = [15,1,4,8,14,9,5,11,2,6,3,0,13,10,12,7,15]
+        data = cf.layout((F(-2,7),F(13,19)),ids)
+        self.assertGreater(len(data.bands),1)
+        self.assertLess(len(data.charts),len(ids))
+        baseline = cf.Native(Path(os.environ["CHART_FIXED_LIBRARY"]))
+        control,_ = baseline.generate(data)
+        fixed,_ = self.engine.generate(data)
+        trial.transport_check(control,fixed,len(ids))
+        self.assertEqual(fixed[0][:cf.STRIDE],fixed[0][-cf.STRIDE:])
+        self.assertEqual(fixed[1][0],fixed[1][-1])
+
+    def test_horizontal_rejects_oversized_coefficient(self):
+        # Synthetic eta quotient, confined to this call. At the zero
+        # cusp its denominator contains eta(360i)^2, giving large finite
+        # coefficients. Reject in conversion before the transport runs.
+        engine = trial.Fixed(Path(os.environ["CHART_FIXED_LIBRARY"]))
+        engine.eta[:] = [1,90]*6 + ([0]*6+[1,1])*4
+        data = cf.Layout([(0,-1,1,0,90)],[(0,30,1,8)],[(0,0)],coordinates([(0,IDENTITY)]))
+        with self.assertRaisesRegex(ArithmeticError,r"enclosure \(5\)"):
+            engine.generate(data)
+
     def test_all_lanes_and_partial_groups(self):
         for n in range(4,17):
             records = [(i%4,GEOMETRY[i%6]) for i in range(n)]

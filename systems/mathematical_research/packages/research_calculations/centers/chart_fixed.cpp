@@ -264,86 +264,22 @@ int evaluate(const Complex *charts,size_t nc,const Byte *coords,size_t rows,Byte
     return bad ? 7 : 0;
 }
 
-// The same cusp sample, spectrum and band routines as cartesian_jets.
-// Keep their data as 320-bit balls through independent chart preparation.
-int trial(const int *eta,const Cusp *sheets,int ns,const Band *bands,int nb,
-          const Target *targets,int nc,const Byte *coords,size_t coord_bytes,
-          Byte *output,size_t length,double *timing) {
-    auto rows=length/output_size;
-    if (ns<1 || ns>16 || nb<1 || nb>nc || nc>64512 || rows>64512 ||
-        length%output_size || rows<size_t(nc) || coord_bytes!=rows*coordinates) return 1;
-    for (int j=0; j<44; ++j)
-        if (j<12 ? eta[j]<1 || eta[j]>90 : eta[j]<0 || eta[j]>=12) return 1;
-    std::vector<int> offsets(ns+1);
-    for (int i=0; i<ns; ++i) {
-        const auto &s=sheets[i];
-        if (slong(s.a)*s.d-slong(s.b)*s.c!=1 ||
-            s.width!=period/std::gcd(slong(s.c)*s.c,slong(period))) return 2;
-        offsets[i+1]=offsets[i]+density*s.width;
+// Each index belongs to one band. Its writer converts j! H_j directly
+// from the live 320-bit ball to the jth Q180 coefficient, retaining only
+// the fixed table for transport. Each OpenMP thread owns its FLINT scratch.
+struct FixedCharts {
+    std::unique_ptr<Complex[]> charts;
+    explicit FixedCharts(int nc)
+        :charts(std::make_unique_for_overwrite<Complex[]>(size_t(nc)*terms)) {}
+    auto writer() const {
+        return [out=charts.get(),worker=Worker{}](int index,int j,acb_srcptr v) mutable {
+            return worker.chart_term(v,j,out[index*terms+j]);
+        };
     }
-    std::vector<std::vector<int>> members(nb);
-    for (int j=0; j<nb; ++j) {
-        const auto &b=bands[j];
-        if (b.cusp<0 || b.cusp>=ns || b.level<0 || b.columns<1 || b.columns>5 ||
-            b.last<1 || b.last>=density*sheets[b.cusp].width) return 3;
+    int transport(int nc,const Byte *coords,size_t rows,Byte *output) const {
+        return evaluate(charts.get(),nc,coords,rows,output);
     }
-    for (int i=0; i<nc; ++i) {
-        auto t=targets[i];
-        if (t.band<0 || t.band>=nb) return 3;
-        auto &b=bands[t.band];
-        if (t.position<0 || t.position>=sheets[b.cusp].width*b.columns) return 3;
-        members[t.band].push_back(i);
-    }
-    for (auto &m:members) if (m.empty()) return 3;
-    auto clock=Clock::now();
-    auto record=[&](int i) {
-        auto now=Clock::now();
-        timing[i]=std::chrono::duration<double>(now-clock).count();
-        clock=now;
-    };
-    V samples(offsets.back()), modes(offsets.back());
-    #pragma omp parallel
-    {
-        Sample sample;
-        #pragma omp for schedule(dynamic,8)
-        for (int p=0; p<offsets.back(); ++p) {
-            int i=int(std::upper_bound(offsets.begin(),offsets.end(),p)-offsets.begin())-1;
-            sample.evaluate(samples[p],sheets[i],p-offsets[i],eta);
-        }
-    }
-    record(0);
-    #pragma omp parallel for schedule(dynamic)
-    for (int i=0; i<ns; ++i) {
-        int size=offsets[i+1]-offsets[i];
-        auto values=modes[offsets[i]];
-        acb_dft(values,samples[offsets[i]],size,prec);
-        for (int j=0; j<size; ++j) acb_div_ui(values+j,values+j,size,prec);
-    }
-    record(1);
-    V table(slong(nc)*terms);
-    bool bad=false;
-    #pragma omp parallel for schedule(dynamic) reduction(||:bad)
-    for (int i=0; i<nb; ++i) {
-        int k=bands[i].cusp;
-        if (!build(bands[i],sheets[k].width,members[i],targets,modes[offsets[k]],table.p))
-            bad=true;
-    }
-    if (bad) return 4;
-    record(2);
-    auto charts=std::make_unique_for_overwrite<Complex[]>(size_t(nc)*terms);
-    #pragma omp parallel reduction(||:bad)
-    {
-        Worker worker;
-        #pragma omp for schedule(static)
-        for (int i=0; i<nc; ++i) {
-            if (!worker.chart(table[i*terms],charts.get()+i*terms)) bad=true;
-        }
-    }
-    if (bad) return 5;
-    int result=evaluate(charts.get(),nc,coords,rows,output);
-    record(3);
-    return result;
-}
+};
 
 } // namespace fixed_jet
 
@@ -351,8 +287,8 @@ extern "C" int cartesian_fixed(const int *eta,const Cusp *sheets,int ns,const Ba
                                const Target *targets,int nc,const Byte *coords,size_t coord_bytes,
                                Byte *output,size_t length,double *timing) {
     try {
-        return fixed_jet::trial(eta,sheets,ns,bands,nb,targets,nc,coords,coord_bytes,
-                                output,length,timing);
+        return generate<fixed_jet::FixedCharts>(eta,sheets,ns,bands,nb,targets,nc,coords,
+                                                coord_bytes,output,length,timing);
     } catch (...) { return 8; }
 }
 

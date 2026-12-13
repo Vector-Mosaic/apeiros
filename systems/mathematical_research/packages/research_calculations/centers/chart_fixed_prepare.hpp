@@ -140,14 +140,12 @@ public:
         arf_clear(twice);
     }
 
-    bool chart(acb_srcptr source, Complex *values) {
-        if (!source || !values) return false;
-        for (int j = 0; j < terms; ++j) {
-            auto entry = source+(terms-1-j);
-            if (!coefficient(acb_realref(entry), j, values[j].re) ||
-                !coefficient(acb_imagref(entry), j, values[j].im)) return false;
-        }
-        return true;
+    // The horizontal transform presents j! H_j directly in degree order.
+    // Verify both components before transport can consume the chart table.
+    bool chart_term(acb_srcptr entry, int j, Complex &out) {
+        return entry && j>=0 && j<terms &&
+               coefficient(acb_realref(entry), j, out.re) &&
+               coefficient(acb_imagref(entry), j, out.im);
     }
 
     bool coordinates(const unsigned char *raw, Complex *values) {

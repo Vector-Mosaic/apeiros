@@ -45,6 +45,9 @@ MEMBERS = {
 GROUPED_EIGHT = re.compile(r"run\.json|blocks/" + PACK_NAME)
 BATCH_MEMBERS = re.compile(
     r"binding\.json|partial/center-\d+\.json|active/(?:binding\.json|partial/jet-\d+\.(?:json|q144))")
+PARALLEL_MEMBERS = re.compile(
+    r"binding\.json|part-(?:0|[1-9][0-9]*)/(?:binding\.json|partial/center-0\.json|"
+    r"active/(?:binding\.json|partial/jet-(?:0|[1-9][0-9]*)\.(?:json|q144)))")
 BOOTSTRAP = """import runpy,sys
 from pathlib import Path
 script = Path(sys.argv[1])
@@ -116,6 +119,17 @@ def jet_methods(manifest):
     return methods
 
 
+def parallel_batch(parameters, manifest):
+    require(set(parameters) <= {"operation", "calculationPackage", "batch", "jetMethod", "parallelCenters"}
+            and parameters["operation"] == "level90" and isinstance(parameters.get("batch"), str)
+            and parameters.get("jetMethod", "literal") in jet_methods(manifest),
+            "declare one ordered center batch without single-center controls")
+    selected = parameters.get("parallelCenters", False)
+    require(type(selected) is bool and (not selected or parameters.get("jetMethod") == "chart-fixed"),
+            "parallelCenters requires a chart-fixed batch")
+    return selected
+
+
 def shapes(spec, work, run, manifest=None):
     parameters, inputs = spec["parameters"], spec["inputs"]
     operation = parameters["operation"]
@@ -129,11 +143,12 @@ def shapes(spec, work, run, manifest=None):
             require("plan" in parameters or "batch" in parameters, "jetMethod requires a full plan or batch")
             common.add("jetMethod")
         if "batch" in parameters:
-            require(set(parameters) == common | {"batch"} and len(inputs) == 1,
-                    "declare one ordered center batch without single-center controls")
+            parallel = parallel_batch(parameters, manifest)
+            require(len(inputs) == 1, "declare one ordered center batch")
             path = declared_file(work, "batch", parameters["batch"], inputs[0])
-            return ("centers/stream.py", ["--batch", path, "--out", str(run),
-                                          "--binary", str(ROOT / "bin/contract"), *native]), None
+            program = "centers/parallel_stream.py" if parallel else "centers/stream.py"
+            return (program, ["--batch", path, "--out", str(run),
+                              "--binary", str(ROOT / "bin/contract"), *native]), None
         require(set(parameters) <= common | {"samples", "compare", "patterns", "emitFolded", "reuse", "plan"},
                 "wrong level90 fields")
         supplied = [name for name in ("plan", "reuse") if name in parameters]
@@ -199,16 +214,22 @@ def eight_options(parameters):
     return declared, args
 
 
-def estimate(parameters):
-    require(parameters.get("operation") == "eight", "estimate expects eight parameters")
-    names, args = eight_options(parameters)
+def estimate(parameters, manifest=None):
+    if parameters.get("operation") == "level90":
+        require(parallel_batch(parameters, manifest), "estimate requires a parallel center batch")
+        names, args = ("batch",), []
+        program = "centers/center_capacity.py"
+    else:
+        require(parameters.get("operation") == "eight", "estimate expects eight or a parallel center batch")
+        names, args = eight_options(parameters)
+        program = "eight/replay.py"
+        args.insert(0, "estimate")
     for name in names:
         require(isinstance(parameters[name], str) and not Path(parameters[name]).is_absolute(),
                 "use a relative input file")
         file = private(Path.cwd() / parameters[name], leaf=True)
         args.extend(["--" + name, str(file)])
-    command = ["/usr/bin/python3", "-I", "-B", "-c", BOOTSTRAP, str(ROOT / "eight/replay.py"),
-               "estimate", *args]
+    command = ["/usr/bin/python3", "-I", "-B", "-c", BOOTSTRAP, str(ROOT / program), *args]
     result = subprocess.run(command, env=native_env(), stdout=subprocess.PIPE)
     require(result.returncode == 0, "cannot estimate these inputs")
     return json.loads(result.stdout)
@@ -229,7 +250,7 @@ def checkpoint_members(spec):
     if params["operation"] == "eight" and params.get("checkpoints", DEFAULT_CHECKPOINTS) == "grouped":
         return GROUPED_EIGHT
     if params["operation"] == "level90" and "batch" in params:
-        return BATCH_MEMBERS
+        return PARALLEL_MEMBERS if params.get("parallelCenters") else BATCH_MEMBERS
     return MEMBERS[params["operation"]]
 
 
@@ -272,8 +293,9 @@ def restore(spec, run):
     require(source.stat().st_size == original["size"], "checkpoint size differs")
     operation = spec["parameters"]["operation"]
     required = ("binding.json", "partial") if operation == "level90" else ("run.json", "blocks")
-    (run / required[1]).mkdir()
     pattern = checkpoint_members(spec)
+    if pattern is not PARALLEL_MEMBERS:
+        (run / required[1]).mkdir()
     with source.open("rb") as stream:
         require("sha256:" + hashlib.file_digest(stream, "sha256").hexdigest() == original["identity"],
                 "checkpoint identity differs")
@@ -282,7 +304,12 @@ def restore(spec, run):
             for entry in package:
                 require(pattern.fullmatch(entry.name) and entry.type == tarfile.REGTYPE
                         and entry.size >= 0 and not entry.sparse, "unexpected checkpoint item")
-                if entry.name.startswith("active/"):
+                if pattern is PARALLEL_MEMBERS and entry.name.startswith("part-"):
+                    part = run / entry.name.split("/", 1)[0]
+                    (part / "partial").mkdir(mode=0o700, parents=True, exist_ok=True)
+                    if "/active/" in entry.name:
+                        (part / "active/partial").mkdir(mode=0o700, parents=True, exist_ok=True)
+                elif entry.name.startswith("active/"):
                     # Only the exact, regular members above can create this tree.
                     (run / "active/partial").mkdir(mode=0o700, parents=True, exist_ok=True)
                 with package.extractfile(entry) as src, (run / entry.name).open("xb") as dst:
@@ -416,13 +443,19 @@ def run(get_installation):
         monitor.initial = restore(spec, data)
         issue = "check_failed"
         code = monitor.execute(computation, work, data / "progress.json")
-        if code == 75:
+        parallel = spec["parameters"].get("parallelCenters", False)
+        if code == 78 and (audit or parallel):
+            issue = "memory_estimate_exceeds_available"
+        if code == 79 and parallel:
+            # The Host's storage_full includes insufficient space for the
+            # requested allocation. The detailed estimate stays in progress.json.
+            issue = "storage_full"
+        if code == 75 or (parallel and code in (78, 79) and monitor.latest["completed"] > monitor.initial):
             output = work / "checkpoint.tar"
             archive(spec, output, data)
-            return receipt(spec, destination, monitor.sample(failure="interrupted"), [output], 75)
-        if code == 78 and audit:
-            issue = "memory_estimate_exceeds_available"
-        elif code == 2:
+            failure = "interrupted" if code == 75 else issue
+            return receipt(spec, destination, monitor.sample(failure=failure), [output], 75)
+        if code == 2:
             issue = "input_invalid"
         elif code == 71:
             issue = "out_of_memory"
@@ -461,6 +494,8 @@ def run(get_installation):
                     and "sha256:" + report["batch_sha256"] == spec["inputs"][0]["identity"]
                     and "sha256:" + report["binding_sha256"] == identity(files[1])
                     and report["centers"] == len(report["center_results"]) > 0
+                    and ("parallel" in report) == parallel
+                    and all(entry["index"] == i for i, entry in enumerate(report["center_results"]))
                     and monitor.latest["total"] == report["centers"] * 64513
                     and report["outer"]["denominator_bits"] == 879
                     and report["outer"]["error_denominator_bits"] == 192

@@ -196,18 +196,21 @@ class Native:
                          buffer(raw),len(raw),costs)
         if code:
             raise ArithmeticError(f"Cartesian Fourier engine rejected input or enclosure ({code})")
-        matrix = bytearray(count*STRIDE)
+        # Remove the interleaved radii in place, advancing toward higher
+        # addresses. Each destination ends no later than the current source
+        # row, and the slice copies that row before replacing any bytes.
         errors = []
         for i in range(count):
             begin = i*(STRIDE+geo.WIDTH)
-            matrix[i*STRIDE:(i+1)*STRIDE] = raw[begin:begin+STRIDE]
             arithmetic = int.from_bytes(raw[begin+STRIDE:begin+STRIDE+geo.WIDTH],"little")
             # 212 rounded components can cost at most 106 units plus ball
             # propagation. Reject any candidate above 256 Q144 units.
             if arithmetic > 256*(U//Q):
                 raise ArithmeticError("excessive arithmetic radius")
             errors.append(arithmetic+MODEL)
-        return (matrix,errors),dict(zip(("sample","spectrum","horizontal","transport"),costs))
+            raw[i*STRIDE:(i+1)*STRIDE] = raw[begin:begin+STRIDE]
+        del raw[count*STRIDE:]
+        return (raw,errors),dict(zip(("sample","spectrum","horizontal","transport"),costs))
 
 def literal(center,count):
     """Reuse the existing chart partition and jet editor, excluding durable writes."""

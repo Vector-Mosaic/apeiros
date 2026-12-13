@@ -125,7 +125,7 @@ The [stream runner](stream.py) computes one center at a time using the
 sparse fused CPU method for fewer than 256 patterns and the folded fused
 method from 256. This heuristic comes from measured comparisons. The
 managed batch takes `operation`, `batch`, `calculationPackage` and the
-optional `jetMethod`. The jet method generates the rows. The heuristic
+optional `jetMethod` and `parallelCenters`. The jet method generates the rows. The heuristic
 selects the subsequent integer contraction independently.
 To compare methods on an individual center, use a separate single-center
 calculation.
@@ -150,6 +150,57 @@ The sum report's `max_active_allocated_bytes_before_release` is the largest
 guest allocation observed among active-center files at these commit points.
 Earlier temporary work can require more space. Shared backing storage and
 guest file allocations measure different quantities.
+
+### Parallel centers
+
+If `usage` lists `managed.level90Parallel`, a single calculation can
+check independent centers at the same time. Add the package pin to
+these parameters and declare the batch as the only input.
+
+~~~json
+{"operation":"level90","batch":"centers.json","jetMethod":"chart-fixed","parallelCenters":true}
+~~~
+
+Use [this method's processor requirements](#optional-cartesian-fourier-charts).
+First pass the parameters on standard input to the installed launcher's
+`estimate` in the directory containing `centers.json`. Check
+`initialCenters`, `initialMemoryBytes`, `initialScratchBytes` and
+`limitingResource`. The estimates use the full row dimensions, a
+measured working set, pattern counts and the supplied schedules. Scratch
+includes room for active rows and either request data or a transfer
+archive. Check physical space independently, including other workers,
+retained files and transfers. Estimates describe the current guest.
+They reserve no resources and actual peaks depend on the inputs and
+machine. Compare elapsed time through verification and peak memory on a
+representative batch with and without parallel centers.
+
+The [coordinator](parallel_stream.py) admits a prefix of pending centers
+using current memory and guest space, accounting for active work. It
+reconsiders pending work as participants advance or finish. Each plan has
+its own stream under `part-<zero-based-index>`. The result retains
+every input index, including repeats. Completion order cannot change
+the signed sum or cancel the absolute errors. A part keeps its own
+`binding.json`, `partial/center-0.json` after commit, and `active/`
+while computing. The report binds each contribution to its part.
+The largest single allocation reported at commit does not measure the
+combined disk peak.
+
+The report's `parallel` object counts launches, centers recovered
+already complete, peak simultaneous participants and waits for capacity
+in this invocation. Private progress also gives active and pending
+counts. If the next center cannot fit even after active work drains,
+expect `memory_estimate_exceeds_available` or `storage_full`. For
+insufficient estimated scratch, the private detail is
+`disk_estimate_exceeds_available`. When new work was saved and the
+archive fits, resume from the saved receipt after resolving pressure.
+Without a saved receipt preserve any earlier checkpoint.
+
+Stop and resume through the [same Host route](#recovery-and-evidence).
+All active streams drain on a requested stop. A forced interruption
+can repeat uncommitted work in **each** active stream. Keep the parallel
+selection fixed. The available resources and number of simultaneous
+centers can change on resume. Use the sequential default to minimize
+simultaneous scratch or to use the literal method.
 
 ## Compare and reuse CPU methods
 

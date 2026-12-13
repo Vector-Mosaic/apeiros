@@ -26,6 +26,13 @@ If `chart-fixed` is listed and the CPU supports it, try it on a full
 representative center. Compare time through verification and the final
 error bound. Keep the method fixed through recovery.
 
+For many independent centers, look for `managed.level90Parallel`. Use
+`estimate` with the proposed batch and package pin in the directory of
+the input. See [parallel centers](centers/README.md#parallel-centers)
+for guest and physical space checks, how to measure a useful speedup
+and how to recover. A single batch can use several centers' worth of RAM
+and scratch. Account for other workers running at the same time.
+
 ## Discover and verify the installation
 
 Request `{"action":"usage"}` from `rh_mission_calculation`. Read

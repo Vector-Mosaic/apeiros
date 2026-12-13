@@ -92,9 +92,14 @@ the first column midpoint. The remaining positions in the band are
 equally spaced in the period. For C columns, fold n modulo WC and use
 one inverse-sign DFT for each degree. The desired position is
 translation × C + column. The [native code](chart_fourier.cpp) multiplies
-successive terms by 2πinX, so the stored row of the chart polynomial
-already includes the j! factor used in the shift convolution. It retains
-degrees 0 through 179 and modes 1 through K = ceil(60/X).
+successive terms by 2πinX, producing j! Hⱼ at degree j. It retains
+degrees 0 through 179 and modes 1 through K = ceil(60/X). For each
+degree the shared transform checks every selected position for finiteness.
+The 320-bit transport copies each ball unchanged into slot 179−j of
+its chart for the shift convolution. The [fixed transport](chart_fixed.md)
+checks and encodes the corresponding ordinary coefficient at slot j
+while that same degree's transform output is available. Each transport
+constructs only its own chart representation.
 
 ## Error of the Cartesian charts
 
@@ -193,6 +198,16 @@ geometry, process schedules, native calls, quantization and in-memory
 ordering. The literal run comes first and uses the original chart
 blocks. The second method also changes transport and encoding to native
 FLINT. Their ratio measures the combined implementation change.
+
+Within the native call, `sample` covers the period arrays and eta
+evaluations. The `spectrum` phase covers the normalized period transforms.
+The `horizontal` phase includes chart allocation, folding, the per-degree
+transforms, finiteness checks and storage in convolution order. The
+`transport` phase applies the exact coordinate checks, both convolutions
+and the final encoding with arithmetic radii. The native phase timers
+start after input validation and end before the final table cleanup.
+The full call measurement also covers setup, cleanup and Python unpacking.
+
 CPU seconds include parent and completed child user and system time.
 Aggregate shard durations can include contention. The parent and largest
 child high-water marks are separate observations. Do not add them or

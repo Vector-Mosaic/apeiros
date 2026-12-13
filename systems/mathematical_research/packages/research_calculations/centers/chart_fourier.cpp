@@ -73,8 +73,9 @@ struct Sample {
 // shift to height Y. Multiplication by i*2*pi*n*Y/W advances from j! H_j
 // to (j+1)! H_(j+1) in a single Fourier mode. Group n modulo W*columns
 // before transforming all translates. Each requested chart is written once.
+template<class Emit>
 bool build(const Band &b,int width,const std::vector<int> &ids,const Target *targets,
-           acb_srcptr expansion,acb_ptr charts) {
+           acb_srcptr expansion,Emit &emit,bool &rejected) {
     const int count=width*b.columns;
     R height, scale, bound, delta;
     arb_set_ui(height.v,5);
@@ -118,12 +119,45 @@ bool build(const Band &b,int width,const std::vector<int> &ids,const Target *tar
         for (int index:ids) {
             auto v=values[(count-targets[index].position)%count];
             if (!acb_is_finite(v)) return false;
-            acb_set(charts+index*terms+(terms-1-j),v);
+            // Each value is valid only until the next DFT. A conversion
+            // failure must not hide a later nonfinite Fourier result.
+            if (!emit(index,j,v)) rejected=true;
         }
     }
     return true;
 }
 
+// The 320-bit control stores the factorial-weighted coefficients in the
+// reverse order consumed by its convolution. Fixed transport instead
+// supplies a checked, thread-local encoder in chart_fixed.cpp.
+struct BallCharts {
+    V charts;
+    explicit BallCharts(int nc):charts(slong(nc)*terms) {}
+    auto writer() const {
+        return [out=charts.p](int index,int j,acb_srcptr v) {
+            acb_set(out+index*terms+(terms-1-j),v);
+            return true;
+        };
+    }
+    int transport(int nc,const Byte *coords,size_t rows,Byte *output) {
+        bool bad=false;
+        #pragma omp parallel reduction(||:bad)
+        {
+            jet_transport::Worker worker;
+            #pragma omp for schedule(static)
+            for (size_t i=0; i<rows; ++i) {
+                auto data=coords+i*coordinates;
+                uint32_t slot;
+                std::memcpy(&slot,data,4);
+                if (slot>=unsigned(nc) ||
+                    !worker.apply(data+4,charts[slot*terms],output+i*output_size)) bad=true;
+            }
+        }
+        return bad ? 5 : 0;
+    }
+};
+
+template<class Charts>
 int generate(const int *eta,const Cusp *sheets,int ns,const Band *bands,int nb,
              const Target *targets,int nc,const Byte *coords,size_t coord_bytes,
              Byte *output,size_t length,double *timing) {
@@ -179,30 +213,24 @@ int generate(const int *eta,const Cusp *sheets,int ns,const Band *bands,int nb,
         for (int j=0; j<count; ++j) acb_div_ui(values+j,values+j,count,prec);
     }
     record(1);
-    V charts(slong(nc)*terms);
-    bool bad=false;
-    #pragma omp parallel for schedule(dynamic) reduction(||:bad)
-    for (int i=0; i<nb; ++i) {
-        int k=bands[i].cusp;
-        if (!build(bands[i],sheets[k].width,members[i],targets,modes[offsets[k]],charts.p))
-            bad=true;
-    }
-    if (bad) return 4;
-    record(2);
-    #pragma omp parallel reduction(||:bad)
+    Charts charts(nc);
+    bool bad=false,rejected=false;
+    #pragma omp parallel reduction(||:bad,rejected)
     {
-        jet_transport::Worker worker;
-        #pragma omp for schedule(static)
-        for (size_t i=0; i<rows; ++i) {
-            auto data=coords+i*coordinates;
-            uint32_t slot;
-            std::memcpy(&slot,data,4);
-            if (slot>=unsigned(nc) ||
-                !worker.apply(data+4,charts[slot*terms],output+i*output_size)) bad=true;
+        auto emit=charts.writer();
+        #pragma omp for schedule(dynamic)
+        for (int i=0; i<nb; ++i) {
+            int k=bands[i].cusp;
+            if (!build(bands[i],sheets[k].width,members[i],targets,modes[offsets[k]],emit,rejected))
+                bad=true;
         }
     }
+    if (bad) return 4;
+    if (rejected) return 5;
+    record(2); // horizontal, including all checks and storage of chart coefficients
+    int result=charts.transport(nc,coords,rows,output);
     record(3);
-    return bad ? 5 : 0;
+    return result;
 }
 } // namespace
 
@@ -210,6 +238,7 @@ extern "C" int cartesian_jets(const int *eta,const Cusp *sheets,int ns,const Ban
                               const Target *targets,int nc,const Byte *coords,size_t coord_bytes,
                               Byte *output,size_t length,double *timing) {
     try {
-        return generate(eta,sheets,ns,bands,nb,targets,nc,coords,coord_bytes,output,length,timing);
+        return generate<BallCharts>(eta,sheets,ns,bands,nb,targets,nc,coords,coord_bytes,
+                                    output,length,timing);
     } catch (...) { return 6; }
 }

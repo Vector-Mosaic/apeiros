@@ -25,7 +25,7 @@ from controls import reference_moments
 from footprint import limits, record_bytes, row as footprint_row
 from native import (Native, SCALE, STRIDE, TRACE_ENCODING, curves_from, gp_check, hash_bytes, hash_file,
                     last_complete, read_rows, require)
-from replay import (PROGRAM, Job, canonical, plan, private_read, publish, source_pin, stream_hash,
+from replay import (Job, canonical, plan, private_read, program_digests, publish, source_pin, stream_hash,
                     teams, trace_links, trace_origin, trace_summary)
 from tail import wheel_bound
 
@@ -436,8 +436,7 @@ def audit(args):
             require(len(groups) == n, "unexpected checkpoint count")
         # Old completed results remain auditable with a newer Python reader.
         # This path never authorizes mutation or continuation of that run.
-        same = all(manifest["program"].get(name) == hash_file(Path(__file__).with_name(name))
-                   for name in PROGRAM)
+        same = manifest["program"] == program_digests()
     except BaseException:
         progress.write("failed")
         raise
