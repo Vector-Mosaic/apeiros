@@ -73,7 +73,7 @@ prepared pair. A large product of factors need never fit one machine word.
 
 ## Checkpoint reconstruction
 
-`traceStorage="one-hop-v1"` keeps the ascending signed int32 payload of
+`traceStorage="one-hop-v1"` preserves the ascending signed int32 stream of
 every source that could be read later. For a fully covered target its
 small checkpoint instead records the source job and payload identity,
 its own count, and the hash of its complete logical trace bytes. The run
@@ -81,8 +81,20 @@ identity covers the models, program and numerical parameters. The
 reader computes the source job from those inputs. It cannot follow a
 filename from the checkpoint. Recovery and audit reconstruct each
 omitted payload and check its digest before use. A partially covered
-target stores all its bytes, including its direct suffix. It can then
+target stores all its traces, including its direct suffix. It can then
 serve as a larger source without dependence on recursive reconstruction.
+
+`traceEncoding="hasse-width-v1"` stores each materialized block in
+[signed fields of one width](README.md#memory-storage-and-scale) derived
+from its exclusive endpoint. Two's complement fields follow increasing
+primes, least significant bit first, with zero padding in the last byte.
+The outer checksum covers the header, newline and physical bytes. The
+payload digest and source pins still refer to little-endian signed int32
+values. A reader rejects malformed shapes, extra bytes, nonzero padding
+and values outside the block bound. Replay also checks every prime as it
+installs the decoded values. Audit can read older unencoded runs using the
+original numerical library. Resume requires the original program and
+library for either format.
 
 Each queue can use materialized sources from earlier priority and
 fallback groups. Fixed teams never rely on each other. For automatic

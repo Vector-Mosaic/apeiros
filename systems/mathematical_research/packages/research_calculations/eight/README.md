@@ -184,9 +184,24 @@ keep just one sign bit per ordinary prime and its own exceptional codes.
 See [the exact formula](packed.md). The result lists these `packedViews`
 separately from which saved traces were reused.
 
-A degree-three bin uses 72 bytes on disk, a degree-eight bin 224 bytes
-and each materialized prime four bytes, plus framing and filesystem
-allocation. A fully covered twist target stores the identity of the source
+A degree-three bin uses 72 bytes on disk and a degree-eight bin 224 bytes.
+For a materialized trace block ending just before `end`, set
+`w = 1 + bit_length(isqrt(4*(end-1)))`. Its payload uses
+`ceil(w * prime_count / 8)` bytes. Allow for framing and filesystem
+allocation separately. This is at most 20 bits per trace before padding.
+It is independent of the chosen in-memory index. Each signed trace fits by
+the Hasse bound, including the special values at bad primes. The
+[checkpoint reader](twists.md#checkpoint-reconstruction) restores the
+original signed integers and checks their digest.
+
+`checkpointPayloadBytesUpper` bounds the combined trace and moment
+payloads before framing. It counts all declared rows, including fallbacks,
+at their respective maximum widths without credit for shared traces.
+Inspect `tracePayloadBytesUpper` and `momentPayloadBytesUpper` per row.
+Estimate the additional framing, metadata and file allocation on the
+target volume from a pilot with the selected block sizes.
+
+A fully covered twist target stores the identity of the source
 block and the digest of its complete transformed stream in place of a
 duplicate prime payload. Partial overlaps retain full target blocks.
 Check free space on both guest and physical volume. Removing a pilot

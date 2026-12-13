@@ -8,7 +8,7 @@ from pathlib import Path
 import resource
 import sys
 
-from native import STRIDE, index_cells, require
+from native import STRIDE, index_cells, require, trace_capacity, trace_width
 from twists import family_key, resident_sources
 
 
@@ -92,7 +92,11 @@ def row(c, degree, args, record_size, related=False):
     # transform has at most 64 KiB of residue bytes. Include earlier
     # transforms retained through a priority or fallback boundary.
     sharing = (shape["traceBlocks"] * sys.getsizeof("a"*64) + 65536) if related else 0
+    # Budget every block at the final width, including any that can
+    # actually be reconstructed from a donor. Each pads by at most 7 bits.
+    trace_bytes = (trace_width(c.P+1)*shape["primeCountUpper"] + 7*shape["traceBlocks"])//8
     return dict(label=c.d, degree=degree, P=c.P, T=c.T, **shape,
+                tracePayloadBytesUpper=trace_bytes, momentPayloadBytesUpper=bins*STRIDE[degree],
                 checkpointRecordsUpper=blocks, estimatedMetadataBytes=blocks*record_size+sharing)
 
 
@@ -138,7 +142,10 @@ def batch(curves, rows, schedule, args):
     trace = min(max(r["P"] for r in rows), args.trace_span)
     moments = min(chunk, 2048)*STRIDE[rows[0]["degree"]]
     tile = min(16*chunk, 16*32768 + 32*(23000-1))
-    buffers = max(tile + moments, 3*moments, 6*trace, 16*(1 << 18))
+    # Allow five full int32 arrays for source, transformation, suffix
+    # and framing temporaries, plus one byte per odd sieve candidate.
+    trace_buffers = 20*trace_capacity(trace) + ceildiv(trace, 2)
+    buffers = max(tile + moments, 3*moments, trace_buffers, 16*(1 << 18))
     # Thread-local scalar and eight-lane Jacobian/PRE arrays in hasse.hpp.
     scratch = 1500 * 4 * 8 * (1+8)
     working = threads*scratch + max(gp*64000000, threads*buffers)
@@ -228,7 +235,9 @@ def forecast(curves, fallback, args, job_type, observed=None):
                 fits=peak <= available, layout=chosen, schedule=args.schedule,
                 traceReuse=args.trace_reuse, traceSpan=args.trace_span, termSpan=args.term_span,
                 byLayoutBytes=peaks, serialByLayoutBytes=projection("serial")[1],
-                estimatedMetadataBytes=meta, batches=batches, rows=rows)
+                estimatedMetadataBytes=meta, batches=batches, rows=rows,
+                checkpointPayloadBytesUpper=sum(r["tracePayloadBytesUpper"] +
+                                                r["momentPayloadBytesUpper"] for r in rows))
 
 
 def check_memory(plan):

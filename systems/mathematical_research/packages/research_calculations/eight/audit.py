@@ -22,7 +22,7 @@ import time
 
 from controls import reference_moments
 from footprint import limits, record_bytes, row as footprint_row
-from native import (Native, SCALE, STRIDE, curves_from, gp_check, hash_bytes, hash_file,
+from native import (Native, SCALE, STRIDE, TRACE_ENCODING, curves_from, gp_check, hash_bytes, hash_file,
                     last_complete, read_rows, require)
 from replay import (Job, canonical, plan, private_read, publish, source_pin, stream_hash,
                     teams, trace_links, trace_origin, trace_summary)
@@ -70,7 +70,7 @@ class Progress:
         self.write("running")
 
 
-def member(state, identity, job, *, compact=False):
+def member(state, identity, job, *, decoder, compact=False):
     data = private_read(state / "blocks" / job.name)
     require(data[:32] == hashlib.sha256(memoryview(data)[32:]).digest(), "corrupt block digest")
     split = data.index(b"\n", 32)
@@ -80,6 +80,8 @@ def member(state, identity, job, *, compact=False):
     if compact:
         require(not payload, "unexpected copy of covered trace data")
     else:
+        if decoder is not None and job.phase == "primes":
+            payload = decoder.decode_traces(job.lo, job.end, record["result"]["count"], payload)
         require(hash_bytes(payload) == record["result"]["payload"], "block payload mismatch")
     return record["result"], payload
 
@@ -129,6 +131,7 @@ def audit_one(state, manifest, identity, row, ref, native, workers, pool, link, 
     c, start, last, gp_bytes, gp_primes, reference = ref
     degree = row["degree"]
     jobs = plan(c, degree, manifest["traceSpan"], manifest["termSpan"])
+    decoder = native if "traceEncoding" in manifest else None
     sharing = trace_summary(link, native)
     require({k: row[k] for k in ("traceSource", "sharedPrimes") if k in row} == sharing,
             "wrong trace source or frontier")
@@ -138,9 +141,9 @@ def audit_one(state, manifest, identity, row, ref, native, workers, pool, link, 
         origin = trace_origin(job, link, manifest["traceSpan"])
         compact = (origin is not None and manifest.get("traceStorage") == "one-hop-v1"
                    and link[1].source.P >= c.P)
-        item, raw = member(state, identity, job, compact=compact)
+        item, raw = member(state, identity, job, decoder=decoder, compact=compact)
         if origin:
-            prior, source = member(state, identity, origin)
+            prior, source = member(state, identity, origin, decoder=decoder)
             require(item.get("derivedFrom") == source_pin(origin, prior), "wrong source checkpoint")
             through = min(job.end, origin.end)
             shared = link[1].apply(job.lo, through, source, source_end=origin.end)
@@ -365,6 +368,9 @@ def audit(args):
         if primary[d]["decision"] == "inconclusive":
             needed[d,8] = m,m
     kernel = Native(args.lib, "scalar")
+    require("traceEncoding" not in manifest or
+            (manifest["traceEncoding"] == TRACE_ENCODING and hasattr(kernel, "unpack_traces")),
+            "unsupported trace encoding or numerical library")
     progress = Progress(args, tick, len(needed))
     try:
         # Independently reconstruct donor choices from physical models and

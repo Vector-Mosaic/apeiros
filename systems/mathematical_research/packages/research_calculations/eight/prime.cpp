@@ -103,6 +103,103 @@ extern "C" i64 eight_traces(
 }
 
 namespace {
+// The codec bounds traces by the largest possible prime in the block.
+// restore() still checks the actual prime sequence and every Euler factor.
+struct TraceFormat {
+    int32_t bound;
+    unsigned bits;
+    uint32_t mask;
+
+    TraceFormat(const int32_t* traces, u64 count, u64 end, const uint8_t* packed, u64 size) {
+        if (end < 3 || end > limit || count > (1U << 24))
+            throw std::invalid_argument("invalid trace checkpoint shape");
+        bound = int32_t(isqrt(4*(end-1)));
+        bits = std::bit_width(uint32_t(bound)) + 1;
+        mask = (1U << bits) - 1;
+        if (size != (count*bits + 7)/8)
+            throw std::invalid_argument("invalid packed trace length");
+        const auto t = reinterpret_cast<std::uintptr_t>(traces);
+        const auto b = reinterpret_cast<std::uintptr_t>(packed);
+        if (count && (!t || !b || t%alignof(int32_t) ||
+                      (t <= b ? b-t < count*sizeof(int32_t) : t-b < size)))
+            throw std::invalid_argument("invalid packed trace buffers");
+    }
+
+    int32_t checked(int32_t value) const {
+        if (value < -bound || value > bound)
+            throw std::invalid_argument("trace outside block Hasse bound");
+        return value;
+    }
+    uint32_t encode(int32_t value) const { return uint32_t(checked(value)) & mask; }
+    int32_t decode(uint32_t word) const {
+        const uint32_t sign = 1U << (bits-1);
+        return checked(int32_t((word & mask) ^ sign) - int32_t(sign));
+    }
+};
+}  // namespace
+
+// Width 20 occurs above 2^34. Two values then occupy five whole bytes.
+// The general loop carries fewer than eight bits into each iteration.
+// A failure invalidates the entire caller-owned output.
+extern "C" i64 eight_pack_traces(const int32_t* traces, u64 count, u64 end,
+                                  uint8_t* packed, u64 size) {
+    return protect([&]() -> i64 {
+        const TraceFormat f(traces,count,end,packed,size);
+        u64 i = 0, pos = 0;
+        if (f.bits == 20) {
+            for (; i+1<count; i+=2) {
+                const u64 pair = f.encode(traces[i]) | (u64(f.encode(traces[i+1]))<<20);
+                for (unsigned k=0; k<5; ++k) packed[pos++] = uint8_t(pair>>(8*k));
+            }
+        }
+        uint32_t word = 0;
+        unsigned used = 0;
+        for (; i<count; ++i) {
+            word |= f.encode(traces[i]) << used;
+            used += f.bits;
+            while (used >= 8) {
+                packed[pos++] = uint8_t(word);
+                word >>= 8;
+                used -= 8;
+            }
+        }
+        if (used) packed[pos] = uint8_t(word);
+        return count;
+    });
+}
+
+extern "C" i64 eight_unpack_traces(const uint8_t* packed, u64 size, u64 end,
+                                    int32_t* traces, u64 count) {
+    return protect([&]() -> i64 {
+        const TraceFormat f(traces,count,end,packed,size);
+        const unsigned tail = (count*f.bits)%8;
+        if (tail && (packed[size-1] >> tail))
+            throw std::invalid_argument("invalid packed trace padding");
+        u64 i = 0, pos = 0;
+        if (f.bits == 20) {
+            for (; i+1<count; i+=2) {
+                u64 pair = 0;
+                for (unsigned k=0; k<5; ++k) pair |= u64(packed[pos++]) << (8*k);
+                traces[i] = f.decode(uint32_t(pair));
+                traces[i+1] = f.decode(uint32_t(pair>>20));
+            }
+        }
+        uint32_t word = 0;
+        unsigned used = 0;
+        for (; i<count; ++i) {
+            while (used < f.bits) {
+                word |= uint32_t(packed[pos++]) << used;
+                used += 8;
+            }
+            traces[i] = f.decode(word);
+            word >>= f.bits;
+            used -= f.bits;
+        }
+        return count;
+    });
+}
+
+namespace {
 
 template<class Put>
 i64 restore(const int32_t* src, u64 size, const u64* bad, u64 bad_count,

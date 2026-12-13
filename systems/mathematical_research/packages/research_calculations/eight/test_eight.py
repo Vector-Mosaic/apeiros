@@ -18,7 +18,8 @@ from unittest.mock import patch
 
 from controls import fixtures, reference_moments
 from footprint import check_memory, forecast, index_shape
-from native import GPInterrupted, LIMIT, Native, SCALE, Table, curves_from, gp_check
+from native import (GPInterrupted, LIMIT, Native, SCALE, TRACE_ENCODING, Table, curves_from,
+                    gp_check, trace_bytes)
 from replay import Job, Run, canonical, cut, parser as replay_parser, preview, selected_inputs
 from tail import wheel_bound
 
@@ -157,6 +158,12 @@ class Cases(unittest.TestCase):
         dynamic = estimate("--schedule", "dynamic")
         self.assertEqual(dynamic["layout"], "packed")
         check_memory(dynamic)
+        self.assertEqual(dynamic["checkpointPayloadBytesUpper"],
+                         sum(r["tracePayloadBytesUpper"]+r["momentPayloadBytesUpper"]
+                             for r in dynamic["rows"]))
+        for r in dynamic["rows"]:
+            self.assertGreaterEqual(r["tracePayloadBytesUpper"], 1762161707*20//8)
+            self.assertLess(r["tracePayloadBytesUpper"], 4*1762161707)
         for delta, fits in [(-1, False), (0, True)]:
             args = replay_parser().parse_args(["estimate", *flags, "--schedule", "dynamic"])
             curves, rescue = selected_inputs(args)
@@ -483,6 +490,37 @@ else:
         result = subprocess.run(audit, text=True, capture_output=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("reconstructed trace digest", result.stderr)
+
+    def test_packed_donor_verified_on_restore_and_audit(self):
+        state = self.base / "encoded"
+        args = ("--layout", "packed", "--prefix", "24577", "--trace-span", "8192")
+        outcome = self.invoke(state, *args)
+        self.assertEqual(json.loads((state/"run.json").read_bytes())["traceEncoding"], TRACE_ENCODING)
+        donor = state / "blocks" / "1.3.primes.2.8194.block"
+        original = donor.read_bytes()
+        header, data = original[32:].split(b"\n", 1)
+        frame = json.loads(header)
+        count = frame["result"]["count"]
+        self.assertEqual(len(data), trace_bytes(2, 8194, count))
+        self.assertLess(len(data), count*4)
+        audit = [sys.executable, str(HERE / "audit.py"), "--lib", str(LIBRARY),
+                 "--state", str(state), "--curves", str(self.inputs), "--bad", str(self.bad)]
+        # All frames have valid outer checksums. A one-bit change in the
+        # first small trace also remains within this block's Hasse bound.
+        for value, payload, error in (
+            (count, data[:-1], "invalid packed trace length"),
+            (True, data, "invalid trace checkpoint shape"),
+            (count, bytes([data[0]^1])+data[1:], "checkpoint data|payload mismatch"),
+        ):
+            frame["result"]["count"] = value
+            body = canonical(frame) + b"\n" + payload
+            donor.write_bytes(hashlib.sha256(body).digest() + body)
+            self.assertRegex(self.invoke(state, *args, ok=False), error)
+            result = subprocess.run(audit, text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertRegex(result.stderr, error)
+        donor.write_bytes(original)
+        self.assertEqual(self.invoke(state, *args)["recoveredBlocks"], outcome["total"])
 
     def test_fallback_skips_unmaterialized_source(self):
         # The small primary of 101 is completely covered by 1. Its

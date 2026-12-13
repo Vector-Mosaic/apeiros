@@ -25,8 +25,8 @@ from controls import verify_prefix
 from footprint import check_memory, forecast
 from tail import wheel_bound
 from twists import family_key, prepare, resident_sources
-from native import (Curve, GPInterrupted, LIMIT, SCALE, STRIDE, Table, Native, block_bins, curves_from,
-                    hash_bytes, hash_file, read_rows, require)
+from native import (Curve, GPInterrupted, LIMIT, SCALE, STRIDE, TRACE_ENCODING, Table, Native,
+                    block_bins, curves_from, hash_bytes, hash_file, read_rows, require)
 
 
 class Stopping(Exception):
@@ -37,11 +37,13 @@ def canonical(data) -> bytes:
     return json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii")
 
 
-def publish(path: Path, data: bytes, durable=True):
+def publish(path: Path, data: bytes, durable=True, *, payload=b""):
     fd, tmp = tempfile.mkstemp(dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as w:
             w.write(data)
+            if payload:
+                w.write(payload)
             if durable:
                 w.flush()
                 os.fsync(w.fileno())
@@ -189,23 +191,26 @@ def covered(link):
     return bool(link) and link[1].source.P >= link[1].target.P
 
 
-def read_block(directory, identity, job, *, compact=False):
+def read_block(directory, identity, job, *, native, compact=False):
     raw = private_read(directory / job.name)
-    footer, body = raw[:32], raw[32:]
-    require(hashlib.sha256(body).digest() == footer, "corrupt checkpoint")
-    header, data = body.split(b"\n", 1)
-    values = json.loads(header)
+    require(hashlib.sha256(memoryview(raw)[32:]).digest() == raw[:32], "corrupt checkpoint")
+    split = raw.index(b"\n", 32)
+    values = json.loads(raw[32:split])
+    data = raw[split+1:]
     require(values["run"] == identity and values["job"] == asdict(job), "misplaced checkpoint")
     out = values["result"]
     if compact:
         require(not data, "unexpected copy of covered trace data")
     else:
+        if job.phase == "primes":
+            data = native.decode_traces(job.lo, job.end, out["count"], data)
         require(hash_bytes(data) == out["payload"], "damaged checkpoint data")
     return out, data
 
 
 class Run:
     def __init__(self, args, native, curves, fallback, start):
+        require(hasattr(native, "pack_traces"), "numerical library lacks trace checkpoint support")
         self.args = args
         self.native = native
         self.fallback = fallback
@@ -241,6 +246,7 @@ class Run:
             "curves": [info(c) for c in curves],
             "degree": args.degree, "backend": native.mode, "tailPolicy": args.tail,
             "layout": args.layout, "traceReuse": args.trace_reuse, "traceStorage": "one-hop-v1",
+            "traceEncoding": TRACE_ENCODING,
             "schedule": args.schedule, "workers": args.workers, "lanes": args.lanes,
             "priority": args.priority, "traceSpan": args.trace_span, "termSpan": args.term_span,
         }
@@ -316,7 +322,7 @@ class Run:
             raise Stopping
 
     def recover_prefix(self, job, origin, link):
-        previous, src = read_block(self.committed, self.identity, origin)
+        previous, src = read_block(self.committed, self.identity, origin, native=self.native)
         require(previous == self.parts[origin], "source checkpoint changed")
         return link[1].apply(job.lo, min(job.end, origin.end), src, source_end=origin.end)
 
@@ -333,7 +339,7 @@ class Run:
         pin = source_pin(origin, self.parts[origin]) if origin else None
         compact = origin is not None and covered(link)
         if reused:
-            out, data = read_block(self.committed, self.identity, job, compact=compact)
+            out, data = read_block(self.committed, self.identity, job, native=self.native, compact=compact)
             require(out.get("derivedFrom") == pin, "wrong source checkpoint")
             if compact:
                 data = self.recover_prefix(job, origin, link)
@@ -381,11 +387,18 @@ class Run:
                     "incomplete coefficient checkpoint")
         if not reused:
             mark = time.perf_counter()
-            header = canonical({"run": self.identity, "job": asdict(job), "result": out})
-            # The digest always covers the complete logical stream. Only
-            # a fully covered target can omit the physical duplicate.
-            body = header + b"\n" + (b"" if compact else data)
-            publish(path, hashlib.sha256(body).digest() + body)
+            header = canonical({"run": self.identity, "job": asdict(job), "result": out}) + b"\n"
+            # The outer checksum detects damage to the stored bytes.
+            # The logical digest above always covers the full stream.
+            if compact:
+                stored = b""
+            elif job.phase == "primes":
+                stored = self.native.encode_traces(lo, end, data)
+            else:
+                stored = data
+            digest = hashlib.sha256(header)
+            digest.update(stored)
+            publish(path, digest.digest()+header, payload=stored)
             timings["commit"] = time.perf_counter() - mark
         self.record(job, out, timings, reused)
 

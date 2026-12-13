@@ -7,6 +7,7 @@ import ctypes as ct
 from dataclasses import dataclass
 import hashlib
 import json
+from math import isqrt
 import mmap
 from pathlib import Path
 import re
@@ -18,6 +19,7 @@ from typing import Iterator
 LIMIT = 1 << 36
 SCALE = 1 << 192
 STRIDE = {3: 72, 8: 224}
+TRACE_ENCODING = "hasse-width-v1"
 if sys.byteorder != "little" or array("i").itemsize != 4 or array("q").itemsize != 8:
     raise RuntimeError("the native replay format needs LE int32 and int64")
 
@@ -221,6 +223,23 @@ def hash_file(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def trace_capacity(span: int) -> int:
+    # Every 2310 consecutive integers have 480 residues coprime to
+    # 2*3*5*7*11. Only those five primes can occur outside the wheel.
+    return min((span+1)//2+1, 480*((span+2309)//2310)+5)
+
+
+def trace_width(end: int) -> int:
+    return isqrt(4*(end-1)).bit_length() + 1
+
+
+def trace_bytes(lo: int, end: int, count: int) -> int:
+    require(2 <= lo < end <= LIMIT and end-lo <= 1 << 24 and
+            type(count) is int and 0 <= count <= trace_capacity(end-lo),
+            "invalid trace checkpoint shape")
+    return (trace_width(end)*count+7)//8
+
+
 class Native:
     def __init__(self, filename: Path, selected: str):
         self.lib = ct.CDLL(str(filename.resolve(strict=True)))
@@ -250,6 +269,9 @@ class Native:
             routines["fused"] = [p,u,u,u,u,i,p,u]
         if hasattr(ffi, "eight_omission_block"):
             routines["omission_block"] = [s,u,u,u,p,u,p]
+        if hasattr(ffi, "eight_pack_traces"):
+            routines["pack_traces"] = [p,u,u,p,u]
+            routines["unpack_traces"] = [p,u,u,p,u]
         for layout in ("sparse", "packed", "view"):
             found = hasattr(ffi, "eight_" + layout + "_create")
             setattr(self, layout, found)
@@ -271,6 +293,21 @@ class Native:
         if result < 0:
             raise ValueError(self.lib.eight_error().decode("ascii"))
         return result
+
+    def encode_traces(self, lo, end, data):
+        count, partial = divmod(len(data), 4)
+        require(not partial, "partial trace value")
+        size = trace_bytes(lo, end, count)
+        out = ct.create_string_buffer(size)
+        require(self.pack_traces(data, count, end, out, size) == count, "incomplete trace packing")
+        return out.raw
+
+    def decode_traces(self, lo, end, count, payload):
+        require(len(payload) == trace_bytes(lo, end, count), "invalid packed trace length")
+        out = ct.create_string_buffer(count*4)
+        require(self.unpack_traces(payload, len(payload), end, out, count) == count,
+                "incomplete trace unpacking")
+        return out.raw
 
     def moment_bytes(self, coeffs, lo, end, degree):
         require(len(coeffs) == (end - lo) * 8, "wrong coefficient count")
@@ -360,12 +397,13 @@ class Table:
             getattr(native, layout + "_create")(curve.P, trace_span, ct.byref(self.handle))
 
     def traces(self, lo, end):
-        cap = (end-lo+1)//2 + 1
+        cap = trace_capacity(end-lo)
         out = ct.create_string_buffer(cap*4)
         stats = (ct.c_uint64*2)()
         n = self.native.traces(self.a, self.b, ptr(self.special), ptr(self.values), len(self.special),
                                lo, end, self.native.ifma, out, cap, stats)
-        return out.raw[:4*n], int(stats[0]), int(stats[1])
+        require(0 <= n <= cap, "invalid trace count")
+        return ct.string_at(out, 4*n), int(stats[0]), int(stats[1])
 
     def insert(self, lo, end, data):
         require(2 <= lo < end <= self.curve.P+1 and len(data)%4 == 0, "wrong trace range")

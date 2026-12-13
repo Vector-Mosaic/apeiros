@@ -1,4 +1,4 @@
-"""Staging checks for packed 21-bit prime tables restored from int32 blocks."""
+"""Staging checks for prime trace checkpoint bytes and packed 21-bit tables."""
 from __future__ import annotations
 
 import argparse
@@ -43,6 +43,101 @@ def gp_blocks(coeffs, bound, span):
     for lo, end in cut(2, bound+1, span):
         first, stop = bisect_left(labels, lo), bisect_left(labels, end)
         yield lo, end, array("i", (coeffs[p-1] for p in labels[first:stop])).tobytes()
+
+
+class Checkpoints(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.native = Native(LIBRARY, "scalar")
+
+    @staticmethod
+    def oracle(values, bits):
+        # One arbitrary-precision base-2^bits integer. Python's remainder
+        # supplies the signed digits independently of the native masks.
+        base = 1 << bits
+        word = 0
+        for value in reversed(values):
+            word = word*base + value % base
+        return word.to_bytes((len(values)*bits+7)//8, "little")
+
+    def test_bytes_and_signed_round_trip(self):
+        rng = Random(31209)
+        ends = {3, FRONTIER+1, LIMIT}
+        for j in range(1, 18):
+            ends.update((4**j, 4**j+1))
+        widths = set()
+        for end in sorted(ends):
+            bound = isqrt(4*(end-1))
+            bits = bound.bit_length()+1
+            widths.add(bits)
+            values = [-bound, bound, -1, 1, 0] + [rng.randint(-bound, bound) for _ in range(252)]
+            for count in (*range(17), 31, 257):
+                with self.subTest(end=end, count=count, bits=bits):
+                    src = array("i", values[:count])
+                    expected = self.oracle(src, bits)
+                    size = len(expected)
+                    target = bytearray(b"\xa5"*(size+2))
+                    written = self.native.pack_traces(ptr(src) if count else None, count, end,
+                                                      ptr(target)+1, size)
+                    self.assertEqual(written, count)
+                    self.assertEqual(target, b"\xa5"+expected+b"\xa5")
+                    guard = 0x45678901
+                    back = array("i", [guard])*(count+2)
+                    read = self.native.unpack_traces(expected, size, end, ptr(back)+4, count)
+                    self.assertEqual(read, count)
+                    self.assertEqual(back.tolist(), [guard, *src, guard])
+        self.assertEqual(widths, set(range(3, 21)))
+        self.assertEqual(self.native.pack_traces(None, 0, 5, None, 0), 0)
+        self.assertEqual(self.native.unpack_traces(None, 0, 5, None, 0), 0)
+
+    def test_invalid_words_and_padding(self):
+        target = array("i", [0])*8
+        for end in (3, 5, 17, 131072, (1 << 34)+1, FRONTIER+1, LIMIT):
+            bound = isqrt(4*(end-1))
+            bits = bound.bit_length()+1
+            for count in range(1, 9):
+                valid = self.oracle([-bound]*count, bits)
+                tail = count*bits % 8
+                if tail:
+                    for bit in range(tail, 8):
+                        broken = valid[:-1] + bytes([valid[-1] | (1 << bit)])
+                        with self.assertRaisesRegex(ValueError, "padding"):
+                            self.native.unpack_traces(broken, len(broken), end, ptr(target), count)
+            for invalid in (-bound-1, bound+1, -(1 << 31), (1 << 31)-1):
+                for values in ([0, invalid, -1], [1, 0, invalid]):
+                    src = array("i", values)
+                    data = self.oracle(src, bits)
+                    with self.assertRaisesRegex(ValueError, "Hasse"):
+                        self.native.pack_traces(ptr(src), 3, end, ptr(target), len(data))
+                    if abs(invalid) == bound+1:
+                        with self.assertRaisesRegex(ValueError, "Hasse"):
+                            self.native.unpack_traces(data, len(data), end, ptr(target), 3)
+
+    def test_reject_malformed_shapes_and_buffers(self):
+        traces = array("i", [0])*4
+        raw = bytearray(16)
+
+        def reject(count, end, size, reason, source=ptr(traces), payload=ptr(raw)):
+            with self.assertRaisesRegex(ValueError, reason):
+                self.native.pack_traces(source, count, end, payload, size)
+            with self.assertRaisesRegex(ValueError, reason):
+                self.native.unpack_traces(payload, size, end, source, count)
+
+        for end in (0, 1, 2, LIMIT+1, (1 << 64)-1):
+            reject(0, end, 0, "shape")
+        # A legal count at the exact span limit reaches pointer checks.
+        # Oversized counts fail first, without allocating large buffers.
+        reject(1 << 24, LIMIT, 5 << 23, "buffers", None, None)
+        reject((1 << 24)+1, LIMIT, (5 << 23)+3, "shape", None, None)
+        reject((1 << 64)-1, LIMIT, 0, "shape", None, None)
+        for size in (0, 4, 6, (1 << 64)-1):
+            reject(2, LIMIT, size, "length")
+        reject(0, LIMIT, 1, "length")
+        reject(2, LIMIT, 5, "buffers", source=None)
+        reject(2, LIMIT, 5, "buffers", payload=None)
+        reject(2, LIMIT, 5, "buffers", source=ptr(traces)+1)
+        reject(2, LIMIT, 5, "buffers", payload=ptr(traces)+4)
+        reject(2, LIMIT, 5, "buffers", source=ptr(raw)+4)
 
 
 class Packed(unittest.TestCase):
