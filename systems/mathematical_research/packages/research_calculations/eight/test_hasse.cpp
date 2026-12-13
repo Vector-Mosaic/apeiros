@@ -69,6 +69,60 @@ template<class F> struct Checks {
                             "noncanonical or incorrect Montgomery product");
                 }
             }
+            // The center ladder delays reduction of additions. Include
+            // the full loose range at the top of the allowed prime range.
+            for (int j=0; j<9; ++j) {
+                for (int k=0; k<F::lanes; ++k) {
+                    x[k] = 9*mod[k]-1;
+                    y[k] = (j+1)*mod[k]-(k%2 ? 2 : 1);
+                }
+                const auto got = Search::unpack(s.mul(Search::vector(x),Search::vector(y)));
+                for (int k=0; k<F::lanes; ++k)
+                    require(got[k]<mod[k] && (u128(got[k])<<F::shift)%mod[k] ==
+                            u128(x[k])*y[k]%mod[k], "loose product mismatch");
+            }
+        }
+    }
+
+    // Mixed multiplier widths include infinity, its neighbors, and a
+    // point with x(Q)=0. Compare both projective coordinates with the
+    // complete Jacobian formulas, without using the table inverses.
+    void centers(const Search& s, const Probes& probes) {
+        using V = typename Search::V;
+        u64 largest = 0;
+        for (const auto& probe : probes) largest = std::max(largest,probe.p);
+        const int bits = 64 - __builtin_clzll(largest);
+        const u64 mask = (u64{1}<<(bits+1))-1;
+        Row random;
+        for (int k=0; k<F::lanes; ++k)
+            random[k] = (probes[k].p*0x9e3779b97f4a7c15ULL)&mask;
+        const V values[] = {V{},V{}+1,V{}+2,s.p,s.p+1,s.p+2,Search::vector(random),V{}+mask};
+        for (const V n : values) {
+            const auto a = s.times(n,bits+1), b = s.center_point(n,bits+1);
+            const V finite = ~Search::zero_mask(a.z);
+            require(!F::any(Search::zero_mask(a.z)^Search::zero_mask(b.z)),
+                    "ladder infinity mismatch");
+            const V aa = s.sq(a.z), bb = s.sq(b.z);
+            require(!F::any(finite & (s.mul(a.x,bb)^s.mul(b.x,aa))),
+                    "ladder abscissa mismatch");
+            require(!F::any(finite & (s.mul(a.y,s.mul(b.z,bb))^s.mul(b.y,s.mul(a.z,aa)))),
+                    "ladder sign mismatch");
+        }
+
+        constexpr int columns = Search::w;
+        V factors[columns], inverse[columns];
+        factors[0] = s.q.y;
+        for (int i=1; i<columns; ++i) factors[i] = s.twice(factors[i-1]);
+        std::copy_n(factors,columns,inverse);
+        require(s.template invert_columns<columns>(inverse,bits), "valid column failed");
+        for (int i=0; i<columns; ++i)
+            require(!F::any(s.mul(factors[i],inverse[i])^s.one), "wrong column inverse");
+        for (int i=0; i<columns; ++i) {
+            std::copy_n(factors,columns,inverse);
+            Row invalid = Search::unpack(factors[i]);
+            invalid[i%F::lanes] = 0;
+            inverse[i] = Search::vector(invalid);
+            require(!s.template invert_columns<columns>(inverse,bits), "zero column accepted");
         }
     }
 
@@ -140,6 +194,7 @@ template<class F> struct Checks {
         Evidence reference;
         require(!search.resolve_impl(probes.data(), reference.data(), false), "baseline changed");
         const bool used = search.resolve_impl(probes.data(), actual.data(), true);
+        centers(search,probes);
         for (int k = 0; k < F::lanes; ++k)
             require(same(reference[k], actual[k]), "ordered witnesses differ");
         if constexpr (F::lanes > 1) {
@@ -203,6 +258,28 @@ template<class F> struct Checks {
                 const bool used = compare(probes, result);
                 if (first < 1327104) require(!used, "short table dispatch changed");
             }
+        }
+        // Each coefficient vanishing separately, ordinary twists and the
+        // finite point (0,1) on y²=x³+x+1. Mix sizes within batches.
+        for (int trial=0; trial<4; ++trial) {
+            for (int k=0; k<F::lanes; ++k) {
+                const u64 p = next_prime(k&1 ? 41226470000+k*1024ULL
+                                             : 300000000+(k+trial)*100000000ULL);
+                switch ((trial+k)%4) {
+                    case 0: probes[k]=Probe({p,1,0}); break;
+                    case 1: probes[k]=Probe({p,0,1}); break;
+                    case 2: probes[k]=Probe({p,p-1,1}); break;
+                    default: {
+                        Probe point;
+                        point.p=p;
+                        point.a=point.y=point.r=1;
+                        point.x=0;
+                        probes[k]=point;
+                    }
+                }
+            }
+            Evidence result;
+            compare(probes,result);
         }
         require(paired > 0, "no fast path observed");
         // One order-three point amongst ordinary lanes. On y^2=x^3+1

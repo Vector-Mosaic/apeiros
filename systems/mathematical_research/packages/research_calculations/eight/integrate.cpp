@@ -1,6 +1,7 @@
 // Rigorous contraction of exact signed sums. All real computations use
 // outward enclosures; no floating-point sign decisions enter the protocol.
 #include "native.hpp"
+#include "sieve.hpp"
 #include <flint/arb.h>
 #include <flint/arb_hypgeom.h>
 #include <flint/arf.h>
@@ -45,18 +46,22 @@ void e1(Ball& result, const Ball& z) {
 
 // The Python driver sums block results as signed arbitrary-precision
 // numerators over 2^192. Round each endpoint outward one last time.
-void serialize(const Ball& input, char* out) {
+void endpoints(const Ball& input, Integer& lo, Integer& hi) {
     if (!arb_is_finite(input.v)) throw std::runtime_error("nonfinite enclosure");
     Ball scaled;
     arb_mul_2exp_si(scaled.v, input.v, prec);
     arf_t x;
     arf_init(x);
-    Integer lo, hi;
     arb_get_lbound_arf(x, scaled.v, prec + 16);
     arf_get_fmpz(lo.v, x, ARF_RND_FLOOR);
     arb_get_ubound_arf(x, scaled.v, prec + 16);
     arf_get_fmpz(hi.v, x, ARF_RND_CEIL);
     arf_clear(x);
+}
+
+void serialize(const Ball& input, char* out) {
+    Integer lo, hi;
+    endpoints(input, lo, hi);
     char* l = fmpz_get_str(nullptr, 10, lo.v);
     char* h = fmpz_get_str(nullptr, 10, hi.v);
     int size = std::snprintf(out, 512, "%s %s", l, h);
@@ -220,36 +225,82 @@ extern "C" i64 eight_tail(const char* conductor, u64 n, char* out) {
     });
 }
 
+namespace {
+// q>P occurs at most once because (P+1)^2>T. Keep cancellations
+// in the signed cofactor sum for each fixed quotient floor(T/q).
+void missing_slab(Ball& H, const Ball& c, u64 lo, u64 end, u64 kmax,
+                  u64 count, const i64* prefix) {
+    Ball left, right, first, last, both, weighted, z;
+    arb_zero(H.v);
+    for (u64 k = 1; k <= kmax; ++k) {
+        i64 a = prefix[k-1];
+        if (!a) continue;
+        arb_mul_ui(left.v, c.v, k * lo, prec);
+        arb_mul_ui(right.v, c.v, k * (end-1), prec);
+        e1(first, left);
+        e1(last, right);
+        arb_union(both.v, first.v, last.v, prec);
+        arb_mul_si(weighted.v, both.v, a, prec);
+        arb_div_ui(weighted.v, weighted.v, k, prec);
+        arb_add(H.v, H.v, weighted.v, prec);
+    }
+    arb_abs(H.v, H.v);
+    arb_set_ui(z.v, lo);
+    arb_sqrt(z.v, z.v, prec);
+    arb_div(H.v, H.v, z.v, prec);
+    arb_mul_ui(H.v, H.v, 4*count, prec);
+}
+
+void check_missing(u64 lo, u64 end, u64 stop, u64 length) {
+    check_range(lo, end);
+    if (end-1 > stop || stop >= limit || stop/lo > length || stop/lo >= lo)
+        throw std::invalid_argument("incomplete missing-prime slab");
+}
+}  // namespace
+
 extern "C" i64 eight_missing(const char* conductor, u64 lo, u64 end, u64 stop, u64 count,
                              const i64* prefix, u64 length, char* out) {
     return protect([&]() -> i64 {
-        check_range(lo, end);
-        u64 kmax = stop / lo;
-        if (!count || count > end - lo || stop >= limit ||
-            kmax != stop/(end-1) || kmax > length || kmax >= lo)
+        check_missing(lo, end, stop, length);
+        if (!count || count > end - lo || stop/lo != stop/(end-1))
             throw std::invalid_argument("incomplete missing-prime slab");
-        // q>P occurs at most once because (P+1)^2>T. For each remaining
-        // prime, the signed cofactor sum keeps the cancellations within H.
-        Ball c, left, right, first, last, both, weighted, H, z;
+        Ball c, H;
         rate(c, conductor);
-        for (u64 k = 1; k <= kmax; ++k) {
-            i64 a = prefix[k-1];
-            if (!a) continue;
-            arb_mul_ui(left.v, c.v, k * lo, prec);
-            arb_mul_ui(right.v, c.v, k * (end-1), prec);
-            e1(first, left);
-            e1(last, right);
-            arb_union(both.v, first.v, last.v, prec);
-            arb_mul_si(weighted.v, both.v, a, prec);
-            arb_div_ui(weighted.v, weighted.v, k, prec);
-            arb_add(H.v, H.v, weighted.v, prec);
-        }
-        arb_abs(H.v, H.v);
-        arb_set_ui(z.v, lo);
-        arb_sqrt(z.v, z.v, prec);
-        arb_div(H.v, H.v, z.v, prec);
-        arb_mul_ui(H.v, H.v, 4*count, prec);
+        missing_slab(H, c, lo, end, stop/lo, count, prefix);
         serialize(H, out);
         return 0;
+    });
+}
+
+// A single foreign call owns one durable block. Round each nonempty slab
+// separately before adding, exactly as in the independent Python traversal.
+extern "C" i64 eight_omission_block(const char* conductor, u64 lo, u64 end, u64 stop,
+                                    const i64* prefix, u64 length, char* out) {
+    return protect([&]() -> i64 {
+        check_missing(lo, end, stop, length);
+        Ball c, H;
+        rate(c, conductor);
+        Integer lower, upper, total;
+        u64 count = 0;
+        for (u64 at = lo; at < end;) {
+            const u64 kmax = stop/at;
+            const u64 span = std::clamp<u64>(at/512, 1, 1 << 18);
+            const u64 next = std::min({end, stop/kmax + 1, at + span});
+            u64 n = 0;
+            primes(at, next, [&](u64) { ++n; });
+            if (n) {
+                missing_slab(H, c, at, next, kmax, n, prefix);
+                endpoints(H, lower, upper);
+                if (fmpz_sgn(upper.v) < 0)
+                    throw std::runtime_error("negative missing-prime bound");
+                fmpz_add(total.v, total.v, upper.v);
+                count += n;
+            }
+            at = next;
+        }
+        if (fmpz_sizeinbase(total.v, 10) >= 512)
+            throw std::runtime_error("out-of-range missing-prime bound");
+        fmpz_get_str(out, 10, total.v);
+        return count;
     });
 }

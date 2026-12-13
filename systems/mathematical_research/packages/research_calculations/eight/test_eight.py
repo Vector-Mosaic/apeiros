@@ -313,7 +313,13 @@ class Cases(unittest.TestCase):
         observe = [*audit, "--progress-file", str(mirror)]
         check = subprocess.run(observe, text=True, capture_output=True)
         self.assertEqual(check.returncode, 0, check.stderr)
-        self.assertEqual(json.loads(check.stdout)["blocks"], result["completed"])
+        checked = json.loads(check.stdout)
+        self.assertEqual(checked["blocks"], result["completed"])
+        serial = subprocess.run([*audit, "--workers", "1"], text=True, capture_output=True)
+        self.assertEqual(serial.returncode, 0, serial.stderr)
+        baseline = json.loads(serial.stdout)
+        for key in ("run", "status", "samePythonDriver", "blocks", "checks"):
+            self.assertEqual(checked[key], baseline[key])
         progress = mirror.read_bytes()
         snapshot = json.loads(progress)
         self.assertEqual((snapshot["unit"], snapshot["completed"], snapshot["total"], snapshot["status"]),
@@ -334,6 +340,40 @@ class Cases(unittest.TestCase):
         progress = json.loads(failed.read_bytes())
         self.assertEqual(progress["status"], "failed")
         self.assertLess(progress["completed"], progress["total"])
+
+    @unittest.skipUnless(len(os.sched_getaffinity(0)) >= 2, "requires independent curve processes")
+    def test_audit_parent_only_stop(self):
+        # Target the auditor alone, as the installed launcher can. Check
+        # cancellation after a fork, without racing a fast arithmetic run.
+        script = """
+import multiprocessing, os, signal, sys, time
+sys.path.insert(0, sys.argv[1])
+from audit import audit_rows
+
+parent = os.getpid()
+def check(row, count, check_stop):
+    assert os.getpid() != parent and count == 1
+    if row["T"] == 2:
+        os.kill(parent, signal.SIGTERM)
+    end = time.monotonic() + 3
+    while time.monotonic() < end:
+        check_stop()
+        time.sleep(.01)
+    raise AssertionError("curve failed to observe the parent stop")
+
+before = signal.getsignal(signal.SIGTERM)
+try:
+    audit_rows([{"T": 2}, {"T": 1}], 2, 2, check, None)
+except InterruptedError:
+    assert signal.getsignal(signal.SIGTERM) == before
+    assert not multiprocessing.active_children()
+else:
+    raise AssertionError("interrupted audit reported success")
+"""
+        stopped = subprocess.run([sys.executable, "-B", "-c", script, str(HERE)], text=True,
+                                 capture_output=True, timeout=10)
+        self.assertEqual(stopped.returncode, 0, stopped.stderr)
+        self.assertEqual(stopped.stderr, "")
 
     def test_progress_mirror_and_earlier_cutoffs(self):
         state = self.base / "ratio"
@@ -455,9 +495,14 @@ class Cases(unittest.TestCase):
         self.assertEqual(result["packedViews"], [dict(label=101, degree=3, source=1)])
         check = subprocess.run([sys.executable, str(HERE / "audit.py"), "--state", str(state),
                                 "--lib", str(LIBRARY), "--curves", str(self.inputs),
-                                "--bad", str(self.bad), "--fallback", str(self.fallback)],
+                                "--bad", str(self.bad), "--fallback", str(self.fallback),
+                                "--workers", str(min(2, len(os.sched_getaffinity(0))))],
                                capture_output=True, text=True)
         self.assertEqual(check.returncode, 0, check.stderr)
+        # The largest row is the last fallback in the report. The check
+        # starts it first and must return all three rows in report order.
+        self.assertEqual([(r["label"], r["degree"]) for r in json.loads(check.stdout)["checks"]],
+                         [(r["label"], r["degree"]) for r in result["results"]])
 
     def test_reuse_same_curve_across_inconclusive_fallback(self):
         self.inputs.write_text("101 0 0 1 -10201 257575 377437 3 3\n")

@@ -151,8 +151,10 @@ def shapes(spec, work, run):
     material = ["--lib", str(ROOT / "lib/libeight.so"), "--state", str(run)]
     for key, item in zip(declared, inputs, strict=True):
         material += ["--" + key, declared_file(work, key, parameters[key], item)]
-    return (("eight/replay.py", ["run", *material, *selectors]),
-            ("eight/audit.py", [*material, "--progress-file", str(work / "verify.progress")]))
+    audit = [*material, "--progress-file", str(work / "verify.progress")]
+    if "workers" in parameters:
+        audit.extend(["--workers", str(parameters["workers"])])
+    return (("eight/replay.py", ["run", *material, *selectors]), ("eight/audit.py", audit))
 
 
 def eight_options(parameters):

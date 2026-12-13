@@ -63,6 +63,34 @@ class Fused(unittest.TestCase):
         self.assertEqual(separate(table, lo, end, degree), expected)
         self.assertEqual(table.fused(lo, end, degree), expected)
 
+    def test_omission_blocks(self):
+        # Preserve each slab's exact integer rounding. Include an empty
+        # prime interval, changes of quotient, the capped span and T+1.
+        with tempfile.TemporaryDirectory() as tmp:
+            models, bad, _ = fixtures(Path(tmp))
+            base = curves_from(models, bad)[0]
+        for lo, end, stop in [(8, 11, 40), (10, 90, 89), (1301, 2409, 15007),
+                              (300000001, 304194305, 604194305),
+                              (LIMIT-4194304, LIMIT, LIMIT-1)]:
+            c = replace(base, P=lo-1, T=stop)
+            prefix = array("q", [1, -2, 0, 3] * ((stop//lo+3)//4)).tobytes()
+            count = error = 0
+            at = lo
+            while at < end:
+                b = min(end, stop//(stop//at)+1, at+min(262144, max(at//512, 1)))
+                n, bound = self.native.omitted(c, at, b, prefix)
+                count += n
+                error += bound
+                at = b
+            self.assertEqual(self.native.omitted_block(c, lo, end, prefix), (count, error))
+            self.assertEqual(count, self.native.pi(end-1) - self.native.pi(lo-1))
+        with self.assertRaisesRegex(ValueError, "slab"):
+            self.native.omitted_block(c, lo, end, b"")
+        with self.assertRaisesRegex(ValueError, "slab"):
+            self.native.omitted_block(replace(c, T=end-2), lo, end, prefix)
+        with self.assertRaisesRegex(ValueError, "partial"):
+            self.native.omitted_block(c, lo, end, prefix[:-1])
+
     def test_physical_twist_against_gp(self):
         # GP supplies all coefficients of the actual model independently.
         # Restore only prime entries. The twist has a zero at 101 and a

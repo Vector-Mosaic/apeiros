@@ -248,6 +248,8 @@ class Native:
         # numerical library. Bind only the layouts it supports.
         if hasattr(ffi, "eight_fused"):
             routines["fused"] = [p,u,u,u,u,i,p,u]
+        if hasattr(ffi, "eight_omission_block"):
+            routines["omission_block"] = [s,u,u,u,p,u,p]
         for layout in ("sparse", "packed", "view"):
             found = hasattr(ffi, "eight_" + layout + "_create")
             setattr(self, layout, found)
@@ -302,6 +304,13 @@ class Native:
                               prefix, len(prefix)//8)
         require(hi >= 0, "negative missing-prime bound")
         return n, hi
+
+    def omitted_block(self, c: Curve, lo: int, end: int, prefix: bytes) -> tuple[int, int]:
+        require(len(prefix) % 8 == 0, "partial missing-prime coefficient")
+        out = ct.create_string_buffer(512)
+        count = self.omission_block(str(c.conductor).encode(), lo, end, c.T,
+                                    prefix, len(prefix)//8, out)
+        return count, int(out.value)
 
 
 def index_cells(p: int) -> int:

@@ -10,16 +10,21 @@ from dataclasses import asdict, replace
 import fcntl
 import hashlib
 import json
+import mmap
+import multiprocessing
+from multiprocessing.connection import wait
 import os
 from pathlib import Path
+import signal
 import tempfile
+import threading
 import time
 
 from controls import reference_moments
-from footprint import limits
+from footprint import limits, record_bytes, row as footprint_row
 from native import (Native, SCALE, STRIDE, curves_from, gp_check, hash_bytes, hash_file,
                     last_complete, read_rows, require)
-from replay import (canonical, plan, private_read, publish, source_pin, stream_hash,
+from replay import (Job, canonical, plan, private_read, publish, source_pin, stream_hash,
                     teams, trace_links, trace_origin, trace_summary)
 from tail import wheel_bound
 
@@ -67,10 +72,10 @@ class Progress:
 
 def member(state, identity, job, *, compact=False):
     data = private_read(state / "blocks" / job.name)
-    checksum, frame = data[:32], data[32:]
-    require(checksum == hashlib.sha256(frame).digest(), "corrupt block digest")
-    header, payload = frame.split(b"\n", 1)
-    record = json.loads(header)
+    require(data[:32] == hashlib.sha256(memoryview(data)[32:]).digest(), "corrupt block digest")
+    split = data.index(b"\n", 32)
+    record = json.loads(data[32:split])
+    payload = data[split+1:]
     require(record["job"] == asdict(job) and record["run"] == identity, "block identity mismatch")
     if compact:
         require(not payload, "unexpected copy of covered trace data")
@@ -82,6 +87,9 @@ def member(state, identity, job, *, compact=False):
 def ordered(pool, compare, items, workers):
     # Keep a bounded set of futures even for a multi-billion-term
     # calculation. Return each result in its original numerical order.
+    if workers == 1:
+        yield from map(compare, items)
+        return
     it = iter(items)
     pending = deque()
     for _ in range(workers):
@@ -117,7 +125,7 @@ def references(row, curves, native, window):
     return c, start, last, gp_bytes, gp_primes, reference
 
 
-def audit_one(state, manifest, identity, row, ref, native, workers, pool, link):
+def audit_one(state, manifest, identity, row, ref, native, workers, pool, link, check_stop):
     c, start, last, gp_bytes, gp_primes, reference = ref
     degree = row["degree"]
     jobs = plan(c, degree, manifest["traceSpan"], manifest["termSpan"])
@@ -126,6 +134,7 @@ def audit_one(state, manifest, identity, row, ref, native, workers, pool, link):
             "wrong trace source or frontier")
 
     def check(job):
+        check_stop()
         origin = trace_origin(job, link, manifest["traceSpan"])
         compact = (origin is not None and manifest.get("traceStorage") == "one-hop-v1"
                    and link[1].source.P >= c.P)
@@ -218,6 +227,117 @@ def audit_one(state, manifest, identity, row, ref, native, workers, pool, link):
                 decision=expected_decision)
 
 
+def curve_slots(rows, curves, manifest, workers):
+    # Each simultaneous curve has a 64 MB GP stack and its own block
+    # plan. The block pools below divide a single worker allowance.
+    if workers == 1 or len(rows) == 1 or len(os.listdir("/proc/self/task")) != 1:
+        return 1
+    spans = argparse.Namespace(trace_span=manifest["traceSpan"], term_span=manifest["termSpan"])
+    size = record_bytes(Job)
+    plans = (footprint_row(replace(curves[r["label"]], P=r["P"], T=r["T"]),
+                           r["degree"], spans, size) for r in rows)
+    largest = max(plan["estimatedMetadataBytes"] for plan in plans)
+    return min(len(rows), workers, max(1, min(limits().values()) // (64000000 + largest)))
+
+
+def audit_rows(rows, workers, slots, verify, progress):
+    """Keep Python reference arithmetic and FLINT precision local to a curve.
+
+    Fork before starting any threads. Private pipes work in the installed
+    Goal with read-only /dev/shm. Only the parent publishes progress, and
+    only small summaries cross process boundaries in a successful audit.
+    """
+    context = multiprocessing.get_context("fork")
+    stopped = mmap.mmap(-1, 1)
+    running = {}
+    result = [None] * len(rows)
+    # Start large rows first. Preserve report order independently of
+    # completion order, including a fallback for a repeated curve label.
+    pending = iter(sorted(range(len(rows)), key=lambda i: rows[i]["T"], reverse=True))
+
+    def request_stop(*_):
+        stopped[0] = 1
+
+    def check_stop():
+        if stopped[0]:
+            raise InterruptedError("audit interrupted")
+
+    def child(out, readers, index, count):
+        # Only the parent keeps the reading ends, including for siblings.
+        for reader in readers:
+            reader.close()
+        with out:
+            try:
+                value = verify(rows[index], count, check_stop)
+            except Exception as error:
+                message = None, error
+            else:
+                message = value, None
+            if not stopped[0]:
+                out.send(message)
+
+    def launch(count):
+        check_stop()
+        index = next(pending, None)
+        if index is None:
+            return
+        reader, writer = context.Pipe(duplex=False)
+        with writer:
+            process = context.Process(target=child, args=(writer, [*running, reader], index, count))
+            process.start()
+        running[reader] = process, index, count
+
+    # The managed launcher may signal the parent alone. Finish an active
+    # GP call or bounded checks, then reap every reader before it archives
+    # committed numerical state. An interrupted audit always starts afresh.
+    handlers = {}
+    try:
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                handlers[sig] = signal.signal(sig, request_stop)
+        if slots == 1:
+            for index, row in enumerate(rows):
+                result[index] = verify(row, workers, check_stop)
+                check_stop()
+                progress.row()
+            return result
+
+        base, extra = divmod(workers, slots)
+        for i in range(slots):
+            launch(base + (i < extra))
+        while running:
+            for reader in wait(running):
+                process, index, count = running[reader]
+                try:
+                    value, error = reader.recv()
+                except EOFError as exc:
+                    check_stop()
+                    raise RuntimeError("audit child exited without a result") from exc
+                process.join()
+                require(process.exitcode == 0, "audit child failed")
+                del running[reader]
+                reader.close()
+                process.close()
+                check_stop()
+                if error is not None:
+                    raise error
+                result[index] = value
+                progress.row()
+                launch(count)
+        return result
+    finally:
+        if running:
+            request_stop()
+            for reader in running:
+                reader.close()
+            for process, _, _ in running.values():
+                process.join()
+                process.close()
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+        stopped.close()
+
+
 def audit(args):
     tick = time.monotonic()
     state = args.state
@@ -244,7 +364,6 @@ def audit(args):
     for d,m in fallback.items():
         if primary[d]["decision"] == "inconclusive":
             needed[d,8] = m,m
-    summary = []
     kernel = Native(args.lib, "scalar")
     progress = Progress(args, tick, len(needed))
     try:
@@ -273,17 +392,17 @@ def audit(args):
             require(needed.pop((row["label"],row["degree"]), None) == (row["P"], row["T"]),
                     "duplicate, missing or unexpected row")
         require(not needed, "missing result rows")
-        # One 64 MB GP stack per concurrent reference. Limit lookahead
-        # by the selected CPU count and actual visible memory, even when
-        # auditing a saved run on a smaller guest.
-        refs = min(len(rows), args.workers, max(1, min(limits().values()) // 64000000))
-        with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            def independent(row):
-                return references(row, curves, kernel, args.window)
-            for row, ref in zip(rows, ordered(pool, independent, rows, refs), strict=True):
-                summary.append(audit_one(state, manifest, identity, row, ref, kernel, args.workers,
-                                         pool, links.get((row["label"], row["degree"]))))
-                progress.row()
+
+        def verify(row, count, check_stop):
+            check_stop()
+            ref = references(row, curves, kernel, args.window)
+            check_stop()
+            with ThreadPoolExecutor(max_workers=count) as pool:
+                return audit_one(state, manifest, identity, row, ref, kernel, count, pool,
+                                 links.get((row["label"], row["degree"])), check_stop)
+
+        slots = curve_slots(rows, curves, manifest, args.workers)
+        summary = audit_rows(rows, args.workers, slots, verify, progress)
         n = sum(r["blocks"] for r in summary)
         require(not needed and n == report["total"] == report["completed"], "incomplete result coverage")
         with os.scandir(state / "blocks") as files:

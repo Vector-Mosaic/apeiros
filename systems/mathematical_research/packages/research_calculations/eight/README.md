@@ -228,7 +228,10 @@ scope.
 
 The [audit](audit.py) checks every committed block, coverage and order,
 repeats contractions and error calculations and repeats the decision using
-integer endpoints. It compares the recorded trace stream in a high window
+integer endpoints. It divides the selected workers among independent
+curves when memory permits. The parent publishes progress as curves
+finish and returns checks in result order. A stop releases all readers
+before checkpointing. It compares the recorded trace stream in a high window
 ending at each P with PARI, and the moment prefix with PARI coefficients
 and unbounded integer arithmetic. The full recontraction uses the original
 native mathematics. The independent checks cover the selected windows
@@ -306,6 +309,11 @@ For a slab \([l,h]\) with constant \(\lfloor T/q\rfloor\), enclose the
 signed sum \(H(q)=\sum_{k\le T/q}a_k E_1(ckq)/k\) by monotonicity.
 The total missing magnitude on the slab is at most
 \(4(\pi(h)-\pi(l-1))\max|H|/\sqrt l\).
+The native calculation handles all slabs of one block together, rounding
+each upper endpoint outward to a numerator over \(2^{192}\) before
+summing. The audit walks the slabs separately with GP prefix coefficients
+and checks both the prime count and the exact sum of those numerators.
+
 For the infinite tail, \(S_j=\sum_{T<n\le T+j}d(n)\) is at most
 \(2\sqrt T+(2+\log T+1/\sqrt T)j+j^2/T\) by counting divisor pairs up to
 \(\sqrt{T+j}\). Use \(E_1(cn)\le e^{-cn}/(cn)\) and sum this upper bound

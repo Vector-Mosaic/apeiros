@@ -170,6 +170,8 @@ struct Hasse {
     static V zero_mask(V x) { return F::mask_eq(x, V{}); }
     V add(V x, V y) const { return F::add(x, y, p); }
     V sub(V x, V y) const { return F::sub(x, y, p); }
+    // Products also accept the center ladder's loose inputs below 9p.
+    // For p < 2^36 this gives xy < Rp with R = 2^52 or 2^64.
     V mul(V x, V y) const { return F::mul(x, y, p, inv); }
     V sq(V x) const { return mul(x, x); }
     V twice(V x) const { return add(x, x); }
@@ -215,6 +217,116 @@ struct Hasse {
         }
         return out;
     }
+    // Compute [n]Q from the consecutive projective abscissae of
+    // [n]Q and [n+1]Q. No division by x(Q), which may be zero.
+    // First giant anchor only. Derivation in the repository's hasse.md.
+    Point center_point(V n, int bits) const {
+        const V b = sub(sq(q.y),mul(q.x,add(sq(q.x),a)));
+        V x = one, z{}, u = q.x, v = one;
+        auto exchange = [&](V bit) {
+            const V mask = zero_mask(bit);
+            const V saved_x = x, saved_z = z;
+            x = choose(mask,x,u);
+            z = choose(mask,z,v);
+            u = choose(mask,u,saved_x);
+            v = choose(mask,v,saved_z);
+        };
+        const V changes = n^(n>>1);
+        for (int i=bits-1; i>=0; --i) {
+            exchange((changes>>i)&1);
+            // All products return canonical residues. Delay reducing
+            // linear combinations until the next multiplication.
+            const V xx = sq(x), xz = mul(x,z), zz = sq(z);
+            const V azz = mul(a,zz), bzz = mul(b,zz);
+            const V xu = mul(x,u), xv = mul(x,v), zu = mul(z,u), zv = mul(z,v);
+            const V sum = mul(xu+mul(a,zv),xv+zu);
+            const V denom = sq(xv+p-zu);
+            u = 2*sum+4*mul(mul(b,zv),zv)+p-mul(q.x,denom);
+            v = denom;
+            x = sq(xx+p-azz)+8*(p-mul(bzz,xz));
+            z = 4*(mul(xz,xx+azz)+mul(bzz,zz));
+        }
+        exchange(n&1);
+        x = mul(x,one);
+        z = mul(z,one);
+        u = mul(u,one);
+        v = mul(v,one);
+        // With the neighboring abscissa U/V, recover the ordinate
+        // of [n]Q at Jacobian denominator 2*y(Q)*Z*V.
+        const V qz = mul(q.x,z), y2 = twice(q.y);
+        const V first = mul(add(mul(x,q.x),mul(a,z)),add(x,qz));
+        const V second = twice(mul(b,sq(z)));
+        const V numerator = sub(mul(add(first,second),v),mul(u,sq(sub(x,qz))));
+        const V jz = mul(mul(y2,z),v), factor = mul(jz,mul(y2,v));
+        const Point result{mul(x,factor),mul(numerator,factor),jz};
+        // Neighbor at infinity implies -Q. A current infinity retains
+        // zero Z for the existing complete Jacobian fallback.
+        return choose(zero_mask(v),Point{q.x,sub(V{},q.y),one},result);
+    }
+
+    // Add a fixed point sharing the current Jacobian denominator.
+    // Return the sum and re-express the fixed point at the new scale.
+    // Equal abscissae zero Z. A caller must check all generated
+    // denominators and use its complete fallback on a zero.
+    Point advance(Point from, Point& step) const {
+        const V h = sub(step.x,from.x);
+        const V t = sub(step.y,from.y);
+        const V hh = sq(h);
+        const V u = mul(from.x,hh), v = mul(step.x,hh);
+        const V w = mul(step.y,sub(v,u));
+        const V x = sub(sub(sq(t),u),v);
+        const V y = sub(mul(t,sub(v,x)),w);
+        const V z = mul(from.z,h);
+        step = {v,w,z};
+        return {x,y,z};
+    }
+
+    // Fill the nonempty range with start, start+step, ... . Both
+    // inputs retain their original values for the caller.
+    template<int stride = 1>
+    void chain(Point* dst, int count, Point start, Point step) const {
+        dst[0] = start;
+        if (count==1) return;
+        const V common = mul(start.z,step.z);
+        auto rescale = [&](Point t, V z) {
+            const V z2 = sq(z);
+            return Point{mul(t.x,z2),mul(t.y,mul(z,z2)),common};
+        };
+        Point current = rescale(start,step.z);
+        step = rescale(step,start.z);
+        for (int i=1; i<count; ++i) {
+            current = advance(current,step);
+            dst[i*stride] = current;
+        }
+    }
+
+    // Invert a power-of-two number of column products with a balanced
+    // tree. A zero anywhere defers the batch to jacobian_table().
+    template<int n>
+    bool invert_columns(V* values, int bits) const {
+        static_assert(n>0 && !(n&(n-1)));
+        if constexpr (n==1) {
+            V x = values[0], result = x;
+            if (F::any(zero_mask(x))) return false;
+            // p-2 is odd. Square independently of the accumulator.
+            for (int i=1; i<bits; ++i) {
+                x = sq(x);
+                result = choose(zero_mask(((p-2)>>i)&1),result,mul(result,x));
+            }
+            values[0] = result;
+        } else {
+            V pairs[n/2];
+            for (int i=0; i<n/2; ++i) pairs[i] = mul(values[i],values[i+n/2]);
+            if (!invert_columns<n/2>(pairs,bits)) return false;
+            for (int i=0; i<n/2; ++i) {
+                const V right = mul(values[i],pairs[i]);
+                values[i] = mul(values[i+n/2],pairs[i]);
+                values[i+n/2] = right;
+            }
+        }
+        return true;
+    }
+
     // Keep the complete Jacobian recurrence for short tables, exceptional
     // points, and exact differential checks of the accelerated generation.
     void jacobian_table(Scratch& work, int m, int count, V center, int bits) const {
@@ -278,42 +390,50 @@ struct Hasse {
                 }
                 d[0] = plus<true>(dbl(last), q);
             }
-            for (int i = 1; i < w; ++i)
-                d[i] = side ? plus(d[i-1], d[0]) : plus<true>(d[i-1], q);
+            chain(d+1,w-1,dbl(d[0]),d[0]);
             for (int i = 0; i < w; ++i) seeds[count++] = &d[i];
             const Point step = side ? plus(dbl(d[w-1]), d[0]) : plus<true>(dbl(d[w-1]), q);
             const int start = side ? babies : 0, end = side ? rows : babies;
             // Baby row centers are 33Q, 66Q, ... after the initial 1..16.
             // Giant row centers are C Q + (16 + 33j)S, starting with C Q
             // at the left edge. bits+1 covers the extra 16 strides here.
-            anchor(start) = side ? times(center + u64(w*(2*m+1)), bits+1) : step;
-            for (int j = start+1; j < end; ++j) anchor(j) = plus(anchor(j-1), step);
+            if (side) {
+                const Point first = center_point(center+u64(w*(2*m+1)),bits+1);
+                chain<width>(&anchor(start),end-start,first,step);
+            } else {
+                anchor(start) = step;
+                if (end > start+1)
+                    chain<width>(&anchor(start+1),end-start-1,dbl(step),step);
+            }
             for (int j = start; j < end; ++j) seeds[count++] = &anchor(j);
         }
 
-        // Bring the seeds to affine coordinates. A zero factor anywhere
-        // defers the whole batch to the complete recurrence, including the
-        // same probing and exact ambiguity checks.
-        V product = one;
-        for (int i = 0; i < count; ++i) {
-            work.prefix[i] = product;
-            product = mul(product, seeds[i]->z);
-        }
-        if (F::any(zero_mask(product))) return false;
-        product = power(product, p-2, bits);
-        for (int i = count-1; i >= 0; --i) {
-            Point& t = *seeds[i];
-            const V inverse = mul(product, work.prefix[i]);
-            product = mul(product, t.z);
-            const V z2 = sq(inverse);
-            t = {mul(t.x, z2), mul(t.y, mul(z2, inverse)), one};
-        }
-
-        // Store a prefix and a denominator per pair, reusing the same
-        // scratch as jacobian_table. 2*w*rows + w <= rows*width + 2*w.
+        // Normalize the seeds with the same number of independent
+        // product chains as the affine pairs. Every table has at least
+        // w offsets. Zero factors retain the complete fallback.
         V column[w];
-        for (V& v : column) v = one;
-        for (int j = 0; j < rows; ++j) {
+        for (int i=0; i<w; ++i) column[i] = seeds[i]->z;
+        for (int i=w; i<count; ++i) {
+            work.prefix[i] = column[i%w];
+            column[i%w] = mul(column[i%w],seeds[i]->z);
+        }
+        if (!invert_columns<w>(column,bits)) return false;
+        auto normalize = [&](Point& t, V inverse) {
+            const V z2 = sq(inverse);
+            t = {mul(t.x,z2),mul(t.y,mul(z2,inverse)),one};
+        };
+        for (int i=count-1; i>=w; --i) {
+            Point& t = *seeds[i];
+            const V inverse = mul(column[i%w],work.prefix[i]);
+            column[i%w] = mul(column[i%w],t.z);
+            normalize(t,inverse);
+        }
+        for (int i=0; i<w; ++i) normalize(*seeds[i],column[i]);
+
+        // The first row is always on the baby side. Reuse the prefix
+        // storage for the remaining rows. 2*w*rows <= rows*width.
+        for (int i=0; i<w; ++i) column[i] = sub(anchor(0).x,offset[0][i].x);
+        for (int j=1; j<rows; ++j) {
             const Point *d = offset[j >= babies];
             V *before = work.prefix + 2*w*j, *dx = before+w;
             const V x = anchor(j).x;
@@ -323,27 +443,18 @@ struct Hasse {
                 column[i] = mul(column[i], dx[i]);
             }
         }
-        V *prefix = work.prefix + 2*w*rows;
-        product = one;
-        for (int i = 0; i < w; ++i) {
-            prefix[i] = product;
-            product = mul(product, column[i]);
-        }
-        if (F::any(zero_mask(product))) return false;
-        product = power(product, p-2, bits);
-        for (int i = w-1; i >= 0; --i) {
-            const V inverse = mul(product, prefix[i]);
-            product = mul(product, column[i]);
-            column[i] = inverse;
-        }
+        if (!invert_columns<w>(column,bits)) return false;
         for (int j = rows-1; j >= 0; --j) {
             const Point *d = offset[j >= babies];
             const V *before = work.prefix + 2*w*j, *dx = before+w;
             Point *a0 = &anchor(j);
             const V x = a0->x, y = a0->y;
             for (int i = 0; i < w; ++i) {
-                const V inverse = mul(column[i], before[i]);
-                column[i] = mul(column[i], dx[i]);
+                V inverse = column[i];
+                if (j) {
+                    inverse = mul(inverse,before[i]);
+                    column[i] = mul(column[i],dx[i]);
+                }
                 const V sum = add(x, d[i].x);
                 auto point = [&](V numerator) -> Point {
                     const V slope = mul(numerator, inverse);

@@ -363,15 +363,7 @@ class Run:
                 timings.update(coefficientMoments=combined-start,
                                enclosure=time.perf_counter()-combined)
             elif job.phase == "omitted":
-                count, error, at = 0, 0, lo
-                while at < end:
-                    # Constant cofactor set and a short relative span on every
-                    # subinterval retain cancellation in the signed sum.
-                    stop = min(end, c.T//(c.T//at)+1, at+max(1, min(at//512, 1 << 18)))
-                    n, bound = self.native.omitted(c, at, stop, prefix[c.d])
-                    count += n
-                    error += bound
-                    at = stop
+                count, error = self.native.omitted_block(c, lo, end, prefix[c.d])
                 data = b""
                 out = dict(count=count, error=error)
                 timings["omitted"] = time.perf_counter() - start
