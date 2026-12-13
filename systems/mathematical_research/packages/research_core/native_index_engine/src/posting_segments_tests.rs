@@ -206,6 +206,140 @@ fn streamed_merge_rejects_duplicate_cuts_and_authenticates_the_next_leaf() {
     assert_eq!(io.retired, 0);
 }
 
+// The fast step must publish exactly the scalar pages and perform the same
+// writes and retirements in order. Keep tracing out of timed Mem fixtures.
+struct Traced(Mem, Vec<(bool, u64)>);
+impl PageIo for Traced {
+    fn get(&mut self, id: u64) -> Result<Vec<u8>> { self.0.get(id) }
+    fn allocate(&mut self) -> Result<u64> { self.0.allocate() }
+    fn put(&mut self, id: u64, raw: Vec<u8>) -> Result<()> {
+        self.1.push((true, id));
+        self.0.put(id, raw)
+    }
+    fn retire(&mut self, id: u64) -> Result<()> {
+        self.1.push((false, id));
+        self.0.retire(id)
+    }
+    fn page_format(&self) -> pages::PageFormat { self.0.page_format() }
+    fn write_cache(&mut self) -> Option<&mut pages::WriteCache> { self.0.write_cache() }
+}
+
+fn compare_normal_step(seed: &Mem, mut fast: Merge) -> (Merge, Result<bool>) {
+    let mut oracle = fast.clone();
+    let mut control = Traced(seed.snapshot(), Vec::new());
+    let mut trial = Traced(seed.snapshot(), Vec::new());
+    let expected = oracle.step_scalar(&mut control);
+    let result = fast.step(&mut trial);
+    assert_eq!(result, expected);
+    assert_eq!(trial.1, control.1);
+    assert_eq!(trial.0.next, control.0.next);
+    assert!(trial.0.pages == control.0.pages);
+    assert_eq!(serde_json::to_vec(&fast).unwrap(), serde_json::to_vec(&oracle).unwrap());
+    (fast, result)
+}
+
+#[test]
+fn normal_merge_preserves_binary_order_and_exact_stamp_suffixes() {
+    let mut keys = BTreeSet::new();
+    for len in [0, 1, 2, 30, 31, 32, 33, 34, 63, 64, 65] {
+        for fill in [0, 1, 255] {
+            let plain = vec![fill; len];
+            keys.insert(plain.clone());
+            for prefix in [&[0, 255][..], &[255, 0], &[0, 0], &[255, 255]] {
+                keys.insert([prefix, plain.as_slice()].concat());
+            }
+        }
+    }
+    let mut seed = Mem::default();
+    let mut left = Run::default();
+    let mut right = Run::default();
+    for (run, cut) in [(&mut left, 255), (&mut right, 256)] {
+        let rows = keys.iter().enumerate().map(|(i, key)| Row {
+            point: Point { key: key.clone(), cut },
+            value: match i % 3 {
+                0 => None,
+                1 => Some(Vec::new()),
+                _ => Some(vec![0, 255, 0]),
+            },
+        }).collect();
+        run.append(&mut seed, rows).unwrap();
+    }
+    let mut inputs = Merge { left, right, output: Run::default() };
+    assert!(compare_normal_step(&seed, inputs.clone()).1.unwrap());
+    // The first key fills all outstanding bits. All later keys must still
+    // have validated coordinates, values, cut bounds and physical output.
+    inputs.output.filter.fill(255);
+    let bit = stamp(&[])[0];
+    inputs.output.filter[bit / 8] &= !(1 << (bit % 8));
+    let (done, result) = compare_normal_step(&seed, inputs);
+    assert!(result.unwrap());
+    assert!(done.output.filter.iter().all(|&b| b == 255));
+}
+
+#[test]
+fn normal_merge_charges_logical_bytes_at_the_step_limit() {
+    for short in [0, 1] {
+        // Five normal values weigh exactly the limit, or one byte less.
+        // Counting escapes or value tags instead changes the next frontier.
+        let mut seed = Mem::default();
+        let mut left = Run::default();
+        let payload = 4 * MAX_ENTRY_WEIGHT - short - 5 * (64 + 65);
+        let mut rows = Vec::new();
+        for i in 0..7 {
+            let mut key = vec![0; 64];
+            key.push(i as u8);
+            let size = if i < 5 { payload / 5 + usize::from(i < payload % 5) } else { 1 };
+            rows.push(Row {
+                point: Point { key, cut: 1 },
+                value: Some(vec![i as u8; size]),
+            });
+        }
+        left.append(&mut seed, rows).unwrap();
+        assert_eq!(left.wide.end, 0);
+        let merge = Merge { left, right: Run::default(), output: Run::default() };
+        let (next, done) = compare_normal_step(&seed, merge);
+        assert!(!done.unwrap());
+        let emitted = next.output.normal.roots.iter().map(|r| r.count).sum::<u64>();
+        assert_eq!(emitted, 5 + short as u64);
+    }
+}
+
+#[test]
+fn normal_merge_checks_malformed_lookahead_before_any_mutation() {
+    // The malformed coordinate or value has a valid physical page digest.
+    // It is the first row beyond this step's row budget on either input.
+    let mut seed = Mem::default();
+    let mut common = Run::default();
+    let rows = (0..4 * BLOCK_ROWS).map(|i| Row {
+        point: Point { key: key(i), cut: 5 },
+        value: Some(vec![1]),
+    }).collect();
+    common.append(&mut seed, rows).unwrap();
+    let mut bad_escape = vec![255, 0, 1, 0, 0];
+    bad_escape.extend(5_u64.to_be_bytes());
+    let mut trailing_zero = vec![255, 0, 0, 0];
+    trailing_zero.extend(5_u64.to_be_bytes());
+    for (raw, value) in [
+        (bad_escape, vec![0]),
+        (trailing_zero, vec![0]),
+        (vec![255], vec![0]),
+        (coordinate(&[255], 5).unwrap(), vec![0, 1]),
+        (coordinate(&[255], 5).unwrap(), vec![]),
+    ] {
+        let mut io = seed.snapshot();
+        let mut run = common.clone();
+        run.normal.add(&mut io, vec![(raw, value)]).unwrap();
+        let mut inputs = Merge { left: run, right: Run::default(), output: Run::default() };
+        for _ in 0..2 {
+            let prior = serde_json::to_vec(&inputs).unwrap();
+            let (actual, result) = compare_normal_step(&io, inputs.clone());
+            assert!(result.is_err());
+            assert_eq!(serde_json::to_vec(&actual).unwrap(), prior);
+            std::mem::swap(&mut inputs.left, &mut inputs.right);
+        }
+    }
+}
+
 #[test]
 fn partial_merges_history_order_and_physical_reclamation() {
     let mut s = Segments::new(15);

@@ -102,6 +102,77 @@ class Geometry(unittest.TestCase):
             geo.process_blocks([1, 2], fail, reject)
         self.assertFalse({child.pid for child in geo.multiprocessing.active_children()} - before)
 
+    def test_grouped_admission_stops_and_reaps_on_failed_commit(self):
+        seen = {}
+        def commit(batch):
+            for i, value in batch:
+                self.assertNotIn(i, seen)
+                seen[i] = value
+
+        before = {child.pid for child in geo.multiprocessing.active_children()}
+        with patch.object(os, "sched_getaffinity", return_value={0, 1, 2}):
+            geo.process_blocks(range(10), lambda i: i*i, commit, lambda: bool(seen), grouped=True)
+            self.assertEqual(seen, {0: 0, 1: 1, 2: 4})
+            with self.assertRaisesRegex(OSError, "group failed"):
+                def fail(_):
+                    raise OSError("group failed")
+                geo.process_blocks(range(10), lambda i: i, fail, grouped=True)
+        self.assertFalse({child.pid for child in geo.multiprocessing.active_children()} - before)
+
+    def test_durable_group_order_recovery_and_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp, qualify.ThreadPoolExecutor(3) as pool:
+            blocks = {"jet-0": [1], "jet-1": [0], "jet-2": [2]}
+            def reopen():
+                return qualify.Checkpoints(Path(tmp), {"blocks": blocks}, list(blocks))
+
+            def row(index):
+                data = bytes([index+1]) * (geo.WIDTH*geo.COLUMNS)
+                return f"jet-{index}", 1, data, {"errors": [str(index)], "sha256": qualify.sha(data)}
+
+            first, second, last = map(row, range(3))
+            original = qualify._replace_synced_file
+            state = reopen()
+            with self.assertRaisesRegex(ValueError, "coverage"):
+                state.save_jets([first, first], pool)
+            with self.assertRaisesRegex(ValueError, "digest"):
+                state.save_jets([(*first[:3], second[3])], pool)
+            self.assertFalse(list(state.parts.iterdir()))
+
+            # The first directory sync must see all payloads and no
+            # manifests. A failure there leaves the whole group pending.
+            def fail(directory):
+                self.assertEqual(set(p.name for p in directory.iterdir()),
+                                 {"jet-0.q144", "jet-1.q144"})
+                raise OSError("payload barrier failed")
+            with patch.object(qualify, "sync_directory", fail), self.assertRaisesRegex(OSError, "payload barrier"):
+                state.save_jets([second, first], pool)
+            state = reopen()
+            self.assertFalse(state.done)
+
+            # Interrupt one manifest after the other has been renamed.
+            def admit_one(path, data):
+                if path.name == "jet-1.json":
+                    raise OSError("manifest failed")
+                original(path, data)
+            with qualify.ThreadPoolExecutor(1) as serial, patch.object(qualify, "_replace_synced_file", admit_one):
+                with self.assertRaisesRegex(OSError, "manifest failed"):
+                    state.save_jets([first, second], serial)
+            state = reopen()
+            self.assertEqual(list(state.done), ["jet-0"])
+            state.save_jets([last, second], pool)
+            events = [json.loads(line) for line in (state.out / "progress.jsonl").read_bytes().splitlines()]
+            self.assertEqual([(e["phase"], e["completed_jets"]) for e in events[-2:]],
+                             [("jet-2", 2), ("jet-1", 3)])
+            self.assertEqual(qualify.checked_json(state.out / "progress.json")["completed"], 3)
+            values, errors = qualify.collect_jets(reopen(), blocks)
+            self.assertEqual(values, second[2]+first[2]+last[2])
+            self.assertEqual(errors, [1, 0, 2])
+            with self.assertRaisesRegex(RuntimeError, "already committed"):
+                state.save_jets([first], pool)
+            (state.parts / "jet-1.q144").write_bytes(first[2])
+            with self.assertRaisesRegex(ValueError, "incorrect orbit"):
+                qualify.collect_jets(reopen(), blocks)
+
     def test_private_plan_validation_and_mask_control(self):
         raw = qualify.canonical(example_plan())
         plan = geo.parse_plan(raw)

@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from fractions import Fraction
 from functools import partial
@@ -51,8 +52,8 @@ def file_sha(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def publish(path, data):
-    """Durable same-directory replacement. Only the locked run uses these names."""
+def _replace_synced_file(path, data):
+    """The caller must synchronize the directory before acknowledging a group."""
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         tmp = Path(stream.name)
         try:
@@ -60,9 +61,14 @@ def publish(path, data):
             stream.flush()
             os.fsync(stream.fileno())
             os.replace(tmp, path)
-            sync_directory(path.parent)
         finally:
             tmp.unlink(missing_ok=True)
+
+
+def publish(path, data):
+    """Durable same-directory replacement. Only the locked run uses these names."""
+    _replace_synced_file(path, data)
+    sync_directory(path.parent)
 
 
 def sync_directory(directory):
@@ -140,27 +146,65 @@ class Checkpoints:
         self.progress("ready")
 
     def progress(self, phase, failure=None):
+        snap, event = self._snapshot(phase, failure)
+        self._progress(snap, event)
+
+    def _snapshot(self, phase, failure=None):
         snap = {"completed": len(self.done), "initialCompleted": self.initial,
                 "total": self.total, "unit": "center_steps",
                 "elapsedSeconds": round(time.perf_counter() - self.start, 6)}
         if failure:
             snap["failureCode"] = failure
+        event = canonical({**snap, "phase": phase, "unixTime": time.time(),
+                           "completed_jets": self.finished_jets,
+                           "planned_jets": self.jet_count}) + b"\n"
+        return snap, event
+
+    def _progress(self, snap, events):
         publish(self.out / "progress.json", canonical(snap))
         with (self.out / "progress.jsonl").open("ab") as stream:
-            stream.write(canonical({**snap, "phase": phase, "unixTime": time.time(),
-                                    "completed_jets": self.finished_jets,
-                                    "planned_jets": self.jet_count}) + b"\n")
-            stream.flush()
+            stream.write(events)
 
-    def save(self, key, result):
+    def _record(self, key, result):
         if key in self.done:
             raise RuntimeError("checkpoint already committed")
         entry = {"run": self.identity, "key": key, "result": result}
-        publish(self.parts / (key + ".json"),
-                canonical({"entry": entry, "sha256": sha(canonical(entry))}))
+        return canonical({"entry": entry, "sha256": sha(canonical(entry))})
+
+    def save(self, key, result):
+        publish(self.parts / (key + ".json"), self._record(key, result))
         self.done[key] = result
         self.finished_jets += len(result.get("errors", []))
         self.progress(key)
+
+    def save_jets(self, group, pool):
+        # Commit every payload before publishing any of its manifests.
+        # On failure, only fully written manifests can be recovered. A
+        # payload without a manifest may be replaced on the next attempt.
+        if not group:
+            raise ValueError("empty jet group")
+        payloads, records = {}, {}
+        for key, count, payload, record in group:
+            if (key in payloads or len(record["errors"]) != count
+                    or len(payload) != count*geo.COLUMNS*geo.WIDTH):
+                raise ValueError("invalid jet group coverage")
+            if sha(payload) != record["sha256"]:
+                raise ValueError("invalid jet group digest")
+            payloads[key] = payload
+            records[key] = self._record(key, record)
+        for suffix, values in ((".q144", payloads), (".json", records)):
+            paths = (self.parts / (k+suffix) for k in values)
+            list(pool.map(_replace_synced_file, paths, values.values()))
+            sync_directory(self.parts)
+        # Keep every observation in completion order. Readers only need
+        # one replacement of the live snapshot per durable group.
+        events = bytearray()
+        for key, count, _, record in group:
+            self.done[key] = record
+            self.finished_jets += count
+            snap, event = self._snapshot(key)
+            events.extend(event)
+        self._progress(snap, events)
 
 
 def jets_module():
@@ -234,13 +278,16 @@ def generate_jets(state, blocks, center):
     if not remaining or stopping:
         return
 
-    def commit(index, result):
-        key, _ = remaining[index]
-        payload, record = result
-        publish(state.parts / (key + ".q144"), payload)
-        state.save(key, record)
+    # ThreadPoolExecutor starts threads on first submission. All compute
+    # workers have forked before the coordinator receives the first group.
+    with ThreadPoolExecutor(max_workers=min(len(remaining), len(os.sched_getaffinity(0)))) as pool:
+        def commit(results):
+            group = [(remaining[i][0], len(remaining[i][1]), data, record)
+                     for i, (data, record) in results]
+            state.save_jets(group, pool)
 
-    geo.process_blocks(remaining, lambda item: jet_part(item[1], center), commit, lambda: stopping)
+        geo.process_blocks(remaining, lambda item: jet_part(item[1], center), commit,
+                           lambda: stopping, grouped=True)
 
 
 def collect_jets(state, blocks):

@@ -78,11 +78,14 @@ fn coordinate(key: &[u8], cut: u64) -> Option<Vec<u8>> {
     raw.extend(cut.to_be_bytes());
     Some(raw)
 }
-fn normal_point(raw: &[u8]) -> Result<Point> {
+fn normal_parts(raw: &[u8]) -> Result<(&[u8], u64)> {
     if raw.len() < 10 || raw[raw.len() - 10..raw.len() - 8] != [0, 0] {
         return Err(error("normal coordinate framing"));
     }
-    let body = &raw[..raw.len() - 10];
+    Ok((&raw[..raw.len() - 10], u64::from_be_bytes(raw[raw.len() - 8..].try_into().unwrap())))
+}
+fn normal_point(raw: &[u8]) -> Result<Point> {
+    let (body, cut) = normal_parts(raw)?;
     let mut key = Vec::with_capacity(body.len());
     let mut i = 0;
     while i < body.len() {
@@ -96,10 +99,7 @@ fn normal_point(raw: &[u8]) -> Result<Point> {
         }
         key.push(b);
     }
-    Ok(Point {
-        key,
-        cut: u64::from_be_bytes(raw[raw.len() - 8..].try_into().unwrap()),
-    })
+    Ok(Point { key, cut })
 }
 fn normal_value(v: &[u8]) -> Result<Selected> {
     Ok(normal_value_ref(v)?.map(<[u8]>::to_vec))
@@ -557,11 +557,28 @@ impl MergeInput {
         if !stream || run.wide.start != run.wide.end {
             return run.seek(io, after, false, after.is_some());
         }
+        self.normal(io, run, || after.map(normal_bound), |entry| {
+            Ok(Row {
+                point: normal_point(&entry.0)?,
+                value: normal_value(&entry.1)?,
+            })
+        })
+    }
+
+    // Both merge paths consume an authenticated suffix. Only a leaf
+    // transition needs the previous coordinate as a seek bound.
+    fn normal<I: PageIo + ?Sized, K: AsRef<[u8]>, T>(
+        &mut self,
+        io: &mut I,
+        run: &Run,
+        previous: impl FnOnce() -> Option<K>,
+        read: impl FnOnce(&Entry) -> Result<T>,
+    ) -> Result<Option<T>> {
         let entry = match self.leaf.as_mut().and_then(pages::LeafSuffix::next) {
             Some(entry) => entry,
             None => {
-                let key = after.map(normal_bound);
-                let bound = key.as_deref().or(run.normal.after.as_deref());
+                let key = previous();
+                let bound = key.as_ref().map(AsRef::as_ref).or(run.normal.after.as_deref());
                 let roots = &run.normal.roots;
                 let at = bound.map_or(0, |k| roots.partition_point(|r| r.last.as_slice() <= k));
                 let Some(root) = roots.get(at) else {
@@ -573,15 +590,20 @@ impl MergeInput {
                     .ok_or_else(|| error("missing merge row"))?
             }
         };
-        Ok(Some(Row {
-            point: normal_point(&entry.0)?,
-            value: normal_value(&entry.1)?,
-        }))
+        read(entry).map(Some)
     }
 }
 
+#[path = "posting_segments_normal_merge.rs"]
+mod normal_merge;
+
 impl Merge {
     fn step<I: PageIo + ?Sized>(&mut self, io: &mut I) -> Result<bool> {
+        if [&self.left, &self.right, &self.output].iter()
+            .all(|run| run.wide.start == 0 && run.wide.end == 0)
+        {
+            return self.normal_step(io);
+        }
         self.step_with(io, true)
     }
     #[cfg(test)]

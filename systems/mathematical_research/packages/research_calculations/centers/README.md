@@ -305,7 +305,13 @@ center and excludes a global external sort or a new lattice generation method.
 Parallel chart, jet and control work uses forked workers with a private
 pair of pipes per worker. This works in a Goal with read-only `/dev/shm`.
 The coordinator admits at most one active block to each worker, verifies
-the returned index and commits completed jet blocks. Ordered reductions use
+the returned index and collects blocks ready together. It writes the
+data files concurrently, synchronizes their directory, then does the
+same for the checked manifests. A worker can start its next block after
+the group is durable. The count advances for each committed block in
+the phase log. The latest snapshot covers the whole group. On reopening,
+only a valid manifest counts, and reassembly checks the data against its
+digest. A data file alone can be overwritten. Ordered reductions use
 the original input order regardless of completion order. An unexpected
 worker exit or publication failure aborts the run. Inspect the committed
 material before continuing.

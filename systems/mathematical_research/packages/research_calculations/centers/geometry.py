@@ -194,12 +194,14 @@ def _compute_blocks(jobs, operation, commands, results, unused):
             del value
 
 
-def process_blocks(jobs, operation, accept, stopping=lambda: False):
+def process_blocks(jobs, operation, accept, stopping=lambda: False, *, grouped=False):
     """Keep one block per forked worker, using only private anonymous pipes.
 
     The Goal has read-only /dev/shm. Multiprocessing queues need named
     semaphores there. Fork shares the input matrices and chart data by
     copy-on-write, so only indices and checked results cross the pipes.
+    In grouped mode accept a list of all (index, value) pairs ready in
+    this poll. No worker in that group is fed again until accept returns.
     """
     context = multiprocessing.get_context("fork")
     active = {}
@@ -233,6 +235,7 @@ def process_blocks(jobs, operation, accept, stopping=lambda: False):
                         workers.append(process)
                 feed(reader, writer)
             while active:
+                batch = []
                 for reader in wait(active):
                     expected, writer = active.pop(reader)
                     try:
@@ -243,8 +246,15 @@ def process_blocks(jobs, operation, accept, stopping=lambda: False):
                         raise RuntimeError("center worker returned a different block")
                     if error is not None:
                         raise error
-                    accept(index, value)
-                    feed(reader, writer)
+                    if grouped:
+                        batch.append((reader, writer, index, value))
+                    else:
+                        accept(index, value)
+                        feed(reader, writer)
+                if batch:
+                    accept([(i, result) for _, _, i, result in batch])
+                    for reader, writer, _, _ in batch:
+                        feed(reader, writer)
             for process in workers:
                 process.join()
                 if process.exitcode != 0:

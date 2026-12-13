@@ -435,7 +435,17 @@ Within one step a merge can read a normal input sequentially, holding one
 authenticated leaf per side. It seeks past the committed prefix and advances
 again at leaf boundaries. A side with wide entries keeps the joint search
 over normal and ordinal keys. Both cursors expire before any page changes.
-The same row and byte bounds determine the output and retirement frontiers.
+
+When both inputs and the output use only normal coordinates, the writer
+validates the quoted key, cut and value framing of each row, including the
+lookahead on each side. The encoded key and big-endian cut preserve their
+logical order, so the merge can pass the selected bytes directly to the
+ordinary page builder. The step still charges the decoded key and untagged
+payload for its byte limit. Only emitted rows contribute to the output cut
+range and membership filter. Repeated identical logical suffixes need one
+stamp, and a full filter cannot gain more bits. The same row and byte
+bounds determine the output and retirement frontiers.
+
 The retained graph verifier accounts for those physical roots and reconciles
 their individual key, cut and value changes with the ordered history. The
 independent scientific timeline verifier checks that selecting this history
