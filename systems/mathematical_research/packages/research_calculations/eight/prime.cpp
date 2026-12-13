@@ -4,6 +4,7 @@
 #include <bit>
 #include <memory>
 #include <mutex>
+#include <type_traits>
 
 using namespace eight;
 thread_local std::string eight::latest_error;
@@ -292,6 +293,7 @@ struct SparseTable {
 };
 
 #include "packed.hpp"
+#include "residual.hpp"
 
 }  // namespace
 
@@ -419,14 +421,17 @@ struct MomentSink {
 };
 
 template<class Get>
-i64 generate(Get get, u64 P, u64 lo, u64 end, i64* output, MomentSink* sink = nullptr) {
+i64 generate(Get get, u64 P, u64 lo, u64 end, i64* output, MomentSink* sink = nullptr,
+             const PackedTable* packed = nullptr) {
     check_range(lo, end);
     if (P >= limit || (P + 1) * u128(P + 1) < end)
         throw std::invalid_argument("incomplete cofactor sieve");
     const u64 size = end-lo;
+    const u64 root = isqrt(end-1);
+    PackedResidual cursor(packed, size, root);
     const auto& primes = small_primes();
     auto first = primes.begin();
-    const auto last = std::upper_bound(first, primes.end(), isqrt(end-1));
+    const auto last = std::upper_bound(first, primes.end(), root);
 
     // a_{p^k}=a_p a_{p^{k-1}} - e a_{p^{k-2}}, with e=0 at a bad
     // prime and e=p otherwise. Compute all powers of two once and fuse
@@ -441,12 +446,12 @@ i64 generate(Get get, u64 P, u64 lo, u64 end, i64* output, MomentSink* sink = nu
             twos[k] = twos[1]*twos[k-1] - euler*twos[k-2];
     }
 
-    // Bound transient storage by the original one-word residual per term.
     // Short calls consume factors directly. On large calls a rolling sieve
-    // trades part of that storage for cache-local coefficient updates.
+    // trades part of the residual storage for cache-local coefficient updates.
     // For fused calls allocate just one tile of coefficients and one of
     // residuals. Their combined allocation plus the optional factor array
     // is <= min(16*size, 16*32768 + 32*22999) bytes for end <= 2^36.
+    // An active packed cursor adds 4*(root+1) bytes once for the whole call.
     constexpr u64 tile = max_bin_width;
     const size_t count = last-first;
     const bool segmented = size > tile + count*sizeof(OddFactor)/sizeof(u64);
@@ -488,10 +493,13 @@ i64 generate(Get get, u64 P, u64 lo, u64 end, i64* output, MomentSink* sink = nu
             for (auto it = first; it != last; ++it)
                 OddFactor(*it, base, get(*it)).strip(residual.get(), values, length);
         }
+        // For fixed k, n=k*r visits consecutive primes r>root up to P.
+        // Even a zero a_k must consume its rank and check coverage.
         for (u64 i = 0; i < length; ++i) {
             const u64 r = residual[i];
             if (r > P) values[i] = 0;
-            else if (r > 1) values[i] *= decoded(get(r));
+            else if (r > 1)
+                values[i] *= decoded(cursor.active() ? cursor.get(base+i, r) : get(r));
             // Hasse + multiplicativity gives d(n) sqrt(n) <= 2n.
             if (std::abs(values[i]) > 2 * i64(base+i))
                 throw std::runtime_error("coefficient exceeded divisor bound");
@@ -507,8 +515,11 @@ i64 indexed_fused(const Table* table, u64 lo, u64 end, int degree,
                   uint8_t* records, u64 capacity) {
     return protect([&]() -> i64 {
         MomentSink sink{degree, records, capacity};
-        return generate([&](u64 p) { return table->get(p); }, table->bound,
-                        lo, end, nullptr, &sink);
+        auto get = [&](u64 p) { return table->get(p); };
+        if constexpr (std::is_same_v<Table, PackedTable>)
+            return generate(get, table->bound, lo, end, nullptr, &sink, table);
+        else
+            return generate(get, table->bound, lo, end, nullptr, &sink);
     });
 }
 }  // namespace

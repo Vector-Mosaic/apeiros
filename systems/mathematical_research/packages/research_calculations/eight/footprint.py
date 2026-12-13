@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from math import isqrt
 import os
 from pathlib import Path
 import resource
@@ -142,10 +143,13 @@ def batch(curves, rows, schedule, args):
     trace = min(max(r["P"] for r in rows), args.trace_span)
     moments = min(chunk, 2048)*STRIDE[rows[0]["degree"]]
     tile = min(16*chunk, 16*32768 + 32*(23000-1))
+    # An eligible packed fused call carries one rank per possible
+    # residual multiplier, including the unused slot at zero.
+    cursors = 4*(isqrt(max(r["T"] for r in rows))+1) if chunk >= 32768 else 0
     # Allow five full int32 arrays for source, transformation, suffix
     # and framing temporaries, plus one byte per odd sieve candidate.
     trace_buffers = 20*trace_capacity(trace) + ceildiv(trace, 2)
-    buffers = max(tile + moments, 3*moments, trace_buffers, 16*(1 << 18))
+    buffers = max(tile + moments + cursors, 3*moments, trace_buffers, 16*(1 << 18))
     # Thread-local scalar and eight-lane Jacobian/PRE arrays in hasse.hpp.
     scratch = 1500 * 4 * 8 * (1+8)
     working = threads*scratch + max(gp*64000000, threads*buffers)

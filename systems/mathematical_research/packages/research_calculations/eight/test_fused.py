@@ -146,6 +146,29 @@ class Fused(unittest.TestCase):
                     with self.subTest(layout=layout, lo=lo, end=end, degree=degree):
                         self.compare(table, lo, end, degree, expected)
 
+    def test_packed_streams_across_blocks_and_clipped_prefixes(self):
+        bound = (1 << 20) + 113
+        # The separate path looks up each residual independently. Force
+        # repeated small block changes, zero terms, and clipped endpoints
+        # on either side of the cursor sizing thresholds.
+        for span in (499, 32768, 65537):
+            with closing(fill(self.native, "packed", bound, BAD, span=span)) as table:
+                for lo, length in ((31, 32767), (51, 32768), (4, 900019),
+                                   (751003, 615001), (16319774, 401289),
+                                   ((1 << 31) - 252139, 500800),
+                                   (LIMIT - 500063, 500063)):
+                    for degree in STRIDE:
+                        with self.subTest(span=span, lo=lo, degree=degree):
+                            self.assertEqual(table.fused(lo, lo+length, degree),
+                                             separate(table, lo, lo+length, degree))
+
+    def test_stream_stops_at_missing_block(self):
+        # A long call reaches the cursor path. The k=1 stream changes
+        # blocks after many ranks and must check membership again.
+        with closing(fill(self.native, "packed", 65537, BAD, 8192, 16386)) as table:
+            with self.assertRaisesRegex(ValueError, "missing packed block"):
+                table.fused(1, 65538, 3)
+
     def test_capacity_and_rejections(self):
         for layout in ALL:
             with synthetic(self.native, layout) as table, self.subTest(layout=layout):

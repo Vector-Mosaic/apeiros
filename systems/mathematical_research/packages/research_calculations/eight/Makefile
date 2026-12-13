@@ -19,9 +19,9 @@ $(WORK):
 
 $(WORK)/ifma.o: PRIVATE_FLAGS := $(VFLAGS)
 
-$(WORK)/prime.o: packed.hpp
+$(WORK)/prime.o: packed.hpp residual.hpp
 
-$(WORK)/%.o: %.cpp native.hpp hasse.hpp sieve.hpp Makefile | $(WORK)
+$(WORK)/%.o: %.cpp native.hpp hasse.hpp order_three.hpp order_four.hpp sieve.hpp Makefile | $(WORK)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(COMMON) $(PRIVATE_FLAGS) -c -o $@ $<
 
 $(OUT): $(OBJS)

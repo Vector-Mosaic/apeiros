@@ -266,20 +266,26 @@ For good odd primes above 3 the program uses the isomorphic short model
 with coefficients \(-27c_4,-54c_6\). For each selected x with
 \(r=x^3+Ax+B\ne0\), the point \((rx,r^2)\) lies on the quadratic twist
 with coefficient pair \((r^2 A,r^3 B)\). Its group order is
-\(p+1-\chi(r)a_p\). Partition the entire Hasse interval into disjoint windows
-of width \(2m+1\). An order N annihilates the point exactly when the center
-multiple equals a signed baby multiple within the window. Equal x-coordinates
-require a y check, with a separate infinity case. A degenerate baby table
-discards that probe. Intersect possible traces from further points until
-one remains. Direct counts handle small characteristics. An unresolved
-large ambiguity stops the computation.
+\(p+1-\chi(r)a_p\). For long searches, determine the order of this twist
+[modulo four](order_four.md) and, for larger primes, [modulo three](order_three.md).
+The two residues together leave one possible class modulo twelve. Partition
+the candidates in the Hasse interval into disjoint windows of \(2m+1\)
+consecutive members of the chosen class. The [point search](hasse.md)
+retains the full interval as a fallback. An integer N annihilates the
+probe exactly when its window center multiple equals a signed baby multiple.
+Equal x-coordinates require a y check, with a separate infinity case.
+A degenerate baby table discards that probe. Intersect possible traces
+from further points until one remains. Direct counts handle small
+characteristics. An unresolved large ambiguity stops the computation.
 
 For \(n\le T\), strip small prime powers and apply multiplicativity. At a
 good p the recurrence is \(a_{p^j}=a_p a_{p^{j-1}}-p a_{p^{j-2}}\), while
 at bad p the local factor is linear. After sieving, every remaining factor
 is prime or one. A prime exceeding P excludes exactly that coefficient
 from the finite sum. A separate counting recurrence verifies the prime
-counts at both boundaries. PARI independently checks the prefix.
+counts at both boundaries. PARI independently checks the prefix. Long
+packed passes [read residual primes in order](residual.md) within each
+cofactor stream, retaining at most one MiB of cursors per active call.
 
 The coefficient sieve strips powers of two at initialization. It advances
 odd prime multiples across tiles and divides exactly using the inverse

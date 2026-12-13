@@ -31,6 +31,133 @@ template<class F> struct Checks {
     using Evidence = std::array<Witnesses, F::lanes>;
     int paired = 0, fallback = 0;
     u64 checked = 0;
+    u64 classified = 0, reduced_batches = 0;
+
+    // Count all points directly. Neither the quotient algebra nor a
+    // discrete logarithm occurs in this independent small-field control.
+    void small_fields() {
+        Row p, inv, one, a, x, y, order;
+        int filled = 0;
+        auto flush = [&] {
+            Search s;
+            s.p=Search::vector(p); s.inv=Search::vector(inv);
+            s.a=Search::vector(a); s.one=Search::vector(one);
+            s.q={Search::vector(x), Search::vector(y), s.one};
+            // Cover both true bit widths and leading zero iterations.
+            for (int bits : {64-__builtin_clzll(*std::max_element(p.begin(),p.end())),36}) {
+                const auto three=Search::unpack(order_three(s,bits));
+                const auto four=Search::unpack(order_four(s,bits));
+                for (int i=0; i<filled; ++i) {
+                    require(three[i]==order[i]%3, "wrong order modulo three by direct count");
+                    require(four[i]==order[i]%4, "wrong order modulo four by direct count");
+                }
+            }
+            classified+=filled;
+            filled=0;
+        };
+        // On each good short model choose the first finite point whose
+        // ordinate is nonzero. Enumerate all x and both square roots.
+        for (u64 pk : {5,7,11,13,17,19,23,29,31,37,41,43,47,53,59,61}) {
+            std::vector<int> roots(pk);
+            std::vector<u64> value(pk);
+            for (u64 i=0; i<pk; ++i) {
+                ++roots[i*i%pk];
+                value[i*i%pk]=i;
+            }
+            for (u64 ak=0; ak<pk; ++ak) for (u64 bk=0; bk<pk; ++bk) {
+                if ((4*ak*ak*ak+27*bk*bk)%pk==0) continue;
+                u64 xk=0, yk=0, count=1;
+                for (u64 j=0; j<pk; ++j) {
+                    const u64 rhs=((j*j+ak)*j+bk)%pk;
+                    count+=roots[rhs];
+                    if (!yk && value[rhs]) { xk=j; yk=value[rhs]; }
+                }
+                // Some tiny curves have only points of order two. The
+                // classifier only uses the coordinates to recover B.
+                if (!yk) {
+                    for (u64 j=0; j<pk; ++j)
+                        if (!(((j*j+ak)*j+bk)%pk)) { xk=j; break; }
+                }
+                int i=filled++;
+                p[i]=pk; inv[i]=F::montgomery_factor(pk);
+                one[i]=(u128(1)<<F::shift)%pk;
+                a[i]=ak*one[i]%pk; x[i]=xk*one[i]%pk; y[i]=yk*one[i]%pk;
+                order[i]=count;
+                if (filled==F::lanes) flush();
+            }
+        }
+        if (filled) flush();
+    }
+
+    template<int spacing>
+    void lattice(const Search& s, const Probes& probes, const Evidence& full) {
+        Row h,r;
+        const Row one=Search::unpack(s.one);
+        u64 maximum=0;
+        for (int k=0; k<F::lanes; ++k) {
+            maximum=std::max(maximum,probes[k].p);
+            h[k]=isqrt(4*probes[k].p);
+            r[k]=modmul(probes[k].r,one[k],probes[k].p);
+        }
+        const int bits=64-__builtin_clzll(maximum);
+        const auto chi=Search::unpack(s.power(Search::vector(r),(s.p-1)>>1,bits));
+        const Row three=Search::unpack(order_three(s,bits));
+        const Row four=Search::unpack(order_four(s,bits));
+        const u64 height=isqrt(4*maximum);
+        auto reduced=std::make_unique<Scratch>();
+        Evidence subset;
+        const bool used=s.template reduced<spacing>(*reduced,h,height,bits,chi,subset.data());
+        if (spacing==(bits>30 ? 12 : 4)) {
+            Evidence automatic;
+            Search{}.resolve(probes.data(),automatic.data());
+            const auto& expected=used ? subset : full;
+            for (int k=0; k<F::lanes; ++k)
+                require(same(expected[k],automatic[k]), "order dispatch changed witnesses");
+        }
+        if (!used) return;
+        ++reduced_batches;
+        const int m=isqrt(height/spacing)+1;
+        const int giants=2*height/(spacing*(2*m+1))+1;
+        const int start=Search::w+Search::width*((m-Search::w+Search::width-1)/Search::width);
+        Row centers;
+        for (int k=0; k<F::lanes; ++k) {
+            const i64 sign=chi[k]==one[k] ? 1 : -1;
+            const u64 pk=probes[k].p;
+            u64 congruence=four[k];
+            if constexpr (spacing%3==0) {
+                while (congruence%3!=three[k]) congruence+=spacing/3;
+                require(congruence<spacing,"CRT outside its range");
+            }
+            u64 n=pk+1-h[k];
+            while (n%spacing!=congruence) ++n;
+            centers[k]=n+spacing*m;
+            if (!full[k].usable || !subset[k].usable) continue;
+            Witnesses expected;
+            for (unsigned j=0; j<full[k].count; ++j) {
+                const int32_t t=full[k].candidates[j];
+                if (u64(i64(pk+1)-sign*t)%spacing==congruence) expected.add(t);
+            }
+            require(expected.count && same(subset[k],expected),"reduced order witnesses differ");
+        }
+        // Check both exact coordinates against the complete Jacobian
+        // recurrence on Q, including offset rows and padding boundaries.
+        using V=typename Search::V;
+        const auto unit=s.times(V{}+spacing,bits+1);
+        const auto stride=s.times(V{}+u64(spacing*(2*m+1)),bits+1);
+        auto check=[&](auto point,int at) {
+            auto& fast=reduced->points[at];
+            auto z2=s.sq(point.z);
+            require(!F::any(Search::zero_mask(point.z)) && !F::any(fast.z^s.one)
+                    && !F::any(s.mul(fast.x,z2)^point.x)
+                    && !F::any(s.mul(fast.y,s.mul(z2,point.z))^point.y),
+                    "reduced order point mismatch");
+            checked+=F::lanes;
+        };
+        auto t=unit;
+        for (int j=0; j<m; ++j) { check(t,j); t=s.plus(t,unit); }
+        t=s.times(Search::vector(centers),bits+1);
+        for (int j=0; j<giants; ++j) { check(t,start+j); t=s.plus(t,stride); }
+    }
 
     // Compare each canonical result with ordinary wide integer arithmetic,
     // independent of both Montgomery implementations. Include exact limb
@@ -240,6 +367,8 @@ template<class F> struct Checks {
         Search search;
         Evidence reference;
         require(!search.resolve_impl(probes.data(), reference.data(), false), "baseline changed");
+        lattice<4>(search,probes,reference);
+        lattice<12>(search,probes,reference);
         const bool used = search.resolve_impl(probes.data(), actual.data(), true);
         centers(search,probes);
         for (int k = 0; k < F::lanes; ++k)
@@ -248,7 +377,7 @@ template<class F> struct Checks {
             auto reversed = probes;
             std::reverse(reversed.begin(), reversed.end());
             Evidence reordered;
-            Search{}.resolve(reversed.data(), reordered.data());
+            Search{}.resolve_impl(reversed.data(), reordered.data(), true);
             for (int k = 0; k < F::lanes; ++k)
                 require(same(actual[k], reordered[F::lanes-1-k]), "lane permutation changed result");
         }
@@ -283,14 +412,16 @@ template<class F> struct Checks {
     }
 
     void run() {
+        small_fields();
         arithmetic();
         collisions();
         endpoint();
         // Threshold-adjacent inputs, full and partial rows of several
         // sizes, realistic high windows and the exclusive upper bound.
         Probes probes;
-        for (u64 first : std::array<u64, 11>{
+        for (u64 first : std::array<u64, 15>{
                 1024, 98304, 1326080, 1327104, 1<<23, 1<<26, 1<<29, 1<<30,
+                21233664-512, 21233664, (1<<30)-512, (1<<30)-40,
                 (u64{1}<<34)-512, 41226470354-512, limit-512}) {
             for (int attempt = 0; attempt < 4; ++attempt) {
                 u64 p = first;
@@ -330,6 +461,7 @@ template<class F> struct Checks {
             compare(probes,result);
         }
         require(paired > 0, "no fast path observed");
+        require(reduced_batches > 0 && classified>10000, "missing order controls");
         // One order-three point amongst ordinary lanes. On y^2=x^3+1
         // the tangent at (0,1) is horizontal, so 2Q=-Q and baby X repeats.
         auto& small = probes.back();
@@ -340,7 +472,8 @@ template<class F> struct Checks {
         infinity(100, 49);
         infinity(102, 50);
         std::cout << "lanes=" << F::lanes << " paired_batches=" << paired
-                  << " fallback_batches=" << fallback << " checked_points=" << checked << '\n';
+                  << " fallback_batches=" << fallback << " checked_points=" << checked
+                  << " direct_orders=" << classified << " reduced_batches=" << reduced_batches << '\n';
     }
 };
 }  // namespace

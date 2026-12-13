@@ -1,11 +1,37 @@
 # Exact point generation for the eight-curve search
 
-[hasse.hpp](hasse.hpp) searches the entire Hasse interval with the
-[probe and twist convention](README.md). These formulas accelerate
-point generation for the paired table. They preserve the probe, sign,
-candidate interval, ordering and ambiguity rules. The scalar and IFMA
-paths use the same point identities. The complete Jacobian recurrence
-also remains available for short and exceptional tables.
+[hasse.hpp](hasse.hpp) uses the [probe and twist convention](README.md)
+to search for a group order in the Hasse interval. The scalar and IFMA
+paths use the same point identities.
+
+## Eligible orders
+
+Let \(h=\lfloor\sqrt{4p}\rfloor\) and \(H=\max h\) across the batch.
+On a long table compute the group order of the probe twist [modulo
+four](order_four.md), giving \(r_4\). Above 30 bits also compute
+\(r_3\) [modulo three](order_three.md). Use spacing \(s=4\) with
+\(r=r_4\), or \(s=12\) with \(r=(9r_4+4r_3)\bmod12\). The two
+coefficients are respectively 1 and 0 modulo four, 0 and 1 modulo
+three. The switch reflects the measured cost of the second classifier
+relative to the reduction in table size. Only the batch maximum width
+chooses the method. Each lane uses its own residues.
+
+Write \(L=p+1-h\), \(b=L+((r-L)\bmod s)\) and \(m=\lfloor\sqrt{H/s}\rfloor+1\).
+For \(0\le j\le\lfloor2H/(s(2m+1))\rfloor\) take centers
+\(C_j=b+s(m+j(2m+1))\). Then \(C_j+si\) for \(-m\le i\le m\)
+runs over consecutive, disjoint groups of eligible integers starting
+at b. This covers every possible order through \(p+1+h\). Discard
+padding by testing the recovered trace against h. With \(D=[s]Q\),
+an integer in this group annihilates Q precisely when
+\([C_j]Q=[-i]D\). The initial giant uses Q even if the center is
+outside the multiples of s. Recover the input trace using the
+original probe sign only after reconstructing the candidate order.
+
+The reduced table requires \(m\ge49\). On a short or exceptional
+table, redo the search with \(s=1\), \(b=L\), including the complete
+Jacobian recurrence when the paired table cannot be used. No partial
+candidate list survives a failed construction. Discard a degenerate
+probe and intersect usable evidence as in the original search.
 
 ## First giant anchor
 
@@ -14,13 +40,12 @@ good prime \(p>3\). The probe \(Q=(c,d)\) is affine with \(d\ne0\).
 Recover \(B=d^2-c(c^2+A)\). The first giant row is centered on
 \([n]Q\), where
 \[
- h=\lfloor\sqrt{4p}\rfloor,\quad
- n=p+1-h+m+16(2m+1).
+ n=C_0+16s(2m+1)=b+s(33m+16).
 \]
-Here \(m=\lfloor\sqrt{\max h}\rfloor+1\) across the participating
-lanes. The paired path needs \(m\ge49\). Since \(p<2^{36}\), \(m\le725\)
-and the displacement \(1+33m+16\) is smaller than the largest prime
-in a paired batch. One extra bit beyond the largest prime width suffices.
+Since \(p<2^{36}\), \(m\le725\). A paired batch has
+\(\max p\ge (48^2s)^2/4\). The displacement from L is at most
+\(s-1+s(33m+16)\), smaller than this lower bound for the largest
+prime. One extra bit beyond the largest prime width suffices.
 
 For consecutive multiples \(P,R\), let \(s,t\) be their finite
 abscissae. Their difference has abscissa c. Adding the two chord
@@ -93,8 +118,7 @@ Write \(h=X_2-X_1,\ t=Y_2-Y_1,\ u=h^2X_1,\ v=h^2X_2\) and
 Since \(v-u=h^3\), the step at the new denominator is \((v,w,hZ)\).
 This costs seven field products including squares. Begin the sequence
 of positive multiples with a separate doubling. The same recurrence
-supports the contiguous [conductor-90 seeds](../cofactor/wide.md#projective-seeds)
-and the eight-curve row centers separated by 33 slots.
+supports both contiguous seeds and row centers separated by 33 slots.
 
 Divide seed and slope denominators among 16 columns. Save each slot's
 prefix product within the column. Pair the final column products in
@@ -107,7 +131,8 @@ factor's reciprocal. Fewer serial dependencies are needed, while each
 batch still requires one Fermat inversion per lane.
 
 A vanishing denominator, including an equal-abscissa addition in a
-chain, causes the complete Jacobian table to be rebuilt for that batch.
+chain, rejects the paired construction. Retry the full interval and
+use the complete Jacobian table if necessary.
 The complete path still checks every baby for infinity, a vanishing
 ordinate or a repeated abscissa, and handles giants at infinity.
 
@@ -116,7 +141,7 @@ ordinate or a repeated abscissa, and handles giants at infinity.
 A successful paired table contains only finite points. All offsets and
 anchors passed the denominator check, and an infinite sum of two finite
 points would require equal abscissae, excluded by the slope inversion.
-Let \(d\) be the order of Q. Finiteness of \(Q,\ldots,[m]Q\) gives
+Let \(d\) be the order of D. Finiteness of \(D,\ldots,[m]D\) gives
 \(d>m\). Two distinct babies with the same abscissa must be opposites,
 so their indices sum to d. A zero ordinate at index i implies \(2i=d\).
 The baby validity check therefore fails exactly when \(d\le2m\).
@@ -130,16 +155,20 @@ full abscissae and both signs of the full ordinates. A valid baby table
 can still yield ambiguous evidence. The witness limit and subsequent
 probe intersections remain in effect.
 
-## Staging controls
+## Arithmetic controls
 
-Follow [the staging procedure](../STAGING.md) for the native build and
-[test_hasse.cpp](test_hasse.cpp). Its direct checks compare both
+The direct checks in [test_hasse.cpp](test_hasse.cpp) compare both
 coordinates of each ladder result with the complete Jacobian multiply.
 They include leading zeros, the maximum bit pattern, mixed primes, a
 zero probe abscissa, separate cases with \(A=0\) and \(B=0\), and
 supersingular examples with a known group order. The controls exercise
 zero at each inverse-tree leaf, loose products and exceptional batches.
 They also compare the live affine points and ordered candidate lists.
+Directly enumerate the points of every nonsingular short model over
+the prime fields from 5 through 61. Check each residue against the
+count. At large primes compare the two reduced tables with complete
+Jacobian multiplication and their candidates with the unreduced
+list filtered independently by the congruences.
 On \(y^2=x^3+x\) modulo 199, compare both matchers on all 199 finite
 prefixes of an order-200 generator. The last good prefix has length 99.
 The next has a zero endpoint ordinate, then every remaining prefix
