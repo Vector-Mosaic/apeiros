@@ -210,7 +210,7 @@ impl<'a> Decoder<'a> {
         }
         Ok(())
     }
-    fn field(&mut self, previous: &[u8], maximum: usize) -> PageResult<Vec<u8>> {
+    fn delta(&mut self, previous: &[u8], maximum: usize) -> PageResult<(usize, &'a [u8])> {
         let prefix = self.varint()?;
         let suffix_length = self.varint()?;
         if prefix > previous.len() { return Err(fail("prefix exceeds preceding field")); }
@@ -223,14 +223,18 @@ impl<'a> Decoder<'a> {
         if !suffix.is_empty() && previous.get(prefix) == suffix.first() {
             return Err(fail("prefix is not maximal"));
         }
-        let mut value = Vec::with_capacity(length);
+        Ok((prefix, suffix))
+    }
+    fn field(&mut self, previous: &[u8], maximum: usize) -> PageResult<Vec<u8>> {
+        let (prefix, suffix) = self.delta(previous, maximum)?;
+        let mut value = Vec::with_capacity(prefix + suffix.len());
         value.extend_from_slice(&previous[..prefix]);
         value.extend_from_slice(suffix);
         Ok(value)
     }
 }
 
-pub(super) fn decode(id: u64, raw: &[u8]) -> PageResult<Page> {
+fn header_reader(id: u64, raw: &[u8]) -> PageResult<(Decoder<'_>, u8, usize)> {
     if raw.len() < HEADER_BYTES || raw.len() > MAX_PAGE_BYTES || id == 0 {
         return Err(fail("invalid page ID or encoded envelope"));
     }
@@ -248,7 +252,46 @@ pub(super) fn decode(id: u64, raw: &[u8]) -> PageResult<Page> {
         || count > (MAX_EXPANDED_BYTES - HEADER_BYTES) / minimum_expanded {
         return Err(fail("entry count exceeds encoded or expanded envelope"));
     }
-    let page = if kind == 0 {
+    Ok((d, height, count))
+}
+
+// Only the probe's private selection may see these rows. A later field or
+// fence can still reject the page. The parent checks packing and digest
+// before returning any selection to the caller.
+pub(super) fn scan_leaf(
+    root: &Root, raw: &[u8], mut select: impl FnMut(&[u8], &[u8]),
+) -> PageResult<usize> {
+    let (mut d, height, count) = header_reader(root.id, raw)?;
+    if height != 0 || root.height != 0 || root.count != count as u64 {
+        return Err(fail("compact leaf summary differs"));
+    }
+    let mut key = Vec::new();
+    let mut value = Vec::new();
+    for i in 0..count {
+        d.charge(8)?;
+        let (prefix, suffix) = d.delta(&key, MAX_KEY_BYTES)?;
+        // The shared prefix compares equal, including for a shorter key.
+        if i != 0 && key[prefix..] >= *suffix {
+            return Err(fail("leaf keys are not strictly ordered"));
+        }
+        key.truncate(prefix);
+        key.extend_from_slice(suffix);
+        if i == 0 && key != root.first { return Err(fail("compact leaf first fence differs")); }
+        let (prefix, suffix) = d.delta(&value, MAX_VALUE_BYTES)?;
+        value.truncate(prefix);
+        value.extend_from_slice(suffix);
+        select(&key, &value);
+    }
+    if d.offset != raw.len() { return Err(fail("trailing page bytes")); }
+    if key != root.last { return Err(fail("compact leaf last fence differs")); }
+    Ok(d.expanded)
+}
+
+// The parent validates the reconstructed rows and obtains the complete
+// summary from that same pass. No caller may use the unvalidated body.
+pub(super) fn decode_body(id: u64, raw: &[u8]) -> PageResult<Page> {
+    let (mut d, height, count) = header_reader(id, raw)?;
+    let page = if height == 0 {
         let mut rows: Vec<Entry> = Vec::with_capacity(count);
         for _ in 0..count {
             d.charge(8)?;
@@ -276,6 +319,12 @@ pub(super) fn decode(id: u64, raw: &[u8]) -> PageResult<Page> {
         Page::Branch { height, children }
     };
     if d.offset != raw.len() { return Err(fail("trailing page bytes")); }
+    Ok(page)
+}
+
+#[cfg(test)]
+fn decode(id: u64, raw: &[u8]) -> PageResult<Page> {
+    let page = decode_body(id, raw)?;
     validate_page(&page)?;
     Ok(page)
 }

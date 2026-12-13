@@ -531,10 +531,60 @@ struct Merge {
     right: Run,
     output: Run,
 }
+
+// The merge reads only the next row on each side, even at a step boundary.
+// Hold one leaf per normal input instead of seeking from the root for each
+// successive row. Wide and mixed inputs retain their joint ordinal search.
+#[derive(Default)]
+struct MergeInput {
+    leaf: Option<pages::LeafSuffix>,
+}
+impl MergeInput {
+    fn next<I: PageIo + ?Sized>(
+        &mut self,
+        io: &mut I,
+        run: &Run,
+        after: Option<&Point>,
+        stream: bool,
+    ) -> Result<Option<Row>> {
+        if !stream || run.wide.start != run.wide.end {
+            return run.seek(io, after, false, after.is_some());
+        }
+        let entry = match self.leaf.as_mut().and_then(pages::LeafSuffix::next) {
+            Some(entry) => entry,
+            None => {
+                let key = after.map(normal_bound);
+                let bound = key.as_deref().or(run.normal.after.as_deref());
+                let roots = &run.normal.roots;
+                let at = bound.map_or(0, |k| roots.partition_point(|r| r.last.as_slice() <= k));
+                let Some(root) = roots.get(at) else {
+                    return Ok(None);
+                };
+                self.leaf
+                    .insert(pages::leaf_suffix(io, root, bound)?)
+                    .next()
+                    .ok_or_else(|| error("missing merge row"))?
+            }
+        };
+        Ok(Some(Row {
+            point: normal_point(&entry.0)?,
+            value: normal_value(&entry.1)?,
+        }))
+    }
+}
+
 impl Merge {
     fn step<I: PageIo + ?Sized>(&mut self, io: &mut I) -> Result<bool> {
-        let mut left = self.left.seek(io, None, false, false)?;
-        let mut right = self.right.seek(io, None, false, false)?;
+        self.step_with(io, true)
+    }
+    #[cfg(test)]
+    fn step_scalar<I: PageIo + ?Sized>(&mut self, io: &mut I) -> Result<bool> {
+        self.step_with(io, false)
+    }
+    fn step_with<I: PageIo + ?Sized>(&mut self, io: &mut I, stream: bool) -> Result<bool> {
+        let (mut a, mut b) = (MergeInput::default(), MergeInput::default());
+        let mut left = a.next(io, &self.left, None, stream)?;
+        let mut right = b.next(io, &self.right, None, stream)?;
         let mut rows = Vec::new();
         let mut weight = 0;
         let (mut left_after, mut right_after) = (None, None);
@@ -557,18 +607,21 @@ impl Merge {
             };
             let row = if take_left {
                 let row = left.take().unwrap();
-                left = self.left.seek(io, Some(&row.point), false, true)?;
-                left_after = Some(row.point.clone());
+                left = a.next(io, &self.left, Some(&row.point), stream)?;
+                left_after = Some(rows.len());
                 row
             } else {
                 let row = right.take().unwrap();
-                right = self.right.seek(io, Some(&row.point), false, true)?;
-                right_after = Some(row.point.clone());
+                right = b.next(io, &self.right, Some(&row.point), stream)?;
+                right_after = Some(rows.len());
                 row
             };
             weight += row.weight();
             rows.push(row);
         }
+        drop((a, b));
+        let left_after = left_after.map(|i| rows[i].point.clone());
+        let right_after = right_after.map(|i| rows[i].point.clone());
         self.output.append(io, rows)?;
         if let Some(p) = left_after {
             self.left.discard(io, &p)?

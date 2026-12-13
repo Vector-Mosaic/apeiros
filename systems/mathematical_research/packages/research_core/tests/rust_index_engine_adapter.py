@@ -14,11 +14,14 @@ import hashlib
 import json
 import os
 import re
+import runpy
 from pathlib import Path
 import sqlite3
 import stat
 import unicodedata
 
+from research_core import native_store
+from research_core.json_support import loads_strict_json_object
 from research_core.owner_content_index import Posting
 from research_core.research_model import deep_thaw
 
@@ -29,6 +32,7 @@ MAIN_DDL = tuple(EXPERIMENTAL_DDL["main"])
 TEMP_DDL = tuple(EXPERIMENTAL_DDL["temp"])
 _IMPORT_JSON_BYTES = 64 * 1024 * 1024
 _IMPORT_SOURCE_COUNT = 32
+_NATIVE_STAGING_BUILD = "workstation_control.rh_staging_native_index_build.v1"
 EXPERIMENTAL_LIMITS = (
     "Experimental native current/retained/temporal index; not a production index or full Store qualification.",
     "Historical-current reads require an explicitly introduced temporal manifest; non-temporal control imports cannot silently use retained filtering.",
@@ -97,6 +101,42 @@ def casefold_configuration():
     return {"unicode_version": unicodedata.unidata_version, "mappings": mappings}
 
 
+def _staging_library(receipt):
+    """Check the current sealed staging product against the actual selected tree.
+
+    source_identity owns the crate + canonical DDL closure and SQLite headers.
+    Its old build entrypoint has a different toolchain. Only the identity
+    function runs here, and the staging receipt keeps its own build identity.
+    """
+    release = receipt.get("release_sha")
+    if (receipt.get("toolchain") != "1.97.1" or "library_path" in receipt
+            or not isinstance(release, str) or not re.fullmatch(r"[0-9a-f]{40}", release)
+            or not isinstance(receipt.get("archive_sha256"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", receipt["archive_sha256"])):
+        raise ValueError("native staging receipt identity differs")
+    library, digest = native_store.admitted_library()
+    details = library.stat()
+    if (library.parent.name != "native" or library.parent.parent.name != release
+            or library.name != "librh_index_engine_prototype.so"
+            or details.st_uid != 0 or stat.S_IMODE(details.st_mode) != 0o444
+            or type(receipt.get("library_bytes")) is not int
+            or details.st_size != receipt["library_bytes"] or digest != receipt.get("library_sha256")):
+        raise ValueError("native staging library differs from its build receipt")
+    tree = Path(__file__).resolve().parents[5]
+    recipe = tree / "systems/workstation_control/ops/rust_index_prototype/build_recipe.py"
+    if (recipe.is_symlink() or not recipe.is_file() or recipe.stat().st_nlink != 1
+            or recipe.stat().st_size > 2 * 1024 * 1024
+            or hashlib.sha256(recipe.read_bytes()).hexdigest() != receipt.get("identity_recipe_sha256")):
+        raise ValueError("native staging identity recipe differs")
+    identity = runpy.run_path(str(recipe))["source_identity"](tree, release)
+    for name in ("release_sha", "target", "profile", "input_sha256", "manifest_sha256",
+                 "lock_sha256", "sqlite_header_sha256", "sqlite_ext_header_sha256", "recipe_sha256"):
+        field = "identity_recipe_sha256" if name == "recipe_sha256" else name
+        if receipt.get(field) != identity[name]:
+            raise ValueError(f"native staging {field} differs from selected source")
+    return library, receipt
+
+
 def _admitted_library():
     descriptor_path = os.environ.get("RH_INDEX_PROTOTYPE_DESCRIPTOR")
     if not descriptor_path:
@@ -106,7 +146,9 @@ def _admitted_library():
         raise ValueError("prototype build descriptor is not an absolute ordinary file")
     if path.stat().st_size > 16384:
         raise ValueError("prototype build descriptor is oversized")
-    receipt = json.loads(path.read_text(encoding="utf-8"))
+    receipt = loads_strict_json_object(path.read_bytes())
+    if receipt.get("schema") == _NATIVE_STAGING_BUILD:
+        return _staging_library(receipt)
     if (receipt.get("schema") != "wc.rh_staging_rust_index_build.v1"
             or receipt.get("toolchain") != "1.95.0"
             or receipt.get("target") != "x86_64-unknown-linux-gnu"
@@ -181,6 +223,9 @@ class RustIndexConnection:
         configured = self._call("rhx_configure", casefold_configuration())
         if configured.get("configured") is not True or configured.get("prototype") != "rhx-index-v1":
             raise RuntimeError("native extension configuration failed")
+        self.segmented = configured.get("format_id") == native_store.POSTING_SEGMENT_FORMAT_ID
+        if self.build_receipt["schema"] == _NATIVE_STAGING_BUILD and not self.segmented:
+            raise RuntimeError("native staging writer does not provide the selected segment format")
         self.profile_digest = configured["projection_profile_digest"]
 
     def _call(self, name, *arguments):

@@ -305,9 +305,8 @@ class TemporalIndexIntegrationTests(unittest.TestCase):
             self.assertEqual(connection.execute("SELECT cut FROM scientific_records").fetchall(), [(9,)])
 
     def test_loaded_temporal_scratch_reused_statement_failure_rollback_and_retry(self):
-        # A real prepared INSERT succeeds for original-node/range (O/A) scratch
-        # records before a later E record fails at sqlite3_step, not prepare.
-        # Use the ordinary save producer and one tiny cut, not a mock SQL pool.
+        # Fail a reused INSERT at sqlite3_step after earlier writes and custody
+        # checks, through the physical path selected by the loaded engine.
         originals = [_source(f"scratch-{i:02}", 1, f"shared original {i:02}", origin=0)
             for i in range(4)]
         replacements = [_source(source.identity, 2, f"shared revised {i:02}", origin=10)
@@ -356,20 +355,47 @@ class TemporalIndexIntegrationTests(unittest.TestCase):
             self.assertEqual(self._snapshot(connection), snapshot)
             self._assert_temporal_scratch_cleared(bridge)
 
-            connection.execute(
-                "CREATE TEMP TRIGGER reject_temporal_entry "
-                "BEFORE INSERT ON temp.rhx_temporal_scratch "
-                "WHEN substr(NEW.key,1,1)=x'45' "
-                "AND EXISTS(SELECT 1 FROM rhx_temporal_scratch WHERE substr(key,1,1)=x'4f') "
-                "AND EXISTS(SELECT 1 FROM rhx_temporal_scratch WHERE substr(key,1,1)=x'41') "
-                "BEGIN SELECT RAISE(ABORT,'fixture reused scratch insert'); END"
-            )
+            if bridge.segmented:
+                # V4 seals the changed temporal postings as new pages. Target
+                # a real new root from this exact input's rolled-back control.
+                # Its ID cannot match a durable predecessor or an ordinary
+                # role page. The failed write must be in the Temporal phase.
+                manifest = json.loads(wanted_snapshot["rhx_index_meta"][0][1])
+                levels = manifest["temporal"]["posting_segments"]["changes"]["levels"]
+                ids = [root["id"] for level in levels for run in
+                       [*level["ready"], *(level["merging"] or {}).values()]
+                       for root in run["normal"]["roots"]]
+                self.assertTrue(ids)
+                page_id = max(ids)
+                self.assertIs(type(page_id), int)
+                self.assertNotIn(page_id, dict(snapshot["rhx_index_pages"]))
+                self.assertIn(page_id, dict(wanted_snapshot["rhx_index_pages"]))
+                connection.execute(
+                    "CREATE TEMP TRIGGER reject_temporal_entry "
+                    "BEFORE INSERT ON temp.rhx_stage_pages "
+                    f"WHEN NEW.id={page_id} AND NEW.removed=0 "
+                    "BEGIN SELECT RAISE(ABORT,'fixture temporal posting insert'); END"
+                )
+                statement = b"INSERT OR REPLACE INTO temp.rhx_stage_pages VALUES(?,?,0)"
+                reuse = "ordinary_page_sql_statement_reuses"
+            else:
+                # Earlier writers updated the temporal tree through scratch
+                # O/A records, followed by the E record targeted here.
+                connection.execute(
+                    "CREATE TEMP TRIGGER reject_temporal_entry "
+                    "BEFORE INSERT ON temp.rhx_temporal_scratch "
+                    "WHEN substr(NEW.key,1,1)=x'45' "
+                    "AND EXISTS(SELECT 1 FROM rhx_temporal_scratch WHERE substr(key,1,1)=x'4f') "
+                    "AND EXISTS(SELECT 1 FROM rhx_temporal_scratch WHERE substr(key,1,1)=x'41') "
+                    "BEGIN SELECT RAISE(ABORT,'fixture reused scratch insert'); END"
+                )
+                statement = b"INSERT OR REPLACE INTO temp.rhx_temporal_scratch VALUES(?,?)"
+                reuse = "temporal_scratch_statement_reuses"
             before = bridge.stats()["counters"]
             connection.execute("BEGIN IMMEDIATE")
             connection.execute("INSERT INTO scientific_records VALUES(10)")
             rejected = bridge.index(descriptor)
-            put_query = hashlib.sha256(
-                b"INSERT OR REPLACE INTO temp.rhx_temporal_scratch VALUES(?,?)").hexdigest()
+            put_query = hashlib.sha256(statement).hexdigest()
             with self.assertRaisesRegex(sqlite3.DatabaseError,
                     rf"native SQLite step: code={sqlite3.SQLITE_CONSTRAINT} "
                     rf"extended={sqlite3.SQLITE_CONSTRAINT_TRIGGER} query={put_query}"):
@@ -379,7 +405,7 @@ class TemporalIndexIntegrationTests(unittest.TestCase):
                 [(9,), (10,)])
             self.assertEqual(self._snapshot(connection), snapshot)
             failed = bridge.stats()["counters"]
-            # The E-record failure occurs inside temporal work after original
+            # The injected failure occurs inside temporal work after original
             # custody reads. Returned-error teardown must drain the actual
             # KeyView counters just like success, while authority stays failed.
             for name in custody_names:
@@ -387,10 +413,15 @@ class TemporalIndexIntegrationTests(unittest.TestCase):
             self.assertEqual(
                 {name: bridge.stats()["counters"].get(name, 0) for name in custody_names},
                 {name: failed.get(name, 0) for name in custody_names})
-            self.assertGreater(failed["temporal_scratch_statement_reuses"],
-                before.get("temporal_scratch_statement_reuses", 0))
-            self.assertGreaterEqual(failed["temporal_scratch_rows_written"]
-                - before.get("temporal_scratch_rows_written", 0), 2)
+            self.assertGreater(failed[reuse], before.get(reuse, 0))
+            if bridge.segmented:
+                self.assertEqual(failed["save_apply_temporal_failures"]
+                    - before.get("save_apply_temporal_failures", 0), 1)
+                self.assertGreater(failed["ordinary_page_sql_statement_errors"],
+                    before.get("ordinary_page_sql_statement_errors", 0))
+            else:
+                self.assertGreaterEqual(failed["temporal_scratch_rows_written"]
+                    - before.get("temporal_scratch_rows_written", 0), 2)
 
             connection.execute("ROLLBACK")
             bridge.abort()
@@ -428,7 +459,7 @@ class TemporalIndexIntegrationTests(unittest.TestCase):
             self.assertEqual(retry.descriptor, wanted_descriptor)
             self.assertEqual(self._snapshot(connection), wanted_snapshot)
             self._assert_temporal_scratch_cleared(bridge)
-            self.assertGreater(bridge.stats()["counters"]["temporal_scratch_statement_reuses"], 0)
+            self.assertGreater(retry_after[reuse], retry_before.get(reuse, 0))
             connection.execute("COMMIT")
             connection.close()
 
@@ -1085,6 +1116,19 @@ class TemporalIndexIntegrationTests(unittest.TestCase):
         connection.execute("BEGIN IMMEDIATE")
         bridge.begin_import()
         descriptor = bridge.import_batch(retained=[source], current=[source])
+        if bridge.segmented:
+            # Current writers refuse to publish an unbound control import.
+            # The missing temporal basis cannot masquerade as a v4 history.
+            with self.assertRaisesRegex(sqlite3.DatabaseError,
+                    "native posting profile requires its frozen temporal basis"):
+                bridge.finalize(None, descriptor)
+            self.assertTrue(connection.in_transaction)
+            connection.execute("ROLLBACK")
+            bridge.abort()
+            self.assertFalse(bridge.stats()["staged"])
+            self.assertIsNone(connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='rhx_index_meta'").fetchone())
+            return
         bridge.finalize(None, descriptor)
         connection.execute("COMMIT")
         index = bridge.index(descriptor)

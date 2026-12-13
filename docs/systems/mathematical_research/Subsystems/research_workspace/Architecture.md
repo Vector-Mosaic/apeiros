@@ -358,10 +358,37 @@ An explicit deletion is a selection, so it cannot fall through to the frozen
 map. The existing per-key lookup handles wide rows and exceptional bounds.
 Each batch uses one view of the manifest and releases it before a subsequent
 write can move the merge frontier.
+
+Temporal posting changes use that ordered lookup at the prior scientific
+cut. The writer first verifies the owner and each term/value mapping.
+A new term or owner rules out all predecessors. A term or owner created
+after the base rules out only a frozen match. The remaining changes fall
+back to the frozen map only on a mutable miss. The writer compares the
+selected value with the expected digest before emitting the change in
+order. A batch buffers at most 1,024 changes, stopping when assembled keys
+and owner bytes reach one MiB, including the record crossing that threshold.
+Digest slots are fixed width. It takes a fresh merge view for the next
+batch, still querying the same prior cut.
+
 An authenticated fence can prove a gap without loading the preceding page.
 Damage to that unconsumed page can therefore surface later at selection
 or audit. A missing or corrupt page on the selected path remains an error
 even if the requested key is absent inside its range.
+
+During an ordered probe the writer still checks every cache hit against the
+entire authenticated root. On a miss it verifies the page and all child
+summaries. It keeps newly decoded pages at the upper edge of the batch
+available for the following keys. Pages ending below that edge can be
+discarded after visiting the subtree. This avoids filling the writer cache
+with pages already passed. A later independent lookup authenticates them
+again if needed.
+
+On such a single-use compact leaf the writer reconstructs successive keys
+and values in two reusable buffers. It retains only the last match for
+each disjoint interval. Every field, including those beyond the last match,
+must still pass framing, prefix, size and order checks. The selection stays
+private until the complete page matches its digest, identity, count and
+fences. A partial selection never enters either cache.
 
 For an as-of query, the reader combines the frozen temporal map with the last
 change for each key at or before the requested cut. A deletion suppresses an
@@ -374,6 +401,11 @@ As new runs arrive, each level merges a bounded portion of its input. The
 manifest binds the output already written, each unconsumed input suffix and
 its position. A cold reader can therefore serve the committed state while a merge
 is incomplete. Consumed pages become reclaimable within the same transaction.
+Within one step a merge can read a normal input sequentially, holding one
+authenticated leaf per side. It seeks past the committed prefix and advances
+again at leaf boundaries. A side with wide entries keeps the joint search
+over normal and ordinal keys. Both cursors expire before any page changes.
+The same row and byte bounds determine the output and retirement frontiers.
 The retained graph verifier accounts for those physical roots and reconciles
 their individual key, cut and value changes with the ordered history. The
 independent scientific timeline verifier checks that selecting this history

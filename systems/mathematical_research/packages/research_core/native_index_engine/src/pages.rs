@@ -348,7 +348,12 @@ fn validate_page(page: &Page) -> PageResult<(u8, u64, &[u8], &[u8])> {
             let mut ids = BTreeSet::new();
             for (i, child) in children.iter().enumerate() {
                 validate_root(child)?;
-                if child.height + 1 != *height || !ids.insert(child.id) {
+                // Posting forests have binary branches. Check their IDs
+                // directly and keep the set for wider fanout.
+                let duplicate = if children.len() <= 2 {
+                    i == 1 && children[0].id == child.id
+                } else { !ids.insert(child.id) };
+                if child.height + 1 != *height || duplicate {
                     return Err(fail("uneven branch height or repeated child ID"));
                 }
                 if i > 0 && children[i - 1].last >= child.first {
@@ -497,7 +502,7 @@ impl<'a> Decoder<'a> {
 
 fn decode(id: u64, raw: &[u8]) -> PageResult<(Page, Root)> {
     if raw.starts_with(codec::MAGIC) {
-        let page = codec::decode(id, raw)?;
+        let page = codec::decode_body(id, raw)?;
         let (height, count, first, last) = validate_page(&page)?;
         let (entries, leaf) = match &page {
             Page::Leaf(rows) => (rows.len(), true),
@@ -572,16 +577,55 @@ fn digest(raw: &[u8]) -> [u8; 32] {
 }
 
 fn load_shared<I: PageIo + ?Sized>(io: &mut I, root: &Root) -> PageResult<Arc<Page>> {
+    match load_for_use(io, root, None)? {
+        Loaded::Full(page) => Ok(page),
+        Loaded::Selected(_) => unreachable!("a full load has no selection"),
+    }
+}
+
+enum Loaded {
+    Full(Arc<Page>),
+    // Positions in the supplied window slice, never physical row offsets.
+    Selected(Vec<(usize, Entry)>),
+}
+
+fn select_leaf(root: &Root, raw: &[u8], windows: &[SeekWindow<'_>]) -> PageResult<(Loaded, usize)> {
+    let mut selected: Vec<(usize, Entry)> = Vec::new();
+    let mut at = 0;
+    let expanded = codec::scan_leaf(root, raw, |key, value| {
+        while at < windows.len() && windows[at].upper < key { at += 1; }
+        if at == windows.len() || key < windows[at].lower { return; }
+        // The last row in this disjoint interval is the predecessor.
+        if let Some((_, (k, v))) = selected.last_mut().filter(|entry| entry.0 == at) {
+            k.clear();
+            k.extend_from_slice(key);
+            v.clear();
+            v.extend_from_slice(value);
+        } else {
+            selected.push((at, (key.to_vec(), value.to_vec())));
+        }
+    })?;
+    if !page_size_allowed(expanded, root.count as usize, true) || digest(raw) != root.digest {
+        return Err(fail("compact leaf packing or digest differs"));
+    }
+    Ok((Loaded::Selected(selected), expanded))
+}
+
+// Admission only affects a new writer cache entry. Always check a resident
+// page against its full authority and authenticate the actual bytes on a miss.
+fn load_for_use<I: PageIo + ?Sized>(
+    io: &mut I, root: &Root, single_use: Option<&[SeekWindow<'_>]>,
+) -> PageResult<Loaded> {
     let result = (|| {
     validate_root(root)?;
     let format = io.page_format();
     if let Some(cache) = io.read_cache() {
         cache.bind_format(format)?;
-        if let Some(page) = cache.get(root)? { return Ok(page); }
+        if let Some(page) = cache.get(root)? { return Ok(Loaded::Full(page)); }
     }
     if let Some(cache) = io.write_cache() {
         cache.resident.bind_format(format)?;
-        if let Some(page) = cache.resident.get(root)? { return Ok(page); }
+        if let Some(page) = cache.resident.get(root)? { return Ok(Loaded::Full(page)); }
     }
     let raw = io.get(root.id)?;
     if format == PageFormat::LegacyV2 && raw.starts_with(codec::MAGIC) {
@@ -590,6 +634,13 @@ fn load_shared<I: PageIo + ?Sized>(io: &mut I, root: &Root) -> PageResult<Arc<Pa
     if let Some(cache) = io.write_cache() {
         cache.decodes += 1;
         cache.decoded_bytes += raw.len() as u64;
+        if let Some(windows) = single_use {
+            if root.height == 0 && raw.starts_with(codec::MAGIC) {
+                let (projection, expanded) = select_leaf(root, &raw, windows)?;
+                cache.expanded_bytes += expanded as u64;
+                return Ok(projection);
+            }
+        }
     }
     // The decoder bounds, parses and validates this body once, derives its
     // summary from that validation, and hashes the exact supplied bytes once.
@@ -608,8 +659,10 @@ fn load_shared<I: PageIo + ?Sized>(io: &mut I, root: &Root) -> PageResult<Arc<Pa
     }
     let page = Arc::new(page);
     if let Some(cache) = io.read_cache() { cache.insert(root, &page); }
-    if let Some(cache) = io.write_cache() { cache.resident.insert(root, &page); }
-    Ok(page)
+    if single_use.is_none() {
+        if let Some(cache) = io.write_cache() { cache.resident.insert(root, &page); }
+    }
+    Ok(Loaded::Full(page))
     })();
     if result.is_err() {
         if let Some(cache) = io.read_cache() { cache.clear(); }
@@ -804,13 +857,15 @@ where
             return Err(fail("predecessor windows must be ordered and disjoint"));
         }
     }
-    visit_predecessor_forest(io, roots, windows, visit)
+    let Some(last) = windows.last() else { return Ok(()) };
+    visit_predecessor_forest(io, roots, windows, last.upper, visit)
 }
 
 fn visit_predecessor_forest<I, F>(
     io: &mut I,
     roots: &[Root],
     windows: &[SeekWindow<'_>],
+    through: &[u8],
     visit: &mut F,
 ) -> PageResult<()>
 where
@@ -835,9 +890,22 @@ where
             continue;
         }
         let selected = &group[..keep];
-        match load_shared(io, root)?.as_ref() {
+        // Ordered windows visit each subtree once. Only a subtree reaching
+        // the high edge of this batch can serve a following, higher key.
+        // An unrelated later read can still reauthenticate any cold page.
+        let once = (root.last.as_slice() < through).then_some(selected);
+        let page = match load_for_use(io, root, once)? {
+            Loaded::Full(page) => page,
+            Loaded::Selected(matches) => {
+                for (position, (key, value)) in matches {
+                    visit(selected[position].ordinal, &key, &value)?;
+                }
+                continue;
+            }
+        };
+        match page.as_ref() {
             Page::Branch { children, .. } => {
-                visit_predecessor_forest(io, children, selected, visit)?;
+                visit_predecessor_forest(io, children, selected, through, visit)?;
             }
             Page::Leaf(rows) => {
                 let mut rest = rows.as_slice();
@@ -855,6 +923,42 @@ where
         }
     }
     Ok(())
+}
+
+/// One authenticated leaf in an unchanged view. A streaming merge consumes
+/// the suffix before advancing to a new leaf. Never carry this across a write.
+pub(crate) struct LeafSuffix {
+    page: Arc<Page>,
+    at: usize,
+}
+
+impl LeafSuffix {
+    pub(crate) fn next(&mut self) -> Option<&Entry> {
+        let Page::Leaf(rows) = self.page.as_ref() else { unreachable!() };
+        let entry = rows.get(self.at)?;
+        self.at += 1;
+        Some(entry)
+    }
+}
+
+/// The caller selects a root whose last key strictly exceeds the frontier.
+/// Every descent authenticates the full summary using the ordinary decoder.
+pub(crate) fn leaf_suffix<I: PageIo + ?Sized>(
+    io: &mut I, root: &Root, after: Option<&[u8]>,
+) -> PageResult<LeafSuffix> {
+    let page = load_shared(io, root)?;
+    match page.as_ref() {
+        Page::Leaf(rows) => {
+            let at = after.map_or(0, |k| rows.partition_point(|row| row.0.as_slice() <= k));
+            if at == rows.len() { return Err(fail("empty selected leaf suffix")); }
+            Ok(LeafSuffix { page, at })
+        }
+        Page::Branch { children, .. } => {
+            let at = after.map_or(0, |k| children.partition_point(|child| child.last.as_slice() <= k));
+            let child = children.get(at).ok_or_else(|| fail("missing selected leaf suffix"))?;
+            leaf_suffix(io, child, after)
+        }
+    }
 }
 
 /// Lower-bound seek, or upper-bound seek when `reverse`; `strict` excludes an
@@ -1533,16 +1637,17 @@ mod tests {
 
     struct WriteMemory {
         inner: Memory,
+        format: PageFormat,
         cache: WriteCache,
         reads: usize,
         fail: Option<&'static str>,
     }
     impl WriteMemory {
         fn new(inner: Memory) -> Self {
-            Self { inner, cache: WriteCache::default(), reads: 0, fail: None }
+            Self { inner, format: PageFormat::LegacyV2, cache: WriteCache::default(), reads: 0, fail: None }
         }
         fn with_limits(inner: Memory, bytes: usize, items: usize) -> Self {
-            Self { inner, cache: WriteCache::with_limits(bytes, items), reads: 0, fail: None }
+            Self { inner, format: PageFormat::LegacyV2, cache: WriteCache::with_limits(bytes, items), reads: 0, fail: None }
         }
         fn check(&mut self, operation: &'static str) -> PageResult<()> {
             if self.fail == Some(operation) {
@@ -1553,6 +1658,7 @@ mod tests {
         }
     }
     impl PageIo for WriteMemory {
+        fn page_format(&self) -> PageFormat { self.format }
         fn get(&mut self, id: u64) -> PageResult<Vec<u8>> {
             self.check("get")?;
             self.reads += 1;
@@ -1577,6 +1683,100 @@ mod tests {
             result
         }
         fn write_cache(&mut self) -> Option<&mut WriteCache> { Some(&mut self.cache) }
+    }
+
+    #[test]
+    fn ordered_predecessors_keep_the_high_edge_and_authenticate_cold_interiors() {
+        for format in [PageFormat::LegacyV2, PageFormat::CompactV3] {
+            ordered_predecessor_fixture(format);
+        }
+    }
+
+    fn ordered_predecessor_fixture(format: PageFormat) {
+        let mut raw = FormatMemory { inner: Memory::default(), format };
+        let left = bulk_leaf(&mut raw, vec![(vec![1], vec![11]), (vec![2], vec![22])]).unwrap();
+        let right = bulk_leaf(&mut raw, vec![(vec![3], vec![33]), (vec![4], vec![44])]).unwrap();
+        let root = bulk_branch(&mut raw, vec![left.clone(), right.clone()]).unwrap();
+        let roots = std::slice::from_ref(&root);
+        let mut writer = WriteMemory::new(raw.inner);
+        writer.format = format;
+        let windows = [SeekWindow { ordinal: 0, lower: &[1], upper: &[1] },
+            SeekWindow { ordinal: 1, lower: &[3], upper: &[3] }];
+        let mut found = Vec::new();
+        visit_predecessors(&mut writer, roots, &windows, &mut |i, k, v| {
+            found.push((i, k[0], v[0]));
+            Ok(())
+        }).unwrap();
+        assert_eq!(found, [(0, 1, 11), (1, 3, 33)]);
+        assert_eq!(writer.reads, 3);
+        assert!(!writer.cache.resident.pages.contains_key(&left.id));
+        assert!(writer.cache.resident.pages.contains_key(&right.id));
+        assert!(writer.cache.resident.pages.contains_key(&root.id));
+        assert_eq!(get(&mut writer, Some(&root), &[4]).unwrap(), Some(vec![44]));
+        assert_eq!(writer.reads, 3);
+        let mut corrupt = writer.inner.get(left.id).unwrap();
+        *corrupt.last_mut().unwrap() ^= 1;
+        writer.put(left.id, corrupt).unwrap();
+        assert!(visit_predecessors(&mut writer, roots, &windows, &mut |_, _, _| panic!()).is_err());
+        assert!(writer.cache.resident.pages.is_empty());
+    }
+
+    #[test]
+    fn compact_single_use_matches_full_decoder_for_every_byte_and_truncation() {
+        let page = Page::Leaf(vec![
+            (vec![], vec![0]),
+            (vec![0], vec![0, 1]),
+            (vec![0, 0], vec![0, 1]),
+            (vec![0, 255], vec![]),
+            (vec![17], vec![1; 131]),
+            (vec![20], vec![1; 128]),
+            (vec![255], vec![9]),
+        ]);
+        let (raw, root) = encode_for(PageFormat::CompactV3, 9, &page).unwrap();
+        let windows = [
+            SeekWindow { ordinal: 5, lower: &[], upper: &[0, 0] },
+            SeekWindow { ordinal: 5, lower: &[0, 255], upper: &[0, 255] },
+            SeekWindow { ordinal: 1, lower: &[8], upper: &[9] },
+            SeekWindow { ordinal: 3, lower: &[17], upper: &[21] },
+        ];
+        let check = |bytes: &[u8]| {
+            let mut expected = root.clone();
+            // Even a matching digest cannot exempt a field from validation.
+            expected.digest = digest(bytes);
+            let full = decode(root.id, bytes).ok().filter(|(_, actual)| actual == &expected);
+            let probe = select_leaf(&expected, bytes, &windows);
+            assert_eq!(probe.is_ok(), full.is_some());
+            if let Some((full @ Page::Leaf(_), _)) = full {
+                let (Loaded::Selected(hits), size) = probe.unwrap() else { panic!() };
+                assert_eq!(size, expanded_page_bytes(&full).unwrap());
+                let Page::Leaf(rows) = full else { panic!() };
+                let wanted: Vec<_> = windows.iter().enumerate().filter_map(|(i, w)| {
+                    rows.iter().rev().find(|(k, _)| w.lower <= &k[..] && &k[..] <= w.upper)
+                        .map(|row| (i, row.clone()))
+                }).collect();
+                assert_eq!(hits, wanted);
+            }
+        };
+        check(&raw);
+        for i in 0..raw.len() {
+            check(&raw[..i]);
+            for mask in [1, 128, 255] {
+                let mut changed = raw.clone();
+                changed[i] ^= mask;
+                check(&changed);
+            }
+        }
+        let mut trailing = raw;
+        trailing.push(0);
+        check(&trailing);
+        let mut wrong = root.clone();
+        wrong.count += 1;
+        assert!(select_leaf(&wrong, &trailing[..trailing.len()-1], &windows).is_err());
+        let huge = Page::Leaf(vec![(vec![1], vec![0; PAGE_TARGET_BYTES]), (vec![2], vec![0; PAGE_TARGET_BYTES])]);
+        let bytes = codec::encode(root.id, &huge).unwrap();
+        let authority = Root { id: root.id, count: 2, first: vec![1], last: vec![2],
+            height: 0, digest: digest(&bytes) };
+        assert!(select_leaf(&authority, &bytes, &windows).is_err());
     }
 
     #[test]

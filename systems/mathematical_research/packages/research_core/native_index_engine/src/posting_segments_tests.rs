@@ -115,6 +115,98 @@ fn assert_batch_matches(s: &Segments, io: &mut Mem, keys: &[Vec<u8>], cut: u64) 
     assert_eq!(expected.next(), None);
 }
 #[test]
+fn streamed_merge_matches_scalar_bytes_retirements_and_cold_frontiers() {
+    for mixed_width in [false, true] {
+        let mut seed = Mem::default();
+        let mut prepare = |cut: u64, size: u32| {
+            let mut run = Run::default();
+            // Split across uneven floors, leaves, roots and repeated keys.
+            for start in (0..size).step_by(73) {
+                let rows = (start..(start + 73).min(size))
+                    .map(|i| {
+                        let mut key = (i / 3).to_be_bytes().to_vec();
+                        if mixed_width && cut == 5 && (i / 3) % 127 == 0 {
+                            key.resize(pages::MAX_KEY_BYTES, 0);
+                        }
+                        Row {
+                            point: Point { key, cut: cut + u64::from(i % 3) * 2 },
+                            value: match i % 4 {
+                                0 => None,
+                                1 => Some(Vec::new()),
+                                _ => Some(vec![i as u8; 37]),
+                            },
+                        }
+                    })
+                    .collect();
+                run.append(&mut seed, rows).unwrap();
+            }
+            run
+        };
+        let mut model = Merge {
+            left: prepare(5, 1901),
+            right: prepare(6, 3799),
+            output: Run::default(),
+        };
+        assert_eq!(model.left.wide.end != 0, mixed_width);
+        let mut candidate = model.clone();
+        let (mut scalar, mut streamed) = (seed.snapshot(), seed.snapshot());
+        let mut steps = 0;
+        loop {
+            let finished = model.step_scalar(&mut scalar).unwrap();
+            assert_eq!(candidate.step(&mut streamed).unwrap(), finished);
+            assert_eq!(streamed.next, scalar.next);
+            assert_eq!(streamed.retired, scalar.retired);
+            assert_eq!(streamed.pages, scalar.pages);
+            let state = serde_json::to_vec(&candidate).unwrap();
+            assert_eq!(state, serde_json::to_vec(&model).unwrap());
+            steps += 1;
+            if finished {
+                break;
+            }
+            candidate = serde_json::from_slice(&state).unwrap();
+            streamed.cache.clear();
+            scalar.cache.clear();
+        }
+        assert!(steps >= 6);
+        if !mixed_width {
+            assert!(streamed.cache.metrics()[0].1 < scalar.cache.metrics()[0].1);
+        }
+    }
+}
+
+#[test]
+fn streamed_merge_rejects_duplicate_cuts_and_authenticates_the_next_leaf() {
+    let mut io = Mem::default();
+    let mut left = Run::default();
+    for i in 0..2_u32 {
+        let rows = (0..512)
+            .map(|j| Row {
+                point: Point { key: (512 * i + j).to_be_bytes().to_vec(), cut: 3 },
+                value: None,
+            })
+            .collect();
+        left.append(&mut io, rows).unwrap();
+    }
+    let mut duplicate = Merge {
+        left: left.clone(), right: left.clone(), output: Run::default(),
+    };
+    assert!(duplicate.step(&mut io).unwrap_err().contains("duplicate posting cut"));
+    let root = &left.normal.roots[0];
+    let AuditProbe::Branch { children, .. } = pages::audit_probe(&mut io, root).unwrap() else {
+        panic!("fixture must cross sibling leaves")
+    };
+    *io.pages.get_mut(&children[1].id).unwrap().last_mut().unwrap() ^= 1;
+    io.cache.clear();
+    let mut damaged = Merge { left, right: Run::default(), output: Run::default() };
+    let prior = serde_json::to_vec(&damaged).unwrap();
+    let mut oracle = damaged.clone();
+    let expected = oracle.step_scalar(&mut io.snapshot()).unwrap_err();
+    assert_eq!(damaged.step(&mut io).unwrap_err(), expected);
+    assert_eq!(serde_json::to_vec(&damaged).unwrap(), prior);
+    assert_eq!(io.retired, 0);
+}
+
+#[test]
 fn partial_merges_history_order_and_physical_reclamation() {
     let mut s = Segments::new(15);
     let mut io = Mem::default();
