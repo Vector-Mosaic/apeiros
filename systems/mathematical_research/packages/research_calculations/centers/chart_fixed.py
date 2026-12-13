@@ -58,6 +58,11 @@ def proof():
 class Fixed(cf.Native):
     def __init__(self,path):
         super().__init__(path)
+        available = self.lib.chart_fixed_available
+        available.argtypes = []
+        available.restype = cf.ct.c_int
+        if available() != 1:
+            raise RuntimeError("chart-fixed requires x86-64-v4 and AVX-512 IFMA")
         self.lib.cartesian_fixed.argtypes = self.call.argtypes
         self.lib.cartesian_fixed.restype = self.call.restype
         self.call = self.lib.cartesian_fixed
@@ -159,7 +164,7 @@ def run(args):
                   terms=len(plan.terms),plan_sha256=plan.sha256,library_sha256=cf.q.file_sha(args.library),
                   sources={p:cf.q.file_sha(folder/p) for p in (
                       "chart_fixed.cpp","chart_fixed_prepare.hpp","chart_fixed.py","chart_fourier.cpp",
-                      "chart_fourier_transport.hpp","chart_fourier.py","disk_model.py","jet_inputs.py",
+                      "chart_fourier_transport.hpp","chart_fourier.py","sheet_orbits.py","jet_inputs.py",
                       "qualify.py","geometry.py")},
                   python_flint=cf.flint.__version__,affinity=len(os.sched_getaffinity(0)),
                   literal=details,common_geometry=common,methods=results,comparison=checks,

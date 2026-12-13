@@ -134,16 +134,25 @@ class Checkpoints:
         self.parts = out / "partial"
         self.parts.mkdir(exist_ok=True)
         for path in self.parts.glob("*.json"):
-            item = checked_json(path)
-            entry = item["entry"]
-            key = entry["key"]
-            if (key not in keys or path.name != key + ".json" or entry["run"] != self.identity
-                    or item["sha256"] != sha(canonical(entry))):
-                raise ValueError("checkpoint coverage or digest mismatch")
-            self.done[key] = entry["result"]
+            self._restore(path, keys)
         self.finished_jets = sum(len(v.get("errors", [])) for v in self.done.values())
         self.initial = len(self.done)
         self.progress("ready")
+
+    def _restore(self, path, keys):
+        item = checked_json(path)
+        entry = item["entry"]
+        key = entry["key"]
+        if (key not in keys or key in self.done or path.name != key + ".json"
+                or entry["run"] != self.identity or item["sha256"] != sha(canonical(entry))):
+            raise ValueError("checkpoint coverage or digest mismatch")
+        self.done[key] = entry["result"]
+
+    def restore_jets(self, keys):
+        """Recover an isolated producer's committed groups without resetting progress."""
+        for key in keys:
+            self._restore(self.parts / (key + ".json"), {key})
+            self.finished_jets += len(self.done[key]["errors"])
 
     def progress(self, phase, failure=None):
         snap, event = self._snapshot(phase, failure)
@@ -213,6 +222,21 @@ def jets_module():
     else:
         import jet_inputs
     return jet_inputs
+
+
+def chart_driver():
+    # Generated controls and literal jobs do not require any optional files.
+    if __package__:
+        from . import chart_driver as driver
+    else:
+        import chart_driver as driver
+    return driver
+
+
+def jet_binding(library):
+    if library is not None:
+        return chart_driver().binding(library)
+    return {"method": "literal", "model": str(jets_module().MODEL_ERROR)}
 
 
 def chart_keys(bounds, center):
@@ -290,7 +314,7 @@ def generate_jets(state, blocks, center):
                            lambda: stopping, grouped=True)
 
 
-def collect_jets(state, blocks):
+def collect_jets(state, blocks, *, contiguous=False):
     stride = geo.COLUMNS * geo.WIDTH
     values = bytearray(state.jet_count * stride)
     errors = [None] * state.jet_count
@@ -299,18 +323,34 @@ def collect_jets(state, blocks):
         path = state.parts / (key + ".q144")
         if path.is_symlink() or not path.is_file() or path.stat().st_size != len(numbers)*stride:
             raise ValueError("invalid jet block")
-        saved = path.read_bytes()
+        if contiguous:
+            # The Cartesian producer stores consecutive wire runs. Read
+            # directly into the final matrix, including on partial recovery.
+            begin, end = numbers[0], numbers[-1] + 1
+            if not 0 <= begin < end <= state.jet_count or numbers != list(range(begin, end)):
+                raise ValueError("expected consecutive Cartesian wires")
+            saved = memoryview(values)[begin*stride:end*stride]
+            with path.open("rb") as source:
+                if source.readinto(saved) != len(saved):
+                    raise ValueError("short Cartesian jet block")
+        else:
+            saved = path.read_bytes()
         if sha(saved) != record["sha256"] or len(record["errors"]) != len(numbers):
             raise ValueError("incorrect orbit sample on resume")
-        for pos, index in enumerate(numbers):
-            values[index*stride:(index+1)*stride] = saved[pos*stride:(pos+1)*stride]
-            errors[index] = int(record["errors"][pos])
+        if contiguous:
+            errors[begin:end] = map(int, record["errors"])
+        else:
+            for pos, index in enumerate(numbers):
+                values[index*stride:(index+1)*stride] = saved[pos*stride:(pos+1)*stride]
+                errors[index] = int(record["errors"][pos])
     if any(e is None or e < 0 for e in errors):
         raise ValueError("missing or invalid enclosure radius")
+    if contiguous:
+        chart_driver().check_errors(errors)
     return values, errors
 
 
-def analytic_error(masks, count, seed, distinct, outer, terms=None):
+def analytic_error(masks, count, seed, distinct, outer, terms=None, *, producer=None):
     """Split the chart-model allowance from input and fixed-point errors."""
     by_norm = {}
     if terms is None:
@@ -320,7 +360,7 @@ def analytic_error(masks, count, seed, distinct, outer, terms=None):
             norm = x*x + y*y
             by_norm[norm] = by_norm.get(norm, 0) + len(masks[p])
         occurrences = sum(by_norm.values())
-    per_jet = jets_module().MODEL_ERROR
+    per_jet = producer["model"] if producer else jets_module().MODEL_ERROR
     supplied = Decimal(per_jet) * occurrences
     units = Fraction(supplied) * (1 << geo.ERROR_BITS)
     combined = int(outer["error_numerator"])
@@ -336,6 +376,9 @@ def analytic_error(masks, count, seed, distinct, outer, terms=None):
         "includes": ["chart truncation and DFT alias", "input balls", "Q144 and outward rounding"],
         "excludes": ["Taylor terms above degree 105", "unselected rows", "outer quadrature"],
     }
+    if producer and producer["method"] == "chart-fixed":
+        scope["includes"] = ["Cartesian Fourier alias and secondary chart tail",
+                             "320-bit input balls and Q180 transport", "Q144 and outward rounding"]
     if terms is not None:
         tail = 0
         for norm, multiplicity in by_norm.items():
@@ -530,7 +573,8 @@ def run_case(config, state, case, jets, last):
         expected, outer = geo.oracle(rows, masks, count, seed, jets, distinct=distinct,
                                      parallel=parallel, terms=terms)
         if jets is not None:
-            outer["error_scope"] = analytic_error(masks, count, seed, distinct, outer, terms)
+            outer["error_scope"] = analytic_error(masks, count, seed, distinct, outer, terms,
+                                                   producer=config.jet_binding)
         verification = time.perf_counter() - start
         result = {**case, "schedule_bytes": schedule_bytes, "nonzeros": sum(map(len, masks)),
                   "input_bytes": request.stat().st_size, "input_sha256": request_digest,
@@ -590,7 +634,12 @@ def forecast(first, second, held):
 def plan(config):
     if config.profile == "jet":
         count = config.samples
-        blocks, charts = partition(count, config.center)
+        if config.jet_library:
+            if not config.research or count != geo.ROWS:
+                raise ValueError("Cartesian charts require a complete supplied plan")
+            blocks, charts = chart_driver().partition(), None
+        else:
+            blocks, charts = partition(count, config.center)
         if config.research:
             return blocks, [dict(name="jets", seed=1, rows=count, patterns=len(config.research.characters),
                                  records=len(config.research.terms), labels="plan", distinct_charts=charts,
@@ -619,7 +668,8 @@ def run(config):
     if blocks:
         import flint
         owner_files.append(Path(jets_module().__file__))
-        identity.update(flint=flint.__version__, model=str(jets_module().MODEL_ERROR))
+        config.jet_binding = jet_binding(config.jet_library)
+        identity.update(flint=flint.__version__, jet=config.jet_binding, model=config.jet_binding["model"])
     if config.comparator:
         owner_files.extend((config.comparator, HERE.parent / "choice.py"))
         identity.update(comparator="vm-performance", affinity=sorted(os.sched_getaffinity(0)),
@@ -637,10 +687,15 @@ def run(config):
     try:
         if blocks:
             start = time.perf_counter()
-            generate_jets(state, blocks, config.center)
+            if config.jet_library:
+                chart_work = chart_driver().generate(state, blocks, config.center, config.jet_library,
+                                                     config.jet_binding, lambda: stopping)
+            else:
+                generate_jets(state, blocks, config.center)
             generation = time.perf_counter() - start
         collect_start = time.perf_counter()
-        jets = collect_jets(state, blocks) if blocks and not stopping else None
+        jets = (collect_jets(state, blocks, contiguous=bool(config.jet_library))
+                if blocks and not stopping else None)
         collect_seconds = time.perf_counter() - collect_start
         input_seconds = time.perf_counter() - begin_partition
         for i, case in enumerate(cases):
@@ -653,6 +708,12 @@ def run(config):
                 continue
             data = run_case(config, state, case, jets, i == len(cases) - 1)
             if blocks:
+                if config.jet_library:
+                    data["chart_invocation"] = chart_work
+                    # Count only a complete layout. A partial call can share
+                    # charts with the retained rows, so counts cannot be added.
+                    if chart_work["rows"] == geo.ROWS:
+                        data["distinct_charts"] = chart_work["charts"]
                 data["generation_last_invocation_seconds"] = generation
                 data["partition_seconds"] = partition_seconds
                 data["collect_seconds"] = collect_seconds
@@ -692,7 +753,8 @@ def run(config):
                                  else "deterministic-dyadic-fixture"),
                   "cases": [state.done[c["name"]] for c in cases]}
         if blocks:
-            result["generation"] = {"rows": config.samples, "total_rows": geo.ROWS,
+            result["generation"] = {"method": config.jet_binding["method"],
+                                    "rows": config.samples, "total_rows": geo.ROWS,
                                     "distinct_charts": last["distinct_charts"],
                                     "blocks": len(blocks),
                                     "partition_seconds": last["partition_seconds"],
@@ -701,7 +763,11 @@ def run(config):
                                     "cold_input_seconds": last["cold_input_seconds"],
                                     "model_error_per_jet": identity["model"],
                                     "generation_last_invocation_seconds": last["generation_last_invocation_seconds"],
-                                    "aggregate_shard_seconds": sum(state.done[k]["seconds"] for k in blocks)}
+                                    "aggregate_shard_seconds": (None if config.jet_library else
+                                                                sum(state.done[k]["seconds"] for k in blocks))}
+            if config.jet_library:
+                result["generation"].update(library_sha256=config.jet_binding["library_sha256"],
+                                            chart_invocation=last["chart_invocation"])
         else:
             result["held_out"] = {
                 method: {metric: {"predicted": prediction,
@@ -737,6 +803,8 @@ def main():
     parser.add_argument("--plan", type=Path,
                         help="jet only, private level90-plan.v1 JSON describing one complete analytic center, "
                              "its character transformations and signed dyadic terms")
+    parser.add_argument("--jet-library", type=Path,
+                        help="opt in to the staged fixed Cartesian library for a complete --plan")
     parser.add_argument("--patterns", type=int,
                         help="jet only, distinct character patterns used once each on the complete orbit, "
                              "positive power of two fitting u32 total indices, e.g. 1024. "
@@ -753,6 +821,8 @@ def main():
                         help="private row copy method, or add a serial-read control to paired trials")
     parser.add_argument("--rounds", type=int, help="eight paired rounds with --comparator, else three for benchmark/diversity and one for smoke/jet")
     config = parser.parse_args()
+    if config.jet_library and not config.plan:
+        parser.error("--jet-library requires --plan")
     if config.method and (not config.plan or config.comparator or config.rounds is not None
                           or config.reuse or config.reader == "compare"):
         parser.error("--method requires --plan without comparisons, reuse or rounds")

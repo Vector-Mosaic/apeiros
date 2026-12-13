@@ -106,18 +106,34 @@ def declared_file(work, name, path, item):
     return str(selected)
 
 
-def shapes(spec, work, run):
+CHART_LIBRARY = "lib/libchart_fixed.so"
+
+
+def jet_methods(manifest):
+    methods = ["literal"]
+    if manifest and any(item["path"] == CHART_LIBRARY for item in manifest["files"]):
+        methods.append("chart-fixed")
+    return methods
+
+
+def shapes(spec, work, run, manifest=None):
     parameters, inputs = spec["parameters"], spec["inputs"]
     operation = parameters["operation"]
     common = {"operation", "calculationPackage"}
     require(isinstance(inputs, list) and operation in MEMBERS, "unknown managed operation or inputs")
     if operation == "level90":
+        method = parameters.get("jetMethod", "literal")
+        require(method in jet_methods(manifest), "jet method unavailable")
+        native = ["--jet-library", str(ROOT / CHART_LIBRARY)] if method == "chart-fixed" else []
+        if "jetMethod" in parameters:
+            require("plan" in parameters or "batch" in parameters, "jetMethod requires a full plan or batch")
+            common.add("jetMethod")
         if "batch" in parameters:
             require(set(parameters) == common | {"batch"} and len(inputs) == 1,
                     "declare one ordered center batch without single-center controls")
             path = declared_file(work, "batch", parameters["batch"], inputs[0])
             return ("centers/stream.py", ["--batch", path, "--out", str(run),
-                                          "--binary", str(ROOT / "bin/contract")]), None
+                                          "--binary", str(ROOT / "bin/contract"), *native]), None
         require(set(parameters) <= common | {"samples", "compare", "patterns", "emitFolded", "reuse", "plan"},
                 "wrong level90 fields")
         supplied = [name for name in ("plan", "reuse") if name in parameters]
@@ -127,7 +143,7 @@ def shapes(spec, work, run):
         require(type(count) is int and 8 <= count <= 64512 and type(compare) is bool,
                 "invalid level90 sample count or comparison")
         args = ["--out", str(run), "--binary", str(ROOT / "bin/contract"),
-                "--profile", "jet", "--samples", str(count)]
+                "--profile", "jet", "--samples", str(count), *native]
         if "plan" in parameters:
             require(count == 64512 and "patterns" not in parameters, "use a complete orbit with a supplied plan")
             args.extend(["--plan", declared_file(work, "center", parameters["plan"], inputs[0])])
@@ -160,12 +176,16 @@ def shapes(spec, work, run):
     return (("eight/replay.py", ["run", *material, *selectors]), ("eight/audit.py", audit))
 
 
+DEFAULT_CHECKPOINTS = "grouped"
+
+
 def eight_options(parameters):
     common = {"operation", "calculationPackage"}
     options = {"layout": str, "priority": int, "workers": int, "lanes": int, "schedule": str, "degree": int,
                "backend": str, "tail": str, "prefix": int, "pilotDivisor": int, "fraction": str,
                "traceSpan": int, "termSpan": int, "traceReuse": str, "checkpoints": str}
-    require(parameters.get("checkpoints", "files") in ("files", "grouped"), "unknown checkpoint mode")
+    parameters = {"checkpoints": DEFAULT_CHECKPOINTS, **parameters}
+    require(parameters["checkpoints"] in ("files", "grouped"), "unknown checkpoint mode")
     declared = ["curves", "bad"] + (["fallback"] if "fallback" in parameters else [])
     require(set(declared) <= set(parameters) <= common | set(options) | set(declared),
             "wrong parameters for eight")
@@ -206,7 +226,7 @@ def basis(spec):
 
 def checkpoint_members(spec):
     params = spec["parameters"]
-    if params["operation"] == "eight" and params.get("checkpoints") == "grouped":
+    if params["operation"] == "eight" and params.get("checkpoints", DEFAULT_CHECKPOINTS) == "grouped":
         return GROUPED_EIGHT
     if params["operation"] == "level90" and "batch" in params:
         return BATCH_MEMBERS
@@ -385,13 +405,13 @@ def run(get_installation):
     issue = "dependency_mismatch"
     work = None
     try:
-        pin, _ = get_installation()
+        pin, manifest = get_installation()
         require(pin == spec["parameters"]["calculationPackage"], "calculation package changed")
         issue = "input_invalid"
         work = Path(tempfile.mkdtemp(dir=destination.parent, prefix="rh-calc-"))
         data = work / "state"
         data.mkdir()
-        computation, audit = shapes(spec, work, data)
+        computation, audit = shapes(spec, work, data, manifest)
         monitor.sample()
         monitor.initial = restore(spec, data)
         issue = "check_failed"
@@ -437,6 +457,7 @@ def run(get_installation):
             files = [data / "report.json", data / "binding.json"]
             report = json.loads(files[0].read_bytes())
             require(report["schema"] == "level90-sum.v1"
+                    and report["jet_method"] == spec["parameters"].get("jetMethod", "literal")
                     and "sha256:" + report["batch_sha256"] == spec["inputs"][0]["identity"]
                     and "sha256:" + report["binding_sha256"] == identity(files[1])
                     and report["centers"] == len(report["center_results"]) > 0
@@ -450,6 +471,7 @@ def run(get_installation):
             record, = report["cases"]
             p = spec["parameters"]
             require(report["profile"] == "jet" and report["generation"]["rows"] == p["samples"]
+                    and report["generation"]["method"] == p.get("jetMethod", "literal")
                     and record["rows"] == p["samples"]
                     and ("comparison" in record) == p.get("compare", False)
                     and ("reuse" in record) == ("reuse" in p)

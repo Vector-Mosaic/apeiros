@@ -195,10 +195,12 @@ the Hasse bound, including the special values at bad primes. The
 [checkpoint reader](twists.md#checkpoint-reconstruction) restores the
 original signed integers and checks their digest.
 
-The default `checkpoints="files"` saves individual logical blocks.
-`checkpoints="grouped"` lets workers whose results are waiting at the
-same time publish those blocks together. In replay.py pass
-`--checkpoints grouped`. Keep this selection fixed during recovery.
+The managed default `checkpoints="grouped"` lets workers whose results
+are waiting at the same time publish those blocks together. Choose
+`checkpoints="files"` to save each logical block separately. The
+standalone `replay.py` defaults to individual files. Pass
+`--checkpoints grouped` there to match a managed run. Keep the
+selection fixed during recovery.
 A worker receives its next block only after publication. A stop drains
 current blocks and can repeat at most one unpublished block per active
 worker after an abrupt loss. Each pack contains a digest-bound directory

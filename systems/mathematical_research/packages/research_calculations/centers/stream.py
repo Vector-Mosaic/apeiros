@@ -101,6 +101,7 @@ def identity(args, raw):
             "python": sys.version, "flint": flint.__version__,
             "bootstrap": q.sha(BOOTSTRAP.encode()) if sys.flags.isolated else None,
             "versions": [q.file_sha(path) for path in files],
+            "jet": q.jet_binding(getattr(args, "jet_library", None)),
             "paired": bool(args.comparator)}
 
 
@@ -151,12 +152,14 @@ def inventory(active):
     return members
 
 
-def active_state(active, plan_sha, *, complete=False):
+def active_state(active, plan_sha, *, jet, complete=False):
     members = inventory(active)
     if not members:
         require(not complete, "missing completed center")
         return 0, {}
     binding = read(active / "binding.json")
+    if jet["method"] != "literal" or "jet" in binding:
+        require(binding.get("jet") == jet, "active center uses another jet producer")
     case, = binding["cases"]
     require(case["plan_sha256"] == plan_sha and case["rows"] == geo.ROWS
             and case["labels"] == "plan", "active center differs from declared plan")
@@ -204,8 +207,8 @@ def validate(entry, run, index, plan):
             "inconsistent center enclosure")
 
 
-def checked_result(active, run, index, plan, receipt):
-    _, hashes = active_state(active, plan[1], complete=True)
+def checked_result(active, run, index, plan, receipt, jet):
+    _, hashes = active_state(active, plan[1], jet=jet, complete=True)
     report = read(active / "report.json")
     require(receipt["status"] == "completed" and receipt["verified_cases"] == 1
             and receipt["sha256"] == q.sha(q.canonical(report))
@@ -218,6 +221,12 @@ def checked_result(active, run, index, plan, receipt):
             and final["result"] == case, "center result disagrees with committed calculation")
     outer = case["outer"]
     scope = outer["error_scope"]
+    if jet["method"] == "chart-fixed":
+        generation = report["generation"]
+        require(generation["method"] == jet["method"]
+                and generation["library_sha256"] == jet["library_sha256"]
+                and generation["model_error_per_jet"] == scope["model_allowance_per_jet"] == jet["model"],
+                "incorrect Cartesian producer or analytic charge")
     compact = {k: outer[k] for k in ("real", "imag", "denominator_bits",
                                       "error_numerator", "error_denominator_bits")}
     compact.update({k: scope[k] for k in ("finite_error_numerator", "taylor_tail_upper_numerator")})
@@ -309,6 +318,8 @@ def invoke(args, index, plan, progress):
         cmd = [sys.executable, "-B"]
     cmd.extend([str(HERE / "qualify.py"), "--binary", str(args.binary), "--out", str(active),
                 "--profile", "jet", "--plan", str(source)])
+    if args.jet_library:
+        cmd.extend(["--jet-library", str(args.jet_library)])
     if args.comparator:
         cmd.extend(["--comparator", str(args.comparator)])
     else:
@@ -373,6 +384,7 @@ def run(args):
     raw = args.batch.read_bytes()
     plans = parse_batch(raw)
     binding = identity(args, raw)
+    jet = binding["jet"]
     run_id = q.sha(q.canonical(binding))
     out = args.out
     active = out / "active"
@@ -404,7 +416,7 @@ def run(args):
         require(not active.exists() and not (out / "current.plan").exists(), "unexpected completed scratch")
         rows = 0
     else:
-        rows, _ = active_state(active, plans[len(entries)][1])
+        rows, _ = active_state(active, plans[len(entries)][1], jet=jet)
         require(not (out / "report.json").exists(), "report precedes completed batch")
     progress = Progress(out, len(entries)*STEPS + rows, len(plans)*STEPS)
     try:
@@ -415,14 +427,17 @@ def run(args):
                 return 75
             receipt = invoke(args, i, plans[i], progress)
             if receipt is None:
-                rows, _ = active_state(active, plans[i][1])
+                rows, _ = active_state(active, plans[i][1], jet=jet)
                 progress.publish(i*STEPS + rows, "saved")
                 return 75
-            intent = checked_result(active, run_id, i, plans[i], receipt)
+            intent = checked_result(active, run_id, i, plans[i], receipt, jet)
             q.publish(out / "commit.json", q.canonical(envelope(intent)))
             retire(out, run_id, plans, entries)
             progress.publish(len(entries)*STEPS, "committed")
         report = summarize(entries, binding["batch_sha256"], run_id)
+        report.update(jet_method=jet["method"], model_error_per_jet=jet["model"])
+        if "library_sha256" in jet:
+            report["jet_library_sha256"] = jet["library_sha256"]
         encoded = q.canonical(report)
         path = out / "report.json"
         if path.exists():
@@ -443,6 +458,8 @@ def main():
     parser.add_argument("--binary", type=Path, required=True, help="staged contract executable")
     parser.add_argument("--batch", type=Path, required=True, help="private ordered level90-batch.v1 JSON file")
     parser.add_argument("--out", type=Path, required=True, help="dedicated run directory, repeat to resume")
+    parser.add_argument("--jet-library", type=Path,
+                        help="opt in to the staged fixed Cartesian library for every supplied plan")
     parser.add_argument("--comparator", type=Path, help="staged vm-performance, run paired checks per center")
     args = parser.parse_args()
     require(args.batch.is_file() and not args.batch.is_symlink(), "expected a regular batch file")

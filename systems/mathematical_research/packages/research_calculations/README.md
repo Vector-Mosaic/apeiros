@@ -18,6 +18,14 @@ A sample cannot exclude cases outside its range. An enclosure containing
 zero leaves the sign open. A finite sum alone cannot establish a complete
 derivative or rank.
 
+For a supplied level-90 plan or batch, the installed launcher's `usage`
+lists `managed.jetMethods`. The default `literal` generates the 106
+coefficients per row independently of the optional
+[Cartesian method](centers/README.md#optional-cartesian-fourier-charts).
+If `chart-fixed` is listed and the CPU supports it, try it on a full
+representative center. Compare time through verification and the final
+error bound. Keep the method fixed through recovery.
+
 ## Discover and verify the installation
 
 Request `{"action":"usage"}` from `rh_mission_calculation`. Read

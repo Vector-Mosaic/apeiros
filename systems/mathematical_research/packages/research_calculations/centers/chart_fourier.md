@@ -9,10 +9,10 @@ secondary charts at different positions and heights, then applies a
 native 320-bit transport and Q144 encoder. Both paths materialize all
 requested rows in the original wire order. No cache survives the process.
 
-The experiment runs separately from installed calculations. The other
-[13-coefficient disk calculation](disk_atlas.md) supplies the existing
-exact sheet-orbit lookup and the idea of sharing periodic expansions.
-Its disk coordinates, jet order, Fourier truncation, sampled precision
+The experiment runs separately from installed calculations. It shares the
+[exact sheet-orbit lookup](sheet_orbits.py) with the
+[13-coefficient disk calculation](disk_atlas.md).
+That calculation's disk coordinates, jet order, Fourier truncation, sampled precision
 and numerical allowances do not transfer to this experiment.
 
 ## Compare on staging
@@ -62,7 +62,7 @@ point-count prefix, weight-two slash bound and original chart are owned
 by [jet_inputs.py](jet_inputs.py). Keep its hypothesis identifying g with
 the normalized modular form of the selected conductor-90 curve.
 
-The [sheet lookup](disk_model.py) partitions 216 representatives into
+The [sheet lookup](sheet_orbits.py) partitions 216 representatives into
 16 translation orbits. For a representative with bottom row (c,d),
 the width W is 90/gcd(90,c²). Indeed the lower left entry of
 σ Tʷ σ⁻¹ is −wc². For every chart the driver checks that the selected

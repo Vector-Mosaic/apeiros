@@ -20,10 +20,10 @@ import flint
 from flint import acb, arb, ctx
 
 if __package__:
-    from . import geometry as geo, disk_model, jet_inputs as form, qualify as q
+    from . import geometry as geo, sheet_orbits, jet_inputs as form, qualify as q
 else:
     import geometry as geo
-    import disk_model
+    import sheet_orbits
     import jet_inputs as form
     import qualify as q
 
@@ -75,7 +75,7 @@ def locate(m, k, center, point):
     sheet = form._representative(-c % 90, a % 90)
     if a*d-b*c!=1 or (a*sheet[2]+c*sheet[3])%90:
         raise ArithmeticError("invalid Cartesian sheet")
-    root,width,translation = disk_model.sheets()[sheet[2:]]
+    root,width,translation = sheet_orbits.sheets()[sheet[2:]]
     if width != 90//math.gcd(90,root[2]**2):
         raise ArithmeticError("invalid translation period")
     # Check sigma (root T^translation)^-1 has lower left divisible by 90.
@@ -135,7 +135,7 @@ class Layout:
 def layout(center, positions):
     point = origin(center)
     orbit = geo.orbit()
-    groups = disk_model.sheets()
+    groups = sheet_orbits.sheets()
     if len({g.matrix for g in groups.values()})!=16 or len(groups)!=216:
         raise ArithmeticError("incomplete period decomposition")
 
@@ -382,7 +382,7 @@ def run(config):
                   library_sha256=q.file_sha(config.library),
                   sources={name:q.file_sha(source/name) for name in (
                       "chart_fourier.py","chart_fourier.cpp","chart_fourier_transport.hpp",
-                      "geometry.py","qualify.py","jet_inputs.py","disk_model.py")},
+                      "geometry.py","qualify.py","jet_inputs.py","sheet_orbits.py")},
                   python=sys.version,python_flint=flint.__version__,
                   affinity=len(os.sched_getaffinity(0)),
                   per_row_model=form.MODEL_ERROR,literal=details,fourier=costs,

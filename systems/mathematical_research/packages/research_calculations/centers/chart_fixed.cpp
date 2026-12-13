@@ -1,9 +1,15 @@
-// Staging-only comparison. Build this translation unit in place of the
-// original one. Include both unmodified 320-bit control and chart routines.
+// Build this translation unit for fixed transport. Include the 320-bit
+// Cartesian control so both share the same Fourier and chart routines.
 #include "chart_fourier.cpp"
 #include "chart_fixed_prepare.hpp"
 #include <immintrin.h>
 #include <memory>
+
+// The Python driver calls this baseline probe before either numerical entry
+// point. Keep the target in sync with the explicit ISA in chart_fixed.md.
+extern "C" __attribute__((target("arch=x86-64"))) int chart_fixed_available() {
+    return __builtin_cpu_supports("x86-64-v4") && __builtin_cpu_supports("avx512ifma");
+}
 
 namespace fixed_jet {
 using namespace fixed_prepare;

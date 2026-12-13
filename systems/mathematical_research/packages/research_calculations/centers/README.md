@@ -18,6 +18,7 @@ calculation directory.
 | Compare CPU methods | Add `"compare":true` to the single-center parameters | The same plan |
 | Reuse a checked CPU comparison | Add `"reuse":"previous.json"` to the original single-center parameters | Plan, then the original paired report saved as `previous.json` |
 | Sum several plans | `{"operation":"level90","batch":"centers.json"}` | `centers.json` only |
+| Use Cartesian Fourier charts | Add `"jetMethod":"chart-fixed"` to a supplied plan or batch on a package with this capability | The same declared inputs |
 | Measure a generated control | `{"operation":"level90","samples":256}` | None |
 
 ## A researcher-supplied calculation
@@ -123,7 +124,9 @@ is one center regardless of the number of plans.
 The [stream runner](stream.py) computes one center at a time using the
 sparse fused CPU method for fewer than 256 patterns and the folded fused
 method from 256. This heuristic comes from measured comparisons. The
-managed batch takes only `operation`, `batch` and `calculationPackage`.
+managed batch takes `operation`, `batch`, `calculationPackage` and the
+optional `jetMethod`. The jet method generates the rows. The heuristic
+selects the subsequent integer contraction independently.
 To compare methods on an individual center, use a separate single-center
 calculation.
 
@@ -203,7 +206,7 @@ that 19,680 times the count fits a 32-bit unsigned offset. The distinct
 comparison includes the folded CPU method. Controls also accept `compare`
 or `reuse`. For a control with `reuse` the only declared input is the report.
 
-The analytic computation groups rows by exact reduced sheet and rational
+The literal computation groups rows by exact reduced sheet and rational
 chart coordinates. Each worker reuses its chart table. Reassembly restores
 the declared wire order. The balanced-radix checker consumes the same rows
 in the original layout. Independent processes can contract disjoint ranges
@@ -233,7 +236,7 @@ positions. Tests recompute signs using the original rows and sets of squares.
 
 The two primitive outputs are the normalized real and imaginary coefficients
 through degree 105. Divide term j by `4^j` and scale each component by
-`2^144`. Use 320-bit enclosing arithmetic to charge the absolute distance
+`2^144`. The literal path uses 320-bit enclosing arithmetic to charge the absolute distance
 from the actual quantized integer, including input radius and rounding.
 Add the analytic model allowance once per contributing jet and round the
 sum outward to units of `2^-192`. On the evaluation disk `|4v| ≤ 1`,
@@ -241,7 +244,7 @@ the triangle inequality gives the bound for the finite polynomial. Retain
 the exact complex numerator and bound numerator as decimal strings in each
 case's `outer`.
 
-For the level-90 form, the compact 180-point chart uses a separate
+For the level-90 form, the literal 180-point chart uses a separate
 `1.93e-39` allowance for truncation and aliasing in the first 106 transported
 coefficients, weighted at radius 1/4. This is a per-jet allowance, applied
 at every occurrence. For 1,024 unit-weight labels on a full orbit the
@@ -251,6 +254,85 @@ arithmetic and rounding errors. The latter is rounded upward in units of
 `2^-192` by subtracting the floor of the chart charge from the finite
 bound. Use `outer.error_numerator` and `outer.error_denominator_bits` for
 the combined bound. The chart charge covers no terms beyond degree 105.
+
+### Optional Cartesian Fourier charts
+
+For a complete supplied plan or a batch, omit `jetMethod` or select
+`"jetMethod":"literal"` for the original method. A package with
+`chart-fixed` can instead generate the same 106 normalized coefficients
+at every HNF using [shared Cartesian charts](chart_driver.py). For example,
+add the package pin to the following parameters and declare `center.json`.
+
+~~~json
+{"operation":"level90","samples":64512,"plan":"center.json","jetMethod":"chart-fixed"}
+~~~
+
+The package supplies the library. Never include a library path in a plan
+or a managed request. One selection applies throughout the run, including
+all centers in a batch. Generated controls keep their literal producer.
+Use the Cartesian option on an x86-64-v4 target with AVX-512 IFMA.
+An unsupported input, missing capability, failed geometry or arithmetic
+check, or mismatched binding stops the calculation. To try the literal
+method use a new calculation. No partials cross the two methods.
+
+The Cartesian path checks the HNF permutation and the exact reduced
+coordinates, including the period and column of each secondary chart.
+The six homogeneous numerators and common denominator must each fit a
+signed 512-bit integer. The 216 sheets have
+[16 translation orbits](sheet_orbits.py). A
+320-bit enclosing Fourier calculation shares a cusp expansion across the
+heights and horizontal positions in each orbit. The [fixed-point
+transport](chart_fixed.py) uses eight lanes, checks component magnitudes
+and conversion errors, then evaluates the polynomial recurrences in Q180.
+The worker charges `2^-146` per row for propagation and adds each component's
+actual Q144 rounding residual. The two producers can give different
+rounded integers. Compare their enclosures when testing agreement.
+Contraction methods on the same input must still agree exactly.
+
+The [model certificate](chart_driver.py) uses two Cauchy circles for the
+Cartesian route. Write the normalized transformed row as
+`J(s) = A(s) H(B(s))`, where `A(s) = λ/(1+μs)²` and
+`B(s) = β+λs/(1+μs)`. Exact geometry enforces `|β|² ≤ 2/81`,
+`|λ| ≤ 10/9` and `|μ| ≤ 1`. Let `P` retain degrees 0 through 179
+and `H_F` be the finite Fourier approximation to the true secondary
+chart `H`. Split the chart discrepancy into `P(H−H_F) + (I−P)H`.
+
+* On `|s| = 1/4` the image has radius below 0.528 and
+  `|A| ≤ 160/81`. The [Fourier estimate](chart_fourier.py) bounds
+  `H−H_F` by `E` on the entire 0.528 disk. Cauchy bounds `P(H−H_F)`
+  there by `180E`. Extracting the first 106 coefficients of the
+  transformed discrepancy and weighting each by `4^-j` costs at most
+  `106 × (160/81) × 180E`.
+* For the true secondary tail use `|s| = 1/8`. Then
+  `|B| ≤ √2/9 + 10/63 < 0.316` and `|A| ≤ 640/441`. The invariant
+  form bound gives `|H| ≤ 90³ × 200` on the 0.995 circle. Cauchy
+  bounds the secondary tail by the geometric series starting with
+  `(316/995)^180`. The 106 coefficient weights on this smaller
+  extraction circle sum to `2^106−1`. The resulting contribution is at
+  most `(2^106−1) × (640/441) × 90³ × 200 × (316/995)^180 × 995/679`.
+
+The exact rational sum is below `6.46e-50`. The driver replaces the
+standalone experiment's original analytic charge with this allowance,
+rounded up to Q192, once per row. Arithmetic radii remain intact. The
+outer control charges the result per contributing occurrence and adds
+the original, point-specific Taylor bound above degree 105. The smaller
+circle changes only the coefficient estimate. The supplied evaluations
+retain the full domain `|4v| ≤ 1`.
+
+Read `generation.method` on a single report or `jet_method` on a batch.
+Both bindings include the selected method, its model, Python producers
+and the compiled library digest when selected. A fixed run's
+`generation.chart_invocation` counts only newly generated physical rows,
+with geometry, native phase and checkpoint timings when work was needed.
+`numerical_seconds` includes native phases, loading, conversion and
+arithmetic checks. The elapsed generation time also includes coordinating
+the child and reading the committed manifests. Shared native work has no
+individual shard durations, so `aggregate_shard_seconds` is null.
+After partial recovery `distinct_charts` is null because separate layouts
+can share charts. `collect_seconds` includes reading all checked rows back
+in wire order.
+
+### Integer contraction and evaluation
 
 The CPU contraction input (`center.request`) begins with `RHMATH01`,
 followed by four little-endian unsigned 32-bit integers for operation 3,
@@ -302,7 +384,7 @@ center and excludes a global external sort or a new lattice generation method.
 
 ## Recovery and evidence
 
-Parallel chart, jet and control work uses forked workers with a private
+Parallel literal chart, jet and control work uses forked workers with a private
 pair of pipes per worker. This works in a Goal with read-only `/dev/shm`.
 The coordinator admits at most one active block to each worker, verifies
 the returned index and collects blocks ready together. It writes the
@@ -315,6 +397,22 @@ digest. A data file alone can be overwritten. Ordered reductions use
 the original input order regardless of completion order. An unexpected
 worker exit or publication failure aborts the run. Inspect the committed
 material before continuing.
+
+With `chart-fixed`, each complete plan has 1,008 consecutive blocks of
+64 rows. Recovery rebuilds the layout for exactly the missing wires.
+The coefficient generator shares one set of Fourier expansions across
+those wires. It can recompute shared intermediate charts while skipping
+every previously committed output row. Only an isolated child loads
+OpenMP or starts checkpoint threads. It commits successive groups with
+the same payload and manifest barriers as the literal path. The parent
+waits for the child to exit before starting independent checking workers.
+
+A stop observed after geometry and before native dispatch leaves that
+layout to recompute. Once dispatched, the native call and the write of
+its checked groups drain before a requested stop returns. A forced
+interruption can repeat **all uncommitted wires in that one center**,
+up to 64,512 on a new plan. The 64-row file size is a recovery
+granularity. The native call covers all missing rows together.
 
 Use the [Host's progress and continuation route](../README.md#launch-check-and-share).
 Read `center_steps` in the context of the operation. A single center counts
@@ -332,7 +430,7 @@ also carries committed center contributions and any active center's binding
 and checked jets. Resume with the same inputs, program, package and parameters
 and fresh receipt and progress paths. The runner checks source, executable,
 sample order and record digests. A committed center contributes exactly once.
-Uncommitted chart blocks of at most 64 rows can repeat. An interrupted
+On the literal path, each uncommitted block can repeat up to 64 rows. An interrupted
 contraction or comparison can repeat in full, including its paired rounds,
 while reusing saved rows. Reconcile ownership and the checkpoint before
 cleaning up any private scratch after an abrupt interruption.

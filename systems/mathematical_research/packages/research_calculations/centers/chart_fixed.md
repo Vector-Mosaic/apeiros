@@ -11,13 +11,15 @@ rounding error, identity and share of the analytic allowance.
 ## Reproduce the comparison
 
 Use the workstation staging environment from [the Cartesian benchmark](chart_fourier.md)
-on a CPU exposing AVX-512 IFMA and DQ. Build only the translation unit
+on an x86-64-v4 CPU exposing AVX-512 IFMA. Use the explicit ISA below
+to match the library's CPU check. Build only the translation unit
 below. It includes the original Cartesian source so both native entry
 points use the same unmodified eta and Fourier routines. Set PLAN to a
 private level90-plan.v1 and use a fresh directory per invocation.
 
 ~~~sh
-g++ -std=c++20 -O3 -march=native -Wall -Wextra -Werror -fopenmp -fPIC -shared \
+g++ -std=c++20 -O3 -march=x86-64-v4 -mavx512ifma -mtune=znver4 \
+  -Wall -Wextra -Werror -fopenmp -fPIC -shared \
   -Wl,-z,defs -I"$D/include" -I"$D/include/x86_64-linux-gnu" chart_fixed.cpp \
   -L"$D/lib/x86_64-linux-gnu" -lflint -lmpfr -lgmp -o "$A/libchart_fixed.so"
 export CHART_FIXED_LIBRARY="$A/libchart_fixed.so"
@@ -43,7 +45,10 @@ preparation, the signed control and any other guest activity. Each
 completed report has a plan, source and library identity. Interrupting
 a short comparison loses the uncommitted run. An experiment needing a
 long-running job or continued batches requires separate recovery design.
-The installed path retains its existing checkpoint owner.
+The [installed option](README.md#optional-cartesian-fourier-charts)
+uses the same fixed kernel and [sheet orbits](sheet_orbits.py), with
+durable groups, selective recovery and a tighter analytic certificate.
+The standalone comparison here retains its original common model charge.
 
 Read the following times in report.json.
 
