@@ -172,7 +172,8 @@ class Cases(unittest.TestCase):
             self.assertEqual(plan["fits"], fits)
         serial = estimate("--schedule", "serial")
         check_memory(serial)
-        self.assertEqual(serial["layout"], "sparse")
+        self.assertEqual(serial["layout"], "packed")
+        self.assertEqual(estimate("--schedule", "serial", "--term-span", "131072")["layout"], "sparse")
         with self.assertRaisesRegex(ValueError, "currently available"):
             check_memory(estimate("--schedule", "serial", "--layout", "dense"))
         self.assertFalse(estimate("--schedule", "serial", "--trace-span", "1")["fits"])
@@ -605,10 +606,44 @@ sys.exit(replay.main())
             self.assertEqual(recovered["recoveredBlocks"], saved["completed"])
             self.assertEqual(recovered["results"], self.invoke(self.base / "clean")["results"])
 
+    def test_grouped_orbit_coverage_and_rejection(self):
+        from block_groups import BlockGroups
+        state = self.base / "grouped"
+        args = ("--fallback", str(self.fallback), "--term-span", "12289", "--trace-span", "4096",
+                "--layout", "packed", "--priority", "0")
+        files = self.invoke(self.base / "files", *args)
+        output = self.invoke(state, *args, "--checkpoints", "grouped")
+        self.assertEqual(output["results"], files["results"])
+        self.assertEqual(output["checkpoints"], "grouped")
+        self.assertEqual([r["degree"] for r in output["results"]], [3, 3, 8])
+        total = files["total"]
+        groups = BlockGroups(state / "blocks", max_blocks=total)
+        self.assertEqual(len(groups), total)
+        self.assertEqual(output["checkpointFiles"], groups.packs)
+        self.assertIn("different run", self.invoke(state, *args, "--checkpoints", "files", ok=False))
+        recovered = self.invoke(state, *args, "--checkpoints", "grouped")
+        self.assertEqual(recovered["recoveredBlocks"], total)
+        audit = [sys.executable, str(HERE / "audit.py"), "--state", str(state),
+                 "--lib", str(LIBRARY), "--curves", str(self.inputs), "--bad", str(self.bad),
+                 "--fallback", str(self.fallback)]
+        check = subprocess.run(audit, text=True, capture_output=True)
+        self.assertEqual(check.returncode, 0, check.stderr)
+        self.assertTrue(json.loads(check.stdout)["samePythonDriver"])
+        # A valid directory and unchanged lengths cannot authenticate a
+        # modified logical payload. Both readers have to reject it.
+        pack = next((state / "blocks").glob("*.pack"))
+        data = bytearray(pack.read_bytes())
+        data[-1] ^= 1
+        pack.write_bytes(data)
+        self.assertIn("corrupt checkpoint", self.invoke(state, *args, "--checkpoints", "grouped", ok=False))
+        check = subprocess.run(audit, text=True, capture_output=True)
+        self.assertNotEqual(check.returncode, 0)
+        self.assertIn("corrupt block digest", check.stderr)
+
     def test_stop_resume_same_result_as_uninterrupted(self):
         state = self.base / "resume"
         params = ("--prefix", "262144", "--trace-span", "4096", "--term-span", "4096",
-                  "--backend", "scalar", "--layout", "packed")
+                  "--backend", "scalar", "--layout", "packed", "--checkpoints", "grouped")
         with subprocess.Popen(self.command(state, *params), stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True) as job:
             while job.poll() is None:

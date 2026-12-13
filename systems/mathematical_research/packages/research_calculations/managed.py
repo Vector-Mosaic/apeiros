@@ -19,9 +19,11 @@ import time
 if __package__:
     from .assess import require
     from .choice import encode, identity
+    from .eight.block_groups import BLOCK_NAME, PACK_NAME
 else:
     from assess import require
     from choice import encode, identity
+    from eight.block_groups import BLOCK_NAME, PACK_NAME
 
 ROOT = Path(__file__).resolve().parent
 PROGRESS = "workstation_control.rh_calculation_progress.v1"
@@ -38,8 +40,9 @@ CONTROL_CENTER = "Generated level-90 control for measurement. Its synthetic term
 # Only committed, domain-specific members can cross a saved-state boundary.
 MEMBERS = {
     "level90": re.compile(r"binding\.json|partial/jet-\d+\.(?:json|q144)"),
-    "eight": re.compile(r"run\.json|blocks/-?[0-9]+\.[38]\.(?:primes|coefficients|omitted)\.\d+\.\d+\.block"),
+    "eight": re.compile(r"run\.json|blocks/" + BLOCK_NAME),
 }
+GROUPED_EIGHT = re.compile(r"run\.json|blocks/" + PACK_NAME)
 BATCH_MEMBERS = re.compile(
     r"binding\.json|partial/center-\d+\.json|active/(?:binding\.json|partial/jet-\d+\.(?:json|q144))")
 BOOTSTRAP = """import runpy,sys
@@ -161,7 +164,8 @@ def eight_options(parameters):
     common = {"operation", "calculationPackage"}
     options = {"layout": str, "priority": int, "workers": int, "lanes": int, "schedule": str, "degree": int,
                "backend": str, "tail": str, "prefix": int, "pilotDivisor": int, "fraction": str,
-               "traceSpan": int, "termSpan": int, "traceReuse": str}
+               "traceSpan": int, "termSpan": int, "traceReuse": str, "checkpoints": str}
+    require(parameters.get("checkpoints", "files") in ("files", "grouped"), "unknown checkpoint mode")
     declared = ["curves", "bad"] + (["fallback"] if "fallback" in parameters else [])
     require(set(declared) <= set(parameters) <= common | set(options) | set(declared),
             "wrong parameters for eight")
@@ -202,6 +206,8 @@ def basis(spec):
 
 def checkpoint_members(spec):
     params = spec["parameters"]
+    if params["operation"] == "eight" and params.get("checkpoints") == "grouped":
+        return GROUPED_EIGHT
     if params["operation"] == "level90" and "batch" in params:
         return BATCH_MEMBERS
     return MEMBERS[params["operation"]]

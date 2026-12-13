@@ -21,12 +21,17 @@ import tempfile
 import threading
 import time
 
+from block_groups import BlockGroups
 from controls import verify_prefix
 from footprint import check_memory, forecast
 from tail import wheel_bound
 from twists import family_key, prepare, resident_sources
 from native import (Curve, GPInterrupted, LIMIT, SCALE, STRIDE, TRACE_ENCODING, Table, Native,
                     block_bins, curves_from, hash_bytes, hash_file, read_rows, require)
+
+
+PROGRAM = ("native.py", "controls.py", "replay.py", "tail.py", "footprint.py",
+           "twists.py", "block_groups.py")
 
 
 class Stopping(Exception):
@@ -192,7 +197,8 @@ def covered(link):
 
 
 def read_block(directory, identity, job, *, native, compact=False):
-    raw = private_read(directory / job.name)
+    raw = (directory.read(job.name) if isinstance(directory, BlockGroups)
+           else private_read(directory / job.name))
     require(hashlib.sha256(memoryview(raw)[32:]).digest() == raw[:32], "corrupt checkpoint")
     split = raw.index(b"\n", 32)
     values = json.loads(raw[32:split])
@@ -236,8 +242,8 @@ class Run:
         from flint import __version__ as flint_version
         provenance = {
             "schema": "rh.eight.v1",
-            "program": {k: hash_file(Path(__file__).with_name(k)) for k in
-                        ("native.py", "controls.py", "replay.py", "tail.py", "footprint.py", "twists.py")},
+            "program": {k: hash_file(Path(__file__).with_name(k)) for k in PROGRAM},
+            "checkpoints": args.checkpoints,
             "native": hash_file(args.lib),
             "gp": hash_file(Path(shutil.which("gp"))),
             "pythonFlint": flint_version, "python": sys.version,
@@ -266,6 +272,8 @@ class Run:
             require(set(self.dir.iterdir()) == {self.dir / ".lock"}, "state directory is not empty")
             self.committed.mkdir(mode=0o700)
             publish(manifest, canonical(provenance))
+        if args.checkpoints == "grouped":
+            self.committed = BlockGroups(self.committed, max_blocks=args.max_blocks, writable=True)
         self.register(curves, args.degree)
 
     def register(self, curves, degree):
@@ -331,9 +339,9 @@ class Run:
         start = time.perf_counter()
         table = tables[job.curve]
         c, lo, end = table.curve, job.lo, job.end
-        path = self.committed / job.name
+        groups = self.committed if isinstance(self.committed, BlockGroups) else None
         timings = {}
-        reused = path.exists()
+        reused = groups.contains(job.name) if groups is not None else (self.committed / job.name).exists()
         link = self.links.get((c.d, job.degree))
         origin = trace_origin(job, link, self.args.trace_span)
         pin = source_pin(origin, self.parts[origin]) if origin else None
@@ -398,7 +406,10 @@ class Run:
                 stored = data
             digest = hashlib.sha256(header)
             digest.update(stored)
-            publish(path, digest.digest()+header, payload=stored)
+            if groups is not None:
+                groups.publish(job.name, digest.digest()+header, stored)
+            else:
+                publish(self.committed / job.name, digest.digest()+header, payload=stored)
             timings["commit"] = time.perf_counter() - mark
         self.record(job, out, timings, reused)
 
@@ -590,9 +601,13 @@ class Run:
                 self.register(later, 8)
                 results.extend(self.batch(later, 8))
         require(self.completed == self.total, "incomplete batch")
+        if isinstance(self.committed, BlockGroups):
+            require(len(self.committed) == self.completed, "unexpected grouped checkpoint count")
         self.check_stop()
         output = {
             "run": self.identity, "status": "completed", "backend": self.native.mode,
+            "checkpoints": self.args.checkpoints,
+            "checkpointFiles": self.committed.packs if isinstance(self.committed, BlockGroups) else self.total,
             "layout": self.args.layout, "estimatedPeakBytes": self.args.estimated_peak,
             "packedViews": [{"label": d, "degree": degree, "source": src}
                             for (d, degree), src in self.views.items()],
@@ -625,6 +640,8 @@ def parser():
                      help="Derive common prime prefixes of proven quadratic twists, or compute each directly")
     run.add_argument("--layout", choices=["auto", "dense", "sparse", "packed"], default="auto",
                      help="Choose a fitting trace index from dense, sparse or wheel-packed blocks")
+    run.add_argument("--checkpoints", choices=["files", "grouped"], default="files",
+                     help="Persist blocks individually or group concurrent writes before returning workers")
     run.add_argument("--schedule", choices=["auto", "serial", "groups", "dynamic"], default="auto",
                      help="Auto keeps the dynamic worker pool and splits batches only to fit available RAM")
     run.add_argument("--workers", type=int, default=len(os.sched_getaffinity(0)), help="Available numerical lanes")
@@ -734,6 +751,7 @@ def main():
             return 78
         args.layout, args.estimated_peak = expected["layout"], expected["estimatedPeakBytes"]
         args.batches = expected["batches"]
+        args.max_blocks = sum(r["checkpointRecordsUpper"] for r in expected["rows"])
         active = Run(args, Native(args.lib, args.backend), curves, fallback, start)
         active.stop = signal_pending
         try:

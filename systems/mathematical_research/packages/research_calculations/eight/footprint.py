@@ -82,6 +82,16 @@ def record_bytes(job_type):
             + size({item: fields}) - size({}) + size([item]) - size([]))
 
 
+def group_entry_bytes():
+    # The file name and signature can be shared. Price one per entry so a
+    # directory containing only singleton groups also has room to reopen.
+    size = sys.getsizeof
+    stamp = (1 << 40, 1 << 63, 1 << 62, 1 << 62, 1 << 48)
+    location = ("0"*64+".pack", stamp, 1 << 48, 1 << 27)
+    return (size({0: 0}) - size({}) + size("0"*255) + size(location)
+            + sum(map(size, location)) + sum(map(size, stamp)))
+
+
 def row(c, degree, args, record_size, related=False):
     shape = index_shape(c.P, args.trace_span)
     # First 65535 bins have width one. From 2^16 through 2^30 each
@@ -196,6 +206,8 @@ def forecast(curves, fallback, args, job_type, observed=None):
     observations = limits() if observed is None else observed
     available = min(observations.values())
     record_size = record_bytes(job_type)
+    if args.checkpoints == "grouped":
+        record_size += group_entry_bytes()
     families = {}
     for c in curves:
         key = family_key(c)
@@ -221,11 +233,14 @@ def forecast(curves, fallback, args, job_type, observed=None):
     if args.layout == "auto":
         # Dense indexing is fast for small tables. Once the tables dominate
         # the working buffers, use compact lookup to keep room for other
-        # curves. A simultaneous twist family benefits from sharing ranks.
+        # curves. In long fused calls a packed table can advance residual
+        # prime ranks in order. Twist families can also share one index.
         dense_small = all(s["denseBytes"] <= s["workingBytes"] for s in batches)
         shared = any(s["packedSources"] for s in batches)
-        order = (["dense"] if dense_small else []) + (["packed", "sparse"] if shared
-                                                      else ["sparse", "packed"]) + ["dense"]
+        streaming = any(r["P"] > isqrt(r["T"]) and
+                        min(r["T"], args.term_span) >= max(32768, isqrt(r["T"])+1) for r in rows)
+        compact = ["packed", "sparse"] if shared or streaming else ["sparse", "packed"]
+        order = ["dense", *compact] if dense_small else [*compact, "dense"]
         chosen = next((k for k in order if peaks[k] <= available), min(peaks, key=peaks.get))
     else:
         chosen = args.layout
@@ -237,6 +252,7 @@ def forecast(curves, fallback, args, job_type, observed=None):
         peak = meta + max(s[field] + s["workingBytes"] for s in batches)
     return dict(availableBytes=available, observed=observations, estimatedPeakBytes=peak,
                 fits=peak <= available, layout=chosen, schedule=args.schedule,
+                checkpoints=args.checkpoints,
                 traceReuse=args.trace_reuse, traceSpan=args.trace_span, termSpan=args.term_span,
                 byLayoutBytes=peaks, serialByLayoutBytes=projection("serial")[1],
                 estimatedMetadataBytes=meta, batches=batches, rows=rows,

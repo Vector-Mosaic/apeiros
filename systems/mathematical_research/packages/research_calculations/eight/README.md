@@ -142,8 +142,9 @@ test may skip them. `packedSources` shows which indices could share space
 if all the listed rows need that batch.
 
 `layout="auto"` prefers dense lookup for small tables that fit inside
-the working-buffer estimate. For larger tables it favors sparse storage,
-or [packed storage](packed.md) for related curves that can share a table.
+the working-buffer estimate. For larger tables it favors [packed storage](packed.md)
+when related curves can share a table or the long coefficient runs can
+advance [residual primes in order](residual.md). Otherwise it tries sparse first.
 It tries fitting layouts before splitting. The explicit choices `dense`,
 `sparse` and `packed` select a particular index. Auto keeps the recorded
 layout on resume. If even one required batch is too large, the runner
@@ -193,6 +194,20 @@ It is independent of the chosen in-memory index. Each signed trace fits by
 the Hasse bound, including the special values at bad primes. The
 [checkpoint reader](twists.md#checkpoint-reconstruction) restores the
 original signed integers and checks their digest.
+
+The default `checkpoints="files"` saves individual logical blocks.
+`checkpoints="grouped"` lets workers whose results are waiting at the
+same time publish those blocks together. In replay.py pass
+`--checkpoints grouped`. Keep this selection fixed during recovery.
+A worker receives its next block only after publication. A stop drains
+current blocks and can repeat at most one unpublished block per active
+worker after an abrupt loss. Each pack contains a digest-bound directory
+of names, offsets and lengths followed by the original blocks. Each
+block retains its checksums and job identity, including the donor if
+applicable. The completed count always refers to logical blocks.
+`checkpointFiles` counts the physical files in the block directory.
+Pack membership can change from run to run. Both the original run
+and the audit require the same block coverage and mathematical checks.
 
 `checkpointPayloadBytesUpper` bounds the combined trace and moment
 payloads before framing. It counts all declared rows, including fallbacks,

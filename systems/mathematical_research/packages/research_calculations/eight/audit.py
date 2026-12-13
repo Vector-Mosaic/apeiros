@@ -20,11 +20,12 @@ import tempfile
 import threading
 import time
 
+from block_groups import BlockGroups
 from controls import reference_moments
 from footprint import limits, record_bytes, row as footprint_row
 from native import (Native, SCALE, STRIDE, TRACE_ENCODING, curves_from, gp_check, hash_bytes, hash_file,
                     last_complete, read_rows, require)
-from replay import (Job, canonical, plan, private_read, publish, source_pin, stream_hash,
+from replay import (PROGRAM, Job, canonical, plan, private_read, publish, source_pin, stream_hash,
                     teams, trace_links, trace_origin, trace_summary)
 from tail import wheel_bound
 
@@ -71,7 +72,7 @@ class Progress:
 
 
 def member(state, identity, job, *, decoder, compact=False):
-    data = private_read(state / "blocks" / job.name)
+    data = state.read(job.name) if isinstance(state, BlockGroups) else private_read(state / "blocks" / job.name)
     require(data[:32] == hashlib.sha256(memoryview(data)[32:]).digest(), "corrupt block digest")
     split = data.index(b"\n", 32)
     record = json.loads(data[32:split])
@@ -352,6 +353,9 @@ def audit(args):
             report["status"] == "completed", "expected a completed eight-curve run")
     require(manifest.get("traceStorage", "full") in ("full", "one-hop-v1"),
             "unknown trace storage scheme")
+    checkpoints = manifest.get("checkpoints", "files")
+    require(checkpoints in ("files", "grouped") and report.get("checkpoints", "files") == checkpoints,
+            "unexpected checkpoint representation")
     require(hash_file(args.lib) == manifest["native"], "use the original numerical library")
     require(hash_file(args.curves) == manifest["models"] and hash_file(args.bad) == manifest["localFactors"],
             "different fixture data")
@@ -399,24 +403,41 @@ def audit(args):
                     "duplicate, missing or unexpected row")
         require(not needed, "missing result rows")
 
+        # Parse each directory only once, before forking. The inherited
+        # index locates raw bytes. Each reader still verifies both digests,
+        # the independently reconstructed job, run identity and donor.
+        groups = None
+        if checkpoints == "grouped":
+            spans = argparse.Namespace(trace_span=manifest["traceSpan"], term_span=manifest["termSpan"])
+            limit = sum(footprint_row(replace(curves[r["label"]], P=r["P"], T=r["T"]),
+                                      r["degree"], spans, 0)["checkpointRecordsUpper"] for r in rows)
+            groups = BlockGroups(state / "blocks", max_blocks=limit)
+            require(len(groups) == report["total"] and groups.packs == report["checkpointFiles"],
+                    "incomplete grouped checkpoint coverage")
+
         def verify(row, count, check_stop):
             check_stop()
             ref = references(row, curves, kernel, args.window)
             check_stop()
             with ThreadPoolExecutor(max_workers=count) as pool:
-                return audit_one(state, manifest, identity, row, ref, kernel, count, pool,
+                return audit_one(groups if groups is not None else state,
+                                 manifest, identity, row, ref, kernel, count, pool,
                                  links.get((row["label"], row["degree"])), check_stop)
 
         slots = curve_slots(rows, curves, manifest, args.workers)
         summary = audit_rows(rows, args.workers, slots, verify, progress)
         n = sum(r["blocks"] for r in summary)
         require(not needed and n == report["total"] == report["completed"], "incomplete result coverage")
-        with os.scandir(state / "blocks") as files:
-            require(sum(e.name.endswith(".block") for e in files) == n, "unexpected checkpoint count")
+        if groups is None:
+            with os.scandir(state / "blocks") as files:
+                require(sum(e.name.endswith((".block", ".pack")) for e in files) == n,
+                        "unexpected checkpoint count")
+        else:
+            require(len(groups) == n, "unexpected checkpoint count")
         # Old completed results remain auditable with a newer Python reader.
         # This path never authorizes mutation or continuation of that run.
         same = all(manifest["program"].get(name) == hash_file(Path(__file__).with_name(name))
-                   for name in ["native.py", "controls.py", "replay.py", "tail.py", "footprint.py", "twists.py"])
+                   for name in PROGRAM)
     except BaseException:
         progress.write("failed")
         raise
