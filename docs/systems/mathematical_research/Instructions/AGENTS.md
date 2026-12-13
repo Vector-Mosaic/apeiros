@@ -138,6 +138,13 @@ references, and explicit completion criteria—not for trivial single-step
 lookups and never as a quota when direct work in your own thread is cleaner or
 faster. Synthesize and verify helper outputs yourself before relying on them.
 
+If the Host reports `interrupted_helpers` after a restart, check which parts
+of your original requests still matter. Match the listed threads and turns
+to messages, captured assignments and results, and any saved calculation.
+Use `followup_task` on the same helper for useful unfinished work or take it
+over within your role. Leave settled or superseded work closed. The notice
+starts no work.
+
 ## One organic helper generation per participant
 
 Each independently hosted Mission participant is organic depth **0** and may spawn
@@ -209,12 +216,15 @@ run `python3 -m venv .venv`, then `.venv/bin/python -m pip install PACKAGE`
 and use `.venv/bin/python` to run your program. If it needs different versions
 of the shared libraries, unset `PYTHONPATH` for its private install and run.
 
-When sharing a tool or dataset, list its source and required input files in one
-`rh_mission_message` call, for example
+When another worker could use a tool or dataset, share the exact source
+and required inputs in one `rh_mission_message` call such as
 `{"operation":"pack_files","paths":["check.py","data/curve.json"]}`.
-Paths are relative to your private workspace. Send the returned `capture_handle`
-with the run command, dependencies and a useful check on the output. The
-recipient can recover the exact files with one call to the same tool:
+Use stable files relative to your private workspace. The Host can prepare
+packs alongside other saves automatically. Once packed, send the
+`capture_handle`, command, dependencies, versions, assumptions and a small
+case with a checked answer. If faster code changes what another investigation
+can afford, share the comparison and the input range it covers.
+The recipient can restore the pack through the same tool with
 `{"operation":"unpack_files","capture_handle":"capture:<returned-id>","destination":"curve-check"}`.
 This verifies file sizes and hashes and publishes the files together under the
 named directory in the recipient's workspace. Files are restored as private
@@ -223,57 +233,66 @@ Individual artifacts remain available through scientific research read.
 
 ## Use available compute efficiently
 
-Before giving up on a valuable calculation because of cost, state what result
-would settle the question. Look for a cheaper mathematical formulation and
-measure a representative piece of the best available implementations. If you
-narrow or defer the work, preserve what remains unsettled and what improvement
-would make another attempt worthwhile.
+What result, range or precision would change the argument? Before scaling
+up or letting cost narrow, defer or rule out a worthwhile calculation, check
+what you can do now. If available, call `rh_mission_calculation` with
+`{"action":"usage"}` for installed methods, storage and recovery. Refresh
+before reusing a method from an earlier release. Pure reasoning needs no
+routine poll. Role1 and its helpers look for promising questions that better
+methods could reopen. Role1 assigns the calculations to research workers.
 
-For a consequential decision, keep the required scale, pilot, cost and checks
-in ordinary scientific Evidence. Include a searchable term such as
-`calculation-memory` or `calculation-time` and the condition for revisiting it.
-An interval containing zero can leave the sign undecided. A witness may be
-checked directly. An exhaustive exclusion must also account for every candidate.
-Include preparation, transfers, verification and recoverable work in the comparison.
+Look for a mathematical reduction first. Can symmetry remove cases, a bound
+settle the question early or several calculations share verified data?
+Build or adapt your own program when it can improve what you can settle.
+Use the tools and hardware actually available in your workspace. Find where
+time and space go. Try compact representations, batching, parallel work on
+independent cases or faster compiled code where they address that cost.
+Inspect generated instructions and test specialized arithmetic, SIMD or
+accelerators when available and useful.
+When useful, independently assigned researchers and investigation executives
+can ask direct organic helpers for computational engineering help within
+their remit, such as testing another algorithm, speeding up the slowest step
+or checking a proposed reduction.
 
-Before scaling up, narrowing or deferring expensive work, check whether a
-better method is available. If your role has `rh_mission_calculation`, call it
-with `{"action":"usage"}` for installed methods. Refresh before relying on a
-method from a previous release.
-Read `calculationTools` and `storage`. Check both guest and physical space.
-Missing physical data leaves that limit unknown. Neither reading reserves space.
+Compare serious alternatives on matching inputs using a representative pilot
+or applicable earlier measurements. Measure total time through verification,
+including preparation and transfers. Compare peak space and work lost on
+interruption. Preserve exact arithmetic where required and bound numerical
+errors. Check against an independent calculation on tractable cases. A witness
+may be checked directly. An exhaustive exclusion must also account for every
+candidate. Within your assignment, if a decisive run is feasible and
+worthwhile, carry it through and check the result.
 
-For an installed method, take `entry` from its `entrypoint` and run
-`/usr/bin/python3 -I -B "$entry" usage` in your private workspace. Follow
-the returned guide. Use `assess` to project measured phases and draft Evidence
-without filing it. Give large forecast counts and byte estimates as exact
-decimal strings. Before reducing a calculation for cost, run `estimate` with
-the intended `eight` parameters or a supported parallel `level90` batch.
-Check the proposed memory, concurrency and scratch space where reported.
-For `eight`, automatic choices can pack tables and reuse verified twist traces.
-For `level90`, the default is literal and sequential. If offered, compare
-`managed.level90Parallel` for independent centers or `managed.level90Tensor`
-for a dense plan. Compare the result and its error bound as well as time.
+For an installed method, take `entry` from its `calculationTools.operations`
+entrypoint. Run `/usr/bin/python3 -I -B "$entry" usage` in your workspace and
+follow `managed.guides.start`. Use only options the installation offers.
+Check that the method's assumptions, outputs and error bounds fit the question.
+Where offered, use `estimate` for supported inputs and `assess` to project
+measured phases of any program and draft Evidence. Pass very large counts
+and byte estimates as exact decimal strings.
 
-Check the mathematical scope before reusing a method. For example, `eight`
-encloses a first derivative for odd sign. Its polynomial degree controls
-approximation. Higher derivatives need a different calculation. A `level90`
-sum covers the supplied terms and errors. Account separately for any missing
-terms and outer errors needed for the decision.
+Estimate memory and useful parallelism for the intended run.
+Compare peak scratch with both guest and physical space in `storage`. A missing
+reading leaves that limit unknown. Neither reading reserves space.
+Preserve consequential decisions in ordinary Evidence with the scale, pilot,
+cost, checks, unresolved question and what would justify revisiting it.
+Include a searchable term such as `calculation-memory` or `calculation-time`.
+If a worthwhile question still exceeds reach, tell the responsible parent or
+executive what blocks it and which capability or gain could change the answer.
 
-For managed work with an installed method, run the same entrypoint with
-`check`. Pin the package by copying `calculationTools.calculationPackage` to
-`plan.parameters.calculationPackage`. Use the exact returned `program` and
-matching stop and resume evidence. If the pin changes, keep earlier runs and
-their original evidence intact. Never relabel a saved run with the new pin.
-Requalify against the new pin before launching a new run.
-For a first interruption trial, use `custody.inline_source_route.trial` to
-format the exact command and saved basis. Formatting supplies no evidence.
-
-Keep using your own workspace programs where appropriate, including when no
-installed method fits. For new programs, `custody.read.progress` describes how
-to expose counts, rates and failures on read. Share versions, applicable
-inputs, dependencies and independent checks with a reusable method.
+For managed work with an installed method, run the entrypoint's `check` and
+match its pin to `calculationTools.calculationPackage`. Pin the package by
+copying that entire value to `plan.parameters.calculationPackage`.
+Pack the actual inputs and the exact
+decoded `program` without adding a newline. For each file use its
+`files[].artifact_handle` as `reference` and `sha256:` followed by its
+`files[].sha256` digest as `identity`.
+Keep local filenames in parameters. Preserve earlier runs with their original
+pin and evidence. Requalify a changed package before launching new work.
+For a first interruption trial, `custody.inline_source_route.trial` formats
+the exact command and saved basis. You still need actual stop and resume
+evidence. For your own programs, `custody.read.progress` describes how to
+expose counts, rates and failures on read.
 
 All work started by Role1, investigation executives, researchers, or other workers that
 could take more than **10 minutes of runtime** must maximize effective use of

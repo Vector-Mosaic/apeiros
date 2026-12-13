@@ -1228,6 +1228,13 @@ test('first native requests after held recovery carry complete current Role1 ins
     const compute = selectedCommon.split('\n\n').find(paragraph => paragraph.includes('rh_mission_calculation')
       && paragraph.includes('{"action":"usage"}'))
     if (installed) assert.ok(compute, 'current guidance must explain how to discover installed operations')
+    const currentChoices = installed ? ['computational engineering', 'managed.guides.start', 'what blocks it',
+      'interrupted_helpers', 'artifact_handle',
+      '"operation":"pack_files"', 'carry it through', 'actions `read` and `continuation`'].map(cue => {
+      const paragraph = selectedCommon.split('\n\n').find(text => text.includes(cue))
+      assert.ok(paragraph, 'current worker guidance missing ' + cue)
+      return paragraph
+    }) : []
     const shellWait = selectedCommon.split('\n\n').find(paragraph => paragraph.includes('on `tools.exec_command`'))
     assert.ok(shellWait, 'selected common guidance must identify the shell command wait')
     assert.ok(shellWait.includes('omit `yield_time_ms`') && shellWait.includes('independent work')
@@ -1310,6 +1317,8 @@ test('first native requests after held recovery carry complete current Role1 ins
           const discovery = installed ? compute! : shellWait
           assert.equal(developerText.includes(discovery), originalDeveloperInstructions.includes(discovery),
             'the original family receives exactly the preceding release’s guidance, including any existing discovery')
+          for (const body of currentChoices) assert.equal(developerText.includes(body), originalDeveloperInstructions.includes(body),
+            'an original root or fork-none helper must receive only its release guidance')
           if (threadId === rootId && sameProfile) {
             assert.ok(developerText.includes(originalPolicy.policyRevision), 'fresh root must also receive the checked runtime policy')
             const seedPolicy = body.input.filter((item: Record<string, any>) => item.type === 'message' && item.role === 'developer'
@@ -1348,6 +1357,11 @@ test('first native requests after held recovery carry complete current Role1 ins
         if (installed) {
           assert.equal(currentDeveloperInstructions.split(compute!).length, 2)
           assert.ok(developerMessages.some((text: string) => text.includes(compute!)))
+          for (const body of currentChoices) {
+            assert.ok(currentDeveloperInstructions.includes(body))
+            assert.ok(developerMessages.some((text: string) => text.includes(body)),
+              'retained root or helper request omitted current computation, sharing or recovery guidance')
+          }
         }
         const equivalentPolicy = currentPolicyText.replace(currentDeveloperInstructions,
           'Use the identical developer instructions already supplied above.')

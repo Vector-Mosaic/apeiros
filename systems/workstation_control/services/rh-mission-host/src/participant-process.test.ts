@@ -1275,7 +1275,8 @@ async function retainedCalculation(context: test.TestContext, installed: boolean
     assert.equal(policy.threadId, original.nativeThreadId)
     assert.equal(policy.custodyId, execution.nativeCustodyId)
     assert.match(policy.text, guidance)
-    assert.match(policy.text, /[Pp]in the package/)
+    assert.ok(policy.text.includes('calculationTools.calculationPackage'))
+    assert.ok(policy.text.includes('plan.parameters.calculationPackage'))
     context.diagnostic(JSON.stringify({ previousHost: previous.releaseSha, currentHost: h.config.releaseSha,
       retainedExecution: executionId, unchangedToolInterface: true, heldPolicyUpdated: true }))
   }

@@ -3,7 +3,11 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test, { type TestContext } from 'node:test'
-import type { ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
+import { fileURLToPath } from 'node:url'
+import { resolveGoalEpochInstructions, type ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
+import { PINNED_MODEL, PINNED_MODEL_PROVIDER } from './config.js'
+import { effectiveParticipantModelRequest } from './participant-model-policy.js'
+import { participantRuntimePolicyText } from './participant-runtime-policy.js'
 import {
   ParticipantInstructionBindingError,
   effectiveParticipantInstructions,
@@ -12,7 +16,7 @@ import {
   resolveParticipantInstructions,
 } from './participant-instructions.js'
 import type { ParticipantRole } from './participant-state.js'
-import { BSD_PROJECT_ID, RH_PROJECT_ID } from './scientific-project.js'
+import { BSD_PROJECT_ID, projectGuidePath, RH_PROJECT_ID } from './scientific-project.js'
 
 const SOURCE_DIRECTORY = path.join('docs', 'systems', 'mathematical_research', 'Instructions')
 const CONTENT: Readonly<Record<string, string>> = {
@@ -83,6 +87,54 @@ function assertBindingFailure(action: () => unknown, code: string): void {
     return true
   })
 }
+
+test('fresh and retained BSD roles receive the current calculation and recovery guidance at developer authority', context => {
+  const { oldRoot, selectedRoot } = releases(context)
+  const sourceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../..')
+  const guide = projectGuidePath(BSD_PROJECT_ID)!
+  // Exercise the actual release texts against a preceding synthetic carrier.
+  for (const name of Object.keys(CONTENT)) fs.copyFileSync(source(sourceRoot, name), source(selectedRoot, name))
+  for (const root of [oldRoot, selectedRoot]) {
+    fs.mkdirSync(path.dirname(path.join(root, guide)), { recursive: true })
+    fs.copyFileSync(path.join(sourceRoot, guide), path.join(root, guide))
+  }
+  const common = fs.readFileSync(source(selectedRoot, 'AGENTS.md'), 'utf8')
+  assert.ok(/rh_mission_calculation.{1,45}"action":"usage".{1,75}installed/s.test(common))
+  const guidance = common.replace(/\s+/g, ' ')
+  for (const cue of ['your own program', 'computational engineering', 'useful parallelism',
+    'representative pilot', 'time through verification', 'exact arithmetic', 'what blocks it',
+    'managed.guides.start', 'share the comparison', '"operation":"pack_files"',
+    'custody.inline_source_route.trial', 'artifact_handle', 'interrupted_helpers', 'followup_task']) {
+    assert.ok(guidance.includes(cue), 'missing worker guidance for ' + cue)
+  }
+  for (const role of ['role1', 'executive', 'researcher', 'helper', 'advisory', 'candidate_a1_reviewer',
+    'admission_reviewer', 'admitter', 'closeout'] as const) {
+    const selection = { projectId: BSD_PROJECT_ID, role, expectedModelProvider: PINNED_MODEL_PROVIDER, expectedModel: PINNED_MODEL,
+      reasoningEffort: 'persistent', helperReasoningEffort: 'persistent' } as const
+    const assignment = 'Keep this exact assignment for ' + role
+    const opening = (root: string) => {
+      const current = resolveParticipantInstructions(root, role, BSD_PROJECT_ID)
+      const request = retainedRequest(root, role, [...current.roleInstructions, 'Scientific opening.'].join('\n'))
+      return effectiveParticipantModelRequest({ ...request, allowInternalHelpers: true }, selection, assignment)
+    }
+    const original = opening(oldRoot)
+    assert.equal(resolveGoalEpochInstructions(original, [oldRoot]).developerInstructions.includes(common), false)
+    const refreshed = effectiveParticipantInstructions(original, role, selectedRoot, BSD_PROJECT_ID)
+    assertPreserved(original, refreshed)
+    const fresh = resolveGoalEpochInstructions(opening(selectedRoot), [selectedRoot]).developerInstructions
+    const retained = resolveGoalEpochInstructions(effectiveParticipantModelRequest(refreshed, selection, assignment),
+      [selectedRoot]).developerInstructions
+    const held = participantRuntimePolicyText({ ...selection, policyRevision: 'fixture@2', allowInternalHelpers: true,
+      developerInstructions: retained, assignmentInstructions: assignment })
+    assert.ok(fresh === retained, role + ' changed the current developer body on resume')
+    for (const carrier of [fresh, held]) {
+      assert.equal(carrier.split(common).length, 2, role + ' must receive the complete current common text once')
+      assert.ok(carrier.includes(assignment))
+    }
+    assert.ok(held.includes('For an organic helper, the role instructions below govern its responsible parent.'))
+    assert.ok(original.instructionHierarchy!.authorityRoot === path.join(oldRoot, SOURCE_DIRECTORY))
+  }
+})
 
 test('all BSD roles carry the release project guide and recover only within its project', context => {
   const { oldRoot, selectedRoot } = releases(context)
