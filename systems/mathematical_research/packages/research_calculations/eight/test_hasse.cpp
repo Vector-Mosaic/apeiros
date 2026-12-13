@@ -162,6 +162,53 @@ template<class F> struct Checks {
             std::equal(a.candidates.begin(), a.candidates.begin()+a.count, b.candidates.begin());
     }
 
+    // E: y²=x³+x over F_199 has 200 points by sign cancellation.
+    // Select a generator by the prime divisors of 200, then check
+    // every finite prefix and the first interior infinity.
+    void endpoint() {
+        using V = typename Search::V;
+        constexpr u64 p = 199;
+        Search s;
+        s.p = V{}+p;
+        s.inv = V{}+F::montgomery_factor(p);
+        auto encode = [](u64 n) { return V{}+u64((u128(n)<<F::shift)%p); };
+        s.one = s.a = encode(1);
+        bool found = false;
+        for (u64 x=1; x<p && !found; ++x) {
+            for (u64 y=1; y<p; ++y) {
+                if ((x*x*x+x)%p != y*y%p) continue;
+                s.q = {encode(x),encode(y),s.one};
+                found = F::any(s.times(V{}+100,8).z) && F::any(s.times(V{}+40,8).z);
+                break;
+            }
+        }
+        require(found && !F::any(s.times(V{}+200,8).z), "missing point of order 200");
+        auto work = std::make_unique<Scratch>();
+        // [201]Q=Q. The first giant gives the unique witness zero
+        // whenever the prefix is informative.
+        s.jacobian_table(*work,199,200,V{}+201,8);
+        for (int j=0; j<200; ++j)
+            require(!F::any(Search::zero_mask(work->points[j].z)), "infinite test point");
+        for (int m=1; m<200; ++m) {
+            for (int k=0; k<F::lanes; ++k) {
+                Witnesses full, fast;
+                Search::match_lane(work->points,k,m,199,1,p,201,28,1,full);
+                Search::template match_lane<true>(work->points,k,m,199,1,p,201,28,1,fast);
+                require(same(full,fast) && fast.usable==(m<100), "endpoint mismatch");
+                if (fast.usable)
+                    require(fast.count==1 && !fast.candidates[0], "wrong endpoint trace");
+            }
+        }
+        int start = 0;
+        // These deliberately oversized tables require extra multiplier bits.
+        require(!s.paired_table(*work,201,1,V{}+201,13,start), "missed an interior infinity");
+        s.jacobian_table(*work,201,202,V{}+201,13);
+        require(!F::any(work->points[199].z), "missing interior infinity");
+        Witnesses rejected;
+        Search::match_lane(work->points,0,201,201,1,p,201,28,1,rejected);
+        require(!rejected.usable, "accepted an exceptional probe");
+    }
+
     // In addition to comparing witnesses, verify every live affine point.
     // Most table entries never produce a match for the supplied probe.
     void compare_points(const Search& search, const Probes& probes) {
@@ -238,6 +285,7 @@ template<class F> struct Checks {
     void run() {
         arithmetic();
         collisions();
+        endpoint();
         // Threshold-adjacent inputs, full and partial rows of several
         // sizes, realistic high windows and the exclusive upper bound.
         Probes probes;

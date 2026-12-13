@@ -477,6 +477,7 @@ struct Hasse {
     // Pass the plain table pointer across this call boundary. Pulling the
     // thread-local scratch lookup and a copy of the whole vector into each
     // scalar probe is particularly expensive for the eight-prime path.
+    template<bool paired = false>
     [[gnu::noinline]] static void match_lane(const Point *points, int k, int m,
             int giant_start, int giants, u64 pk, u64 center, u64 h, int sign,
             Witnesses& out) {
@@ -500,7 +501,7 @@ struct Hasse {
             const Point& t = points[j];
             const u64 x = lane(t.x, k);
             Bucket& bucket = table[(x >> 5) & mask];
-            if (!lane(t.z, k) || !lane(t.y, k) || find(bucket, x)) {
+            if (!paired && (!lane(t.z, k) || !lane(t.y, k) || find(bucket, x))) {
                 out.usable = false;
                 return;
             }
@@ -508,11 +509,23 @@ struct Hasse {
             bucket.head = j+1;
             bucket.tags |= bit(x);
         }
+        if constexpr (paired) {
+            // Every baby and giant is finite. For order d > m,
+            // the baby check fails exactly when d <= 2m. At d=2m
+            // the last Y vanishes. For d<2m, X_m repeats X_{d-m}.
+            // next[m-1] skips the last baby in its own bucket.
+            const auto& last = points[m-1];
+            const u64 x = lane(last.x,k);
+            if (!lane(last.y,k) || find({bit(x),next[m-1]},x)) {
+                out.usable = false;
+                return;
+            }
+        }
         const int step = 2*m+1;
         for (int j = 0; j < giants; ++j) {
             const Point& t = points[giant_start+j];
             i64 n = center + j*step;
-            if (lane(t.z, k)) {
+            if (paired || lane(t.z, k)) {
                 const u64 x = lane(t.x, k);
                 const int i = find(table[(x >> 5) & mask], x);
                 if (!i) continue;
@@ -570,7 +583,10 @@ struct Hasse {
                 throw std::runtime_error("Euler criterion failed");
             const int sign = chi[k] == one0[k] ? 1 : -1;
             if (allow_paired) {
-                match_lane(points, k, m, giant_start, giants, pk, center[k], h[k], sign, out[k]);
+                if (paired)
+                    match_lane<true>(points,k,m,giant_start,giants,pk,center[k],h[k],sign,out[k]);
+                else
+                    match_lane(points,k,m,giant_start,giants,pk,center[k],h[k],sign,out[k]);
                 continue;
             }
             // Independent open-addressing reference for the native

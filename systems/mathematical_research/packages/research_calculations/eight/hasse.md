@@ -108,8 +108,27 @@ batch still requires one Fermat inversion per lane.
 
 A vanishing denominator, including an equal-abscissa addition in a
 chain, causes the complete Jacobian table to be rebuilt for that batch.
-The original matching logic still rejects uninformative probes and
-intersects ambiguous results with the evidence of subsequent probes.
+The complete path still checks every baby for infinity, a vanishing
+ordinate or a repeated abscissa, and handles giants at infinity.
+
+## One duplicate check for a finite table
+
+A successful paired table contains only finite points. All offsets and
+anchors passed the denominator check, and an infinite sum of two finite
+points would require equal abscissae, excluded by the slope inversion.
+Let \(d\) be the order of Q. Finiteness of \(Q,\ldots,[m]Q\) gives
+\(d>m\). Two distinct babies with the same abscissa must be opposites,
+so their indices sum to d. A zero ordinate at index i implies \(2i=d\).
+The baby validity check therefore fails exactly when \(d\le2m\).
+
+When \(d=2m\) the last ordinate is zero. When \(m<d<2m\), the last
+abscissa repeats the one at \(d-m\), an earlier index. Check the final
+ordinate and search its bucket starting at the entry preceding the
+last insertion. This tests the entire prefix with one lookup. A bucket
+tag alone never establishes a match. Every giant match still compares
+full abscissae and both signs of the full ordinates. A valid baby table
+can still yield ambiguous evidence. The witness limit and subsequent
+probe intersections remain in effect.
 
 ## Staging controls
 
@@ -121,5 +140,10 @@ zero probe abscissa, separate cases with \(A=0\) and \(B=0\), and
 supersingular examples with a known group order. The controls exercise
 zero at each inverse-tree leaf, loose products and exceptional batches.
 They also compare the live affine points and ordered candidate lists.
+On \(y^2=x^3+x\) modulo 199, compare both matchers on all 199 finite
+prefixes of an order-200 generator. The last good prefix has length 99.
+The next has a zero endpoint ordinate, then every remaining prefix
+has a repeated endpoint abscissa. A prefix including the first infinity
+in its interior must leave the paired path.
 Use the independent physical-curve and timed controls before drawing
 conclusions about a research workload.
