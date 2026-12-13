@@ -187,7 +187,9 @@ async function readPrivateFile(directory: string, name: string, maximumBytes: nu
   } finally { await file.close() }
 }
 
-async function publishPrivateFile(directory: string, name: string, bytes: string | Buffer, replace = false, onPublished?: () => void): Promise<void> {
+// The file itself is durable on return. The caller must also sync the directory
+// before exposing a new cut. Independent files can share that barrier.
+async function placePrivateFile(directory: string, name: string, bytes: string | Buffer, replace: boolean, onPublished?: () => void): Promise<void> {
   if (!PRIVATE_FILE.test(name)) throw new ObservationStoreError('unsafe_path')
   await requireDirectory(directory)
   const destination = path.join(directory, name)
@@ -198,9 +200,10 @@ async function publishPrivateFile(directory: string, name: string, bytes: string
     }
   } catch (error) { if (!isAbsent(error)) throw error }
   const temporary = path.join(directory, `.${name}.${randomUUID()}.tmp`)
+  // Only clean up a temporary that this operation created exclusively.
+  const file = await fs.promises.open(temporary,
+    fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600)
   try {
-    const file = await fs.promises.open(temporary,
-      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600)
     try {
       await file.writeFile(bytes)
       await file.sync()
@@ -208,11 +211,22 @@ async function publishPrivateFile(directory: string, name: string, bytes: string
     await requireDirectory(directory)
     await fs.promises.rename(temporary, destination)
     onPublished?.()
-    await syncDirectory(directory)
   } catch (error) {
     try { await fs.promises.unlink(temporary) } catch { /* It may already be published. */ }
     throw error
   }
+}
+
+async function publishPrivateFile(directory: string, name: string, bytes: string | Buffer, replace: boolean, onPublished?: () => void): Promise<void> {
+  await placePrivateFile(directory, name, bytes, replace, onPublished)
+  await syncDirectory(directory)
+}
+
+// Never let rollback, a subsequent cut or a close race the remaining siblings
+// when one operation fails. Report the first failure in segment order.
+async function settleSegment(work: Promise<void>[]): Promise<void> {
+  const results = await Promise.allSettled(work)
+  for (const result of results) if (result.status === 'rejected') throw result.reason
 }
 
 async function unlinkPrivateFile(directory: string, name: string): Promise<void> {
@@ -454,7 +468,11 @@ export class RhObservationStore {
   /** Explicit flush is never part of Core business processing or containment. */
   async flush(): Promise<void> {
     if (this.timer) { clearTimeout(this.timer); this.timer = null }
-    if (this.writer) { await this.writer; if (!this.dirty && this.queue.length === 0) return }
+    while (this.writer) {
+      await this.writer
+      // A different waiter can already be writing the newly drained queue.
+      if (!this.writer && !this.dirty && this.queue.length === 0) return
+    }
     const writer = this.writePending().catch((error: unknown) => {
       this.notify('degraded', error instanceof ObservationStoreError ? error.code : 'write_failed')
     })
@@ -563,9 +581,18 @@ export class RhObservationStore {
       let rows: RhObservation[] = []
       let rowBytes = 0
       let contentAllocation = 0
+      const pages: { file: string; chunk: Buffer }[] = []
       const publishRows = async (): Promise<void> => {
         if (!rows.length) return
+        // The segment bounds the fan-out. Collect work before dispatch so
+        // encoding errors never strand a partially started group. Each name
+        // includes the unique revision, content identity and byte range.
+        await settleSegment(pages.map(({ file, chunk }) =>
+          placePrivateFile(this.directory, file, chunk, false, () => this.uncommittedFiles.add(file))))
+        // The segment's directory sync covers all prior page renames in this
+        // directory. The manifest cannot advance until that sync succeeds.
         segments.push(await this.publishSegment(rows, 0, contentAllocation))
+        pages.length = 0
         rows = []; rowBytes = 0; contentAllocation = 0
       }
       for (const entry of batch) {
@@ -585,9 +612,7 @@ export class RhObservationStore {
               total_bytes: content.start_byte + bytes.length, complete: content.complete,
               encoding: 'utf-8', sha256: sha256(chunk),
             }
-            const file = rhObservationContentFile(handle)
-            this.uncommittedFiles.add(file)
-            await publishPrivateFile(this.directory, file, chunk)
+            pages.push({ file: rhObservationContentFile(handle), chunk })
             handles.push(handle)
             contentAllocation += allocatedBytes(chunk.length)
             start = end
@@ -699,8 +724,7 @@ export class RhObservationStore {
     const first = rows[0].sequence
     const last = rows.at(-1)!.sequence
     const file = `segment.${first}.${last}.jsonl`
-    this.uncommittedFiles.add(file)
-    await publishPrivateFile(this.directory, file, bytes)
+    await publishPrivateFile(this.directory, file, bytes, false, () => this.uncommittedFiles.add(file))
     const length = Buffer.byteLength(bytes, 'utf8')
     return { file, first_sequence: first, last_sequence: last, bytes: length, sha256: sha256(bytes),
       created_at: new Date().toISOString(), retained_bytes: allocatedBytes(length) + contentAllocation, level }
@@ -784,9 +808,9 @@ export class RhObservationStore {
   }
 
   private async removeSegment(directory: string, segment: RhObservationStoreSegment): Promise<void> {
-    for (const row of await readSegment(directory, segment)) {
-      for (const handle of row.content) await unlinkPrivateFile(directory, rhObservationContentFile(handle))
-    }
+    const rows = await readSegment(directory, segment)
+    const names = rows.flatMap(row => row.content.map(rhObservationContentFile))
+    await settleSegment(names.map(name => unlinkPrivateFile(directory, name)))
     await unlinkPrivateFile(directory, segment.file)
   }
 

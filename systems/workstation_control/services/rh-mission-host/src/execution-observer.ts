@@ -60,6 +60,7 @@ export class MissionExecutionObserver {
   private readonly maxFieldStates = 4096
   private suppressUnknownAppends = false
   private lastHealth = ''
+  private lastHealthAt = 0
   private readonly logger = createLogger('rh_mission_host')
   private readonly blockedContext: GoalBlockedContext
 
@@ -89,11 +90,13 @@ export class MissionExecutionObserver {
           const result = options.onHealth?.(health) as unknown
           if (result && typeof (result as Promise<unknown>).then === 'function') void Promise.resolve(result).catch(() => undefined)
         } catch { /* telemetry cannot reject a native call */ }
-        // Admission happens per source item; journal work follows committed cuts
-        // and health transitions instead of logging every intermediate queue size.
+        // A stalled publication can keep the same cut for minutes. Refresh
+        // the loss count during sustained overflow without logging every drop.
         const line = JSON.stringify([health.state, health.committed_sequence, health.error_code])
-        if (line === this.lastHealth) return
+        const now = performance.now()
+        if (line === this.lastHealth && (health.error_code !== 'queue_full' || now - this.lastHealthAt < 30_000)) return
         this.lastHealth = line
+        this.lastHealthAt = now
         this.logger.info('rh_mission.observation_health', { mission_id: config.missionId, ...health })
       },
     })

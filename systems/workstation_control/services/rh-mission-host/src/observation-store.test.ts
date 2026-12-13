@@ -175,6 +175,154 @@ for (const failCleanup of [false, true]) {
   })
 }
 
+test('close waits for a queued cut taken by another flush waiter', async (t) => {
+  const directory = await runtime(t)
+  const writer = store(directory, 'waiters')
+  await writer.flush()
+  const rename = fs.promises.rename.bind(fs.promises)
+  let release!: () => void
+  let entering!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const delayed = new Promise<void>(resolve => { entering = resolve })
+  const published: [number, boolean][] = []
+  const mock = t.mock.method(fs.promises, 'rename', async (source: fs.PathLike, destination: fs.PathLike) => {
+    if (String(destination).endsWith('segment.1.1.jsonl')) { entering(); await gate }
+    if (String(destination).endsWith('manifest.json')) {
+      const manifest = JSON.parse(await fs.promises.readFile(source, 'utf8'))
+      published.push([manifest.watermark.sequence, manifest.clean_shutdown])
+    }
+    await rename(source, destination)
+  })
+  writer.admit(observation('waiters', 1))
+  const first = writer.flush()
+  await delayed
+  writer.admit(observation('waiters', 2), [content('last')])
+  const second = writer.flush()
+  const closing = writer.close()
+  release()
+  await Promise.all([first, second, closing])
+  mock.mock.restore()
+  assert.deepEqual(published, [[1, false], [2, false], [2, true]])
+  const { manifest, observations } = await readRhObservationRows(directory, 'waiters')
+  assert.ok(manifest.clean_shutdown)
+  assert.equal(observations.length, 2)
+  assert.equal((await readRhObservationContent(directory, observations[1].content[0])).text, 'last')
+})
+
+test('a failed page waits for the other writes before rollback and a subsequent cut', async (t) => {
+  const directory = await runtime(t)
+  const writer = store(directory, 'overlap')
+  t.after(() => writer.close())
+  await writer.flush()
+  const files = path.join(directory, 'observations/overlap')
+  const rename = fs.promises.rename.bind(fs.promises)
+  let release!: () => void
+  let entering!: () => void
+  let failing!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const delayed = new Promise<void>(resolve => { entering = resolve })
+  const failed = new Promise<void>(resolve => { failing = resolve })
+  const mock = t.mock.method(fs.promises, 'rename', async (source: fs.PathLike, destination: fs.PathLike) => {
+    const file = path.basename(String(destination))
+    if (file === `content.${contentId}.1.0-4.txt`) { entering(); await gate }
+    if (file === `content.${contentId}.2.4-8.txt`) {
+      failing()
+      throw Object.assign(new Error('write failed'), { code: 'ENOSPC' })
+    }
+    return rename(source, destination)
+  })
+  writer.admit(observation('overlap', 1), [content('late')])
+  writer.admit(observation('overlap', 2), [content('lost', 4)])
+  const reserved = writer.health().queued_bytes
+  const flushing = writer.flush()
+  let timer: NodeJS.Timeout | undefined
+  try {
+    await Promise.race([Promise.all([delayed, failed]), new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('page writes did not overlap')), 5000)
+    })])
+    assert.equal((await readRhObservationManifest(directory, 'overlap')).watermark.sequence, 0)
+    assert.equal(writer.health().queued_bytes, reserved)
+    assert.equal(writer.health().dropped_observations, 0)
+  } finally {
+    clearTimeout(timer)
+    release()
+    await flushing
+    mock.mock.restore()
+  }
+  assert.deepEqual(await fs.promises.readdir(files), ['manifest.json'])
+  assert.equal(writer.health().queued_bytes, 0)
+  assert.equal(writer.health().dropped_observations, 2)
+  assert.equal(writer.admit(observation('overlap', 3), [content('safe', 8)]), true)
+  await writer.flush()
+  const { manifest, observations } = await readRhObservationRows(directory, 'overlap')
+  assert.deepEqual(manifest.coverage, [{ kind: 'known_loss', reason: 'write_failed', from_sequence: 1, to_sequence: 2 }])
+  assert.deepEqual(observations.map(row => row.sequence), [3])
+  assert.equal((await readRhObservationContent(directory, observations[0].content[0])).text, 'safe')
+})
+
+test('rollback preserves a colliding immutable file it did not publish', async (t) => {
+  const directory = await runtime(t)
+  const writer = store(directory, 'collision')
+  t.after(() => writer.close())
+  await writer.flush()
+  const files = path.join(directory, 'observations/collision')
+  const existing = `content.${contentId}.2.4-8.txt`
+  await fs.promises.writeFile(path.join(files, existing), 'original', { mode: 0o600 })
+  writer.admit(observation('collision', 1), [content('page')])
+  writer.admit(observation('collision', 2), [content('next', 4)])
+  await writer.flush()
+  assert.equal(writer.health().error_code, 'unsafe_path')
+  assert.deepEqual((await fs.promises.readdir(files)).sort(), [existing, 'manifest.json'])
+  assert.equal(await fs.promises.readFile(path.join(files, existing), 'utf8'), 'original')
+  assert.equal((await readRhObservationManifest(directory, 'collision')).watermark.sequence, 0)
+})
+
+for (const failBarrier of [false, true]) {
+  test(`the Linux directory sync shared by all pages and their segment ${failBarrier ? 'fails before publication' : 'precedes publication'}`,
+    { skip: process.platform !== 'linux' }, async (t) => {
+      const directory = await runtime(t)
+      const writer = store(directory, 'barrier')
+      t.after(() => writer.close())
+      await writer.flush()
+      const files = path.join(directory, 'observations/barrier')
+      const open = fs.promises.open.bind(fs.promises)
+      const rename = fs.promises.rename.bind(fs.promises)
+      const order: string[] = []
+      const handles = t.mock.method(fs.promises, 'open', async (...args: Parameters<typeof fs.promises.open>) => {
+        const handle = await open(...args)
+        const name = String(args[0])
+        const sync = handle.sync.bind(handle)
+        t.mock.method(handle, 'sync', async () => {
+          if (name === files && failBarrier) { order.push('barrier failed'); throw new Error('fixture sync failure') }
+          await sync()
+          order.push(name === files ? 'directory' : 'synced ' + path.basename(name).split('.')[1])
+        })
+        return handle
+      })
+      const renames = t.mock.method(fs.promises, 'rename', async (source: fs.PathLike, destination: fs.PathLike) => {
+        await rename(source, destination)
+        order.push('renamed ' + path.basename(String(destination)).split('.')[0])
+      })
+      writer.admit(observation('barrier', 1), [content('first')])
+      writer.admit(observation('barrier', 2), [content('second', 5)])
+      await writer.flush()
+      handles.mock.restore()
+      renames.mock.restore()
+      assert.deepEqual(order.slice(0, 4).sort(), ['renamed content', 'renamed content', 'synced content', 'synced content'])
+      assert.deepEqual(order.slice(4), ['synced segment', 'renamed segment',
+        ...failBarrier ? ['barrier failed'] : ['directory', 'synced manifest', 'renamed manifest', 'directory']])
+      const { manifest, observations } = await readRhObservationRows(directory, 'barrier')
+      assert.equal(manifest.watermark.sequence, failBarrier ? 0 : 2)
+      assert.equal(observations.length, failBarrier ? 0 : 2)
+      if (failBarrier) {
+        assert.equal(writer.health().dropped_observations, 2)
+        assert.deepEqual(await fs.promises.readdir(files), ['manifest.json'])
+      } else {
+        assert.equal((await readRhObservationContent(directory, observations[1].content[0])).text, 'second')
+      }
+    })
+}
+
 test('failed publication preserves old cut and reports exact loss, without admitting orphan content', async (t) => {
   const directory = await runtime(t)
   const writer = store(directory, 'failure')
