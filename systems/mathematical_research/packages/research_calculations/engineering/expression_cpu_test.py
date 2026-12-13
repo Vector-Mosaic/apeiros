@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from hashlib import sha256, shake_256
 import json
+from math import prod
 from pathlib import Path
 import shlex
 import struct
@@ -63,6 +64,60 @@ def trials(Program, examples):
         a = p.choose(x < y, z+shared, shared+u+v)
         b = p.choose(x == p.step, p.lane, p.s[3]-v) - shared
         yield f"mod-{m}", p.finish(a, b).job(rows, reuse=False), None
+
+    # Distinct signed factors, five leaves, unbalanced trees, and both a
+    # branch and a second product using the same intermediate. Compare the
+    # expanded polynomial and ordinary integer products independently.
+    for m in (0, 9, 31, 2**31-3, 2**31-2):
+        modulus = m or 2**32
+        values = [first[i:i+73] for i in range(10)]
+        p = Program(lanes=73, rounds=11, modulus=m, columns=values)
+        x, y = p.x, p.y
+        factors = [(x+u)*(y-v) - (p.s[2]+u)*x + y*(v+p.s[3]) + p.lane
+                   for u, v in zip(p.columns[:5],p.columns[5:],strict=True)]
+        shared = factors[0]*(factors[1]*factors[2])
+        alternate = ((x*x)*p.s[2])*(y-p.step)
+        formula = p.finish((shared*factors[3])*factors[4],
+                           p.choose(shared < factors[4], shared, alternate))
+        parameters = [*rows, (modulus-1, modulus-1, MAX, MAX)]
+        direct = bytearray()
+        persistent = bytearray()
+        for a, b, c, d in parameters:
+            for lane in range(73):
+                pairs = [(values[i][lane],values[i+5][lane]) for i in range(5)]
+                def expanded(x, y):
+                    return [(x*y-(v+c+u)*x+(u+v+d)*y-u*v+lane) % modulus for u, v in pairs]
+                x, y = a, b
+                for step in range(11):
+                    terms = expanded(x,y)
+                    shared = prod(terms[:3]) % modulus
+                    next_y = shared if shared < terms[4] else x*x*c*(y-step)
+                    x, y = prod(terms) % modulus, next_y % modulus
+                direct.extend(struct.pack("<I", x))
+                if m == 2**31-3:
+                    x, y = a, b
+                    for _ in range(11):
+                        terms = expanded(x,y)
+                        x, y = (lane+c)*prod(terms) % modulus, terms[3]
+                    persistent.extend(struct.pack("<I", x))
+        yield f"products-{m}", formula.job(parameters), bytes(direct)
+        if persistent:
+            # One factor feeds both the product and the next y. Also
+            # multiply by a lane-dependent invariant in each round.
+            q, r, s, t, u = factors
+            formula = p.finish((q*u)*(r*s)*t*(p.lane+p.s[2]), t)
+            yield "scaled-state", formula.job(parameters), bytes(persistent)
+
+    # A fixed second output with x' = x^2 y. After the first round
+    # x is squared and multiplied by the same coefficient at every step.
+    p = Program(lanes=n, rounds=8, modulus=9, columns=(first,))
+    job = p.finish(p.x*(p.y*p.x), p.columns[0]+p.s[2]).job(rows)
+    direct = bytearray()
+    for a, b, c, _ in rows:
+        for u in first:
+            x = pow(a*a*b, 128, 9)*pow(u+c, 127, 9) % 9
+            direct.extend(struct.pack("<I", x))
+    yield "scaled-input", job, bytes(direct)
 
     p = Program(lanes=67, rounds=3, modulus=1_000_000_007,
                 columns=[first[i:i+67] for i in range(32)])
@@ -133,8 +188,14 @@ def exercise(entry, cwd, selected):
             check(expected == direct, f"{name} disagrees with direct formula")
         alternate = expression.Job.decode(changed).reference()
 
+        if name.startswith("products-"):
+            check(b"R::factor(" in source.read_bytes() and b"R::finish<" in source.read_bytes(),
+                  "missing factor or conversion coverage")
+        if name.startswith("scaled-"):
+            check(b"R::encode(" in source.read_bytes() and b"R::decode(" in source.read_bytes(),
+                  "missing state conversion coverage")
         variants = {name: []}
-        if name in ("words", "mod-2147483646"):
+        if name in ("words", "mod-2147483646", "products-2147483645", "scaled-state"):
             variants[name+"-portable"] = ["--portable"]
             variants[name+"-foundation"] = ["--flag=-mno-avx512ifma", "--flag=-mno-avx512vpopcntdq"]
         for variant, flags in variants.items():

@@ -99,6 +99,11 @@ an address. All batches in one request share one graph and fixed table.
 Mode `reuse=False` repeats the fixed transfer to measure reuse on the
 same arithmetic. Separate jobs share no device state.
 
+When any witness satisfying a separately defined arithmetic relation
+settles the question, the [positive witness guide](witness.md) shows how
+to check a candidate without first calculating the exact answer. The
+handoff below uses an independently known result.
+
 ## Prepare an operator handoff
 
 Only proceed with a device comparison on staging when the verified

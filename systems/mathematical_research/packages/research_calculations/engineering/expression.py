@@ -375,8 +375,8 @@ def _matches(actual, wanted):
     return actual == wanted
 
 
-def _confirmation(tile, record, receipt, digest):
-    """Require the operator's terminal result and the durable guest comparison.
+def _receipt_fields(tile, record, receipt, digest):
+    """Bind the release, numerical job and complete durable result.
 
     The returned subset can be retained without machine details. The caller
     must obtain the authentic receipt and original binding independently.
@@ -386,26 +386,32 @@ def _confirmation(tile, record, receipt, digest):
     job, release, request = record["job"], record["release"], tile.input_sha256
     f = tile.formula
     wanted = dict(
-        schema="rh.math.transfer.v1", job=job, verified=True,
+        job=job,
         pin=dict(plan=dict(job=job, release=release), operation=6, input_sha256=request,
                  input_bytes=_extent(f.lanes, len(f.nodes), len(f.columns), tile.batches, tile.reuse),
-                 expected_bytes=tile.output_bytes, expected_sha256=record["expected_sha256"]),
+                 expected_bytes=tile.output_bytes),
         host=dict(schema="rh.math.stage.v1", job=job, release=dict(id=release), phase=phase,
                   request_sha256=request, result_sha256=digest, release_evidence=dict(released=True)),
-        guest=dict(verified=True, durable=True, compared_bytes=tile.output_bytes,
+        guest=dict(durable=True, compared_bytes=tile.output_bytes,
                    logical_slices=tile.batches, first_mismatch=None, first_mismatch_slice=None,
                    result_sha256=digest),
     )
-    _check(_matches(receipt, wanted), "unverified, incomplete or different operator delivery")
     return wanted
 
 
-class Coverage:
-    """Check complete parameter ranges against original staging handoffs.
+def _confirmation(tile, record, receipt, digest):
+    wanted = _receipt_fields(tile, record, receipt, digest)
+    wanted.update(schema="rh.math.transfer.v1", verified=True)
+    wanted["pin"].update(expected_sha256=record["expected_sha256"])
+    wanted["guest"].update(verified=True)
+    _check(_matches(receipt, wanted) and "satisfied" not in receipt
+           and "witness_sha256" not in receipt["pin"] and "satisfied" not in receipt["guest"],
+           "unverified, incomplete or different operator delivery")
+    return wanted
 
-    Rebuild in memory from the original binding, reference, receipt and
-    result for each completed range. No checkpoint status bit is trusted.
-    """
+
+class _Ranges:
+    """Account for complete, non-overlapping parameter intervals and their unique jobs."""
 
     def __init__(self, job: Job, *, calculation_package: dict, release: str):
         _check(set(calculation_package) == {"packageId", "identity"}
@@ -417,6 +423,40 @@ class Coverage:
         self._job = job
         self._ranges = []
         self._used = set()
+
+    def _position(self, lo, hi, job_id):
+        i = bisect_left(self._ranges, (lo,))
+        _check(job_id not in self._used and (i == 0 or self._ranges[i-1][1] <= lo)
+               and (i == len(self._ranges) or hi <= self._ranges[i][0]), "duplicate job or overlapping range")
+        return i
+
+    def _record(self, i, lo, hi, job_id):
+        self._ranges.insert(i, (lo, hi, job_id))
+        self._used.add(job_id)
+
+    def missing(self):
+        """List still unverified half-open intervals. Reconcile uncertain jobs separately."""
+        gaps, start = [], 0
+        for lo, hi, _ in self._ranges:
+            if lo != start:
+                gaps.append((start, lo))
+            start = hi
+        if start < self._job.batches:
+            gaps.append((start, self._job.batches))
+        return gaps
+
+    def finish(self):
+        """Return ranges and original job IDs in result order only on full coverage."""
+        _check(not self.missing(), "incomplete batch coverage")
+        return tuple(self._ranges)
+
+
+class Coverage(_Ranges):
+    """Check complete parameter ranges against original staging handoffs.
+
+    Rebuild in memory from the original binding, reference, receipt and
+    result for each completed range. No checkpoint status bit is trusted.
+    """
 
     def _binding(self, tile, lo, hi, job_id, reference):
         _check(re.fullmatch(r"[0-9a-f]{32}", job_id), "expected the original operator job ID")
@@ -436,27 +476,8 @@ class Coverage:
         lo, hi, job_id = record["lo"], record["hi"], record["job"]
         tile = self._job.part(lo, hi)
         _check(record == self._binding(tile, lo, hi, job_id, reference), "original range binding differs")
-        i = bisect_left(self._ranges, (lo,))
-        _check(job_id not in self._used and (i == 0 or self._ranges[i-1][1] <= lo)
-               and (i == len(self._ranges) or hi <= self._ranges[i][0]), "duplicate job or overlapping range")
+        i = self._position(lo, hi, job_id)
         digest = tile.verify(output, reference=reference)
         confirmed = _confirmation(tile, record, receipt, digest)
-        self._ranges.insert(i, (lo, hi, job_id))
-        self._used.add(job_id)
+        self._record(i, lo, hi, job_id)
         return confirmed
-
-    def missing(self):
-        """List still unverified half-open intervals. Reconcile uncertain jobs separately."""
-        gaps, start = [], 0
-        for lo, hi, _ in self._ranges:
-            if lo != start:
-                gaps.append((start, lo))
-            start = hi
-        if start < self._job.batches:
-            gaps.append((start, self._job.batches))
-        return gaps
-
-    def finish(self):
-        """Return ranges and original job IDs in result order only on full coverage."""
-        _check(not self.missing(), "incomplete batch coverage")
-        return tuple(self._ranges)

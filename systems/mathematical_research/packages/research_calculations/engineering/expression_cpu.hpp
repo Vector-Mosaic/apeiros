@@ -204,6 +204,88 @@ template<U32 P> struct Arithmetic {
 };
 #endif
 
+// In a multiplication tree, defer conversion back to the ordinary
+// representation until an output, a shared value or a different operation.
+// Other targets evaluate exactly the same factors in ordinary residues.
+template<U32 P, bool persistent> struct Products : Arithmetic<P> {
+    using R = Arithmetic<P>;
+    using V = typename R::V;
+#ifdef __AVX512IFMA__
+    static constexpr bool scaled = P > 1 && (P&1) && !R::mersenne;
+    static constexpr const char *backend = !scaled ? R::backend :
+        persistent ? "avx512_montgomery_state" : "avx512_montgomery";
+    static constexpr U64 radix = U64(1)<<52;
+
+    static constexpr U64 inverse() {
+        U64 v = 1;
+        for (int i = 0; i < 6; ++i) v *= 2-P*v;
+        return v%radix;
+    }
+
+    // Subtract mP with m = ab/P mod 2^52. Low digits cancel exactly.
+    // A state below 3P plus an offset below P fits in 4P. With
+    // a,b < 4P and P <= 2^31-1, ab/2^52 < P. The result lies
+    // in (0,2P) for offset P or (0,3P) with the extra correction.
+    static V divide(V a,V b,V offset) {
+        static_assert(P*inverse()%radix == 1);
+        const V zero = _mm512_setzero_si512();
+        const V lo = _mm512_madd52lo_epu64(zero,a,b);
+        const V hi = _mm512_madd52hi_epu64(offset,a,b);
+        const V m = _mm512_madd52lo_epu64(zero,lo,_mm512_set1_epi64(inverse()));
+        return _mm512_sub_epi64(hi,_mm512_madd52hi_epu64(zero,m,R::splat(P)));
+    }
+#endif
+
+    static V product(V a,V b) {
+#ifdef __AVX512IFMA__
+        if constexpr (scaled) return divide(a,b,R::splat(P));
+#endif
+        return R::mul(a,b);
+    }
+    static V encode(V value) {
+#ifdef __AVX512IFMA__
+        if constexpr (scaled) return R::mul(value,R::splat(radix%P));
+#endif
+        return value;
+    }
+    static V decode(V value) {
+#ifdef __AVX512IFMA__
+        if constexpr (scaled) return R::once(product(value,R::splat(1)));
+#endif
+        return value;
+    }
+    static V bias(V k) {
+#ifdef __AVX512IFMA__
+        // Offset by P plus kR when state is encoded, k/R otherwise.
+        if constexpr (scaled && persistent) return _mm512_add_epi64(R::splat(P),encode(k));
+        if constexpr (scaled) return _mm512_add_epi64(R::splat(P),product(k,R::splat(1)));
+#endif
+        return k;
+    }
+    static V factor(V x,V y,V a,V b,V offset) {
+#ifdef __AVX512IFMA__
+        if constexpr (scaled)
+            return divide(_mm512_add_epi64(x,b),_mm512_add_epi64(y,a),offset);
+#endif
+        return R::add(R::mul(R::add(x,b),R::add(y,a)),offset);
+    }
+    template<unsigned K> static V finish(V value) {
+#ifdef __AVX512IFMA__
+        if constexpr (scaled) {
+            // The subtree contributed K divisions. Undo these and the
+            // division from this last product with (2^52)^(K+1) mod P.
+            constexpr U32 scale = [] {
+                U64 r = 1;
+                for (unsigned i = 0; i <= K; ++i) r = r*(radix%P)%P;
+                return U32(r);
+            }();
+            return R::once(product(value,R::splat(scale)));
+        }
+#endif
+        return value;
+    }
+};
+
 inline int fail(const char *code) {
     std::fprintf(stderr,"{\"ok\":false,\"error\":\"%s\"}\n",code);
     return 1;

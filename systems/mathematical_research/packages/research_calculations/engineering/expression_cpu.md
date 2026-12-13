@@ -186,6 +186,43 @@ Without IFMA, use s = j and 32 reciprocal bits. Then h is below 2³²
 and at most two subtractions suffice. Neither method assumes primality.
 The portable build uses unsigned C++ arithmetic and integer remainder.
 
+### Products of many factors
+
+For a bilinear expression with coefficients fixed through the rounds,
+the emitter can move work outside the loop. It uses
+
+```text
+xy + Ax + By + C = (x + B)(y + A) + (C − AB)
+```
+
+This saves repeated products even when the coefficients depend on the
+lane or parameter row. The emitter uses the identity when it can remove
+state-dependent multiplications without absorbing a shared calculation.
+It places intermediate results near their first use. Distinct consumers
+still see the same numerical value.
+
+For odd moduli on IFMA targets, multiplication chains can use Montgomery
+arithmetic with radix R = 2⁵². To divide ab by R modulo p, choose
+m = ab p⁻¹ modulo R. The low digits of ab and mp agree, so subtracting
+their high digits gives (ab−mp)/R exactly. Add p to keep the result
+positive. This works for odd composites as well. Mersenne moduli keep
+their direct fold.
+
+* With `avx512_montgomery`, a chain of k products has accumulated a
+  factor R⁻ᵏ. Multiply by R raised to k+1 in one final Montgomery
+  operation to restore the ordinary residue. This happens before a
+  comparison, a shared use or a state update.
+* With `avx512_montgomery_state`, every changing expression is itself a
+  product or a bilinear factor, with no dependence on the round index.
+  Keep the state and coefficients scaled by R across rounds. Multiplying
+  two scaled values and dividing once by R preserves this convention.
+  Remove the scale once when returning the last x.
+
+The factor correction is included at the scale of the result. Internally
+the state is below 3p and adding a canonical coefficient keeps an operand
+below 4p. Thus ab/R is below p even at the largest permitted modulus.
+Only the representatives differ. The returned words are canonical.
+
 ### Size and recovery
 
 For a lanes, b nodes, c columns and n rows, the request occupies
