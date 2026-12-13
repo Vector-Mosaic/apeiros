@@ -396,6 +396,9 @@ def _receipt_fields(tile, record, receipt, digest):
                    logical_slices=tile.batches, first_mismatch=None, first_mismatch_slice=None,
                    result_sha256=digest),
     )
+    plan = receipt.get("pin", {}).get("plan", {})
+    if "input_sha256" in plan:
+        wanted["pin"]["plan"]["input_sha256"] = request
     return wanted
 
 
@@ -404,7 +407,12 @@ def _confirmation(tile, record, receipt, digest):
     wanted.update(schema="rh.math.transfer.v1", verified=True)
     wanted["pin"].update(expected_sha256=record["expected_sha256"])
     wanted["guest"].update(verified=True)
-    _check(_matches(receipt, wanted) and "satisfied" not in receipt
+    plan = receipt.get("pin", {}).get("plan", {})
+    if "input_sha256" in plan:
+        wanted["pin"]["plan"]["expected_sha256"] = record["expected_sha256"]
+    _check(("input_sha256" in plan) == ("expected_sha256" in plan)
+           and "witness" not in plan and "predicate" not in plan and "checker" not in plan
+           and _matches(receipt, wanted) and "satisfied" not in receipt
            and "witness_sha256" not in receipt["pin"] and "satisfied" not in receipt["guest"],
            "unverified, incomplete or different operator delivery")
     return wanted

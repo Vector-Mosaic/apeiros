@@ -121,6 +121,9 @@ checked calculation of all outputs with independent arithmetic. Retain its
 source, dependencies, qualification, input association and output order.
 A digest can identify a reference. It cannot establish independence.
 
+For a file-based handoff, [prepare and recover parameter ranges](parts.md).
+The library calls below support custom private programs.
+
 Split **parameter rows** at half-open boundaries. Splitting lanes changes
 the lane indices. Retain the original full request, authoring source,
 mapping from positions to inputs, package pin, release and direct checks.

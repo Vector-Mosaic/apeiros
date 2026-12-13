@@ -638,6 +638,10 @@ function participantCheckpointUnavailable(): JsonObject {
       meaning: 'Scientific contributions, responsibility transitions and operational stopping have separate owners. Use the current organization contract for responsibility changes; checkpoint is not a participant pause, completion or handoff operation.' } }
 }
 
+// Only the held, already-bound resume callback can issue this refusal. A
+// failure to retain the native hold wraps it and remains a real failure.
+class RestrictedParticipantResume extends Error {}
+
 /**
  * The single physical Host owns independently lived participants. Core alone owns
  * current responsibility and admission. No Mission-wide epoch or terminal
@@ -1649,7 +1653,12 @@ export class ParticipantMissionHost {
       // A newly bound native root has no rollout until its genuine opening is
       // flushed. Complete that held write so the same thread survives shutdown.
       if ('activation' in identity && identity.activation === 'initial') return { ...activation, deferInitialActivation: true }
-      throw new Error('Participant materialized under a later execution restriction')
+      const message = 'Participant materialized under a later execution restriction'
+      if ('activation' in identity && identity.activation === 'resume' && identity.executionId === executionId
+          && execution.nativeThreadId === threadId && execution.nativeCustodyId === identity.custodyId) {
+        throw new RestrictedParticipantResume(message)
+      }
+      throw new Error(message)
     }
     return activation
   }
@@ -4476,7 +4485,20 @@ export class ParticipantMissionHost {
       if (execution.phase === 'completed') return
       await this.startExecution(execution, true)
     } else if ((execution.phase === 'suspended' || execution.phase === 'suspending') && !this.helperRetirementsPending.has(execution.executionId)) {
-      await this.resumeExistingExecution(execution, boundary)
+      try {
+        await this.resumeExistingExecution(execution, boundary)
+      } catch (error) {
+        // A pause can win while the resume is binding. Keep the refusal on
+        // the original start promise so pause() still reconciles the late
+        // materialization. The scheduler must neither activate nor certify a
+        // park here. A different Session or an uncertain hold stays fatal.
+        if (!(error instanceof RestrictedParticipantResume)) throw error
+        const current = this.lookupExecution(execution.executionId)
+        if (!current || this.boundaries.get(execution.executionId) !== boundary
+            || current.nativeThreadId !== execution.nativeThreadId || current.nativeCustodyId !== execution.nativeCustodyId
+            || !(current.phase === 'suspended' || this.stopping || this.requireControl().blocked()
+              || ['suspend', 'stop'].includes(this.disposition(current)))) throw error
+      }
     } else if (this.nativeChanged.has(execution.executionId) || this.helperRetirementsPending.has(execution.executionId) || checkActivation) {
       const nativeChanged = this.nativeChanged.delete(execution.executionId)
       const before = await boundary.readManagedParticipantState(text(execution.nativeThreadId, 'native state identity'))

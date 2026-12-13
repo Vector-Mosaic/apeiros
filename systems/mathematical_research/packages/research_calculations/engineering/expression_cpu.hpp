@@ -9,7 +9,9 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#ifdef _OPENMP
 #include <omp.h>
+#endif
 #ifdef __AVX512F__
 #include <immintrin.h>
 #endif
@@ -308,13 +310,17 @@ int run(int argc, const U32 (&signature)[N], size_t packs, Tile tile) try {
     auto answer = std::unique_ptr<U32[]>(new U32[outputs]);
     const size_t stride = Ring::width*packs, blocks = (lanes+stride-1)/stride;
     const size_t tasks = blocks*batches;
-    const int team = int(std::min(tasks,size_t(omp_get_max_threads())));
     int threads = 1;
+#ifdef _OPENMP
+    const int team = int(std::min(tasks,size_t(omp_get_max_threads())));
     #pragma omp parallel if(team>1) num_threads(team)
+#endif
     {
+#ifdef _OPENMP
         #pragma omp single nowait
         threads = omp_get_num_threads();
         #pragma omp for schedule(static)
+#endif
         for (size_t i = 0; i < tasks; ++i) {
             const size_t row = i/blocks;
             tile(data.get(),data.get()+lanes*columns+4*row,(i%blocks)*stride,answer.get()+lanes*row);

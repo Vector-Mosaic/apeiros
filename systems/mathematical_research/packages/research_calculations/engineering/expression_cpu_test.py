@@ -195,6 +195,10 @@ def exercise(entry, cwd, selected):
             check(b"R::encode(" in source.read_bytes() and b"R::decode(" in source.read_bytes(),
                   "missing state conversion coverage")
         variants = {name: []}
+        if name == "words":
+            # Three rows of 259 lanes exercise a partial final vector on
+            # every row. Reuse the same source, data and oracle for both builds.
+            variants["words-direct"] = ["--flag=-fno-openmp"]
         if name in ("words", "mod-2147483646", "products-2147483645", "scaled-state"):
             variants[name+"-portable"] = ["--portable"]
             variants[name+"-foundation"] = ["--flag=-mno-avx512ifma", "--flag=-mno-avx512vpopcntdq"]
@@ -202,7 +206,11 @@ def exercise(entry, cwd, selected):
             built = invoke(native, "build", source, "--out", variant, *flags)
             program = Path(built["program"])
             result, info = execute(program,raw)
-            check(result == expected and execute(program,changed)[0] == alternate, (variant,info))
+            second, changed_info = execute(program,changed)
+            check(result == expected and second == alternate, (variant,info))
+            if variant == "words-direct":
+                check(info["threads"] == changed_info["threads"] == 1 and info["tasks"] > 1 and
+                      info["backend"] == summary[name]["backend"], (info, changed_info))
             if "--portable" in flags:
                 check(info["backend"] == "portable", info)
             m = job.formula.modulus
@@ -215,7 +223,7 @@ def exercise(entry, cwd, selected):
                    len(job.formula.columns)), info)
             summary[variant] = dict(backend=info["backend"], threads=info["threads"],
                                     outputs=job.output_bytes//4)
-            if variant == name == "words":
+            if variant in ("words", "words-direct"):
                 # All are legal jobs. They have a different binding.
                 i, value = next((i,u) for i,(tag,u,_,_) in enumerate(job.formula.nodes) if tag == 0)
                 for other in (replacement(raw,36,0), replacement(raw,44,10),
@@ -225,6 +233,7 @@ def exercise(entry, cwd, selected):
                     execute(program, other, "graph_or_shape")
                 for other in (raw[:-1], raw+b"x"):
                     execute(program, other, "input_length")
+            if variant == "words":
                 for invalid in (raw[:55], replacement(raw,56,14), replacement(raw,16,256),
                                 replacement(raw,44,0), raw[:-4], raw+b"x"):
                     try:

@@ -4,8 +4,9 @@ Use this method when a large collection of independent inputs follows the
 same arithmetic for a fixed number of rounds. Describe the calculation in
 [expression.py](expression.py). Try a small case with a separate mathematical
 check. If repeated interpretation costs too much, [emit C++](expression_cpu.py)
-and build it with the [native toolkit](native.md). The compiled program
-parallelizes batches and lanes and preserves the exact modular results.
+and build it with the [native toolkit](native.md). By default the compiled
+program distributes batches and lanes across an OpenMP team. You can also
+run the same arithmetic directly on one thread.
 
 ## Try a polynomial recurrence
 
@@ -139,32 +140,50 @@ record as failure.
 
 ## Measure complete work
 
-For a small pilot, compare portable and native builds against the Python
+For a small pilot, compare the available builds against the Python
 interpreter. The reference command reads one request on stdin and writes
 raw words on stdout. It evaluates every node for every lane and round.
-Both implementations use the same encoded formula and its definitions.
+All implementations use the same encoded formula and its definitions.
 Agreement can expose a compilation error while missing an incorrect model.
 Check the original question separately, as with the expansion above.
 
 ```sh
+/usr/bin/python3 -IB "$eng/native.py" build recurrence.cpp --out direct --flag=-fno-openmp
 /usr/bin/python3 -IB "$eng/native.py" build recurrence.cpp --out portable --portable
 /usr/bin/python3 -IB "$eng/native.py" compare --out pilot --input recurrence.in \
   --dependency "$eng/expression.py" --reference "\"$eng/expression_cpu.py\" reference" \
-  portable/program current/program
+  current/program direct/program portable/program
+```
+
+The `direct` build keeps the native CPU target, vector width and packs
+per task. It omits the OpenMP runtime and executes every task on the
+calling thread. For short calculations, starting and coordinating a team
+can outweigh the time saved by sharing the work. Longer recurrences or
+larger tables can benefit from more threads. Measure both builds from
+the same emitted source under the expected load. Here the default build
+is the baseline for 16 paired rounds.
+
+```sh
+/usr/bin/python3 -IB "$eng/native.py" compare --out timings --input recurrence.in \
+  --rounds 16 --shape '259 lanes x 3 rows, 12 rounds modulo 101' \
+  --dependency "$eng/expression.py" --reference "\"$eng/expression_cpu.py\" reference" \
+  current/program direct/program
 ```
 
 Read the [native comparison guide](native.md#measure-checked-work) for
-balanced timing and the conditions for reusing measurements. Keep input
+balanced timing and the conditions for reusing measurements. Compare
+`throughCheckNs` for launch through output checking. Keep input
 preparation, emission, compilation and independent checking costs in
 the decision. A small case can be dominated by startup. Test the actual
 shape and expected number of repetitions before selecting a method.
 Inspect the generated source and the linked instructions when choosing
 between alternatives. Rebuild on a changed CPU target or package.
 
-The successful program's stderr record reports `backend`, actual OpenMP
-`threads`, lanes per vector `width`, independent `packs` per task, task
-count, shape and byte counts. `read_ns` includes the input checks.
-`compute_ns` includes allocation of the answer and OpenMP startup.
+The successful program's stderr record reports `backend`, actual thread
+count `threads` (one for the direct build), lanes per vector `width`,
+independent `packs` per task, task count, shape and byte counts.
+`read_ns` includes the input checks.
+`compute_ns` includes allocation of the answer and any OpenMP startup.
 `write_ns` runs through flushing stdout. Process startup, durable storage
 and independent comparison need separate accounting.
 

@@ -2146,7 +2146,7 @@ export function participantCalculationCustodyUsage(): JsonObject {
         command: { call: { action: 'usage', plan: { trialCommand: { program: 'exact inline text', metadata: 'object with metadata_fields' } } },
           metadata_fields: INLINE_FIELDS,
           fields: 'Supply exactly those keys. Limit program plus metadata to 64 KiB. Use the sha256: identity of the exact UTF-8 program, a fresh runToken of at least 16 non-space characters, ordered input materials and distinct absolute progress.reference and stateReceiptPath. For a fresh trial use null for both resume fields.',
-          result: 'Use the decoded source_command unchanged for the authorized private trial and for the original source comparison in the director control and polls. Inspect the program yourself before running it.' },
+          result: 'Use the decoded source_command unchanged for the authorized private trial and for the original source comparison in the director control and polls. Inspect the program yourself before running it. A Mission stop can also pause the director. On SIGTERM settle children and exit the wrapper without waiting for another signal. A saved checkpoint alone cannot demonstrate a director interrupt.' },
         resume: { call: { action: 'usage', plan: { trialResume: { executionId: 'original execution ID', receipt: 'full saved receipt object up to 1 MiB' } } },
           result: 'After a settled saved trial, use the returned resumeFrom in trialCommand with fresh token and paths. Keep the original source, parameters and pin. Use actual delivery when needed. Match a successful resumed terminal poll. For already registered work use continuation instead.' },
       },

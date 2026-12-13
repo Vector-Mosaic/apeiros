@@ -225,6 +225,15 @@ to settle, interrupts and polls with the same `source_command`, then verifies
 the saved receipt, exit 75 and settled descendants before resuming the
 assignment. A raw terminal interrupt supplies no managed control receipt.
 
+A trial runs before registration. A Mission pause can stop the director
+and send SIGTERM to the trial while the director is unable to interrupt
+it. Handle that stop in the entire program, including the supervising
+wrapper. Settle children, finish any safe checkpoint and exit promptly,
+without waiting for another signal or a message. Use 75 only for a valid
+saved receipt. Keep this saved work separate from proof of the directed
+interruption. If that proof is missing, arrange the controlled trial again
+when the director can act.
+
 Format the second request with the **owning execution ID** and actual saved
 receipt object of up to 1 MiB. Pass the entire decoded object to the tool.
 Do not hash raw JSON or substitute a filename. Formatting a supplied object

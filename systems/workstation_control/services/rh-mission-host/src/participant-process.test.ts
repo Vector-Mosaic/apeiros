@@ -1327,6 +1327,8 @@ async function retainedCalculation(context: test.TestContext, installed: boolean
   // inspection and cannot be interpreted as a managed launch directive.
   const route = object(object(usage.body.custody).inline_source_route)
   const preview = object(object(route.trial).command)
+  assert.match(String(preview.result), /SIGTERM.*without waiting for another signal/)
+  assert.match(String(preview.result), /checkpoint alone cannot demonstrate a director interrupt/)
   const metadata = { calculationId: plan.calculationId, runToken: plan.runToken, sourceIdentity: source.identity,
     inputs: plan.inputs, parameters: plan.parameters, progress: plan.progress, stateReceiptPath: plan.stateReceiptPath,
     resumeFrom: null, resumeMaterials: null }

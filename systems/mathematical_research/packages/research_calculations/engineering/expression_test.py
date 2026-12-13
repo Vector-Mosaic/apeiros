@@ -276,7 +276,10 @@ class DeliveryTest(unittest.TestCase):
                                 ("guest.compared_bytes", len(a)-4), ("host.phase", "deferred"),
                                 ("host.release.id", "0"*64), ("host.release_evidence.released", False),
                                 ("host.result_sha256", "0"*64), ("pin.expected_sha256", "f"*64),
-                                ("pin.operation", 4), ("pin.input_bytes", 0)):
+                                ("pin.operation", 4), ("pin.input_bytes", 0),
+                                ("pin.plan.expected_sha256", r["expected_sha256"]),
+                                ("pin.plan.input_sha256", r["input_sha256"]),
+                                ("pin.plan.predicate", "f"*64)):
             bad = deepcopy(t)
             *keys, field = selector.split(".")
             section = bad
@@ -286,6 +289,16 @@ class DeliveryTest(unittest.TestCase):
             with self.subTest(field=selector), self.assertRaises(ValueError):
                 self.coverage.accept(r, bad, a, reference=p)
         self.assertEqual(self.coverage.missing(), [(0, 3)])
+        plan = t["pin"]["plan"]
+        plan.update(input_sha256=r["input_sha256"], expected_sha256=r["expected_sha256"])
+        for key in ("input_sha256", "expected_sha256"):
+            changed = deepcopy(t)
+            changed["pin"]["plan"][key] = "f"*64
+            with self.assertRaises(ValueError):
+                self.coverage.accept(r, changed, a, reference=p)
+        kept = self.coverage.accept(r, t, a, reference=p)["pin"]["plan"]
+        self.assertEqual(kept, {key: plan[key] for key in
+                               ("job", "release", "input_sha256", "expected_sha256")})
 
 
 if __name__ == "__main__":
