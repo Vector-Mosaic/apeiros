@@ -149,7 +149,8 @@ def shapes(spec, work, run, manifest=None):
             program = "centers/parallel_stream.py" if parallel else "centers/stream.py"
             return (program, ["--batch", path, "--out", str(run),
                               "--binary", str(ROOT / "bin/contract"), *native]), None
-        require(set(parameters) <= common | {"samples", "compare", "patterns", "emitFolded", "reuse", "plan"},
+        require(set(parameters) <= common | {"samples", "compare", "patterns", "emitFolded", "reuse", "plan",
+                                             "contraction"},
                 "wrong level90 fields")
         supplied = [name for name in ("plan", "reuse") if name in parameters]
         require(len(inputs) == len(supplied), "declare the center plan, then the comparison report, when supplied")
@@ -162,6 +163,13 @@ def shapes(spec, work, run, manifest=None):
         if "plan" in parameters:
             require(count == 64512 and "patterns" not in parameters, "use a complete orbit with a supplied plan")
             args.extend(["--plan", declared_file(work, "center", parameters["plan"], inputs[0])])
+        if "contraction" in parameters:
+            choice = parameters["contraction"]
+            require("plan" in parameters and choice in ("sparse-fused", "folded-fused", "tensor-fused")
+                    and not compare and not parameters.get("emitFolded") and "reuse" not in parameters
+                    and (choice != "tensor-fused" or method == "chart-fixed"),
+                    "select one compatible contraction for a full plan without comparison, export or reuse")
+            args.extend(["--method", choice])
         if "patterns" in parameters:
             n = parameters["patterns"]
             require(type(n) is int and n > 0 and n & (n - 1) == 0 and n * 19680 < 2**32
@@ -521,6 +529,12 @@ def run(get_installation):
                         and record["records"] == len(original["terms"])
                         and "sha256:" + record["plan_sha256"] == spec["inputs"][0]["identity"],
                         "declared center differs from computed center")
+                if "contraction" in p:
+                    require(record["executed"]["method"] == p["contraction"]
+                            and record["executed"]["trial"]["method"] == p["contraction"]
+                            and record["nonzeros"] == 19680 * record["patterns"]
+                            and record["outer"]["error_scope"]["charged_jet_occurrences"] == 19680 * record["records"],
+                            "installed contraction coverage differs")
             else:
                 require(record["patterns"] == p.get("patterns", 8) and record["records"] == p.get("patterns", 512)
                         and record["labels"] == ("distinct" if "patterns" in p else "repeated"),

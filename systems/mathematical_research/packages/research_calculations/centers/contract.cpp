@@ -14,6 +14,8 @@
 #include <iostream>
 #include <memory>
 #include <omp.h>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -127,16 +129,18 @@ struct File {
 struct Header { char magic[8]; uint32_t op, count, n, width; };
 static_assert(sizeof(Header) == 24);
 
-bool outside_input_bound(const Row& row) {
+bool outside_input_bound(const Row& row, int32_t limit = 16384) {
     bool invalid = false;
     for (unsigned i = 0; i < words; i += limbs) {
         const auto* value = row.data() + i;
         int32_t high = bit_cast<int32_t>(value[5]);
-        invalid |= high >= 16384 || high < -16384 ||
-            (high == -16384 && !(value[0] | value[1] | value[2] | value[3] | value[4]));
+        invalid |= high >= limit || high < -limit ||
+            (high == -limit && !(value[0] | value[1] | value[2] | value[3] | value[4]));
     }
     return invalid;
 }
+
+#include "tensor_contract.hpp"
 
 struct Matrix {
     unsigned patterns, rows;
@@ -522,7 +526,7 @@ struct Complex {
 };
 
 struct Evaluation {
-    const vector<Row>& rows;
+    span<const Row> rows;
     Integer wrap;
     unique_ptr<Complex[]> coefficients;
     void decode(Complex& value, unsigned p, unsigned j) const {
@@ -530,11 +534,12 @@ struct Evaluation {
         value.real.decode(digits, 7 * (degree - j), wrap);
         value.imag.decode(digits + limbs, 7 * (degree - j), wrap);
     }
-    explicit Evaluation(const vector<Row>& input, bool distinct) : rows(input) {
+    explicit Evaluation(span<const Row> input, bool decode_on_use) : rows(input) {
         mpz_setbit(wrap.z, 192);
         // Cache multiprecision coefficients only when they will be reused.
-        // A one-to-one label stream decodes into thread-local scratch instead.
-        if (distinct) return;
+        // A one-to-one label stream and high-density tensor schedules decode
+        // into thread-local scratch, avoiding a GMP cache per pattern.
+        if (decode_on_use) return;
         coefficients.reset(new Complex[rows.size() * (degree + 1)]);
         for (size_t p = 0; p < rows.size(); ++p) {
             for (unsigned j = 0; j <= degree; ++j)
@@ -581,16 +586,32 @@ void run(string_view kernel, bool sort_file, const char* path, const char* answe
          const char* scratch, unsigned seed, unsigned count, bool parallel, string_view kind,
          const char* schedule) {
     auto start = Clock::now();
-    Matrix matrix(path, parallel);
-    const Labels labels(seed, matrix.patterns, count, kind, schedule);
-    const auto rows = matrix.rows;
-    const auto terms = matrix.offsets.back();
+    const bool compact = kernel == "tensor";
+    optional<Matrix> matrix;
+    optional<tensor::Request> factored;
+    if (compact) factored.emplace(path, count);
+    else matrix.emplace(path, parallel);
+    const unsigned patterns = compact ? factored->patterns : matrix->patterns;
+    const Labels labels(seed, patterns, count, kind, schedule);
+    const unsigned rows = compact ? orbit : matrix->rows;
+    const u64 terms = compact ? tensor::support * u64(patterns) : matrix->offsets.back();
     double read_time = seconds(start);
     auto phase = Clock::now();
     const bool fold = kernel == "folded";
-    if (fold) fold_dyadic(matrix);
+    if (fold) fold_dyadic(*matrix);
     const double fold_time = fold ? seconds(phase) : 0.;
-    auto sums = contract(matrix, kernel != "dense");
+    const u64 effective_terms = fold ? matrix->offsets.back() : terms;
+    vector<Row> ordinary;
+    unique_ptr<Row[]> tensor_rows;
+    span<const Row> sums;
+    if (compact) {
+        tensor_rows = factored->contract();
+        factored.reset();
+        sums = {tensor_rows.get(), patterns};
+    } else {
+        ordinary = contract(*matrix, kernel != "dense");
+        sums = ordinary;
+    }
     double contract_time = seconds(phase);
     phase = Clock::now();
     vector<Record> records;
@@ -618,18 +639,21 @@ void run(string_view kernel, bool sort_file, const char* path, const char* answe
     double route_time = seconds(phase);
     phase = Clock::now();
     Complex total;
-    Evaluation(sums, labels.distinct).evaluate(total, count, labels, records);
+    Evaluation(sums, labels.distinct || compact).evaluate(total, count, labels, records);
     double evaluate_time = seconds(phase);
     File result(open(answer, O_CREAT | O_EXCL | O_NOFOLLOW | O_WRONLY, 0600));
     result.write_all(sums.data(), sums.size() * sizeof(Row));
     require(fsync(result.fd) == 0, "result sync failed");
+    struct stat stored{};
+    require(fstat(result.fd, &stored) == 0 && S_ISREG(stored.st_mode) &&
+            u64(stored.st_size) == sums.size_bytes(), "unexpected answer size");
     struct rusage usage{};
     require(getrusage(RUSAGE_SELF, &usage) == 0, "getrusage failed");
     cout.precision(10);
     cout << "{\"patterns\":" << sums.size() << ",\"rows\":" << rows
          << ",\"reader\":\"" << (parallel ? "parallel" : "serial") << "\""
          << ",\"terms\":" << terms << ",\"columns\":" << columns
-         << ",\"effective_terms\":" << matrix.offsets.back() << ",\"fold_seconds\":" << fold_time
+         << ",\"effective_terms\":" << effective_terms << ",\"fold_seconds\":" << fold_time
          << ",\"labels\":\"" << kind << "\",\"schedule_bytes\":" << labels.terms.size() * sizeof(Term)
          << ",\"outer_records\":" << count << ",\"scratch_bytes\":" << allocated
          << ",\"process_maxrss_kib\":" << usage.ru_maxrss << ",\"omp_threads\":" << omp_get_max_threads()
@@ -648,6 +672,8 @@ int main(int argc, char** argv) {
                  << "contract fold REQUEST OUTPUT (exit 3 if folded values exceed wire bounds)\n"
                  << "contract run dense|sparse|folded sorted|fused REQUEST RESULT SCRATCH SEED COUNT "
                     "[parallel|serial [repeated|distinct|plan SCHEDULE]]\n"
+                 << "contract run tensor fused REQUEST RESULT SCRATCH SEED COUNT parallel plan SCHEDULE\n"
+                 << "Tensor requires full op4 signed masks. Other center routes require op3.\n"
                  << "A plan schedule contains COUNT little-endian (u32 pattern, i32 x, i32 y, i32 sign).\n"
                  << "Only for finite, staged centers. All integer arguments are positive.\n";
             return 0;
@@ -664,7 +690,12 @@ int main(int argc, char** argv) {
             require(reader == "parallel" || reader == "serial", "invalid reader");
             require(argc == 12 ? labels == "plan" : (labels == "distinct" || labels == "repeated"),
                     "invalid labels or missing plan schedule");
-            require(kernel == "dense" || kernel == "sparse" || kernel == "folded", "invalid kernel");
+            if (kernel == "tensor") {
+                require(route == "fused" && reader == "parallel" && labels == "plan",
+                        "tensor requires fused, parallel and a supplied plan");
+            } else {
+                require(kernel == "dense" || kernel == "sparse" || kernel == "folded", "invalid kernel");
+            }
             require(route == "sorted" || route == "fused", "invalid route");
             run(kernel, route == "sorted", argv[4], argv[5], argv[6],
                 number(argv[7]), number(argv[8]), reader == "parallel", labels,

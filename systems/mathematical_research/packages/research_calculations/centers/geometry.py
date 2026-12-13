@@ -30,6 +30,12 @@ MASK = (1 << 64) - 1
 TERM = struct.Struct("<Iiii")
 
 
+def batch_method(patterns, *, fixed):
+    if fixed and patterns >= 1024:
+        return "tensor-fused"
+    return "folded-fused" if patterns >= 256 else "sparse-fused"
+
+
 @dataclass(frozen=True)
 class Plan:
     sha256: str
@@ -39,7 +45,7 @@ class Plan:
     terms: tuple[tuple[int, int, int, int], ...]
 
 
-def parse_plan(data):
+def parse_plan(data, *, compact=False):
     """Decode one private plan, preserving the exact original byte identity."""
     def unique(items):
         obj = dict(items)
@@ -72,7 +78,8 @@ def parse_plan(data):
     x0, y0 = map(fraction, fields(point, ("x", "y")))
     if y0 <= 0:
         raise ValueError("nonpositive center height")
-    if (type(characters) is not list or not 0 < len(characters) * SUPPORT < 1 << 32
+    if (type(characters) is not list or not 0 < len(characters) < 1 << 32
+            or (not compact and len(characters) * SUPPORT >= 1 << 32)
             or type(terms) is not list or not 0 < len(terms) < 1 << 32):
         raise ValueError("invalid plan count or 32-bit coverage")
     descriptions = tuple(integers(fields(c, ("j", "b", "c"))) for c in characters)
@@ -345,6 +352,34 @@ def _inverse_orbit():
     return by_m
 
 
+@lru_cache(maxsize=1)
+def projective_inverse():
+    """Independently recover wire positions by CRT, including infinity."""
+    by_m = _inverse_orbit()
+    indices = [-1]*ROWS
+    for m, positions in by_m.items():
+        width = L // m
+        # In each HNF stratum the infinities are fixed. Precompute the
+        # CRT basis once per coordinate, including the slope factor m.
+        axes = []
+        for q in MODULI:
+            if m % q == 0:
+                axes.append([(q,0)])
+            else:
+                basis = m * (width//q) * pow(width//q, -1, q)
+                axes.append([(t,basis*t % width) for t in range(q)])
+        for a,x in axes[0]:
+            for b,y in axes[1]:
+                for c,z in axes[2]:
+                    first = ((8*a+b)*12+c)*84
+                    base = x+y+z
+                    for d,u in axes[3]:
+                        indices[first+d] = positions[(base+u)%width]
+    if -1 in indices or len(set(indices)) != ROWS:
+        raise ArithmeticError("CRT coverage")
+    return tuple(indices)
+
+
 def _raw_support(index, plan, masks, positions):
     """Check all zeros and signs without line normalization or Euler's criterion."""
     j, b, c = plan.characters[index]
@@ -588,15 +623,89 @@ def _packed_physical(ids, rows, patterns, packed, errors):
             for value, error in zip(accum, radii)]
 
 
-def direct(columns, errors, count, seed, distinct=False, terms=None):
-    """Independent exact outer control by summing monomial moments first."""
+def _schedule_points(columns, errors, terms):
+    """Charge every occurrence, then coalesce signed weights in one pattern at a time."""
+    if len(errors) != len(columns):
+        raise ValueError("incomplete schedule error coverage")
+    buckets = [array.array("h") for _ in range(len(columns))]
+    for p, a, b, sign in terms:
+        if not 0 <= p < len(columns) or not -90 <= a <= 90 or not -90 <= b <= 90 or sign not in (-1, 1):
+            raise ValueError("invalid signed schedule term")
+        # Both signs of every point fit in a signed short, including (0,0).
+        buckets[p].append(sign * (1 + (a+90)*181 + b+90))
+    error = 0
+    for p, bucket in enumerate(buckets):
+        error += len(bucket) * errors[p]
+        weights = {}
+        for value in bucket:
+            cell = abs(value) - 1
+            weights[cell] = weights.get(cell, 0) + (1 if value > 0 else -1)
+        # There are just 181² < 2^15 cells. A signed multiplicity for any
+        # allowed u32-length plan plus the cell index fits one int64.
+        buckets[p] = array.array("q", ((w << 15) | cell for cell, w in weights.items() if w))
+    return buckets, error
+
+
+def _moment_jobs(buckets, width):
+    """Partition by occupied points. Even one very large pattern can use all workers."""
+    jobs, job = [], []
+    space = width
+    for p, points in enumerate(buckets):
+        start = 0
+        while start < len(points):
+            end = min(start+space, len(points))
+            job.append((p, start, end))
+            space -= end-start
+            start = end
+            if not space:
+                jobs.append(job)
+                job, space = [], width
+    if job:
+        jobs.append(job)
+    return jobs
+
+
+def _moment_block(job, buckets, columns):
+    """Use distributivity across fragments of a pattern, returning only two integers."""
+    total_re = total_im = 0
+    for p, start, end in job:
+        real, imag = [0]*(DEGREE + 1), [0]*(DEGREE + 1)
+        for point in memoryview(buckets[p])[start:end]:
+            a, b = divmod(point & 32767, 181)
+            a -= 90
+            b -= 90
+            x, y = point >> 15, 0
+            for j in range(DEGREE + 1):
+                real[j] += x
+                imag[j] += y
+                x, y = x*a - y*b, x*b + y*a
+        column = columns[p]
+        for j, (u, v) in enumerate(zip(real, imag)):
+            x, y = column[2*j:2*j+2]
+            total_re += (x*u - y*v) << (7*(DEGREE - j))
+            total_im += (x*v + y*u) << (7*(DEGREE - j))
+    return total_re, total_im
+
+
+def _schedule_sum(columns, errors, terms):
+    buckets, error = _schedule_points(columns, errors, terms)
+    occupied = sum(map(len, buckets))
+    cpus = len(os.sched_getaffinity(0))
+    # Each point takes 106 complex moment steps. Amortize a process and
+    # its pipe over useful work, with spare jobs for uneven column costs.
+    width = max(128, math.ceil(occupied / (4*cpus)))
+    jobs = _moment_jobs(buckets, width)
+
+    def evaluate(job):
+        return _moment_block(job, buckets, columns)
+
+    totals = ordered_blocks(jobs, evaluate) if cpus > 1 and len(jobs) > 1 else list(map(evaluate, jobs))
+    return (sum(x for x, _ in totals), sum(y for _, y in totals), error)
+
+
+def _literal_sum(columns, errors, terms):
     moments = [([0]*(DEGREE + 1), [0]*(DEGREE + 1)) for _ in columns]
     error = 0
-    if terms is None:
-        terms = ((p, (v >> 24) % 181 - 90, (v >> 40) % 181 - 90, 1 - 2 * (v >> 63))
-                 for p, v in labels(len(columns), count, seed, distinct))
-    elif distinct or len(terms) != count:
-        raise ValueError("inconsistent analytic evaluation coverage")
     for p, a, b, sign in terms:
         error += errors[p]
         real, imag = moments[p]
@@ -611,6 +720,23 @@ def direct(columns, errors, count, seed, distinct=False, terms=None):
             x, y = column[2*j:2*j+2]
             total_re += (x*u - y*v) << (7*(DEGREE - j))
             total_im += (x*v + y*u) << (7*(DEGREE - j))
+    return total_re, total_im, error
+
+
+def direct(columns, errors, count, seed, distinct=False, terms=None, *, parallel=None):
+    """Independent exact outer control. parallel=False selects the literal reference."""
+    if terms is None:
+        terms = ((p, (v >> 24) % 181 - 90, (v >> 40) % 181 - 90, 1 - 2 * (v >> 63))
+                 for p, v in labels(len(columns), count, seed, distinct))
+        parallel = False
+    elif distinct or len(terms) != count:
+        raise ValueError("inconsistent analytic evaluation coverage")
+    elif parallel is None:
+        # The caller's pattern-level parallelism can be off even on a very
+        # large one-pattern plan. Size the schedule independently.
+        parallel = count >= 512
+    method = _schedule_sum if parallel else _literal_sum
+    total_re, total_im, error = method(columns, errors, terms)
     return {"real": str(total_re), "imag": str(total_im),
             "denominator_bits": Q + DEGREE*7,
             "error_numerator": str(error), "error_denominator_bits": ERROR_BITS}

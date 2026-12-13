@@ -163,7 +163,7 @@ def run(args):
     record = dict(schema="level90-fixed-transport.v1",rows=n,patterns=len(plan.characters),
                   terms=len(plan.terms),plan_sha256=plan.sha256,library_sha256=cf.q.file_sha(args.library),
                   sources={p:cf.q.file_sha(folder/p) for p in (
-                      "chart_fixed.cpp","chart_fixed_prepare.hpp","chart_fixed.py","chart_fourier.cpp",
+                      "chart_fixed.cpp","chart_fixed_prepare.hpp","tensor_oracle.hpp","chart_fixed.py","chart_fourier.cpp",
                       "chart_fourier_transport.hpp","chart_fourier.py","sheet_orbits.py","jet_inputs.py",
                       "qualify.py","geometry.py")},
                   python_flint=cf.flint.__version__,affinity=len(os.sched_getaffinity(0)),

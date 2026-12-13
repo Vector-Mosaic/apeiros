@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from decimal import Decimal
 from fractions import Fraction
 from functools import partial
@@ -233,6 +234,14 @@ def chart_driver():
     return driver
 
 
+def tensor_module():
+    if __package__:
+        from . import tensor_inputs
+    else:
+        import tensor_inputs
+    return tensor_inputs
+
+
 def jet_binding(library):
     if library is not None:
         return chart_driver().binding(library)
@@ -350,7 +359,7 @@ def collect_jets(state, blocks, *, contiguous=False):
     return values, errors
 
 
-def analytic_error(masks, count, seed, distinct, outer, terms=None, *, producer=None):
+def analytic_error(masks, count, seed, distinct, outer, terms=None, *, producer=None, compact=False):
     """Split the chart-model allowance from input and fixed-point errors."""
     by_norm = {}
     if terms is None:
@@ -358,7 +367,9 @@ def analytic_error(masks, count, seed, distinct, outer, terms=None, *, producer=
     else:
         for p, x, y, _ in terms:
             norm = x*x + y*y
-            by_norm[norm] = by_norm.get(norm, 0) + len(masks[p])
+            # The compact control has checked every local support and
+            # the entire Cartesian permutation before charging terms.
+            by_norm[norm] = by_norm.get(norm, 0) + (geo.SUPPORT if compact else len(masks[p]))
         occurrences = sum(by_norm.values())
     per_jet = producer["model"] if producer else jets_module().MODEL_ERROR
     supplied = Decimal(per_jet) * occurrences
@@ -404,7 +415,9 @@ def schedule_arguments(case, directory):
 def compare(config, state, case, result, request, answer, expected, outer):
     """Run each implementation against exactly the same checked target."""
     fields = ("real", "imag", "denominator_bits")
-    target = expected + canonical({k: outer[k] for k in fields})
+    compact = config.method == "tensor-fused"
+    suffix = canonical({k: outer[k] for k in fields})
+    target = None if compact else expected + suffix
     generation = result["prepare_seconds"] + result["oracle_seconds"]
     methods = METHODS + (("sparse-fused-serial",) if config.reader == "compare" else ())
     labels = case["labels"]
@@ -429,10 +442,14 @@ def compare(config, state, case, result, request, answer, expected, outer):
                 or stats["terms"] != result["nonzeros"] or stats["schedule_bytes"] != result["schedule_bytes"]
                 or stats["effective_terms"] * factor != result["nonzeros"]):
             raise ArithmeticError("native shape or coverage mismatch")
-        payload = answer.read_bytes()
-        actual = payload + canonical({k: stats.pop(k) for k in fields})
-        if len(payload) != len(expected) or actual != target:
-            raise ArithmeticError("native result disagrees with exact independent control")
+        observed = canonical({k: stats.pop(k) for k in fields})
+        if compact:
+            actual = tensor_module().compare_answer(answer, expected, suffix, observed)
+        else:
+            payload = answer.read_bytes()
+            actual = payload + observed
+            if len(payload) != len(expected) or actual != target:
+                raise ArithmeticError("native result disagrees with exact independent control")
         answer.unlink()
         elapsed = time.perf_counter() - begin
         stats.update(method=method, measured_call_seconds=elapsed,
@@ -479,7 +496,7 @@ def compare(config, state, case, result, request, answer, expected, outer):
     elif config.method:
         started = time.perf_counter()
         actual = invoke(config.method)
-        result["executed"] = {"method": config.method, "sha256": sha(actual),
+        result["executed"] = {"method": config.method, "sha256": actual if compact else sha(actual),
                               "dispatch_seconds": time.perf_counter() - started,
                               "trial": result["trials"].pop()}
     else:
@@ -534,15 +551,19 @@ def run_case(config, state, case, jets, last):
     terms = research.terms if research else None
     distinct = case["labels"] == "distinct"
     parallel = distinct or (research is not None and patterns > 1)
-    with tempfile.TemporaryDirectory(dir=config.out) as scratch:
+    compact = config.method == "tensor-fused"
+    with tempfile.TemporaryDirectory(dir=config.out) as scratch, ExitStack() as resources:
         directory = Path(scratch)
         request = directory / "input"
         answer = directory / "actual"
         state.progress(case["name"] + ".prepare")
         begin = time.perf_counter()
         ids = geo.distinct_charts(patterns, n) if distinct else None
-        masks = geo.supports(rows, patterns, n, chart_ids=ids,
-                             characters=research.characters if research else None, parallel=parallel)
+        if compact:
+            masks = tensor_module().encode(research)
+        else:
+            masks = geo.supports(rows, patterns, n, chart_ids=ids,
+                                 characters=research.characters if research else None, parallel=parallel)
         support_seconds = time.perf_counter() - begin
         if stopping:
             raise Stopped()
@@ -555,7 +576,10 @@ def run_case(config, state, case, jets, last):
             if schedule_bytes != count * geo.TERM.size:
                 raise ArithmeticError("incomplete evaluation schedule")
         with request.open("xb") as stream:
-            geo.write_header(stream, rows, masks)
+            if compact:
+                tensor_module().write_header(stream, patterns, masks)
+            else:
+                geo.write_header(stream, rows, masks)
             if jets is None:
                 stream.flush()
                 subprocess.run([config.binary, "fixture", str(rows), str(seed)],
@@ -568,15 +592,19 @@ def run_case(config, state, case, jets, last):
         generation = time.perf_counter() - begin
         state.progress(case["name"] + ".oracle")
         start = time.perf_counter()
-        if research:
-            geo.verify_plan_supports(research, masks, parallel=parallel)
-        expected, outer = geo.oracle(rows, masks, count, seed, jets, distinct=distinct,
-                                     parallel=parallel, terms=terms)
+        if compact:
+            expected, outer = tensor_module().oracle(research, masks, jets, config.jet_library, resources)
+        else:
+            if research:
+                geo.verify_plan_supports(research, masks, parallel=parallel)
+            expected, outer = geo.oracle(rows, masks, count, seed, jets, distinct=distinct,
+                                         parallel=parallel, terms=terms)
         if jets is not None:
             outer["error_scope"] = analytic_error(masks, count, seed, distinct, outer, terms,
-                                                   producer=config.jet_binding)
+                                                   producer=config.jet_binding, compact=compact)
         verification = time.perf_counter() - start
-        result = {**case, "schedule_bytes": schedule_bytes, "nonzeros": sum(map(len, masks)),
+        result = {**case, "schedule_bytes": schedule_bytes,
+                  "nonzeros": geo.SUPPORT*patterns if compact else sum(map(len, masks)),
                   "input_bytes": request.stat().st_size, "input_sha256": request_digest,
                   "response_sha256": sha(expected), "outer": outer,
                   "prepare_seconds": generation, "support_seconds": support_seconds,
@@ -591,7 +619,7 @@ def run_case(config, state, case, jets, last):
                     raise Stopped()
                 state.progress(case["name"] + ".export")
                 result["folded_export"] = export_folded(config, case, request, answer, expected, outer)
-            # Leave one CPU-checked operation for the separately staged GPU.
+            # Only the original operation 3 can also serve as a GPU tile.
             os.replace(request, config.out / "center.request")
             publish(config.out / "center.expected", expected)
         return result
@@ -662,6 +690,8 @@ def run(config):
     blocks, cases = plan(config)
     partition_seconds = time.perf_counter() - begin_partition
     owner_files = [Path(__file__), Path(geo.__file__), config.binary]
+    if config.method == "tensor-fused":
+        owner_files.append(Path(tensor_module().__file__))
     identity = {"schema": "center-comparison.v1", "profile": config.profile,
                 "rounds": config.rounds, "cases": cases, "blocks": {k: list(v) for k, v in blocks.items()},
                 "python": sys.version, "reader": config.reader, "emit_folded": config.emit_folded}
@@ -812,7 +842,7 @@ def main():
     parser.add_argument("--emit-folded", action="store_true",
                         help="export the last complete orbit as an additional checked dyadic-folded tile")
     parser.add_argument("--comparator", type=Path, help="vm-performance for paired selection and checked dispatch")
-    parser.add_argument("--method", choices=("sparse-fused", "folded-fused"),
+    parser.add_argument("--method", choices=("sparse-fused", "folded-fused", "tensor-fused"),
                         help="execute a single checked route for a declared plan, without comparison rounds")
     parser.add_argument("--reuse", type=Path,
                         help="prior paired jet report.json, requires --comparator. Recompute the oracle "
@@ -826,6 +856,9 @@ def main():
     if config.method and (not config.plan or config.comparator or config.rounds is not None
                           or config.reuse or config.reader == "compare"):
         parser.error("--method requires --plan without comparisons, reuse or rounds")
+    compact = config.method == "tensor-fused"
+    if compact and (not config.jet_library or config.reader != "parallel" or config.emit_folded):
+        parser.error("tensor-fused requires the fixed library and parallel reader without tile export")
     if config.reuse and (config.profile != "jet" or not config.comparator):
         parser.error("--reuse requires --profile jet and --comparator")
     if config.reuse and config.rounds is not None:
@@ -837,7 +870,7 @@ def main():
             parser.error("--plan requires a full jet center without --patterns")
         if config.plan.is_symlink() or not config.plan.is_file():
             parser.error("expected a regular private plan")
-        config.research = geo.parse_plan(config.plan.read_bytes())
+        config.research = geo.parse_plan(config.plan.read_bytes(), compact=compact)
         config.samples = geo.ROWS
     if config.profile == "jet":
         module = jets_module()

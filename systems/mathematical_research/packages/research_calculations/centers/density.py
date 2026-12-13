@@ -297,7 +297,8 @@ def compare(config):
         selected = oracle_case
         table = wire_order(table)
         binding.update(schema="synthetic-disk-oracle.v1", oracle=config.oracle, wire_sha256=q.sha(table))
-        binding["source"]["cell_oracle.cpp"] = q.file_sha(Path(__file__).with_name("cell_oracle.cpp"))
+        for name in ("cell_oracle.cpp", "tensor_oracle.hpp"):
+            binding["source"][name] = q.file_sha(Path(__file__).with_name(name))
     keys = [f"patterns-{n}" for n in config.patterns]
     state = q.Checkpoints(config.out,binding,keys)
     try:

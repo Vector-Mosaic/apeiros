@@ -68,10 +68,19 @@ class CenterCapacity(unittest.TestCase):
         self.assertEqual(exc.exception.errno, errno.ENOSPC)
 
     def test_complete_batches_with_many_patterns_or_many_signed_terms(self):
-        with patch.object(cc.os, "sched_getaffinity", return_value=set(range(128))):
+        with (patch.object(cc.os, "sched_getaffinity", return_value=set(range(128))),
+              patch.object(cc.geo, "batch_method", return_value="folded-fused")):
             for patterns, terms, peak in ((1024, 364484, 3933306880), (8192, 8192, 6491996160)):
                 ram, _ = cc.cost((b"", self.plan[1], patterns, terms))
                 self.assertGreaterEqual(ram, peak)
+
+    def test_compact_prices_output_and_schedule_without_expanded_selectors(self):
+        terms = 364484
+        memory, disk = cc.cost((b"", "", terms, terms))
+        self.assertGreater(memory, cc.SINGLE + 2*terms*cc.ROW)
+        self.assertGreater(disk, 2*cc.MATRIX + terms*cc.ROW)
+        self.assertLess(memory, terms*cc.SELECTORS)
+        self.assertLess(disk, terms*cc.SELECTORS)
 
 
 if __name__ == "__main__":

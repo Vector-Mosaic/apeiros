@@ -19,6 +19,7 @@ calculation directory.
 | Reuse a checked CPU comparison | Add `"reuse":"previous.json"` to the original single-center parameters | Plan, then the original paired report saved as `previous.json` |
 | Sum several plans | `{"operation":"level90","batch":"centers.json"}` | `centers.json` only |
 | Use Cartesian Fourier charts | Add `"jetMethod":"chart-fixed"` to a supplied plan or batch on a package with this capability | The same declared inputs |
+| Check a plan with many patterns | Add `"jetMethod":"chart-fixed","contraction":"tensor-fused"` to the single-center parameters | The same plan |
 | Measure a generated control | `{"operation":"level90","samples":256}` | None |
 
 ## A researcher-supplied calculation
@@ -51,12 +52,15 @@ uses two character transformations and evaluates the second one twice.
   triple selects `gamma = [[1+bc,b],[c,1]]`, with `c` divisible by 90.
   At each local modulus right-multiply the HNF representative by
   `gamma^-1` before computing the character at `u(ju+nv)`. The independent
-  checker starts from the raw HNF rows, uses the inverse wire permutation
-  and enumerates quadratic residues to verify every zero and signed index.
+  checker uses the inverse wire permutation and enumerates quadratic
+  residues. It verifies every zero and signed index from the raw HNF
+  rows or verifies the full factors on the [compact path](#compact-character-products).
 * `terms` uses zero-based pattern indices, integer coordinates in −90..90,
   and signs −1 or +1. Every pattern must be referenced. Repetition and
   cancellation are allowed. Both lists must be nonempty. The number of
-  terms and 19,680 times the pattern count must each fit unsigned 32 bits.
+  terms and pattern count must each fit unsigned 32 bits. For expanded
+  selectors, 19,680 times the pattern count must also fit in 32 bits.
+  For more than 218,240 patterns, use the compact path.
   Unexpected or duplicate fields, booleans and floating-point inputs fail
   validation.
 
@@ -121,9 +125,10 @@ is one center regardless of the number of plans.
 }
 ```
 
-The [stream runner](stream.py) computes one center at a time using the
-sparse fused CPU method for fewer than 256 patterns and the folded fused
-method from 256. This heuristic comes from measured comparisons. The
+The [stream runner](stream.py) uses the sparse fused CPU method for
+fewer than 256 patterns, then folded fused. An unpaired `chart-fixed`
+batch uses compact `tensor-fused` from 1,024 patterns. The count applies
+to each center, including repeats. The
 managed batch takes `operation`, `batch`, `calculationPackage` and the
 optional `jetMethod` and `parallelCenters`. The jet method generates the rows. The heuristic
 selects the subsequent integer contraction independently.
@@ -383,9 +388,53 @@ After partial recovery `distinct_charts` is null because separate layouts
 can share charts. `collect_seconds` includes reading all checked rows back
 in wire order.
 
+### Compact character products
+
+A chart-fixed single plan may select `"contraction":"tensor-fused"`.
+Use `managed.level90Tensor` from `usage` and add the pin. To measure
+against expanded support on the same plan use `sparse-fused` or
+`folded-fused` when its counts fit. A single explicit contraction
+performs one checked calculation. Omit `compare`, `reuse` and
+`emitFolded` for this call. The existing paired comparison, selection
+and tile export use the expanded format.
+
+The [compact input](tensor_inputs.py) uses operation 4 of the same
+`RHMATH01` header with 64,512 rows and 212 columns. It stores
+112 signed bytes per pattern followed by the same matrix. These are the
+four local functions in coordinate order 8, 7, 11, 83. The odd
+coordinates include infinity. The functions contain 4, 6, 10 and 82
+nonzero signs. Their product encodes exactly 19,680 signed physical rows.
+The response still occupies 5,088 bytes per pattern. Allow for the
+entire matrix, response, generated rows, private scratch and the signed
+schedule. Keep the plan itself in the calculation inputs.
+
+The [native contraction](tensor_contract.hpp) enumerates every HNF
+once and checks that the map to local coordinates is bijective. Merge
+patterns only on complete signed prefixes. Normalize the first three
+factors by carrying their overall sign into the fourth. Group first by
+the dyadic and 7 factors, then by 11. Apply the 83 factor for each
+original occurrence and keep its index. Each of the four radix-2^48
+digits accumulates in a signed 64-bit lane. Even with carry the absolute
+load is bounded by 19,680 times 2^48, below 2^63. Normalize modulo
+2^192. The magnitude bound 19,680 times 2^174 is below 2^189.
+
+The independent check uses different projective representatives, direct
+quadratic residues and a CRT inverse to recover the physical rows. With
+`U=X-cY`, the local input is `n U (Y + (j/n-b) U)`. Invert `n`
+separately in each local ring. Multiplying a representative by a unit
+introduces an invertible square, which also equals one modulo 8.
+Check every local value and full support count. The [GMP calculation](tensor_oracle.hpp)
+uses the dyadic and 11 factors together, then 7, then 83. It checks
+four groups of 53 components by balanced radix-2^192 arithmetic.
+Separately add every selected physical error with positive weight.
+Each charge is below 2^64, so the sum is below 2^79 in Q192 units.
+Compare every response byte and the exact outer value. Expect the same
+response digest, signed result and error terms as the expanded control
+on identical rows. The request digests differ by encoding.
+
 ### Integer contraction and evaluation
 
-The CPU contraction input (`center.request`) begins with `RHMATH01`,
+The expanded CPU input (`center.request`) begins with `RHMATH01`,
 followed by four little-endian unsigned 32-bit integers for operation 3,
 pattern count, row count and 212 columns. For `p` patterns, the next `p + 1`
 unsigned 32-bit offsets start at zero and delimit the signed 32-bit selectors.
@@ -424,10 +473,16 @@ consumed. A caller plan uses a separately validated 16-byte input schedule
 per term in both paths. This cost appears in `schedule_bytes`. The sorted
 route also materializes the full 32-byte scratch records.
 Both perform exact Horner evaluation at `(x+iy)/128` with integer
-components in −90 through 90. Repeated labels reuse decoded coefficients.
-When each pattern occurs once the evaluator decodes directly into private
-scratch while applying Horner's rule. The independent control accumulates signed
-monomial moments first for the actual level-90 input.
+components in −90 through 90. With expanded support and repeated labels
+the evaluator reuses decoded coefficients. With one term per pattern
+or compact support it decodes into private scratch during Horner evaluation.
+The independent control accumulates signed monomial moments. For a large
+schedule it charges every occurrence before combining repeated signed
+coordinates. The 181 by 181 possible points fit in 15 bits. Partition
+occupied points across CPUs, allowing parts of one heavy pattern to be
+checked independently. Sum exact integer subtotals before applying the
+common denominator. Even a completely cancelling schedule retains its
+full absolute error and Taylor charge.
 
 The checker verifies both components with common denominator
 `2^(144+7×105)`. This comparison includes routing and evaluation within a

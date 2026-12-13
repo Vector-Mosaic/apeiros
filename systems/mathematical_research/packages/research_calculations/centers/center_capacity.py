@@ -34,6 +34,13 @@ def cost(plan):
     # Python arrays of selectors, materialized request and native selectors.
     # Include the exact answer and the independent coefficient representation.
     schedule = len(payload) + terms * geo.TERM.size
+    if geo.batch_method(patterns, fixed=True) == "tensor-fused":
+        # Keep the compact masks and a checked answer. Account for the
+        # shared control output, the native answer and its file cache.
+        # Every selector still contributes to the independent moments.
+        ram = SINGLE + 2*schedule + terms*2400 + patterns*(3*ROW + 1024)
+        disk = 2*MATRIX + geo.ROWS*128 + patterns*(112 + ROW) + schedule
+        return ram, disk
     # The independent checker scatters signed references in each active
     # process. Include the per-wire list heads and the cost of separate
     # interpreters. Allow for pointer arrays and decoded answers per
@@ -136,4 +143,4 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--batch", type=Path, required=True, help="validated level90-batch.v1 input")
     args = parser.parse_args()
-    print(json.dumps(estimate(stream.parse_batch(args.batch.read_bytes()), Path.cwd())))
+    print(json.dumps(estimate(stream.parse_batch(args.batch.read_bytes(), compact=True), Path.cwd())))

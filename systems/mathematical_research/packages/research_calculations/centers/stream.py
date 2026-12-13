@@ -71,7 +71,7 @@ def unpack(path):
     return obj["entry"]
 
 
-def parse_batch(raw):
+def parse_batch(raw, *, compact=False):
     def unique(pairs):
         obj = dict(pairs)
         require(len(obj) == len(pairs), "duplicate batch or plan field")
@@ -86,7 +86,7 @@ def parse_batch(raw):
     plans = []
     for obj in data["plans"]:
         payload = q.canonical(obj)
-        plan = geo.parse_plan(payload)
+        plan = geo.parse_plan(payload, compact=compact)
         plans.append((payload, plan.sha256, len(plan.characters), len(plan.terms)))
     return plans
 
@@ -97,6 +97,8 @@ def identity(args, raw):
              Path(q.jets_module().__file__), args.binary, Path(sys.executable)]
     if args.comparator:
         files += [args.comparator, HERE.parent / "choice.py"]
+    elif getattr(args, "jet_library", None):
+        files.append(Path(q.tensor_module().__file__))
     return {"schema": "level90-stream.v1", "batch_sha256": q.sha(raw),
             "python": sys.version, "flint": flint.__version__,
             "bootstrap": q.sha(BOOTSTRAP.encode()) if sys.flags.isolated else None,
@@ -343,7 +345,7 @@ def invoke(args, index, plan, progress):
     if args.comparator:
         cmd.extend(["--comparator", str(args.comparator)])
     else:
-        cmd.extend(["--method", "folded-fused" if patterns >= 256 else "sparse-fused"])
+        cmd.extend(["--method", geo.batch_method(patterns, fixed=bool(args.jet_library))])
 
     offset = 0
     last = None
@@ -402,7 +404,7 @@ def invoke(args, index, plan, progress):
 
 def run(args):
     raw = args.batch.read_bytes()
-    plans = parse_batch(raw)
+    plans = parse_batch(raw, compact=bool(getattr(args, "jet_library", None) and not args.comparator))
     binding = identity(args, raw)
     jet = binding["jet"]
     run_id = q.sha(q.canonical(binding))

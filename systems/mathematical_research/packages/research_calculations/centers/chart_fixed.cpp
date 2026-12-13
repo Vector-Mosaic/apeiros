@@ -2,6 +2,8 @@
 // Cartesian control so both share the same Fourier and chart routines.
 #include "chart_fourier.cpp"
 #include "chart_fixed_prepare.hpp"
+#define VM_FULL_TENSOR_ORACLE
+#include "tensor_oracle.hpp"
 #include <immintrin.h>
 #include <memory>
 

@@ -294,7 +294,7 @@ def dispatch(args, plans, binding, run, results, progress):
 
 def run(args):
     raw = args.batch.read_bytes()
-    plans = stream.parse_batch(raw)
+    plans = stream.parse_batch(raw, compact=True)
     binding = identity(args, raw, plans)
     root = args.out
     encoded = q.canonical(binding)
