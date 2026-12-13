@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import stat
 import time
 import unittest
@@ -266,6 +267,94 @@ class ScientificSaveReplayTests(unittest.TestCase):
             "installed": self.installed, "contexts": len(sources), "evidence": len(evidence),
             "selections_per_context": {"distinct": 1, "selected": 4}, "operations": rows,
         }, sort_keys=True), flush=True)
+
+    def test_setup_and_filing_reads_authenticate_each_independent_snapshot(self):
+        self._evidence("shared-input")
+        evidence = read_evidence_meaning(self.store, evidence_id="shared-input")
+        capture_id = evidence.sources[0].capture_id
+        capture = self.store.read_raw_capture(capture_id)
+        digest = capture["artifacts"][0]["blob_sha256"]
+        with (
+            patch.object(native_store_profile, "_verify_witness",
+                         wraps=native_store_profile._verify_witness) as witness,
+            patch.object(native_store_profile, "_verify_physical_contract",
+                         wraps=native_store_profile._verify_physical_contract) as physical,
+        ):
+            with WorkspaceStore.open_read_setup(self.store.paths) as opened:
+                self.assertEqual(opened.read_raw_capture(capture_id), capture)
+                inventory = opened.read_capture_blob_inventory([digest])
+                self.assertIn(digest, inventory)
+                self.assertEqual(read_evidence_meaning(opened, evidence_id="shared-input"), evidence)
+                self.assertEqual((witness.call_count, physical.call_count), (1, 1))
+            self.assertIsNone(native_store_profile._DIRECT_READ_PROOFS.get())
+            self.assertEqual(opened.read_raw_capture(capture_id), capture)
+            self.assertEqual(opened.read_capture_blob_inventory([digest]), inventory)
+            self.assertEqual(read_evidence_meaning(opened, evidence_id="shared-input"), evidence)
+            self.assertEqual((witness.call_count, physical.call_count), (4, 4))
+            opened.reissue_writer_lease(genesis.TOOL.attest_current_principal())
+            if self.installed:
+                self.assertEqual((witness.call_count, physical.call_count), (5, 5))
+            self.assertIsNone(native_store_profile._WRITER_VERIFICATION_PROOFS.get())
+
+        # The held setup keeps its pinned WAL view. The next independent read
+        # and the next reissue must both see the changed witness in this fixture.
+        with WorkspaceStore.open_read_setup(self.store.paths) as opened:
+            with self.store._connection() as writer:
+                writer.execute("UPDATE rhx_store_profile SET witness_sha256=? WHERE singleton=1", ("0" * 64,))
+            self.assertEqual(opened.read_raw_capture(capture_id), capture)
+        for read in (
+            lambda: WorkspaceStore.open(self.store.paths),
+            lambda: opened.read_raw_capture(capture_id),
+            lambda: opened.read_capture_blob_inventory([digest]),
+            lambda: read_evidence_meaning(opened, evidence_id="shared-input"),
+            lambda: opened.reissue_writer_lease(genesis.TOOL.attest_current_principal()),
+        ):
+            with self.assertRaisesRegex(workspace_store.WorkspaceIntegrityError, "native Store profile"):
+                read()
+
+    def test_installed_scientific_checks_start_fresh_after_each_mutation(self):
+        if not self.installed:
+            self.skipTest("requires the installed native compatibility binding")
+        verify = native_store_profile._verify_witness
+        checks = {}
+
+        def observe(connection):
+            if native_store_profile._SCIENTIFIC_CONNECTION.get() is connection:
+                proof = native_store_profile._profile_proofs(connection)
+                self.assertIsNotNone(proof)
+                checks.setdefault(connection, []).append(proof)
+            return verify(connection)
+
+        with patch.object(native_store_profile, "_verify_witness", observe):
+            self._evidence("distinct-intervals")
+        self.assertEqual(len(checks), 2)  # Capture and Evidence
+        for proofs in checks.values():
+            # Preflight, issued rows, coverage projection, finalized successor.
+            self.assertEqual(len(proofs), 4)
+            self.assertEqual(len({id(proof) for proof in proofs}), 4)
+            changes = [proof.total_changes for proof in proofs]
+            self.assertEqual(changes, sorted(set(changes)))
+
+    def test_interrupted_filing_preflight_releases_authorizer_before_rollback(self):
+        if not self.installed:
+            self.skipTest("requires the installed native compatibility binding")
+        request = {"observation_id": "preflight", "material_kind": "output", "content": "Synthetic output."}
+        before = self.store.read_metadata()
+
+        def reject(connection, **kwargs):
+            proof = native_store_profile._profile_proofs(connection)
+            self.assertTrue(proof.adoption_checked)
+            with self.assertRaises(sqlite3.DatabaseError):
+                connection.execute("UPDATE workspace_metadata SET project_id=project_id WHERE 0")
+            raise workspace_store.WorkspaceIntegrityError("interrupted before first write")
+
+        with patch.object(workspace_store, "_validate_participant_scientific_authority", reject):
+            with self.assertRaisesRegex(workspace_store.WorkspaceIntegrityError, "interrupted before first write"):
+                self.mission.capture_participant_material_observation(request, binding=self.worker)
+        self.assertIsNone(native_store_profile._WRITER_VERIFICATION_PROOFS.get())
+        self.assertEqual(self.store.read_metadata(), before)
+        self.mission.capture_participant_material_observation(request, binding=self.worker)
+        self.assertEqual(self.store.read_metadata()["current_project_commit"], before["current_project_commit"] + 1)
 
     def test_filing_descriptor_shares_only_the_starting_profile_check(self):
         before = self.store.read_metadata()["current_project_commit"]

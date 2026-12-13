@@ -130,6 +130,9 @@ export const NATIVE_STARTUP_REFUSAL_EXECUTABLE_SHA256 = 'fab71a378a60a57859b1e5d
 /** Live verified Linux patched Codex producer qualified for kernel pre-exec spawn/chdir refusals. */
 export const NATIVE_PRE_EXEC_STARTUP_REFUSAL_EXECUTABLE_SHA256 = 'eeceb2af2655e2b420509724b6ee3e3d0f4fca38b397fe292b04cf0c071cf959'
 
+/** Patched Linux Codex 0.177.2 whose launcher rejects an embedded NUL before process creation. */
+export const NATIVE_NUL_STARTUP_REFUSAL_EXECUTABLE_SHA256 = '4e02bcce34b6f6bd421fcbc1cda5e25b94a2fbfbfc9187a94f70999c8bf2c847'
+
 const NATIVE_PRE_EXEC_STARTUP_REFUSAL_DIAGNOSTICS: ReadonlySet<string> = new Set([
   'Failed to create unified exec process: Argument list too long (os error 7)',
   'Failed to create unified exec process: No such file or directory (os error 2)',
@@ -167,6 +170,16 @@ export function isQualifiedNativeArgumentListStartupRefusal(executableSha256: st
     executableSha256 === '8e597746918f3d6c1964e3533a48464a6100f1dcac0dcfc3a33e975d9d87660b' ||
     executableSha256 === NATIVE_PRE_EXEC_STARTUP_REFUSAL_EXECUTABLE_SHA256) &&
     isNativeArgumentListStartupRefusal(item)
+}
+
+/** This pinned app-server uses a fixed display marker when its argv contains a NUL.
+ * Stopped recovery has the original vector and must also prove the byte is present. */
+export const NATIVE_NUL_COMMAND_DISPLAY = '<command included NUL byte>'
+export function isQualifiedNativeNulStartupRefusal(executableSha256: string | null | undefined, item: unknown): boolean {
+  if (executableSha256 !== NATIVE_NUL_STARTUP_REFUSAL_EXECUTABLE_SHA256 ||
+      !matchesNativeStartupRefusal(item, 'Failed to create unified exec process: nul byte found in provided data')) return false
+  const { command } = item as Record<string, unknown>
+  return command === NATIVE_NUL_COMMAND_DISPLAY
 }
 
 export function isNativeMissingPathStartupRefusal(value: unknown): boolean {

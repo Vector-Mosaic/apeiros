@@ -674,19 +674,28 @@ historical schema for the serving cut, predecessor and adoption boundary in
 one transaction. Each cut has its own authenticated root and descriptor.
 During ordinary Capture, Candidate and Evidence filings the installed writer
 can share the verified physical schema, introduction witness and adoption
-chain within one guarded read interval. The active writer check and selection
-of the starting index descriptor examine the same unchanged cut in one such
-interval. The Store still checks the exact lease, current boundary and
-descriptor. It discards those profile proofs before preparing changes.
-After native finalization, the successor boundary gets a fresh interval and
-must authenticate the updated cut before commit.
+chain while the transaction remains unchanged. A filing that reaches commit
+has four separate read intervals.
+
+1. The Store checks the lease, current boundary, starting index descriptor
+   and scientific authority against the same predecessor. It prepares the
+   delta and releases the guard before inserting the project commit.
+2. After writing the records and dependency changes, the Store rechecks the
+   predecessor's Capture coverage commitment before changing coverage.
+3. With coverage updated, the Store authenticates each affected Capture
+   posting and prepares the projection. It releases the guard before applying
+   the native index delta.
+4. After native finalization, the Store authenticates the published successor
+   boundary before committing the transaction.
 
 The Store holds the same SQLite connection and native binding throughout an
 interval. Its temporary SQLite authorizer rejects writes, transaction changes
 and native mutators. The Store releases the authorizer and discards the proofs
 on success or error. Each new interval starts fresh, including after rollback.
 Connections with separate filesystem admissions or an existing caller
-authorizer retain their original verification path.
+authorizer retain their original verification path. Writer lease reissue
+uses its own interval under `BEGIN IMMEDIATE`. The principal and lease checks
+still run, and the Store releases the guard before rolling back that transaction.
 
 The same guard covers the source and exposure checks before a scientific
 publication. The exact revision read returns its validated document and
@@ -695,6 +704,25 @@ can share the document while each selection is checked separately. A change
 of identity, revision or digest requires a fresh read. Verification ends
 before the first publication effect. Any response reconciliation reads the
 committed state afresh.
+
+`WorkspaceStore.open_read_setup` holds one native read snapshot from the
+initial schema check through the Host's binding reads. It ends before
+semantic execution. An independent raw Capture, Capture Blob inventory or
+Evidence meaning read opens its own snapshot and authenticates its own cut.
+Reads inside an existing setup, recovery, checkpoint or sealed scope keep the
+owner's transaction and proof lifetime. Returning the Store object never
+extends a snapshot.
+
+The Linux [bridge supervisor](../../../../../systems/mathematical_research/packages/research_core/research_core/mission_bridge_worker.py)
+prepares the native schema declarations and original migration contract
+digests for versions 12 and 13 before forking. All in-memory schema builders
+close first. When the Host CLI has already loaded the workspace path, Store
+and recovery modules, the supervisor also imports the schema introduction,
+transition, journal origin and content page verifiers. A bare supervisor
+skips those imports to avoid initializing authority issuers. Each request
+runs in a fresh child with its own principal attestation, native library
+admission and Store checks. The supervisor opens no workspace and retains
+no request proofs.
 
 Within the native Store's owned immutable direct-read snapshot, successful
 schema10/12 transition, root6-start and exact writer-row proofs can be reused.

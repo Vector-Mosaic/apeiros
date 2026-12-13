@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { Worker } from 'node:worker_threads'
 
 import {
   RhObservationStore,
@@ -469,6 +470,140 @@ test('retention spans restarts and expires cursors without touching model result
   assert.equal((await readRhObservationRows(directory, 'second')).observations.length, 1)
   assert.equal(await fs.promises.readFile(path.join(modelResults, 'user-owned'), 'utf8'), 'unchanged')
 })
+
+for (const clean of [true, false]) {
+  test(`restart verifies and retires a ${clean ? 'closed' : 'crashed'} predecessor with one read-only worker`, async (t) => {
+    const directory = await runtime(t)
+    const prior = store(directory, 'prior')
+    prior.admit(observation('prior', 1), [content('first')])
+    await prior.flush()
+    prior.admit(observation('prior', 2), [content('second', 5)])
+    if (clean) await prior.close()
+    else await prior.flush() // No finalizer in the interrupted process.
+    const oldDir = path.join(directory, 'observations/prior')
+    const { observations } = await readRhObservationRows(directory, 'prior')
+    const firstPage = rhObservationContentFile(observations[0].content[0])
+    const residue = ['segment.3.3.jsonl', `content.${contentId}.3.11-14.txt`,
+      '.manifest.json.00000000-0000-0000-0000-000000000000.tmp']
+    for (const name of [...residue, 'unknown']) await fs.promises.writeFile(path.join(oldDir, name), 'old', { mode: 0o600 })
+
+    const scans: string[] = []
+    const readers = new Set<Worker>()
+    const send = Worker.prototype.postMessage
+    t.mock.method(Worker.prototype, 'postMessage', function (this: Worker, request: { kind: string }) {
+      readers.add(this)
+      scans.push(request.kind)
+      send.call(this, request)
+    })
+    const unlink = fs.promises.unlink.bind(fs.promises)
+    const retirementCuts: number[] = []
+    t.mock.method(fs.promises, 'unlink', async (file: fs.PathLike) => {
+      if (String(file) === path.join(oldDir, firstPage) || String(file) === path.join(oldDir, 'segment.1.1.jsonl')) {
+        retirementCuts.push((await readRhObservationManifest(directory, 'prior')).first_available_sequence)
+      }
+      return unlink(file)
+    })
+    const current = store(directory, 'current', { maxSegments: 1 })
+    current.admit(observation('current', 1))
+    await current.flush()
+    current.admit(observation('current', 2))
+    await current.close()
+    assert.equal(current.health().error_code, null)
+    assert.deepEqual(scans, ['residue', 'retired'])
+    assert.equal(readers.size, 1)
+    assert.equal([...readers][0].threadId, -1)
+    assert.deepEqual(retirementCuts, [2, 2])
+    const remaining = await readRhObservationManifest(directory, 'prior')
+    assert.equal(remaining.clean_shutdown, clean)
+    assert.deepEqual(remaining.coverage, [
+      { kind: 'cursor_expired', reason: 'diagnostic_retention', from_sequence: 1, to_sequence: 1 },
+      ...clean ? [] : [{ kind: 'uncertain_tail', reason: 'prior_process_uncommitted_tail', from_sequence: 3, to_sequence: null }],
+    ])
+    for (const name of [...residue, firstPage, 'segment.1.1.jsonl']) {
+      await assert.rejects(fs.promises.lstat(path.join(oldDir, name)), { code: 'ENOENT' })
+    }
+    assert.equal((await readRhObservationContent(directory, observations[1].content[0])).text, 'second')
+    assert.equal(await fs.promises.readFile(path.join(oldDir, 'unknown'), 'utf8'), 'old')
+  })
+}
+
+test('an incomplete predecessor audit degrades only diagnostics and retries before deleting residue', async (t) => {
+  const directory = await runtime(t)
+  const prior = store(directory, 'prior')
+  prior.admit(observation('prior', 1), [content('committed')])
+  await prior.close()
+  const oldDir = path.join(directory, 'observations/prior')
+  const oldManifest = await readRhObservationManifest(directory, 'prior')
+  const segment = path.join(oldDir, oldManifest.segments[0].file)
+  const original = await fs.promises.readFile(segment)
+  const orphan = path.join(oldDir, 'segment.2.2.jsonl')
+  await fs.promises.writeFile(orphan, 'orphan', { mode: 0o600 })
+  const current = store(directory, 'current')
+  const interrupted = t.mock.method(Worker.prototype, 'postMessage', function (this: Worker) { void this.terminate() })
+  current.admit(observation('current', 1))
+  await current.flush()
+  interrupted.mock.restore()
+  assert.equal(current.health().error_code, 'write_failed')
+  assert.equal(current.health().committed_sequence, 1)
+  assert.equal(await fs.promises.readFile(orphan, 'utf8'), 'orphan')
+
+  const damaged = Buffer.from(original)
+  damaged[0] ^= 1
+  await fs.promises.writeFile(segment, damaged)
+  current.admit(observation('current', 2))
+  await current.flush()
+  assert.equal(current.health().error_code, 'write_failed')
+  assert.equal(current.health().committed_sequence, 2)
+  assert.equal(await fs.promises.readFile(orphan, 'utf8'), 'orphan')
+  await fs.promises.writeFile(segment, original)
+  const unsafe = path.join(oldDir, `content.${contentId}.2.9-10.txt`)
+  await fs.promises.mkdir(unsafe)
+  await current.flush()
+  assert.equal(current.health().error_code, 'unsafe_path')
+  assert.equal(await fs.promises.readFile(orphan, 'utf8'), 'orphan')
+  assert.deepEqual(await readRhObservationManifest(directory, 'prior'), oldManifest)
+  await fs.promises.rmdir(unsafe)
+  current.admit(observation('current', 3))
+  await current.close()
+  assert.equal(current.health().error_code, null)
+  assert.equal(current.health().dropped_observations, 0)
+  assert.deepEqual((await readRhObservationRows(directory, 'current')).observations.map(row => row.sequence), [1, 2, 3])
+  await assert.rejects(fs.promises.lstat(orphan), { code: 'ENOENT' })
+})
+
+test('a visible predecessor retirement still needs a directory barrier before retry cleanup',
+  { skip: process.platform !== 'linux' }, async (t) => {
+    const directory = await runtime(t)
+    const prior = store(directory, 'prior')
+    prior.admit(observation('prior', 1), [content('first')])
+    await prior.flush()
+    prior.admit(observation('prior', 2), [content('second', 5)])
+    await prior.close()
+    const oldDir = path.join(directory, 'observations/prior')
+    const { observations } = await readRhObservationRows(directory, 'prior')
+    const page = path.join(oldDir, rhObservationContentFile(observations[0].content[0]))
+    const segment = path.join(oldDir, 'segment.1.1.jsonl')
+    const open = fs.promises.open.bind(fs.promises)
+    const barrier = t.mock.method(fs.promises, 'open', async (...args: Parameters<typeof fs.promises.open>) => {
+      const file = await open(...args)
+      if (String(args[0]) === oldDir) t.mock.method(file, 'sync', async () => { throw new Error('fixture barrier failure') })
+      return file
+    })
+    const current = store(directory, 'current', { maxSegments: 1 })
+    current.admit(observation('current', 1))
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await current.flush()
+      assert.equal(current.health().error_code, 'write_failed')
+      assert.equal((await readRhObservationManifest(directory, 'prior')).first_available_sequence, 2)
+      assert.equal(await fs.promises.readFile(page, 'utf8'), 'first')
+      assert.ok((await fs.promises.lstat(segment)).isFile())
+    }
+    barrier.mock.restore()
+    await current.close()
+    assert.equal(current.health().error_code, null)
+    for (const file of [page, segment]) await assert.rejects(fs.promises.lstat(file), { code: 'ENOENT' })
+    assert.equal((await readRhObservationContent(directory, observations[1].content[0])).text, 'second')
+  })
 
 test('disk reserve failure is isolated and recovery can commit subsequent source observations', async (t) => {
   const directory = await runtime(t)

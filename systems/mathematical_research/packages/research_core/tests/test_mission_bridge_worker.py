@@ -33,6 +33,9 @@ _MUTABLE = []
 _CONTEXT = ContextVar("fork_fixture_context", default="fresh")
 _ENV = "RH_BRIDGE_FIXTURE_MUTATION"
 _SCHEMA_SETUP = {"opened": 0, "open": set()}
+_STORE_OWNERS = ("workspace_paths", "workspace_store", "workspace_recovery")
+_VERIFIERS = ("native_schema13_introduction", "schema13_index_transition",
+              "schema13_journal_origin", "owner_content_pages")
 TIMEOUT = 10
 
 
@@ -70,18 +73,35 @@ def _dispatch(argv):
     if value.get("action") == "schema_cache":
         from research_core import native_store_profile as profile
         from research_core.native_store import _REQUEST_LIBRARY_ADMISSION
+        from research_core.workspace_schema import (
+            _expected_schema_object_digest_for_version, registered_schema_contract,
+        )
         before = profile.expected_schema_objects.cache_info()
         declarations = [profile.expected_schema_objects(version) for version in (12, 13)]
         after = profile.expected_schema_objects.cache_info()
+        historical_before = _expected_schema_object_digest_for_version.cache_info()
+        originals = [registered_schema_contract(version) for version in (12, 13)]
+        historical_after = _expected_schema_object_digest_for_version.cache_info()
         snapshot["schema_cache"] = {
+            "preloaded": [name for name in _STORE_OWNERS + _VERIFIERS
+                          if "research_core." + name in sys.modules],
             "before": before._asdict(), "after": after._asdict(),
+            "historical_misses": historical_after.misses - historical_before.misses,
+            "historical_hits": historical_after.hits - historical_before.hits,
+            "originals": originals,
             "digests": [hashlib.sha256(json.dumps(declaration, sort_keys=True).encode()).hexdigest()
                         for declaration in declarations],
             "library_admission": _REQUEST_LIBRARY_ADMISSION.get() is not None,
             "read_proofs": profile._DIRECT_READ_PROOFS.get() is not None,
+            "writer_proofs": profile._WRITER_VERIFICATION_PROOFS.get() is not None,
             "setup_connections_opened": _SCHEMA_SETUP["opened"],
             "setup_connections_still_open": len(_SCHEMA_SETUP["open"]),
         }
+        if "workspace_paths" in snapshot["schema_cache"]["preloaded"]:
+            from research_core import workspace_paths
+            principal = workspace_paths.attest_current_principal()
+            workspace_paths.verify_principal_attestation(principal)
+            snapshot["attested_pid"] = principal.process_id
         # This deliberately corrupts only a disposable child's inherited value.
         # The pristine parent and a later sibling must retain the original bytes.
         declarations[1][0].append({"fixture_child_mutation": value["tag"]})
@@ -162,7 +182,13 @@ def _fixture_main():
         # PR_SET_PDEATHSIG, not through test-driven worker cancellation.
         while True:
             signal.pause()
-    if mode == "--warm-worker-fixture":
+    warm = mode in {"--warm-worker-fixture", "--warm-host-worker-fixture"}
+    if mode == "--warm-host-worker-fixture":
+        # Match the real CLI imports before starting the pristine supervisor.
+        from importlib import import_module
+        for name in _STORE_OWNERS:
+            import_module("research_core." + name)
+    if warm:
         import sqlite3
         original_connect = sqlite3.connect
         class SetupConnection(sqlite3.Connection):
@@ -186,18 +212,20 @@ def _fixture_main():
     os.environ.pop(_ENV, None)
     return worker.run_worker(_dispatch, workspace_root=runtime,
         project_id="project.fixture", mission_id="mission.fixture",
-        runtime_dir=runtime, parent_pid=int(sys.argv[3]), warm=(mode == "--warm-worker-fixture"))
+        runtime_dir=runtime, parent_pid=int(sys.argv[3]), warm=warm)
 
 
 class _Harness:
-    def __init__(self, case, *, proxy=False, warm=False):
+    def __init__(self, case, *, proxy=False, warm=False, warm_host=False):
         self.case = case
         self.temporary = tempfile.TemporaryDirectory(prefix="rh-fork-parent-")
         self.runtime = Path(self.temporary.name).resolve()
         self.runtime.chmod(0o700)
-        if proxy and warm:
+        if proxy and (warm or warm_host):
             raise ValueError("warm fixture uses direct supervisor ownership")
         mode = "--host-fixture" if proxy else ("--warm-worker-fixture" if warm else "--worker-fixture")
+        if warm_host:
+            mode = "--warm-host-worker-fixture"
         self.process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()),
             mode, str(self.runtime), str(os.getpid())], stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
@@ -409,10 +437,13 @@ class MissionBridgeForkParentTests(unittest.TestCase):
             harness.assert_reaped(value["pid"])
             values.append(value)
             cached = value["schema_cache"]
+            self.assertEqual(cached["preloaded"], [])
             self.assertEqual(cached["before"]["misses"], 2)
             self.assertEqual(cached["before"]["currsize"], 2)
             self.assertEqual(cached["after"]["misses"], cached["before"]["misses"])
             self.assertEqual(cached["after"]["hits"], cached["before"]["hits"] + 2)
+            self.assertEqual((cached["historical_hits"], cached["historical_misses"]), (2, 0))
+            self.assertEqual([row["schema_version"] for row in cached["originals"]], [12, 13])
             self.assertFalse(cached["library_admission"])
             self.assertFalse(cached["read_proofs"])
             self.assertGreater(cached["setup_connections_opened"], 0)
@@ -420,7 +451,24 @@ class MissionBridgeForkParentTests(unittest.TestCase):
             self.assertEqual((value["prior"], value["context"], value["environment"]),
                              ([], "fresh", None))
         self.assertEqual(values[0]["schema_cache"]["digests"], values[1]["schema_cache"]["digests"])
+        self.assertEqual(values[0]["schema_cache"]["originals"], values[1]["schema_cache"]["originals"])
         self.assertNotEqual(values[0]["pid"], values[1]["pid"])
+        harness.shutdown()
+
+    def test_host_warms_verifier_code_but_each_child_attests_its_own_process(self):
+        harness = _Harness(self, warm_host=True)
+        for tag in ("first", "second"):
+            invocation = harness.invoke(tag, action="schema_cache")
+            value = harness.entered(invocation)
+            harness.complete(invocation[0])
+            harness.assert_reaped(value["pid"])
+            cached = value["schema_cache"]
+            self.assertEqual(cached["preloaded"], list(_STORE_OWNERS + _VERIFIERS))
+            self.assertFalse(cached["library_admission"] or cached["read_proofs"] or cached["writer_proofs"])
+            self.assertEqual(cached["setup_connections_still_open"], 0)
+            self.assertEqual(value["attested_pid"], value["pid"])
+            self.assertNotEqual(value["attested_pid"], harness.worker_pid)
+            self.assertEqual((value["prior"], value["context"], value["environment"]), ([], "fresh", None))
         harness.shutdown()
 
     def test_response_and_progress_are_not_terminal_child_completion(self):
@@ -587,6 +635,8 @@ class MissionBridgeForkParentTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] in {"--worker-fixture", "--warm-worker-fixture", "--host-fixture"}:
+    if len(sys.argv) > 1 and sys.argv[1] in {
+        "--worker-fixture", "--warm-worker-fixture", "--warm-host-worker-fixture", "--host-fixture",
+    }:
         raise SystemExit(_fixture_main())
     unittest.main()

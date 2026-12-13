@@ -7,7 +7,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { boundaryErrorLogFields, GoalEpochMissionConsistencyError, managedRegistrationAdmissionReady, ManagedParticipantRecoveryPreflightError, resolveGoalEpochInstructions, undeliveredManagedHelperTool } from '../../../packages/codex-thread-core/dist/index.js'
 
 import type {
-  CodexAppServerBoundaryOptions, CodexExecutionObservation, DynamicToolCall, DynamicToolCallResult, DynamicToolSpec,
+  CodexAppServerBoundaryOptions, CodexExecutionObservation, DynamicToolCall, DynamicToolCallResult, DynamicToolSpec, PendingManagedToolCheck,
   GoalEpochDiagnosticEvent, GoalEpochMaterializedIdentity, GoalEpochNativeMaterialObservation,
   GoalEpochNativeMaterialCustodyOutcome, GoalEpochOperationContext, GoalEpochStopContext, ManagedToolParkEvent,
   ManagedParticipantControl, ManagedParticipantContinuingCommand,
@@ -79,7 +79,7 @@ export interface ParticipantBoundaryCallbacks {
   prepareManagedHelperTool?: CodexAppServerBoundaryOptions['prepareManagedHelperTool']
   onGoalEpochDiagnostic(event: GoalEpochDiagnosticEvent): void
   onExecutionObservation(event: CodexExecutionObservation): RhObservationPosition | void
-  isIndependentDynamicToolRead(call: DynamicToolCall, context: GoalEpochOperationContext): boolean
+  isIndependentDynamicToolRead: NonNullable<CodexAppServerBoundaryOptions['isIndependentDynamicToolRead']>
   preflightDynamicToolCall?(call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult | null>
   onDynamicToolCall(call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult>
   onManagedToolParkedBeforeDispatch?(call: DynamicToolCall, context: GoalEpochOperationContext, event: ManagedToolParkEvent): Promise<DynamicToolCallResult | null>
@@ -102,7 +102,7 @@ export interface ParticipantBoundaryFactory {
 export interface ParticipantOperationalControl {
   admit<T>(admission: () => Promise<T>, order?: 'ordered' | 'scientific_material', timings?: WriterTimings,
     waiting?: AbortSignal): Promise<T>
-  settle<T>(settlement: () => Promise<T>, order?: 'ordered' | 'scientific_material' | 'materialization'): Promise<T>
+  settle<T>(settlement: () => Promise<T>, order?: 'ordered' | 'scientific_material' | 'materialization', timings?: WriterTimings): Promise<T>
   blocked(): boolean
   isShuttingDown?(): boolean
   quotaOnlyBlocked?(): boolean
@@ -162,6 +162,9 @@ function records(value: JsonObject): RecordRead[] {
 function result(value: JsonObject): JsonObject { return object(value.result, 'original owner result') }
 function operationId(executionId: string, callId: string): string {
   return createHash('sha256').update(`${executionId}\0${callId}`).digest('hex')
+}
+function participantToolId(executionId: string, rootThreadId: string, threadId: string, callId: string): string {
+  return operationId(executionId, threadId === rootThreadId ? callId : `${threadId}\0${callId}`)
 }
 // Native GoalService limits an objective to 4000 Unicode characters. The full
 // scientific purpose remains owner data in initial context and the Core record;
@@ -254,8 +257,7 @@ function ownUnconfirmedScientificSubmission(original: ParticipantOperationState 
     || source.threadId !== recipient.nativeThreadId) return null
   // Helpers share their parent's Core binding. The source and the Host-assigned
   // operation ID identify the exact native author of this private submission.
-  const callKey = source.threadId === original.binding.nativeThreadId ? source.callId : `${source.threadId}\0${source.callId}`
-  if (operationId(recipient.executionId, callKey) !== original.operationId) return null
+  if (participantToolId(recipient.executionId, original.binding.nativeThreadId, source.threadId, source.callId) !== original.operationId) return null
   return { status: 'host_retained_submission_outcome_unconfirmed', request: original.request,
     custody_reference: { reference: `participant-operation:${original.binding.executionId}#${original.operationId}`, identity: `sha256:${original.requestDigest}` } }
 }
@@ -580,21 +582,56 @@ function helperRequiresParent(call: DynamicToolCall): boolean {
     || (call.tool === 'rh_mission_organization' && !['usage', 'read', 'list', 'original_operation'].includes(String(input.operation)))
 }
 
-function isIndependentParticipantRead(call: DynamicToolCall): boolean {
+/** Retained descriptions also use mode. Scheduling and execution must agree
+ * about the selector before allowing a request to pass the effect queue. */
+function participantMessageRequest(args: JsonObject): JsonObject | null {
+  if (args.mode === undefined) return args
+  const { mode, ...fields } = args
+  return fields.operation !== undefined && fields.operation !== mode ? null : { ...fields, operation: mode }
+}
+
+function isIndependentParticipantRead(call: DynamicToolCall, context: GoalEpochOperationContext,
+  hasPending?: PendingManagedToolCheck): boolean {
   if (['rh_mission_research_read', 'rh_mission_page', 'rh_mission_research_read_page', 'rh_mission_inspect'].includes(call.tool)) return true
   if (call.tool === 'rh_mission_calculation') {
     const args = call.arguments
     return args !== null && typeof args === 'object' && !Array.isArray(args)
       && Object.keys(args).length === 1 && (args as JsonObject).action === 'usage'
   }
+  if (call.tool === 'rh_mission_message') {
+    const args = call.arguments
+    if (!args || typeof args !== 'object' || Array.isArray(args)) return false
+    const request = participantMessageRequest(args as JsonObject)
+    if (!request) return false
+    if (request.operation === 'usage') return Object.keys(request).length === 1
+    // Listing can initialize the index and repair a missing quota handoff.
+    // A delivery receipt must not overtake this family's sends or attention notes.
+    return request.operation === 'read' && typeof request.message_id === 'string' && /^[0-9a-f]{64}$/.test(request.message_id)
+      && Object.keys(request).every(key => ['operation', 'message_id', 'receipt_only'].includes(key))
+      && (request.receipt_only === undefined || typeof request.receipt_only === 'boolean')
+      && hasPending?.(pending => pending.tool === 'rh_mission_message' && !pending.independentRead) === false
+  }
   if (call.tool !== 'rh_mission' && call.tool !== 'rh_mission_organization') return false
-  // These guides authenticate against current participant authority but need
-  // no earlier write to finish. Both guides accept the same targeted form.
   let request: ReturnType<typeof modelMissionCall>
   try { request = modelMissionCall(call.arguments) } catch { return false }
-  if (request.operation !== 'usage') return false
   const keys = Object.keys(request.input)
-  return keys.length === 0 || (keys.length === 1 && typeof request.input.for_operation === 'string')
+  if (request.operation === 'usage') return keys.length === 0 || (keys.length === 1 && typeof request.input.for_operation === 'string')
+  // Each owner checks the current authority and selection in its read scope.
+  // A concurrent read may precede an unfinished save. A new call after its
+  // acknowledgement sees a fresh cut, subject to any selected revision/cursor.
+  if (call.tool === 'rh_mission') return (request.operation === 'orient' && keys.length === 0)
+    || (request.operation === 'retrieve' && typeof request.input.mode === 'string' && request.input.mode.length > 0)
+  if (request.operation === 'read' || request.operation === 'list') return true
+  if (request.operation !== 'original_operation' || keys.length !== 1) return false
+  const id = request.input.operation_id
+  const execution = context.executionId
+  if (!execution || !hasPending || typeof id !== 'string' || !/^[0-9a-f]{64}$/.test(id)) return false
+  // A recovery of the *same* queued or running request keeps its place. A
+  // commission or command collection can also create separately named receipts.
+  // Leave those and explicit source-execution lookups on the ordered path.
+  return hasPending(pending =>
+    (!pending.independentRead && ['rh_mission_organization', 'rh_mission_calculation'].includes(pending.tool))
+    || participantToolId(execution, context.rootThreadId, pending.threadId, pending.callId) === id) === false
 }
 
 const participantOrganizationWrites = new Set(['establish_investigation', 'revise_investigation',
@@ -2283,7 +2320,7 @@ export class ParticipantMissionHost {
     const binding = this.binding(execution)
     const helper = context.internalHelper === true
     const recipient = helper ? { ...binding, nativeThreadId: call.threadId } : binding
-    const originalId = operationId(executionId, helper ? `${call.threadId}\0${call.callId}` : call.callId)
+    const originalId = participantToolId(executionId, context.rootThreadId, call.threadId, call.callId)
     const originalRequest = { tool: call.tool, arguments: call.arguments,
       ...(helper ? { native_actor: { root_thread_id: context.rootThreadId, parent_thread_id: context.parentThreadId,
         thread_id: call.threadId, turn_id: call.turnId, call_id: call.callId } } : {}) }
@@ -2302,16 +2339,10 @@ export class ParticipantMissionHost {
       this.helperInputOpportunity({ executionId, rootThreadId: context.rootThreadId, parentThreadId: member.parentThreadId,
         threadId: call.threadId, turnId: call.turnId }, execution.participantId)
     }
-    // Some retained native tool descriptions introduce the operation selector as 'mode'.
-    // Resolve it once, for both effect classification and the communication owner.
-    let messageRequest = argumentsObject
-    if (call.tool === 'rh_mission_message' && argumentsObject.mode !== undefined) {
-      const { mode, ...fields } = argumentsObject
-      if (fields.operation !== undefined && fields.operation !== mode) {
-        return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ status: 'rejected',
-          error: { code: 'participant_message_selector_conflict', message: 'Use one message operation. When both mode and operation are supplied they must agree.' } }) }] }
-      }
-      messageRequest = { ...fields, operation: mode }
+    const messageRequest = call.tool === 'rh_mission_message' ? participantMessageRequest(argumentsObject) : argumentsObject
+    if (!messageRequest) {
+      return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ status: 'rejected',
+        error: { code: 'participant_message_selector_conflict', message: 'Use one message operation. When both mode and operation are supplied they must agree.' } }) }] }
     }
     const isPeerDiscussCall = call.tool === PEER_DISCUSS_TOOL_NAME
       || (call.tool === 'rh_mission_organization' && String(argumentsObject.operation) === PEER_DISCUSS_ORGANIZATION_OPERATION)
@@ -3137,25 +3168,41 @@ export class ParticipantMissionHost {
           : context.depth < 1 || context.parentThreadId !== observation.parentThreadId || observation.parentThreadId === observation.childThreadId)) {
       throw new Error('Material observation has no exact execution custody or native lineage')
     }
+    // Core keys custody to the native observation, independent of the active
+    // turn when its settlement eventually reaches the front of the queue.
+    const timings = this.observer ? new ParticipantTimings() : undefined
+    const finish = timings?.start('host_total')
+    const custodyContext = { ...context, turnId: null }
+    let failed = true
     try {
       // Core authenticates custody through the independently managed parent.
       // Native authorship remains distinct; neither a child thread nor its text
       // acquires the parent's scientific mutation authority.
-      const output = await this.requireControl().settle(() => this.bridge.captureParticipantMaterialObservation({
-        observation_id: observation.observationId, material_kind: observation.materialKind, content: observation.content,
-        native_lineage: { root_thread_id: observation.rootThreadId, parent_thread_id: observation.parentThreadId,
-          child_thread_id: observation.childThreadId },
-      }, this.binding(execution)), 'scientific_material')
+      const output = await this.requireControl().settle(() => timeParticipantStage(timings, 'bridge_call', () => {
+        const binding = this.binding(execution)
+        const material = {
+          observation_id: observation.observationId, material_kind: observation.materialKind, content: observation.content,
+          native_lineage: { root_thread_id: observation.rootThreadId, parent_thread_id: observation.parentThreadId,
+            child_thread_id: observation.childThreadId },
+        }
+        if (!this.observer) return this.bridge.captureParticipantMaterialObservation(material, binding)
+        const stages = ownerTimingObserver(this.observer, binding, custodyContext, observation.observationId, 'rh_native_material_capture')
+        return this.bridge.captureParticipantMaterialObservation(material, binding, undefined, stages)
+      }), 'scientific_material', timings)
       if (typeof output.material_id !== 'string' || !output.material_id.startsWith('capture:') || output.material_id.length === 8
           || !Number.isSafeInteger(output.revision) || Number(output.revision) < 1
           || output.custody_status !== 'store_cas_verified' || output.canonical_effect !== 'none') {
         throw new Error('Participant native material capture returned no verified custody receipt')
       }
+      failed = false
       return { status: 'captured', observationId: observation.observationId,
         captureRef: { materialId: output.material_id, revision: Number(output.revision) } }
     } catch (error) {
       await this.state.update(state => { state.materialCustodyFailures.push({ execution_id: executionId, participant_id: execution.participantId, observation_id: observation.observationId, material_kind: observation.materialKind, error: wireError(error) }) })
       throw error
+    } finally {
+      finish?.(failed)
+      if (this.observer) timings?.publishMaterial(this.observer, executionId, custodyContext, observation.observationId)
     }
   }
 

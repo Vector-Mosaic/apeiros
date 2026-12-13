@@ -338,6 +338,57 @@ test('maintenance startup refusal needs the native completion on the original in
   await assert.rejects(verifyPeerNativeFiles(held.proof),/canonical_original_changed/)
 })
 
+test('maintenance startup refusal binds a NUL in the original helper argv to its exact producer and closed family', async t => {
+  const {f,owner,refusal,helper,event,writeRecord} = await maintenanceRefusalFixture(t)
+  const runtime = owner.native_runtime
+  const legacy = {...runtime}
+  const producer = {version:'0.177.2',sha256:'4e02bcce34b6f6bd421fcbc1cda5e25b94a2fbfbfc9187a94f70999c8bf2c847'}
+  Object.assign(runtime,producer)
+  const item = {...event.payload.item,command:['/bin/sh','-c','echo before\0after'],
+    aggregated_output:'Failed to create unified exec process: nul byte found in provided data'}
+  const payload = {...event.payload,item}
+  const record = {...event,payload}
+  const target = await writeRecord(record)
+  const read = (selector = target) => maintenanceRefusalOriginals([selector],f.execution,f.before)
+  const originals = await read()
+  assert.deepEqual(originals,[{canonical_line:JSON.stringify(record)+'\n'}])
+  const held = inspectMaintenanceFamily(f.execution,f.row,f.before,'pause','pause',[],[target])
+  assert.equal(held.proof.basis,'held_native_startup_refusals')
+  const physical = {basis:'verified_service_cgroup_closure',observed_at:stoppedAt,evidence_sha256:'b'.repeat(64)}
+  const close = () => stoppedPendingOutputFamily(f.execution,f.row,f.before,f.after,'pause',physical,'pause',[],[],undefined,[target])
+  const result = close()
+  assert.deepEqual(result.helpers[0]?.commands,[command,{...refusal,descendantStatus:'settled'}])
+  assert.equal(result.helpers[0]?.finalCommandSequence,1)
+  assert.equal(refusal.descendantStatus,'unestablished')
+  helper.control.commandSequence++
+  assert.throws(close,/command_coverage_incomplete/)
+  helper.control.commandSequence--
+  Object.assign(refusal,{processId:'197'})
+  assert.throws(close,/startup_refusal_member_changed/)
+  Object.assign(refusal,{processId:null})
+  for (const change of [{version:legacy.version},{sha256:legacy.sha256},{sha256:'a'.repeat(64)},
+    {approval_policy:'on-request'},{environment:'remote'},legacy]) {
+    Object.assign(runtime,change)
+    await assert.rejects(read(),/native_runtime_changed|not_original_startup_refusal/)
+    Object.assign(runtime,legacy,producer)
+  }
+  for (const change of [
+    {command:['/bin/sh','-c','echo before\\0after']},{command:['/bin/sh','-c','echo before\\u0000after']},
+    {command:['/bin/sh','-c','echo beforeafter']},{command:['/bin/sh',null,'echo before\0after']},
+    {process_id:'197'},{process_id:null},{processId:'197'},{exit_code:0},{status:'completed'},
+    {source:'unified_exec_interaction'},{duration:{secs:0,nanos:1}},{cwd:f.execution.workspaceRoot+'/other'},
+    {aggregated_output:item.aggregated_output+'\n'},{aggregated_output:event.payload.item.aggregated_output},
+  ]) {
+    await assert.rejects(read(await writeRecord({...record,payload:{...payload,item:{...item,...change}}})),/not_original_startup_refusal/)
+  }
+  await assert.rejects(read(await writeRecord({...record,payload:{...payload,started_at_ms:payload.started_at_ms-1}})),/not_original_startup_refusal/)
+  await assert.rejects(read(await writeRecord({...record,timestamp:observedAt})),/not_original_startup_refusal/)
+  // Restart replays the retained original, still bound to the original byte range and digest.
+  await writeRecord(record)
+  assert.deepEqual(await maintenanceRefusalOriginals([target],f.execution,f.before,originals),originals)
+  await assert.rejects(maintenanceRefusalOriginals([target],f.execution,f.before,[{canonical_line:JSON.stringify(event)+'\n'}]),/digest_changed/)
+})
+
 test('another unaccounted command or duplicate selector prevents maintenance family closure', async t => {
   const {f,refusal,helper,prior,target} = await maintenanceRefusalFixture(t)
   const inspect = (targets = [target]) => inspectMaintenanceFamily(f.execution,f.row,f.before,'pause','pause',[],targets)

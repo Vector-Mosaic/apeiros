@@ -4,6 +4,7 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { isDeepStrictEqual as same } from 'node:util'
 import { managedInitialTurnDigest, isNativeArgumentListStartupRefusal, isQualifiedNativeArgumentListStartupRefusal, NATIVE_STARTUP_REFUSAL_EXECUTABLE_SHA256,
+  isQualifiedNativeNulStartupRefusal, NATIVE_NUL_STARTUP_REFUSAL_EXECUTABLE_SHA256, NATIVE_NUL_COMMAND_DISPLAY,
   type ManagedParticipantCommand } from '../../../packages/codex-thread-core/dist/index.js'
 import type { JsonObject } from './mission-bridge.js'
 import { isCollectionSettled, participantRequestBindingMetadata, type ParticipantClosedNativeCustody,
@@ -69,9 +70,10 @@ function failedCommandSource(target: CommandTarget, execution: ParticipantExecut
   const owner = owners[0]!, files = rows(owner.canonical_fds).filter(f => f.path === source.path)
   requireFact(files.length === 1 && natural(files[0]!.bytes) && source.end_byte <= files[0]!.bytes, 'failed_command_original_unbound')
   const runtime = object(owner.native_runtime)
-  requireFact(runtime.version === '0.169.0' && (memberRefusal
-    || (isHelperCommand(target) ? /^[0-9a-f]{64}$/.test(text(runtime.sha256)) : runtime.sha256 === NATIVE_STARTUP_REFUSAL_EXECUTABLE_SHA256))
-    && runtime.approval_policy === 'never' && runtime.environment === 'local', 'failed_command_native_runtime_changed')
+  const producer = runtime.version === '0.169.0'
+    ? memberRefusal || (isHelperCommand(target) ? /^[0-9a-f]{64}$/.test(text(runtime.sha256)) : runtime.sha256 === NATIVE_STARTUP_REFUSAL_EXECUTABLE_SHA256)
+    : memberRefusal && runtime.version === '0.177.2' && runtime.sha256 === NATIVE_NUL_STARTUP_REFUSAL_EXECUTABLE_SHA256
+  requireFact(producer && runtime.approval_policy === 'never' && runtime.environment === 'local', 'failed_command_native_runtime_changed')
   return {file:files[0]!, runtime, owner}
 }
 
@@ -154,8 +156,14 @@ function verifyFailedCommand(target: CommandTarget, execution: ParticipantExecut
   } else {
     const projection = {type:'commandExecution',id:item.id,source:'unifiedExecStartup',processId:null,
       status:item.status,exitCode:item.exit_code,aggregatedOutput:item.aggregated_output,durationMs:0}
+    // A printed diagnostic or a literal backslash escape is insufficient.
+    // Require the NUL in the original argv before projecting the native item.
+    const qualified = memberRefusal && (runtime.version === '0.169.0'
+      ? isQualifiedNativeArgumentListStartupRefusal(text(runtime.sha256),projection)
+      : !Object.hasOwn(item,'processId') && item.command.some(arg => arg.includes('\0'))
+        && isQualifiedNativeNulStartupRefusal(text(runtime.sha256),{...projection,command:NATIVE_NUL_COMMAND_DISPLAY}))
     requireFact(!Object.hasOwn(item,'process_id') && same(duration,{secs:0,nanos:0}) && (memberRefusal
-      ? isQualifiedNativeArgumentListStartupRefusal(text(runtime.sha256),projection) && natural(owner.start_unix_ms)
+      ? qualified && natural(owner.start_unix_ms)
         && natural(body.started_at_ms) && body.started_at_ms === body.completed_at_ms && body.completed_at_ms === time(event.timestamp)
         && owner.start_unix_ms <= body.started_at_ms && body.started_at_ms <= time(before.observed_at)
       : isNativeArgumentListStartupRefusal(projection)), 'failed_command_not_original_startup_refusal')

@@ -19,6 +19,7 @@ import {
   isManagedParticipantLostSession,
   isNativePreExecStartupRefusal,
   isQualifiedNativeArgumentListStartupRefusal,
+  isQualifiedNativeNulStartupRefusal,
   isNativeMissingPathStartupRefusal,
   NATIVE_PRE_EXEC_STARTUP_REFUSAL_EXECUTABLE_SHA256,
   NATIVE_STARTUP_REFUSAL_EXECUTABLE_SHA256,
@@ -303,6 +304,12 @@ export type DynamicToolCall = {
   namespace: string | null
   arguments: unknown
 }
+
+type PendingManagedTool = Readonly<Pick<DynamicToolCall, 'threadId' | 'callId' | 'tool'> & { independentRead: boolean }>
+
+/** Synchronous admission check across the managed root and its helpers. A
+ * native operation without a dynamic call identity counts as a conflict. */
+export type PendingManagedToolCheck = (matches: (pending: PendingManagedTool) => boolean) => boolean
 
 export type DynamicToolContentItem =
   | { type: 'inputText'; text: string }
@@ -626,8 +633,10 @@ export type CodexAppServerBoundaryOptions = {
     call: DynamicToolCall,
     context: GoalEpochOperationContext,
   ) => Promise<DynamicToolCallResult>
-  /** The semantic owner may identify reads independent of pending owner effects. */
-  isIndependentDynamicToolRead?: (call: DynamicToolCall, context: GoalEpochOperationContext) => boolean
+  /** The semantic owner may identify reads independent of pending owner effects.
+   * A read requiring the family check stays ordered when it is unavailable. */
+  isIndependentDynamicToolRead?: (call: DynamicToolCall, context: GoalEpochOperationContext,
+    hasPending?: PendingManagedToolCheck) => boolean
   /** A missing helper binding can be verified before admitting this original
    * to the effect queue. An already bound caller returns null synchronously. */
   prepareManagedHelperTool?: (call: DynamicToolCall, context: GoalEpochOperationContext) => Promise<DynamicToolCallResult | null> | null
@@ -795,7 +804,7 @@ type ManagedParticipantRecord = {
   lostSessions?: Map<string, string>
   /** Also fences original helpers rediscovered from the root's graph after the Host's last census. */
   currentSessionHistoryOnly?: boolean
-  pendingOwnerCalls: Set<string>
+  pendingOwnerCalls: Set<string | PendingManagedTool>
   /** Shared by ordered calls admitted under this root turn before its next park. */
   queuedRootToolTurn?: { turnId: string; plannedPauseId?: string; completed?: true }
   inputQueue: Promise<void>
@@ -812,6 +821,7 @@ type GoalEpochDiagnosticEventInput = Readonly<
 type CachedDynamicToolCall = {
   fingerprint: string
   result: Promise<DynamicToolCallResult>
+  independentRead: boolean
   helperRefusedBeforeDispatch?: boolean
   timings: { owner_queue_wait_ms?: number; owner_execution_ms?: number }
 }
@@ -4267,9 +4277,25 @@ export class CodexAppServerBoundary
     const caller = this.operationContext(binding, call.turnId, operationSignal, !sharedResearchRead)
     const context = internalHelper ? { ...caller, rootCustodyId: binding.runtime.managed?.custodyId ?? undefined,
       helperCustodyId: this.managedParticipants.get(call.threadId)?.custodyId ?? undefined } : caller
-    let independentRead = sharedResearchRead
-    if (!independentRead) {
-      try { independentRead = this.options.isIndependentDynamicToolRead?.(call, context) === true }
+    const managed = binding.runtime.managed
+    // An exact replay shares the original scheduling and response-lifetime
+    // decision even when the operations ahead of it have since completed.
+    let independentRead = cached?.independentRead ?? sharedResearchRead
+    if (!cached && !independentRead) {
+      // Only a receipt lookup needs to walk the pending calls. All dynamic
+      // calls, including helpers awaiting binding, reserve on the root. Native
+      // controls also occupy a slot on the member they target.
+      const hasPending: PendingManagedToolCheck | undefined = managed ? matches => {
+        if (this.managedParticipants.get(admittedBinding.rootThreadId) !== managed) return true
+        for (const member of this.managedParticipants.values()) {
+          if (member.identity.executionId !== managed.identity.executionId) continue
+          for (const pending of member.pendingOwnerCalls) {
+            if (typeof pending === 'string' || matches(pending)) return true
+          }
+        }
+        return false
+      } : undefined
+      try { independentRead = this.options.isIndependentDynamicToolRead?.(call, context, hasPending) === true }
       catch { /* Unknown classification keeps the ordinary ordered owner route. */ }
     }
     const callerEnded = (): boolean => operationSignal.aborted || admittedBinding.runtime.stopping ||
@@ -4286,7 +4312,6 @@ export class CodexAppServerBoundary
         : descendant ? `descendant ${descendantToolGrantLabel(delegatedGrant!.family)} grant is no longer active`
           : 'dynamic tool caller is no longer active' }],
     })
-    const managed = binding.runtime.managed
     const activeLifetime = managed?.inactive
     let verifiedHelperSession: string | null = null
     let preparingHelper = false
@@ -4414,12 +4439,13 @@ export class CodexAppServerBoundary
     // Reserve the identity during admission, before either lane starts. Two
     // simultaneous duplicate reads must never invoke the owner twice.
     const result = deferred<DynamicToolCallResult>()
-    original = { fingerprint, result: result.promise, timings }
+    original = { fingerprint, result: result.promise, timings, independentRead }
     this.dynamicToolCalls.set(key, original)
-    if (admittedBinding.runtime.managed) {
-      const managed = admittedBinding.runtime.managed
-      managed.pendingOwnerCalls.add(key)
-      void result.promise.then(() => managed.pendingOwnerCalls.delete(key), () => managed.pendingOwnerCalls.delete(key))
+    if (managed) {
+      const pending = Object.freeze({ threadId: call.threadId, callId: call.callId, tool: call.tool, independentRead })
+      managed.pendingOwnerCalls.add(pending)
+      const settled = () => managed.pendingOwnerCalls.delete(pending)
+      void result.promise.then(settled, settled)
     }
     void result.promise.catch(() => undefined)
     const execute = async (refusal?: DynamicToolCallResult): Promise<void> => {
@@ -5144,6 +5170,7 @@ export class CodexAppServerBoundary
       ((this.options.goalPolicy?.nativeStartupRefusalQualified === true && isNativePreExecStartupRefusal(item)) ||
         (producer === NATIVE_PRE_EXEC_STARTUP_REFUSAL_EXECUTABLE_SHA256 && isNativePreExecStartupRefusal(item)) ||
         isQualifiedNativeArgumentListStartupRefusal(producer, item) ||
+        isQualifiedNativeNulStartupRefusal(producer, item) ||
         (producer === NATIVE_STARTUP_REFUSAL_EXECUTABLE_SHA256 && isNativeMissingPathStartupRefusal(item)))
     const previouslyFailedWithoutProcess = prior?.processId === null && prior.status === 'failed' && prior.descendantStatus === 'settled'
     const differentProcess = prior && typeof item.processId === 'string' &&

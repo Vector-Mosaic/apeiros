@@ -67,9 +67,20 @@ def _require_single_thread():
 
 
 def _warm_immutable_setup():
+    from importlib import import_module
     from .native_store import casefold_configuration
     from .native_store_profile import expected_schema_objects
-    from .workspace_schema import load_migrations
+    from .workspace_schema import load_migrations, registered_schema_contract
+
+    # The Host CLI already owns these imports. Do not initialize principal,
+    # writer or recovery issuers in a bare supervisor just to preload code.
+    # The verifier implementations do no admission or database work at import.
+    owners = ("workspace_paths", "workspace_store", "workspace_recovery")
+    if all(sys.modules.get(f"{__package__}.{name}") is not None for name in owners):
+        for name in ("native_schema13_introduction", "schema13_index_transition",
+                     "schema13_journal_origin", "owner_content_pages"):
+            import_module("." + name, __package__)
+
     load_migrations()
     casefold_configuration()
     # Match the explicit version keys used by physical-contract verification.
@@ -77,6 +88,9 @@ def _warm_immutable_setup():
     # otherwise rebuilds both immutable :memory: schemas in every child.
     for schema_version in (12, 13):
         expected_schema_objects(schema_version)
+        # Native introductions also authenticate the original, pre-native
+        # generation. Only the registered migration digests survive the fork.
+        registered_schema_contract(schema_version)
     # All schema builder :memory: connections have closed before any fork.
 
 

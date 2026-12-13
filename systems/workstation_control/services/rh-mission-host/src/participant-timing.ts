@@ -94,16 +94,26 @@ export class ParticipantTimings {
   }
 
   publish(observer: MissionExecutionObserver, executionId: string, call: DynamicToolCall, context: GoalEpochOperationContext): void {
-    if (this.replayed) return
+    if (!this.replayed) this.publishTiming(observer, executionId, context, call.callId, call.tool, call)
+  }
+
+  /** Native custody has an observation ID and no tool selector or turn on the Core timing row. */
+  publishMaterial(observer: MissionExecutionObserver, executionId: string, context: GoalEpochOperationContext,
+    observationId: string): void {
+    this.publishTiming(observer, executionId, context, observationId, 'rh_native_material_capture')
+  }
+
+  private publishTiming(observer: MissionExecutionObserver, executionId: string, context: GoalEpochOperationContext,
+    id: string, tool: string, call?: DynamicToolCall): void {
     try {
       observer.observe({
         phase: 'processed', kind: 'tool', source_method: 'rh_mission/participant_operation_timing',
         received_at: new Date().toISOString(), source_time: null, caused_by: null,
         identity: { root_thread_id: context.rootThreadId, thread_id: context.callerThreadId,
-          parent_thread_id: context.parentThreadId, turn_id: context.turnId, item_id: null, operation_id: call.callId },
-        summary: 'Participant Host numeric stage timings', details: { tool_name: call.tool },
-        contents: [{ content_key: `${executionId}:${context.callerThreadId}:${call.callId}:participant-stage-timings`,
-          field: 'result', text: JSON.stringify({ action: knownAction(call), host_stage_timings: this.stages }),
+          parent_thread_id: context.parentThreadId, turn_id: context.turnId, item_id: null, operation_id: id },
+        summary: 'Participant Host numeric stage timings', details: { tool_name: tool },
+        contents: [{ content_key: `${executionId}:${context.callerThreadId}:${id}:participant-stage-timings`,
+          field: 'result', text: JSON.stringify({ action: call && knownAction(call), host_stage_timings: this.stages }),
           update_mode: 'snapshot', complete: true }],
       }, executionId)
     } catch { /* A missing diagnostic cannot change the original tool reply. */ }

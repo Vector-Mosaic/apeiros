@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { parentPort, Worker, workerData } from 'node:worker_threads'
 
 import {
   RH_OBSERVATION_SCHEMA_VERSION,
@@ -234,7 +235,7 @@ async function unlinkPrivateFile(directory: string, name: string): Promise<void>
   await requireDirectory(directory)
   try {
     const stat = await fs.promises.lstat(path.join(directory, name))
-    if (!stat.isFile() || stat.isSymbolicLink()) throw new ObservationStoreError('unsafe_path')
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) throw new ObservationStoreError('unsafe_path')
     await fs.promises.unlink(path.join(directory, name))
   } catch (error) { if (!isAbsent(error)) throw error }
 }
@@ -263,6 +264,51 @@ async function readSegment(directory: string, segment: RhObservationStoreSegment
   }
   if (rows[0]?.sequence !== segment.first_sequence || previous !== segment.last_sequence) throw new ObservationStoreError('write_failed')
   return rows
+}
+
+async function segmentContentNames(directory: string, segment: RhObservationStoreSegment): Promise<string[]> {
+  const rows = await readSegment(directory, segment)
+  return rows.flatMap(row => row.content.map(rhObservationContentFile))
+}
+
+// A restart can have hundreds of thousands of retained receipts. Run their
+// complete integrity checks outside the native event loop, one segment at a
+// time. Only uncommitted names or a single retired segment's page names cross
+// back. This reader never changes a manifest or removes a file.
+type PriorScan =
+  | { kind: 'residue'; incarnation: string; segments: RhObservationStoreSegment[] }
+  | { kind: 'retired'; incarnation: string; segment: RhObservationStoreSegment }
+type PriorResult = string[] | ObservationStoreError['code']
+
+async function scanPrior(runtimeDir: string, request: PriorScan): Promise<string[]> {
+  const directory = await requireStoreDirectory(runtimeDir, request.incarnation)
+  if (request.kind === 'retired') return segmentContentNames(directory, request.segment)
+
+  // Subtract verified references from the actual directory listing. This
+  // avoids retaining a second full index of reconstructed content names.
+  const residue = new Map<string, boolean>()
+  for (const entry of await fs.promises.readdir(directory, { withFileTypes: true })) {
+    if (SEGMENT_FILE.test(entry.name) || CONTENT_FILE.test(entry.name) || TEMP_FILE.test(entry.name)) {
+      residue.set(entry.name, entry.isFile() && !entry.isSymbolicLink())
+    }
+  }
+  for (const segment of request.segments) {
+    for (const name of await segmentContentNames(directory, segment)) residue.delete(name)
+    residue.delete(segment.file)
+  }
+  for (const regular of residue.values()) if (!regular) throw new ObservationStoreError('unsafe_path')
+  return [...residue.keys()]
+}
+
+const SCAN_OWNER = 'rh-observation-prior-scan'
+if (parentPort && workerData?.owner === SCAN_OWNER) {
+  const port = parentPort
+  port.on('message', async (request: PriorScan) => {
+    let result: PriorResult
+    try { result = await scanPrior(workerData.runtimeDir, request) }
+    catch (error) { result = error instanceof ObservationStoreError ? error.code : 'write_failed' }
+    port.postMessage(result)
+  })
 }
 
 /** Reads only the declared committed cut. It does not initialize or repair storage. */
@@ -378,6 +424,7 @@ export class RhObservationStore {
   private readonly uncommittedFiles = new Set<string>()
   private pendingPublication: { through: number; sequences: number[] } | null = null
   private readonly inspectedPriorIncarnations = new Set<string>()
+  private priorScanner: Worker | null = null
   private observedCodexVersion: string | null
 
   constructor(private readonly options: RhObservationStoreOptions) {
@@ -485,6 +532,7 @@ export class RhObservationStore {
   async close(): Promise<void> {
     this.closed = true
     await this.flush()
+    await this.priorScanner?.terminate()
     if (this.initialized && this.queue.length === 0 && !this.dirty) {
       try {
         const next = { ...this.manifest, clean_shutdown: true, updated_at: new Date().toISOString() }
@@ -773,43 +821,71 @@ export class RhObservationStore {
     return allocatedBytes(Buffer.byteLength(JSON.stringify(manifest), 'utf8') + 1) + ALLOCATION_BYTES
   }
 
+  // writePending serializes these requests, including concurrent flush and
+  // close callers. Reuse the reader across cuts and keep it idle-unreferenced.
+  private async priorFiles(request: PriorScan): Promise<string[]> {
+    if (!this.priorScanner) {
+      const reader = new Worker(new URL(import.meta.url), {
+        workerData: { owner: SCAN_OWNER, runtimeDir: this.runtimeDir }, env: {}, execArgv: [],
+      })
+      this.priorScanner = reader
+      reader.on('error', () => { /* Exit fails the request without leaking private exception text. */ })
+      reader.once('exit', () => { if (this.priorScanner === reader) this.priorScanner = null })
+    }
+    const reader = this.priorScanner
+    reader.ref()
+    try {
+      reader.postMessage(request)
+      return await new Promise<string[]>((resolve, reject) => {
+        const exit = () => {
+          reader.off('message', reply)
+          reject(new ObservationStoreError('write_failed'))
+        }
+        const reply = (result: PriorResult) => {
+          reader.off('exit', exit)
+          if (Array.isArray(result)) resolve(result)
+          else reject(new ObservationStoreError(result))
+        }
+        reader.once('exit', exit)
+        reader.once('message', reply)
+      })
+    } finally { reader.unref() }
+  }
+
   private async reclaimPriorResidue(directory: string, manifest: RhObservationStoreManifest): Promise<void> {
     const incarnation = manifest.watermark.incarnation
     if (this.inspectedPriorIncarnations.has(incarnation)) return
-    const committed = new Set(['manifest.json'])
-    for (const segment of manifest.segments) {
-      committed.add(segment.file)
-      for (const row of await readSegment(directory, segment)) {
-        for (const handle of row.content) committed.add(rhObservationContentFile(handle))
-      }
-    }
-    const residue: string[] = []
-    for (const entry of await fs.promises.readdir(directory, { withFileTypes: true })) {
-      if (committed.has(entry.name)) continue
-      if (!SEGMENT_FILE.test(entry.name) && !CONTENT_FILE.test(entry.name) && !TEMP_FILE.test(entry.name)) continue
-      if (!entry.isFile() || entry.isSymbolicLink()) throw new ObservationStoreError('unsafe_path')
-      residue.push(entry.name)
-    }
+    const residue = await this.priorFiles({ kind: 'residue', incarnation, segments: manifest.segments })
     if (!manifest.clean_shutdown && !manifest.coverage.some((gap) => gap.reason === 'prior_process_uncommitted_tail')) {
       manifest.coverage.push({ kind: 'uncertain_tail', reason: 'prior_process_uncommitted_tail',
         from_sequence: manifest.watermark.sequence + 1, to_sequence: null })
       await publishPrivateFile(directory, 'manifest.json', `${JSON.stringify(manifest)}\n`, true)
+    } else if (residue.length) {
+      // A previous rename can be visible after its directory sync failed.
+      // Make this cut durable before deleting files absent from it.
+      await syncDirectory(directory)
     }
-    for (const name of residue) {
+    const remove = async (name: string): Promise<void> => {
       if (TEMP_FILE.test(name)) {
         await requireDirectory(directory)
         const file = path.join(directory, name)
         const stat = await fs.promises.lstat(file)
-        if (!stat.isFile() || stat.isSymbolicLink()) throw new ObservationStoreError('unsafe_path')
+        if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) throw new ObservationStoreError('unsafe_path')
         await fs.promises.unlink(file)
       } else await unlinkPrivateFile(directory, name)
+    }
+    // A crash can leave a whole batch. Bound outstanding cleanup by one
+    // segment of minimum-sized allocations and settle siblings before retry.
+    const group = Math.max(1, Math.floor(this.limits.segmentBytes / ALLOCATION_BYTES))
+    for (let start = 0; start < residue.length; start += group) {
+      await settleSegment(residue.slice(start, start + group).map(remove))
     }
     this.inspectedPriorIncarnations.add(incarnation)
   }
 
-  private async removeSegment(directory: string, segment: RhObservationStoreSegment): Promise<void> {
-    const rows = await readSegment(directory, segment)
-    const names = rows.flatMap(row => row.content.map(rhObservationContentFile))
+  private async removeSegment(directory: string, segment: RhObservationStoreSegment, prior?: string): Promise<void> {
+    const names = prior === undefined ? await segmentContentNames(directory, segment) :
+      await this.priorFiles({ kind: 'retired', incarnation: prior, segment })
     await settleSegment(names.map(name => unlinkPrivateFile(directory, name)))
     await unlinkPrivateFile(directory, segment.file)
   }
@@ -825,6 +901,10 @@ export class RhObservationStore {
         retained.push({ directory: path.join(root, entry.name), manifest })
       } catch { /* Unknown/uncommitted directories are never promoted or removed. */ }
     }
+    if (!retained.length) {
+      await this.priorScanner?.terminate()
+      return
+    }
     retained.sort((left, right) => Date.parse(right.manifest.updated_at) - Date.parse(left.manifest.updated_at))
     let budget = Math.max(0, this.limits.retainedBytes - 2 * ALLOCATION_BYTES - this.manifestOverhead(this.manifest) -
       this.manifest.segments.reduce((sum, segment) => sum + segment.retained_bytes, 0))
@@ -836,8 +916,13 @@ export class RhObservationStore {
       const retired = this.trimManifest(next, keepIndex ? Math.max(0, budget - this.manifestOverhead(next)) : 0)
       budget = Math.max(0, budget - this.manifestOverhead(next) - next.segments.reduce((sum, segment) => sum + segment.retained_bytes, 0))
       if (retired.length) {
+        // An interrupted retirement may leave residue even after publication.
+        // Require a fresh inspection on retry unless every removal settled.
+        const incarnation = next.watermark.incarnation
+        this.inspectedPriorIncarnations.delete(incarnation)
         await publishPrivateFile(entry.directory, 'manifest.json', `${JSON.stringify(next)}\n`, true)
-        for (const segment of retired) await this.removeSegment(entry.directory, segment)
+        for (const segment of retired) await this.removeSegment(entry.directory, segment, incarnation)
+        this.inspectedPriorIncarnations.add(incarnation)
       }
       if (!keepIndex && !next.segments.length) {
         const names = await fs.promises.readdir(entry.directory)

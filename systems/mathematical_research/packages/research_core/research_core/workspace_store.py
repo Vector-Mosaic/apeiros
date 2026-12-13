@@ -19,7 +19,7 @@ import shutil
 import sqlite3
 import stat
 import sys
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
@@ -30148,6 +30148,24 @@ def _require_root_retrieval_epoch_chain_origins(
         )
 
 
+@contextmanager
+def _fresh_read_snapshot(connection: sqlite3.Connection) -> Iterator[None]:
+    """Begin one private snapshot and scope native prerequisites to that read.
+
+    The caller owns a fresh read-only connection and closes it on exit. Leave
+    unadmitted profiles to the ordinary schema checks and their original errors.
+    No proof or transaction follows a Store object into its next operation.
+    """
+    from .native_store_profile import _direct_read_snapshot_proofs
+
+    connection.execute("BEGIN")
+    if getattr(connection, "_native_store_bridge", None) is None:
+        yield
+        return
+    with _direct_read_snapshot_proofs(connection):
+        yield
+
+
 class WorkspaceStore:
     """One project-bound, epoch-fenced workspace persistence API."""
 
@@ -30923,9 +30941,7 @@ class WorkspaceStore:
             raise WorkspaceNotInitializedError(
                 f"workspace database does not exist: {paths.database}"
             )
-        connection = open_snapshot_connection(paths.database)
-        try:
-            connection.execute("BEGIN")
+        with closing(open_snapshot_connection(paths.database)) as connection, _fresh_read_snapshot(connection):
             try:
                 schema_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
                 schema = verify_schema_contract(connection, schema_version=schema_version)
@@ -30966,13 +30982,9 @@ class WorkspaceStore:
                 store.verify_integrity(_connection_override=connection)
             token = store._direct_recovery_read_connection.set(connection)
             try:
-                from .native_store_profile import _direct_read_snapshot_proofs
-                with _direct_read_snapshot_proofs(connection):
-                    yield store
+                yield store
             finally:
                 store._direct_recovery_read_connection.reset(token)
-        finally:
-            connection.close()
 
     @classmethod
     def open_sealed_read_only(
@@ -34866,15 +34878,18 @@ class WorkspaceStore:
         concurrent writer changes; legacy roots retain the full audit.
         """
 
+        from .native_store_profile import _writer_profile_verification
+
         owner = stable_principal_owner_binding(principal_attestation)
         self.paths.revalidate_physical(require_root=True, require_database=True)
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
-                lease = self._reissue_writer_lease_from_connection(
-                    connection,
-                    owner=owner,
-                )
+                with _writer_profile_verification(connection):
+                    lease = self._reissue_writer_lease_from_connection(
+                        connection,
+                        owner=owner,
+                    )
                 connection.execute("ROLLBACK")
             except BaseException:
                 if connection.in_transaction:
@@ -36923,13 +36938,23 @@ class WorkspaceStore:
             ),
         )
 
+    @contextmanager
+    def _filing_read_snapshot(self) -> Iterator[sqlite3.Connection]:
+        """Borrow a held read or give this independent read its own proof."""
+        with self._connection(read_only=True) as connection:
+            if connection.in_transaction:
+                # The owning checkpoint, sealed image or recovery scope keeps
+                # its original authority, authorizer and proof lifetime.
+                yield connection
+            else:
+                with _fresh_read_snapshot(connection):
+                    yield connection
+
     def read_raw_capture(self, capture_id: str) -> Mapping[str, Any]:
         """Read one immutable raw capture and its complete ordered artifact inventory."""
 
         capture_id = _require_text(capture_id, "capture_id")
-        with self._connection(read_only=True) as connection:
-            if not connection.in_transaction:
-                connection.execute("BEGIN")
+        with self._filing_read_snapshot() as connection:
             if int(self._metadata(connection)["root_digest_version"]) == 6:
                 self._verify_current_boundary(connection)
             payload = _validated_raw_capture_read_from_connection(
@@ -36948,9 +36973,7 @@ class WorkspaceStore:
 
     def read_capture_blob_inventory(self, digests: Sequence[str]) -> dict[str, BlobRecord]:
         """Read each existing digest once under a single authenticated pack boundary."""
-        with self._connection(read_only=True) as connection:
-            if not connection.in_transaction:
-                connection.execute("BEGIN")
+        with self._filing_read_snapshot() as connection:
             if int(self._metadata(connection)["root_digest_version"]) == 6:
                 self._verify_current_boundary(connection)
             return {
@@ -38843,9 +38866,7 @@ class WorkspaceStore:
             isinstance(revision, bool) or not isinstance(revision, int) or revision < 1
         ):
             raise ValueError("Evidence revision must be positive or None")
-        with self._connection(read_only=True) as connection:
-            if not connection.in_transaction:
-                connection.execute("BEGIN")
+        with self._filing_read_snapshot() as connection:
             metadata = self._metadata(connection)
             root_digest_version = int(metadata["root_digest_version"])
             if root_digest_version == 6:
@@ -41525,6 +41546,7 @@ class WorkspaceStore:
             if cache_scope is None or cache_scope[0] is not connection:
                 cache_token = _ACTIVE_COMMIT_ENVELOPE_CACHE.set((connection, {}))
             owner_content_scope = ExitStack()
+            preflight = ExitStack()
             try:
                 scientific_filing = successor_source.command_kind in {
                     "commit_raw_capture", "commit_candidate_revision", _EVIDENCE_MEANING_COMMAND_KIND,
@@ -41804,26 +41826,27 @@ class WorkspaceStore:
                     raise WorkspaceIntegrityError(
                         "active writer authorization cannot also claim a writer"
                     )
-                # Both checks examine the same unmodified serving cut. Keep
-                # their shared profile proofs under the SQL read guard only
-                # until the writer has authenticated its starting descriptor.
-                with _writer_profile_verification(connection) if scientific_filing else nullcontext():
-                    self._assert_writer(connection, effective_lease)
-                    metadata = self._metadata(connection)
-                    operating_mode = str(metadata["operating_mode"])
-                    if operating_mode == "pre_cutover_observer":
-                        raise WorkspaceIntegrityError(
-                            "retired pre_cutover_observer workspaces are history-only"
-                        )
-                    if not is_direct_mission_generation(
-                        int(metadata["schema_version"]),
-                        int(metadata["root_digest_version"]),
-                        operating_mode,
-                    ):
-                        raise WorkspaceIntegrityError(
-                            "successor storage commands require a supported direct Mission store"
-                        )
-                    owner_content_descriptor = _mission_write_index_descriptor(connection, metadata)
+                # The writer, authority checks and delta preparation all read
+                # one unchanged predecessor. Guard through the last preflight
+                # read and release before even the semantic-noop rollback.
+                if scientific_filing:
+                    preflight.enter_context(_writer_profile_verification(connection))
+                self._assert_writer(connection, effective_lease)
+                metadata = self._metadata(connection)
+                operating_mode = str(metadata["operating_mode"])
+                if operating_mode == "pre_cutover_observer":
+                    raise WorkspaceIntegrityError(
+                        "retired pre_cutover_observer workspaces are history-only"
+                    )
+                if not is_direct_mission_generation(
+                    int(metadata["schema_version"]),
+                    int(metadata["root_digest_version"]),
+                    operating_mode,
+                ):
+                    raise WorkspaceIntegrityError(
+                        "successor storage commands require a supported direct Mission store"
+                    )
+                owner_content_descriptor = _mission_write_index_descriptor(connection, metadata)
                 raw_capture_authority = (
                     successor_source.command_kind == "commit_raw_capture"
                     and expected_canonical_authority_digest
@@ -42067,6 +42090,7 @@ class WorkspaceStore:
                             "semantic_noop": True,
                         }
                     )
+                    preflight.close()
                     connection.execute("ROLLBACK")
                     return CommandOutcome(
                         command_id=command_id,
@@ -42222,6 +42246,7 @@ class WorkspaceStore:
                 commit_canonical_authority_digest = str(
                     metadata["canonical_authority_digest"]
                 )
+                preflight.close()
                 connection.execute(
                     "INSERT INTO project_commit("
                     "commit_no, project_id, root_digest, canonical_authority_digest, "
@@ -42484,15 +42509,19 @@ class WorkspaceStore:
                     transition_body["current_dependency_entry_count"] = (
                         dependency_projection.entry_count
                     )
-                    coverage_mutation = _CaptureCoverageMutation(
-                        connection,
-                        project_id=self.project_id,
-                        commitment=_capture_coverage_commitment_at_cut(
+                    # Scientific rows and dependency changes are now physical.
+                    # Recheck the predecessor here, then discard these proofs
+                    # before the coverage mutation persists any nodes.
+                    with _writer_profile_verification(connection) if scientific_filing else nullcontext():
+                        coverage_mutation = _CaptureCoverageMutation(
                             connection,
                             project_id=self.project_id,
-                            project_commit_no=current_commit,
-                        ),
-                    )
+                            commitment=_capture_coverage_commitment_at_cut(
+                                connection,
+                                project_id=self.project_id,
+                                project_commit_no=current_commit,
+                            ),
+                        )
                     _apply_capture_coverage_changes(
                         coverage_mutation,
                         coverage_changes,
@@ -42513,17 +42542,21 @@ class WorkspaceStore:
                         raise WorkspaceIntegrityError("schema12 command lost its prepared owner-content delta")
                     if coverage_commitment is None:
                         raise WorkspaceIntegrityError("schema12 command lacks exact new Capture coverage")
-                    with operation_timing_stage("capture_projection"):
-                        owner_content_delta = with_capture_projection_changes(
-                            owner_content_delta,
-                            capture_projection_changes(
-                                connection, project_id=self.project_id, project_commit=commit_no,
-                                descriptor=owner_content_descriptor, prepared_auxiliary=prepared_auxiliary,
-                                coverage_changes=coverage_changes, coverage_commitment=coverage_commitment,
-                            ),
-                        )
-                    previous_owner_content_descriptor = owner_content_descriptor
-                    owner_content_index = native_index(connection, owner_content_descriptor)
+                    # Every affected Capture authenticates its own posting.
+                    # Only the shared profile prerequisites survive across
+                    # these reads, never into native index mutation.
+                    with _writer_profile_verification(connection) if scientific_filing else nullcontext():
+                        with operation_timing_stage("capture_projection"):
+                            owner_content_delta = with_capture_projection_changes(
+                                owner_content_delta,
+                                capture_projection_changes(
+                                    connection, project_id=self.project_id, project_commit=commit_no,
+                                    descriptor=owner_content_descriptor, prepared_auxiliary=prepared_auxiliary,
+                                    coverage_changes=coverage_changes, coverage_commitment=coverage_commitment,
+                                ),
+                            )
+                        previous_owner_content_descriptor = owner_content_descriptor
+                        owner_content_index = native_index(connection, owner_content_descriptor)
                     owner_content_scope.enter_context(owner_content_index.operation())
                     owner_content_descriptor = apply_owner_content_delta(
                         connection, descriptor=owner_content_descriptor, delta=owner_content_delta,
@@ -42666,8 +42699,11 @@ class WorkspaceStore:
                         self._verify_current_boundary(connection)
                 connection.execute("COMMIT")
             except BaseException:
-                if connection.in_transaction:
-                    connection.execute("ROLLBACK")
+                try:
+                    preflight.close()
+                finally:
+                    if connection.in_transaction:
+                        connection.execute("ROLLBACK")
                 raise
             finally:
                 owner_content_scope.close()
