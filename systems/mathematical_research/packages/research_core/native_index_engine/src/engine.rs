@@ -537,6 +537,7 @@ impl State {
                 return Err("native operation=save_content reason=binding_mismatch; predecessor or stage kind differs".into());
             }
             let mut view = View { db, overlay:true, next_page:&mut stage.next_page,
+                inventory: None,
                 page_format:pages::PageFormat::CompactV3,
                 metrics:&mut self.metrics, work:None, pages:page_cache::Cache::default(), read_pages:None, read_content:None,
                 page_sql:page_sql::Pool::new(db, true),
@@ -584,6 +585,9 @@ struct View<'a> {
     // Present only for this mutable save/apply callback. Full Root authority
     // matches on every hit; raw put/retire invalidate before changing the view.
     write_pages:Option<pages::WriteCache>,
+    // One decoded release asset. Each use independently authenticates
+    // the selected file and binds it to the current manifest.
+    inventory: Option<Box<engine_frozen_owner_set::Decoded>>,
     // Fixed closed TEMP templates. No statement or cursor survives the callback.
     temporal_scratch:temporal_index::scratch::Pool,
 }
@@ -1186,7 +1190,7 @@ impl State {
         if manifest.temporal.is_none()&&object.contains_key("store_cut"){return Err("Store-cut apply requires a completed temporal import".into());}
         let before_manifest = manifest.clone();
         let folder = self.folder.as_ref().unwrap();
-        let mut view = View { db, overlay:true, next_page:&mut stage.next_page, page_format:pages::PageFormat::CompactV3, metrics:&mut self.metrics,work:Some(ApplyWork::default()),pages:page_cache::Cache::default(),page_sql:page_sql::Pool::new(db,true),read_pages:None,read_content:None,write_pages:Some(pages::WriteCache::default()),temporal_scratch:temporal_index::scratch::Pool::default() };
+        let mut view = View { db, overlay:true, next_page:&mut stage.next_page, page_format:pages::PageFormat::CompactV3, metrics:&mut self.metrics,work:Some(ApplyWork::default()),pages:page_cache::Cache::default(),page_sql:page_sql::Pool::new(db,true),read_pages:None,read_content:None,write_pages:Some(pages::WriteCache::default()),inventory:None,temporal_scratch:temporal_index::scratch::Pool::default() };
         let mut actions: BTreeMap<Vec<u8>,Action> = BTreeMap::new();
         let mut fields=model::FieldPreparation::new(folder);
         let mut prepared_records=Vec::new();
@@ -1574,7 +1578,7 @@ impl State {
             return serde_json::to_value(binding).map_err(|error|error.to_string());
         }
         if op.starts_with("audit_")&&(overlay||self.stage.is_some()) {return Err("complete audit/export requires a committed view without a pending native writer".into());}
-        let mut view=View{db,overlay,next_page:&mut next_page,page_format,metrics:&mut self.metrics,work:None,pages:page_cache::Cache::default(),page_sql:page_sql::Pool::new(db,overlay),read_pages:(!op.starts_with("audit_")).then(pages::ReadCache::default),read_content:(!op.starts_with("audit_")).then(content::ReadCache::default),write_pages:None,temporal_scratch:temporal_index::scratch::Pool::default()};
+        let mut view=View{db,overlay,next_page:&mut next_page,page_format,metrics:&mut self.metrics,work:None,pages:page_cache::Cache::default(),page_sql:page_sql::Pool::new(db,overlay),read_pages:(!op.starts_with("audit_")).then(pages::ReadCache::default),read_content:(!op.starts_with("audit_")).then(content::ReadCache::default),write_pages:None,inventory:None,temporal_scratch:temporal_index::scratch::Pool::default()};
         if matches!(op,"audit_graph_roots"|"audit_graph_posting_roots"|"audit_graph_posting_history"|"audit_graph_node"|"audit_graph_inventory") {
             return graph_audit::read(&mut view,&manifest,request,&mut self.graph_audit_cache);
         }

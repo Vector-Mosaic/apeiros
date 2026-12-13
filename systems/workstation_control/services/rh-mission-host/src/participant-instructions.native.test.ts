@@ -33,7 +33,9 @@ import { PINNED_CODEX_CLI_VERSION, PINNED_MODEL, PINNED_MODEL_CATALOG_RELATIVE_P
 import { CalculationDeployment } from './participant-calculation-deployment.js'
 import { effectiveParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
 import { effectiveParticipantModelRequest } from './participant-model-policy.js'
-import { deliverCurrentMissionPurpose, deliverParticipantRuntimePolicy, participantRuntimeHelperAuthorityText, participantRuntimePolicyText } from './participant-runtime-policy.js'
+import { deliverCurrentMissionPurpose, deliverHeldHelperRecovery, deliverParticipantRuntimePolicy, participantRuntimeHelperAuthorityText, participantRuntimePolicyText } from './participant-runtime-policy.js'
+import { helperRecoveryText, interruptedDirectHelpers, parkedDirectHelpers } from './participant-helper-recovery.js'
+import type { ParticipantClosedNativeCustody, ParticipantExecutionRecord } from './participant-state.js'
 import { PARTICIPANT_RESULT_PAGE_BYTES, ParticipantOperationCustody, ParticipantResultCustody } from './participant-results.js'
 import { ParticipantCommunications, participantDigest, type ParticipantCommunication } from './participant-communications.js'
 import { participantGoalObjective } from './participant-host.js'
@@ -894,6 +896,212 @@ function assertOriginalNativeItems(actual: ManagedParticipantItemPage['data'], o
   })
   assert.deepEqual(compare, original)
 }
+
+test('interrupted organic helper reaches its original parent once after a native cold restart and only reopens on parent request', {
+  skip: process.env.RH_MANAGED_NATIVE_CODEX ? false : 'requires the closed staging managed-native runtime selector',
+  timeout: 90_000,
+}, async t => {
+  const native = requiredPath('RH_MANAGED_NATIVE_CODEX')
+  const catalog = requiredPath('RH_MANAGED_NATIVE_MODEL_CATALOG')
+  const fixture = requiredPath('RH_MANAGED_NATIVE_FIXTURE_ROOT')
+  for (const key of ['OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_ACCESS_TOKEN']) assert.equal(Boolean(process.env[key]), false)
+  assert.deepEqual(fs.readdirSync(fixture), [])
+  const root = fs.mkdtempSync(path.join(fixture, 'helper-interruption-'))
+  const codexHome = path.join(root, 'home'), workspace = path.join(root, 'workspace'), cwd = path.join(root, 'app-server')
+  for (const dir of [codexHome, workspace, cwd]) fs.mkdirSync(dir, { mode: 0o700 })
+  const priorHome = process.env.CODEX_HOME
+  const executionId = 'fixture-recovery', participantId = 'participant.recovery'
+  const answer = 'CHECKED_ORIGINAL_HELPER_INPUT'
+  const task = 'cold_check'
+  const resumed = 'CHECK_REMAINING_TERM_ONLY'
+  const calls: FamilyProviderCall[] = []
+  let failure: unknown, passed = false, rootId = '', phase = 'setup', closed = 0
+  let boundary: InstructionFamilyBoundary | undefined
+  const until = async (ready: () => boolean | Promise<boolean>) => {
+    const limit = Date.now() + 12_000
+    while (!(await ready())) {
+      if (failure) throw failure
+      t.signal.throwIfAborted()
+      assert.ok(Date.now() < limit, 'native fixture stalled while ' + phase)
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+  }
+  const server = http.createServer((req, res) => {
+    void (async () => {
+      assert.equal(req.method, 'POST')
+      assert.equal(req.url, '/v1/responses')
+      assert.equal(req.headers.authorization, undefined)
+      const chunks: Buffer[] = []
+      for await (const chunk of req) chunks.push(Buffer.from(chunk))
+      const body = object(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+      const threadId = req.headers['thread-id']
+      assert.ok(typeof threadId === 'string' && threadId)
+      assert.equal(threadId, body.client_metadata.thread_id)
+      assert.equal(body.model, PINNED_MODEL)
+      const call = { threadId, sequence: calls.length + 1, body, response: res, answered: false }
+      calls.push(call)
+      if (calls.length === 1) {
+        assert.equal(threadId, rootId)
+        answerFamily(call, familyTool(call, 'spawn_agent', { task_name: task, fork_turns: 'none', message: answer }))
+      }
+    })().catch(error => { failure = error; res.destroy() })
+  })
+  server.on('upgrade', (_req, socket) => {
+    socket.on('error', () => socket.destroy())
+    socket.end('HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n', () => socket.destroy())
+  })
+  const request: ManagedParticipantRequest = { executionId, mode: 'goal', objective: 'Check a synthetic helper interruption.',
+    developerInstructions: 'Isolated staging exercise.', initialContextText: 'Retain the original assignment.',
+    dynamicTools: [], allowInternalHelpers: true, environments: [{ environmentId: 'local', cwd: workspace }],
+    selectedCapabilities: { localRoots: [], mcpServers: [], apps: [], browser: null } }
+  const proofs: ParticipantClosedNativeCustody[] = []
+  let presentation: string | undefined
+  const make = () => new InstructionFamilyBoundary(native, workspace, { restartOnUnexpectedExit: false,
+    goalPolicy: { permissionProfileId: 'helper-return-fixture', expectedCliVersion: PINNED_CODEX_CLI_VERSION, expectedModelProvider: 'openai',
+      expectedModel: PINNED_MODEL, reasoningEffort: 'persistent', organicHelperReasoningEffort: 'persistent', modelCatalogPath: catalog,
+      appServerCwd: cwd, protectedRoot: codexHome, readOnlyRoots: [path.dirname(catalog), path.dirname(native)], networkAccess: false },
+    trustedMcpServerIds: [], trustedAppIds: [], onGoalTermination: async () => undefined, onMissionFence: async () => undefined,
+    onManagedParticipantIdentityMaterialized: async identity => {
+      if (identity.activation === 'initial') rootId = identity.threadId
+      assert.equal(identity.threadId, rootId)
+      if (identity.activation === 'recover') {
+        const held = await boundary!.readManagedParticipantState(rootId)
+        assert.equal(held.control!.held, true)
+        assert.equal(held.internalHelpers![0]!.threadId, proofs[1]!.nativeThreadId)
+        for (const proof of proofs) boundary!.restoreClosedManagedCustody(proof.nativeThreadId, [proof], proof.custodyId)
+      }
+    },
+    onManagedParticipantBeforeRelease: async identity => {
+      if (!presentation) return
+      assert.equal(identity.threadId, rootId)
+      assert.equal(calls.length, 3, 'no model request until parent admission actually reopens')
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const operations = new ParticipantOperationCustody(path.join(root, 'operations'))
+        await deliverHeldHelperRecovery({ boundary: boundary!, operations,
+          binding: { participantId, executionId, nativeThreadId: rootId } }, proofs[0]!.custodyId, presentation)
+      }
+      assert.equal(calls.length, 3)
+    },
+    onExecutionObservation: event => { if (event.source_method === 'core/native_process/close') closed++ },
+  })
+  try {
+    await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
+    const address = server.address()
+    assert.ok(address && typeof address !== 'string')
+    fs.writeFileSync(path.join(codexHome, 'config.toml'), ['model = "' + PINNED_MODEL + '"', 'model_provider = "openai"',
+      'cli_auth_credentials_store = "file"', 'project_root_markers = []', 'openai_base_url = "http://127.0.0.1:' + address.port + '/v1"', ''].join('\n'))
+    process.env.CODEX_HOME = codexHome
+    phase = 'creating the native family'
+    boundary = make()
+    await boundary.startManagedParticipant(request, t.signal)
+    await until(() => calls.length >= 3)
+    const child = calls.find(call => call.threadId !== rootId)!
+    const parent = calls.find(call => call.threadId === rootId && !call.answered)!
+    assert.ok(parent && child)
+    phase = 'parking an unfinished helper'
+    await boundary.parkManagedParticipant(rootId, 'operator_stop')
+    answerFamily(parent, 'Original root reaching a stop.')
+    answerFamily(child, familyTool(child, 'send_message', { target: '/root', message: 'Partial result before the pause.' }))
+    await until(async () => {
+      const state = await boundary!.readManagedParticipantState(rootId)
+      return state.control?.familyActiveInference === 0 && state.control.familyAdmittedTools === 0
+        && state.control.familyActiveOwnerOperations === 0 && (state.internalHelpers?.[0]?.control?.waitingInference ?? 0) > 0
+    })
+    const park = await boundary.parkManagedParticipant(rootId, 'operator_stop')
+    assert.equal(park.state, 'parked')
+    const original = park.participant, helper = original.internalHelpers![0]!
+    assert.equal(helper.threadId, child.threadId)
+    assert.equal(helper.latestTurn?.status, 'inProgress')
+    assert.equal(helper.activeTurnId, helper.latestTurn!.id)
+    assert.equal(calls.length, 3)
+    await boundary.stop()
+    await until(() => closed === 1)
+    for (const member of [original, helper]) {
+      assert.deepEqual(member.commands, [])
+      proofs.push({ nativeThreadId: member.threadId, executionId, custodyId: member.control!.custodyId,
+        commands: [], finalCommandSequence: member.control!.commandSequence, closedAt: new Date().toISOString() })
+    }
+    const oldRoot = proofs[0]!, oldChild = proofs[1]!
+    const execution: ParticipantExecutionRecord = { executionId, participantId, nativeThreadId: rootId, nativeCustodyId: oldRoot.custodyId,
+      nativeCodeModeCollections: {}, closedNativeCustodies: { [oldRoot.custodyId]: oldRoot }, request,
+      nativeHelpers: { [child.threadId]: { nativeThreadId: child.threadId, parentThreadId: rootId, nativeCustodyId: oldChild.custodyId,
+        nativeCodeModeCollections: {}, closedNativeCustodies: { [oldChild.custodyId]: oldChild } } },
+      lastNativeState: { state: 'parked', participant: original }, role: 'researcher', workspaceRoot: workspace, phase: 'suspended',
+      launchId: 'fixture-launch', dispatchId: 'fixture-dispatch', responsibilityId: 'fixture-scope', assignmentId: 'fixture-assignment',
+      originalOperationId: 'fixture-operation', dispatchRequest: {}, formalGrant: null, observationIncarnations: [], openingPortions: [],
+      disposition: 'continue', failure: null, createdAt: original.observedAt, updatedAt: original.observedAt }
+    phase = 'recovering the original turn'
+    boundary = make()
+    const recovered = await boundary.recoverManagedParticipant(rootId, request, t.signal)
+    assert.equal(recovered.control!.held, true)
+    assert.equal(recovered.internalHelpers?.length, 1)
+    const fresh = recovered.internalHelpers![0]!
+    assert.equal(fresh.threadId, child.threadId)
+    assert.equal(fresh.latestTurn?.id, helper.activeTurnId)
+    assert.equal(fresh.latestTurn?.status, 'interrupted')
+    const pending = parkedDirectHelpers(execution, recovered.control!.custodyId)
+    assert.ok(pending)
+    execution.parkedHelperTurns = [pending]
+    execution.nativeCustodyId = recovered.control!.custodyId
+    execution.nativeHelpers![child.threadId]!.nativeCustodyId = fresh.control!.custodyId
+    phase = 'settling the restored child Session'
+    await until(async () => (await boundary!.readManagedParticipantState(child.threadId)).control?.helperRetirementEligible === true)
+    const receipt = await boundary.retireManagedHelper(rootId, { helperThreadId: child.threadId, expectedCustodyId: fresh.control!.custodyId,
+      operationId: randomUUID() })
+    assert.equal(receipt.closed, true)
+    const closure = { executionId, nativeThreadId: child.threadId, custodyId: receipt.custodyId, closedAt: new Date().toISOString(),
+      commands: [], finalCommandSequence: receipt.finalCommandSequence }
+    boundary.restoreClosedManagedCustody(child.threadId, [closure])
+    execution.nativeHelpers![child.threadId]!.closedNativeCustodies[receipt.custodyId] = closure
+    const held = await boundary.readManagedParticipantState(rootId)
+    assert.equal(held.internalHelpers![0]!.lifecycle, 'retired')
+    const due = interruptedDirectHelpers(execution, held, pending)
+    assert.deepEqual(due, [{ thread_id: child.threadId, turn_id: helper.activeTurnId, agent_path: '/root/' + task }])
+    presentation = helperRecoveryText(rootId, due)
+    phase = 'examining the first parent request'
+    await boundary.resumeManagedParticipant(rootId, request, t.signal)
+    await until(() => calls.length >= 4)
+    assert.equal(calls[3]!.threadId, rootId)
+    const notices = (body: Record<string, any>) => body.input.filter((item: Record<string, any>) =>
+      item.type === 'message' && item.content.some((part: Record<string, any>) => part.text === presentation))
+    assert.deepEqual(notices(calls[3]!.body).map((item: Record<string, any>) => item.role), ['user'])
+    assert.equal(calls.length, 4)
+    phase = 'resuming only the selected original helper'
+    answerFamily(calls[3]!, familyTool(calls[3]!, 'followup_task', { target: due[0]!.agent_path!, message: resumed }))
+    await until(() => calls.length >= 6)
+    const continuing = calls.slice(4).find(call => call.threadId === child.threadId)
+    assert.ok(continuing)
+    assert.ok(JSON.stringify(continuing.body.input).includes(answer))
+    assert.ok(JSON.stringify(continuing.body.input).includes(resumed))
+    assert.equal(notices(continuing.body).length, 0)
+    assert.equal(calls.filter(call => call.threadId === child.threadId).length, 2)
+    phase = 'settling the fixture'
+    await boundary.parkManagedParticipant(rootId, 'operator_stop')
+    for (const call of calls) if (!call.answered) answerFamily(call, 'Finished this staging check.')
+    await until(async () => (await boundary!.parkManagedParticipant(rootId, 'operator_stop')).state === 'parked')
+    await boundary.stop()
+    await until(() => closed === 2)
+    if (failure) throw failure
+    passed = true
+    t.diagnostic(JSON.stringify({ cold_restart: true, held_root_presentations: 1, retired_interrupted_turn: true, original_thread_reopened: true,
+      automatic_helper_calls: 0, owner_requests: calls.length, external_inference: false }))
+  } catch (error) {
+    throw new Error('Private helper interruption fixture failed ' + JSON.stringify({ phase, requests: calls.length, causes: failureCauses(error) }))
+  } finally {
+    try {
+      if (boundary?.isReady()) {
+        if (rootId) await boundary.retireManagedParticipant(rootId, { interrupt: true })
+        await boundary.stop()
+      }
+    } finally {
+      if (priorHome === undefined) delete process.env.CODEX_HOME
+      else process.env.CODEX_HOME = priorHome
+      server.closeAllConnections()
+      if (server.listening) await new Promise<void>(resolve => server.close(() => resolve()))
+      if (passed) fs.rmSync(root, { recursive: true })
+    }
+  }
+})
 
 test('first native requests after held recovery carry complete current Role1 instructions for the retained root and organic helper', {
   skip: process.env.RH_MANAGED_NATIVE_CODEX ? false : 'requires the closed staging managed-native runtime selector',

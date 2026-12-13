@@ -30,7 +30,7 @@ for package_root in (REPO_ROOT, PACKAGE_ROOT, WORKSTATION_PACKAGES_ROOT):
         sys.path.insert(0, str(package_root))
 
 from research_core.mission_bridge_worker import (  # noqa: E402
-    checkpoint_progress_notifier, checkpoint_response_notifier, run_worker,
+    checkpoint_progress_notifier, checkpoint_response_notifier, pack_admission_gate, run_worker,
 )
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
 from research_core.scientific_target import for_project  # noqa: E402
@@ -5245,6 +5245,15 @@ def _dispatch_host_bridge_attempt(
     """Run one complete owner operation against a freshly opened facade."""
 
     attempt_payload = deep_thaw(payload)
+    # This capability belongs only to the supervisor-bound child. It has no
+    # representation in the tool request, payload or durable operation.
+    pack_gate = pack_admission_gate()
+    if pack_gate is not None and not (
+        action == "share_participant_files" and isinstance(attempt_payload.get("request"), Mapping)
+        and attempt_payload["request"].get("operation") == "pack_files"
+    ):
+        raise MissionInterfaceError("mission_host_bridge_request_invalid",
+                                    "Deferred writer admission is restricted to packing workspace files.")
     if (action in {"prepare_recovery_source", "read_recovery_source", "reconcile_recovery_source"}
         and attempt_payload["request"]["expected_release_sha"] != _read_owner_release_commit()):
         raise MissionInterfaceError(
@@ -5259,7 +5268,7 @@ def _dispatch_host_bridge_attempt(
         action in {"execute_semantic_operation", "execute_participant_semantic_operation"}
         and attempt_payload["request"]["operation"] in {"retrieve", "orient"}
     ) or (action == "share_participant_files" and isinstance(attempt_payload["request"], Mapping)
-          and attempt_payload["request"].get("operation") == "unpack_files")
+          and attempt_payload["request"].get("operation") in ("unpack_files", "pack_files"))
     with ExitStack() as setup_scope:
         if failure_stage is not None:
             failure_stage["stage"] = "owner_open"
@@ -5449,7 +5458,8 @@ def _dispatch_host_bridge_attempt(
             result = method(attempt_payload["request"], **participant_options)
     elif action == "share_participant_files":
         result = method(attempt_payload["request"], binding=binding, workspace_root=attempt_payload["workspace_root"],
-                        operation_id=attempt_payload["operation_id"])
+                        operation_id=attempt_payload["operation_id"],
+                        **({"admit_pack": pack_gate} if pack_gate is not None else {}))
     elif action == "capture_participant_material_observation":
         try:
             result = method(attempt_payload["observation"], binding=binding)

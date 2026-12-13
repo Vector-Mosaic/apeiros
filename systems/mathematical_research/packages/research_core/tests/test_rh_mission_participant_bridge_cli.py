@@ -121,6 +121,43 @@ def _semantic_request(operation="orient", payload=None):
 
 
 class ParticipantBridgeCliTests(unittest.TestCase):
+    def test_deferred_pack_gate_is_private_and_outlives_only_read_setup(self):
+        action = "share_participant_files"
+        request = {"operation": "pack_files", "paths": ["sealed.bin"]}
+        payload = {"request": request, "binding": PARTICIPANT, "workspace_root": "/fixture/author",
+                   "operation_id": "operation.private"}
+        for extra in ({"deferPack": True}, {"admit_pack": True}):
+            with self.assertRaises(TOOL.MissionInterfaceError):
+                _parse(action, {**payload, **extra})
+        _, parsed = _parse(action, payload)
+        events = []
+        gate = Mock(return_value=True)
+
+        def share(received, **kwargs):
+            events.append("dispatched")
+            self.assertEqual(received, request)
+            self.assertEqual(kwargs, {"workspace_root": payload["workspace_root"], "binding": PARTICIPANT,
+                                      "operation_id": payload["operation_id"], "admit_pack": gate})
+            return {"status": "packed"}
+
+        @contextmanager
+        def read_setup(*args):
+            events.append("opening")
+            yield SimpleNamespace(share_participant_files=share)
+            events.append("closed")
+
+        with patch.object(TOOL, "pack_admission_gate", return_value=gate), patch.object(
+                TOOL.MissionInterface, "open_read_setup", side_effect=read_setup) as opened, patch.object(
+                TOOL.MissionInterface, "open", side_effect=AssertionError("unexpected unscoped open")):
+            for other, body in [(action, {**parsed, "request": {"operation": "unpack_files"}}),
+                                ("execute_organization_operation", {"request": ORGANIZATION_REQUEST})]:
+                with self.assertRaises(TOOL.MissionInterfaceError):
+                    _dispatch(other, body)
+            opened.assert_not_called()
+            self.assertEqual(_dispatch(action, parsed), {"status": "packed"})
+            self.assertEqual(events, ["opening", "closed", "dispatched"])
+            gate.assert_not_called()
+
     def test_workspace_failure_metadata_retains_only_closed_owner_types(self):
         for error_type in (TOOL.StaleWriterError, TOOL.WorkspaceIntegrityError, TOOL.WorkspaceStoreError):
             self.assertEqual(TOOL._workspace_error_type_details(error_type("PRIVATE_OWNER_BODY")),

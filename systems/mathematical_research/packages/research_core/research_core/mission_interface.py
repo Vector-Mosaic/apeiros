@@ -94,7 +94,6 @@ from .mission_evidence import (
     CaptureScope,
     InterpretedOwnerReference,
     RawCaptureArtifactInput,
-    RawCaptureRecord,
     commit_capture_scope_annotation,
     commit_evidence_meaning,
     commit_raw_capture,
@@ -6941,8 +6940,13 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
         channel: str,
         content: str,
         native_lineage: Mapping[str, Any] | None = None,
-    ) -> RawCaptureRecord:
-        """Preserve exact root material explicitly selected for interpretation."""
+    ) -> str:
+        """Return only the identity acknowledged by a successful Capture commit.
+
+        The Evidence transaction authenticates the exact origin, artifact
+        and available Blob for every source. No stored Capture fields are
+        consumed between those two boundaries.
+        """
 
         authority.verify_integrity()
         if authority.mission_id != self._mission_id:
@@ -6974,7 +6978,7 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
             commit_raw_capture(self._store, cas=self._cas, record=record,
                                lease=self._writer_lease(), actor=authority_actor(authority, _ACTOR),
                                participant_authority=authority)
-            return read_raw_capture(self._store, capture_id=record.capture_id)
+            return record.capture_id
         if native_lineage is not None:
             material_kind = _require_text(
                 native_lineage["material_kind"],
@@ -7041,7 +7045,7 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
                 lease=self._writer_lease(),
                 actor=authority_actor(authority, _ACTOR),
             )
-            return read_raw_capture(self._store, capture_id=record.capture_id)
+            return record.capture_id
         observation_digest = hashlib.sha256(
             canonical_json_bytes(
                 {
@@ -7084,7 +7088,7 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
             lease=self._writer_lease(),
             actor=authority_actor(authority, _ACTOR),
         )
-        return read_raw_capture(self._store, capture_id=record.capture_id)
+        return record.capture_id
 
     def _execute_semantic_interpretation(
         self,
@@ -7178,7 +7182,7 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
                 sources.append(source_input)
                 continue
             adopted = source_input["adopted_root_material"]
-            capture = self._capture_adopted_root_material(
+            capture_id = self._capture_adopted_root_material(
                 authority=authority,
                 channel=adopted["channel"],
                 content=adopted["content"],
@@ -7186,7 +7190,7 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
             )
             sources.append(
                 CaptureScope(
-                    capture_id=capture.capture_id,
+                    capture_id=capture_id,
                     artifact_ordinal=0,
                     exact_scope={
                         "description": source_input["exact_scope"],

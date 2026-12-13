@@ -448,12 +448,16 @@ impl SaveApply {
         let page_work = matches!(self.phase, Phase::Current | Phase::Events | Phase::Ordinary | Phase::Temporal)
             .then(|| ["page_bytes_loaded", "page_bytes_staged", "page_writes_staged"].map(|name|
                 (name, view.metrics.get(name).copied().unwrap_or(0))));
+        let spills = page_work.as_ref().and_then(|_| view.db.cache_spill_pages());
         let started = Instant::now();
         let result = self.unit_inner(view, manifest);
         record_elapsed(view.metrics, metric, started, result.is_err());
         // Distinguish physical representation fanout from proof/cache churn.
         // Staging counts include failed partial work and are not disk IO bytes.
         if let Some(before) = page_work {
+            if let Some(delta) = spills.and_then(|n| view.db.cache_spill_pages()?.checked_sub(n)) {
+                view.count(&format!("{metric}_sqlite_cache_spill_pages"), delta);
+            }
             for (name, previous) in before {
                 let delta = view.metrics.get(name).copied().unwrap_or(0).saturating_sub(previous);
                 if delta != 0 { view.count(&format!("{metric}_{name}"), delta); }
@@ -1084,7 +1088,10 @@ impl SaveApply {
             // All owner deltas now exist. Publish this one final role root
             // before any later phase can depend on its staged current view.
             let changes = ChangeMap::open(view.db, CURRENT.to_vec())?;
-            view.map_edit_spilled(manifest, "current", &changes, self.cut)?;
+            let started = Instant::now();
+            let result = view.map_edit_spilled(manifest, "current", &changes, self.cut);
+            record_elapsed(view.metrics, "ordinary_current_publish", started, result.is_err());
+            result?;
             self.change_phase(Phase::Events);
             return Ok(());
         };
@@ -1118,7 +1125,10 @@ impl SaveApply {
     fn events(&mut self, view: &mut View<'_>, manifest: &mut Manifest) -> Result<()> {
         let Some(key) = active_key(self, view, TARGETS)? else {
             let assignments = AssignmentMap::open(view.db, EVENTS.to_vec())?;
-            view.map_assign_spilled(manifest, "events", &assignments, self.cut)?;
+            let started = Instant::now();
+            let result = view.map_assign_spilled(manifest, "events", &assignments, self.cut);
+            record_elapsed(view.metrics, "ordinary_events_publish", started, result.is_err());
+            result?;
             self.change_phase(Phase::Ordinary);
             return Ok(());
         };

@@ -317,7 +317,12 @@ fn change_decode(raw: &[u8]) -> Result<StoredChange> {
     Ok(change)
 }
 #[derive(Clone)]
-pub(crate) struct ChangeMap { db: Db, namespace: Vec<u8>, lookup: ReusableStatement }
+pub(crate) struct ChangeMap {
+    db: Db,
+    namespace: Vec<u8>,
+    lookup: ReusableStatement,
+    put: ReusableStatement,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ChangeRow {
     pub key: Vec<u8>,
@@ -346,7 +351,11 @@ impl ChangeMap {
     }
     pub fn open(db: Db, namespace: Vec<u8>) -> Result<Self> {
         open_namespace(db, &namespace)?;
-        Ok(Self { db, namespace, lookup: ReusableStatement::new(db, LOOKUP_SQL) })
+        Ok(Self {
+            db, namespace, lookup: ReusableStatement::new(db, LOOKUP_SQL),
+            put: ReusableStatement::new(db,
+                "INSERT OR REPLACE INTO temp.rhx_save_scratch(namespace,key,value) VALUES(?,?,?)"),
+        })
     }
     pub fn namespace(&self) -> &[u8] { &self.namespace }
     pub fn is_empty(&self) -> Result<bool> { is_empty(self.db, &self.namespace) }
@@ -365,8 +374,7 @@ impl ChangeMap {
         value_check(&value.new)?;
         let raw = serde_json::to_vec(value).map_err(|e| e.to_string())?;
         if raw.len() > MAX_STORED_CHANGE { return Err("save change wrapper exceeds its row envelope".into()); }
-        self.db.execute_exact(
-            "INSERT OR REPLACE INTO temp.rhx_save_scratch(namespace,key,value) VALUES(?,?,?)",
+        self.put.execute_exact(
             &[Bind::Blob(&self.namespace), Bind::Blob(key), Bind::Blob(&raw)], 1,
         )
     }

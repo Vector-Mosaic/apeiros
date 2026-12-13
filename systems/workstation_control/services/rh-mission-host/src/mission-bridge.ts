@@ -397,6 +397,11 @@ export interface ParticipantBinding {
   nativeThreadId: string
 }
 
+/** Enter the scientific writer only when this exact pack is ready to publish. */
+export type ParticipantPackAdmission = (
+  commit: () => Promise<BridgeCommandResult>, waiting?: AbortSignal,
+) => Promise<BridgeCommandResult>
+
 export interface OrganizationOperationRequest {
   operation_id: string
   operation: string
@@ -466,7 +471,8 @@ export interface ParticipantMissionOwnerBridge extends MissionOwnerBridge {
     timingObserver?: OwnerOperationTimingObserver,
   ): Promise<JsonObject>
   shareParticipantFiles(request: JsonObject, binding: ParticipantBinding, workspaceRoot: string,
-    operationId: string, signal?: AbortSignal): Promise<JsonObject>
+    operationId: string, signal?: AbortSignal, timingObserver?: OwnerOperationTimingObserver,
+    admitPack?: ParticipantPackAdmission): Promise<JsonObject>
   captureParticipantMaterialObservation(
     observation: unknown, binding: ParticipantBinding, signal?: AbortSignal,
     timingObserver?: OwnerOperationTimingObserver, failureObserver?: OwnerFailureDiagnosticObserver,
@@ -802,12 +808,15 @@ type BridgeWorkerSpawn = (
 ) => ChildProcessWithoutNullStreams
 
 type WorkerResponse = Readonly<{ kind: 'response' }> |
+  Readonly<{ kind: 'pack_ready'; release: (allowed: boolean) => void }> |
   Readonly<{ kind: 'terminal'; result: BridgeCommandResult }>
 
 interface WorkerInvocation {
   ordinal: number
   responseSeen: boolean
   allowEarlyResponse: boolean
+  deferPack: boolean
+  cancelled: boolean
   response: (value: WorkerResponse) => void
   resolve: (result: BridgeCommandResult) => void
   reject: (error: Error) => void
@@ -950,6 +959,21 @@ export class ForkedMissionBridgeWorker {
     if (!this.readySeen || typeof value.id !== 'string') throw new Error('unbound control frame')
     const invocation = this.pending.get(value.id)
     if (invocation === undefined || value.ordinal !== invocation.ordinal) throw new Error('unknown or already completed invocation')
+    if (value.type === 'pack_ready' && keys === 'id,ordinal,type' && invocation.deferPack && !invocation.responseSeen) {
+      invocation.responseSeen = true
+      if (invocation.cancelled || this.closing) return
+      const id = value.id
+      let released = false
+      invocation.response({ kind: 'pack_ready', release: (allowed) => {
+        if (released) throw new Error('File pack admission already decided')
+        released = true
+        // A queued decision can outlive a cancellation or even the child.
+        // A later invocation with the same ID never inherits its authority.
+        if (this.pending.get(id) !== invocation || invocation.cancelled || this.closing || this.failure !== null) return
+        this.send({ type: 'pack_decision', id, ordinal: invocation.ordinal, allowed: allowed === true })
+      } })
+      return
+    }
     if (value.type === 'progress' && keys === 'completed,id,ordinal,phase,total,type' &&
         invocation.allowEarlyResponse && invocation.responseSeen &&
         (value.phase === 'copy' || value.phase === 'readback') &&
@@ -998,7 +1022,9 @@ export class ForkedMissionBridgeWorker {
     progress?: (value: CheckpointSourceProgress) => void,
     admit?: () => void,
     dispatch?: (identity: Readonly<{ id: string; ordinal: number; supervisorPid: number | null }>) => void,
+    deferPack = false,
   ): Promise<Readonly<{ response: Promise<WorkerResponse>; terminal: Promise<BridgeCommandResult> }>> {
+    if (deferPack && allowEarlyResponse) throw new Error('File pack admission cannot release an early response')
     if (this.closing) throw new Error('RH Mission worker is closing')
     await this.ready
     if (this.failure !== null) throw this.failure
@@ -1025,7 +1051,9 @@ export class ForkedMissionBridgeWorker {
     void response.catch(() => undefined)
     void terminal.catch(() => undefined)
     const signal = (name: 'SIGTERM' | 'SIGUSR2'): void => {
-      if (!this.pending.has(id) || this.failure !== null) return
+      const invocation = this.pending.get(id)
+      if (invocation?.ordinal !== ordinal || this.failure !== null) return
+      invocation.cancelled = true
       try { this.send({ type: 'signal', id, ordinal, signal: name }) } catch { /* close handles an uncertain transport */ }
     }
     const stop = (): void => signal('SIGTERM')
@@ -1039,13 +1067,13 @@ export class ForkedMissionBridgeWorker {
     // that no child was admitted by the supervisor.
     dispatch?.({ id, ordinal, supervisorPid: this.child.pid ?? null })
     this.pending.set(id, {
-      ordinal, responseSeen: false, allowEarlyResponse, response: resolveResponse, resolve: resolveTerminal,
+      ordinal, responseSeen: false, allowEarlyResponse, deferPack, cancelled: false, response: resolveResponse, resolve: resolveTerminal,
       reject: (error) => { rejectResponse(error); rejectTerminal(error) }, detach, terminal,
       ...(progress === undefined ? {} : { progress }), lastProgress: null,
     })
     options.signal.addEventListener('abort', stop, { once: true })
     options.forceSignal.addEventListener('abort', force, { once: true })
-    try { this.send({ type: 'invoke', id, ordinal, requestPath, responsePath }) }
+    try { this.send({ type: 'invoke', id, ordinal, requestPath, responsePath, ...(deferPack ? { deferPack: true } : {}) }) }
     catch { /* The registered invocation settles only after supervisor shutdown/reap. */ }
     if (options.forceSignal.aborted) force()
     else if (options.signal.aborted) stop()
@@ -1064,6 +1092,7 @@ export class ForkedMissionBridgeWorker {
     const active = [...this.pending.entries()]
     for (const [id, invocation] of active) {
       if (this.failure !== null) break
+      invocation.cancelled = true
       try { this.send({ type: 'signal', id, ordinal: invocation.ordinal, signal: 'SIGUSR2' }) }
       catch { /* Actual supervisor close/reap owns an uncertain signal outcome. */ }
     }
@@ -1472,6 +1501,7 @@ export class PythonMissionBridge implements ParticipantMissionOwnerBridge {
     failureObserver?: OwnerFailureDiagnosticObserver,
     sourceObserver?: CheckpointSourceObserver,
     recoveryObserver?: RecoverySourceObserver,
+    admitPack?: ParticipantPackAdmission,
   ): Promise<JsonObject> {
     const recoveryAction = recoveryReadAction(action)
     if (this.closing && !recoveryAction) return Promise.reject(new Error('RH Mission bridge is closed'))
@@ -1520,6 +1550,7 @@ export class PythonMissionBridge implements ParticipantMissionOwnerBridge {
       () => { acquired = true },
       (notify) => { notification = notify },
       recoveryObserver,
+      admitPack,
     )
     const pending = semantic.then(() => undefined, () => undefined).then(() => retained).finally(() => {
       callerSignal?.removeEventListener('abort', relayAbort)
@@ -1552,6 +1583,7 @@ export class PythonMissionBridge implements ParticipantMissionOwnerBridge {
     markAcquired: () => void = () => undefined,
     notifyAfterLifetime: (notify: () => Promise<void>) => void = () => undefined,
     recoveryObserver?: RecoverySourceObserver,
+    admitPack?: ParticipantPackAdmission,
   ): Promise<JsonObject> {
     let preserveCheckpointOutcome = false
     let durableResponseBeforeExit = false
@@ -1654,7 +1686,11 @@ export class PythonMissionBridge implements ParticipantMissionOwnerBridge {
           if (organizationInvocation !== undefined) {
             organizationInvocation.dispatch = { transport: 'command_runner', invocation_id: invocationId }
           }
-          result = await this.run(this.config.pythonPath, args, commandOptions)
+          const run = this.run
+          const dispatch = () => run(this.config.pythonPath, args, commandOptions)
+          // The injected one-shot runner cannot suspend a fork. Serialize
+          // the entire invocation rather than starting an ungated pack.
+          result = await (admitPack ? admitPack(dispatch, commandSignal) : dispatch())
         } else {
           this.worker ??= new ForkedMissionBridgeWorker(this.config)
           const child = await this.worker.start(requestPath, responsePath, commandOptions,
@@ -1675,11 +1711,33 @@ export class PythonMissionBridge implements ParticipantMissionOwnerBridge {
                   supervisor_pid: identity.supervisorPid,
                 }
               }
-            })
+            }, admitPack !== undefined)
           childTerminal = child.terminal
           retainUntil(child.terminal.then(() => undefined, () => undefined))
           const response = await child.response
           if (response.kind === 'terminal') result = response.result
+          else if (response.kind === 'pack_ready') {
+            // Never admit a continuation of a different child. Reaping the
+            // original invocation cancels an unsatisfied queue entry, including
+            // during supervisor shutdown. A declined callback still drains it.
+            let granted = false
+            const waiting = new AbortController()
+            const withdraw = () => { if (!granted) waiting.abort(new Error('File pack owner stopped before admission')) }
+            void child.terminal.then(withdraw, withdraw)
+            try {
+              if (!admitPack) throw new Error('Unexpected file pack owner admission request')
+              result = await admitPack(() => {
+                waiting.signal.throwIfAborted()
+                if (this.closing) throw new Error('RH Mission bridge closed before file pack admission')
+                if (this.backgroundFailure !== null) throw this.backgroundFailure
+                granted = true
+                response.release(true)
+                return child.terminal
+              }, waiting.signal)
+            } finally {
+              if (!granted) response.release(false)
+            }
+          }
           else {
             durableResponseBeforeExit = true
             markAcquired()
@@ -2290,10 +2348,12 @@ export class PythonMissionBridge implements ParticipantMissionOwnerBridge {
   }
 
   shareParticipantFiles(request: JsonObject, binding: ParticipantBinding, workspaceRoot: string,
-    operationId: string, signal?: AbortSignal): Promise<JsonObject> {
+    operationId: string, signal?: AbortSignal, timingObserver?: OwnerOperationTimingObserver,
+    admitPack?: ParticipantPackAdmission): Promise<JsonObject> {
+    if (admitPack && request.operation !== 'pack_files') throw new Error('Only a file pack can defer writer admission')
     return this.invoke('share_participant_files', {
       request, binding: participantWireBinding(binding), workspace_root: workspaceRoot, operation_id: operationId,
-    }, signal)
+    }, signal, undefined, timingObserver, undefined, undefined, undefined, admitPack)
   }
 
   hostSnapshot(signal?: AbortSignal): Promise<JsonObject> {

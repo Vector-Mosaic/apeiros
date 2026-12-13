@@ -250,6 +250,17 @@ retained Epoch or new participant binding use request-local owner state; that
 snapshot closes before semantic dispatch opens its own current snapshot. Mutable authority,
 connections and transactions are never retained across requests.
 
+The [participant file transfer owner](../../../systems/mathematical_research/packages/research_core/research_core/participant_file_transfer.py)
+uses that same child for private preparation and admitted publication of
+a shared Capture. It seals and verifies files before requesting a writer.
+All read scopes close before the child waits. The authenticated
+[Host admission](../workstation_control/Architecture/RH_Participant_Hosting.md)
+releases only that child. Fresh assignment and Capture checks follow.
+Changes to existing Blob metadata require renewed preparation against the
+current inventory. Installation still verifies exact source bytes and the
+Store checks participant authority in its committing transaction. The
+readiness signal confers no scientific effect or early participant response.
+
 The retained checkpoint acknowledgement and physical source publication have
 distinct lifetimes. Only that source owner's authenticated acquisition boundary may
 release the original durable semantic response early. The same owned child

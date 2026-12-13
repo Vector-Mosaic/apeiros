@@ -18,7 +18,7 @@ import { scrubObservationValue } from '../../../packages/codex-remote-core/dist/
 import { createLogger } from '../../../packages/codex-thread-core/dist/logger.js'
 import type { MissionHostConfig, Role1CollaborationPolicy } from './config.js'
 import type { MissionExecutionObserver } from './execution-observer.js'
-import type { JsonObject, ParticipantBinding, ParticipantMissionOwnerBridge } from './mission-bridge.js'
+import type { JsonObject, ParticipantBinding, ParticipantMissionOwnerBridge, ParticipantPackAdmission } from './mission-bridge.js'
 import { MissionBridgeError } from './mission-bridge.js'
 import {
   FORMAL_REVIEW_PEER_DISCUSS_ORGANIZATION_GUIDE,
@@ -51,12 +51,13 @@ import { ParticipantA1Archive, a1ArchiveIntent, type A1ArchiveInputs, type A1Sci
 import { role1ProofNotices, type Role1ProofNotice } from './participant-proof-attention.js'
 import { ParticipantInstructionBindingError, effectiveParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
 import { effectiveParticipantModelRequest, type ParticipantModelPolicy } from './participant-model-policy.js'
-import { deliverCurrentMissionPurpose, deliverParticipantRuntimePolicy, deliverHeldCalculationUpdate } from './participant-runtime-policy.js'
+import { deliverCurrentMissionPurpose, deliverParticipantRuntimePolicy, deliverHeldCalculationUpdate, deliverHeldHelperRecovery } from './participant-runtime-policy.js'
 import type { ParticipantNotifications } from './participant-notifications.js'
 import { ParticipantDirectionCustody, type ParticipantDirectionRecord } from './participant-directions.js'
 import { ParticipantOperationCustody, ParticipantResultCustody, type ParticipantOperationState } from './participant-results.js'
 import { ParticipantNativeOutputCustody } from './participant-native-output.js'
 import { ParticipantHelperRetirement } from './participant-helper-retirement.js'
+import { helperRecoveryText, interruptedDirectHelpers, parkedDirectHelpers } from './participant-helper-recovery.js'
 import { readVerifiedMaterialRetirement, role1GoalCorrection, validateParticipantRecoveryReferences } from './participant-stopped-recovery.js'
 import { researchPageImages } from './research-page-images.js'
 import {
@@ -99,7 +100,8 @@ export interface ParticipantBoundaryFactory {
 
 /** Operational restrictions are independent of scientific authority and proof state. */
 export interface ParticipantOperationalControl {
-  admit<T>(admission: () => Promise<T>, order?: 'ordered' | 'scientific_material', timings?: WriterTimings): Promise<T>
+  admit<T>(admission: () => Promise<T>, order?: 'ordered' | 'scientific_material', timings?: WriterTimings,
+    waiting?: AbortSignal): Promise<T>
   settle<T>(settlement: () => Promise<T>, order?: 'ordered' | 'scientific_material' | 'materialization'): Promise<T>
   blocked(): boolean
   isShuttingDown?(): boolean
@@ -280,7 +282,9 @@ function retainedAdmissionDenial(original: ParticipantOperationState): boolean {
   if (tool === 'rh_mission' && error.code === 'mission_operation_request_invalid') return true
   if (tool === 'rh_mission_message' && error.code === 'participant_message_send_invalid') return true
   if (tool === 'rh_mission_a1_review' || tool === 'rh_mission_admission' || retainedReview) return error.code === 'participant_runtime_formal_grant_required'
-  return (tool === 'rh_mission' || tool === 'rh_mission_formal_grant')
+  const args = request?.arguments as JsonObject | null
+  const filePack = tool === 'rh_mission_message' && (args?.operation ?? args?.mode) === 'pack_files'
+  return (tool === 'rh_mission' || tool === 'rh_mission_formal_grant' || filePack)
     && (error.code === 'participant_execution_paused' || error.code === 'participant_control_admission_closed')
 }
 
@@ -1574,7 +1578,13 @@ export class ParticipantMissionHost {
     await validateParticipantRecoveryReferences(execution, this.operations, this.pages, this.config.repoRoot)
     if ('custodyId' in identity) this.boundaries.get(executionId)?.restoreClosedManagedCustody(threadId,
       Object.values(execution.closedNativeCustodies), execution.nativeCustodyId === identity.custodyId ? null : execution.nativeCustodyId)
+    // A second park during inert recovery can replace lastNativeState before
+    // the root is allowed to continue. Carry the original cut with the bind.
+    const parkedHelperTurns = 'activation' in identity && identity.activation === 'recover'
+      && identity.custodyId !== execution.nativeCustodyId && retainedClosedParkedCustody(execution)
+      ? parkedDirectHelpers(execution, identity.custodyId) : null
     await this.updateExecution(executionId, { nativeThreadId: threadId, phase: 'materialized',
+      ...(parkedHelperTurns ? { parkedHelperTurns: [...(execution.parkedHelperTurns ?? []), parkedHelperTurns] } : {}),
       nativeCustodyId: 'custodyId' in identity ? text(identity.custodyId, 'physical native custody') : execution.nativeCustodyId })
     if ('custodyId' in identity) {
       const boundary = this.boundaries.get(executionId)
@@ -1761,6 +1771,28 @@ export class ParticipantMissionHost {
       throw new Error('Runtime policy delivery requires the current held native family')
     }
     await this.reconcileHelperCustody(executionId, actual)
+    for (const parked of execution.parkedHelperTurns ?? []) {
+      const log = { mission_id: this.config.missionId, execution_id: executionId, native_thread_id: identity.threadId,
+        parked_helper_turns: parked.turns.length }
+      try {
+        const turns = interruptedDirectHelpers(this.lookupExecution(executionId)!, actual, parked)
+        if (turns.length) await deliverHeldHelperRecovery({ boundary, operations: this.operations, binding: this.binding(execution) },
+          parked.rootCustodyId, helperRecoveryText(identity.threadId, turns))
+        await this.state.updateExecution(executionId, current => {
+          if (current.nativeThreadId !== identity.threadId || current.nativeCustodyId !== identity.custodyId) {
+            throw new Error('Parent changed during helper recovery')
+          }
+          const remaining = current.parkedHelperTurns?.filter(item => !isDeepStrictEqual(item, parked))
+          if (remaining?.length) current.parkedHelperTurns = remaining
+          else delete current.parkedHelperTurns
+        })
+        createLogger('rh_mission_host').info('rh_mission.helper_recovery_checked', { ...log, presented_turns: turns.length })
+      } catch {
+        // Keep the original basis and locator for the next held opportunity.
+        // An advisory cannot impose a new Mission pause or start another turn.
+        createLogger('rh_mission_host').error('rh_mission.helper_recovery_unconfirmed', log)
+      }
+    }
     const currentMission = snapshot.executive_orientation.mission
     if ((execution.role === 'role1' || execution.role === 'executive') &&
         openingMissionHandle(execution.request.initialContextText) !== currentMission.handle) {
@@ -2371,15 +2403,39 @@ export class ParticipantMissionHost {
       } else if (call.tool === 'rh_mission_message') {
         if (messageRequest.operation === 'pack_files' || messageRequest.operation === 'unpack_files') {
           const control = this.requireControl()
-          const transfer = () => {
+          const stages = this.observer ? ownerTimingObserver(this.observer, binding, context, call.callId, call.tool) : undefined
+          const transfer = (admitPack?: ParticipantPackAdmission) => timeParticipantStage(timings, 'bridge_call', () =>
+            this.bridge.shareParticipantFiles(messageRequest, binding, execution.workspaceRoot, originalId,
+              context.signal, stages, admitPack))
+          if (control.blocked()) {
+            // Even private workspace access must wait for current admission.
+            output = await control.admit(() => {
+              ownerDispatchStarted = true
+              return transfer()
+            }, 'scientific_material', timings)
+          } else if (messageRequest.operation === 'unpack_files') {
             ownerDispatchStarted = true
-            return timeParticipantStage(timings, 'bridge_call', () =>
-              this.bridge.shareParticipantFiles(messageRequest, binding, execution.workspaceRoot, originalId, context.signal))
+            output = await transfer()
+          } else {
+            // The authenticated fork seals the caller's bytes privately. It
+            // cannot publish until this callback grants the writer, and the
+            // slot stays its own through collection of the original terminal.
+            let prepared = timings?.start('pack_prepare')
+            try {
+              output = await transfer((commit, waiting) => {
+                prepared?.()
+                prepared = undefined
+                return control.admit(() => {
+                  ownerDispatchStarted = true
+                  return timeParticipantStage(timings, 'pack_commit', commit)
+                }, 'scientific_material', timings, waiting)
+              })
+              prepared?.()
+            } catch (error) {
+              prepared?.(true)
+              throw error
+            }
           }
-          // Restoring files reads the immutable Capture and writes only inside this
-          // worker's workspace. Other participants can keep filing during the copy.
-          output = messageRequest.operation === 'unpack_files' && !control.blocked()
-            ? await transfer() : await control.admit(transfer, 'scientific_material', timings)
         } else {
           output = await timeParticipantStage(timings, 'communication', () => this.requireTools().communicate(messageRequest, binding, timings))
         }
@@ -2702,6 +2758,12 @@ export class ParticipantMissionHost {
           correction: { message: error.message, usage_call: { tool: 'rh_mission_message', arguments: { operation: 'usage' } } },
           owner_read: originalOperationRead(originalId),
           meaning: 'The Host rejected this call before authorizing or saving its message. Correct the fields and submit the intended message with its original caller-selected operation_id.' }
+      } else if (call.tool === 'rh_mission_message' && messageRequest.operation === 'pack_files' &&
+          admittedRequestDigest !== null && !responseRecorded && !ownerDispatchStarted &&
+          error instanceof ParticipantAdmissionDeniedError) {
+        response = { status: 'rejected', operation_id: originalId, error: { code: error.code, outcome: 'not_executed' },
+          owner_read: originalOperationRead(originalId),
+          meaning: 'The Host closed admission before publishing any files. After resume, check the original request and current workspace files before deciding whether to pack again.' }
       } else if (calculationInspection && admittedRequestDigest !== null && !calculationReadReturned) {
         response = { status: 'read_failed', operation_id: originalId,
           ...(error instanceof CalculationReadFieldError

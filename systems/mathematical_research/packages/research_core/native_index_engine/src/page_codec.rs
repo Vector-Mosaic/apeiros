@@ -25,7 +25,21 @@ fn add(left: usize, right: usize) -> PageResult<usize> {
 }
 
 fn common_prefix(left: &[u8], right: &[u8]) -> usize {
-    left.iter().zip(right).take_while(|(a, b)| a == b).count()
+    // Posting coordinates usually differ only after a long common scope.
+    // Compare complete words without unaligned pointer access. Little-endian
+    // significance puts the first differing byte in the low bits on all CPUs.
+    let n = left.len().min(right.len());
+    let mut i = 0;
+    while n - i >= 8 {
+        let x = u64::from_le_bytes(left[i..i + 8].try_into().unwrap());
+        let y = u64::from_le_bytes(right[i..i + 8].try_into().unwrap());
+        if x != y {
+            return i + ((x ^ y).trailing_zeros() / 8) as usize;
+        }
+        i += 8;
+    }
+    while i < n && left[i] == right[i] { i += 1; }
+    i
 }
 
 fn varint_bytes(value: usize) -> PageResult<usize> {
@@ -124,17 +138,11 @@ fn put_field(raw: &mut Vec<u8>, previous: &[u8], value: &[u8]) -> PageResult<()>
     Ok(())
 }
 
-pub(super) fn encode(id: u64, page: &Page) -> PageResult<Vec<u8>> {
+fn header(id: u64, height: u8, count: usize, expanded: usize) -> PageResult<Vec<u8>> {
     if id == 0 { return Err(fail("zero page ID")); }
-    validate_page(page)?;
-    let expanded = expanded_bytes(page)?;
     if expanded > MAX_EXPANDED_BYTES {
         return Err(fail("expanded page exceeds one-MiB envelope"));
     }
-    let (kind, height, count) = match page {
-        Page::Leaf(rows) => (0, 0, rows.len()),
-        Page::Branch { height, children } => (1, *height, children.len()),
-    };
     let count = u32::try_from(count).map_err(|_| fail("entry count exceeds u32"))?;
     // Avoid a complete extra prefix comparison pass merely to reserve exactly
     // the final compressed length. Every field is no larger than its legacy
@@ -142,19 +150,38 @@ pub(super) fn encode(id: u64, page: &Page) -> PageResult<Vec<u8>> {
     let mut raw = Vec::with_capacity(expanded.min(super::PAGE_TARGET_BYTES));
     raw.extend_from_slice(MAGIC);
     raw.extend_from_slice(&id.to_le_bytes());
-    raw.extend_from_slice(&[kind, height]);
+    raw.extend_from_slice(&[u8::from(height != 0), height]);
     raw.extend_from_slice(&count.to_le_bytes());
+    Ok(raw)
+}
+
+// Both the ordinary page builder and the normal merge supply validated rows
+// and their exact expanded size. Reset both prefix bases at the page boundary.
+pub(super) fn encode_leaf<'a>(
+    id: u64,
+    rows: impl ExactSizeIterator<Item = (&'a [u8], &'a [u8])>,
+    expanded: usize,
+) -> PageResult<Vec<u8>> {
+    let mut raw = header(id, 0, rows.len(), expanded)?;
+    let (mut key, mut value) = (&[][..], &[][..]);
+    for (k, v) in rows {
+        put_field(&mut raw, key, k)?;
+        put_field(&mut raw, value, v)?;
+        key = k;
+        value = v;
+    }
+    if raw.len() > MAX_PAGE_BYTES { return Err(fail("encoded page exceeds one-MiB envelope")); }
+    Ok(raw)
+}
+
+pub(super) fn encode(id: u64, page: &Page) -> PageResult<Vec<u8>> {
+    if id == 0 { return Err(fail("zero page ID")); }
+    validate_page(page)?;
+    let expanded = expanded_bytes(page)?;
     match page {
-        Page::Leaf(rows) => {
-            let (mut key, mut value) = (&[][..], &[][..]);
-            for row in rows {
-                put_field(&mut raw, key, &row.0)?;
-                put_field(&mut raw, value, &row.1)?;
-                key = &row.0;
-                value = &row.1;
-            }
-        }
-        Page::Branch { children, .. } => {
+        Page::Leaf(rows) => encode_leaf(id, rows.iter().map(|r| (&r.0[..], &r.1[..])), expanded),
+        Page::Branch { children, height } => {
+            let mut raw = header(id, *height, children.len(), expanded)?;
             let mut previous = &[][..];
             for child in children {
                 raw.extend_from_slice(&child.id.to_le_bytes());
@@ -165,10 +192,10 @@ pub(super) fn encode(id: u64, page: &Page) -> PageResult<Vec<u8>> {
                 put_field(&mut raw, &child.first, &child.last)?;
                 previous = &child.last;
             }
+            if raw.len() > MAX_PAGE_BYTES { return Err(fail("encoded page exceeds one-MiB envelope")); }
+            Ok(raw)
         }
     }
-    if raw.len() > MAX_PAGE_BYTES { return Err(fail("encoded page exceeds one-MiB envelope")); }
-    Ok(raw)
 }
 
 struct Decoder<'a> {
@@ -320,6 +347,24 @@ pub(super) fn decode_body(id: u64, raw: &[u8]) -> PageResult<Page> {
     };
     if d.offset != raw.len() { return Err(fail("trailing page bytes")); }
     Ok(page)
+}
+
+#[cfg(test)]
+#[test]
+fn prefix_word_and_tail_match_byte_oracle() {
+    let source: Vec<u8> = (0..128).map(|i| (i * 173) as u8).collect();
+    for offset in 0..8 {
+        let left = &source[offset..];
+        for i in 0..left.len() {
+            let mut other = source.clone();
+            other[i] = left[i] ^ (1 << (i % 8));
+            other[..i].copy_from_slice(&left[..i]);
+            assert_eq!(common_prefix(left, &other), i);
+            assert_eq!(common_prefix(&other, left), i);
+            assert_eq!(common_prefix(&left[..i], left), i);
+        }
+        assert_eq!(common_prefix(left, left), left.len());
+    }
 }
 
 #[cfg(test)]

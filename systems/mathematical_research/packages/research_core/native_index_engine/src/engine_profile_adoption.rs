@@ -207,6 +207,7 @@ impl State {
                 metrics: &mut self.metrics, work: None,
                 pages: page_cache::Cache::default(), page_sql: page_sql::Pool::new(db, true),
                 read_pages: None, read_content: None, write_pages: Some(pages::WriteCache::default()),
+                inventory: None,
                 temporal_scratch: temporal_index::scratch::Pool::default(),
             };
             temporal_index::advance(&mut view, temporal, target_cut, &[])?;

@@ -1,7 +1,7 @@
 """Selected-row reuse boundaries; run only with the staging-admitted native library.
 
-The existing small native publication fixture supplies genuine Store rows and
-the real immutable-snapshot guard. The synthetic schema-proof return below
+The continuing-participant fixture supplies a genuine native schema13 Store,
+Role1 Capture and immutable read snapshots. The synthetic schema-proof return below
 checks cache routing/lifetime, not migration validation or corpus qualification.
 """
 from __future__ import annotations
@@ -28,11 +28,54 @@ from research_core import workspace_store as store
                      "requires the exact staging-admitted native library")
 class SelectedReadAuthenticationTests(unittest.TestCase):
     def fixture(self):
-        from test_native_store import NativeStoreColdOpenTests
+        from test_scientific_save_replay import ScientificSaveReplayTests
 
-        owner = NativeStoreColdOpenTests(methodName="runTest")
-        self.addCleanup(owner.doCleanups)
-        return owner._profile_read_fixture()
+        # A native genesis has no introduction journal at commit zero. Check
+        # the exact envelope of a real participant Capture on the selected
+        # runtime, using its ordinary writer and continuing role authority.
+        harness = ScientificSaveReplayTests("runTest")
+        self.addCleanup(harness.doCleanups)
+        harness.setUp()
+        before = harness.store.read_metadata()["current_project_commit"]
+        harness.mission.capture_participant_material_observation({
+            "observation_id": "selected-read", "material_kind": "output",
+            "content": "Isolated Capture authentication fixture.",
+        }, binding=harness.worker)
+        commit_no = harness.store.read_metadata()["current_project_commit"]
+        self.assertEqual(commit_no, before + 1)
+        return harness, commit_no
+
+    def test_successful_boundary_proof_only_reused_in_the_exact_immutable_snapshot(self):
+        fixture, _ = self.fixture()
+        owner = fixture.store
+        verify = store.WorkspaceStore._verify_current_boundary_cached
+        with mock.patch.object(store.WorkspaceStore, "_verify_current_boundary_cached",
+                               autospec=True, side_effect=verify) as checked:
+            with owner.direct_recovery_read_scope():
+                connection = owner._direct_recovery_read_connection.get()
+                facts = store._direct_read_authentication(connection)
+                checked.side_effect = store.WorkspaceIntegrityError("unverified")
+                with self.assertRaisesRegex(store.WorkspaceIntegrityError, "unverified"):
+                    owner._verify_current_boundary(connection)
+                self.assertIsNone(facts.verified_boundary)
+                checked.side_effect = verify
+                owner._verify_current_boundary(connection)
+                owner._verify_current_boundary(connection)
+                self.assertEqual(checked.call_count, 2)
+                self.assertEqual(facts.verified_boundary, (owner.project_id, owner.paths.root_identity))
+                # Caller-provided schemas and restricted row projections always
+                # follow their own verification path.
+                contract = store.verify_schema_contract(connection, schema_version=int(
+                    connection.execute("PRAGMA user_version").fetchone()[0]))
+                owner._verify_current_boundary(connection, schema=contract)
+                self.assertEqual(checked.call_count, 3)
+                with store._selected_capture_authentication_rows(connection, commit_nos=(), blob_digests=()):
+                    owner._verify_current_boundary(connection)
+                self.assertEqual(checked.call_count, 4)
+            self.assertIsNone(facts.verified_boundary)
+            with owner.direct_recovery_read_scope():
+                owner._verify_current_boundary(owner._direct_recovery_read_connection.get())
+            self.assertEqual(checked.call_count, 5)
 
     def test_transition_proof_reuse_has_exact_scope_and_argument_boundaries(self):
         fixture, _ = self.fixture()
@@ -90,9 +133,8 @@ class SelectedReadAuthenticationTests(unittest.TestCase):
             self.assertEqual(owner.call_count, 8)
 
     def test_selected_rows_preserve_envelope_and_reuse_one_canonical_field(self):
-        fixture, introduction = self.fixture()
-        commit_no = introduction["source_project_commit"] + 1
-        project_id = introduction["project_id"]
+        fixture, commit_no = self.fixture()
+        project_id = fixture.store.project_id
         with fixture.store.snapshot_connection() as connection:
             baseline = store._validated_commit_envelope(connection, project_id=project_id, commit_no=commit_no)
         with fixture.store.direct_recovery_read_scope():
@@ -140,9 +182,8 @@ class SelectedReadAuthenticationTests(unittest.TestCase):
                     self.assertEqual(dict(actual.row), dict(baseline.row))
 
     def test_failure_teardown_and_new_snapshot_reauthenticate_selected_corruption(self):
-        fixture, introduction = self.fixture()
-        commit_no = introduction["source_project_commit"] + 1
-        project_id = introduction["project_id"]
+        fixture, commit_no = self.fixture()
+        project_id = fixture.store.project_id
         validate = store._validated_schema_root_transition
         with self.assertRaisesRegex(RuntimeError, "fixture scope exit"):
             with fixture.store.direct_recovery_read_scope():

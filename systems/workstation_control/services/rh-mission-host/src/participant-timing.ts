@@ -11,7 +11,7 @@ export interface WriterTimings {
 // process CPU/wall measurements have separate units, scopes and projections.
 type ParticipantStage =
   | 'host_total' | 'preflight_validation' | 'request_custody' | 'writer_queue' | 'writer_admission'
-  | 'bridge_call' | 'response_custody' | 'response_delivery' | 'research_read'
+  | 'bridge_call' | 'pack_prepare' | 'pack_commit' | 'response_custody' | 'response_delivery' | 'research_read'
   | CalculationQueue | 'calculation' | 'calculation_hold' | 'calculation_launch_request'
   | 'calculation_support' | 'calculation_publication'
   | 'inspection' | 'inspection_authorize' | 'inspection_native' | 'inspection_observation' | 'inspection_content'

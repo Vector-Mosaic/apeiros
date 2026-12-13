@@ -18,7 +18,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from fractions import Fraction
-from functools import partial
+from functools import cache, partial
 
 if __package__:
     from . import geometry as geo
@@ -370,6 +370,21 @@ def analytic_error(masks, count, seed, distinct, outer, terms=None, *, producer=
             # the entire Cartesian permutation before charging terms.
             by_norm[norm] = by_norm.get(norm, 0) + (geo.SUPPORT if compact else len(masks[p]))
         occurrences = sum(by_norm.values())
+    return _charge_error(occurrences, by_norm if terms is not None else None, outer, producer)
+
+
+@cache
+def _unit_tail(norm):
+    # The coordinate domain is finite. Cache only the exact ratio before
+    # weighting, so each norm is still rounded outwards once per schedule.
+    square = norm << 64
+    root = math.isqrt(square)
+    radius = Fraction(root + (root*root < square), 128 << 32)
+    return jets_module().taylor_tail(radius) * (1 << geo.ERROR_BITS)
+
+
+def _charge_error(occurrences, by_norm, outer, producer):
+    """Combine absolute charges from a validated support and point census."""
     per_jet = producer["model"] if producer else jets_module().MODEL_ERROR
     supplied = Decimal(per_jet) * occurrences
     units = Fraction(supplied) * (1 << geo.ERROR_BITS)
@@ -389,16 +404,11 @@ def analytic_error(masks, count, seed, distinct, outer, terms=None, *, producer=
     if producer and producer["method"] == "chart-fixed":
         scope["includes"] = ["Cartesian Fourier alias and secondary chart tail",
                              "320-bit input balls and Q180 transport", "Q144 and outward rounding"]
-    if terms is not None:
+    if by_norm is not None:
         tail = 0
         for norm, multiplicity in by_norm.items():
-            # Compute an exact upward rational bound on sqrt(norm)/128.
-            # Round each group outward before adding, avoiding a product of
-            # unrelated large denominators across many different points.
-            square = norm << 64
-            root = math.isqrt(square)
-            radius = Fraction(root + (root*root < square), 128 << 32)
-            tail += math.ceil(jets_module().taylor_tail(radius) * multiplicity * (1 << geo.ERROR_BITS))
+            unit = _unit_tail(norm)
+            tail += (unit.numerator * multiplicity + unit.denominator - 1) // unit.denominator
         scope.update(scope="Absolute error of the signed normalized analytic evaluations in this plan",
                      finite_error_numerator=str(combined), taylor_tail_upper_numerator=str(tail),
                      excludes=["unlisted terms or centers", "outer quadrature"])

@@ -121,6 +121,7 @@ fn create_empty_temporal<'a>(
         read_pages: None,
         read_content: None,
         write_pages: None,
+        inventory: None,
         temporal_scratch: scratch::Pool::default(),
     };
     let mut keys = None;
@@ -469,8 +470,8 @@ pub(super) fn advance_stream(
     cut: u64,
     mut next: impl FnMut(&mut View<'_>) -> Result<Option<OwnerTransition>>,
 ) -> Result<()> {
-    // This avoids aggregate in-memory plans, not aggregate runtime. The caller
-    // still performs the complete scientific cut in one callback/transaction;
+    // Bounded membership planning falls back to TEMP for a larger cut.
+    // The caller still performs the complete cut in one callback/transaction;
     // interruption, duration and signal bounds require separate qualification.
     let mut pending = plan::Plan::new(view)?;
     while let Some(owner) = next(view)? {
@@ -488,8 +489,7 @@ fn apply_planned(
     // incoming bounds identify keys that cannot occur anywhere at cut-1.
     let prior_next_term = state.next_term;
     let prior_next_owner = state.compact.owners.next_id;
-    let prepared = pending.seal(view, state)?;
-    let mut cursor = prepared.cursor()?;
+    let (prepared, mut cursor) = pending.seal(view, state)?;
     if let Some(mut history)=state.posting_segments.take(){
         let changed=segment::write(view,state,&mut history,cut,cursor,prior_next_term,prior_next_owner);
         state.posting_segments=Some(history);
@@ -630,8 +630,7 @@ impl State {
                          pending: plan::Plan|
              -> Result<()> {
                 if cut == 0 {
-                    let prepared = pending.seal(view, state)?;
-                    let mut cursor = prepared.cursor()?;
+                    let (prepared, mut cursor) = pending.seal(view, state)?;
                     // Retire the empty constructor's authenticated maps/body;
                     // the streamed replacement remains in this same transaction.
                     retire_empty_tree(view, state)?;

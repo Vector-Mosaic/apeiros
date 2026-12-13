@@ -129,17 +129,30 @@ export function deliverHeldCalculationUpdate(input: HeldRecipient, text: string)
   return deliverHeldInput(input, 'calculation_update', text)
 }
 
+/** One historical owner input per closed family. Reuse its exact preparation
+ * on retry even if the root has already acquired another Session. */
+export function deliverHeldHelperRecovery(input: HeldRecipient, rootCustodyId: string, text: string): Promise<void> {
+  return deliverHeldInput(input, 'helper_recovery', text,
+    JSON.stringify([input.binding.executionId, input.binding.nativeThreadId, rootCustodyId]))
+}
+
+const heldInputs = {
+  runtime_policy: ['rh-runtime-policy', 'runtime policy'],
+  mission_purpose: ['rh-mission-purpose', 'Mission purpose'],
+  calculation_update: ['rh-calculation-update', 'calculation update'],
+  helper_recovery: ['rh-helper-recovery', 'helper recovery'],
+} as const
+
 /**
  * Reuse the original-operation owner for PREPARE's actual locator response.
  * APPEND occurs only after that response is durable. Canonical history remains
  * the receipt owner for delivery and current-context application; no notice ledger.
  */
-async function deliverHeldInput(input: HeldRecipient, kind: 'runtime_policy' | 'mission_purpose' | 'calculation_update', text: string): Promise<void> {
+async function deliverHeldInput(input: HeldRecipient, kind: keyof typeof heldInputs, text: string, identity = text): Promise<void> {
   const policy = kind === 'runtime_policy'
   const inputKind = policy ? { inputKind: 'runtime_policy' as const } : {}
-  const prefix = policy ? 'rh-runtime-policy' : kind === 'mission_purpose' ? 'rh-mission-purpose' : 'rh-calculation-update'
-  const label = policy ? 'runtime policy' : kind === 'mission_purpose' ? 'Mission purpose' : 'calculation update'
-  const deliveryId = `${prefix}.${createHash('sha256').update(text).digest('hex')}`
+  const [prefix, label] = heldInputs[kind]
+  const deliveryId = `${prefix}.${createHash('sha256').update(identity).digest('hex')}`
   const request = { operation: `prepare_${kind}_input`, ...inputKind, deliveryId, text }
   const original = await input.operations.begin(deliveryId, input.binding, request)
   let locator: ManagedParticipantInputLocator | undefined
@@ -154,7 +167,7 @@ async function deliverHeldInput(input: HeldRecipient, kind: 'runtime_policy' | '
     // durably completed before the boundary can append. Repeating preparation
     // here cannot duplicate a canonical message or inference.
     const result = await input.boundary.presentParticipantInput(input.binding.nativeThreadId,
-      { deliveryId, text, ...inputKind }, { onPrepared: async prepared => {
+      { deliveryId, text, ...inputKind }, { requireHeld: true, onPrepared: async prepared => {
         await input.operations.complete(deliveryId, input.binding, request,
           { kind: `${kind}_prepared`, locator: { ...prepared } })
         locator = prepared

@@ -9,15 +9,17 @@ correctness condition. Inclusive stage times overlap.
 from __future__ import annotations
 
 from contextvars import copy_context
+import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import time
 import unittest
 from unittest.mock import patch
 
 import test_bsd_mission_genesis_cli as genesis
-from research_core import native_store, native_store_profile, release_native_runtime, workspace_store
+from research_core import mission_evidence, native_store, native_store_profile, release_native_runtime, workspace_store
 from research_core.context_revision import read_context_revision
 from research_core.evidence_store import EvidenceCAS, EvidenceStoreError
 from research_core.mission_evidence import read_evidence_meaning
@@ -119,6 +121,82 @@ class ScientificSaveReplayTests(unittest.TestCase):
         return {"kind": "evidence", "identity": identity, "revision": evidence.revision,
                 "payload_sha256": evidence.payload_digest}
 
+    def _adopt(self, text, operation_id):
+        return self.mission.execute_participant_semantic_operation({
+            "schema_version": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION, "operation": "interpret_material",
+            "input": {
+                "evidence_id": "evidence:adopted", "capture_scopes": [{
+                    "adopted_root_material": {"channel": "shell", "content": text},
+                    "exact_scope": "Entire fixture.", "coverage": "complete_artifact"}],
+                "interpretation": "Synthetic calculation.", "scope": "Fixture only.",
+                "strength": "heuristic", "limitations": ["No proof."], "significance": "Test custody.",
+            },
+        }, binding=self.worker, operation_id=operation_id)
+
+    def test_adopted_bytes_use_commit_identity_and_replay_checks_existing_custody(self):
+        before = self.store.read_metadata()["current_project_commit"]
+        original = mission_evidence.read_raw_capture
+        text = "Exact synthetic in-memory material"
+        with (
+            patch.object(mission_evidence, "read_raw_capture", wraps=original) as reads,
+            patch("research_core.mission_interface.read_raw_capture",
+                  side_effect=AssertionError("adoption already has the acknowledged Capture ID")),
+            patch("research_core.mission_interface.commit_evidence_meaning",
+                  side_effect=ValueError("Rejected after custody.")),
+        ):
+            failed = self._adopt(text, "adopt-partial")
+        self.assertEqual(failed["status"], "rejected", failed)
+        # One existing-custody check during commit. No file inputs to open.
+        reads.assert_called_once()
+        key = reads.call_args.kwargs["capture_id"]
+        capture = original(self.store, capture_id=key)
+        self.assertEqual(self.store.read_metadata()["current_project_commit"], before + 1)
+        self.assertEqual(self._adopt(text, "adopt-partial")["status"], "unavailable")
+        # A new interpretation can cite the same material without ingesting it again.
+        with patch.object(EvidenceCAS, "ingest_bytes", side_effect=AssertionError("duplicate install")):
+            result = self._adopt(text, "adopt-new-interpretation")
+        self.assertEqual(result["status"], "completed", result)
+        evidence = read_evidence_meaning(self.store, evidence_id="adopted")
+        self.assertEqual(evidence.sources[0].capture_id, capture.capture_id)
+        # The second operation records its own custody and interpretation
+        # effects. The original bytes, Capture and origin remain identical.
+        reopened = WorkspaceStore.open(self.store.paths)
+        retained = mission_evidence.read_raw_capture(reopened, capture_id=key)
+        self.assertEqual(retained, capture)
+        for name, expected in (("adopt-partial", [before + 1]),
+                               ("adopt-new-interpretation", [before + 2, before + 3])):
+            result = reopened.read_mission_participant_operation(
+                mission_id=genesis.TOOL.BSD_MISSION_ID, operation_id=name, binding=self.worker)
+            self.assertEqual([row["project_commit"] for row in result["effects"]], expected)
+
+    def test_adopted_artifact_must_survive_until_evidence_commit(self):
+        text = "A private synthetic adopted artifact"
+        artifact = EvidenceCAS(self.store.paths).path_for_digest(hashlib.sha256(text.encode()).hexdigest())
+        before = self.store.read_metadata()["current_project_commit"]
+
+        def damage_after_commit(*args, **kwargs):
+            result = mission_evidence.commit_raw_capture(*args, **kwargs)
+            self.assertEqual(artifact.read_bytes(), text.encode())
+            mode = stat.S_IMODE(artifact.stat().st_mode)
+            artifact.chmod(mode | stat.S_IWUSR)
+            artifact.write_bytes(b"x" * len(text))
+            artifact.chmod(mode)
+            return result
+
+        with patch("research_core.mission_interface.commit_raw_capture",
+                   side_effect=damage_after_commit) as commit:
+            with self.assertRaises(EvidenceStoreError) as rejected:
+                self._adopt(text, "corrupt-after-adoption")
+            self.assertEqual(rejected.exception.code, "blob_corrupt")
+            commit.assert_called_once()
+        self.assertEqual(self.store.read_metadata()["current_project_commit"], before + 1)
+        with self.assertRaises(workspace_store.StaleCommandError):
+            read_evidence_meaning(self.store, evidence_id="adopted")
+        with self.assertRaises(EvidenceStoreError) as replay:
+            self._adopt(text, "corrupt-at-reuse")
+        self.assertEqual(replay.exception.code, "blob_corrupt")
+        self.assertEqual(artifact.read_bytes(), b"x" * len(text))
+
     def test_verified_replay(self):
         evidence = [self._evidence("input-" + str(i)) for i in range(2)]
         # Multiple changed heads in one commit select the real indexed-origin
@@ -188,6 +266,57 @@ class ScientificSaveReplayTests(unittest.TestCase):
             "installed": self.installed, "contexts": len(sources), "evidence": len(evidence),
             "selections_per_context": {"distinct": 1, "selected": 4}, "operations": rows,
         }, sort_keys=True), flush=True)
+
+    def test_filing_descriptor_shares_only_the_starting_profile_check(self):
+        before = self.store.read_metadata()["current_project_commit"]
+        descriptor = workspace_store._mission_write_index_descriptor
+        cuts = []
+
+        def observe(connection, metadata):
+            cuts.append(metadata["current_project_commit"])
+            proofs = native_store_profile._profile_proofs(connection)
+            self.assertEqual(proofs is not None, self.installed)
+            if self.installed:
+                # The active writer has already earned this cut's profile.
+                self.assertTrue(proofs.adoption_checked)
+                self.assertIsNotNone(proofs.introduction)
+            bridge = native_store.bridge_for(connection)
+            with (
+                patch.object(bridge, "call", wraps=bridge.call) as calls,
+                patch.object(native_store_profile, "_verify_witness",
+                             wraps=native_store_profile._verify_witness) as witness,
+            ):
+                result = descriptor(connection, metadata)
+            reads = [call.args[2]["op"] for call in calls.call_args_list if call.args[0] == "rhx_read"]
+            self.assertEqual("profile_adoption" in reads, not self.installed)
+            if bridge.format_id == native_store.POSTING_SEGMENT_FORMAT_ID:
+                self.assertEqual("posting_segment_profile_adoption" in reads, not self.installed)
+            self.assertEqual(witness.called, not self.installed)
+            return result
+
+        with patch.object(workspace_store, "_mission_write_index_descriptor", observe):
+            self._evidence("profile-check")
+        self.assertEqual(cuts, [before, before + 1])  # Capture, then Evidence
+        self.assertEqual(self.store.read_metadata()["current_project_commit"], before + 2)
+
+    def test_filing_rechecks_profile_after_native_finalization_and_rolls_back_drift(self):
+        before = self.store.read_metadata()
+        retire = native_store.NativeIndex.retire_previous_root
+        request = {"observation_id": "profile-drift", "material_kind": "output",
+                   "content": "Synthetic capture for rollback."}
+
+        def corrupt_successor(index, previous):
+            self.assertIsNone(native_store_profile._profile_proofs(index.connection))
+            retire(index, previous)
+            index.connection.execute("UPDATE rhx_store_profile SET witness_sha256=? WHERE singleton=1",
+                                     ("0" * 64,))
+
+        with patch.object(native_store.NativeIndex, "retire_previous_root", corrupt_successor):
+            with self.assertRaisesRegex(workspace_store.WorkspaceIntegrityError, "native Store profile"):
+                self.mission.capture_participant_material_observation(request, binding=self.worker)
+        self.assertEqual(WorkspaceStore.open(self.store.paths).read_metadata(), before)
+        self.mission.capture_participant_material_observation(request, binding=self.worker)
+        self.assertEqual(self.store.read_metadata()["current_project_commit"], before["current_project_commit"] + 1)
 
     def test_one_origin_per_context_and_every_selection_checked(self):
         basis, = self._publish("initial", _create("basis-0", {

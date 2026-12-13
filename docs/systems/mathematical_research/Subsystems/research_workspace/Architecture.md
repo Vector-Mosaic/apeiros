@@ -335,6 +335,12 @@ typed key and records its digest. The operator admits a completed census after
 the ranges cover both roots’ exact row counts. The selected release pins the
 file digest. The native writer checks the file’s protected custody, digest,
 profile, base cut, row counts and both complete roots before using it.
+Each role reopens the protected file and authenticates all its bytes. Within
+one native callback the second role can reuse decoded digest arrays when
+the pin still matches and the current manifest still satisfies the decoded
+constraints. Failed admission discards the decoded data. A continuation
+callback starts empty. One canonical tuple check supplies the identities
+for the two independent absence tests.
 
 On a save, the writer checks newer posting changes first. An owner absent from
 the certified set has no prior value in either frozen map for any search term.
@@ -386,8 +392,13 @@ individual keys in its leaves. It respects the consumed portion of a merge,
 selects the latest eligible cut across runs and rejects duplicate winners.
 An explicit deletion is a selection, so it cannot fall through to the frozen
 map. The existing per-key lookup handles wide rows and exceptional bounds.
-Each batch uses one view of the manifest and releases it before a subsequent
-write can move the merge frontier.
+For ordinary postings the writer collects up to 8,192 ordered changes,
+stopping when the keys, supplied prior values and new values reach one MiB,
+including the record crossing that threshold. It probes the mutable runs in
+groups of at most 1,024 keys against the same manifest before emitting changes.
+This lets later keys use the same authenticated subtree exclusions even when
+the next write will move the merge frontier. The writer takes a new view
+for the next batch.
 
 Temporal posting changes use that ordered lookup at the prior scientific
 cut. The writer first verifies the owner and each term/value mapping.
@@ -431,16 +442,24 @@ As new runs arrive, each level merges a bounded portion of its input. The
 manifest binds the output already written, each unconsumed input suffix and
 its position. A cold reader can therefore serve the committed state while a merge
 is incomplete. Consumed pages become reclaimable within the same transaction.
-Within one step a merge can read a normal input sequentially, holding one
-authenticated leaf per side. It seeks past the committed prefix and advances
-again at leaf boundaries. A side with wide entries keeps the joint search
-over normal and ordinal keys. Both cursors expire before any page changes.
+Within one step a merge reads a normal input sequentially. It seeks past
+the committed prefix and advances again at leaf boundaries. A side with
+wide entries keeps the joint search over normal and ordinal keys. Both
+inputs finish the step's lookahead checks before any page changes.
 
-When both inputs and the output use only normal coordinates, the writer
+When a compact writer merges only normal input and output coordinates, it
+keeps the authenticated leaf rows together in one byte buffer with offsets.
+On a cold compact leaf the scanner checks every field, strict order, page
+envelope, summary and digest before exposing any of its rows to the merge.
+Cache hits and older readable encodings still use the full decoded page.
+The buffer holds the step's rows plus at most a partially consumed first
+leaf and a lookahead leaf per input. It expires with the step. The writer
 validates the quoted key, cut and value framing of each row, including the
 lookahead on each side. The encoded key and big-endian cut preserve their
-logical order, so the merge can pass the selected bytes directly to the
-ordinary page builder. The step still charges the decoded key and untagged
+logical order. The merge orders row indices and passes borrowed bytes to
+the same compact leaf encoder used elsewhere. The original expanded sizes
+determine the page boundaries, and prefix encoding restarts at each one.
+The step still charges the decoded key and untagged
 payload for its byte limit. Only emitted rows contribute to the output cut
 range and membership filter. Repeated identical logical suffixes need one
 stamp, and a full filter cannot gain more bits. The same row and byte
@@ -654,13 +673,18 @@ An adoption check can use its authenticated introduction to select the
 historical schema for the serving cut, predecessor and adoption boundary in
 one transaction. Each cut has its own authenticated root and descriptor.
 During ordinary Capture, Candidate and Evidence filings the installed writer
-can share a verified physical schema,
-introduction witness and adoption chain among the nested reads of one
-verification call. The Store holds the same SQLite connection and native
-binding throughout that call. Its temporary SQLite authorizer rejects writes,
-transaction changes and native mutators. The Store releases the authorizer
-and discards the proofs before returning to the writer on success or error.
-The next verification starts fresh, including after any write or rollback.
+can share the verified physical schema, introduction witness and adoption
+chain within one guarded read interval. The active writer check and selection
+of the starting index descriptor examine the same unchanged cut in one such
+interval. The Store still checks the exact lease, current boundary and
+descriptor. It discards those profile proofs before preparing changes.
+After native finalization, the successor boundary gets a fresh interval and
+must authenticate the updated cut before commit.
+
+The Store holds the same SQLite connection and native binding throughout an
+interval. Its temporary SQLite authorizer rejects writes, transaction changes
+and native mutators. The Store releases the authorizer and discards the proofs
+on success or error. Each new interval starts fresh, including after rollback.
 Connections with separate filesystem admissions or an existing caller
 authorizer retain their original verification path.
 
@@ -674,8 +698,13 @@ committed state afresh.
 
 Within the native Store's owned immutable direct-read snapshot, successful
 schema10/12 transition, root6-start and exact writer-row proofs can be reused.
-Reuse is bound to the same connection, transaction and admitted native runtime;
-the existing read authorizer prevents transaction or connection mutation.
+The same applies to a fully verified current boundary for the same project
+and physical root. Only the ordinary complete verification can supply this
+proof. A selected-row batch, caller-supplied schema, audit or mutable writer
+still gets its own boundary check. Each record read retains its separate
+custody, access and integrity checks. Reuse is bound to the same connection,
+transaction and admitted native runtime.
+The existing read authorizer prevents transaction or connection mutation.
 Migration execution, precommit/verified-schema arguments, explicitly supplied
 journals and audit-index routes do not inherit these proofs. Selected Capture
 custody additionally prefetches exact commit/predecessor, journal, result and
@@ -715,6 +744,8 @@ barriers, not permission to postpone every root until the end of the save.
 An input key is strictly ordered and unique, its exact expected value or absence
 is authenticated, and even an equal-value assertion is checked. Conflicting
 duplicate planned changes fail instead of becoming last-write-wins updates.
+The exact-delta writer reuses its SQLite insertion statement while collecting
+each batch. Every row still undergoes the duplicate, value and row-count checks.
 
 Events keeps its role unchanged while collecting the complete assignment plan.
 Its ordered editor observes each actual indexed preimage in the authenticated
@@ -814,6 +845,23 @@ not addition across successive callbacks. These are bounds on retained entries,
 not a combined process-RSS guarantee or a change to on-disk format.
 
 [Private operational or separate-project material omitted.]
+
+Before mutating the temporal index, the writer plans the entire scientific
+cut. It retains term and owner pairs with their exact old and new values
+in tuple order up to 32,768 transitions and 32 MiB of accounted storage.
+The charge includes the owned key buffers, typed entries, output changes,
+term assignments and space for tree slots. The entry count also bounds map
+overhead. These are separate working-set allowances from the page editor
+and compact owner caches. A larger cut moves the complete prefix into the
+existing TEMP plan before adding the next row. No prefix can publish alone.
+The owner and target identities use the same SQL custody checks in both paths.
+
+Both paths combine all predecessor requirements for each term, authenticate
+the same catalogue pages in the same ordered batches and reject duplicate
+transitions or aliased term IDs. They supply changes ordered first by the
+assigned numeric term ID and then by raw owner bytes. A term's lexical
+position need not predict its ID. Each plan belongs to one cut within one
+callback and consumes no state from any earlier failed transaction.
 
 Temporal mutation scratch keeps its variable-length values in a SQLite TEMP
 rowid table with a separate unique index on its non-null binary keys. Exact

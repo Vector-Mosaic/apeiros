@@ -218,6 +218,7 @@ mod read_cache_tests {
                 metrics: &mut metrics, work: None, pages: page_cache::Cache::default(),
                 page_sql: page_sql::Pool::new(Db(std::ptr::null_mut()), false),
                 read_pages: None, read_content: Some(cache), write_pages: None,
+                inventory: None,
                 temporal_scratch: temporal_index::scratch::Pool::default(),
             };
             for _ in 0..2 {
@@ -279,6 +280,7 @@ mod read_cache_tests {
             metrics: &mut metrics, work: None, pages: page_cache::Cache::default(),
             page_sql: page_sql::Pool::new(Db(std::ptr::null_mut()), false),
             read_pages: None, read_content: Some(cache), write_pages: None,
+            inventory: None,
             temporal_scratch: temporal_index::scratch::Pool::default(),
         };
         check(&mut view)

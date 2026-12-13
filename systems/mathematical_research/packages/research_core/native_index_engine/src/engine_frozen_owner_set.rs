@@ -1,7 +1,7 @@
 //! One pinned asset for immutable posting maps and, optionally, exact
 //! physical subtrees still present after ordinary posting merges. Every
 //! absence is specific to its domain. No proof of a positive is cached.
-use super::Manifest;
+use super::{Manifest, View};
 use crate::{model, pages};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -35,7 +35,7 @@ struct Census {
     base_cut: u64,
     roots: Roles<Option<pages::Root>>,
     row_counts: Roles<u64>,
-    owner_sha256: Vec<String>,
+    owner_sha256: Vec<Hex>,
     #[serde(default, deserialize_with = "normal_extension")]
     normal: Option<Snapshot>,
 }
@@ -57,8 +57,8 @@ struct Snapshot {
 struct Group {
     root_sha256: String,
     total_rows: u64,
-    anchors: Vec<(u64, String)>,
-    owner_sha256: Vec<String>,
+    anchors: Vec<(u64, Hex)>,
+    owner_sha256: Vec<Hex>,
 }
 
 pub(super) struct NormalSet {
@@ -103,7 +103,10 @@ pub(super) fn key_owner(key: &[u8], role: &str) -> Option<String> {
 // Keep the final, arbitrary-precision revision component of an Event.
 // Coarser matches and hash collisions only force more physical lookups.
 pub(super) fn identity_digest(key: &[u8], role: &str) -> Option<[u8; 32]> {
-    let mut parts = typed_parts(key, role)?;
+    digest_parts(typed_parts(key, role)?, role)
+}
+
+fn digest_parts(mut parts: Vec<serde_json::Value>, role: &str) -> Option<[u8; 32]> {
     parts.drain(4..6);
     let mut h = Sha256::new();
     h.update(b"rhx.normal-ordinary-identity.v1\0");
@@ -143,11 +146,11 @@ impl NormalSet {
         let identities = parse_set(group.owner_sha256, group.total_rows)?;
         let mut anchors = Vec::with_capacity(group.anchors.len());
         let mut previous = 0;
-        for (id, text) in group.anchors {
+        for (id, Hex(digest)) in group.anchors {
             if id <= previous || id > i64::MAX as u64 {
                 return None;
             }
-            anchors.push((id, hex_digest(&text)?));
+            anchors.push((id, digest));
             previous = id;
         }
         Some(Self {
@@ -157,6 +160,7 @@ impl NormalSet {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn absent(&self, key: &[u8]) -> bool {
         identity_digest(key, self.role)
             .is_some_and(|id| self.identities.binary_search(&id).is_err())
@@ -185,25 +189,68 @@ impl FrozenOwnerSet {
         };
         (!set.anchors.is_empty()).then_some(set)
     }
+
+    // Decode a candidate once for both domains. A positive or unrecognized
+    // identity never suppresses a physical lookup. Even when both prove
+    // absence, the uncovered segments retain their ordinary selection.
+    pub(super) fn exclusions(&self, key: &[u8], role: &str) -> Exclusions {
+        let Some(parts) = typed_parts(key, role) else { return Exclusions::default() };
+        let frozen = self.absent(parts[6].as_str().unwrap());
+        let normal = self.normal(role).is_some_and(|set| {
+            digest_parts(parts, role).is_some_and(|id| set.identities.binary_search(&id).is_err())
+        });
+        Exclusions { frozen, normal }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Exclusions {
+    pub(super) normal: bool,
+    pub(super) frozen: bool,
+}
+
+// Decode straight out of the JSON reader's borrowed field. Avoid allocating
+// a separate String for every identity and every authenticated subtree.
+struct Hex([u8; 32]);
+impl<'de> Deserialize<'de> for Hex {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Reader;
+        impl serde::de::Visitor<'_> for Reader {
+            type Value = Hex;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a lowercase SHA-256 digest")
+            }
+            fn visit_str<E: serde::de::Error>(self, raw: &str) -> Result<Hex, E> {
+                hex_digest(raw).map(Hex).ok_or_else(|| E::custom("invalid digest"))
+            }
+        }
+        d.deserialize_str(Reader)
+    }
 }
 
 fn hex_digest(text: &str) -> Option<[u8; 32]> {
-    fn digit(byte: u8) -> Option<u8> {
-        match byte {
-            b'0'..=b'9' => Some(byte - b'0'),
-            b'a'..=b'f' => Some(byte - b'a' + 10),
-            _ => None,
+    const DIGITS: [u8; 256] = {
+        let mut table = [255; 256];
+        let mut i = 0;
+        while i < 16 {
+            table[b"0123456789abcdef"[i] as usize] = i as u8;
+            i += 1;
         }
-    }
+        table
+    };
     let bytes = text.as_bytes();
     if bytes.len() != 64 {
         return None;
     }
     let mut result = [0; 32];
+    let mut check = 0;
     for (target, pair) in result.iter_mut().zip(bytes.chunks_exact(2)) {
-        *target = digit(pair[0])? << 4 | digit(pair[1])?;
+        let high = DIGITS[pair[0] as usize];
+        let low = DIGITS[pair[1] as usize];
+        check |= high | low;
+        *target = high << 4 | low;
     }
-    Some(result)
+    (check <= 15).then_some(result)
 }
 
 // Each checked ancestor is immune to rename or replacement by an untrusted
@@ -243,48 +290,53 @@ fn read_protected(path: &Path) -> Option<Vec<u8>> {
     (bytes.len() as u64 == actual.len()).then_some(bytes)
 }
 
-fn parse_set(items: Vec<String>, counts: u64) -> Option<Vec<[u8; 32]>> {
+fn parse_set(items: Vec<Hex>, counts: u64) -> Option<Vec<[u8; 32]>> {
     if (counts == 0) != items.is_empty() || items.len() as u64 > counts {
         return None;
     }
-    let mut digests = Vec::with_capacity(items.len());
-    for text in items {
-        let digest = hex_digest(&text)?;
-        if digests.last().is_some_and(|previous| previous >= &digest) {
-            return None;
-        }
-        digests.push(digest);
-    }
-    Some(digests)
-}
-
-fn bind(bytes: &[u8], pin: &[u8; 32], m: &Manifest) -> Option<FrozenOwnerSet> {
-    if bytes.len() as u64 > MAX_FILE_BYTES || &<[u8; 32]>::from(Sha256::digest(bytes)) != pin {
+    if items.windows(2).any(|w| w[0].0 >= w[1].0) {
         return None;
     }
+    Some(items.into_iter().map(|Hex(d)| d).collect())
+}
+
+pub(super) struct Decoded {
+    pin: [u8; 32],
+    profile: String,
+    base: u64,
+    snapshot: Option<u64>,
+    roots: Roles<Option<pages::Root>>,
+    set: Arc<FrozenOwnerSet>,
+}
+
+impl Decoded {
+    fn applies(&self, m: &Manifest) -> bool {
+        let Some(s) = m.ordinary_posting_segments.as_ref() else { return false };
+        self.profile == m.profile
+            && self.base == s.current.base_cut()
+            && self.base == s.events.base_cut()
+            && m.roots.get("current") == Some(&self.roots.current)
+            && m.roots.get("events") == Some(&self.roots.events)
+            && self.snapshot.is_none_or(|cut| {
+                cut <= s.current.latest_cut() && cut <= s.events.latest_cut()
+            })
+    }
+}
+
+fn decode(bytes: &[u8], pin: [u8; 32]) -> Option<Decoded> {
     let c: Census = serde_json::from_slice(bytes).ok()?;
-    let segments = m.ordinary_posting_segments.as_ref()?;
-    if c.projection_profile_digest != m.profile
-        || c.base_cut != segments.current.base_cut()
-        || c.base_cut != segments.events.base_cut()
-        || &c.roots.current != m.roots.get("current")?
-        || &c.roots.events != m.roots.get("events")?
-        || c.row_counts.current != c.roots.current.as_ref().map_or(0, |r| r.count)
+    if c.row_counts.current != c.roots.current.as_ref().map_or(0, |r| r.count)
         || c.row_counts.events != c.roots.events.as_ref().map_or(0, |r| r.count)
     {
         return None;
     }
     let total = c.row_counts.current.checked_add(c.row_counts.events)?;
     let digests = parse_set(c.owner_sha256, total)?;
+    let snapshot = c.normal.as_ref().map(|s| s.snapshot_cut);
     let normal = match (c.schema.as_str(), c.normal) {
         (SCHEMA, None) => None,
         (EXTENDED, Some(s)) => {
             if s.snapshot_cut < c.base_cut
-                || s.snapshot_cut
-                    > segments
-                        .current
-                        .latest_cut()
-                        .min(segments.events.latest_cut())
                 || (s.snapshot_cut == c.base_cut
                     && (s.current.total_rows != 0 || s.events.total_rows != 0))
             {
@@ -308,14 +360,56 @@ fn bind(bytes: &[u8], pin: &[u8; 32], m: &Manifest) -> Option<FrozenOwnerSet> {
         }
         _ => return None,
     };
-    Some(FrozenOwnerSet { digests, normal })
+    Some(Decoded {
+        pin, profile: c.projection_profile_digest, base: c.base_cut, snapshot,
+        roots: c.roots, set: Arc::new(FrozenOwnerSet { digests, normal }),
+    })
 }
 
-pub(super) fn admitted(m: &Manifest) -> Option<Arc<FrozenOwnerSet>> {
-    let path = std::env::var_os(FILE_ENV)?;
-    let pin = hex_digest(&std::env::var(DIGEST_ENV).ok()?)?;
-    let bytes = read_protected(Path::new(&path))?;
-    bind(&bytes, &pin, m).map(Arc::new)
+fn lookup(
+    slot: &mut Option<Box<Decoded>>, bytes: &[u8], pin: [u8; 32], m: &Manifest,
+) -> Option<(Arc<FrozenOwnerSet>, bool)> {
+    // Reuse decoding only within this View. Both roles must still present
+    // fresh authenticated bytes, the exact pin and an applicable manifest.
+    let prior = slot.take();
+    if bytes.len() as u64 > MAX_FILE_BYTES || <[u8; 32]>::from(Sha256::digest(bytes)) != pin {
+        return None;
+    }
+    let (asset, reused) = match prior.filter(|p| p.pin == pin) {
+        Some(asset) => (asset, true),
+        None => (Box::new(decode(bytes, pin)?), false),
+    };
+    if !asset.applies(m) {
+        return None;
+    }
+    let set = Arc::clone(&asset.set);
+    *slot = Some(asset);
+    Some((set, reused))
+}
+
+pub(super) fn admitted(view: &mut View<'_>, m: &Manifest) -> Option<Arc<FrozenOwnerSet>> {
+    let started = std::time::Instant::now();
+    let result = (|| {
+        let path = std::env::var_os(FILE_ENV)?;
+        let pin = hex_digest(&std::env::var(DIGEST_ENV).ok()?)?;
+        let bytes = read_protected(Path::new(&path))?;
+        view.count("ordinary_inventory_bytes_checked", bytes.len() as u64);
+        let (set, reused) = lookup(&mut view.inventory, &bytes, pin, m)?;
+        view.count(if reused { "ordinary_inventory_decode_reuses" }
+            else { "ordinary_inventory_decodes" }, 1);
+        Some(set)
+    })();
+    if result.is_none() { view.inventory = None; }
+    view.count("ordinary_inventory_wall_ns", started.elapsed().as_nanos() as u64);
+    result
+}
+
+#[cfg(test)]
+fn bind(bytes: &[u8], pin: &[u8; 32], m: &Manifest) -> Option<FrozenOwnerSet> {
+    let mut slot = None;
+    let (set, _) = lookup(&mut slot, bytes, *pin, m)?;
+    drop(slot);
+    Arc::try_unwrap(set).ok()
 }
 
 #[cfg(test)]
@@ -475,6 +569,27 @@ mod tests {
         let proof = bound(&artifact, &m).unwrap();
         assert!(proof.absent("new"));
         assert!(!proof.absent("retained-only"));
+        // An exact file may reuse decoding within a callback. New bytes
+        // under the old pin or a different manifest revoke that opportunity.
+        let mut slot = None;
+        let bytes = serde_json::to_vec(&artifact).unwrap();
+        let pin = Sha256::digest(&bytes).into();
+        let (first, hit) = lookup(&mut slot, &bytes, pin, &m).unwrap();
+        assert!(!hit);
+        let (second, hit) = lookup(&mut slot, &bytes, pin, &m).unwrap();
+        assert!(hit && Arc::ptr_eq(&first, &second));
+        assert!(lookup(&mut slot, b"{}", pin, &m).is_none());
+        assert!(slot.is_none());
+        assert!(!lookup(&mut slot, &bytes, pin, &m).unwrap().1);
+        let mut changed = m.clone();
+        changed.roots.insert("events".to_string(), None);
+        assert!(lookup(&mut slot, &bytes, pin, &changed).is_none());
+        assert!(slot.is_none());
+        assert!(!lookup(&mut slot, &bytes, pin, &m).unwrap().1);
+        let replacement = [bytes.as_slice(), b"\n"].concat();
+        let replacement_pin = Sha256::digest(&replacement).into();
+        assert!(!lookup(&mut slot, &replacement, replacement_pin, &m).unwrap().1);
+        assert!(lookup(&mut slot, &bytes, replacement_pin, &m).is_none());
         let mut damaged = artifact.clone();
         damaged["roots"]["events"]["id"] = json!(3);
         assert!(bound(&damaged, &m).is_none());

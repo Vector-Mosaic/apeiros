@@ -5911,6 +5911,7 @@ export class CodexAppServerBoundary
         activeOwnerOperations: 0, blockedTools: 0, waitingInference: 0, unsupportedReason: null }
       return { goal: null, threadStatus: 'idle', activeTurnId: null, descendants: [], nativeMaterialObservations: [],
         ...managed.identity, internalHelperParentThreadId: managed.internalHelperParentThreadId, internalHelperClosed: true,
+        ...(prior?.internalHelperAgentPath ? { internalHelperAgentPath: prior.internalHelperAgentPath } : {}),
         freshness: known ? 'fresh' : 'partial', observedAt: new Date().toISOString(),
         readErrors: known ? [] : [{ source: 'commands', reason: 'Original retired helper custody has not been restored' }],
         lifecycle: 'retired', commands: [...managed.commands.values()], commandCoverage: managed.commandCoverage,
@@ -5927,6 +5928,7 @@ export class CodexAppServerBoundary
     const readErrors: { source: 'thread' | 'goal' | 'control' | 'commands'; reason: string }[] = []
     let successes = 0
     let latestTurn: ManagedParticipantState['latestTurn'] = null
+    let internalHelperAgentPath: string | undefined
     const controlReadback: { current: ManagedParticipantControl | null } = { current: null }
     const initialBindingAtRead = managed.initialBindingPending
     const unmaterializedInitialHistory: { value: { status: unknown; error: JsonRpcResponseError } | null } = { value: null }
@@ -5946,6 +5948,14 @@ export class CodexAppServerBoundary
         if (reply.status === 'rejected') throw reply.reason
         const thread = extractThreadResult(reply.value)?.thread
         if (thread?.id !== threadId) throw new Error('managed thread read returned an invalid identity or turn page')
+        // A repeated task label is never a membership or custody check. Only
+        // offer the parent a path when this exact child supplies its ancestry.
+        if (managed.internalHelperParentThreadId) {
+          const spawn = thread.source?.subAgent?.thread_spawn
+          if (thread.parentThreadId === managed.internalHelperParentThreadId
+              && spawn?.parent_thread_id === thread.parentThreadId && typeof spawn.agent_path === 'string'
+              && /^\/root\/[a-z0-9_]+$/.test(spawn.agent_path)) internalHelperAgentPath = spawn.agent_path
+        }
         if (page.status === 'rejected') {
           const error: unknown = page.reason
           if (initialBindingAtRead && managed.initialBindingPending && runtime &&
@@ -6044,6 +6054,7 @@ export class CodexAppServerBoundary
       ...state, ...managed.identity,
       ...(managed.unsubmittedInitialTurnSha256 ? { unsubmittedInitialTurnSha256: managed.unsubmittedInitialTurnSha256 } : {}),
       ...(managed.internalHelperParentThreadId ? { internalHelperParentThreadId: managed.internalHelperParentThreadId } : {}),
+      ...(internalHelperAgentPath ? { internalHelperAgentPath } : {}),
       ...(internalHelpers ? { internalHelpers } : {}),
       freshness: readErrors.length === 0 ? 'fresh' : successes === 0 ? 'cached' : 'partial',
       observedAt: new Date().toISOString(), readErrors, lifecycle: managed.lifecycle,

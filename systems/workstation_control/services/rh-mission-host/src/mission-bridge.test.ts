@@ -1815,6 +1815,48 @@ async function exerciseRole1FormalBridge(installedRoot?: string): Promise<void> 
 
     assert.equal((await bridge.originalParticipantOperation('bridge-role1.formal-attempt', binding)).state, 'no_committed_effects')
 
+    // Drive the real private fork and worker-signal path in the already bound
+    // synthetic participant. No caller-supplied field can grant publication.
+    const sender = path.join(fixture.root, 'participant-files')
+    fs.mkdirSync(sender, { mode: 0o700 })
+    const source = path.join(sender, 'checked.bin')
+    const bytes = Buffer.from([0, 255, 39, 121, 115])
+    fs.writeFileSync(source, bytes)
+    const pack = { operation: 'pack_files', paths: ['checked.bin'] }
+    const refusal = new Error('pause closed admission')
+    await assert.rejects(bridge.shareParticipantFiles(pack, binding, sender, 'bridge-pack.denied',
+      undefined, undefined, async () => { throw refusal }), error => error === refusal)
+    assert.equal((await bridge.originalParticipantOperation('bridge-pack.denied', binding)).state, 'no_committed_effects')
+    const abort = new AbortController()
+    await assert.rejects(bridge.shareParticipantFiles(pack, binding, sender, 'bridge-pack.cancelled',
+      abort.signal, undefined, async (_commit, waiting) => {
+        assert.ok(waiting)
+        const withdrawn = new Promise<never>((_resolve, reject) =>
+          waiting.addEventListener('abort', () => reject(waiting.reason), { once: true }))
+        abort.abort('cancelled')
+        return withdrawn
+      }), MissionBridgeCancelledError)
+    assert.equal((await bridge.originalParticipantOperation('bridge-pack.cancelled', binding)).state, 'no_committed_effects')
+    const timings: OwnerOperationStageTimings[] = []
+    let grants = 0
+    const packed = await bridge.shareParticipantFiles(pack, binding, sender, 'bridge-pack.authorized',
+      undefined, observed => { timings.push(observed) }, async commit => {
+        grants++
+        assert.equal((await bridge.participantOrientation(binding)).schema_version, orientation.schema_version)
+        fs.unlinkSync(source)
+        return commit()
+      })
+    assert.equal(grants, 1)
+    assert.equal(packed.status, 'packed')
+    assert.equal(timings[0]?.capture_cas?.calls, 1)
+    assert.deepEqual(await bridge.shareParticipantFiles(pack, binding, sender, 'bridge-pack.authorized',
+      undefined, undefined, async () => assert.fail('replay queued twice')), packed)
+    const read = await bridge.shareParticipantFiles({ operation: 'unpack_files', destination: 'received',
+      capture_handle: packed.capture_handle }, binding, sender, 'bridge-pack.receive')
+    assert.equal(read.status, 'unpacked')
+    assert.deepEqual(fs.readFileSync(path.join(sender, 'received', 'checked.bin')), bytes)
+    assert.deepEqual(fs.readdirSync(runtimeDir).filter(name => name.startsWith('mission-bridge-')), [])
+
     // A writable source checkout cannot attest a release. Only the installed
     // case reaches the adapter whose filesystem protections this exercises.
     if (!installed) return

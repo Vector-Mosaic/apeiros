@@ -304,6 +304,73 @@ class TemporalIndexIntegrationTests(unittest.TestCase):
             self.assertEqual(self._snapshot(connection), snapshot)
             self.assertEqual(connection.execute("SELECT cut FROM scientific_records").fetchall(), [(9,)])
 
+    def test_loaded_temporal_membership_plan_fallback_rollback_and_retry(self):
+        # Two owners share the same terms in both variants. Only content and
+        # revision change. Distinct uncased scalars force a cut past the
+        # resident entry bound without relying on random input or a test knob.
+        text = "later-only " + "".join(chr(0x4E00 + i) for i in range(3000))
+        originals = [_source(f"spill-{i}", 1, "shared", origin=0) for i in range(2)]
+        replacements = [_source(s.identity, 2, text, origin=10) for s in originals]
+        events = [event for s in originals for event in _selection(0, s, 1)]
+        events.sort(key=lambda event: (event["cut"], tuple(event["owner"])))
+        delta = OwnerContentDelta(removed_current=tuple(originals),
+            added_current=tuple(replacements), added_retained=tuple(replacements))
+        cut = {"project_id": "project", "previous": 9, "target": 10}
+
+        def grams(value):
+            return {value[i:i + width] for width in (1, 2, 3)
+                for i in range(len(value) - width + 1)}
+
+        expected = len(events) * (1 + len(grams("shared") ^ grams(text)))
+        self.assertGreater(expected, 32768)
+        with tempfile.TemporaryDirectory(prefix="rhx-plan-fallback-") as directory:
+            path = Path(directory) / "plan.sqlite3"
+            connection, bridge = self._connection(path)
+            descriptor = self._import(connection, bridge, originals, originals, events)
+            self.assertGreater(bridge.stats()["counters"]["temporal_plan_resident_rows"], 0)
+            snapshot = self._snapshot(connection)
+            # This namespace appears only after the entire prefix has moved
+            # to SQL and after dictionary admission. Fault the final ordered
+            # transition projection, before the temporal writer consumes it.
+            connection.execute(
+                "CREATE TEMP TRIGGER reject_spilled_delta BEFORE INSERT ON temp.rhx_save_scratch "
+                "WHEN NEW.namespace=CAST('temporal.plan/delta' AS BLOB) "
+                "BEGIN SELECT RAISE(ABORT,'fixture spilled delta'); END"
+            )
+            connection.execute("BEGIN IMMEDIATE")
+            with self.assertRaisesRegex(sqlite3.DatabaseError,
+                    rf"native SQLite step: code={sqlite3.SQLITE_CONSTRAINT} "
+                    rf"extended={sqlite3.SQLITE_CONSTRAINT_TRIGGER}"):
+                bridge.index(descriptor).apply_delta(delta, update_lifetime=False, store_cut=cut)
+            self.assertTrue(connection.in_transaction)
+            self.assertEqual(bridge.stats()["counters"]["temporal_plan_spill_rows"], expected)
+            self.assertEqual(self._snapshot(connection), snapshot)
+            connection.execute("ROLLBACK")
+            bridge.abort()
+            self._assert_save_staging_cleared(connection, bridge)
+            connection.close()
+
+            connection, bridge = self._connection(path)
+            self.assertEqual(self._snapshot(connection), snapshot)
+            index = bridge.index(descriptor)
+            connection.execute("BEGIN IMMEDIATE")
+            index.apply_delta(delta, update_lifetime=False, store_cut=cut)
+            counters = bridge.stats()["counters"]
+            self.assertEqual(counters["temporal_plan_spill_cuts"], 1)
+            self.assertEqual(counters["temporal_plan_spill_prefix_rows"], 32768)
+            self.assertEqual(counters["temporal_plan_spill_rows"], expected)
+            self.assertEqual(counters["temporal_transition_memberships"], expected)
+            self.assertGreater(counters["temporal_transition_plan_spilled_bytes"], 0)
+            self.assertLessEqual(counters["temporal_plan_peak_charge_bytes"], 32 * 1024 * 1024)
+            index.retire_previous_root(descriptor)
+            saved = dict(index.descriptor)
+            self._assert_save_staging_cleared(connection, bridge)
+            connection.execute("COMMIT")
+            connection.close()
+
+            connection, bridge = self._connection(path)
+            self._assert_all_cuts(bridge.index(saved), {9: originals, 10: replacements})
+
     def test_loaded_temporal_scratch_reused_statement_failure_rollback_and_retry(self):
         # Fail a reused INSERT at sqlite3_step after earlier writes and custody
         # checks, through the physical path selected by the loaded engine.

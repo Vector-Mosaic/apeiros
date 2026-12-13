@@ -7010,7 +7010,10 @@ def _validate_participant_scientific_authority(
             for key in ("participant_id", "execution_id", "native_thread_id")
         ):
             raise StaleCommandError("raw Capture differs from its actual participant execution")
-        state = _organization_state(connection, project_id=project_id, mission_id=mission_id)
+        # Entrustment already opened this exact transaction's organization.
+        # A Capture has no prospective Context changes to project into it.
+        state = organization_state if organization_state is not None else _organization_state(
+            connection, project_id=project_id, mission_id=mission_id)
         if provenance.get("bridge") == "managed_participant_observation":
             facts = authorize_participant_custody(state, authority["binding"])
         elif provenance.get("bridge") == "participant_shared_files":
@@ -23580,6 +23583,7 @@ class _DirectReadAuthenticationFacts:
     connection: sqlite3.Connection
     native_proofs: Any
     metadata: sqlite3.Row | None = None
+    verified_boundary: tuple[str, str] | None = None
     root6_starts: dict[str, int] = field(default_factory=dict)
     schema_transitions: dict[int, _ValidatedSchemaV7RootTransition] = field(default_factory=dict)
     writers: dict[tuple[str, int], sqlite3.Row] = field(default_factory=dict)
@@ -30506,10 +30510,21 @@ class WorkspaceStore:
         *,
         schema: SchemaContractVerification | None = None,
     ) -> None:
-        """Validate one current boundary with operation-local envelope reuse."""
+        """Validate the current boundary inside this exact snapshot."""
 
         cache_scope = _ACTIVE_COMMIT_ENVELOPE_CACHE.get()
         if cache_scope is not None and cache_scope[0] is connection:
+            # Repeated participant, Capture and Blob reads share the immutable
+            # native direct-read proof. A mutable writer, audit, selected-row
+            # batch or caller-supplied schema never grants this shortcut.
+            facts = _direct_read_authentication(connection) if schema is None else None
+            if facts is not None and facts.selected is None:
+                identity = (self.project_id, self.paths.root_identity)
+                if facts.verified_boundary == identity:
+                    return
+                self._verify_current_boundary_cached(connection)
+                facts.verified_boundary = identity
+                return
             self._verify_current_boundary_cached(connection, schema=schema)
             return
         token = _ACTIVE_COMMIT_ENVELOPE_CACHE.set((connection, {}))
@@ -31322,6 +31337,7 @@ class WorkspaceStore:
                     if authentication_token is not None:
                         _ACTIVE_DIRECT_READ_AUTHENTICATION.reset(authentication_token)
                         authentication_facts.metadata = None
+                        authentication_facts.verified_boundary = None
                         authentication_facts.root6_starts.clear()
                         authentication_facts.schema_transitions.clear()
                         authentication_facts.writers.clear()
@@ -36930,15 +36946,18 @@ class WorkspaceStore:
         thawed["record"]["created_at"] = str(row["created_at"])
         return deep_freeze(thawed)
 
-    def read_capture_blob_metadata(self, sha256: str) -> BlobRecord | None:
-        """Preserve existing shared byte identity and security disposition when packing files."""
+    def read_capture_blob_inventory(self, digests: Sequence[str]) -> dict[str, BlobRecord]:
+        """Read each existing digest once under a single authenticated pack boundary."""
         with self._connection(read_only=True) as connection:
             if not connection.in_transaction:
                 connection.execute("BEGIN")
             if int(self._metadata(connection)["root_digest_version"]) == 6:
                 self._verify_current_boundary(connection)
-            row = _exact_blob_row(connection, sha256)
-            return None if row is None else _blob_record_from_row(row, label="shared Capture Blob")
+            return {
+                digest: _blob_record_from_row(row, label="shared Capture Blob")
+                for digest in dict.fromkeys(digests)
+                if (row := _exact_blob_row(connection, digest)) is not None
+            }
 
     def read_raw_capture_artifact_binding(
         self,
@@ -41507,10 +41526,11 @@ class WorkspaceStore:
                 cache_token = _ACTIVE_COMMIT_ENVELOPE_CACHE.set((connection, {}))
             owner_content_scope = ExitStack()
             try:
-                if successor_source.command_kind in {
+                scientific_filing = successor_source.command_kind in {
                     "commit_raw_capture", "commit_candidate_revision", _EVIDENCE_MEANING_COMMAND_KIND,
-                }:
-                    from .native_store_profile import scientific_writer_checks
+                }
+                if scientific_filing:
+                    from .native_store_profile import _writer_profile_verification, scientific_writer_checks
                     owner_content_scope.enter_context(scientific_writer_checks(connection))
                 replay = self._replay_if_present(
                     connection,
@@ -41784,22 +41804,26 @@ class WorkspaceStore:
                     raise WorkspaceIntegrityError(
                         "active writer authorization cannot also claim a writer"
                     )
-                self._assert_writer(connection, effective_lease)
-                metadata = self._metadata(connection)
-                operating_mode = str(metadata["operating_mode"])
-                if operating_mode == "pre_cutover_observer":
-                    raise WorkspaceIntegrityError(
-                        "retired pre_cutover_observer workspaces are history-only"
-                    )
-                if not is_direct_mission_generation(
-                    int(metadata["schema_version"]),
-                    int(metadata["root_digest_version"]),
-                    operating_mode,
-                ):
-                    raise WorkspaceIntegrityError(
-                        "successor storage commands require a supported direct Mission store"
-                    )
-                owner_content_descriptor = _mission_write_index_descriptor(connection, metadata)
+                # Both checks examine the same unmodified serving cut. Keep
+                # their shared profile proofs under the SQL read guard only
+                # until the writer has authenticated its starting descriptor.
+                with _writer_profile_verification(connection) if scientific_filing else nullcontext():
+                    self._assert_writer(connection, effective_lease)
+                    metadata = self._metadata(connection)
+                    operating_mode = str(metadata["operating_mode"])
+                    if operating_mode == "pre_cutover_observer":
+                        raise WorkspaceIntegrityError(
+                            "retired pre_cutover_observer workspaces are history-only"
+                        )
+                    if not is_direct_mission_generation(
+                        int(metadata["schema_version"]),
+                        int(metadata["root_digest_version"]),
+                        operating_mode,
+                    ):
+                        raise WorkspaceIntegrityError(
+                            "successor storage commands require a supported direct Mission store"
+                        )
+                    owner_content_descriptor = _mission_write_index_descriptor(connection, metadata)
                 raw_capture_authority = (
                     successor_source.command_kind == "commit_raw_capture"
                     and expected_canonical_authority_digest
@@ -42636,7 +42660,10 @@ class WorkspaceStore:
                     # Retire only now, before the same atomic SQLite COMMIT.
                     owner_content_index.retire_previous_root(previous_owner_content_descriptor)
                 if int(metadata["root_digest_version"]) == 6:
-                    self._verify_current_boundary(connection)
+                    # Reauthenticate the published successor in a fresh interval
+                    # and release the guard before COMMIT or error rollback.
+                    with _writer_profile_verification(connection) if scientific_filing else nullcontext():
+                        self._verify_current_boundary(connection)
                 connection.execute("COMMIT")
             except BaseException:
                 if connection.in_transaction:

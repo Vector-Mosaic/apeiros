@@ -128,6 +128,11 @@ function fixture() {
     const selected = paths(id)
     return worker.run(selected.requestPath, selected.responsePath, options(ordinary, force))
   }
+  const preparePack = (id: string, ordinary = new AbortController()) => {
+    const selected = paths(id)
+    return worker.start(selected.requestPath, selected.responsePath, options(ordinary),
+      false, undefined, undefined, undefined, true)
+  }
   const ready = async () => {
     await tick()
     assert.equal(spawns.length, 1)
@@ -140,12 +145,92 @@ function fixture() {
     child.finish()
     await closing
   }
-  return { config, child, worker, spawns, paths, options, run, ready, close }
+  return { config, child, worker, spawns, paths, options, run, preparePack, ready, close }
 }
 
 function complete(id: string, overrides: Frame = {}): Frame {
   return { type: 'complete', id, ordinal: ordinalFor(id), code: 0, signal: null, stdout: '', stderr: '', stderrTruncated: false, ...overrides }
 }
+
+test('File pack readiness transfers a single admission decision while the worker retains the child', async () => {
+  const f = fixture()
+  await f.ready()
+  const first = await f.preparePack(A)
+  const second = await f.preparePack(B)
+  assert.deepEqual(f.child.frames, [
+    { type: 'invoke', id: A, ordinal: 1, ...f.paths(A), deferPack: true },
+    { type: 'invoke', id: B, ordinal: 2, ...f.paths(B), deferPack: true },
+  ])
+  f.child.send({ type: 'pack_ready', id: B, ordinal: 2 })
+  f.child.send({ type: 'pack_ready', id: A, ordinal: 1 })
+  const a = await first.response
+  const b = await second.response
+  if (a.kind !== 'pack_ready' || b.kind !== 'pack_ready') assert.fail('Missing private admission')
+  let reaped = false
+  const terminal = second.terminal.then(result => { reaped = true; return result })
+  b.release(true)
+  a.release(false)
+  assert.throws(() => a.release(true), /already decided/)
+  await tick()
+  assert.deepEqual(f.child.frames.slice(2), [
+    { type: 'pack_decision', id: B, ordinal: 2, allowed: true },
+    { type: 'pack_decision', id: A, ordinal: 1, allowed: false },
+  ])
+  assert.equal(reaped, false)
+  f.child.send(complete(B))
+  f.child.send(complete(A))
+  assert.equal((await terminal).exitCode, 0)
+  await first.terminal
+  const early = await f.preparePack(C)
+  f.child.send(complete(C, { code: 1 }))
+  assert.deepEqual(await early.response, { kind: 'terminal', result: await early.terminal })
+  await f.close()
+})
+
+test('A queued pack decision cannot admit a cancelled child or transfer to a new ordinal', async () => {
+  const f = fixture()
+  await f.ready()
+  const ordinary = new AbortController()
+  const first = await f.preparePack(A, ordinary)
+  f.child.send({ type: 'pack_ready', id: A, ordinal: 1 })
+  const a = await first.response
+  if (a.kind !== 'pack_ready') assert.fail('Missing admission before cancellation')
+  ordinary.abort()
+  a.release(true)
+  assert.deepEqual(f.child.frames.at(-1), { type: 'signal', id: A, ordinal: 1, signal: 'SIGTERM' })
+  f.child.send(complete(A, { code: null, signal: 'SIGTERM' }))
+  assert.equal((await first.terminal).terminationSignal, 'SIGTERM')
+  const second = await f.preparePack(B)
+  f.child.send({ type: 'pack_ready', id: B, ordinal: 2 })
+  const stale = await second.response
+  if (stale.kind !== 'pack_ready') assert.fail('Missing admission before exit')
+  f.child.send(complete(B, { code: 1 }))
+  await second.terminal
+  const reused = await f.preparePack(B)
+  stale.release(true)
+  assert.equal(f.child.frames.filter(frame => frame.type === 'pack_decision').length, 0)
+  f.child.send(complete(B, { ordinal: 3 }))
+  await reused.terminal
+  await f.close()
+})
+
+test('Pack milestones require the correct invocation and cannot be repeated or combined with checkpoints', async () => {
+  const f = fixture()
+  const selected = f.paths(A)
+  await f.ready()
+  await assert.rejects(f.worker.start(selected.requestPath, selected.responsePath, f.options(),
+    true, undefined, undefined, undefined, true), /early response/)
+  assert.equal(f.child.frames.length, 0)
+  const pending = await f.preparePack(A)
+  f.child.send({ type: 'pack_ready', id: A, ordinal: 1 })
+  const decision = await pending.response
+  if (decision.kind !== 'pack_ready') assert.fail('Missing requested milestone')
+  f.child.send({ type: 'pack_ready', id: A, ordinal: 1 })
+  await assert.rejects(pending.terminal)
+  decision.release(true)
+  assert.equal(f.child.frames.filter(frame => frame.type === 'pack_decision').length, 0)
+  await assert.rejects(f.worker.close())
+})
 
 test('Forked Mission bridge worker reuses one ready parent and dispatches concurrent IDs without a completion queue', async () => {
   const f = fixture()
@@ -355,6 +440,7 @@ test('Forked Mission bridge worker rejects malformed completion frames, poisons 
     ['duplicate ready', () => ({ type: 'ready' })],
     ['unknown frame type', () => ({ type: 'unrecognized' })],
     ['early response without explicit admission', (id) => ({ type: 'response', id, ordinal: ordinalFor(id) })],
+    ['unrequested file pack admission', (id) => ({ type: 'pack_ready', id, ordinal: ordinalFor(id) })],
     ['not an object', () => []],
   ]
   for (const [name, value] of invalid) await t.test(name, async () => {

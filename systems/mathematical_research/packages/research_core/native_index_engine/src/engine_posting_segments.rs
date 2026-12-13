@@ -1,10 +1,10 @@
 //! Native current and revision-event inverse maps after a posting-profile adoption.
 //! Preserve each frozen ordinary root and the role's original edit semantics.
-use super::engine_frozen_owner_set::{FrozenOwnerSet, admitted, key_owner};
+use super::engine_frozen_owner_set::{FrozenOwnerSet, admitted};
 use super::*;
 use crate::native_save_scratch::AssignmentMap;
 use crate::posting_segments::{LOOKUP_BATCH_KEYS, Segments};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -90,6 +90,11 @@ pub(super) fn seek<I: pages::PageIo + ?Sized>(
 // the whole role or execute a legacy-tree seek for every gram. At most one
 // maximum-width record extends the working-byte batch limit.
 const BATCH_BYTES: usize = 1024 * 1024;
+// Resolve several ordered probe batches against the same unmodified
+// predecessor. Earlier output can otherwise move a still-useful posting
+// subtree before later keys get to use its authenticated exclusions.
+// The lookup and merge batch sizes themselves are unchanged.
+const PENDING_KEYS: usize = 8 * LOOKUP_BATCH_KEYS;
 
 enum Preimage {
     Exact(Option<Vec<u8>>),
@@ -188,7 +193,7 @@ where
             }
             let mut batch = Vec::new();
             let mut bytes = 0;
-            while batch.len() < LOOKUP_BATCH_KEYS && bytes < BATCH_BYTES {
+            while batch.len() < PENDING_KEYS && bytes < BATCH_BYTES {
                 let Some(row) = rows.next().transpose()? else {
                     break;
                 };
@@ -208,7 +213,6 @@ where
             let mut missing = Vec::new();
             // Resolve the mutable state first, including explicit tombstones.
             // Its subtree coverage and the frozen proof are independent.
-            let mut absent_by_owner = HashMap::new();
             let probes = batch
                 .iter()
                 .map(|row| row.key.as_slice())
@@ -217,12 +221,14 @@ where
             // A negative in the union applies to a surviving subtree only
             // after the entire current summary matches one of its anchors.
             // Mixed windows containing any possible hit descend normally.
-            let absent = normal.map(|set| probes.iter().map(|k| set.absent(k)).collect::<Vec<_>>());
+            let absent = frozen_owners.map(|set| {
+                probes.iter().map(|k| set.exclusions(k, name)).collect::<Vec<_>>()
+            });
             let exclude = |root: &pages::Root, offset: usize, windows: &[pages::SeekWindow<'_>]| {
                 let (Some(set), Some(negative)) = (normal, absent.as_ref()) else {
                     return false;
                 };
-                if set.covers(root) && windows.iter().all(|w| negative[offset + w.ordinal]) {
+                if set.covers(root) && windows.iter().all(|w| negative[offset + w.ordinal].normal) {
                     lookups.normal_gaps += 1;
                     lookups.excluded_windows += windows.len() as u64;
                     return true;
@@ -239,14 +245,7 @@ where
                 }
                 match actual {
                     Some(actual) => changed[i] = row.changed(actual.as_deref())?,
-                    None if frozen_owners.is_some_and(|set| {
-                        key_owner(&row.key, name).is_some_and(|owner| {
-                            *absent_by_owner
-                                .entry(owner)
-                                .or_insert_with_key(|id| set.absent(id))
-                        })
-                    }) =>
-                    {
+                    None if absent.as_ref().is_some_and(|batch| batch[i].frozen) => {
                         changed[i] = row.changed(None)?;
                         lookups.proved_absent += 1;
                     }
@@ -314,7 +313,7 @@ pub(super) fn apply_changes(
     if role(m, name).is_none() {
         return Ok(false);
     }
-    let frozen_owners = admitted(m);
+    let frozen_owners = admitted(io, m);
     let (overlay, base, target) = writer(m, name, cut)?;
     let lookups = apply(
         io,
@@ -346,7 +345,7 @@ pub(super) fn apply_assignments(
     if role(m, name).is_none() {
         return Ok(false);
     }
-    let frozen_owners = admitted(m);
+    let frozen_owners = admitted(io, m);
     let (overlay, base, target) = writer(m, name, cut)?;
     let lookups = apply(
         io,
@@ -1035,7 +1034,7 @@ mod tests {
     #[test]
     fn ordinary_posting_batched_preimages_and_partial_failure_leave_the_predecessor_readable() {
         let mut io = TestPages::default();
-        let keys = (0u32..3_308).map(u32::to_be_bytes).collect::<Vec<_>>();
+        let keys = (0u32..PENDING_KEYS as u32 + 237).map(u32::to_be_bytes).collect::<Vec<_>>();
         let original = keys
             .iter()
             .enumerate()
@@ -1067,6 +1066,7 @@ mod tests {
         };
         let mut aborted = io.clone();
         assert!(change(&mut aborted, &mut m.clone(), "current", 7, prepare(true)).is_err());
+        assert!(aborted.next > io.next, "test should fail after staging earlier blocks");
         assert_eq!(role(&m, "current").unwrap().latest_cut(), 6);
         let mut seen = 0;
         assert!(

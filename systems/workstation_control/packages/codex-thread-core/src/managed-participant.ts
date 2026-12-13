@@ -360,6 +360,8 @@ export type ManagedParticipantState = GoalEpochState & ManagedParticipantIdentit
   /** Custody members of this execution, not independent scientific participants. */
   internalHelpers?: readonly ManagedParticipantState[]
   internalHelperParentThreadId?: string
+  /** Native direct-child task path from the original spawn, when available. It conveys no authority. */
+  internalHelperAgentPath?: string
   /** Actual native retirement, distinct from scientific completion. */
   internalHelperClosed?: boolean
   freshness: 'fresh' | 'partial' | 'cached'

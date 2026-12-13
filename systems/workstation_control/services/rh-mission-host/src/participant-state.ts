@@ -80,6 +80,12 @@ export interface ParticipantNativeHelperMember {
   custodyId: string
 }
 
+/** Held turns to compare with the next native census. None is a launch request. */
+export interface ParticipantParkedHelpers {
+  rootCustodyId: string
+  turns: Array<{ threadId: string; custodyId: string; turnId: string }>
+}
+
 /** Physical custody, not the scientific authority or current responsibility. */
 export interface ParticipantExecutionRecord {
   participantId: string
@@ -91,6 +97,8 @@ export interface ParticipantExecutionRecord {
   closedNativeCustodies: Record<string, ParticipantClosedNativeCustody>
   /** Omission is historical absence of this inventory, not proof of tree closure. */
   nativeHelpers?: Record<string, ParticipantNativeHelperCustody>
+  /** Each closed parent Session survives another park until its own delivery is settled. */
+  parkedHelperTurns?: ParticipantParkedHelpers[]
   /** External containment provenance; ordinary Host-close originals have no such entry. */
   closedNativeCustodyRecovery?: Record<string, ParticipantClosedCustodyRecovery>
   /** The bound native Session closed before receiving its first scientific turn. */
@@ -474,6 +482,29 @@ function validateState(value: unknown, missionId: string, previous?: Participant
       validateClosedNativeCustodies(execution.closedNativeCustodies, id, execution.nativeThreadId)
     }
     validateNativeHelpers(execution.nativeHelpers, id, execution.nativeThreadId, execution.nativeCustodyId, prior?.nativeHelpers)
+    if (execution.parkedHelperTurns !== undefined) {
+      if (!Array.isArray(execution.parkedHelperTurns) || !execution.parkedHelperTurns.length) throw new Error('Invalid parked helper inventory')
+      const closures = new Set<string>()
+      for (const basis of execution.parkedHelperTurns) {
+        if (!record(basis) || !exact(basis, ['rootCustodyId', 'turns']) || !Array.isArray(basis.turns) || !basis.turns.length
+            || typeof basis.rootCustodyId !== 'string' || closures.has(basis.rootCustodyId)
+            || !Object.hasOwn(execution.closedNativeCustodies as object, basis.rootCustodyId)) {
+          throw new Error('Parked helper turns lack a unique original parent closure')
+        }
+        closures.add(basis.rootCustodyId)
+        const seen = new Set<string>()
+        for (const turn of basis.turns) {
+          if (!record(turn) || !exact(turn, ['threadId', 'custodyId', 'turnId'])) throw new Error('Invalid parked helper turn')
+          required(turn.threadId, 'parked helper thread')
+          required(turn.turnId, 'parked helper turn')
+          required(turn.custodyId, 'parked helper custody')
+          const helper = (execution.nativeHelpers as ParticipantExecutionRecord['nativeHelpers'])?.[turn.threadId]
+          if (!helper || helper.parentThreadId !== execution.nativeThreadId || seen.has(turn.threadId)
+              || !Object.hasOwn(helper.closedNativeCustodies, turn.custodyId)) throw new Error('Invalid parked helper binding')
+          seen.add(turn.threadId)
+        }
+      }
+    }
     if (execution.unstartedTurnFailure !== undefined) {
       validateParticipantRecoveryReference(execution.unstartedTurnFailure)
       const closures = execution.closedNativeCustodyRecovery

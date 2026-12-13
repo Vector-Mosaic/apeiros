@@ -809,6 +809,14 @@ not alter that factual identity, so an exact retry after a later Evidence
 failure reuses the already committed capture. No exhaustive tool-output or
 transcript inventory is stored.
 
+Preparing a Capture from in-memory bytes derives descriptors and identity
+locally. File-backed preparation first checks for durable custody so a replay
+can proceed after the producer file disappears. Commit checks existing custody
+in both cases. Adoption passes the Capture ID forward only after a successful
+commit or authenticated replay. The Evidence transaction separately verifies
+the Capture origin, exact artifact ordinal, access and Blob contents. A failed
+interpretation can leave the factual Capture committed for a later retry.
+
 Native assignment/output delivery returns one custody outcome for the exact
 observation identity. Success names the committed capture reference. An
 ordinary owner rejection instead retains a content-free

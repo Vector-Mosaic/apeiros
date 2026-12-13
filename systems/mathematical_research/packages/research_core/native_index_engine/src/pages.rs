@@ -14,6 +14,9 @@ use std::sync::Arc;
 
 #[path = "page_codec.rs"]
 mod codec;
+#[path = "page_merge.rs"]
+mod merge;
+pub(crate) use merge::MergeRows;
 #[path = "pages_stream.rs"]
 mod stream;
 pub use stream::{edit_stream, EditScratch};
@@ -577,16 +580,23 @@ fn digest(raw: &[u8]) -> [u8; 32] {
 }
 
 fn load_shared<I: PageIo + ?Sized>(io: &mut I, root: &Root) -> PageResult<Arc<Page>> {
-    match load_for_use(io, root, None)? {
+    match load_for_use(io, root, Use::Full)? {
         Loaded::Full(page) => Ok(page),
-        Loaded::Selected(_) => unreachable!("a full load has no selection"),
+        _ => unreachable!("a full load has no selection"),
     }
+}
+
+enum Use<'a, 'b> {
+    Full,
+    Select(&'a [SeekWindow<'b>]),
+    Merge(&'a mut MergeRows),
 }
 
 enum Loaded {
     Full(Arc<Page>),
     // Positions in the supplied window slice, never physical row offsets.
     Selected(Vec<(usize, Entry)>),
+    Merged,
 }
 
 fn select_leaf(root: &Root, raw: &[u8], windows: &[SeekWindow<'_>]) -> PageResult<(Loaded, usize)> {
@@ -614,7 +624,7 @@ fn select_leaf(root: &Root, raw: &[u8], windows: &[SeekWindow<'_>]) -> PageResul
 // Admission only affects a new writer cache entry. Always check a resident
 // page against its full authority and authenticate the actual bytes on a miss.
 fn load_for_use<I: PageIo + ?Sized>(
-    io: &mut I, root: &Root, single_use: Option<&[SeekWindow<'_>]>,
+    io: &mut I, root: &Root, usage: Use<'_, '_>,
 ) -> PageResult<Loaded> {
     let result = (|| {
     validate_root(root)?;
@@ -631,15 +641,18 @@ fn load_for_use<I: PageIo + ?Sized>(
     if format == PageFormat::LegacyV2 && raw.starts_with(codec::MAGIC) {
         return Err(fail("compact page is outside the selected legacy profile"));
     }
+    let keep = matches!(usage, Use::Full);
     if let Some(cache) = io.write_cache() {
         cache.decodes += 1;
         cache.decoded_bytes += raw.len() as u64;
-        if let Some(windows) = single_use {
-            if root.height == 0 && raw.starts_with(codec::MAGIC) {
-                let (projection, expanded) = select_leaf(root, &raw, windows)?;
-                cache.expanded_bytes += expanded as u64;
-                return Ok(projection);
-            }
+        if !keep && root.height == 0 && raw.starts_with(codec::MAGIC) {
+            let (projection, expanded) = match usage {
+                Use::Select(windows) => select_leaf(root, &raw, windows)?,
+                Use::Merge(rows) => (Loaded::Merged, rows.scan(root, &raw)?),
+                Use::Full => unreachable!(),
+            };
+            cache.expanded_bytes += expanded as u64;
+            return Ok(projection);
         }
     }
     // The decoder bounds, parses and validates this body once, derives its
@@ -659,7 +672,7 @@ fn load_for_use<I: PageIo + ?Sized>(
     }
     let page = Arc::new(page);
     if let Some(cache) = io.read_cache() { cache.insert(root, &page); }
-    if single_use.is_none() {
+    if keep {
         if let Some(cache) = io.write_cache() { cache.resident.insert(root, &page); }
     }
     Ok(Loaded::Full(page))
@@ -904,9 +917,10 @@ where
         // Ordered windows visit each subtree once. Only a subtree reaching
         // the high edge of this batch can serve a following, higher key.
         // An unrelated later read can still reauthenticate any cold page.
-        let once = (root.last.as_slice() < through).then_some(selected);
-        let page = match load_for_use(io, root, once)? {
+        let usage = if root.last.as_slice() < through { Use::Select(selected) } else { Use::Full };
+        let page = match load_for_use(io, root, usage)? {
             Loaded::Full(page) => page,
+            Loaded::Merged => unreachable!("a predecessor lookup cannot collect merge input"),
             Loaded::Selected(matches) => {
                 for (position, (key, value)) in matches {
                     visit(selected[position].ordinal, &key, &value)?;
@@ -1756,11 +1770,18 @@ mod tests {
             expected.digest = digest(bytes);
             let full = decode(root.id, bytes).ok().filter(|(_, actual)| actual == &expected);
             let probe = select_leaf(&expected, bytes, &windows);
+            let mut packed = MergeRows::default();
+            let scanned = packed.scan(&expected, bytes);
+            assert_eq!(scanned.is_ok(), full.is_some());
             assert_eq!(probe.is_ok(), full.is_some());
             if let Some((full @ Page::Leaf(_), _)) = full {
                 let (Loaded::Selected(hits), size) = probe.unwrap() else { panic!() };
                 assert_eq!(size, expanded_page_bytes(&full).unwrap());
+                assert_eq!(scanned.unwrap(), size);
                 let Page::Leaf(rows) = full else { panic!() };
+                for (i, row) in rows.iter().enumerate() {
+                    assert_eq!(packed.get(i), (&row.0[..], &row.1[..]));
+                }
                 let wanted: Vec<_> = windows.iter().enumerate().filter_map(|(i, w)| {
                     rows.iter().rev().find(|(k, _)| w.lower <= &k[..] && &k[..] <= w.upper)
                         .map(|row| (i, row.clone()))
@@ -1783,11 +1804,13 @@ mod tests {
         let mut wrong = root.clone();
         wrong.count += 1;
         assert!(select_leaf(&wrong, &trailing[..trailing.len()-1], &windows).is_err());
+        assert!(MergeRows::default().scan(&wrong, &trailing[..trailing.len()-1]).is_err());
         let huge = Page::Leaf(vec![(vec![1], vec![0; PAGE_TARGET_BYTES]), (vec![2], vec![0; PAGE_TARGET_BYTES])]);
         let bytes = codec::encode(root.id, &huge).unwrap();
         let authority = Root { id: root.id, count: 2, first: vec![1], last: vec![2],
             height: 0, digest: digest(&bytes) };
         assert!(select_leaf(&authority, &bytes, &windows).is_err());
+        assert!(MergeRows::default().scan(&authority, &bytes).is_err());
     }
 
     #[test]

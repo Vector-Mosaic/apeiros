@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 from collections import Counter
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from .json_support import canonical_json_bytes
 from .operation_timing import operation_timing_stage
@@ -865,10 +865,11 @@ class ParticipantMissionInterfaceMixin:
                     **({"page_images": page_images} if page_images is not None else {})}
 
     def share_participant_files(self, request: Mapping[str, Any], *, binding: Mapping[str, Any],
-                                workspace_root: str, operation_id: str) -> Mapping[str, Any]:
+                                workspace_root: str, operation_id: str,
+                                admit_pack: Callable[[], bool] | None = None) -> Mapping[str, Any]:
         from .participant_file_transfer import share_participant_files
         return share_participant_files(self, request, binding=binding, workspace_root=workspace_root,
-                                       operation_id=operation_id)
+                                       operation_id=operation_id, admit_pack=admit_pack)
 
     def capture_participant_material_observation(self, observation: Mapping[str, Any], *, binding: Mapping[str, Any]) -> Mapping[str, Any]:
         from .mission_evidence import RawCaptureArtifactInput, prepare_raw_capture, commit_raw_capture

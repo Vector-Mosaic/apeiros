@@ -65,7 +65,8 @@ def _dispatch(argv):
     value = json.loads(request.read_text())
     snapshot = {"pid": os.getpid(), "parent": os.getppid(),
                 "prior": list(_MUTABLE), "context": _CONTEXT.get(),
-                "environment": os.environ.get(_ENV)}
+                "environment": os.environ.get(_ENV),
+                "has_pack_gate": worker.pack_admission_gate() is not None}
     if value.get("action") == "schema_cache":
         from research_core import native_store_profile as profile
         from research_core.native_store import _REQUEST_LIBRARY_ADMISSION
@@ -125,7 +126,20 @@ def _dispatch(argv):
             raise AssertionError("request child lacks its milestone capability")
         notify()
         progress("copy", 1, 2)
-    if value.get("action") in {"wait", "early"}:
+    if value.get("action") in {"pack", "pack_wait"}:
+        gate = worker.pack_admission_gate()
+        if gate is None:
+            raise AssertionError("missing private pack gate")
+        with tempfile.TemporaryDirectory(prefix=request.name + "-", dir=request.parent) as private:
+            Path(private, "sealed").write_bytes(b"private pack")
+            snapshot["allowed"] = gate()
+        try:
+            worker.pack_admission_gate()()
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("file pack admission was reusable")
+    if value.get("action") in {"wait", "early", "pack_wait"}:
         release = request.with_suffix(".release")
         deadline = time.monotonic() + 30
         while not release.exists():
@@ -224,7 +238,7 @@ class _Harness:
         self.case.assertLessEqual(len(line) + 1, worker.MAX_FRAME)
         return json.loads(line.decode("utf-8", errors="strict"))
 
-    def invoke(self, tag, **payload):
+    def invoke(self, tag, *, defer_pack=False, **payload):
         identity = str(uuid.uuid4())
         self.ordinal += 1
         self.ordinals[identity] = self.ordinal
@@ -233,8 +247,20 @@ class _Harness:
         _private_json(request, {"tag": tag, **payload})
         frame = {"type": "invoke", "id": identity, "ordinal": self.ordinal,
                  "requestPath": str(request), "responsePath": str(response)}
+        if defer_pack:
+            frame["deferPack"] = True
         self.send(frame)
         return identity, request, response, frame
+
+    def waiting_pack(self, tag, action="pack"):
+        invocation = self.invoke(tag, action=action, defer_pack=True)
+        child = self.entered(invocation)
+        self.case.assertTrue(child["has_pack_gate"])
+        self.case.assertEqual(self.frame(), {"type": "pack_ready", "id": invocation[0],
+                                             "ordinal": self.ordinal})
+        self.case.assertFalse(invocation[2].exists())
+        self.case.assertEqual(len(list(self.runtime.glob(invocation[1].name + "-*/sealed"))), 1)
+        return invocation, child["pid"]
 
     def entered(self, invocation):
         value = _await_file(invocation[1].with_suffix(".entered"))
@@ -279,6 +305,75 @@ class _Harness:
 
 @unittest.skipUnless(sys.platform == "linux" and hasattr(os, "fork"), "Linux staging fork owner")
 class MissionBridgeForkParentTests(unittest.TestCase):
+    def test_pack_gate_is_private_single_use_and_releases_only_the_selected_child(self):
+        self.assertIsNone(worker.pack_admission_gate())
+        harness = _Harness(self)
+        descriptors = Path(f"/proc/{harness.worker_pid}/fd")
+        initial = len(list(descriptors.iterdir()))
+        first, a = harness.waiting_pack("denied")
+        second, b = harness.waiting_pack("allowed")
+        reader = harness.invoke("read")
+        self.assertFalse(harness.entered(reader)["has_pack_gate"])
+        harness.complete(reader[0])
+        for invocation, pid, allowed in ((second, b, True), (first, a, False)):
+            self.assertFalse(invocation[2].exists())
+            harness.send({"type": "pack_decision", "id": invocation[0],
+                          "ordinal": invocation[3]["ordinal"], "allowed": allowed})
+            harness.complete(invocation[0])
+            harness.assert_reaped(pid)
+            self.assertEqual(list(harness.runtime.glob(invocation[1].name + "-*")), [])
+            self.assertIs(json.loads(invocation[2].read_text())["allowed"], allowed)
+        # A rejected request can return before preparing any files.
+        early = harness.invoke("rejected", defer_pack=True)
+        self.assertTrue(harness.entered(early)["has_pack_gate"])
+        harness.complete(early[0])
+        self.assertEqual(len(list(descriptors.iterdir())), initial)
+        harness.shutdown()
+
+    def test_waiting_pack_can_be_cancelled_and_reaped_without_an_admission_decision(self):
+        harness = _Harness(self)
+        first, a = harness.waiting_pack("cancelled")
+        second, b = harness.waiting_pack("still waiting")
+        harness.send({"type": "signal", "id": first[0], "ordinal": 1, "signal": "SIGTERM"})
+        harness.complete(first[0], code=None, signame="SIGTERM")
+        harness.assert_reaped(a)
+        # A stale reply cannot unblock the pending sibling.
+        harness.send({"type": "pack_decision", "id": first[0], "ordinal": 1, "allowed": True})
+        harness.process.stdin.close()
+        harness.complete(second[0], code=None, signame="SIGUSR2")
+        harness.assert_reaped(b)
+        self.assertEqual(harness.process.wait(timeout=TIMEOUT), 0)
+        self.assertFalse(first[2].exists())
+        self.assertFalse(second[2].exists())
+        for invocation in (first, second):
+            self.assertEqual(list(harness.runtime.glob(invocation[1].name + "-*")), [])
+
+    def test_invalid_pack_decisions_close_without_granting_a_waiter(self):
+        for fault in ("wrong_ordinal", "not_boolean", "wrong_shape", "premature", "replayed"):
+            with self.subTest(fault=fault):
+                harness = _Harness(self)
+                other, sibling = harness.waiting_pack("other")
+                if fault == "premature":
+                    invocation = harness.invoke("before ready", defer_pack=True, action="wait")
+                    pid = harness.entered(invocation)["pid"]
+                else:
+                    invocation, pid = harness.waiting_pack(fault, action="pack_wait")
+                decision = {"type": "pack_decision", "id": invocation[0], "ordinal": 2, "allowed": True}
+                if fault == "wrong_ordinal":
+                    decision["ordinal"] = 1
+                elif fault == "not_boolean":
+                    decision["allowed"] = 1
+                elif fault == "wrong_shape":
+                    decision["extra"] = 0
+                elif fault == "replayed":
+                    harness.send({**decision, "allowed": False})
+                harness.send(decision)
+                self.assertEqual(harness.process.wait(timeout=TIMEOUT), 1)
+                for child in (sibling, pid):
+                    harness.assert_reaped(child)
+                self.assertFalse(other[2].exists())
+                self.assertFalse(invocation[2].exists())
+
     def test_fresh_children_are_concurrent_and_do_not_leak_mutable_request_state(self):
         harness = _Harness(self)
         first = harness.invoke("first", action="wait")

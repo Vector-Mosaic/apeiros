@@ -1,7 +1,9 @@
-//! Same-transaction, disk-backed temporal change planning. These private TEMP
-//! namespaces are scratch, not canonical facts and not temporal batch scratch.
+//! Same-transaction temporal change planning with a bounded membership
+//! working set and whole-cut fallback to the private TEMP namespaces.
 //! A complete cut is planned before its one temporal mutation is published.
 use super::*;
+#[path = "engine_temporal_resident.rs"]
+mod resident;
 
 const TERMS: &[u8] = b"temporal.plan/terms";
 const TERM_IDS: &[u8] = b"temporal.plan/term_ids";
@@ -144,8 +146,7 @@ fn need(queries: &PlanQueries, namespace: &[u8], key: &[u8], must_exist: bool) -
         }
     }
 }
-// Prefix-free tuple framing preserves byte order without repeating full owners
-// in an in-memory map. Two fields are decoded from each bounded row on demand.
+// Prefix-free tuple framing preserves byte order in the spilled plan.
 fn pair(first: &[u8], second: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(first.len() + second.len() + 4);
     for field in [first, second] {
@@ -260,6 +261,9 @@ fn identity(
 
 pub(super) struct Plan {
     queries: PlanQueries,
+    resident: Option<resident::Rows>,
+    spilled_prefix: u64,
+    prefix_charge: usize,
     rows: u64,
     bytes: u64,
     terms: u64,
@@ -274,6 +278,9 @@ impl Plan {
         assert_empty(view.db)?;
         Ok(Self {
             queries: PlanQueries::new(view.db),
+            resident: Some(resident::Rows::default()),
+            spilled_prefix: 0,
+            prefix_charge: 0,
             rows: 0,
             bytes: 0,
             terms: 0,
@@ -288,26 +295,45 @@ impl Plan {
         expected: Option<[u8; 32]>,
         new: Option<[u8; 32]>,
     ) -> Result<()> {
-        if term.len() > pages::MAX_KEY_BYTES || owner.len() > crate::temporal_codec::MAX_OWNER_BYTES
+        if term.is_empty() || term.len() > pages::MAX_KEY_BYTES
+            || owner.is_empty() || owner.len() > crate::temporal_codec::MAX_OWNER_BYTES
         {
             return Err("temporal term/owner exceeds existing codec envelope".into());
         }
-        if need(&self.queries, TERMS, &term, expected.is_some())? {
+        let pending = match self.resident.as_mut() {
+            Some(rows) => rows.push(term, owner, expected, new)?,
+            None => Some(term),
+        };
+        if let Some(term) = pending {
+            if let Some(prefix) = self.resident.take() {
+                self.spilled_prefix = self.rows;
+                self.prefix_charge = prefix.charge();
+                prefix.drain(|k, o, before, after| self.spill(k, o, before, after))?;
+            }
+            self.spill(&term, owner, expected, new)?;
+        }
+        self.rows = self.rows.checked_add(1).ok_or("temporal transition count overflow")?;
+        Ok(())
+    }
+    fn spill(
+        &mut self,
+        term: &[u8],
+        owner: &[u8],
+        expected: Option<[u8; 32]>,
+        new: Option<[u8; 32]>,
+    ) -> Result<()> {
+        if need(&self.queries, TERMS, term, expected.is_some())? {
             self.terms = self
                 .terms
                 .checked_add(1)
                 .ok_or("temporal term count overflow")?;
         }
-        let key = pair(&term, owner);
+        let key = pair(term, owner);
         let value = values(expected, new);
         if self.queries.get(ROWS, &key)?.is_some() {
             return Err("duplicate temporal term-owner transition".into());
         }
         self.queries.insert(ROWS, &key, &value)?;
-        self.rows = self
-            .rows
-            .checked_add(1)
-            .ok_or("temporal transition count overflow")?;
         self.bytes = self
             .bytes
             .checked_add((key.len() + value.len()) as u64)
@@ -386,31 +412,40 @@ impl Plan {
         }
         Ok(())
     }
-    pub(super) fn seal(self, view: &mut View<'_>, state: &mut TemporalState) -> Result<Prepared> {
-        view.count("temporal_catalogue_terms_selected", self.terms);
+    pub(super) fn seal(self, view: &mut View<'_>, state: &mut TemporalState) -> Result<(Prepared, DeltaCursor)> {
+        let charge = self.resident.as_ref().map_or(self.prefix_charge, resident::Rows::charge);
+        let peak = view.metrics.entry("temporal_plan_peak_charge_bytes".into()).or_default();
+        *peak = (*peak).max(charge as u64);
         view.count("temporal_catalogue_targets_selected", self.targets);
         view.count("temporal_catalogue_owner_keys_selected", self.owners);
         view.count("temporal_transition_memberships", self.rows);
         view.count("temporal_transition_plan_spilled_bytes", self.bytes);
         let loads = view.metrics.get("page_loads").copied().unwrap_or(0);
         let writes = view.metrics.get("page_writes_staged").copied().unwrap_or(0);
-        admit_terms(view, state, &self.queries)?;
+        let db = self.queries.db;
+        let resident = if let Some(rows) = self.resident {
+            view.count("temporal_plan_resident_cuts", 1);
+            view.count("temporal_plan_resident_rows", self.rows);
+            let mut ids = resident::Assignments::default();
+            let mut terms = rows.terms();
+            admit_term_stream(view, state, || Ok(terms.next()), |_, id| ids.bind(id))?;
+            drop(terms);
+            view.count("temporal_catalogue_terms_selected", ids.len() as u64);
+            Some((rows, ids))
+        } else {
+            view.count("temporal_plan_spill_cuts", 1);
+            view.count("temporal_plan_spill_rows", self.rows);
+            view.count("temporal_plan_spill_prefix_rows", self.spilled_prefix);
+            view.count("temporal_catalogue_terms_selected", self.terms);
+            admit_terms(view, state, &self.queries)?;
+            None
+        };
         admit_identities(view, state, self.queries.db, false)?;
         admit_identities(view, state, self.queries.db, true)?;
-        let mut rows = ordered(self.queries.db, ROWS)?;
-        while rows.step()? {
-            let (term, owner) = unpair(&rows.blob(0)?)?;
-            let id = self.queries.get(TERM_IDS, &term)?.ok_or("planned term ID absent")?;
-            if id.len() != 8 {
-                return Err("planned term ID width differs".into());
-            }
-            let mut key = id;
-            key.extend_from_slice(&owner);
-            let value = rows.blob(1)?;
-            decode_values(&value)?;
-            self.queries.insert(DELTA, &key, &value)?;
-        }
-        drop(rows);
+        let cursor = match resident {
+            Some((rows, ids)) => DeltaCursor::Resident(rows.changes(ids)?.into_iter()),
+            None => spilled_cursor(&self.queries)?,
+        };
         view.count(
             "temporal_catalogue_page_loads",
             view.metrics.get("page_loads").copied().unwrap_or(0) - loads,
@@ -419,24 +454,62 @@ impl Plan {
             "temporal_catalogue_page_writes_staged",
             view.metrics.get("page_writes_staged").copied().unwrap_or(0) - writes,
         );
-        Ok(Prepared { db: self.queries.db })
+        Ok((Prepared { db }, cursor))
     }
 }
+fn spilled_cursor(queries: &PlanQueries) -> Result<DeltaCursor> {
+    let mut rows = ordered(queries.db, ROWS)?;
+    while rows.step()? {
+        let (term, owner) = unpair(&rows.blob(0)?)?;
+        let id = queries.get(TERM_IDS, &term)?.ok_or("planned term ID absent")?;
+        if id.len() != 8 {
+            return Err("planned term ID width differs".into());
+        }
+        let mut key = id;
+        key.extend_from_slice(&owner);
+        let value = rows.blob(1)?;
+        decode_values(&value)?;
+        queries.insert(DELTA, &key, &value)?;
+    }
+    drop(rows);
+    Ok(DeltaCursor::Spilled(ordered(queries.db, DELTA)?))
+}
 fn admit_terms(view: &mut View<'_>, state: &mut TemporalState, queries: &PlanQueries) -> Result<()> {
-    let db = queries.db;
-    let mut selected = ordered(db, TERMS)?;
+    let mut selected = ordered(queries.db, TERMS)?;
+    admit_term_stream(view, state, || {
+        if !selected.step()? {
+            return Ok(None);
+        }
+        Ok(Some((selected.blob(0)?, required(&selected.blob(1)?)?)))
+    }, |key, id| {
+        if let Some(other) = queries.get(IDS_TERMS, &id.to_be_bytes())? {
+            if other != key {
+                return Err("temporal catalogue aliases selected terms".into());
+            }
+        }
+        queries.insert(TERM_IDS, key, &id.to_be_bytes())?;
+        queries.insert(IDS_TERMS, &id.to_be_bytes(), key)
+    })
+}
+
+// Both transports drive this same ordered catalogue algorithm. The exact
+// chunk boundaries are significant for page allocation and root digests.
+fn admit_term_stream(
+    view: &mut View<'_>,
+    state: &mut TemporalState,
+    mut next: impl FnMut() -> Result<Option<(Vec<u8>, bool)>>,
+    mut bind: impl FnMut(&[u8], u64) -> Result<()>,
+) -> Result<()> {
     let mut finished = false;
     let mut next_term = state.next_term;
     while !finished {
         let mut chunk = Vec::new();
         let mut bytes = 0usize;
         while chunk.len() < CHUNK_ROWS && bytes < CHUNK_BYTES {
-            if !selected.step()? {
+            let Some((key, must_exist)) = next()? else {
                 finished = true;
                 break;
-            }
-            let key = selected.blob(0)?;
-            let must_exist = required(&selected.blob(1)?)?;
+            };
             bytes = bytes
                 .checked_add(key.len() + 16)
                 .ok_or("temporal catalogue chunk overflow")?;
@@ -449,7 +522,10 @@ fn admit_terms(view: &mut View<'_>, state: &mut TemporalState, queries: &PlanQue
         let mut plans = chunk.iter();
         let mut edits = Vec::new();
         pages::visit_keys(view, state.terms.as_ref(), &keys, &mut |key, prior| {
-            let (_, must_exist) = plans.next().ok_or("temporal term plan missing")?;
+            let (wanted, must_exist) = plans.next().ok_or("temporal term plan missing")?;
+            if key != wanted.as_slice() {
+                return Err("temporal term catalogue lookup changed order".into());
+            }
             let id = if let Some(raw) = prior {
                 let id = u64::from_be_bytes(
                     raw.try_into()
@@ -474,15 +550,11 @@ fn admit_terms(view: &mut View<'_>, state: &mut TemporalState, queries: &PlanQue
                 });
                 id
             };
-            if let Some(other) = queries.get(IDS_TERMS, &id.to_be_bytes())? {
-                if other != key {
-                    return Err("temporal catalogue aliases selected terms".into());
-                }
-            }
-            queries.insert(TERM_IDS, key, &id.to_be_bytes())?;
-            queries.insert(IDS_TERMS, &id.to_be_bytes(), key)?;
-            Ok(())
+            bind(key, id)
         })?;
+        if plans.next().is_some() {
+            return Err("temporal term catalogue lookup incomplete".into());
+        }
         if !edits.is_empty() {
             state.terms = pages::edit(view, state.terms.as_ref(), &edits)?;
             let reverse = edits
@@ -623,30 +695,30 @@ pub(super) struct Prepared {
     db: Db,
 }
 impl Prepared {
-    pub(super) fn cursor(&self) -> Result<DeltaCursor> {
-        Ok(DeltaCursor {
-            rows: ordered(self.db, DELTA)?,
-        })
-    }
     pub(super) fn close(self) -> Result<()> {
         clear(self.db)
     }
 }
-pub(super) struct DeltaCursor {
-    rows: crate::sql::Statement,
+pub(super) enum DeltaCursor {
+    Resident(std::vec::IntoIter<temporal::Change>),
+    Spilled(crate::sql::Statement),
 }
 impl DeltaCursor {
     pub(super) fn next(&mut self) -> Result<Option<temporal::Change>> {
-        if !self.rows.step()? {
+        let rows = match self {
+            Self::Resident(rows) => return Ok(rows.next()),
+            Self::Spilled(rows) => rows,
+        };
+        if !rows.step()? {
             return Ok(None);
         }
-        let key = self.rows.blob(0)?;
+        let key = rows.blob(0)?;
         if key.len() < 9 {
             return Err("planned delta key differs".into());
         }
         let term = u64::from_be_bytes(key[..8].try_into().unwrap());
         let owner = key[8..].to_vec();
-        let (expected, new) = decode_values(&self.rows.blob(1)?)?;
+        let (expected, new) = decode_values(&rows.blob(1)?)?;
         Ok(Some(temporal::Change {
             term,
             owner,

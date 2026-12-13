@@ -457,9 +457,13 @@ def prepare_raw_capture(
     )
     _raw_capture_expected_blobs(prepared)
 
-    # A durable capture is the authority for an exact replay.  Reconcile its
-    # semantic identity before touching a now-disposable producer file; the
-    # commit path below separately checks every persisted physical Blob fact.
+    # This read only decides whether producer files must be opened.
+    # Byte-only inputs are already present and the commit owner checks
+    # existing custody before installing anything, including on a retry.
+    if not file_inputs:
+        return prepared
+
+    # An existing Capture can outlive its disposable producer files.
     try:
         existing = read_raw_capture(store, capture_id=capture_id)
     except StaleCommandError:
@@ -470,23 +474,22 @@ def prepare_raw_capture(
         # reopened merely to discover that the durable identity already wins.
         return prepared
 
-    if file_inputs:
-        assert type(cas) is EvidenceCAS
-        source_paths: dict[str, tuple[str, int]] = {}
-        for item in file_inputs:
-            verified_path = cas.verify_exact_file_source(
-                item.source_path,
-                expected_sha256=item.sha256,
-                expected_length=item.byte_length,
+    assert type(cas) is EvidenceCAS
+    source_paths: dict[str, tuple[str, int]] = {}
+    for item in file_inputs:
+        verified_path = cas.verify_exact_file_source(
+            item.source_path,
+            expected_sha256=item.sha256,
+            expected_length=item.byte_length,
+        )
+        source_key = os.path.normcase(str(verified_path))
+        source_binding = (item.sha256, item.byte_length)
+        previous_binding = source_paths.get(source_key)
+        if previous_binding is not None and previous_binding != source_binding:
+            raise ValueError(
+                "file-backed raw capture source path has conflicting byte identity"
             )
-            source_key = os.path.normcase(str(verified_path))
-            source_binding = (item.sha256, item.byte_length)
-            previous_binding = source_paths.get(source_key)
-            if previous_binding is not None and previous_binding != source_binding:
-                raise ValueError(
-                    "file-backed raw capture source path has conflicting byte identity"
-                )
-            source_paths.setdefault(source_key, source_binding)
+        source_paths.setdefault(source_key, source_binding)
     return prepared
 
 

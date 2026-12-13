@@ -192,6 +192,24 @@ def _validate_logical_name(name: str) -> str:
     return candidate.as_posix()
 
 
+def _declared_archive(logical_name: str, media_type: str) -> bool:
+    return (any(suffix.lower() in ARCHIVE_SUFFIXES for suffix in PurePosixPath(logical_name).suffixes)
+            or media_type.lower() in ARCHIVE_MEDIA_TYPES)
+
+
+def _archive_signature(prefix: bytes) -> bool:
+    return (prefix.startswith(ARCHIVE_MAGIC) or prefix.startswith(b"BZh")
+            or prefix.startswith(b"\xfd7zXZ\x00") or prefix[257:262] == b"ustar")
+
+
+def check_shared_file_prefix(name: str, prefix: bytes) -> None:
+    """Decline an ordinary shared file early. CAS always repeats the check at ingestion."""
+    if _declared_archive(_validate_logical_name(name), "application/octet-stream") or _archive_signature(prefix):
+        raise EvidenceStoreError(
+            "archive_payload_forbidden", "archive-shaped exact files require opaque quarantine custody",
+        )
+
+
 def _contained(root: Path, candidate: Path) -> Path:
     root = root.resolve()
     resolved = candidate.resolve(strict=False)
@@ -1893,8 +1911,7 @@ class EvidenceCAS:
         validate_quarantine_reason(quarantine_reason)
         self.initialize()
         logical_name = _validate_logical_name(original_name)
-        suffixes = {suffix.lower() for suffix in PurePosixPath(logical_name).suffixes}
-        if suffixes & ARCHIVE_SUFFIXES or media_type.lower() in ARCHIVE_MEDIA_TYPES:
+        if _declared_archive(logical_name, media_type):
             raise EvidenceStoreError(
                 "archive_payload_forbidden",
                 "archive containers require separate reviewed extraction",
@@ -1926,13 +1943,7 @@ class EvidenceCAS:
                     output.write(chunk)
                 output.flush()
                 os.fsync(output.fileno())
-            is_archive = (
-                any(bytes(prefix).startswith(magic) for magic in ARCHIVE_MAGIC)
-                or bytes(prefix).startswith(b"BZh")
-                or bytes(prefix).startswith(b"\xfd7zXZ\x00")
-                or bytes(prefix)[257:262] == b"ustar"
-            )
-            if is_archive:
+            if _archive_signature(bytes(prefix)):
                 raise EvidenceStoreError(
                     "archive_payload_forbidden", "archive signature is forbidden"
                 )
@@ -2255,23 +2266,12 @@ class EvidenceCAS:
         logical_name = _validate_logical_name(original_name)
         if not isinstance(media_type, str) or not media_type:
             raise ValueError("media_type must be nonempty text")
-        suffixes = {suffix.lower() for suffix in PurePosixPath(logical_name).suffixes}
-        declared_archive = (
-            bool(suffixes & ARCHIVE_SUFFIXES)
-            or media_type.lower() in ARCHIVE_MEDIA_TYPES
-        )
         prefix = self._stream_exact_source(
             path,
             expected_sha256=digest_binding,
             expected_length=expected_length,
         )
-        archive_signature = (
-            any(prefix.startswith(magic) for magic in ARCHIVE_MAGIC)
-            or prefix.startswith(b"BZh")
-            or prefix.startswith(b"\xfd7zXZ\x00")
-            or prefix[257:262] == b"ustar"
-        )
-        if declared_archive or archive_signature:
+        if _declared_archive(logical_name, media_type) or _archive_signature(prefix):
             return QUARANTINE_REASON_OPAQUE_RESTRICTED
         return None
 
@@ -2305,12 +2305,7 @@ class EvidenceCAS:
         if fault_hook is not None:
             fault_hook("before_source_streamed", path)
         logical_name = _validate_logical_name(original_name)
-        suffixes = {suffix.lower() for suffix in PurePosixPath(logical_name).suffixes}
-        declared_archive = (
-            bool(suffixes & ARCHIVE_SUFFIXES)
-            or media_type.lower() in ARCHIVE_MEDIA_TYPES
-        )
-        if declared_archive and quarantine_reason is None:
+        if _declared_archive(logical_name, media_type) and quarantine_reason is None:
             raise EvidenceStoreError(
                 "archive_payload_forbidden",
                 "archive-shaped exact files require opaque quarantine custody",
@@ -2342,13 +2337,7 @@ class EvidenceCAS:
             finally:
                 if output_descriptor >= 0:
                     os.close(output_descriptor)
-            is_archive = (
-                any(prefix.startswith(magic) for magic in ARCHIVE_MAGIC)
-                or prefix.startswith(b"BZh")
-                or prefix.startswith(b"\xfd7zXZ\x00")
-                or prefix[257:262] == b"ustar"
-            )
-            if is_archive and quarantine_reason is None:
+            if _archive_signature(prefix) and quarantine_reason is None:
                 raise EvidenceStoreError(
                     "archive_payload_forbidden",
                     "archive-shaped exact files require opaque quarantine custody",
@@ -2389,6 +2378,7 @@ class EvidenceCAS:
             self._remove_failed_stage(stage_directory)
             raise
 
+    @operation_timing_stage("capture_cas")
     def ingest_exact_file(self, source: Path | str, **kwargs: Any) -> InstalledBlob:
         """Install one exact sealed file without materializing it in memory."""
 

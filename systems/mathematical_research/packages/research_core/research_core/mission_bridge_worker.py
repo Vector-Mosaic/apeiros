@@ -24,6 +24,16 @@ TAIL_CHARACTERS = 32768
 _ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 _LIBC = None
 _CHILD_CONTROL = ContextVar("bridge_child_control", default=None)
+_PACK_GATE = ContextVar("bridge_pack_gate", default=None)
+
+
+class _PackInterrupted(BaseException):
+    """Unwind private sealed files before preserving the actual terminal signal."""
+
+
+def pack_admission_gate():
+    """Only the designated fork child can ask once for its own pack admission."""
+    return _PACK_GATE.get()
 
 
 def checkpoint_response_notifier():
@@ -97,7 +107,10 @@ def _decode_frame(raw):
 
 
 def _request_paths(value, runtime, parent_pid):
-    if set(value) != {"type", "id", "ordinal", "requestPath", "responsePath"}:
+    fields = {"type", "id", "ordinal", "requestPath", "responsePath"}
+    if value.get("deferPack") is True:
+        fields.add("deferPack")
+    if set(value) != fields:
         raise ValueError("invalid bridge invoke shape")
     identity = value["id"]
     if not isinstance(identity, str) or _ID.fullmatch(identity) is None:
@@ -115,7 +128,7 @@ def _request_paths(value, runtime, parent_pid):
     return identity, request, response
 
 
-def _child(dispatch, argv, stderr_write, control_write, parent_pid):
+def _child(dispatch, argv, stderr_write, control_write, parent_pid, pack_read):
     # Do not retain a sibling's stderr writer or the Host control channel.
     signal.set_wakeup_fd(-1)
     for signum in (signal.SIGCHLD, signal.SIGTERM, signal.SIGINT, signal.SIGUSR2):
@@ -126,7 +139,7 @@ def _child(dispatch, argv, stderr_write, control_write, parent_pid):
     os.dup2(stderr_write, 2)
     for name in os.listdir("/proc/self/fd"):
         descriptor = int(name)
-        if descriptor > 2 and descriptor != control_write:
+        if descriptor > 2 and descriptor not in (control_write, pack_read):
             try:
                 os.close(descriptor)
             except OSError as exc:
@@ -141,15 +154,45 @@ def _child(dispatch, argv, stderr_write, control_write, parent_pid):
             view = memoryview(raw)
             while view:
                 view = view[os.write(control_write, view):]
+        requested = False
+        child_pid = os.getpid()
+        def cancel_preparation(signum, _frame):
+            raise _PackInterrupted(signum)
+        if pack_read is not None:
+            for signum in (signal.SIGTERM, signal.SIGUSR2):
+                signal.signal(signum, cancel_preparation)
+        def await_admission():
+            nonlocal requested
+            if requested or os.getpid() != child_pid:
+                raise RuntimeError("file pack admission is single use and request-local")
+            requested = True
+            send({"type": "pack_ready"})
+            # This pipe has one writer in the supervisor. EOF, including
+            # supervisor loss, can never authorize a commit.
+            decision = os.read(pack_read, 1)
+            if decision not in (b"0", b"1"):
+                raise RuntimeError("file pack admission channel lost")
+            if decision == b"1":
+                # Publication has the ordinary writer's interruption contract.
+                for signum in (signal.SIGTERM, signal.SIGUSR2):
+                    signal.signal(signum, signal.SIG_DFL)
+            return decision == b"1"
         token = _CHILD_CONTROL.set(send)
+        gate_token = _PACK_GATE.set(await_admission if pack_read is not None else None)
         try:
             return dispatch(argv)
         finally:
+            _PACK_GATE.reset(gate_token)
             _CHILD_CONTROL.reset(token)
     try:
         code = Context().run(invoke)
         sys.stderr.flush()
         os._exit(code if type(code) is int and 0 <= code <= 255 else 1)
+    except _PackInterrupted as stopped:
+        signum = stopped.args[0]
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+        os._exit(1)
     except BaseException:
         # Never serialize an unknown exception or scientific payload in control.
         os.write(2, b"bridge request child failed before a closed result\n")
@@ -194,6 +237,11 @@ def run_worker(dispatch, *, workspace_root, project_id, mission_id,
     failed = False
     admission_closed = False
 
+    def close_pack_pipe(item):
+        if item["pack_write"] is not None:
+            os.close(item["pack_write"])
+            item["pack_write"] = None
+
     def stop_admission():
         nonlocal admission_closed
         closing[0] = True
@@ -209,6 +257,7 @@ def run_worker(dispatch, *, workspace_root, project_id, mission_id,
                         os.kill(item["pid"], signal.SIGUSR2)
                     except ProcessLookupError:
                         pass
+                close_pack_pipe(item)
 
     def complete_ready():
         for identity, item in list(children.items()):
@@ -218,6 +267,7 @@ def run_worker(dispatch, *, workspace_root, project_id, mission_id,
                     item["status"] = status
             if item["status"] is None or not item["stderr_closed"] or not item["control_closed"]:
                 continue
+            close_pack_pipe(item)
             status = item["status"]
             code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else None
             signame = signal.Signals(os.WTERMSIG(status)).name if os.WIFSIGNALED(status) else None
@@ -260,7 +310,10 @@ def run_worker(dispatch, *, workspace_root, project_id, mission_id,
                             if len(line) > 4096:
                                 raise ValueError("oversize child milestone")
                             frame = _decode_frame(line)
-                            if frame == {"type": "response"} and not item["responded"]:
+                            if frame == {"type": "pack_ready"} and item["pack_ready"] is False:
+                                item["pack_ready"] = True
+                            elif (frame == {"type": "response"} and item["pack_ready"] is None
+                                  and not item["responded"]):
                                 item["responded"] = True
                             elif (set(frame) == {"type", "phase", "completed", "total"}
                                   and frame["type"] == "progress"
@@ -298,6 +351,27 @@ def run_worker(dispatch, *, workspace_root, project_id, mission_id,
                         if set(value) != {"type"}:
                             raise ValueError("invalid bridge close shape")
                         stop_admission()
+                    elif kind == "pack_decision":
+                        if (set(value) != {"type", "id", "ordinal", "allowed"}
+                                or type(value["allowed"]) is not bool
+                                or not isinstance(value["id"], str) or _ID.fullmatch(value["id"]) is None
+                                or type(value["ordinal"]) is not int
+                                or not 0 < value["ordinal"] <= last_ordinal):
+                            raise ValueError("invalid file pack decision")
+                        item = children.get(value["id"])
+                        # A cancellation or child exit can cross a decision.
+                        # Never deliver it to a reused ID or a sibling.
+                        if item is None or item["status"] is not None:
+                            continue
+                        if (item["ordinal"] != value["ordinal"] or item["pack_ready"] is not True
+                                or item["pack_write"] is None):
+                            raise ValueError("file pack decision does not name a waiting child")
+                        try:
+                            os.write(item["pack_write"], b"1" if value["allowed"] else b"0")
+                        except BrokenPipeError:
+                            pass  # The exact child terminal still determines the outcome.
+                        finally:
+                            close_pack_pipe(item)
                     elif kind == "signal":
                         if (set(value) != {"type", "id", "ordinal", "signal"}
                                 or value["signal"] not in {"SIGTERM", "SIGUSR2"}
@@ -318,6 +392,7 @@ def run_worker(dispatch, *, workspace_root, project_id, mission_id,
                             os.kill(item["pid"], getattr(signal, value["signal"]))
                         except ProcessLookupError:
                             pass
+                        close_pack_pipe(item)
                     elif kind == "invoke":
                         identity, request, response = _request_paths(value, runtime, parent_pid)
                         ordinal = value["ordinal"]
@@ -335,12 +410,16 @@ def run_worker(dispatch, *, workspace_root, project_id, mission_id,
                         sys.stdout.flush()
                         sys.stderr.flush()
                         owner_pid = os.getpid()
+                        pack_read = pack_write = None
                         try:
+                            if value.get("deferPack"):
+                                pack_read, pack_write = os.pipe2(os.O_CLOEXEC)
                             _require_single_thread()
                             pid = os.fork()
                         except BaseException:
-                            for fd in (stderr_read, stderr_write, control_read, control_write):
-                                os.close(fd)
+                            for fd in (stderr_read, stderr_write, control_read, control_write, pack_read, pack_write):
+                                if fd is not None:
+                                    os.close(fd)
                             raise
                         if pid == 0:
                             argv = ["host-bridge", "--workspace-root", str(workspace_root),
@@ -348,7 +427,7 @@ def run_worker(dispatch, *, workspace_root, project_id, mission_id,
                                     "--request", str(request), "--response", str(response),
                                     "--format", "json"]
                             try:
-                                _child(dispatch, argv, stderr_write, control_write, owner_pid)
+                                _child(dispatch, argv, stderr_write, control_write, owner_pid, pack_read)
                             except BaseException:
                                 # A child setup failure must never unwind through
                                 # the parent's inherited sibling-cancellation code.
@@ -356,12 +435,15 @@ def run_worker(dispatch, *, workspace_root, project_id, mission_id,
                             os._exit(1)
                         os.close(stderr_write)
                         os.close(control_write)
+                        if pack_read is not None:
+                            os.close(pack_read)
                         os.set_blocking(stderr_read, False)
                         os.set_blocking(control_read, False)
                         children[identity] = {
                             "pid": pid, "ordinal": ordinal, "status": None, "stderr": bytearray(),
                             "stderr_closed": False, "truncated": False,
                             "control": bytearray(), "control_closed": False, "responded": False,
+                            "pack_write": pack_write, "pack_ready": False if pack_write is not None else None,
                         }
                         selector.register(stderr_read, selectors.EVENT_READ, (identity, "stderr"))
                         selector.register(control_read, selectors.EVENT_READ, (identity, "control"))

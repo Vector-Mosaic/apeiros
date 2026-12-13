@@ -86,7 +86,7 @@ def _workspace(workspace_root):
         os.close(first)
 
 
-def _copy_file(parent, name, mount, output=None):
+def _copy_file(parent, name, mount, output=None, *, check_prefix=None):
     # First obtain an identity without opening a special device or a FIFO for I/O.
     pin = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
     try:
@@ -96,23 +96,28 @@ def _copy_file(parent, name, mount, output=None):
         _on_mount(pin, mount)
         size = 0
         digest = hashlib.sha256()
+        prefix = bytearray()
         with open(f"/proc/self/fd/{pin}", "rb") as handle:
             while chunk := handle.read(min(_CHUNK, before.st_size + 1 - size)):
                 size += len(chunk)
                 digest.update(chunk)
+                if check_prefix is not None and len(prefix) < 4096:
+                    prefix.extend(chunk[:4096 - len(prefix)])
                 if output is not None:
                     output.write(chunk)
         after = os.fstat(pin)
         if (size != before.st_size or after.st_nlink != 1 or before.st_ctime_ns != after.st_ctime_ns or
                 not os.path.samestat(before, os.stat(name, dir_fd=parent, follow_symlinks=False))):
             raise ValueError("workspace file changed during read")
+        if check_prefix is not None:
+            check_prefix(bytes(prefix))
         return size, digest.hexdigest()
     finally:
         os.close(pin)
 
 
 @contextmanager
-def seal_workspace_files(workspace_root, paths):
+def seal_workspace_files(workspace_root, paths, *, check_prefix=None):
     """Offer the Capture writer immutable temporary inputs without loading a bundle into RAM."""
     names = validate_file_paths(paths)
     result = []
@@ -122,7 +127,8 @@ def seal_workspace_files(workspace_root, paths):
             sealed = Path(temporary, str(index))
             try:
                 with _directory(root, parents, mount) as directory, sealed.open("xb") as stream:
-                    length, digest = _copy_file(directory, leaf, mount, stream)
+                    length, digest = _copy_file(directory, leaf, mount, stream,
+                        check_prefix=None if check_prefix is None else lambda prefix: check_prefix(name, prefix))
                     os.fchmod(stream.fileno(), 0o400)
             except FileNotFoundError as exc:
                 raise FileNotFoundError(errno.ENOENT, "file missing from participant workspace", name) from exc

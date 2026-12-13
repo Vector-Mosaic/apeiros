@@ -599,7 +599,8 @@ mod normal_merge;
 
 impl Merge {
     fn step<I: PageIo + ?Sized>(&mut self, io: &mut I) -> Result<bool> {
-        if [&self.left, &self.right, &self.output].iter()
+        if io.page_format() == pages::PageFormat::CompactV3
+            && [&self.left, &self.right, &self.output].iter()
             .all(|run| run.wide.start == 0 && run.wide.end == 0)
         {
             return self.normal_step(io);
