@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import array
+from contextlib import contextmanager
 import ctypes
 from functools import cache
 import hashlib
@@ -84,12 +85,13 @@ def write_header(stream, patterns, masks):
     stream.write(masks)
 
 
-def _oracle(library, values, errors, masks, output, sums):
-    """Load OpenMP only in an isolated child. Every output has one writer."""
+def _oracle(library, values, errors, plan, masks, output, sums):
+    """Load OpenMP only in an isolated child and rederive all masks."""
+    check_characters(plan, masks)
     native = ctypes.CDLL(str(library))
     if not native.chart_fixed_available():
         raise RuntimeError("unsupported fixed chart processor")
-    operation = native.c90_full_oracle
+    operation = native.c90_verify_oracle
     pointer, size = ctypes.c_void_p, ctypes.c_size_t
     operation.argtypes = [pointer, size, pointer, pointer, size, pointer, size, pointer, pointer]
     operation.restype = ctypes.c_int
@@ -121,35 +123,32 @@ class Columns:
         return geo.decode(self.data[index*STRIDE:(index+1)*STRIDE])
 
 
-def oracle(plan, masks, jets, library, resources):
-    """Check the tensor and absolute charges before independent outer evaluation."""
-    count = len(plan.characters)
-    values, errors = jets
-    if (not count or len(values) != geo.ROWS*STRIDE or len(errors) != geo.ROWS
-            or not all(type(e) is int and 0 <= e < 1 << 64 for e in errors)):
-        raise ValueError("invalid full rows or radii")
-    check_characters(plan, masks)
-    output = resources.enter_context(mmap.mmap(-1, count*STRIDE))
-    with mmap.mmap(-1, 16*count) as sums:
-        worker = multiprocessing.get_context("fork").Process(
-            target=_oracle, args=(library, values, errors, masks, output, sums))
-        worker.start()
+@contextmanager
+def watch_writes(path):
+    """Reject ordinary writes even if they share a filesystem timestamp."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+    if fd < 0:
+        raise OSError(ctypes.get_errno(), "cannot observe tensor answer")
+    try:
+        # Linux IN_DONT_FOLLOW, IN_MODIFY, IN_ATTRIB, IN_CLOSE_WRITE,
+        # IN_DELETE_SELF and IN_MOVE_SELF. An overflow also invalidates the run.
+        if libc.inotify_add_watch(fd, os.fsencode(path), 0x02000c0e) < 0:
+            raise OSError(ctypes.get_errno(), "cannot watch tensor answer")
+        yield
         try:
-            worker.join()
-            if worker.exitcode != 0:
-                raise ArithmeticError(f"independent checker exited {worker.exitcode}")
-        finally:
-            if worker.is_alive():
-                worker.terminate()
-                worker.join()
-            worker.close()
-        bounds = [int.from_bytes(sums[i:i+16], "little") for i in range(0, len(sums), 16)]
-    outer = geo.direct(Columns(output), bounds, len(plan.terms), 0, terms=plan.terms)
-    return output, outer
+            os.read(fd, 4096)
+        except BlockingIOError:
+            pass
+        else:
+            raise ArithmeticError("tensor answer changed during comparison")
+    finally:
+        os.close(fd)
 
 
-def compare_answer(answer, expected, exact, observed):
-    """Match all bytes and return the response and response-plus-sum digests."""
+@contextmanager
+def checked_matrix(answer, length):
+    """Keep one private version open for the digest, exact comparison and moments."""
     def snapshot(info):
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ArithmeticError("tensor answer must be one private file")
@@ -157,24 +156,56 @@ def compare_answer(answer, expected, exact, observed):
 
     original = answer.lstat()
     version = snapshot(original)
-    if observed != exact or original.st_size != len(expected):
-        raise ArithmeticError("tensor outer result or coverage differs")
-    digest = hashlib.sha256()
-    with os.fdopen(os.open(answer, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+    if length <= 0 or original.st_size != length:
+        raise ArithmeticError("tensor answer size differs")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with watch_writes(answer), os.fdopen(os.open(answer, flags), "rb") as stream:
         if snapshot(os.fstat(stream.fileno())) != version:
             raise ArithmeticError("tensor answer replaced before comparison")
-        offset = 0
-        while payload := stream.read(1 << 20):
-            if payload != expected[offset:offset+len(payload)]:
-                # Slice the shared map in bounded byte strings so comparison
-                # can use a native byte comparison even for multi-GB results.
-                raise ArithmeticError("tensor coefficient mismatch")
-            digest.update(payload)
-            offset += len(payload)
-        if offset != len(expected):
-            raise ArithmeticError("incomplete tensor answer")
+        # ctypes needs an addressable buffer. This private view has no write
+        # access to the file. The native checker takes a pointer to const.
+        with mmap.mmap(stream.fileno(), length, access=mmap.ACCESS_COPY) as data:
+            yield data
         if snapshot(answer.lstat()) != version or snapshot(os.fstat(stream.fileno())) != version:
             raise ArithmeticError("tensor answer changed during comparison")
+
+
+def finish(digest, exact, observed):
+    if observed != exact:
+        raise ArithmeticError("tensor outer result disagrees with independent control")
     response = digest.hexdigest()
     digest.update(exact)
     return response, digest.hexdigest()
+
+
+def verify(plan, masks, jets, library, answer, observed, canonical):
+    """Check each coefficient and positive charge before using the mapped result."""
+    count = len(plan.characters)
+    values, errors = jets
+    if (not count or len(values) != geo.ROWS*STRIDE or len(errors) != geo.ROWS
+            or not all(type(e) is int and 0 <= e < 1 << 64 for e in errors)):
+        raise ValueError("invalid full rows or radii")
+    with checked_matrix(answer, count*STRIDE) as output:
+        with mmap.mmap(-1, 16*count) as sums:
+            worker = multiprocessing.get_context("fork").Process(
+                target=_oracle, args=(library, values, errors, plan, masks, output, sums))
+            worker.start()
+            try:
+                # Digest and independent reconstruction share only read access.
+                digest = hashlib.sha256(output)
+                worker.join()
+                if worker.exitcode != 0:
+                    raise ArithmeticError(f"independent checker exited {worker.exitcode}")
+            finally:
+                if worker.is_alive():
+                    worker.terminate()
+                    worker.join()
+                worker.close()
+            bounds = [int.from_bytes(sums[i:i+16], "little") for i in range(0, len(sums), 16)]
+        # Drop our page mappings before forking moment workers. Each worker
+        # reads only the rows it needs from the same checked, cached file.
+        output.madvise(mmap.MADV_DONTNEED)
+        outer = geo.direct(Columns(output), bounds, len(plan.terms), 0, terms=plan.terms)
+        exact = canonical({k: outer[k] for k in ("real", "imag", "denominator_bits")})
+        response, checked = finish(digest, exact, observed)
+    return outer, response, checked

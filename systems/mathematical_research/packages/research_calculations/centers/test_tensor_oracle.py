@@ -1,9 +1,11 @@
 """Check the full GMP control against literal signed physical rows on staging."""
 
 import ctypes as ct
+import mmap
 import os
 from pathlib import Path
 from random import Random
+import tempfile
 import unittest
 
 
@@ -43,11 +45,13 @@ def encode(values):
 class TensorOracle(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        library = Path(os.environ["CHART_FIXED_LIBRARY"]).resolve(strict=True)
-        cls.native = ct.CDLL(str(library)).c90_full_oracle
+        library = ct.CDLL(str(Path(os.environ["CHART_FIXED_LIBRARY"]).resolve(strict=True)))
+        cls.native = library.c90_full_oracle
+        cls.verify = library.c90_verify_oracle
         ptr,size = ct.c_void_p,ct.c_size_t
-        cls.native.argtypes = [ptr,size,ptr,ptr,size,ptr,size,ptr,ptr]
-        cls.native.restype = ct.c_int
+        for fn in (cls.native,cls.verify):
+            fn.argtypes = [ptr,size,ptr,ptr,size,ptr,size,ptr,ptr]
+            fn.restype = ct.c_int
         # Nonidentity permutation. The reference walks wire order and
         # inverts the permutation by arithmetic, without the native table.
         cls.inverse = (ct.c_uint16*ROWS)(*((127*i+431)%ROWS for i in range(ROWS)))
@@ -73,17 +77,37 @@ class TensorOracle(unittest.TestCase):
         # Release the 328 MB fixture when sharing the test process.
         del cls.wire,cls.matrix,cls.radii,cls.inverse,cls.family,cls.values
 
-    def invoke(self,patterns,expected=0,**override):
+    def invoke(self,patterns,expected=0,*,verify=False,**override):
         count = len(patterns)
         signs = (ct.c_int8*(112*count))(*(v for mask in patterns for v in mask))
-        out = (ct.c_uint8*(count*STRIDE))()
+        out = None if verify and "output" in override else (ct.c_uint8*(count*STRIDE))()
         sums = (ct.c_uint64*(2*count))()
         args = dict(wire=self.wire, size=len(self.matrix), inverse=self.inverse,
-                    signs=signs, count=count, output=out, length=len(out),
+                    signs=signs, count=count, output=out, length=count*STRIDE,
                     radii=self.radii, sums=sums)
         args.update(override)
-        self.assertEqual(self.native(*args.values()),expected)
-        return bytes(out),[sums[2*i]+(sums[2*i+1]<<64) for i in range(count)]
+        fn = self.verify if verify else self.native
+        self.assertEqual(fn(*args.values()),expected)
+        return (None if verify else bytes(out)),[sums[2*i]+(sums[2*i+1]<<64) for i in range(count)]
+
+    def reject(self,patterns,status,**override):
+        for verify in (False,True):
+            self.invoke(patterns,status,verify=verify,**override)
+
+    def verify_file(self,patterns,body,status):
+        with tempfile.TemporaryFile() as file:
+            file.write(body)
+            file.flush()
+            os.fsync(file.fileno())
+            # A shared writable mapping exposes accidental replacement
+            # of corrupt expected bytes, both in memory and on disk.
+            with mmap.mmap(file.fileno(),0,access=mmap.ACCESS_WRITE) as view:
+                address = ct.addressof(ct.c_uint8.from_buffer(view))
+                _,sums = self.invoke(patterns,status,verify=True,output=address)
+                self.assertEqual(view[:],body)
+            file.seek(0)
+            self.assertEqual(file.read(),body)
+        return sums
 
     def literal(self,pattern):
         # Independent ordinary Python integers, no radix packing or
@@ -121,19 +145,41 @@ class TensorOracle(unittest.TestCase):
         self.assertEqual(output[2*STRIDE:2*STRIDE+24],bytes(24))
         self.assertEqual(sums[2],sums[0])
         self.assertNotEqual(sums[4],sums[0])
+        self.assertEqual(self.verify_file(patterns,output,0),sums)
+
+    def test_verify_retains_corrupt_file_and_all_radii(self):
+        patterns = masks()
+        output,sums = self.invoke(patterns)
+        # Last and first bytes across each internal GMP boundary,
+        # across a repeated selector's row edge, and both file ends.
+        cuts = [j*STRIDE+j*53*24 for j in (1,2,3)] + [6*STRIDE]
+        for index in [0,len(output)-1]+[i for cut in cuts for i in (cut-1,cut)]:
+            with self.subTest(index=index):
+                damaged = bytearray(output)
+                damaged[index] ^= 0x80 if index%24==23 else 1
+                self.assertEqual(self.verify_file(patterns,damaged,6),sums)
+
+    def test_verify_rejects_writable_alias(self):
+        # Both a sum beginning inside the matrix and one crossing into
+        # it from the preceding word would overwrite retained bytes.
+        buf = (ct.c_uint8*(STRIDE+32))()
+        start = ct.addressof(buf)+16
+        for destination in (start-8,start,start+STRIDE-8):
+            self.invoke([masks()[0]],1,verify=True,output=start,sums=destination)
+            self.assertEqual(bytes(buf),bytes(len(buf)))
 
     def test_reject_invalid_layout_and_masks(self):
         base = masks()[0]
         for arg in (dict(size=len(self.matrix)-1),dict(count=0),dict(length=STRIDE-1),
-                    dict(length=2*STRIDE),dict(radii=None),dict(sums=None)):
-            self.invoke([base],1,**arg)
+                    dict(length=2*STRIDE),dict(radii=None),dict(sums=None),dict(output=None)):
+            self.reject([base],1,**arg)
         for value in (self.inverse[0],ROWS):
             invalid = (ct.c_uint16*ROWS)(*self.inverse)
             invalid[-1] = value
-            self.invoke([base],2,inverse=invalid)
+            self.reject([base],2,inverse=invalid)
         for j in (0,8,16,28):
             for bad in (0,-2,2):
-                self.invoke([base,base[:j]+(bad,)+base[j+1:]],3)
+                self.reject([base,base[:j]+(bad,)+base[j+1:]],3)
 
     def test_reject_out_of_range_unselected_row(self):
         # This row is outside the selector's support on all four axes.
@@ -143,7 +189,7 @@ class TensorOracle(unittest.TestCase):
         try:
             for invalid in (1<<174,-(1<<174)):
                 self.matrix[position:position+24] = encode([invalid])
-                self.invoke([masks()[0]],4)
+                self.reject([masks()[0]],4)
         finally:
             self.matrix[position:position+24] = saved
 

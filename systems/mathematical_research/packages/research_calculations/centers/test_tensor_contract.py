@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -122,6 +123,55 @@ class TensorContract(unittest.TestCase):
         run = subprocess.run(cmd, capture_output=True)
         self.assertEqual(run.returncode, 1, run)
         self.assertFalse(self.answer.exists())
+
+    def test_output_crosses_two_release_boundaries_and_handles_short_write(self):
+        d = geo.chart(97, N)
+        support, = geo.supports(geo.ROWS, 1, N, characters=[d])
+        wire = support[0]
+        # One nonzero input makes the complete expected row cheap to derive
+        # for every index, including the one-row tail and both boundaries.
+        block = 2048
+        count = 2*block + 1
+        signs = [1 if geo.mix(p) >> 63 else -1 for p in range(count)]
+        signs[block-1:block+1] = [-1, 1]
+        signs[-2:] = [1, -1]
+        factors = mask(d)
+        masks = {1: signed(factors), -1: signed(factors, (3,))}
+        start = self.prepare([masks[s] for s in signs])
+        row = [(-1)**k * ((1 << 173) + k) for k in range(geo.COLUMNS)]
+        encoded = {s: geo.encode([s*x for x in row]) for s in masks}
+        with self.request.open("r+b") as f:
+            f.seek(start + (abs(wire)-1)*STRIDE)
+            f.write(encoded[1 if wire > 0 else -1])
+        terms = [(p, p%181-90, 90-p%179, 1 if p%3 else -1) for p in reversed(range(count))]
+        terms.extend([(0, 0, 0, -1), (block-1, -90, 90, 1), (block, -90, 90, -1)])
+        cmd = self.command(terms)
+        result = json.loads(subprocess.check_output(cmd))
+        self.assertEqual((result["patterns"], result["outer_records"]), (count, len(terms)))
+        expected = geo.direct([row], [0], len(terms), 19, parallel=False,
+                              terms=[(0, x, y, s*signs[p]) for p, x, y, s in terms])
+        for key in ("real", "imag", "denominator_bits"):
+            self.assertEqual(result[key], expected[key])
+        with self.answer.open("rb") as f:
+            for i, sign in enumerate(signs):
+                self.assertEqual(f.read(STRIDE), encoded[sign], f"row {i}")
+            self.assertEqual(f.read(1), b"")
+        self.answer.unlink()
+
+        # Limit this child only. The first chunk is already gone when the
+        # second write is truncated. Never publish a success receipt.
+        limit = block*STRIDE + STRIDE//2
+        launcher = """import os, resource, signal, sys
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_FSIZE, (int(sys.argv[1]),)*2)
+os.execv(sys.argv[2], sys.argv[2:])
+"""
+        failed = subprocess.run([sys.executable, "-I", "-B", "-c", launcher, str(limit), *cmd],
+                                capture_output=True)
+        self.assertEqual(failed.returncode, 1, failed)
+        self.assertIn(b"short write", failed.stderr)
+        self.assertFalse(failed.stdout)
+        self.assertEqual(self.answer.stat().st_size, limit)
 
     def test_protocol_and_mask_validation(self):
         factors = mask(geo.chart(3, N))

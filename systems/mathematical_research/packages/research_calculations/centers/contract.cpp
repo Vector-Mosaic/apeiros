@@ -13,14 +13,17 @@
 #include <gmp.h>
 #include <iostream>
 #include <memory>
+#include <new>
 #include <omp.h>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <type_traits>
 #include <unistd.h>
 #include <vector>
 
@@ -602,12 +605,11 @@ void run(string_view kernel, bool sort_file, const char* path, const char* answe
     const double fold_time = fold ? seconds(phase) : 0.;
     const u64 effective_terms = fold ? matrix->offsets.back() : terms;
     vector<Row> ordinary;
-    unique_ptr<Row[]> tensor_rows;
+    tensor::Output tensor_rows;
     span<const Row> sums;
     if (compact) {
-        tensor_rows = factored->contract();
+        sums = factored->contract(tensor_rows);
         factored.reset();
-        sums = {tensor_rows.get(), patterns};
     } else {
         ordinary = contract(*matrix, kernel != "dense");
         sums = ordinary;
@@ -642,15 +644,21 @@ void run(string_view kernel, bool sort_file, const char* path, const char* answe
     Evaluation(sums, labels.distinct || compact).evaluate(total, count, labels, records);
     double evaluate_time = seconds(phase);
     File result(open(answer, O_CREAT | O_EXCL | O_NOFOLLOW | O_WRONLY, 0600));
-    result.write_all(sums.data(), sums.size() * sizeof(Row));
+    const auto result_rows = sums.size(), result_bytes = sums.size_bytes();
+    if (compact) {
+        sums = {};
+        tensor_rows.write_and_release(result);
+    } else {
+        result.write_all(sums.data(), result_bytes);
+    }
     require(fsync(result.fd) == 0, "result sync failed");
     struct stat stored{};
     require(fstat(result.fd, &stored) == 0 && S_ISREG(stored.st_mode) &&
-            u64(stored.st_size) == sums.size_bytes(), "unexpected answer size");
+            u64(stored.st_size) == result_bytes, "unexpected answer size");
     struct rusage usage{};
     require(getrusage(RUSAGE_SELF, &usage) == 0, "getrusage failed");
     cout.precision(10);
-    cout << "{\"patterns\":" << sums.size() << ",\"rows\":" << rows
+    cout << "{\"patterns\":" << result_rows << ",\"rows\":" << rows
          << ",\"reader\":\"" << (parallel ? "parallel" : "serial") << "\""
          << ",\"terms\":" << terms << ",\"columns\":" << columns
          << ",\"effective_terms\":" << effective_terms << ",\"fold_seconds\":" << fold_time

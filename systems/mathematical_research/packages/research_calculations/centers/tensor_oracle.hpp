@@ -11,6 +11,7 @@
 #include <gmp.h>
 #include <memory>
 #include <new>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -106,10 +107,9 @@ struct Packed {
         if (sign<0) mpn_sub_n(word,word,row.word,limbs);
     }
 
-    void store(uint8_t *out) {
+    void encode() {
         mpn_add_n(word,word,bias.data(),limbs);
         for (size_t k=2; k<limbs; k+=3) word[k]^=top;
-        std::memcpy(out,word,sizeof(word));
     }
 };
 
@@ -165,20 +165,30 @@ bool contract(const Value *flat,const Branch &branch,const int8_t *patterns,
     return true;
 }
 
-template<size_t Coefficients>
+template<size_t Coefficients,bool verify=false>
 int check(const uint8_t *wire,size_t bytes,const uint16_t *inverse,
-          const int8_t *patterns,size_t count,uint8_t *output,size_t length,
+          const int8_t *patterns,size_t count,
+          std::conditional_t<verify,const uint8_t,uint8_t> *matrix,size_t length,
           const uint64_t *radii,uint64_t *sums) {
     static_assert(Coefficients==13 || Coefficients==106);
     constexpr bool full=Coefficients==106;
+    static_assert(!verify || full);
     // Four groups of 53 real components keep the 106-complex branch
     // scratch below 1 MiB and expose independent work even for one prefix.
     constexpr size_t groups=full ? 4 : 1, stride=48*Coefficients;
     using Block=Packed<2*Coefficients/groups>;
     static_assert(groups*sizeof(Block)==stride);
-    if (!wire || !inverse || !patterns || !output || !count ||
+    if (!wire || !inverse || !patterns || !matrix || !count ||
         (full && (!radii || !sums)) || bytes!=rows*stride ||
         length%stride || length/stride!=count) return 1;
+    if constexpr (verify) {
+        // The only writable argument must not overlap the retained file.
+        // The checked matrix length bounds the smaller sums extent.
+        const auto start=reinterpret_cast<uintptr_t>(matrix);
+        const auto destination=reinterpret_cast<uintptr_t>(sums);
+        if (destination>=start ? destination-start<length
+                               : start-destination<2*count*sizeof(*sums)) return 1;
+    }
     try {
         if (!permutation(inverse)) return 2;
         auto keys=std::make_unique_for_overwrite<uint64_t[]>(count);
@@ -207,7 +217,8 @@ int check(const uint8_t *wire,size_t bytes,const uint16_t *inverse,
         }
         if (bad) return 4;
         const size_t jobs=branches.size()*(groups+full);
-        #pragma omp parallel reduction(||:bad)
+        bool mismatch=false;
+        #pragma omp parallel reduction(||:bad,mismatch)
         {
             std::unique_ptr<Scratch<Block>> values;
             std::unique_ptr<Scratch<Radius>> bounds;
@@ -226,12 +237,21 @@ int check(const uint8_t *wire,size_t bytes,const uint16_t *inverse,
                     }
                 }
                 auto save=[&](size_t p,Block &value) {
-                    value.store(output+p*stride+j*sizeof(Block));
+                    // Reuse the private GMP result for the wire encoding.
+                    // Check all jobs even after a mismatch so every radius
+                    // and every later selector is still accounted for.
+                    value.encode();
+                    auto *at=matrix+p*stride+j*sizeof(Block);
+                    if constexpr (verify) {
+                        if (std::memcmp(at,value.word,sizeof(Block))) mismatch=true;
+                    } else {
+                        std::memcpy(at,value.word,sizeof(Block));
+                    }
                 };
                 if (!contract(flat.get()+j*rows,branch,patterns,values,save)) bad=true;
             }
         }
-        return bad ? 5 : 0;
+        return bad ? 5 : mismatch ? 6 : 0;
     } catch (...) { return 5; }
 }
 } // namespace tensor_oracle
@@ -243,5 +263,14 @@ extern "C" int c90_full_oracle(const uint8_t *wire,size_t bytes,const uint16_t *
                                const int8_t *patterns,size_t count,uint8_t *output,size_t length,
                                const uint64_t *radii,uint64_t *sums) {
     return tensor_oracle::check<106>(wire,bytes,inverse,patterns,count,output,length,radii,sums);
+}
+
+// Read-only comparison with the complete signed matrix. Code 6 indicates
+// a coefficient mismatch with all radius sums returned, codes 1..5 retain
+// the input and resource failure meanings of c90_full_oracle.
+extern "C" int c90_verify_oracle(const uint8_t *wire,size_t bytes,const uint16_t *inverse,
+                                 const int8_t *patterns,size_t count,const uint8_t *expected,
+                                 size_t length,const uint64_t *radii,uint64_t *sums) {
+    return tensor_oracle::check<106,true>(wire,bytes,inverse,patterns,count,expected,length,radii,sums);
 }
 #endif

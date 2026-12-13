@@ -432,13 +432,31 @@ Compare every response byte and the exact outer value. Expect the same
 response digest, signed result and error terms as the expanded control
 on identical rows. The request digests differ by encoding.
 
-For a compact plan the native writer syncs a private output file.
-Compare it in bounded pieces against the independently generated matrix.
-Record the matrix digest before extending the same hash with the signed
-sum. Move that checked file into place and sync the directory. Recheck
+For a compact plan the native writer evaluates the complete matrix and
+then releases anonymous pages in groups of 2,048 rows as it writes the
+private file on workstation. After sync, the GMP control independently generates
+each group of 53 components and compares all 1,272 bytes directly with
+the saved matrix. The verifier never writes to those coefficients.
+After every group agrees, the independent moment calculation uses
+the checked rows. The only writer has exited. Check the file identity
+and listen for ordinary writes and replacement with Linux inotify,
+including same-size writes within a single timestamp. The private
+workspace and single writer matter. Other processes must never have a
+writable mapping of the matrix. The [inotify API](https://man7.org/linux/man-pages/man7/inotify.7.html)
+cannot detect every change through memory mappings.
+The response digest covers the matrix. Extend the same hash with the
+signed sum to obtain the checked digest. Move the verified file into
+place and sync the directory. Recheck
 the published files on completion or recovery. The managed adapter must
 match the report, binding and payloads to the digests in the actual
 receipt. A changed file invalidates the result.
+
+The compact plan reports dispatch through native output in
+`measured_call_seconds`. Its `oracle_seconds` includes independent
+coefficient, schedule and error checking and the overlapping response
+digest. Compare complete calls through verification when comparing with
+other encodings. They place the coefficient comparison in different
+timing intervals.
 
 ### Integer contraction and evaluation
 

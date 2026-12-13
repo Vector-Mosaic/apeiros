@@ -77,7 +77,8 @@ class CenterCapacity(unittest.TestCase):
     def test_compact_prices_output_and_schedule_without_expanded_selectors(self):
         terms = 364484
         memory, disk = cc.cost((b"", "", terms, terms))
-        self.assertGreater(memory, cc.SINGLE + 2*terms*cc.ROW)
+        self.assertGreater(memory, cc.SINGLE + terms*cc.ROW)
+        self.assertLess(memory, cc.SINGLE + 2*terms*cc.ROW)
         self.assertGreater(disk, 2*cc.MATRIX + terms*cc.ROW)
         self.assertLess(memory, terms*cc.SELECTORS)
         self.assertLess(disk, terms*cc.SELECTORS)

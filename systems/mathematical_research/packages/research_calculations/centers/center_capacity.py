@@ -35,10 +35,11 @@ def cost(plan):
     # Include the exact answer and the independent coefficient representation.
     schedule = len(payload) + terms * geo.TERM.size
     if geo.batch_method(patterns, fixed=True) == "tensor-fused":
-        # Keep the compact masks and a checked answer. Account for the
-        # shared control output, the native answer and its file cache.
-        # Every selector still contributes to the independent moments.
-        ram = SINGLE + 2*schedule + terms*2400 + patterns*(3*ROW + 1024)
+        # The producer hands off at most one additional 2048-row block
+        # to the file cache at a time. The verifier compares that same
+        # file, then the moment workers map the requested rows. Masks,
+        # radius totals and the parsed schedule are additional memory.
+        ram = SINGLE + 2*schedule + terms*2400 + patterns*(ROW + 1024) + min(patterns, 2048)*ROW
         disk = 2*MATRIX + geo.ROWS*128 + patterns*(112 + ROW) + schedule
         return ram, disk
     # The independent checker scatters signed references in each active

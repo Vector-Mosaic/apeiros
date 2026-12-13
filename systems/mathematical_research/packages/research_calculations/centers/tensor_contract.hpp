@@ -156,6 +156,44 @@ inline Tile<W> sum(const Picks<N>& axis, Source source) {
     return out;
 }
 
+// Keep the hot path flat: both prefix reduction and GMP evaluation need
+// random access to any pattern. Once all readers finish, hand each block
+// to write(2) and release its anonymous pages immediately. No file mapping
+// is involved, so a full disk still reports an ordinary write/sync error.
+class Output {
+    span<Row> remaining;
+public:
+    Output() = default;
+    Output(const Output&) = delete;
+    Output& operator=(const Output&) = delete;
+    ~Output() {
+        if (!remaining.empty()) munmap(remaining.data(), remaining.size_bytes());
+    }
+    span<Row> allocate(size_t count) {
+        static_assert(is_trivially_default_constructible_v<Row> && is_trivially_destructible_v<Row>);
+        require(count && remaining.empty(), "invalid tensor output allocation");
+        void* p = mmap(nullptr, count*sizeof(Row), PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        require(p != MAP_FAILED, "could not allocate tensor output");
+        remaining = {::new (p) Row[count], count};
+        return remaining;
+    }
+    void write_and_release(const File& file) {
+        const long page = sysconf(_SC_PAGESIZE);
+        require(page > 0, "could not determine tensor output page size");
+        // 2,048 rows align to every power-of-two page size up to 64 KiB.
+        // On other page sizes, one page's row count also aligns exactly.
+        const size_t batch = 2048*sizeof(Row) % page ? size_t(page) : 2048;
+        while (!remaining.empty()) {
+            const auto block = remaining.first(min(batch, remaining.size()));
+            const auto tail = remaining.subspan(block.size());
+            file.write_all(block.data(), block.size_bytes());
+            require(munmap(block.data(), block.size_bytes()) == 0, "tensor output release failed");
+            remaining = tail;
+        }
+    }
+};
+
 struct Request {
     unsigned patterns;
     unique_ptr<Pattern[]> masks;
@@ -259,7 +297,7 @@ struct Request {
         }
     }
 
-    unique_ptr<Row[]> contract() {
+    span<const Row> contract(Output& output) {
         const auto first = dyadic_table();
         sort(keys.get(), keys.get()+patterns);
         // Independent column tiles expose parallelism within a prefix. If
@@ -275,13 +313,13 @@ struct Request {
             groups.push_back({unsigned(i), unsigned(end)});
             i = end;
         }
-        unique_ptr<Row[]> result(new Row[patterns]);
+        auto result = output.allocate(patterns);
         #pragma omp parallel for schedule(dynamic)
         for (size_t t = 0; t < groups.size()*tiles; ++t) {
             auto group = groups[t/tiles];
             unsigned col = (t % tiles) * tile;
-            if (col+tile <= columns) reduce<tile>(first.get(), result.get(), group, col);
-            else reduce<columns % tile>(first.get(), result.get(), group, col);
+            if (col+tile <= columns) reduce<tile>(first.get(), result.data(), group, col);
+            else reduce<columns % tile>(first.get(), result.data(), group, col);
         }
         int invalid = 0;
         #pragma omp parallel for reduction(|:invalid) schedule(static)

@@ -16,7 +16,6 @@ import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
 from decimal import Decimal
 from fractions import Fraction
 from functools import partial
@@ -412,12 +411,32 @@ def schedule_arguments(case, directory):
     return [directory / "terms.le"] if case["labels"] == "plan" else []
 
 
+def native_call(config, case, result, request, answer, method):
+    labels = case["labels"]
+    fields = ("real", "imag", "denominator_bits")
+    reader = "serial" if method.endswith("-serial") or config.reader == "serial" else "parallel"
+    trial = subprocess.run(
+        [config.binary, "run", *method.removesuffix("-serial").split("-"), request, answer,
+         request.parent, str(case["seed"]), str(case["records"]), reader, labels,
+         *schedule_arguments(case, request.parent)],
+        check=True, stdout=subprocess.PIPE)
+    stats = json.loads(trial.stdout)
+    factor = 4 if method == "folded-fused" else 1
+    if (stats["reader"] != reader or stats["labels"] != labels
+            or stats["rows"] != case["rows"] or stats["columns"] != geo.COLUMNS
+            or stats["patterns"] != case["patterns"] or stats["outer_records"] != case["records"]
+            or stats["terms"] != result["nonzeros"] or stats["schedule_bytes"] != result["schedule_bytes"]
+            or stats["effective_terms"] * factor != result["nonzeros"]):
+        raise ArithmeticError("native shape or coverage mismatch")
+    observed = canonical({k: stats.pop(k) for k in fields})
+    return stats, observed
+
+
 def compare(config, state, case, result, request, answer, expected, outer):
     """Run each implementation against exactly the same checked target."""
     fields = ("real", "imag", "denominator_bits")
-    compact = config.method == "tensor-fused"
     suffix = canonical({k: outer[k] for k in fields})
-    target = None if compact else expected + suffix
+    target = expected + suffix
     generation = result["prepare_seconds"] + result["oracle_seconds"]
     methods = METHODS + (("sparse-fused-serial",) if config.reader == "compare" else ())
     labels = case["labels"]
@@ -428,29 +447,12 @@ def compare(config, state, case, result, request, answer, expected, outer):
         if stopping:
             raise Stopped()
         begin = time.perf_counter()
-        reader = "serial" if method.endswith("-serial") or config.reader == "serial" else "parallel"
-        trial = subprocess.run(
-            [config.binary, "run", *method.removesuffix("-serial").split("-"), request, answer,
-             request.parent, str(case["seed"]), str(case["records"]), reader, labels,
-             *schedule_arguments(case, request.parent)],
-            check=True, stdout=subprocess.PIPE)
-        stats = json.loads(trial.stdout)
-        factor = 4 if method == "folded-fused" else 1
-        if (stats["reader"] != reader or stats["labels"] != labels
-                or stats["rows"] != case["rows"] or stats["columns"] != geo.COLUMNS
-                or stats["patterns"] != case["patterns"] or stats["outer_records"] != case["records"]
-                or stats["terms"] != result["nonzeros"] or stats["schedule_bytes"] != result["schedule_bytes"]
-                or stats["effective_terms"] * factor != result["nonzeros"]):
-            raise ArithmeticError("native shape or coverage mismatch")
-        observed = canonical({k: stats.pop(k) for k in fields})
-        if compact:
-            result["response_sha256"], actual = tensor_module().compare_answer(answer, expected, suffix, observed)
-        else:
-            payload = answer.read_bytes()
-            actual = payload + observed
-            if len(payload) != len(expected) or actual != target:
-                raise ArithmeticError("native result disagrees with exact independent control")
-            answer.unlink()
+        stats, observed = native_call(config, case, result, request, answer, method)
+        payload = answer.read_bytes()
+        actual = payload + observed
+        if len(payload) != len(expected) or actual != target:
+            raise ArithmeticError("native result disagrees with exact independent control")
+        answer.unlink()
         elapsed = time.perf_counter() - begin
         stats.update(method=method, measured_call_seconds=elapsed,
                      prepared_through_check_seconds=generation + elapsed)
@@ -496,7 +498,7 @@ def compare(config, state, case, result, request, answer, expected, outer):
     elif config.method:
         started = time.perf_counter()
         actual = invoke(config.method)
-        result["executed"] = {"method": config.method, "sha256": actual if compact else sha(actual),
+        result["executed"] = {"method": config.method, "sha256": sha(actual),
                               "dispatch_seconds": time.perf_counter() - started,
                               "trial": result["trials"].pop()}
     else:
@@ -552,7 +554,7 @@ def run_case(config, state, case, jets, last):
     distinct = case["labels"] == "distinct"
     parallel = distinct or (research is not None and patterns > 1)
     compact = config.method == "tensor-fused"
-    with tempfile.TemporaryDirectory(dir=config.out) as scratch, ExitStack() as resources:
+    with tempfile.TemporaryDirectory(dir=config.out) as scratch:
         directory = Path(scratch)
         request = directory / "input"
         answer = directory / "actual"
@@ -590,10 +592,23 @@ def run_case(config, state, case, jets, last):
             os.fsync(stream.fileno())
         request_digest = file_sha(request)
         generation = time.perf_counter() - begin
+        result = {**case, "schedule_bytes": schedule_bytes,
+                  "nonzeros": geo.SUPPORT*patterns if compact else sum(map(len, masks)),
+                  "input_bytes": request.stat().st_size, "input_sha256": request_digest,
+                  "prepare_seconds": generation, "support_seconds": support_seconds,
+                  "trials": []}
+        if compact:
+            if stopping:
+                raise Stopped()
+            state.progress(case["name"] + ".contract")
+            start = time.perf_counter()
+            stats, observed = native_call(config, case, result, request, answer, config.method)
+            elapsed = time.perf_counter() - start
         state.progress(case["name"] + ".oracle")
         start = time.perf_counter()
         if compact:
-            expected, outer = tensor_module().oracle(research, masks, jets, config.jet_library, resources)
+            outer, response, checked = tensor_module().verify(
+                research, masks, jets, config.jet_library, answer, observed, canonical)
         else:
             if research:
                 geo.verify_plan_supports(research, masks, parallel=parallel)
@@ -603,16 +618,20 @@ def run_case(config, state, case, jets, last):
             outer["error_scope"] = analytic_error(masks, count, seed, distinct, outer, terms,
                                                    producer=config.jet_binding, compact=compact)
         verification = time.perf_counter() - start
-        result = {**case, "schedule_bytes": schedule_bytes,
-                  "nonzeros": geo.SUPPORT*patterns if compact else sum(map(len, masks)),
-                  "input_bytes": request.stat().st_size, "input_sha256": request_digest,
-                  "response_sha256": None if compact else sha(expected), "outer": outer,
-                  "prepare_seconds": generation, "support_seconds": support_seconds,
-                  "oracle_seconds": verification,
-                  "trials": []}
-        if not research:
-            result.update(n=n, chart_ids=ids if distinct else list(range(patterns)))
-        compare(config, state, case, result, request, answer, expected, outer)
+        result.update(outer=outer, oracle_seconds=verification)
+        if compact:
+            # One checked native dispatch. The coefficient comparison and
+            # overlapping digest are both included in oracle_seconds.
+            stats.update(method=config.method, measured_call_seconds=elapsed,
+                         prepared_through_check_seconds=generation + elapsed + verification)
+            result["response_sha256"] = response
+            result["executed"] = dict(method=config.method, sha256=checked,
+                                      dispatch_seconds=elapsed, trial=stats)
+        else:
+            result["response_sha256"] = sha(expected)
+            if not research:
+                result.update(n=n, chart_ids=ids if distinct else list(range(patterns)))
+            compare(config, state, case, result, request, answer, expected, outer)
         if last:
             if config.emit_folded:
                 if stopping:

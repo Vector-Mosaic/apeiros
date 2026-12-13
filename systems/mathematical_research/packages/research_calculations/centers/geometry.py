@@ -638,14 +638,19 @@ def _packed_physical(ids, rows, patterns, packed, errors):
             for value, error in zip(accum, radii)]
 
 
+def _check_term(p, a, b, sign, patterns):
+    if (type(p) is not int or type(a) is not int or type(b) is not int or type(sign) is not int
+            or not 0 <= p < patterns or not -90 <= a <= 90 or not -90 <= b <= 90 or sign not in (-1, 1)):
+        raise ValueError("invalid signed schedule term")
+
+
 def _schedule_points(columns, errors, terms):
     """Charge every occurrence, then coalesce signed weights in one pattern at a time."""
     if len(errors) != len(columns):
         raise ValueError("incomplete schedule error coverage")
     buckets = [array.array("h") for _ in range(len(columns))]
     for p, a, b, sign in terms:
-        if not 0 <= p < len(columns) or not -90 <= a <= 90 or not -90 <= b <= 90 or sign not in (-1, 1):
-            raise ValueError("invalid signed schedule term")
+        _check_term(p, a, b, sign, len(columns))
         # Both signs of every point fit in a signed short, including (0,0).
         buckets[p].append(sign * (1 + (a+90)*181 + b+90))
     error = 0
@@ -702,17 +707,61 @@ def _moment_block(job, buckets, columns):
     return total_re, total_im
 
 
+def _ordered_schedule(terms, count):
+    # The general route also accepts iterables that cannot be revisited.
+    if type(terms) not in (tuple, list) or len(terms) != count:
+        return False
+    for index, (p, a, b, sign) in enumerate(terms):
+        if p != index:
+            return False
+        _check_term(p, a, b, sign, count)
+    return True
+
+
+def _ordered_moment_block(indices, terms, columns):
+    """Apply each signed monomial directly to its only coefficient pair."""
+    total_re = total_im = 0
+    places = [(2*j, 7*(DEGREE-j)) for j in range(DEGREE+1)]
+    for p in indices:
+        _, a, b, u = terms[p]
+        v = 0
+        column = columns[p]
+        for k, shift in places:
+            # (u,v) represents sign * (a + ib)^j. The left shift puts
+            # each product over the common denominator 2^(Q + 7*DEGREE).
+            x, y = column[k], column[k+1]
+            total_re += (x*u - y*v) << shift
+            total_im += (x*v + y*u) << shift
+            u, v = u*a - v*b, u*b + v*a
+    return total_re, total_im
+
+
 def _schedule_sum(columns, errors, terms):
-    buckets, error = _schedule_points(columns, errors, terms)
-    occupied = sum(map(len, buckets))
+    ordered = _ordered_schedule(terms, len(columns))
+    if ordered:
+        # Every pattern occurs once. Charge all radii, then share the
+        # original schedule and assign only contiguous ranges to workers.
+        if len(errors) != len(columns):
+            raise ValueError("incomplete schedule error coverage")
+        error = sum(errors)
+        occupied = len(columns)
+    else:
+        buckets, error = _schedule_points(columns, errors, terms)
+        occupied = sum(map(len, buckets))
     cpus = len(os.sched_getaffinity(0))
     # Each point takes 106 complex moment steps. Amortize a process and
     # its pipe over useful work, with spare jobs for uneven column costs.
     width = max(128, math.ceil(occupied / (4*cpus)))
-    jobs = _moment_jobs(buckets, width)
+    if ordered:
+        jobs = [range(i, min(i+width, occupied)) for i in range(0, occupied, width)]
 
-    def evaluate(job):
-        return _moment_block(job, buckets, columns)
+        def evaluate(job):
+            return _ordered_moment_block(job, terms, columns)
+    else:
+        jobs = _moment_jobs(buckets, width)
+
+        def evaluate(job):
+            return _moment_block(job, buckets, columns)
 
     totals = ordered_blocks(jobs, evaluate) if cpus > 1 and len(jobs) > 1 else list(map(evaluate, jobs))
     return (sum(x for x, _ in totals), sum(y for _, y in totals), error)

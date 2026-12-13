@@ -31,6 +31,43 @@ def expansion(columns, terms):
 
 
 class Schedule(unittest.TestCase):
+    def test_ordered_singletons_use_index_ranges_and_charge_all_rows(self):
+        rng = Random(119)
+        size = 521
+        columns = [[rng.randrange(-(1 << 188), 1 << 188) for _ in range(geo.COLUMNS)]
+                   for _ in range(size)]
+        errors = [(1 << 156)+i for i in range(size)]
+        terms = [(i, rng.randrange(-90, 91), rng.randrange(-90, 91), (-1)**i) for i in range(size)]
+        terms[0], terms[-1] = (0, 0, 0, -1), (size-1, -90, 90, 1)
+        reference = geo.direct(columns, errors, size, 1, terms=terms, parallel=False)
+        with patch.object(geo, "_schedule_points", side_effect=AssertionError("allocated buckets")), \
+                patch.object(geo.os, "sched_getaffinity", return_value={0, 1}), \
+                patch.object(geo, "ordered_blocks", wraps=geo.ordered_blocks) as workers:
+            got = geo.direct(columns, errors, size, 1, terms=tuple(terms))
+            workers.assert_called_once()
+            jobs, _ = workers.call_args.args
+            self.assertTrue(all(isinstance(job, range) for job in jobs))
+            self.assertEqual([i for job in jobs for i in job], list(range(size)))
+            self.assertEqual(got, reference)
+            self.assertEqual(int(got["error_numerator"]), sum(errors))
+            with patch.object(geo.os, "sched_getaffinity", return_value={0}):
+                self.assertEqual(geo.direct(columns, errors, size, 1, terms=terms), reference)
+                workers.assert_called_once()
+
+    def test_ordered_binomial_and_equal_count_permutations(self):
+        columns = [[0]*geo.COLUMNS for _ in range(3)]
+        for p, column in enumerate(columns):
+            for j in (0, 1, 73, 105):
+                column[2*j:2*j+2] = [p-(1 << 188), (-1)**j*(p+15)]
+        errors = [1, 7, 23]
+        ordered = [(0, 90, -90, -1), (1, 0, 0, 1), (2, -90, -90, 1)]
+        for terms in (ordered, ordered[::-1], [ordered[0], ordered[1], (1, 0, 0, -1)]):
+            with patch.object(geo, "_schedule_points", wraps=geo._schedule_points) as group:
+                out = geo.direct(columns, errors, 3, 7, terms=terms, parallel=True)
+                self.assertEqual(group.call_count, int(terms != ordered))
+            self.assertEqual((int(out["real"]), int(out["imag"])), expansion(columns, terms))
+            self.assertEqual(int(out["error_numerator"]), sum(errors[p] for p, *_ in terms))
+
     def test_binomial_control_at_boundaries(self):
         columns = [[0]*geo.COLUMNS for _ in range(2)]
         for p, c in enumerate(columns):
@@ -104,7 +141,8 @@ class Schedule(unittest.TestCase):
 
     def test_inconsistent_coverage_and_out_of_grid_rejected(self):
         columns = [[0]*geo.COLUMNS]
-        for invalid in ((0, -91, 90, 1), (0, 1, 91, -1), (-1, 0, 0, 1), (0, 0, 0, 2)):
+        for invalid in ((0, -91, 90, 1), (0, 1, 91, -1), (-1, 0, 0, 1), (0, 0, 0, 2),
+                        (False, 0, 0, 1), (0, 0.0, 0, 1), (0, 0, 0, True)):
             with self.assertRaises(ValueError):
                 geo.direct(columns, [7], 1, 1, terms=[invalid], parallel=True)
         with self.assertRaises(ValueError):
