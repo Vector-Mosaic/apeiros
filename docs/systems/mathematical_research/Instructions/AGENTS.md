@@ -247,7 +247,13 @@ For an installed method, take `entry` from its `entrypoint` and run
 `/usr/bin/python3 -I -B "$entry" usage` in your private workspace. Follow
 the returned guide. Use `assess` to project measured phases and draft Evidence
 without filing it. Give large forecast counts and byte estimates as exact
-decimal strings. For `eight`, `estimate` checks the proposed working memory.
+decimal strings. Before reducing a calculation for cost, run `estimate` with
+the intended `eight` parameters or a supported parallel `level90` batch.
+Check the proposed memory, concurrency and scratch space where reported.
+For `eight`, automatic choices can pack tables and reuse verified twist traces.
+For `level90`, the default is literal and sequential. If offered, compare
+`managed.level90Parallel` for independent centers or `managed.level90Tensor`
+for a dense plan. Compare the result and its error bound as well as time.
 
 Check the mathematical scope before reusing a method. For example, `eight`
 encloses a first derivative for odd sign. Its polynomial degree controls
@@ -259,7 +265,8 @@ For managed work with an installed method, run the same entrypoint with
 `check`. Pin the package by copying `calculationTools.calculationPackage` to
 `plan.parameters.calculationPackage`. Use the exact returned `program` and
 matching stop and resume evidence. If the pin changes, keep earlier runs and
-their original evidence intact. Requalify against the new pin before launching.
+their original evidence intact. Never relabel a saved run with the new pin.
+Requalify against the new pin before launching a new run.
 For a first interruption trial, use `custody.inline_source_route.trial` to
 format the exact command and saved basis. Formatting supplies no evidence.
 
