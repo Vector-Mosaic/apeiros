@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from array import array
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 import fcntl
@@ -15,8 +16,11 @@ import tempfile
 import time
 
 from controls import reference_moments
-from native import Native, SCALE, STRIDE, bins, curves_from, gp_check, hash_bytes, hash_file, read_rows, require
-from replay import canonical, plan, private_read, publish, stream_hash
+from footprint import limits
+from native import (Native, SCALE, STRIDE, curves_from, gp_check, hash_bytes, hash_file,
+                    last_complete, read_rows, require)
+from replay import (canonical, plan, private_read, publish, source_pin, stream_hash,
+                    teams, trace_links, trace_origin, trace_summary)
 from tail import wheel_bound
 
 
@@ -61,22 +65,43 @@ class Progress:
         self.write("running")
 
 
-def member(state, identity, job):
+def member(state, identity, job, *, compact=False):
     data = private_read(state / "blocks" / job.name)
     checksum, frame = data[:32], data[32:]
     require(checksum == hashlib.sha256(frame).digest(), "corrupt block digest")
     header, payload = frame.split(b"\n", 1)
     record = json.loads(header)
     require(record["job"] == asdict(job) and record["run"] == identity, "block identity mismatch")
-    require(hash_bytes(payload) == record["result"]["payload"], "block payload mismatch")
+    if compact:
+        require(not payload, "unexpected copy of covered trace data")
+    else:
+        require(hash_bytes(payload) == record["result"]["payload"], "block payload mismatch")
     return record["result"], payload
 
 
-def audit_one(state, manifest, identity, row, model, native, window, pool):
-    c = replace(model, P=row["P"], T=row["T"])
+def ordered(pool, compare, items, workers):
+    # Keep a bounded set of futures even for a multi-billion-term
+    # calculation. Return each result in its original numerical order.
+    it = iter(items)
+    pending = deque()
+    for _ in range(workers):
+        item = next(it, None)
+        if item is None:
+            break
+        pending.append(pool.submit(compare, item))
+    while pending:
+        result = pending.popleft().result()
+        item = next(it, None)
+        if item is not None:
+            pending.append(pool.submit(compare, item))
+        yield result
+
+
+def references(row, curves, native, window):
+    c = replace(curves[row["label"]], P=row["P"], T=row["T"])
     degree = row["degree"]
     require(degree in (3, 8) and (degree == 3 or c.P == c.T), "unsupported frontier")
-    jobs = plan(c, degree, manifest["traceSpan"], manifest["termSpan"])
+    c.validate()
     start = max(2, c.P-window+1)
     kmax = c.T//(c.P+1)
     prefix = max(kmax, min(c.P, 98304))
@@ -87,15 +112,37 @@ def audit_one(state, manifest, identity, row, model, native, window, pool):
             "independent GP prefix differs")
     gp_primes = array("i", high).tobytes()
     require(len(high) == native.pi(c.P)-native.pi(start-1), "GP frontier count mismatch")
-    last = 1
-    for _, end in bins(1, c.T+1):
-        if end > prefix+1:
-            break
-        last = end
+    last = last_complete(1, c.T+1, prefix+1)
     reference = reference_moments(array("q", expected[:last-1]), 1, degree)
+    return c, start, last, gp_bytes, gp_primes, reference
+
+
+def audit_one(state, manifest, identity, row, ref, native, workers, pool, link):
+    c, start, last, gp_bytes, gp_primes, reference = ref
+    degree = row["degree"]
+    jobs = plan(c, degree, manifest["traceSpan"], manifest["termSpan"])
+    sharing = trace_summary(link, native)
+    require({k: row[k] for k in ("traceSource", "sharedPrimes") if k in row} == sharing,
+            "wrong trace source or frontier")
 
     def check(job):
-        item, raw = member(state, identity, job)
+        origin = trace_origin(job, link, manifest["traceSpan"])
+        compact = (origin is not None and manifest.get("traceStorage") == "one-hop-v1"
+                   and link[1].source.P >= c.P)
+        item, raw = member(state, identity, job, compact=compact)
+        if origin:
+            prior, source = member(state, identity, origin)
+            require(item.get("derivedFrom") == source_pin(origin, prior), "wrong source checkpoint")
+            through = min(job.end, origin.end)
+            shared = link[1].apply(job.lo, through, source, source_end=origin.end)
+            if compact:
+                require(hash_bytes(shared) == item["payload"], "reconstructed trace digest differs")
+                raw = shared
+            else:
+                require(raw.startswith(shared) and len(shared) == 4*native.count(job.lo, through),
+                        "shared prime prefix mismatch")
+        else:
+            require("derivedFrom" not in item, "unexpected source checkpoint")
         sample = b""
         if job.phase == "primes":
             count = native.count(job.lo, job.end)
@@ -124,13 +171,15 @@ def audit_one(state, manifest, identity, row, model, native, window, pool):
     digest = hashlib.sha256()
     positions = {"primes": 2, "coefficients": 1, "omitted": c.P+1}
     trace_window, moment_prefix = bytearray(), bytearray()
-    count = omitted = error = left = right = bin_count = 0
-    for job, (item, sample) in zip(jobs, pool.map(check, jobs), strict=True):
+    count = omitted = error = left = right = bin_count = vectorized = retries = 0
+    for job, (item, sample) in zip(jobs, ordered(pool, check, jobs, workers), strict=True):
         require(job.lo == positions[job.phase] and job.lo < job.end, "gap or duplicate block")
         positions[job.phase] = job.end
         digest.update(canonical([job.phase, job.lo, job.end, item["payload"]]))
         if job.phase == "primes":
             count += item["count"]
+            vectorized += item["vectorized"]
+            retries += item["additionalProbes"]
             trace_window.extend(sample)
         elif job.phase == "coefficients":
             left += item["left"]
@@ -144,6 +193,8 @@ def audit_one(state, manifest, identity, row, model, native, window, pool):
             "incomplete phase coverage")
     require(count == row["includedPrimes"] == native.pi(c.P) and omitted == row["omittedPrimes"] and
             count + omitted == native.pi(c.T), "prime count discrepancy")
+    require(0 <= vectorized == row["vectorizedPrimes"] <= count-sharing.get("sharedPrimes", 0)
+            and 0 <= retries == row["additionalProbes"], "wrong direct trace statistics")
     require(len(trace_window) >= len(gp_primes) and
             trace_window[len(trace_window)-len(gp_primes):] == gp_primes, "independent GP frontier disagrees")
     require(moment_prefix[:len(reference)] == reference, "independent GP moment prefix disagrees")
@@ -162,8 +213,8 @@ def audit_one(state, manifest, identity, row, model, native, window, pool):
             row["omissionNumerator"] == str(error) and row["tailNumerator"] == str(tail) and
             row["enclosureNumerators"] == list(map(str, (lo, hi))) and row["decision"] == expected_decision,
             "reported enclosure or decision mismatch")
-    return dict(label=c.d, blocks=len(jobs), degree=degree, primes=count, momentBins=bin_count,
-                independentPrefixTerms=last-1, gpFrontier=[start,c.P], gpFrontierPrimes=len(high),
+    return dict(label=c.d, blocks=len(jobs), degree=degree, primes=count, momentBins=bin_count, **sharing,
+                independentPrefixTerms=last-1, gpFrontier=[start,c.P], gpFrontierPrimes=len(gp_primes)//4,
                 decision=expected_decision)
 
 
@@ -176,6 +227,8 @@ def audit(args):
     report = json.loads(private_read(state / "result.json"))
     require(manifest["schema"] == "rh.eight.v1" and report["run"] == identity and
             report["status"] == "completed", "expected a completed eight-curve run")
+    require(manifest.get("traceStorage", "full") in ("full", "one-hop-v1"),
+            "unknown trace storage scheme")
     require(hash_file(args.lib) == manifest["native"], "use the original numerical library")
     require(hash_file(args.curves) == manifest["models"] and hash_file(args.bad) == manifest["localFactors"],
             "different fixture data")
@@ -195,12 +248,41 @@ def audit(args):
     kernel = Native(args.lib, "scalar")
     progress = Progress(args, tick, len(needed))
     try:
+        # Independently reconstruct donor choices from physical models and
+        # verified frontiers. Never follow a filename supplied by a block.
+        links, history = {}, []
+        order = [replace(curves[d], P=m["P"], T=m["T"]) for d, m in selected.items()]
+        first = manifest["priority"]
+        for group in (order[:first], order[first:]):
+            if not group:
+                continue
+            rescue = [replace(c, P=fallback[c.d], T=fallback[c.d]) for c in group
+                      if c.d in fallback and (c.d, 8) in needed]
+            for degree, batch in ((manifest["degree"], group), (8, rescue)):
+                if batch:
+                    queues = teams(batch, manifest["schedule"], manifest["workers"], manifest["lanes"])
+                    links.update(trace_links(queues, degree, history, kernel, manifest["schedule"],
+                                             manifest.get("traceReuse", "direct")))
+                    for c in batch:
+                        choice = links.get((c.d, degree))
+                        if (manifest.get("traceStorage") != "one-hop-v1" or not choice
+                                or choice[1].source.P < c.P):
+                            history.append((c, degree))
+        rows = report["results"]
+        for row in rows:
+            require(needed.pop((row["label"],row["degree"]), None) == (row["P"], row["T"]),
+                    "duplicate, missing or unexpected row")
+        require(not needed, "missing result rows")
+        # One 64 MB GP stack per concurrent reference. Limit lookahead
+        # by the selected CPU count and actual visible memory, even when
+        # auditing a saved run on a smaller guest.
+        refs = min(len(rows), args.workers, max(1, min(limits().values()) // 64000000))
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            for row in report["results"]:
-                d = row["label"]
-                require(needed.pop((d,row["degree"]), None) == (row["P"], row["T"]),
-                        "duplicate, missing or unexpected row")
-                summary.append(audit_one(state, manifest, identity, row, curves[d], kernel, args.window, pool))
+            def independent(row):
+                return references(row, curves, kernel, args.window)
+            for row, ref in zip(rows, ordered(pool, independent, rows, refs), strict=True):
+                summary.append(audit_one(state, manifest, identity, row, ref, kernel, args.workers,
+                                         pool, links.get((row["label"], row["degree"]))))
                 progress.row()
         n = sum(r["blocks"] for r in summary)
         require(not needed and n == report["total"] == report["completed"], "incomplete result coverage")
@@ -209,7 +291,7 @@ def audit(args):
         # Old completed results remain auditable with a newer Python reader.
         # This path never authorizes mutation or continuation of that run.
         same = all(manifest["program"].get(name) == hash_file(Path(__file__).with_name(name))
-                   for name in ["native.py", "controls.py", "replay.py", "tail.py", "footprint.py"])
+                   for name in ["native.py", "controls.py", "replay.py", "tail.py", "footprint.py", "twists.py"])
     except BaseException:
         progress.write("failed")
         raise

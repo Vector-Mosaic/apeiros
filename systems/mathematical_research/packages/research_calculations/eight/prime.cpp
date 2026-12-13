@@ -1,4 +1,5 @@
 #include "native.hpp"
+#include "sieve.hpp"
 #include <gmp.h>
 #include <bit>
 #include <memory>
@@ -17,40 +18,6 @@ extern "C" int eight_has_ifma() {
 }
 
 namespace {
-const std::vector<uint32_t>& small_primes() {
-    static const auto table = [] {
-        std::vector<uint32_t> primes;
-        std::vector<uint8_t> sieve(1 << 18);
-        for (u64 i = 2; i < sieve.size(); ++i) {
-            if (sieve[i]) continue;
-            primes.push_back(i);
-            for (u64 j = i*i; j < sieve.size(); j += i) sieve[j] = 1;
-        }
-        return primes;
-    }();
-    return table;
-}
-
-// Prime label positions are regenerated from the half-open interval at
-// restore. Only the ordered signed traces need to be written to storage.
-template<typename Fn>
-void primes(u64 lo, u64 end, Fn fn) {
-    check_range(lo, end);
-    if (lo <= 2 && 2 < end) fn(2);
-    const u64 first = std::max<u64>(3, lo | 1);
-    if (first >= end) return;
-    std::vector<uint8_t> composite((end - first + 1) / 2);
-    for (u64 p : small_primes()) {
-        if (p == 2) continue;
-        if (p*p >= end) break;
-        u64 start = std::max(p*p, (first + p - 1) / p * p);
-        if ((start & 1) == 0) start += p;
-        for (u64 j = (start - first)/2; j < composite.size(); j += p) composite[j] = 1;
-    }
-    for (size_t i = 0; i < composite.size(); ++i)
-        if (!composite[i]) fn(first + 2*i);
-}
-
 struct Integer {
     mpz_t value;
     explicit Integer(const char* data) {
@@ -227,6 +194,8 @@ struct SparseTable {
     }
 };
 
+#include "packed.hpp"
+
 }  // namespace
 
 extern "C" i64 eight_index(
@@ -259,45 +228,191 @@ extern "C" i64 eight_sparse_install(SparseTable* table, const int32_t* src, u64 
     return protect([&] { return table->install(src, size, bad, bad_count, lo, end); });
 }
 
+extern "C" i64 eight_packed_create(u64 p, u64 span, PackedTable** out) {
+    return protect([&]() -> i64 {
+        *out = new PackedTable(p, span);
+        return 0;
+    });
+}
+
+extern "C" i64 eight_packed_drop(PackedTable* table) {
+    delete table;
+    return 0;
+}
+
+extern "C" i64 eight_packed_install(PackedTable* table, const int32_t* src, u64 size,
+                                     const u64* bad, u64 bad_count, u64 lo, u64 end) {
+    return protect([&] { return table->install(src, size, bad, bad_count, lo, end); });
+}
+
+extern "C" i64 eight_view_create(const PackedTable* source, u64 p, u64 span,
+                                  const u64* exceptions, u64 count, PackedView** out) {
+    return protect([&]() -> i64 {
+        *out = new PackedView(source, p, span, exceptions, count);
+        return 0;
+    });
+}
+
+extern "C" i64 eight_view_drop(PackedView* table) {
+    delete table;
+    return 0;
+}
+
+extern "C" i64 eight_view_install(PackedView* table, const int32_t* src, u64 size,
+                                   const u64* bad, u64 bad_count, u64 lo, u64 end) {
+    return protect([&] { return table->install(src, size, bad, bad_count, lo, end); });
+}
+
 namespace {
-template<class Get>
-i64 generate(Get get, u64 P, u64 lo, u64 end, i64* output) {
-        check_range(lo, end);
-        if (P >= limit || (P + 1) * u128(P + 1) < end)
-            throw std::invalid_argument("incomplete cofactor sieve");
-        size_t size = end - lo;
-        std::vector<u64> residual(size);
-        for (size_t i = 0; i < size; ++i) residual[i] = lo + i;
-        std::fill(output, output + size, 1);
-        // Fully strip the small prime powers. a_{p^r}=a_p a_{p^{r-1}}
-        // - p a_{p^{r-2}} at a good prime; omit the second term at bad p.
-        for (u64 p : small_primes()) {
-            if (p * p >= end) break;
-            const int32_t code = get(p);
-            const i64 ap = decoded(code);
-            const i64 euler = code & ramified ? 0 : i64(p);
-            for (u64 i = (p - lo % p) % p; i < size; i += p) {
-                u64 r = residual[i] / p;
-                i64 prev = 1, value = ap;
-                while (r % p == 0) {
-                    r /= p;
-                    const i64 next = ap * value - euler * prev;
-                    prev = value;
-                    value = next;
-                }
-                residual[i] = r;
-                output[i] *= value;
+
+// One entry per odd prime up to sqrt(end-1), captured from this invocation's
+// trace index. Only the position of the next multiple changes between tiles.
+struct OddFactor {
+    u64 inverse, largest_quotient;
+    uint32_t p, next;
+    int32_t ap, euler;
+
+    OddFactor(u64 prime, u64 lo, int32_t code)
+        : inverse(0 - inverse_neg(prime)), largest_quotient(~u64{0}/prime),
+          p(prime), ap(decoded(code)), euler(code & ramified ? 0 : int32_t(prime)) {
+        // M=2^64. For odd p, largest_quotient=(M-r)/p with 0<r<p.
+        // Since lo*r < 2^36*2^18 < M, the high half of lo*largest_quotient
+        // is exactly floor((lo-1)/p), including when p divides lo.
+        const u64 before = u128(lo)*largest_quotient >> 64;
+        next = (before+1)*prime - lo;
+    }
+
+    void strip(u64* residual, i64* output, u64 size) {
+        u64 i = next;
+        for (; i < size; i += p) {
+            // A multiple of p remains divisible after removing smaller
+            // primes. For each additional division q=r*p^-1 mod M is an
+            // exact quotient iff q*p fits in one word. In that case
+            // q*p == r over the integers.
+            u64 r = residual[i]*inverse;
+            i64 prev = 1, value = ap;
+            for (u64 q = r*inverse; q <= largest_quotient; q = r*inverse) {
+                r = q;
+                const i64 raised = ap*value - euler*prev;
+                prev = value;
+                value = raised;
             }
+            residual[i] = r;
+            output[i] *= value;
         }
-        for (size_t i = 0; i < size; ++i) {
-            u64 r = residual[i];
-            if (r > P) output[i] = 0;
-            else if (r > 1) output[i] *= decoded(get(r));
+        next = i-size;  // In [0,p), even on a tile containing no multiple.
+    }
+};
+static_assert(sizeof(OddFactor) == 32);
+
+struct MomentSink {
+    int degree;
+    uint8_t* records;
+    u64 capacity;
+    u64 stride = bytes(degree);
+    u64 rows = 0;
+
+    void append(const i64* values, u64 base, u64 end) {
+        if (!records) throw std::runtime_error("moment result too small");
+        const u64 count = moment_records(values, base, end, degree, records, capacity);
+        rows += count;
+        capacity -= count*stride;
+        records += count*stride;
+    }
+};
+
+template<class Get>
+i64 generate(Get get, u64 P, u64 lo, u64 end, i64* output, MomentSink* sink = nullptr) {
+    check_range(lo, end);
+    if (P >= limit || (P + 1) * u128(P + 1) < end)
+        throw std::invalid_argument("incomplete cofactor sieve");
+    const u64 size = end-lo;
+    const auto& primes = small_primes();
+    auto first = primes.begin();
+    const auto last = std::upper_bound(first, primes.end(), isqrt(end-1));
+
+    // a_{p^k}=a_p a_{p^{k-1}} - e a_{p^{k-2}}, with e=0 at a bad
+    // prime and e=p otherwise. Compute all powers of two once and fuse
+    // stripping them with initialization. For end<=4 keep 2 as a residual.
+    i64 twos[std::bit_width(limit-1)]{1};
+    if (first != last) {
+        const int32_t code = get(*first++);
+        twos[1] = decoded(code);
+        const i64 euler = code & ramified ? 0 : 2;
+        const int bits = std::bit_width(end-1);
+        for (int k = 2; k < bits; ++k)
+            twos[k] = twos[1]*twos[k-1] - euler*twos[k-2];
+    }
+
+    // Bound transient storage by the original one-word residual per term.
+    // Short calls consume factors directly. On large calls a rolling sieve
+    // trades part of that storage for cache-local coefficient updates.
+    // For fused calls allocate just one tile of coefficients and one of
+    // residuals. Their combined allocation plus the optional factor array
+    // is <= min(16*size, 16*32768 + 32*22999) bytes for end <= 2^36.
+    constexpr u64 tile = max_bin_width;
+    const size_t count = last-first;
+    const bool segmented = size > tile + count*sizeof(OddFactor)/sizeof(u64);
+    const u64 span = segmented || sink ? std::min(tile, size) : size;
+    auto residual = std::make_unique_for_overwrite<u64[]>(span);
+    std::unique_ptr<i64[]> scratch;
+    if (sink) scratch = std::make_unique_for_overwrite<i64[]>(span);
+    std::vector<OddFactor> factors;
+    if (segmented) {
+        factors.reserve(count);
+        for (auto it = first; it != last; ++it)
+            factors.emplace_back(*it, lo, get(*it));
+    }
+    for (u64 base = lo; base < end;) {
+        u64 length = std::min(span, end-base);
+        if (sink && length < end-base) {
+            // Carry factor offsets across tiles, never moment offsets. Stop
+            // before a bin that would cross the tile, preserving t=0 at
+            // every original bin start. At least one bin fits since the
+            // non-final tile has room for the maximum possible width.
+            u64 whole = 0;
+            while (whole < length) {
+                const u64 step = width(base+whole);
+                if (step > length-whole) break;
+                whole += step;
+            }
+            length = whole;
+        }
+        i64* values = sink ? scratch.get() : output + (base-lo);
+        for (u64 i = 0; i < length; ++i) {
+            const u64 n = base+i;
+            const int k = end > 4 ? std::countr_zero(n) : 0;
+            residual[i] = n >> k;
+            values[i] = twos[k];
+        }
+        if (segmented) {
+            for (auto& factor : factors) factor.strip(residual.get(), values, length);
+        } else {
+            for (auto it = first; it != last; ++it)
+                OddFactor(*it, base, get(*it)).strip(residual.get(), values, length);
+        }
+        for (u64 i = 0; i < length; ++i) {
+            const u64 r = residual[i];
+            if (r > P) values[i] = 0;
+            else if (r > 1) values[i] *= decoded(get(r));
             // Hasse + multiplicativity gives d(n) sqrt(n) <= 2n.
-            if (std::abs(output[i]) > 2 * i64(lo + i))
+            if (std::abs(values[i]) > 2 * i64(base+i))
                 throw std::runtime_error("coefficient exceeded divisor bound");
         }
-        return size;
+        if (sink) sink->append(values, base, base+length);
+        base += length;
+    }
+    return sink ? sink->rows : size;
+}
+
+template<class Table>
+i64 indexed_fused(const Table* table, u64 lo, u64 end, int degree,
+                  uint8_t* records, u64 capacity) {
+    return protect([&]() -> i64 {
+        MomentSink sink{degree, records, capacity};
+        return generate([&](u64 p) { return table->get(p); }, table->bound,
+                        lo, end, nullptr, &sink);
+    });
 }
 }  // namespace
 
@@ -314,6 +429,46 @@ extern "C" i64 eight_sparse_coefficients(
     return protect([&]() -> i64 {
         return generate([&](u64 p) { return table->get(p); }, table->bound, lo, end, output);
     });
+}
+
+extern "C" i64 eight_packed_coefficients(
+    const PackedTable *table, u64 lo, u64 end, i64 *output) {
+    return protect([&]() -> i64 {
+        return generate([&](u64 p) { return table->get(p); }, table->bound, lo, end, output);
+    });
+}
+
+extern "C" i64 eight_view_coefficients(
+    const PackedView *table, u64 lo, u64 end, i64 *output) {
+    return protect([&]() -> i64 {
+        return generate([&](u64 p) { return table->get(p); }, table->bound, lo, end, output);
+    });
+}
+
+extern "C" i64 eight_fused(
+    const int32_t* lookup, u64 length, u64 P, u64 lo, u64 end, int degree,
+    uint8_t* records, u64 capacity) {
+    return protect([&]() -> i64 {
+        if (position(P) >= length) throw std::invalid_argument("short coefficient index");
+        MomentSink sink{degree, records, capacity};
+        return generate([&](u64 p) { return lookup[position(p)]; },
+                        P, lo, end, nullptr, &sink);
+    });
+}
+
+extern "C" i64 eight_sparse_fused(
+    const SparseTable* table, u64 lo, u64 end, int degree, uint8_t* records, u64 capacity) {
+    return indexed_fused(table, lo, end, degree, records, capacity);
+}
+
+extern "C" i64 eight_packed_fused(
+    const PackedTable* table, u64 lo, u64 end, int degree, uint8_t* records, u64 capacity) {
+    return indexed_fused(table, lo, end, degree, records, capacity);
+}
+
+extern "C" i64 eight_view_fused(
+    const PackedView* table, u64 lo, u64 end, int degree, uint8_t* records, u64 capacity) {
+    return indexed_fused(table, lo, end, degree, records, capacity);
 }
 
 extern "C" i64 eight_count(u64 lo, u64 end) {

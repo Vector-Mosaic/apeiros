@@ -4,6 +4,7 @@ from __future__ import annotations
 from array import array
 import argparse
 from dataclasses import replace
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,11 +14,12 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from controls import fixtures, reference_moments
 from footprint import check_memory, forecast, index_shape
-from native import LIMIT, Native, SCALE, Table, curves_from, gp_check
-from replay import Job, cut, parser as replay_parser, preview, selected_inputs
+from native import GPInterrupted, LIMIT, Native, SCALE, Table, curves_from, gp_check
+from replay import Job, Run, canonical, cut, parser as replay_parser, preview, selected_inputs
 from tail import wheel_bound
 
 
@@ -136,12 +138,14 @@ class Cases(unittest.TestCase):
             finally:
                 table.close()
 
-    def test_memory_estimate_and_large_fallback_rejection(self):
+    @patch("footprint.record_bytes", return_value=1024)
+    def test_memory_estimate_and_large_fallback_rejection(self, _record_size):
         p = 41226470353
         shape = index_shape(p, 1 << 18)
         self.assertEqual(shape["denseBytes"], 4*(1+p//2))
         self.assertLess(shape["sparseBytesUpper"], 13_000_000_000)
-        flags = ["--curves", str(self.inputs), "--bad", str(self.bad),
+        self.assertLess(shape["packedBytesUpper"], 7_100_000_000)
+        flags = ["--curves", str(self.inputs), "--bad", str(self.bad), "--trace-reuse", "direct",
                  "--degree", "8", "--prefix", str(p)]
         self.assertEqual(preview(flags)["rows"][0]["denseBytes"], shape["denseBytes"])
         def estimate(*extra):
@@ -149,13 +153,68 @@ class Cases(unittest.TestCase):
             curves, rescue = selected_inputs(args)
             return forecast(curves, rescue, args, Job, {"guest": 22 << 30})
         with self.assertRaisesRegex(ValueError, "currently available"):
-            check_memory(estimate("--schedule", "dynamic"))
+            check_memory(estimate("--schedule", "dynamic", "--layout", "sparse"))
+        dynamic = estimate("--schedule", "dynamic")
+        self.assertEqual(dynamic["layout"], "packed")
+        check_memory(dynamic)
+        for delta, fits in [(-1, False), (0, True)]:
+            args = replay_parser().parse_args(["estimate", *flags, "--schedule", "dynamic"])
+            curves, rescue = selected_inputs(args)
+            plan = forecast(curves, rescue, args, Job,
+                            {"guest": dynamic["estimatedPeakBytes"] + delta})
+            self.assertEqual(plan["fits"], fits)
         serial = estimate("--schedule", "serial")
         check_memory(serial)
         self.assertEqual(serial["layout"], "sparse")
         with self.assertRaisesRegex(ValueError, "currently available"):
             check_memory(estimate("--schedule", "serial", "--layout", "dense"))
         self.assertFalse(estimate("--schedule", "serial", "--trace-span", "1")["fits"])
+        split = estimate("--layout", "sparse")
+        check_memory(split)
+        self.assertEqual([b["labels"] for b in split["batches"]], [[1], [101]])
+        self.assertTrue(all(b["lanes"] == len(os.sched_getaffinity(0)) for b in split["batches"]))
+        # The two physical curves are twists. Automatic sharing fits
+        # their full packed tables and sign view together.
+        shared = estimate("--layout", "packed", "--trace-reuse", "auto")
+        self.assertLess(shared["estimatedPeakBytes"], dynamic["estimatedPeakBytes"])
+        self.assertEqual(shared["batches"][0]["packedSources"], {101: 1})
+        self.assertFalse(estimate("--layout", "dense")["fits"])
+
+    def test_rebatch_with_same_blocks_on_resume(self):
+        # Present the smaller row first. Its covering table belongs to a
+        # larger curve. The output order must still match the declaration.
+        self.inputs.write_text("1 0 0 1 -1 0 37 19117 20159\n"
+                               "101 0 0 1 -10201 257575 377437 53253 59074\n")
+        args = replay_parser().parse_args(self.command(self.base/"change", "--workers", "2",
+                                            "--layout", "packed", "--trace-span", "4096")[2:])
+        args.state.mkdir(mode=0o700)
+        (args.state / ".lock").touch()
+        curves, rescue = selected_inputs(args)
+        frames = []
+        for memory in (90 << 20, 256 << 20):
+            plan = forecast(curves, rescue, args, Job, {"guest": memory})
+            check_memory(plan)
+            args.estimated_peak, args.batches = plan["estimatedPeakBytes"], plan["batches"]
+            result = Run(args, self.native, curves, rescue, time.monotonic()).run(curves)
+            frames.append(result)
+        first, second = frames
+        self.assertEqual([b["labels"] for b in first["automaticBatches"]], [[101], [1]])
+        self.assertFalse(first["packedViews"])
+        self.assertEqual([b["labels"] for b in second["automaticBatches"]], [[1, 101]])
+        self.assertEqual(second["packedViews"], [dict(label=1, degree=3, source=101)])
+        self.assertEqual(first["results"], second["results"])
+        self.assertEqual([r["label"] for r in first["results"]], [1, 101])
+        self.assertEqual(second["recoveredBlocks"], first["total"])
+
+    def test_defaults_and_explicit_sizes(self):
+        opts = ["--curves", str(self.inputs), "--bad", str(self.bad)]
+        sizes = preview([*opts, "--prefix", "41226470353"])
+        self.assertEqual(sizes["traceSpan"], 1 << 22)
+        self.assertEqual(sizes["termSpan"], 1 << 23)
+        self.assertEqual(sizes["layout"], "packed")
+        explicit = preview([*opts, "--trace-span", "131071", "--term-span", "12345"])
+        self.assertEqual((explicit["traceSpan"], explicit["termSpan"]), (131071, 12345))
+        self.assertEqual(explicit["layout"], "dense")
 
     def test_exact_wide_carries_and_missing_records(self):
         # Large positive and negative values force every 64-bit carry
@@ -315,10 +374,158 @@ class Cases(unittest.TestCase):
         self.assertIn("corrupt checkpoint", self.invoke(state, *params, ok=False))
         self.assertEqual(json.loads((state / "progress.json").read_bytes())["status"], "failed")
 
+    def test_sharing_and_partial_source_frontier(self):
+        self.inputs.write_text("1 0 0 1 -1 0 37 27073 30171\n"
+                               "101 0 0 1 -10201 257575 377437 53253 59074\n")
+        common = ("--trace-span", "16387", "--layout", "sparse")
+        direct = self.invoke(self.base / "direct", *common, "--trace-reuse", "direct")
+        self.assertNotIn("transform", direct["aggregateLaneSeconds"])
+        def normalized(rows):
+            fields = ("decision", "enclosureNumerators", "signedNumerators", "referenceSha256",
+                      "blocksSha256", "tailNumerator", "omissionNumerator", "includedPrimes")
+            return [[row[k] for k in fields] for row in rows]
+        for priority, (target, source) in enumerate(((0, 101), (1, 1))):
+            state = self.base / f"reuse-{priority}"
+            args = (*common, "--priority", str(priority))
+            result = self.invoke(state, *args)
+            self.assertEqual(normalized(result["results"]), normalized(direct["results"]))
+            row = result["results"][target]
+            self.assertEqual(row["traceSource"], dict(label=source, degree=3, through=27073))
+            self.assertEqual(row["sharedPrimes"], self.native.pi(27073))
+            self.assertIn("transform", result["aggregateLaneSeconds"])
+            self.assertEqual(self.invoke(state, *args)["recoveredBlocks"], result["total"])
+            self.assertIn("different run", self.invoke(state, *args, "--trace-reuse", "direct", ok=False))
+            audit = [sys.executable, str(HERE / "audit.py"), "--lib", str(LIBRARY),
+                     "--state", str(state), "--curves", str(self.inputs), "--bad", str(self.bad)]
+            check = subprocess.run(audit, text=True, capture_output=True)
+            self.assertEqual(check.returncode, 0, check.stderr)
+            self.assertEqual(json.loads(check.stdout)["checks"][target]["traceSource"], row["traceSource"])
+            # Keep both frame and payload hashes consistent while breaking
+            # the dependency. Both recovery and audit must reject it.
+            path = state / "blocks" / f"{row['label']}.3.primes.2.16389.block"
+            header, data = path.read_bytes()[32:].split(b"\n", 1)
+            frame = json.loads(header)
+            frame["result"]["derivedFrom"] = "0"*64
+            body = canonical(frame) + b"\n" + data
+            path.write_bytes(hashlib.sha256(body).digest() + body)
+            self.assertIn("wrong source", self.invoke(state, *args, ok=False))
+            check = subprocess.run(audit, text=True, capture_output=True)
+            self.assertNotEqual(check.returncode, 0)
+            self.assertIn("wrong source", check.stderr)
+
+    def test_compact_target_storage_and_recovery(self):
+        state = self.base / "views"
+        args = ("--layout", "packed", "--prefix", "24577", "--trace-span", "8192")
+        outcome = self.invoke(state, *args)
+        self.assertEqual(outcome["packedViews"], [{"label": 101, "degree": 3, "source": 1}])
+        direct = self.invoke(self.base / "plain", *args, "--trace-reuse", "direct")
+        self.assertFalse(direct["packedViews"])
+        for row, reference in zip(outcome["results"], direct["results"], strict=True):
+            for key in ("blocksSha256", "enclosureNumerators", "decision"):
+                self.assertEqual(row[key], reference[key])
+        paths = list((state / "blocks").glob("101.3.primes.*"))
+        self.assertEqual(len(paths), 3)
+        for p in paths:
+            header, data = p.read_bytes()[32:].split(b"\n", 1)
+            self.assertEqual(data, b"")
+            self.assertGreater(json.loads(header)["result"]["count"], 0)
+        self.assertEqual(self.invoke(state, *args)["recoveredBlocks"], outcome["total"])
+        audit = [sys.executable, str(HERE / "audit.py"), "--lib", str(LIBRARY),
+                 "--state", str(state), "--curves", str(self.inputs), "--bad", str(self.bad)]
+        result = subprocess.run(audit, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Reframe a fabricated logical digest with a valid outer checksum.
+        frame = json.loads(header)
+        frame["result"]["payload"] = hashlib.sha256(b"").hexdigest()
+        body = canonical(frame) + b"\n"
+        p.write_bytes(hashlib.sha256(body).digest() + body)
+        self.assertIn("reconstructed trace digest", self.invoke(state, *args, ok=False))
+        result = subprocess.run(audit, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("reconstructed trace digest", result.stderr)
+
+    def test_fallback_skips_unmaterialized_source(self):
+        # The small primary of 101 is completely covered by 1. Its
+        # extended fallback has to read the materialized source instead.
+        state = self.base / "alternate"
+        args = ("--fallback", str(self.fallback), "--layout", "packed", "--trace-span", "16")
+        result = self.invoke(state, *args)
+        self.assertEqual(result["results"][-1]["traceSource"], dict(label=1, degree=3, through=37))
+        self.assertEqual(self.invoke(state, *args)["results"], result["results"])
+        self.assertEqual(result["packedViews"], [dict(label=101, degree=3, source=1)])
+        check = subprocess.run([sys.executable, str(HERE / "audit.py"), "--state", str(state),
+                                "--lib", str(LIBRARY), "--curves", str(self.inputs),
+                                "--bad", str(self.bad), "--fallback", str(self.fallback)],
+                               capture_output=True, text=True)
+        self.assertEqual(check.returncode, 0, check.stderr)
+
+    def test_reuse_same_curve_across_inconclusive_fallback(self):
+        self.inputs.write_text("101 0 0 1 -10201 257575 377437 3 3\n")
+        self.bad.write_text("101 37 -1\n101 101 0\n")
+        self.fallback.write_text("101 4096\n")
+        args = ("--fallback", str(self.fallback))
+        run = self.invoke(self.base / "same", *args)
+        direct = self.invoke(self.base / "other", *args, "--trace-reuse", "direct")
+        self.assertEqual(len(run["results"]), 2)
+        self.assertEqual(run["results"][1]["traceSource"], dict(label=101, degree=3, through=3))
+        self.assertEqual(run["results"][1]["sharedPrimes"], 2)
+        for left, right in zip(run["results"], direct["results"], strict=True):
+            for k in ("blocksSha256", "enclosureNumerators", "decision"):
+                self.assertEqual(left[k], right[k])
+        check = subprocess.run([sys.executable, str(HERE / "audit.py"), "--state", str(self.base / "same"),
+                                "--lib", str(LIBRARY), "--curves", str(self.inputs),
+                                "--bad", str(self.bad), *args], capture_output=True, text=True)
+        self.assertEqual(check.returncode, 0, check.stderr)
+
+    def test_gp_interruption_is_never_a_verified_response(self):
+        message = ("  ***   at top-level: print(ellan(e,98304))\n"
+                   "  ***                       ^---------------\n"
+                   "  *** ellan: user interrupt after 4 ms cpu time, 4 ms real time\n")
+        with patch("native.subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess(["gp"], 0, "", message)
+            with self.assertRaises(GPInterrupted):
+                gp_check(self.curves[0], 37)
+            run.return_value.stderr += "  *** other error\n"
+            with self.assertRaisesRegex(ValueError, "unexpected GP diagnostics"):
+                gp_check(self.curves[0], 37)
+
+    def test_gp_interrupt_saves_only_with_a_replay_stop(self):
+        # Trigger at the otherwise narrow boundary between the prime and
+        # coefficient phases. A real GP verifies the resumed computation.
+        script = """
+import os, signal, subprocess, sys
+sys.path.insert(0, sys.argv.pop(1))
+import replay
+stop = sys.argv.pop(1)
+sys.argv.pop(0)
+def interrupted(*args, **kwargs):
+    if stop == "group":
+        os.kill(os.getpid(), signal.SIGINT)
+    return subprocess.CompletedProcess(["gp"], 0, "", "  *** ellan: user interrupt after 4 ms cpu time")
+subprocess.run = interrupted
+sys.exit(replay.main())
+"""
+        for kind in ("alone", "group"):
+            state = self.base / kind
+            args = self.command(state)
+            run = subprocess.run([args[0], "-B", "-c", script, str(HERE), kind, *args[1:]],
+                                 text=True, capture_output=True)
+            self.assertFalse((state / "result.json").exists())
+            if kind == "alone":
+                self.assertNotIn(run.returncode, (0, 75))
+                self.assertIn("GP check interrupted", run.stderr)
+                continue
+            self.assertEqual(run.returncode, 75, run.stderr)
+            saved = json.loads(run.stdout)
+            self.assertGreater(saved["completed"], 0)
+            recovered = self.invoke(state)
+            self.assertEqual(recovered["recoveredBlocks"], saved["completed"])
+            self.assertEqual(recovered["results"], self.invoke(self.base / "clean")["results"])
+
     def test_stop_resume_same_result_as_uninterrupted(self):
         state = self.base / "resume"
         params = ("--prefix", "262144", "--trace-span", "4096", "--term-span", "4096",
-                  "--backend", "scalar", "--layout", "sparse")
+                  "--backend", "scalar", "--layout", "packed")
         with subprocess.Popen(self.command(state, *params), stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True) as job:
             while job.poll() is None:

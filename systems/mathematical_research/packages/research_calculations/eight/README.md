@@ -41,7 +41,7 @@ A corresponding `eight-parameters.json` for the read-only estimate is
 
 ```json
 {"operation":"eight","curves":"models.txt","bad":"bad.txt","priority":2,
- "layout":"sparse","schedule":"dynamic","tail":"wheel30"}
+ "layout":"auto","schedule":"auto","tail":"wheel30","traceReuse":"auto"}
 ```
 
 Add the verified `calculationPackage` to the parameters for the managed
@@ -80,21 +80,48 @@ A weaker enclosure that excludes zero still settles the sign. If it is
 inconclusive, the original or stronger frontier is a separate calculation.
 Preserve the bound and the inputs behind each decision.
 
-The default `schedule="dynamic"` lets available lanes take trace or
-coefficient blocks across ready curves in the current phase. `"serial"`
-handles one curve at a time. `"groups"` assigns curves in descending P
-order to fixed teams. `lanes` is the requested team size for the last two
-schedules, default 16, bounded by the selected `workers` count. Workers
-default to the guest affinity set. The first `priority` input rows run
-before the rest, including their triggered fallbacks. The default is two.
+The first `priority` input rows run before the rest, including their
+triggered fallbacks. The default is two. Within that order, `schedule`
+controls which curves can run together.
 
-`backend="auto"` selects the eight-prime AVX-512 IFMA path where supported.
-`"scalar"` uses the portable path. `"ifma"` requires processor support.
-Both use the same Hasse search. `traceSpan` defaults to 262,144 prime
-positions per checkpoint and `termSpan` to 1,048,576 coefficient positions
-before bin alignment. They must be positive and at most \(2^{24}\)
-and \(2^{24}-32768\) respectively. Keep the schedule and choices with
-the inputs for recovery. Compare like numerical scopes.
+| Schedule | Work assignment |
+|---|---|
+| `auto` (default) | Share the selected workers among ready blocks. If a whole group exceeds observed RAM, split it into fitting batches. Process the largest prime frontiers first within each group, keeping related rows together where possible. This preserves the requested mathematical scope. |
+| `dynamic` | Use the same worker pool and require the whole group to fit. |
+| `serial` | Process one curve at a time. |
+| `groups` | Balance rows by descending P among fixed teams. |
+
+`workers` defaults to the current affinity set. `lanes` selects the team
+size in `serial` and `groups`, default 16, bounded by `workers`. A result
+lists the actual `automaticBatches` in automatic mode. Output rows retain
+declaration order. After a stop, different available RAM can change the
+batches. It cannot change the covering trace source, row cutoffs or saved
+block identities.
+
+`traceReuse="auto"` derives overlapping prime traces only when the
+[physical equations prove a quadratic twist](twists.md). No other curve
+is needed. A lone or unrelated curve takes the direct path. The weaker
+of two frontiers limits reuse. A longer target continues with a direct
+search. Check `traceSource` and `sharedPrimes` on each affected result.
+That count includes the exceptional primes evaluated separately within
+the shared prefix. Set `traceReuse="direct"` for a matching direct control.
+
+`backend="auto"` selects the eight-prime AVX-512 IFMA trace search where
+supported. `"scalar"` selects its portable implementation. `"ifma"`
+requires processor support. The moment reducers independently use the
+available arithmetic instructions.
+
+`traceSpan` is the maximum number of prime positions per checkpoint.
+By default choose the largest power of two at most the largest selected
+prime cutoff divided by twice the number of lanes on the job or team.
+Include declared fallback cutoffs. Clamp this choice between 16,384 and
+4,194,304 positions. `termSpan` defaults to 8,388,608 coefficient
+positions before bin alignment, with at most 2,048 bins per checkpoint.
+Explicit sizes must be positive and at most \(2^{24}\) and
+\(2^{24}-32768\) respectively. Use identical sizes for byte comparisons.
+Regrouping complete bins can alter the last digits of an outward-rounded
+enclosure. Compare the underlying moment stream and check both bounds in
+that case.
 
 ## Memory, storage and scale
 
@@ -105,21 +132,28 @@ Set `entry` to the absolute CPU entrypoint returned by the Host.
 /usr/bin/python3 -I -B "$entry" estimate < eight-parameters.json
 ```
 
-The estimate reads the models and memory availability without generating
-trace blocks. It includes every declared fallback. Compare `estimatedPeakBytes`
-with `availableBytes`, then inspect `fits`, `byLayoutBytes`,
-`serialByLayoutBytes`, `rows` and `batches` to see the alternatives.
-A large fallback can dominate the estimate.
+The estimate reads the models, cutoffs and visible memory limits without
+generating prime lists or allocating the tables. Compare `estimatedPeakBytes`
+with `availableBytes` and inspect `fits`. Use `rows` for the per-curve
+cost, `byLayoutBytes` for the original groups, `serialByLayoutBytes` for
+single-curve alternatives and `batches` for the selected execution.
+The estimate includes all declared fallbacks, even when an actual sign
+test may skip them. `packedSources` shows which indices could share space
+if all the listed rows need that batch.
 
-`layout="auto"` prefers the dense index if it fits, then the smaller
-footprint. `"sparse"` and `"dense"` request a particular layout. On resume
-auto retains the recorded layout. A run reporting
-`memory_estimate_exceeds_available` declined the projected working set
-before constructing the job lists and tables. The estimate includes
-major in-flight buffers, an allowance based on the interpreter's actual
-checkpoint object sizes and active index sets. It uses Linux available
-memory, visible cgroup v2 limits and a finite process address space limit
-when present. Allocator overhead and competing workloads can change
+`layout="auto"` prefers dense lookup for small tables that fit inside
+the working-buffer estimate. For larger tables it favors sparse storage,
+or [packed storage](packed.md) for related curves that can share a table.
+It tries fitting layouts before splitting. The explicit choices `dense`,
+`sparse` and `packed` select a particular index. Auto keeps the recorded
+layout on resume. If even one required batch is too large, the runner
+reports `memory_estimate_exceeds_available` before materializing all the
+jobs or allocating the tables.
+
+The estimate includes the large per-worker buffers, a checkpoint metadata
+allowance based on object sizes, and active indices. It uses Linux available
+memory, visible cgroup v2 limits and any finite process address space limit.
+Memory remains unreserved. Allocator overhead and competing work can change
 whether a job fits. Check actual pressure and recovery on a representative
 pilot before increasing scale.
 
@@ -140,17 +174,24 @@ For a memory estimate without constructing any prime list, bound
 This follows from [Rosser and Schoenfeld, equation 3.6](https://projecteuclid.org/journals/illinois-journal-of-mathematics/volume-6/issue-1/Approximate-formulas-for-some-functions-of-prime-numbers/10.1215/ijm/1255631807.pdf#page=6)
 and \(\log 2>0.69\). For a single P of 41,226,470,353 and a trace
 span of 262,144 positions the dense array needs 82,452,940,708 bytes.
-The sparse arrays and directory need at most 12,473,811,464 bytes before
-allocator overhead. These numbers describe index storage. The full
-replay also needs the other estimated working memory, CPU time and
-checkpoint storage. The high-window controls do not run this full job.
+The sparse arrays and directory need at most 12,473,811,464 bytes,
+and the packed version at most 7,085,282,344 bytes, before allocator
+overhead. These figures cover the index only. Packed lookup ranks primes
+among residues of a wheel modulo 2310. Three trace codes and their bad
+reduction flags fit in a single 64-bit word. Where a covering packed
+table for the same twist family is resident, the additional curve can
+keep just one sign bit per ordinary prime and its own exceptional codes.
+See [the exact formula](packed.md). The result lists these `packedViews`
+separately from which saved traces were reused.
 
-A degree-three bin consumes 72 bytes on disk, a degree-eight bin
-224 bytes and each covered prime four bytes, plus framing and filesystem
-allocation. Check space on both guest and physical volume. Removing the
-pilot selector requests all original bounds. A full run can consume billions
-of coefficient positions. The numerical code does not authorize a substantial
-operation, resource-policy change or production data transfer.
+A degree-three bin uses 72 bytes on disk, a degree-eight bin 224 bytes
+and each materialized prime four bytes, plus framing and filesystem
+allocation. A fully covered twist target stores the identity of the source
+block and the digest of its complete transformed stream in place of a
+duplicate prime payload. Partial overlaps retain full target blocks.
+Check free space on both guest and physical volume. Removing a pilot
+selector requests the original declared bounds. Confirm those bounds and
+the cost through verification before committing substantial resources.
 
 ## Recovery and observations
 
@@ -169,7 +210,8 @@ finish, plus pending short checks. A verified saved receipt includes
 `checkpoint.tar` with the run binding and committed blocks. Resume through
 the Host with the original parameters, code, package and inputs. Recovery
 checks identities, hashes and ranges, rebuilds the temporary index and
-computes missing blocks. An unpublished block may repeat. If stopped
+computes missing blocks. It repeats the independent prefix check even
+if GP returned a partial response at the stop. An unpublished block may repeat. If stopped
 during the audit, the saved calculation supports repeating the audit.
 Investigate mismatches, duplicate contributions or corruption before
 attempting to continue. Preserve suspect material.
@@ -221,6 +263,15 @@ is prime or one. A prime exceeding P excludes exactly that coefficient
 from the finite sum. A separate counting recurrence verifies the prime
 counts at both boundaries. PARI independently checks the prefix.
 
+The coefficient sieve strips powers of two at initialization. It advances
+odd prime multiples across tiles and divides exactly using the inverse
+modulo 2⁶⁴ together with a quotient bound. A multiple of p remains a
+multiple after removal of smaller primes. For each further division the
+modular quotient is exact precisely when multiplying it by p fits in a
+word. Feed at most 32,768 terms into the moment calculation at a time,
+ending each internal tile on a bin boundary. The full checkpoint never
+needs a second array of all its coefficients.
+
 For a bin starting at b use width \(\max(1,\min(32768,\lfloor b/32768\rfloor))\).
 The final bin ends at T. For \(0\le j\le 3\) or \(0\le j\le 8\), store
 \(\sum a_n(n-b)^j\) over the included terms and their absolute mass.
@@ -228,6 +279,16 @@ Hasse and multiplicativity give \(|a_n|\le d(n)\sqrt n\le 2n\), where
 \(d(n)\) counts divisors. Even degree eight needs fewer than 173 magnitude
 bits in the supported range. Degree three uses signed 128-bit arithmetic.
 Degree eight uses three little-endian limbs with explicit carries.
+
+The [moment calculation](moments.cpp) forms local sums with offsets
+starting at zero. It translates each sum to the original bin by the
+binomial theorem. Within 128 terms the largest cubic absolute sum is
+below 2³⁷ × (127 × 128 / 2)² < 2⁶³. Within 512 terms the largest
+degree-eight absolute sum is below 2¹¹⁸. On supported CPUs the narrower
+steps use AVX-512DQ for cubics and AVX-512 IFMA for degree eight. The
+latter adds 2³⁷ to each signed coefficient to use unsigned 52-bit
+products, then removes the exact power sums of that bias. Portable
+reducers and vector tails preserve the same output format.
 
 In the odd functional equation put \(c=2\pi/\sqrt N\) and
 \(f(x)=2E_1(cx)/x\). Contract each bin with the degree-three or degree-eight

@@ -159,7 +159,7 @@ def eight_options(parameters):
     common = {"operation", "calculationPackage"}
     options = {"layout": str, "priority": int, "workers": int, "lanes": int, "schedule": str, "degree": int,
                "backend": str, "tail": str, "prefix": int, "pilotDivisor": int, "fraction": str,
-               "traceSpan": int, "termSpan": int}
+               "traceSpan": int, "termSpan": int, "traceReuse": str}
     declared = ["curves", "bad"] + (["fallback"] if "fallback" in parameters else [])
     require(set(declared) <= set(parameters) <= common | set(options) | set(declared),
             "wrong parameters for eight")

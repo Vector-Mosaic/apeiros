@@ -66,6 +66,13 @@ For storage pass the Host's actual `storage` object and estimate
 space can rule out a run. A missing or stale physical observation leaves that
 part unknown. For `eight`, [estimate memory separately](eight/README.md#memory-storage-and-scale)
 with the same private files and parameters. Estimates reserve no resources.
+
+For large sign calculations, start with the automatic layout and schedule.
+The estimate includes any declared fallback. Inspect the planned batches
+before narrowing a useful computation for memory reasons. The calculator
+can share prime work between verified quadratic twists and split unrelated
+curves into memory-fitting batches. Keep the same physical input models
+and original package pin through any recovery.
 Account for concurrent work.
 
 `total`, `done` and `peakAdditionalBytes` accept canonical unsigned decimal

@@ -9,6 +9,7 @@ import hashlib
 import json
 import mmap
 from pathlib import Path
+import re
 import subprocess
 import sys
 from typing import Iterator
@@ -101,6 +102,10 @@ def curves_from(rows: Path, bad: Path) -> list[Curve]:
     return result
 
 
+class GPInterrupted(InterruptedError):
+    """GP caught a group interrupt and discarded a command."""
+
+
 def gp_check(curve: Curve, prefix: int, windows: list[tuple[int, int]] | None = None):
     """A separate algorithm checks the complete model and selected coefficient streams."""
     # Only typed integers from parsed rows reach gp. No input scripts are evaluated.
@@ -116,6 +121,11 @@ def gp_check(curve: Curve, prefix: int, windows: list[tuple[int, int]] | None = 
     commands += ["quit"]
     result = subprocess.run(["gp", "-fq", "-s", "64000000"], input="\n".join(commands) + "\n",
                             text=True, capture_output=True, check=True)
+    # GP can catch SIGINT, continue with 'quit' and return zero. Never
+    # accept that output. A replay can save only on its own stop request.
+    if re.fullmatch(r"(?:\s*\*\*\*\s+at top-level:[^\n]*\n\s*\*\*\*\s+\^[-]*\n)?"
+                    r"\s*\*\*\*\s+(?:\w+: )?user interrupt after [^\n]+\s*", result.stderr):
+        raise GPInterrupted("GP check interrupted")
     require(not result.stderr.strip(), "unexpected GP diagnostics")
     rows = [json.loads(s) for s in result.stdout.splitlines()]
     require(len(rows) == 2+len(windows or []) and rows[0][:2] == [curve.conductor, -1],
@@ -135,6 +145,67 @@ def bins(lo: int, end: int):
         following = min(lo + width(lo), end)
         yield lo, following
         lo = following
+
+
+def bin_runs(lo: int, end: int) -> Iterator[tuple[int, int, int, int]]:
+    """Maximal runs (start, stop, actual width, count) of consecutive bins."""
+    while lo < end:
+        w = width(lo)
+        count = (end-lo)//w
+        if not count:
+            yield lo, end, end-lo, 1
+            return
+        if w < 32768:
+            # Width changes at the first *start* at or beyond this
+            # threshold. The preceding bin can straddle it.
+            distance = (w+1)*32768 - lo
+            count = min(count, (distance+w-1)//w)
+        stop = lo + count*w
+        if end-stop == w:
+            # The next width increases, but the last bin clips back to w.
+            count += 1
+            stop = end
+        yield lo, stop, w, count
+        lo = stop
+
+
+def bin_count(lo: int, end: int) -> int:
+    """Count the records without enumerating individual bin boundaries."""
+    if lo >= end:
+        return 0
+    if end <= 65536:
+        return end-lo
+    if lo >= 1 << 30:
+        return (end-lo+32767)//32768
+    return sum(n for _, _, _, n in bin_runs(lo, end))
+
+
+def block_bins(lo: int, end: int, term_span: int) -> Iterator[tuple[int, int, int]]:
+    """Close each block on the first bin reaching the span or 2048 records."""
+    start, count = lo, 0
+    term_span = max(1, term_span)
+    for pos, _, w, remaining in bin_runs(lo, end):
+        while remaining:
+            # A block may continue across several successive width changes.
+            take = min(remaining, 2048-count, (start+term_span-pos+w-1)//w)
+            pos += take*w
+            count += take
+            remaining -= take
+            if pos-start >= term_span or count == 2048 or pos == end:
+                yield start, pos, count
+                start, count = pos, 0
+
+
+def last_complete(lo: int, end: int, cutoff_exclusive: int) -> int:
+    """Exclusive end of the last original bin wholly inside the prefix."""
+    if end <= lo or cutoff_exclusive <= lo:
+        return lo
+    if cutoff_exclusive >= end:
+        return end
+    for start, stop, w, _ in bin_runs(lo, end):
+        if cutoff_exclusive <= stop:
+            return start + (cutoff_exclusive-start)//w*w
+    raise AssertionError("incomplete bin coverage")
 
 
 def ptr(data) -> int:
@@ -174,12 +245,19 @@ class Native:
             "missing": [s,u,u,u,u,p,u,p],
         }
         # Old completed checkpoints can still be audited with their own
-        # numerical library. They never need the later sparse interface.
-        self.sparse = hasattr(ffi, "eight_sparse_create")
-        if self.sparse:
-            routines.update(sparse_create=[u,u,p], sparse_drop=[p],
-                            sparse_install=[p,p,u,p,u,u,u],
-                            sparse_coefficients=[p,u,u,p])
+        # numerical library. Bind only the layouts it supports.
+        if hasattr(ffi, "eight_fused"):
+            routines["fused"] = [p,u,u,u,u,i,p,u]
+        for layout in ("sparse", "packed", "view"):
+            found = hasattr(ffi, "eight_" + layout + "_create")
+            setattr(self, layout, found)
+            if found:
+                routines[layout + "_create"] = [p,u,u,p,u,p] if layout == "view" else [u,u,p]
+                routines[layout + "_drop"] = [p]
+                routines[layout + "_install"] = [p,p,u,p,u,u,u]
+                routines[layout + "_coefficients"] = [p,u,u,p]
+                if hasattr(ffi, "eight_" + layout + "_fused"):
+                    routines[layout + "_fused"] = [p,u,u,i,p,u]
         for call, types in routines.items():
             fn = getattr(ffi, "eight_" + call)
             fn.argtypes = types
@@ -194,7 +272,7 @@ class Native:
 
     def moment_bytes(self, coeffs, lo, end, degree):
         require(len(coeffs) == (end - lo) * 8, "wrong coefficient count")
-        size = sum(1 for _ in bins(lo, end)) * STRIDE[degree]
+        size = bin_count(lo, end) * STRIDE[degree]
         out = ct.create_string_buffer(size)
         rows = self.moments(coeffs, lo, end, degree, out, size)
         require(rows * STRIDE[degree] == size, "incomplete moment output")
@@ -209,7 +287,7 @@ class Native:
         return lo, hi
 
     def weighted(self, c: Curve, lo: int, end: int, degree: int, data: bytes) -> tuple[int, int]:
-        expected = sum(1 for _ in bins(lo, end)) * STRIDE[degree]
+        expected = bin_count(lo, end) * STRIDE[degree]
         require(len(data) == expected, "wrong moment count")
         return self.interval(self.contract, str(c.conductor).encode(), lo, end, degree, data, len(data))
 
@@ -232,9 +310,13 @@ def index_cells(p: int) -> int:
 
 class Table:
     """Private anonymous lookup, reconstructed from checksummed trace blocks."""
-    def __init__(self, native: Native, curve: Curve, layout="dense", trace_span=1 << 18):
+    def __init__(self, native: Native, curve: Curve, layout="dense", trace_span=1 << 18, *, source=None):
         self.native = native
         self.curve = curve
+        self.layout = layout
+        self.source = source
+        self.views = 0
+        self.span = trace_span
         self.length = index_cells(curve.P)
         self.map = None
         self.handle = ct.c_void_p()
@@ -244,12 +326,29 @@ class Table:
         special = {2: direct(curve.model, 2), 3: direct(curve.model, 3), **dict(curve.bad)}
         self.special = array("Q", sorted(special))
         self.values = array("i", (special[p] for p in self.special))
+        if source is not None:
+            require(layout == source.layout == "packed" and native.view and
+                    source.native is native and source.handle and source.source is None and
+                    source.curve.P >= curve.P and source.span == trace_span,
+                    "incompatible packed source")
+            exceptions = array("Q", sorted(set(source.special) | set(self.special)))
+            self._install = native.view_install
+            self._coefficients = native.view_coefficients
+            self._drop = native.view_drop
+            native.view_create(source.handle, curve.P, trace_span, ptr(exceptions),
+                               len(exceptions), ct.byref(self.handle))
+            source.views += 1
+            return
         if layout == "dense":
             self.map = mmap.mmap(-1, self.length * 4, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
             self.addr = ptr(self.map)
         else:
-            require(layout == "sparse" and self.native.sparse, "unsupported trace layout")
-            self.native.sparse_create(curve.P, trace_span, ct.byref(self.handle))
+            require(layout in ("sparse", "packed") and getattr(native, layout),
+                    "unsupported trace layout")
+            self._install = getattr(native, layout + "_install")
+            self._coefficients = getattr(native, layout + "_coefficients")
+            self._drop = getattr(native, layout + "_drop")
+            getattr(native, layout + "_create")(curve.P, trace_span, ct.byref(self.handle))
 
     def traces(self, lo, end):
         cap = (end-lo+1)//2 + 1
@@ -263,7 +362,7 @@ class Table:
         require(2 <= lo < end <= self.curve.P+1 and len(data)%4 == 0, "wrong trace range")
         inputs = data, len(data)//4, ptr(self.bad), len(self.bad), lo, end
         if self.handle:
-            return self.native.sparse_install(self.handle, *inputs)
+            return self._install(self.handle, *inputs)
         require(self.map is not None, "closed trace index")
         return self.native.index(*inputs, self.addr, self.length)
 
@@ -271,16 +370,35 @@ class Table:
         require(1 <= lo < end <= LIMIT and end-lo <= 1<<24, "invalid coefficient range")
         out = ct.create_string_buffer((end-lo)*8)
         if self.handle:
-            self.native.sparse_coefficients(self.handle, lo, end, out)
+            self._coefficients(self.handle, lo, end, out)
         else:
             require(self.map is not None, "closed trace index")
             self.native.coefficients(self.addr, self.length, self.curve.P, lo, end, out)
         return out.raw
 
+    def fused(self, lo: int, end: int, degree: int) -> bytes:
+        """Exact signed moments, without an intermediate full block of coefficients."""
+        require(1 <= lo < end <= LIMIT and end-lo <= 1<<24, "invalid coefficient range")
+        size = bin_count(lo, end) * STRIDE[degree]
+        out = ct.create_string_buffer(size)
+        if self.handle:
+            layout = "view" if self.source is not None else self.layout
+            fn = getattr(self.native, layout + "_fused")
+            rows = fn(self.handle, lo, end, degree, out, size)
+        else:
+            require(self.map is not None, "closed trace index")
+            rows = self.native.fused(self.addr, self.length, self.curve.P, lo, end, degree, out, size)
+        require(rows * STRIDE[degree] == size, "incomplete fused moments")
+        return out.raw
+
     def close(self):
         if self.handle:
-            self.native.sparse_drop(self.handle)
+            require(self.views == 0, "packed source still in use")
+            self._drop(self.handle)
             self.handle = ct.c_void_p()
+            if self.source is not None:
+                self.source.views -= 1
+                self.source = None
         if self.map is not None:
             self.map.close()
             self.map = None

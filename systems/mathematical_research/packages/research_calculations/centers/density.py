@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import resource
 import signal
+import statistics
 import sys
 import time
 
@@ -162,6 +163,21 @@ class Fixture:
                 imag += weight*(a*v+b*u)
         return payload, ids, real<<52, imag<<52, positive
 
+    def coefficients(self, job):
+        """Independent signed sum for every digit, before applying moments."""
+        signs,expected = bytearray(),bytearray()
+        for i in job:
+            key = self.pattern(i)
+            for axis,k in zip(self.signs,key):
+                signs.extend(axis[k])
+            weights = [math.prod(axis[j] for axis,j in zip(local,key)) for local in self.local]
+            # Ordinary signed integers on each component, without the balanced
+            # packing or cross-column carries of either physical implementation.
+            for column in zip(*self.polynomials):
+                value = sum(x*y for x,y in zip(column,weights))
+                expected.extend(value.to_bytes(24,"little",signed=True))
+        return signs,expected
+
 
 def prepare(fixture, patterns, copies):
     count = patterns*copies
@@ -212,6 +228,59 @@ def one(config, state, kernel, fixture, table, count):
     return record
 
 
+def wire_order(table):
+    wire = bytearray(len(table))
+    width = cells.WIDTH
+    for i,slot in enumerate(moments.layout()):
+        wire[width*i:width*(i+1)] = table[width*slot:width*(slot+1)]
+    return wire
+
+
+def oracle_case(config, state, kernel, fixture, wire, count):
+    start = time.perf_counter()
+    state.progress(f"coefficients-{count}")
+    jobs = [range(i,min(i+1024,count)) for i in range(0,count,1024)]
+    signs,expected = bytearray(112*count),bytearray(cells.WIDTH*count)
+    seen = set()
+
+    def accept(index, batch):
+        part,values = batch
+        job = jobs[index]
+        if index in seen or len(part)!=112*len(job) or len(values)!=cells.WIDTH*len(job):
+            raise ArithmeticError("incomplete coefficient shard")
+        seen.add(index)
+        signs[112*job.start:112*job.stop] = part
+        expected[cells.WIDTH*job.start:cells.WIDTH*job.stop] = values
+
+    geo.process_blocks(jobs, fixture.coefficients, accept, lambda: q.stopping)
+    if q.stopping:
+        raise InterruptedError()
+    if len(seen)!=len(jobs):
+        raise ArithmeticError("missing coefficient shard")
+    prepared = time.perf_counter()
+    methods = ("direct","shared") if config.oracle=="both" else (config.oracle,)
+    samples = {mode:[] for mode in methods}
+    for trial in range(config.trials):
+        for mode in (methods[::-1] if trial%2 else methods):
+            if q.stopping:
+                raise InterruptedError()
+            state.progress(f"{mode}-{count}-{trial}")
+            output = bytearray([0xa5])*len(expected)
+            begin = time.perf_counter()
+            kernel.physical_sums(wire,signs,output,direct=mode=="direct")
+            samples[mode].append(time.perf_counter()-begin)
+            if output != expected:
+                first = next(i for i,(a,b) in enumerate(zip(output,expected)) if a!=b)
+                raise ArithmeticError(f"{mode} coefficient mismatch at pattern {first//cells.WIDTH}")
+            del output
+    return {"patterns":count, "signs_sha256":q.sha(signs),
+            "coefficient_sha256":q.sha(expected), "coefficient_bytes":len(expected),
+            "native":{"trials":samples,"median_seconds":{k:statistics.median(v)
+                                                        for k,v in samples.items()}},
+            "prepare_with_oracle_seconds":prepared-start,"seconds":time.perf_counter()-start,
+            "process_peak_kib":resource.getrusage(resource.RUSAGE_SELF).ru_maxrss}
+
+
 def compare(config):
     start = time.perf_counter()
     kernel = cell_native.Kernel(config.library)
@@ -223,6 +292,12 @@ def compare(config):
                    name:q.file_sha(Path(__file__).with_name(name)) for name in
                    ("density.py","geometry.py","moments.cpp","moments.py","cell_native.py",
                     "signed_cells.py","cell_controls.py","qualify.py")}}
+    selected = one
+    if config.oracle:
+        selected = oracle_case
+        table = wire_order(table)
+        binding.update(schema="synthetic-disk-oracle.v1", oracle=config.oracle, wire_sha256=q.sha(table))
+        binding["source"]["cell_oracle.cpp"] = q.file_sha(Path(__file__).with_name("cell_oracle.cpp"))
     keys = [f"patterns-{n}" for n in config.patterns]
     state = q.Checkpoints(config.out,binding,keys)
     try:
@@ -230,7 +305,7 @@ def compare(config):
             if q.stopping:
                 raise InterruptedError()
             if key not in state.done:
-                state.save(key,one(config,state,kernel,fixture,table,n))
+                state.save(key,selected(config,state,kernel,fixture,table,n))
         report = {"schema":binding["schema"],"run":state.identity,"cases":[state.done[k] for k in keys]}
         raw = q.canonical(report)
         q.publish(config.out/"report.json",raw)
@@ -253,11 +328,15 @@ def main():
     parser.add_argument("--copies", type=int, default=1, help="independent moment labels per selector")
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--trials", type=int, default=2)
+    parser.add_argument("--oracle", choices=("direct","shared","both"),
+                        help="benchmark the physical checker on unique selectors without moments")
     config = parser.parse_args()
     if (not 0 <= config.seed < (1<<64) or config.copies<=0 or not 0 < config.trials < (1<<32)
             or len(set(config.patterns)) != len(config.patterns) or min(config.patterns)<=0
             or max(config.patterns)>POPULATION or max(config.patterns)*config.copies>=1<<31):
         parser.error("invalid density, count, trial or seed")
+    if config.oracle and config.copies!=1:
+        parser.error("physical checks have one output per distinct selector, use --copies 1")
     signal.signal(signal.SIGTERM, q.request_stop)
     signal.signal(signal.SIGINT, q.request_stop)
     config.out.mkdir(mode=0o700,parents=True,exist_ok=True)

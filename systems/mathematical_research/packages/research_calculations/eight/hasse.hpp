@@ -95,9 +95,15 @@ struct Scalar {
     using V = u64;
     static constexpr int lanes = 1;
     static constexpr int shift = 64;
+    static u64 montgomery_factor(u64 p) { return inverse_neg(p); }
     static V mask_eq(V a, V b) { return V(0) - (a == b); }
     static V mask_ge(V a, V b) { return V(0) - (a >= b); }
     static bool any(V x) { return x != 0; }
+    static V add(V x, V y, V p) {
+        const V z = x + y;
+        return z - (p & mask_ge(z, p));
+    }
+    static V sub(V x, V y, V p) { return x - y + (p & ~mask_ge(x, y)); }
     static V mul(V x, V y, V p, V n) {
         const u128 z = u128(x) * y;
         const V m = V(z) * n;
@@ -111,19 +117,27 @@ struct Ifma {
     using V = u64 __attribute__((vector_size(64)));
     static constexpr int lanes = 8;
     static constexpr int shift = 52;
+    static u64 montgomery_factor(u64 p) { return 0 - inverse_neg(p); }
     static V mask_eq(V a, V b) { return (V)(a == b); }
-    static V mask_ge(V a, V b) { return (V)(a >= b); }
     static bool any(V x) { return _mm512_test_epi64_mask((__m512i)x, (__m512i)x); }
+    // Both inputs are canonical and p < 2^36. A subtraction below zero
+    // wraps to a large unsigned value, so min selects the canonical result.
+    static V min_unsigned(V x, V y) {
+        return (V)_mm512_maskz_min_epu64(0xff, (__m512i)x, (__m512i)y);
+    }
+    static V add(V x, V y, V p) { return min_unsigned(x+y, x+y-p); }
+    static V sub(V x, V y, V p) { return min_unsigned(x-y, x-y+p); }
     static V mul(V x, V y, V p, V n) {
         const __m512i zero = _mm512_setzero_si512();
-        // R=2^52. Since mp cancels xy modulo R, the carry into limb 1
-        // is exactly one when the low limb of xy is nonzero.
+        // R=2^52, n=p^-1 mod R. Then m=xy*n mod R gives *equal*
+        // low limbs in xy and mp. The high-limb difference is exactly
+        // (xy-mp)/R, even when the low limb vanishes. Both high limbs
+        // are below p, so the same modular subtraction works here.
         const __m512i lo = _mm512_madd52lo_epu64(zero, (__m512i)x, (__m512i)y);
         const __m512i m = _mm512_madd52lo_epu64(zero, lo, (__m512i)n);
-        __m512i hi = _mm512_madd52hi_epu64(zero, (__m512i)x, (__m512i)y);
-        hi = _mm512_madd52hi_epu64(hi, m, (__m512i)p);
-        hi = _mm512_mask_add_epi64(hi, _mm512_test_epi64_mask(lo, lo), hi, _mm512_set1_epi64(1));
-        return (V)_mm512_mask_sub_epi64(hi, _mm512_cmpge_epu64_mask(hi, (__m512i)p), hi, (__m512i)p);
+        const V xy = (V)_mm512_madd52hi_epu64(zero, (__m512i)x, (__m512i)y);
+        const V mp = (V)_mm512_madd52hi_epu64(zero, m, (__m512i)p);
+        return sub(xy, mp, p);
     }
 };
 #endif
@@ -135,6 +149,7 @@ struct Hasse {
     static constexpr int max_steps = 1500;
     using Row = std::array<u64, L>;
     struct Point { V x, y, z; };
+    struct Scratch { Point points[max_steps]; V prefix[max_steps]; };
     V p, inv, one, a;
     Point q;
 
@@ -153,11 +168,8 @@ struct Hasse {
         return {choose(mask, x.x, y.x), choose(mask, x.y, y.y), choose(mask, x.z, y.z)};
     }
     static V zero_mask(V x) { return F::mask_eq(x, V{}); }
-    V add(V x, V y) const {
-        const V z = x + y;
-        return z - (p & F::mask_ge(z, p));
-    }
-    V sub(V x, V y) const { return x - y + (p & ~F::mask_ge(x, y)); }
+    V add(V x, V y) const { return F::add(x, y, p); }
+    V sub(V x, V y) const { return F::sub(x, y, p); }
     V mul(V x, V y) const { return F::mul(x, y, p, inv); }
     V sq(V x) const { return mul(x, x); }
     V twice(V x) const { return add(x, x); }
@@ -203,43 +215,14 @@ struct Hasse {
         }
         return out;
     }
-    // Every N in [p+1-H,p+1+H] belongs to one disjoint window
-    // [C_j-m,C_j+m]. NQ=0 iff C_j Q = +/- i Q (0 <= i <= m).
-    // The final partial window is trimmed back to the Hasse interval.
-    void resolve(const Probe *in, Witnesses *out) {
-        Row p0, i0, one0, a0, x0, y0, r0, h, center;
-        u64 max_h = 0;
-        int bits = 0;
-        for (int k = 0; k < L; ++k) {
-            u64 pk = in[k].p;
-            p0[k] = pk;
-            bits = std::max(bits, 64 - __builtin_clzll(pk));
-            i0[k] = inverse_neg(pk);
-            auto encode = [&](u64 n) -> u64 { return (u128(n) << F::shift) % pk; };
-            one0[k] = encode(1);
-            a0[k] = encode(in[k].a);
-            x0[k] = encode(in[k].x);
-            y0[k] = encode(in[k].y);
-            r0[k] = encode(in[k].r);
-            h[k] = isqrt(4 * pk);
-            max_h = std::max(max_h, h[k]);
-        }
-        p = vector(p0); inv = vector(i0); one = vector(one0); a = vector(a0);
-        q = {vector(x0), vector(y0), one};
-        const Row chi = unpack(power(vector(r0), (p - 1) >> 1, bits));
-        const int m = isqrt(max_h) + 1;
-        const int step = 2 * m + 1;
-        const int giants = int((2 * max_h) / step) + 1;
-        const int count = m + giants;
-        if (count > max_steps) throw std::logic_error("unsupported Hasse interval");
-        for (int k = 0; k < L; ++k) center[k] = p0[k] + 1 - h[k] + m;
-        struct Scratch { Point points[max_steps]; V prefix[max_steps]; };
-        static thread_local Scratch work;
+    // Keep the complete Jacobian recurrence for short tables, exceptional
+    // points, and exact differential checks of the accelerated generation.
+    void jacobian_table(Scratch& work, int m, int count, V center, int bits) const {
         Point *points = work.points;
         points[0] = q;
         for (int j = 1; j < m; ++j) points[j] = plus<true>(points[j-1], q);
         const Point stride = plus<true>(dbl(points[m-1]), q);
-        points[m] = times(vector(center), bits + 1);
+        points[m] = times(center, bits + 1);
         for (int j = m + 1; j < count; ++j) points[j] = plus(points[j-1], stride);
 
         // One inversion per lane for every baby and giant X,Y together.
@@ -258,6 +241,216 @@ struct Hasse {
             t.x = mul(t.x, z2);
             t.y = mul(t.y, mul(z2, inverse));
         }
+    }
+
+    // Each row stores A-wD, ..., A, ..., A+wD. The two points A+iD and
+    // A-iD share one denominator X(A)-X(iD). Their two slopes, squares
+    // and Y coordinates cost six multiplications plus three for the
+    // simultaneous inverse. Only offsets and row centers need projective
+    // recurrences. Keep one product chain per offset to expose parallelism.
+    static constexpr int w = 16, width = 2*w+1;
+    bool paired_table(Scratch& work, int m, int giants, V center, int bits,
+                      int& giant_start) const {
+        if (m < width+w) return false;
+        const int babies = (m-w+width-1)/width;
+        const int rows = babies + (giants+width-1)/width;
+        // Store the two offset tables at the ends of scratch. Pad the
+        // final row of each sequence. Only m and giants points are read.
+        if (2*w + rows*width > max_steps) return false;
+        Point *offset[2] = {work.points, work.points + max_steps-w};
+        auto anchor = [&](int j) -> Point& { return work.points[2*w + j*width]; };
+        Point* seeds[2*w + max_steps/width];
+        int count = 0;
+        for (int side = 0; side < 2; ++side) {
+            Point *d = offset[side];
+            if (side == 0) {
+                d[0] = q;
+            } else {
+                // Recover mQ from its own row, before switching to the
+                // giant increment S=(2m+1)Q.
+                const int j = (m-w-1)/width;
+                const int delta = m - (j+1)*width;
+                Point last = anchor(j);
+                if (delta) {
+                    Point b = offset[0][std::abs(delta)-1];
+                    if (delta < 0) b.y = sub(V{}, b.y);
+                    last = plus(last, b);
+                }
+                d[0] = plus<true>(dbl(last), q);
+            }
+            for (int i = 1; i < w; ++i)
+                d[i] = side ? plus(d[i-1], d[0]) : plus<true>(d[i-1], q);
+            for (int i = 0; i < w; ++i) seeds[count++] = &d[i];
+            const Point step = side ? plus(dbl(d[w-1]), d[0]) : plus<true>(dbl(d[w-1]), q);
+            const int start = side ? babies : 0, end = side ? rows : babies;
+            // Baby row centers are 33Q, 66Q, ... after the initial 1..16.
+            // Giant row centers are C Q + (16 + 33j)S, starting with C Q
+            // at the left edge. bits+1 covers the extra 16 strides here.
+            anchor(start) = side ? times(center + u64(w*(2*m+1)), bits+1) : step;
+            for (int j = start+1; j < end; ++j) anchor(j) = plus(anchor(j-1), step);
+            for (int j = start; j < end; ++j) seeds[count++] = &anchor(j);
+        }
+
+        // Bring the seeds to affine coordinates. A zero factor anywhere
+        // defers the whole batch to the complete recurrence, including the
+        // same probing and exact ambiguity checks.
+        V product = one;
+        for (int i = 0; i < count; ++i) {
+            work.prefix[i] = product;
+            product = mul(product, seeds[i]->z);
+        }
+        if (F::any(zero_mask(product))) return false;
+        product = power(product, p-2, bits);
+        for (int i = count-1; i >= 0; --i) {
+            Point& t = *seeds[i];
+            const V inverse = mul(product, work.prefix[i]);
+            product = mul(product, t.z);
+            const V z2 = sq(inverse);
+            t = {mul(t.x, z2), mul(t.y, mul(z2, inverse)), one};
+        }
+
+        // Store a prefix and a denominator per pair, reusing the same
+        // scratch as jacobian_table. 2*w*rows + w <= rows*width + 2*w.
+        V column[w];
+        for (V& v : column) v = one;
+        for (int j = 0; j < rows; ++j) {
+            const Point *d = offset[j >= babies];
+            V *before = work.prefix + 2*w*j, *dx = before+w;
+            const V x = anchor(j).x;
+            for (int i = 0; i < w; ++i) {
+                dx[i] = sub(x, d[i].x);
+                before[i] = column[i];
+                column[i] = mul(column[i], dx[i]);
+            }
+        }
+        V *prefix = work.prefix + 2*w*rows;
+        product = one;
+        for (int i = 0; i < w; ++i) {
+            prefix[i] = product;
+            product = mul(product, column[i]);
+        }
+        if (F::any(zero_mask(product))) return false;
+        product = power(product, p-2, bits);
+        for (int i = w-1; i >= 0; --i) {
+            const V inverse = mul(product, prefix[i]);
+            product = mul(product, column[i]);
+            column[i] = inverse;
+        }
+        for (int j = rows-1; j >= 0; --j) {
+            const Point *d = offset[j >= babies];
+            const V *before = work.prefix + 2*w*j, *dx = before+w;
+            Point *a0 = &anchor(j);
+            const V x = a0->x, y = a0->y;
+            for (int i = 0; i < w; ++i) {
+                const V inverse = mul(column[i], before[i]);
+                column[i] = mul(column[i], dx[i]);
+                const V sum = add(x, d[i].x);
+                auto point = [&](V numerator) -> Point {
+                    const V slope = mul(numerator, inverse);
+                    const V nx = sub(sq(slope), sum);
+                    return {nx, sub(mul(slope, sub(x, nx)), y), one};
+                };
+                a0[i+1] = point(sub(y, d[i].y));
+                a0[-i-1] = point(add(y, d[i].y));
+            }
+        }
+        giant_start = w + babies*width;
+        return true;
+    }
+
+    static u64 lane(const V& value, int k) {
+        if constexpr (L == 1) return value;
+        else return value[k];
+    }
+
+    // Pass the plain table pointer across this call boundary. Pulling the
+    // thread-local scratch lookup and a copy of the whole vector into each
+    // scalar probe is particularly expensive for the eight-prime path.
+    [[gnu::noinline]] static void match_lane(const Point *points, int k, int m,
+            int giant_start, int giants, u64 pk, u64 center, u64 h, int sign,
+            Witnesses& out) {
+        // Each bucket has a cheap negative test and a chain of all baby
+        // indices in it. Equal X always sets the same bit in the same
+        // bucket. A bit hit still needs an exact full-width comparison.
+        struct Bucket { uint32_t tags, head; };
+        Bucket table[1024];
+        std::uint16_t next[max_steps];
+        int mask = 15;
+        while (mask < m && mask < 1023) mask = 2*mask+1;
+        std::fill_n(table, mask+1, Bucket{});
+        auto bit = [](u64 x) { return uint32_t{1} << (x & 31); };
+        auto find = [&](const Bucket& bucket, u64 x) -> int {
+            if (!(bucket.tags & bit(x))) return 0;
+            int i = bucket.head;
+            while (i && lane(points[i-1].x, k) != x) i = next[i-1];
+            return i;
+        };
+        for (int j = 0; j < m; ++j) {
+            const Point& t = points[j];
+            const u64 x = lane(t.x, k);
+            Bucket& bucket = table[(x >> 5) & mask];
+            if (!lane(t.z, k) || !lane(t.y, k) || find(bucket, x)) {
+                out.usable = false;
+                return;
+            }
+            next[j] = bucket.head;
+            bucket.head = j+1;
+            bucket.tags |= bit(x);
+        }
+        const int step = 2*m+1;
+        for (int j = 0; j < giants; ++j) {
+            const Point& t = points[giant_start+j];
+            i64 n = center + j*step;
+            if (lane(t.z, k)) {
+                const u64 x = lane(t.x, k);
+                const int i = find(table[(x >> 5) & mask], x);
+                if (!i) continue;
+                const u64 baby = lane(points[i-1].y, k), giant = lane(t.y, k);
+                if (giant == baby) n -= i;
+                else if (giant == pk - baby) n += i;
+                else throw std::runtime_error("matched X has inconsistent Y");
+            }
+            const i64 trace = sign * (i64(pk) + 1 - n);
+            if (std::abs(trace) <= i64(h)) out.add(int32_t(trace));
+        }
+        if (out.count == 0) throw std::runtime_error("empty Hasse intersection at " + std::to_string(pk));
+    }
+
+    // Every N in [p+1-H,p+1+H] belongs to one disjoint window
+    // [C_j-m,C_j+m]. NQ=0 iff C_j Q = +/- i Q (0 <= i <= m).
+    // The final partial window is trimmed back to the Hasse interval.
+    bool resolve_impl(const Probe *in, Witnesses *out, bool allow_paired) {
+        Row p0, i0, one0, a0, x0, y0, r0, h, center;
+        u64 max_h = 0;
+        int bits = 0;
+        for (int k = 0; k < L; ++k) {
+            u64 pk = in[k].p;
+            p0[k] = pk;
+            bits = std::max(bits, 64 - __builtin_clzll(pk));
+            i0[k] = F::montgomery_factor(pk);
+            auto encode = [&](u64 n) -> u64 { return (u128(n) << F::shift) % pk; };
+            one0[k] = encode(1);
+            a0[k] = encode(in[k].a);
+            x0[k] = encode(in[k].x);
+            y0[k] = encode(in[k].y);
+            r0[k] = encode(in[k].r);
+            h[k] = isqrt(4 * pk);
+            max_h = std::max(max_h, h[k]);
+        }
+        p = vector(p0); inv = vector(i0); one = vector(one0); a = vector(a0);
+        q = {vector(x0), vector(y0), one};
+        const Row chi = unpack(power(vector(r0), (p - 1) >> 1, bits));
+        const int m = isqrt(max_h) + 1;
+        const int step = 2 * m + 1;
+        const int giants = int((2 * max_h) / step) + 1;
+        const int count = m + giants;
+        if (count > max_steps) throw std::logic_error("unsupported Hasse interval");
+        for (int k = 0; k < L; ++k) center[k] = p0[k] + 1 - h[k] + m;
+        static thread_local Scratch work;
+        Point *points = work.points;
+        int giant_start = m;
+        const bool paired = allow_paired && paired_table(work, m, giants, vector(center), bits, giant_start);
+        if (!paired) jacobian_table(work, m, count, vector(center), bits);
         // Low-order baby collisions discard the entire probe. They can
         // never turn an ambiguous trace into a singleton.
         for (int k = 0; k < L; ++k) {
@@ -265,20 +458,26 @@ struct Hasse {
             if (chi[k] != one0[k] && chi[k] != pk - one0[k])
                 throw std::runtime_error("Euler criterion failed");
             const int sign = chi[k] == one0[k] ? 1 : -1;
+            if (allow_paired) {
+                match_lane(points, k, m, giant_start, giants, pk, center[k], h[k], sign, out[k]);
+                continue;
+            }
+            // Independent open-addressing reference for the native
+            // differential harness, including the exceptional-point cases.
             int16_t hash[2048]{};
             int mask = 15;
             while (mask < 2 * m) mask = mask * 2 + 1;
             auto slot = [&](u64 x) {
                 int i = int(x & mask);
-                while (hash[i] && unpack(points[hash[i] - 1].x)[k] != x)
+                while (hash[i] && lane(points[hash[i] - 1].x, k) != x)
                     i = (i + 1) & mask;
                 return i;
             };
             Witnesses& w = out[k];
             for (int j = 0; j < m; ++j) {
                 const Point &t = points[j];
-                int i = slot(unpack(t.x)[k]);
-                if (!unpack(t.z)[k] || !unpack(t.y)[k] || hash[i]) {
+                int i = slot(lane(t.x, k));
+                if (!lane(t.z, k) || !lane(t.y, k) || hash[i]) {
                     w.usable = false;
                     break;
                 }
@@ -286,13 +485,13 @@ struct Hasse {
             }
             if (!w.usable) continue;
             for (int j = 0; j < giants; ++j) {
-                const Point &t = points[m+j];
+                const Point &t = points[giant_start+j];
                 i64 n = center[k] + j * step;
-                if (unpack(t.z)[k]) {
-                    int i = hash[slot(unpack(t.x)[k])];
+                if (lane(t.z, k)) {
+                    int i = hash[slot(lane(t.x, k))];
                     if (!i) continue;
-                    const u64 baby = unpack(points[i-1].y)[k];
-                    const u64 giant = unpack(t.y)[k];
+                    const u64 baby = lane(points[i-1].y, k);
+                    const u64 giant = lane(t.y, k);
                     if (giant == baby) n -= i;
                     else if (giant == pk - baby) n += i;
                     else throw std::runtime_error("matched X has inconsistent Y");
@@ -302,6 +501,10 @@ struct Hasse {
             }
             if (w.count == 0) throw std::runtime_error("empty Hasse intersection at " + std::to_string(pk));
         }
+        return paired;
+    }
+    void resolve(const Probe *in, Witnesses *out) {
+        resolve_impl(in, out, true);
     }
 };
 

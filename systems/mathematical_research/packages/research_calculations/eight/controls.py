@@ -29,8 +29,18 @@ def fixtures(root: Path) -> tuple[Path, Path, Path]:
 
 def reference_moments(values: array, lo: int, degree: int) -> bytes:
     # Intentionally independent of native integer widths and bin iteration.
-    record = bytearray()
-    index = 0
+    # Below 65536, every bin has just one element. Pack its signed
+    # extension and mass directly, leaving the positive powers of 0 zero.
+    index = max(0, min(len(values), 65536-lo))
+    record = bytearray(index * STRIDE[degree])
+    if index:
+        one = struct.Struct("<qq48xQ" if degree == 3 else "<qqq192xQ")
+        for k in range(index):
+            x = values[k]
+            if degree == 3:
+                one.pack_into(record, k*one.size, x, x >> 63, abs(x))
+            else:
+                one.pack_into(record, k*one.size, x, x >> 63, x >> 63, abs(x))
     while index < len(values):
         width = max(1, min(1 << 15, (index+lo) >> 15))
         row = values[index:index+width]

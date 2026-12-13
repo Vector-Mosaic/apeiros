@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, replace
 from decimal import Decimal, localcontext
@@ -24,7 +24,8 @@ import time
 from controls import verify_prefix
 from footprint import check_memory, forecast
 from tail import wheel_bound
-from native import (Curve, LIMIT, SCALE, STRIDE, Table, Native, bins, curves_from,
+from twists import family_key, prepare, resident_sources
+from native import (Curve, GPInterrupted, LIMIT, SCALE, STRIDE, Table, Native, block_bins, curves_from,
                     hash_bytes, hash_file, read_rows, require)
 
 
@@ -37,22 +38,23 @@ def canonical(data) -> bytes:
 
 
 def publish(path: Path, data: bytes, durable=True):
-    tmp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
     try:
-        with tmp as w:
+        with os.fdopen(fd, "wb") as w:
             w.write(data)
             if durable:
                 w.flush()
                 os.fsync(w.fileno())
-        os.replace(tmp.name, path)
-        if durable:
-            fd = os.open(path.parent, os.O_DIRECTORY)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-    finally:
-        Path(tmp.name).unlink(missing_ok=True)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    if durable:
+        fd = os.open(path.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 def private_read(path: Path, max_size=128 << 20) -> bytes:
@@ -61,7 +63,7 @@ def private_read(path: Path, max_size=128 << 20) -> bytes:
         info = os.fstat(f.fileno())
         require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= max_size,
                 "invalid state member")
-        out = f.read(max_size+1)
+        out = f.read(info.st_size+1)
         require(len(out) == info.st_size, "state member changed during collection")
         return out
 
@@ -104,12 +106,8 @@ def plan(c: Curve, degree: int, trace_span: int, term_span: int) -> list[Job]:
     jobs = [Job(c.d, degree, "primes", a, b) for a, b in cut(2, c.P+1, trace_span)]
     # Do not split a bin, so different block sizes do not change any
     # signed integer moment or its intended polynomial center.
-    start, count = 1, 0
-    for lo, end in bins(1, c.T+1):
-        count += 1
-        if end-start >= term_span or count >= 2048 or end == c.T+1:
-            jobs.append(Job(c.d, degree, "coefficients", start, end, count))
-            start, count = end, 0
+    jobs.extend(Job(c.d, degree, "coefficients", a, b, count)
+                for a, b, count in block_bins(1, c.T+1, term_span))
     jobs.extend(Job(c.d, degree, "omitted", a, b) for a, b in cut(c.P+1, c.T+1, 4 << 20))
     return jobs
 
@@ -120,6 +118,90 @@ def info(c: Curve):
 
 def stream_hash(data):
     return hash_bytes(canonical(data))
+
+
+def teams(curves, schedule, workers, lanes):
+    if schedule != "groups":
+        return [curves]
+    limit = min(lanes, workers)
+    queues = [[] for _ in range(min(len(curves), workers // limit))]
+    for c in sorted(curves, key=lambda c: c.P, reverse=True):
+        min(queues, key=lambda q: sum(x.P for x in q)).append(c)
+    return queues
+
+
+def trace_links(queues, degree, history, native, schedule, reuse):
+    """Use completed earlier batches or a deterministic leader in this team.
+
+    Concurrent teams never depend on one another. Dynamic batches consider
+    the largest P first, hence current leaders can only read older batches.
+    Serial teams retain their declared order. No dependency depends on the
+    timing of a worker or the order in which saved blocks are discovered.
+    """
+    require(reuse in ("auto", "direct"), "invalid trace reuse policy")
+    links = {}
+    if reuse == "direct" or not hasattr(native.lib, "eight_twist"):
+        return links
+    for queue in queues:
+        families = {}
+        for src, level in history:
+            families.setdefault(family_key(src), []).append((src, level))
+        order = sorted(queue, key=lambda c: c.P, reverse=True) if schedule in ("auto", "dynamic") else queue
+        for c in order:
+            options = families.setdefault(family_key(c), [])
+            for src, level in sorted(options, key=lambda item: item[0].P, reverse=True):
+                transform = prepare(src, c, native)
+                if transform is not None:
+                    links[c.d, degree] = (level, transform)
+                    if src.P < c.P:
+                        options.append((c, degree))
+                    break
+            else:
+                options.append((c, degree))
+    return links
+
+
+def trace_origin(job, link, span):
+    if not link or job.phase != "primes":
+        return None
+    level, transform = link
+    src = transform.source
+    if job.lo > src.P:
+        return None
+    return Job(src.d, level, "primes", job.lo, min(job.lo+span, src.P+1))
+
+
+def trace_summary(link, native):
+    if not link:
+        return {}
+    level, transform = link
+    p = min(transform.source.P, transform.target.P)
+    return dict(traceSource=dict(label=transform.source.d, degree=level, through=p),
+                sharedPrimes=native.pi(p))
+
+
+def source_pin(job, item):
+    return stream_hash([job.name, item["payload"]])
+
+
+def covered(link):
+    """A completely derivable row needs no second copy of its prime stream."""
+    return bool(link) and link[1].source.P >= link[1].target.P
+
+
+def read_block(directory, identity, job, *, compact=False):
+    raw = private_read(directory / job.name)
+    footer, body = raw[:32], raw[32:]
+    require(hashlib.sha256(body).digest() == footer, "corrupt checkpoint")
+    header, data = body.split(b"\n", 1)
+    values = json.loads(header)
+    require(values["run"] == identity and values["job"] == asdict(job), "misplaced checkpoint")
+    out = values["result"]
+    if compact:
+        require(not data, "unexpected copy of covered trace data")
+    else:
+        require(hash_bytes(data) == out["payload"], "damaged checkpoint data")
+    return out, data
 
 
 class Run:
@@ -138,7 +220,11 @@ class Run:
         self.totals = Counter()
         self.completed = self.reused = self.total = self.last_report = 0
         self.coverage = {}
+        self.views = {}
+        self.executed = []
         self.parts = {}
+        self.links = {}
+        self.history = []
         self.wheel = {}
         self.status_file = self.dir / "progress.json"
 
@@ -146,7 +232,7 @@ class Run:
         provenance = {
             "schema": "rh.eight.v1",
             "program": {k: hash_file(Path(__file__).with_name(k)) for k in
-                        ("native.py", "controls.py", "replay.py", "tail.py", "footprint.py")},
+                        ("native.py", "controls.py", "replay.py", "tail.py", "footprint.py", "twists.py")},
             "native": hash_file(args.lib),
             "gp": hash_file(Path(shutil.which("gp"))),
             "pythonFlint": flint_version, "python": sys.version,
@@ -154,7 +240,7 @@ class Run:
             "fallback": hash_file(args.fallback) if args.fallback else None,
             "curves": [info(c) for c in curves],
             "degree": args.degree, "backend": native.mode, "tailPolicy": args.tail,
-            "layout": args.layout,
+            "layout": args.layout, "traceReuse": args.trace_reuse, "traceStorage": "one-hop-v1",
             "schedule": args.schedule, "workers": args.workers, "lanes": args.lanes,
             "priority": args.priority, "traceSpan": args.trace_span, "termSpan": args.term_span,
         }
@@ -229,6 +315,11 @@ class Run:
         if self.stop.is_set():
             raise Stopping
 
+    def recover_prefix(self, job, origin, link):
+        previous, src = read_block(self.committed, self.identity, origin)
+        require(previous == self.parts[origin], "source checkpoint changed")
+        return link[1].apply(job.lo, min(job.end, origin.end), src, source_end=origin.end)
+
     def submit(self, tables, prefix, job):
         self.check_stop()
         start = time.perf_counter()
@@ -237,29 +328,39 @@ class Run:
         path = self.committed / job.name
         timings = {}
         reused = path.exists()
+        link = self.links.get((c.d, job.degree))
+        origin = trace_origin(job, link, self.args.trace_span)
+        pin = source_pin(origin, self.parts[origin]) if origin else None
+        compact = origin is not None and covered(link)
         if reused:
-            raw = private_read(path)
-            footer, body = raw[:32], raw[32:]
-            require(hashlib.sha256(body).digest() == footer, "corrupt checkpoint")
-            header, data = body.split(b"\n", 1)
-            values = json.loads(header)
-            require(values["run"] == self.identity and values["job"] == asdict(job), "misplaced checkpoint")
-            out = values["result"]
-            require(hash_bytes(data) == out["payload"], "damaged checkpoint data")
+            out, data = read_block(self.committed, self.identity, job, compact=compact)
+            require(out.get("derivedFrom") == pin, "wrong source checkpoint")
+            if compact:
+                data = self.recover_prefix(job, origin, link)
+                require(hash_bytes(data) == out["payload"], "reconstructed trace digest differs")
             timings["recovery"] = time.perf_counter() - start
         else:
             if job.phase == "primes":
-                data, additional, vectorized = table.traces(lo, end)
+                data, additional, vectorized = b"", 0, 0
+                first = lo
+                if origin:
+                    first = min(end, origin.end)
+                    data = self.recover_prefix(job, origin, link)
+                    timings["transform"] = time.perf_counter() - start
+                if first < end:
+                    mark = time.perf_counter()
+                    direct, additional, vectorized = table.traces(first, end)
+                    data += direct
+                    timings["traces"] = time.perf_counter() - mark
                 out = dict(count=len(data)//4, vectorized=vectorized, additionalProbes=additional)
-                timings["traces"] = time.perf_counter() - start
+                if origin:
+                    out["derivedFrom"] = pin
             elif job.phase == "coefficients":
-                terms = table.coefficients(lo, end)
-                mark = time.perf_counter()
-                data = self.native.moment_bytes(terms, lo, end, job.degree)
+                data = table.fused(lo, end, job.degree)
                 combined = time.perf_counter()
                 left, right = self.native.weighted(c, lo, end, job.degree, data)
                 out = dict(left=left, right=right)
-                timings.update(coefficients=mark-start, moments=combined-mark,
+                timings.update(coefficientMoments=combined-start,
                                enclosure=time.perf_counter()-combined)
             elif job.phase == "omitted":
                 count, error, at = 0, 0, lo
@@ -289,7 +390,9 @@ class Run:
         if not reused:
             mark = time.perf_counter()
             header = canonical({"run": self.identity, "job": asdict(job), "result": out})
-            body = header + b"\n" + data
+            # The digest always covers the complete logical stream. Only
+            # a fully covered target can omit the physical duplicate.
+            body = header + b"\n" + (b"" if compact else data)
             publish(path, hashlib.sha256(body).digest() + body)
             timings["commit"] = time.perf_counter() - mark
         self.record(job, out, timings, reused)
@@ -297,7 +400,6 @@ class Run:
     def process(self, executor, workers, queues, tables, prefix):
         # Only one job per active lane can be in flight at interruption.
         # Ready curves take turns offering blocks to the same queue.
-        active = set()
         def fair():
             rows = list(map(iter, queues))
             while rows:
@@ -308,47 +410,68 @@ class Run:
                         yield job
                         keep.append(row)
                 rows = keep
-        it = fair()
-        try:
-            while True:
-                while len(active) < workers and not self.stop.is_set():
-                    job = next(it, None)
+        # One persistent consumer per lane avoids rebuilding a wait set
+        # of all futures on every checkpoint. Admission remains one job
+        # at a time. A failed consumer stops the others at the same boundary.
+        it, lock = fair(), threading.Lock()
+        def consume():
+            try:
+                while True:
+                    with lock:
+                        if self.stop.is_set():
+                            return
+                        job = next(it, None)
                     if job is None:
-                        break
-                    active.add(executor.submit(self.submit, tables, prefix, job))
-                if not active:
-                    break
-                ready, active = wait(active, return_when=FIRST_COMPLETED)
-                for f in ready:
-                    f.result()
-        except BaseException:
-            self.stop.set()
-            raise
+                        return
+                    self.submit(tables, prefix, job)
+            except BaseException:
+                self.stop.set()
+                raise
+        futures = [executor.submit(consume) for _ in range(min(workers, sum(map(len, queues))))]
+        wait(futures)
+        for f in futures:
+            if f.exception() and not isinstance(f.exception(), Stopping):
+                f.result()
         self.check_stop()
 
     def segment(self, curves, degree, workers):
         self.check_stop()
         with ExitStack() as resources:
             tables = {}
-            for c in curves:
-                table = Table(self.native, c, self.args.layout, self.args.trace_span)
+            sources = (resident_sources(curves) if self.args.layout == "packed"
+                       and self.args.trace_reuse == "auto" and len(curves) > 1 else {})
+            for c in sorted(curves, key=lambda row: row.d in sources):
+                donor = tables[sources[c.d].d] if c.d in sources else None
+                table = Table(self.native, c, self.args.layout, self.args.trace_span, source=donor)
+                if donor is not None:
+                    self.views[c.d, degree] = donor.curve.d
                 resources.callback(table.close)
                 tables[c.d] = table
             executor = resources.enter_context(ThreadPoolExecutor(max_workers=workers))
             tasks = [self.coverage[c.d, degree] for c in curves]
             self.transition("primes")
-            self.process(executor, workers, [[j for j in jobs if j.phase == "primes"] for jobs in tasks],
-                         tables, {})
+            ready, followers = [], []
+            for c, jobs in zip(curves, tasks, strict=True):
+                link = self.links.get((c.d, degree))
+                depends = link and link[0] == degree and link[1].source.d in tables
+                (followers if depends or c.d in sources else ready).append(
+                    [j for j in jobs if j.phase == "primes"])
+            self.process(executor, workers, ready, tables, {})
+            if followers:
+                self.process(executor, workers, followers, tables, {})
             self.transition("verify")
             prefix = {}
             references = {}
-            for c, jobs in zip(curves, tasks, strict=True):
+            def verify(c, jobs):
                 self.check_stop()
                 prime_count = sum(self.parts[j]["count"] for j in jobs if j.phase == "primes")
                 require(prime_count == self.native.pi(c.P), "prime frontier incomplete")
-                n = min(98304, c.P)
-                references[c.d] = verify_prefix(tables[c.d], n)
-                prefix[c.d] = tables[c.d].coefficients(1, 1 + c.T//(c.P+1)) if c.P < c.T else b""
+                ref = verify_prefix(tables[c.d], min(98304, c.P))
+                data = tables[c.d].coefficients(1, 1 + c.T//(c.P+1)) if c.P < c.T else b""
+                return ref, data
+            checked = executor.map(verify, curves, tasks)
+            for c, (ref, data) in zip(curves, checked, strict=True):
+                references[c.d], prefix[c.d] = ref, data
             self.transition("coefficients")
             self.process(executor, workers, [[j for j in jobs if j.phase != "primes"] for jobs in tasks],
                          tables, prefix)
@@ -388,6 +511,7 @@ class Run:
                 return str(Decimal(n) / SCALE)
         return {
             **info(c), "degree": degree, "includedPrimes": count, "omittedPrimes": missing_count,
+            **trace_summary(self.links.get((c.d, degree)), self.native),
             "vectorizedPrimes": vectorized, "additionalProbes": retries, "binCount": bins_count,
             "signedNumerators": [str(left), str(right)], "omissionNumerator": str(error),
             "tailNumerator": str(tail), "enclosureNumerators": [str(low), str(high)],
@@ -399,13 +523,33 @@ class Run:
 
     def batch(self, curves, degree):
         limit = min(self.args.lanes, self.args.workers)
+        queues = teams(curves, self.args.schedule, self.args.workers, self.args.lanes)
+        self.links.update(trace_links(queues, degree, self.history, self.native,
+                                      self.args.schedule, self.args.trace_reuse))
+        # A later batch is entered only if this batch completed successfully.
+        # Keep all sources materialized. No reconstruction depends on a
+        # second reconstruction, even across fallback and priority groups.
+        self.history.extend((c, degree) for c in curves if not covered(self.links.get((c.d, degree))))
+        if self.args.schedule == "auto":
+            # The donor plan covers the entire priority group before
+            # partitioning. A resume may have different space and divide
+            # it differently. The mathematical blocks stay identical.
+            by_label = {c.d: c for c in curves}
+            output = {}
+            for step in self.args.batches:
+                if step["degree"] != degree:
+                    continue
+                active = [by_label[d] for d in step["labels"] if d in by_label]
+                if active:
+                    self.executed.append(dict(degree=degree, labels=[c.d for c in active]))
+                    rows = self.segment(active, degree, self.args.workers)
+                    output.update((r["label"], r) for r in rows)
+            require(len(output) == len(curves), "missing scheduled curve")
+            return [output[c.d] for c in curves]
         if self.args.schedule == "dynamic":
             return self.segment(curves, degree, self.args.workers)
         if self.args.schedule == "serial":
             return [self.segment([c], degree, limit)[0] for c in curves]
-        queues = [[] for _ in range(min(len(curves), max(1, self.args.workers // limit)))]
-        for curve in sorted(curves, key=lambda c: c.P, reverse=True):
-            min(queues, key=lambda q: sum(c.P for c in q)).append(curve)
         def launch(group):
             try:
                 return [self.segment([c], degree, limit)[0] for c in group]
@@ -445,6 +589,9 @@ class Run:
         output = {
             "run": self.identity, "status": "completed", "backend": self.native.mode,
             "layout": self.args.layout, "estimatedPeakBytes": self.args.estimated_peak,
+            "packedViews": [{"label": d, "degree": degree, "source": src}
+                            for (d, degree), src in self.views.items()],
+            "automaticBatches": self.executed,
             "completed": self.completed, "total": self.total, "recoveredBlocks": self.reused,
             "seconds": time.monotonic()-self.started, "aggregateLaneSeconds": dict(self.durations),
             "blocksByPhase": dict(self.counts), "results": results,
@@ -469,9 +616,12 @@ def parser():
     run.add_argument("--curves", type=Path, required=True, help="Rows d a1 a2 a3 a4 a6 N P T of minimal physical models")
     run.add_argument("--bad", type=Path, required=True, help="Rows d p a_p covering every bad prime")
     run.add_argument("--backend", choices=["auto", "scalar", "ifma"], default="auto")
-    run.add_argument("--layout", choices=["auto", "dense", "sparse"], default="auto",
-                     help="Use the dense index where it fits or compact rank/select blocks if needed")
-    run.add_argument("--schedule", choices=["serial", "groups", "dynamic"], default="dynamic")
+    run.add_argument("--trace-reuse", choices=["auto", "direct"], default="auto",
+                     help="Derive common prime prefixes of proven quadratic twists, or compute each directly")
+    run.add_argument("--layout", choices=["auto", "dense", "sparse", "packed"], default="auto",
+                     help="Choose a fitting trace index from dense, sparse or wheel-packed blocks")
+    run.add_argument("--schedule", choices=["auto", "serial", "groups", "dynamic"], default="auto",
+                     help="Auto keeps the dynamic worker pool and splits batches only to fit available RAM")
     run.add_argument("--workers", type=int, default=len(os.sched_getaffinity(0)), help="Available numerical lanes")
     run.add_argument("--lanes", type=int, default=16, help="Lanes per curve in serial and groups comparisons")
     run.add_argument("--priority", type=int, default=2, help="Run this many rows before opening the rest")
@@ -483,8 +633,10 @@ def parser():
     samples.add_argument("--prefix", type=int, help="Override the prime and term bounds together for a control")
     samples.add_argument("--pilot-divisor", type=int, help="Reduce both cutoffs by this factor for a scale pilot")
     samples.add_argument("--fraction", type=Fraction, help="Earlier stopping experiment, scale both cutoffs by a fraction such as 7/8")
-    run.add_argument("--trace-span", type=int, default=1 << 18, help="Prime positions per checkpoint")
-    run.add_argument("--term-span", type=int, default=1 << 20, help="Coefficient positions per checkpoint before bin alignment")
+    run.add_argument("--trace-span", type=int,
+                     help="Prime positions per checkpoint. Default scales with cutoff and workers")
+    run.add_argument("--term-span", type=int, default=1 << 23,
+                     help="Coefficient positions per checkpoint before bin alignment")
     sub.add_parser("estimate", parents=[run], help="Read-only memory estimate for run selectors")
     execute = sub.add_parser("run", parents=[run], help="Compute or resume on the same immutable inputs")
     execute.add_argument("--state", type=Path, required=True, help="Private durable directory, empty for a new run")
@@ -496,7 +648,8 @@ def parser():
 def selected_inputs(args):
     require(0 < args.workers <= len(os.sched_getaffinity(0)) and args.lanes > 0 and args.priority >= 0,
             "invalid numerical lane or batch selection")
-    require(0 < args.trace_span <= 1 << 24 and 0 < args.term_span <= (1 << 24) - 32768,
+    require((args.trace_span is None or 0 < args.trace_span <= 1 << 24)
+            and 0 < args.term_span <= (1 << 24) - 32768,
             "invalid block size")
     if args.action == "run" and args.progress_file:
         progress = args.progress_file.resolve()
@@ -525,6 +678,13 @@ def selected_inputs(args):
             require(d in selected and d not in fallback and selected[d] <= m < LIMIT,
                     "invalid fallback selection")
             fallback[d] = m
+    if args.trace_span is None:
+        # Coarsen durable blocks as P grows while keeping multiple jobs
+        # per worker on the longest row. A large fallback also needs this
+        # bound on the number of small files and retained job descriptors.
+        frontier = max(max(c.P for c in curves), max(fallback.values(), default=0))
+        lanes = args.workers if args.schedule in ("dynamic", "auto") else min(args.workers, args.lanes)
+        args.trace_span = 1 << max(14, min(22, (frontier//(2*lanes)).bit_length()-1))
     return curves, fallback
 
 
@@ -560,7 +720,7 @@ def main():
         manifest = args.state / "run.json"
         if args.layout == "auto" and manifest.exists():
             args.layout = json.loads(private_read(manifest)).get("layout", "dense")
-            require(args.layout in ("dense", "sparse"), "unknown recorded layout")
+            require(args.layout in ("dense", "sparse", "packed"), "unknown recorded layout")
         expected = forecast(curves, fallback, args, Job)
         try:
             check_memory(expected)
@@ -568,14 +728,16 @@ def main():
             print(f"eight: {error}", file=sys.stderr)
             return 78
         args.layout, args.estimated_peak = expected["layout"], expected["estimatedPeakBytes"]
+        args.batches = expected["batches"]
         active = Run(args, Native(args.lib, args.backend), curves, fallback, start)
         active.stop = signal_pending
         try:
             result = active.run(curves)
-        except (Stopping, subprocess.CalledProcessError) as error:
-            if isinstance(error, subprocess.CalledProcessError) and not (
-                operator_stop and error.returncode in (-signal.SIGINT, -signal.SIGTERM)
-            ):
+        except (Stopping, GPInterrupted, subprocess.CalledProcessError) as error:
+            signalled = isinstance(error, GPInterrupted) or (
+                isinstance(error, subprocess.CalledProcessError)
+                and error.returncode in (-signal.SIGINT, -signal.SIGTERM))
+            if not isinstance(error, Stopping) and not (operator_stop and signalled):
                 active.report("failed", "stopped", force=True, failure=type(error).__name__)
                 raise
             active.report("saved", "stopped", force=True)

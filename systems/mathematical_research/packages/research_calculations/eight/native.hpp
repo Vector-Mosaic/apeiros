@@ -30,9 +30,16 @@ inline size_t bytes(int degree) {
     throw std::runtime_error("unsupported moment degree");
 }
 
+constexpr u64 max_bin_width = 1 << 15;
+
 inline u64 width(u64 base) {
-    return std::clamp<u64>(base / 32768, 1, 32768);
+    return std::clamp<u64>(base / 32768, 1, max_bin_width);
 }
+
+// Append one or more whole bins of a checked range. Only the final bin
+// of the caller's block may be clipped. Capacity is in bytes, return in bins.
+u64 moment_records(const i64* coefficients, u64 lo, u64 end, int degree,
+                   uint8_t* records, u64 capacity);
 
 inline void check_range(u64 lo, u64 end) {
     if (!lo || lo >= end || end > limit || end - lo > (1U << 24))

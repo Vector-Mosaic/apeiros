@@ -8,7 +8,7 @@ ifneq (,$(findstring x86_64,$(shell $(CXX) -dumpmachine)))
 VFLAGS := -mavx512f -mavx512ifma
 COMMON += -DEIGHT_IFMA
 endif
-UNITS := prime ifma moments integrate
+UNITS := prime ifma moments integrate twists
 OBJS := $(foreach obj,$(UNITS),$(WORK)/$(obj).o)
 
 .PHONY: all
@@ -19,7 +19,9 @@ $(WORK):
 
 $(WORK)/ifma.o: PRIVATE_FLAGS := $(VFLAGS)
 
-$(WORK)/%.o: %.cpp native.hpp hasse.hpp Makefile | $(WORK)
+$(WORK)/prime.o: packed.hpp
+
+$(WORK)/%.o: %.cpp native.hpp hasse.hpp sieve.hpp Makefile | $(WORK)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(COMMON) $(PRIVATE_FLAGS) -c -o $@ $<
 
 $(OUT): $(OBJS)
