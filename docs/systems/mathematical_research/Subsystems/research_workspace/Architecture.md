@@ -346,6 +346,23 @@ existing lookup. The census is a release asset. Store backups, historical
 readers, graph verification and recovery continue to operate on the original
 scientific cuts and native pages.
 
+To check many ordinary keys at once, the writer groups requests in canonical
+order. Each key has a disjoint interval in the normal posting encoding. Its
+upper endpoint includes the requested cut. Within a visible run the last
+subtree starting at or before that endpoint is the only one that can contain
+the last eligible row. Authenticated bounds can exclude the subtree entirely.
+Otherwise the writer opens a shared branch once for the group and checks the
+individual keys in its leaves. It respects the consumed portion of a merge,
+selects the latest eligible cut across runs and rejects duplicate winners.
+An explicit deletion is a selection, so it cannot fall through to the frozen
+map. The existing per-key lookup handles wide rows and exceptional bounds.
+Each batch uses one view of the manifest and releases it before a subsequent
+write can move the merge frontier.
+An authenticated fence can prove a gap without loading the preceding page.
+Damage to that unconsumed page can therefore surface later at selection
+or audit. A missing or corrupt page on the selected path remains an error
+even if the requested key is absent inside its range.
+
 For an as-of query, the reader combines the frozen temporal map with the last
 change for each key at or before the requested cut. A deletion suppresses an
 older value, and a later insertion can restore it. Ordered lookup and pagination

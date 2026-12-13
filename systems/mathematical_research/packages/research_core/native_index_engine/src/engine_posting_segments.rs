@@ -3,7 +3,7 @@
 use super::engine_frozen_owner_set::{admitted, key_owner, FrozenOwnerSet};
 use super::*;
 use crate::native_save_scratch::AssignmentMap;
-use crate::posting_segments::Segments;
+use crate::posting_segments::{LOOKUP_BATCH_KEYS, Segments};
 use std::collections::{HashMap, VecDeque};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -89,7 +89,6 @@ pub(super) fn seek<I: pages::PageIo + ?Sized>(
 // The source role plans already live in bounded TEMP storage. Do not collect
 // the whole role or execute a legacy-tree seek for every gram. At most one
 // maximum-width record extends the working-byte batch limit.
-const BATCH_KEYS: usize = 1024;
 const BATCH_BYTES: usize = 1024 * 1024;
 
 enum Preimage {
@@ -178,7 +177,7 @@ where
             }
             let mut batch = Vec::new();
             let mut bytes = 0;
-            while batch.len() < BATCH_KEYS && bytes < BATCH_BYTES {
+            while batch.len() < LOOKUP_BATCH_KEYS && bytes < BATCH_BYTES {
                 let Some(row) = rows.next().transpose()? else {
                     break;
                 };
@@ -199,8 +198,19 @@ where
             // The set covers only the frozen roots. Consult the selected
             // mutable state first, including its explicit tombstones.
             let mut absent_by_owner = HashMap::new();
-            for (i, row) in batch.iter().enumerate() {
-                match segments.selection(io, &row.key, source)? {
+            let probes = batch
+                .iter()
+                .map(|row| row.key.as_slice())
+                .collect::<Vec<_>>();
+            let mut index = 0;
+            segments.selections(io, &probes, source, |key, actual| {
+                let i = index;
+                index += 1;
+                let row = batch.get(i).ok_or("extra ordinary overlay result")?;
+                if key != row.key {
+                    return Err("ordinary overlay returned a different key".into());
+                }
+                match actual {
                     Some(actual) => changed[i] = row.changed(actual.as_deref())?,
                     None if frozen_owners.is_some_and(|set| {
                         key_owner(&row.key, name).is_some_and(|owner| {
@@ -215,6 +225,10 @@ where
                     }
                     None => missing.push(i),
                 }
+                Ok(())
+            })?;
+            if index != batch.len() {
+                return Err("ordinary overlay did not exhaust its keys".into());
             }
             let keys: Vec<_> = missing.iter().map(|&i| batch[i].key.as_slice()).collect();
             lookups.physical += keys.len() as u64;
@@ -353,7 +367,7 @@ where
         if block.is_empty() && !base_end {
             let mut bytes = 0;
             base_end = pages::visit_after(io, base, base_after.as_deref(), &mut |k, v| {
-                if block.len() >= BATCH_KEYS || bytes >= BATCH_BYTES {
+                if block.len() >= LOOKUP_BATCH_KEYS || bytes >= BATCH_BYTES {
                     return Ok(false);
                 }
                 bytes += k.len() + v.len();

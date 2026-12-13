@@ -2278,7 +2278,7 @@ export class ParticipantMissionHost {
     // Even an observational calculation reply is a citable snapshot with its
     // own original receipt. Keep these reads on the retained replay path.
     const calculationInspection = call.tool === 'rh_mission_calculation'
-      && ['usage', 'read', 'list', 'continuation', 'delivery_read', 'code_mode_list', 'code_mode_receipt', 'readOperation'].includes(String(argumentsObject.action))
+      && ['usage', 'read', 'list', 'continuation', 'delivery_read', 'code_mode_list', 'code_mode_receipt', 'poll', 'readOperation'].includes(String(argumentsObject.action))
     let calculationReadReturned = false
     let output: JsonObject
     let authorizedRunId: string | null = null
@@ -2368,7 +2368,8 @@ export class ParticipantMissionHost {
           const control = this.requireControl()
           const transfer = () => {
             ownerDispatchStarted = true
-            return this.bridge.shareParticipantFiles(messageRequest, binding, execution.workspaceRoot, originalId, context.signal)
+            return timeParticipantStage(timings, 'bridge_call', () =>
+              this.bridge.shareParticipantFiles(messageRequest, binding, execution.workspaceRoot, originalId, context.signal))
           }
           // Restoring files reads the immutable Capture and writes only inside this
           // worker's workspace. Other participants can keep filing during the copy.

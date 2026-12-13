@@ -772,6 +772,91 @@ where
     Ok(())
 }
 
+/// A closed interval in the existing ordered encoding. The caller owns the
+/// original ordinal so it can omit probes already excluded by its run filter.
+pub(crate) struct SeekWindow<'a> {
+    pub ordinal: usize,
+    pub lower: &'a [u8],
+    pub upper: &'a [u8],
+}
+
+/// Find the greatest entry in each disjoint window, emitting hits only.
+/// The caller supplies an authenticated, ordered forest. Each window belongs
+/// to the last root whose first key is <= its upper bound. Earlier roots
+/// cannot win even when a key's history spans pages: this root contains at
+/// least that first key, strictly greater than every key of an earlier root.
+/// If its last key precedes the lower bound, the authenticated fences alone
+/// prove absence. The same partition applies at every checked branch.
+pub(crate) fn visit_predecessors<I, F>(
+    io: &mut I,
+    roots: &[Root],
+    windows: &[SeekWindow<'_>],
+    visit: &mut F,
+) -> PageResult<()>
+where
+    I: PageIo + ?Sized,
+    F: FnMut(usize, &[u8], &[u8]) -> PageResult<()>,
+{
+    for (i, window) in windows.iter().enumerate() {
+        check_key(window.lower)?;
+        check_key(window.upper)?;
+        if window.lower > window.upper || (i != 0 && windows[i - 1].upper >= window.lower) {
+            return Err(fail("predecessor windows must be ordered and disjoint"));
+        }
+    }
+    visit_predecessor_forest(io, roots, windows, visit)
+}
+
+fn visit_predecessor_forest<I, F>(
+    io: &mut I,
+    roots: &[Root],
+    windows: &[SeekWindow<'_>],
+    visit: &mut F,
+) -> PageResult<()>
+where
+    I: PageIo + ?Sized,
+    F: FnMut(usize, &[u8], &[u8]) -> PageResult<()>,
+{
+    let Some(first) = roots.first() else {
+        return Ok(());
+    };
+    let mut at = windows.partition_point(|w| w.upper < first.first.as_slice());
+    for (index, root) in roots.iter().enumerate() {
+        if at == windows.len() {
+            break;
+        }
+        let end = roots.get(index + 1).map_or(windows.len(), |next| {
+            at + windows[at..].partition_point(|w| w.upper < next.first.as_slice())
+        });
+        let group = &windows[at..end];
+        at = end;
+        let keep = group.partition_point(|w| w.lower <= root.last.as_slice());
+        if keep == 0 {
+            continue;
+        }
+        let selected = &group[..keep];
+        match load_shared(io, root)?.as_ref() {
+            Page::Branch { children, .. } => {
+                visit_predecessor_forest(io, children, selected, visit)?;
+            }
+            Page::Leaf(rows) => {
+                let mut rest = rows.as_slice();
+                for window in selected {
+                    let next = rest.partition_point(|row| row.0.as_slice() <= window.upper);
+                    if next != 0 {
+                        let (key, value) = &rest[next - 1];
+                        if key.as_slice() >= window.lower {
+                            visit(window.ordinal, key, value)?;
+                        }
+                        rest = &rest[next..];
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Lower-bound seek, or upper-bound seek when `reverse`; `strict` excludes an
 /// equal bound. A missing bound seeks the first/last entry. No whole-map sort.
 pub fn seek<I: PageIo + ?Sized>(

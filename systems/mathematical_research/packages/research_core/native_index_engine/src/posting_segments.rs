@@ -16,6 +16,7 @@ const BLOCK_ROWS: usize = 256;
 const BLOCK_BYTES: usize = 256 * 1024;
 const MAX_ENTRY_WEIGHT: usize = MAX_LOGICAL_KEY + pages::MAX_VALUE_BYTES + 64;
 const FILTER_BYTES: usize = 64;
+pub(crate) const LOOKUP_BATCH_KEYS: usize = 1024;
 type Selected = Option<Vec<u8>>;
 type Posting = (Vec<u8>, Selected);
 
@@ -59,19 +60,22 @@ fn valid_row(row: &Row) -> Result<()> {
 // Normal coordinates are prefix-free tuples (arbitrary binary key, cut).
 // Use the ordinal lane if the exact framing would exceed an old page limit.
 fn encoded(point: &Point) -> Option<Vec<u8>> {
-    let n = 10 + point.key.len() + point.key.iter().filter(|&&v| v == 0).count();
+    coordinate(&point.key, point.cut)
+}
+fn coordinate(key: &[u8], cut: u64) -> Option<Vec<u8>> {
+    let n = 10 + key.len() + key.iter().filter(|&&v| v == 0).count();
     if n > pages::MAX_KEY_BYTES {
         return None;
     }
     let mut raw = Vec::with_capacity(n);
-    for &b in &point.key {
+    for &b in key {
         raw.push(b);
         if b == 0 {
             raw.push(255);
         }
     }
     raw.extend([0, 0]);
-    raw.extend(point.cut.to_be_bytes());
+    raw.extend(cut.to_be_bytes());
     Some(raw)
 }
 fn normal_point(raw: &[u8]) -> Result<Point> {
@@ -98,9 +102,12 @@ fn normal_point(raw: &[u8]) -> Result<Point> {
     })
 }
 fn normal_value(v: &[u8]) -> Result<Selected> {
+    Ok(normal_value_ref(v)?.map(<[u8]>::to_vec))
+}
+fn normal_value_ref(v: &[u8]) -> Result<Option<&[u8]>> {
     match v.split_first() {
         Some((&0, [])) => Ok(None),
-        Some((&1, bytes)) => Ok(Some(bytes.to_vec())),
+        Some((&1, bytes)) => Ok(Some(bytes)),
         _ => Err(error("normal posting value framing")),
     }
 }
@@ -745,9 +752,9 @@ impl Segments {
         Ok(())
     }
 
-    /// Stage planning emits thousands of sorted field/term keys for the same
-    /// owner. Reuse the authenticated run selection for adjacent equal owner
-    /// suffixes. Colliding suffixes only increase the number of full searches.
+    /// Resolve a sorted writer batch against this exact physical view. Every
+    /// key is validated before the first callback. No result or page pointer
+    /// survives the next block's possible compaction.
     pub(crate) fn selections<I: PageIo + ?Sized, F>(
         &self,
         io: &mut I,
@@ -765,31 +772,120 @@ impl Segments {
                 return Err(error("batched selections must be strictly ordered"));
             }
         }
-        if cut == self.base_cut {
-            for key in keys {
-                visit(key, None)?
+        // A wide value can share its logical key with a normal value at a
+        // different cut. Preserve the complete two-lane selection in that
+        // case, and for keys whose normal framing would truncate a bound.
+        let wide = self.visible().any(|run| run.wide.start != run.wide.end);
+        for batch in keys.chunks(LOOKUP_BATCH_KEYS) {
+            if cut == self.base_cut {
+                for key in batch {
+                    visit(key, None)?;
+                }
+            } else if batch.len() == 1 || wide {
+                for key in batch {
+                    visit(key, self.selection(io, key, cut)?)?;
+                }
+            } else {
+                self.normal_selections(io, batch, cut, &mut visit)?;
             }
-            return Ok(());
         }
+        Ok(())
+    }
+
+    fn normal_selections<I: PageIo + ?Sized, F>(
+        &self,
+        io: &mut I,
+        keys: &[&[u8]],
+        cut: u64,
+        visit: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[u8], Option<Selected>) -> Result<()>,
+    {
+        // Ordinary booleans and temporal digests fit in 32 bytes. Never
+        // accumulate a batch of maximum-sized payloads in memory. Revisit
+        // an exceptional winner through the scalar path at delivery.
+        enum Payload {
+            Buffered(Selected),
+            Revisit,
+        }
+        struct Winner {
+            cut: u64,
+            payload: Payload,
+        }
+        let mut queries = Vec::with_capacity(keys.len());
         let mut last_suffix = None;
-        let mut eligible = Vec::new();
+        let mut signature = [0; 3];
         for &key in keys {
+            let Some(upper) = coordinate(key, cut) else {
+                for key in keys {
+                    visit(key, self.selection(io, key, cut)?)?;
+                }
+                return Ok(());
+            };
             let suffix = &key[key.len().saturating_sub(32)..];
             if last_suffix != Some(suffix) {
-                let signature = stamp(key);
-                eligible.clear();
-                for run in self.visible() {
-                    if run.min_cut <= cut && run.may_contain(&signature)? {
-                        eligible.push(run)
-                    }
-                }
+                signature = stamp(key);
                 last_suffix = Some(suffix);
             }
-            let mut value = None;
-            for &run in &eligible {
-                Self::consider(io, run, key, cut, &mut value)?
+            queries.push((upper, signature));
+        }
+        let mut winners: Vec<Option<Winner>> = (0..keys.len()).map(|_| None).collect();
+        let mut windows = Vec::with_capacity(keys.len());
+        for run in self.visible() {
+            if run.min_cut > cut {
+                continue;
             }
-            visit(key, value.map(|row| row.value))?;
+            windows.clear();
+            let floor = run.normal.after.as_deref();
+            for (i, (upper, signature)) in queries.iter().enumerate() {
+                if !run.may_contain(signature)?
+                    || winners[i].as_ref().is_some_and(|w| w.cut > run.max_cut)
+                    || floor.is_some_and(|f| upper.as_slice() <= f)
+                {
+                    continue;
+                }
+                // The escaped logical key plus terminator is prefix-free.
+                // All cuts for this key, and no other valid coordinate, lie
+                // between that prefix and the requested big-endian cut.
+                windows.push(pages::SeekWindow {
+                    ordinal: i,
+                    lower: &upper[..upper.len() - 8],
+                    upper,
+                });
+            }
+            pages::visit_predecessors(io, &run.normal.roots, &windows, &mut |i, raw, value| {
+                if floor.is_some_and(|f| raw <= f) {
+                    return Ok(());
+                }
+                let upper = &queries[i].0;
+                if raw.len() != upper.len() || !raw.starts_with(&upper[..upper.len() - 8]) {
+                    return Err(error("normal coordinate framing"));
+                }
+                let at = u64::from_be_bytes(raw[raw.len() - 8..].try_into().unwrap());
+                let selected = normal_value_ref(value)?;
+                if let Some(winner) = &winners[i] {
+                    match winner.cut.cmp(&at) {
+                        Ordering::Equal => return Err(error("duplicate selected posting cut")),
+                        Ordering::Greater => return Ok(()),
+                        Ordering::Less => (),
+                    }
+                }
+                let payload = match selected {
+                    Some(bytes) if bytes.len() > 32 => Payload::Revisit,
+                    _ => Payload::Buffered(selected.map(<[u8]>::to_vec)),
+                };
+                winners[i] = Some(Winner { cut: at, payload });
+                Ok(())
+            })?;
+        }
+        for (&key, winner) in keys.iter().zip(winners) {
+            let selected = match winner.map(|w| w.payload) {
+                None => None,
+                Some(Payload::Buffered(value)) => Some(value),
+                Some(Payload::Revisit) => self.selection(io, key, cut)?,
+            };
+            visit(key, selected)?;
         }
         Ok(())
     }

@@ -1,5 +1,8 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
+#[path = "posting_segments_scale.rs"]
+mod scale;
+
 #[derive(Default)]
 struct Mem {
     pages: BTreeMap<u64, Vec<u8>>,
@@ -96,6 +99,21 @@ fn key(n: usize) -> Vec<u8> {
     k.extend((n as u64).to_be_bytes());
     k
 }
+fn assert_batch_matches(s: &Segments, io: &mut Mem, keys: &[Vec<u8>], cut: u64) {
+    let probes = keys.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let mut expected = probes
+        .iter()
+        .map(|k| (*k, s.selection(io, k, cut).unwrap()))
+        .collect::<Vec<_>>()
+        .into_iter();
+    io.cache.clear();
+    s.selections(io, &probes, cut, |k, selected| {
+        assert_eq!(Some((k, selected)), expected.next(), "cut {cut}");
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(expected.next(), None);
+}
 #[test]
 fn partial_merges_history_order_and_physical_reclamation() {
     let mut s = Segments::new(15);
@@ -104,6 +122,7 @@ fn partial_merges_history_order_and_physical_reclamation() {
     let mut snapshots = BTreeMap::new();
     let mut source = BTreeMap::new();
     let mut partial = false;
+    let probes = (0..1100).map(key).collect::<Vec<_>>();
     for cut in 16..46 {
         let entries = (0..200)
             .map(|j| {
@@ -134,6 +153,9 @@ fn partial_merges_history_order_and_physical_reclamation() {
         let raw = serde_json::to_vec(&s).unwrap();
         s = serde_json::from_slice(&raw).unwrap();
         io.cache.clear();
+        if s.visible().any(|r| r.normal.after.is_some()) {
+            assert_batch_matches(&s, &mut io, &probes, cut);
+        }
     }
     assert!(partial && io.retired > 0);
     assert_eq!(s.audit_role(&mut io).unwrap(), history.len() as u64);
@@ -166,6 +188,7 @@ fn partial_merges_history_order_and_physical_reclamation() {
             .collect::<Vec<_>>()
     );
     for (&cut, truth) in snapshots.iter().step_by(4) {
+        assert_batch_matches(&s, &mut io, &probes, cut);
         for i in (0..1087).step_by(19) {
             let k = key(i);
             assert_eq!(
@@ -221,12 +244,14 @@ fn wide_key_prefixes_full_values_binary_order_and_base_tombstones() {
         first.len() + second.len()
     );
     let mut truth = base.clone();
+    let probes = first.keys().cloned().collect::<Vec<_>>();
     for (cut, m) in [
         (31, BTreeMap::new()),
         (32, first),
         (33, second),
         (34, BTreeMap::new()),
     ] {
+        assert_batch_matches(&s, &mut io, &probes, cut);
         for (k, v) in m {
             if let Some(v) = v {
                 truth.insert(k, v);
@@ -320,6 +345,184 @@ fn batched_queries_reuse_a_filtered_suffix_without_changing_scope() {
         .is_err()
     );
     assert!(!called);
+}
+
+#[test]
+fn exact_windows_across_roots_leaves_cut_floors_and_binary_prefixes() {
+    let mut io = Mem::default();
+    let mut run = Run::default();
+    // One key spans several leaves and roots. Its consumed frontier lies
+    // inside the first leaf. A neighboring prefix must never supply a hit.
+    for start in (21..86).step_by(5) {
+        let rows = (start..start + 5)
+            .map(|cut| Row {
+                point: Point { key: vec![0], cut },
+                value: match cut % 4 {
+                    0 => None,
+                    1 => Some(vec![]),
+                    2 => Some(vec![cut as u8; 33]),
+                    _ => Some(vec![cut as u8; 32]),
+                },
+            })
+            .collect();
+        run.append(&mut io, rows).unwrap();
+    }
+    run.discard(
+        &mut io,
+        &Point {
+            key: vec![0],
+            cut: 23,
+        },
+    )
+    .unwrap();
+    assert!(run.normal.after.is_some() && run.normal.roots.len() > 1);
+    let mut s = Segments::new(20);
+    s.latest_cut = 85;
+    s.levels.push(Level {
+        ready: vec![run],
+        merging: None,
+    });
+    let keys = vec![
+        vec![],
+        vec![0],
+        vec![0, 0],
+        vec![0, 1],
+        vec![0, 255],
+        vec![1],
+        vec![255],
+    ];
+    // A second ready run gives each adjacent key a real selected value.
+    let mut neighbors = Run::default();
+    neighbors
+        .append(
+            &mut io,
+            keys.iter()
+                .enumerate()
+                .filter(|(i, _)| *i != 1)
+                .map(|(i, key)| Row {
+                    point: Point {
+                        key: key.clone(),
+                        cut: 24,
+                    },
+                    value: Some(vec![i as u8]),
+                })
+                .collect(),
+        )
+        .unwrap();
+    s.levels[0].ready.push(neighbors);
+    s.check().unwrap();
+    coverage(&s, &mut io);
+    for cut in 20..=85 {
+        assert_batch_matches(&s, &mut io, &keys, cut);
+    }
+    let mut oversized = keys;
+    oversized.push(vec![255; MAX_LOGICAL_KEY]);
+    assert_batch_matches(&s, &mut io, &oversized, 85);
+}
+
+#[test]
+fn exact_windows_reject_invalid_probes_damaged_hits_and_duplicate_cuts() {
+    let mut io = Mem::default();
+    let mut s = Segments::new(1);
+    apply(&mut s, &mut io, 2, vec![(b"x".to_vec(), None)]);
+    let probes: &[&[u8]] = &[b"w", b"x", b"y"];
+    for (bad, cut) in [(probes, 0), (probes, 3), (&[b"x".as_slice(), b"x"][..], 2)] {
+        assert!(s.selections(&mut io, bad, cut, |_, _| panic!()).is_err());
+    }
+    let oversized = vec![0; MAX_LOGICAL_KEY + 1];
+    assert!(
+        s.selections(&mut io, &[b"w", &oversized], 2, |_, _| panic!())
+            .is_err()
+    );
+    let mut called = 0;
+    let stop = s.selections(&mut io, probes, 2, |_, _| {
+        called += 1;
+        Err(error("intentional delivery failure"))
+    });
+    assert_eq!(called, 1);
+    assert_eq!(stop.unwrap_err(), error("intentional delivery failure"));
+
+    let reject = |s: &Segments, io: &mut Mem| {
+        let scalar = s.selection(io, b"x", 2).unwrap_err();
+        io.cache.clear();
+        let batched = s.selections(io, probes, 2, |_, _| Ok(())).unwrap_err();
+        assert_eq!(batched, scalar);
+    };
+    let run = s.levels[0].ready[0].clone();
+    s.levels[0].ready.push(run.clone());
+    reject(&s, &mut io);
+    s.levels[0].ready.pop();
+    let root = &run.normal.roots[0];
+    *io.pages.get_mut(&root.id).unwrap().last_mut().unwrap() ^= 1;
+    io.cache.clear();
+    reject(&s, &mut io);
+    // Page hashes are valid while the selected coordinate or value is not.
+    let coord = coordinate(b"x", 2).unwrap();
+    for row in [
+        (coord[..coord.len() - 1].to_vec(), vec![0]),
+        (coord, vec![0, 1]),
+    ] {
+        s.levels[0].ready[0].normal.roots[0] = pages::bulk_leaf(&mut io, vec![row]).unwrap();
+        reject(&s, &mut io);
+    }
+}
+
+#[test]
+fn gap_proofs_use_authenticated_fences_and_fail_on_selected_damage() {
+    let mut io = Mem::default();
+    let mut run = Run::default();
+    let key = |n| {
+        let mut raw = vec![n];
+        raw.extend([b'z'; 32]); // every query passes the same run filter
+        raw
+    };
+    let rows = |a, b| {
+        [a, b]
+            .into_iter()
+            .map(|n| Row {
+                point: Point {
+                    key: key(n),
+                    cut: 2,
+                },
+                value: None,
+            })
+            .collect()
+    };
+    run.append(&mut io, rows(1, 3)).unwrap();
+    let left = run.normal.roots[0].id;
+    run.append(&mut io, rows(9, 11)).unwrap();
+    let parent = run.normal.roots[0].id;
+    let mut s = Segments::new(1);
+    s.latest_cut = 2;
+    s.levels.push(Level {
+        ready: vec![run],
+        merging: None,
+    });
+    s.check().unwrap();
+    let absent = |io: &mut Mem, n| {
+        let mut count = 0;
+        s.selections(io, &[&key(n), &key(5)], 2, |_, result| {
+            assert_eq!(result, None);
+            count += 1;
+            Ok(())
+        })?;
+        assert_eq!(count, 2);
+        Ok::<_, String>(())
+    };
+    let removed = io.pages.remove(&left).unwrap();
+    io.cache.clear();
+    // The scalar predecessor touches the damaged sibling. The authenticated
+    // branch proves the gap (3, 9) without consuming that sibling's body.
+    assert!(s.selection(&mut io, &key(4), 2).is_err());
+    absent(&mut io, 4).unwrap();
+    assert!(absent(&mut io, 2).is_err()); // within [1, 3], body required
+    assert!(s.audit_role(&mut io).is_err());
+    io.pages.insert(left, removed);
+    io.cache.clear();
+    absent(&mut io, 2).unwrap();
+    *io.pages.get_mut(&parent).unwrap().last_mut().unwrap() ^= 1;
+    io.cache.clear();
+    assert!(absent(&mut io, 4).is_err());
 }
 
 #[test]
