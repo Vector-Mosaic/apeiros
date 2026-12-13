@@ -24,6 +24,7 @@ import { CalculationDeployment } from './participant-calculation-deployment.js'
 import { ParticipantCalculations, calculationInlineCommand, calculationPlanDigest, type CalculationPlan } from './participant-calculations.js'
 import { createParticipantRuntime, type ParticipantRuntime } from './participant-runtime.js'
 import { ParticipantControl } from './participant-control.js'
+import type { ParticipantTimings } from './participant-timing.js'
 import type { ParticipantBoundaryFactory, ParticipantBoundaryCallbacks, ParticipantNativeExecution } from './participant-host.js'
 import { readRhObservationRows, readRhObservationContent } from './observation-store.js'
 
@@ -1160,6 +1161,45 @@ async function verifyInstalledCenter(plan: CalculationPlan, calculation: JsonObj
   return { identity: digests.get('report.json'), response: digests.get('center.expected'), rows: result.rows }
 }
 
+/** Read the real Host publication through the separately shipped operational reader. */
+async function calculationTimings(config: MissionHostConfig, execution: JsonObject) {
+  const incarnation = (execution.observationIncarnations as string[]).at(-1)
+  assert.ok(incarnation)
+  await waitFor(async () => (await readRhObservationRows(config.runtimeDir, incarnation, 0, 1))
+    .manifest.clean_shutdown, 'the calculation observation drain')
+  const source = [
+    'import json,sys',
+    'sys.path.insert(0,sys.argv[1])',
+    'from systems.workstation_control.packages.rh_observation.operational_performance import operation_timings_page',
+    'params=dict(include_host=True,incarnation=sys.argv[4],category="other",limit=50)',
+    'rows=[]',
+    'while True:',
+    ' page=operation_timings_page(sys.argv[2],sys.argv[3],params,cursor_key="fixture-calculation-timings")',
+    ' rows.extend(r for r in page["items"] if r["method"]=="rh_mission/participant_operation_timing" and r["tool"]=="rh_mission_calculation")',
+    ' if not page["has_more"]: break',
+    ' params["cursor"]=page["next_cursor"]',
+    'print(json.dumps(rows))',
+  ].join('\n')
+  const done = spawnSync(config.pythonPath, ['-I', '-B', '-c', source, SOURCE_ROOT, config.runtimeDir,
+    config.missionId, incarnation], { cwd: SOURCE_ROOT, encoding: 'utf8' })
+  assert.equal(done.status, 0, done.stderr)
+  const rows = (JSON.parse(done.stdout) as unknown[]).map(object)
+  return (id: string, action: string): ReturnType<ParticipantTimings['snapshot']> => {
+    const hits = rows.filter(row => row.operation_id === id)
+    assert.equal(hits.length, 1, 'one Host timing per original calculation call')
+    const row = hits[0]!
+    assert.equal(row.epoch_id, execution.executionId)
+    assert.equal(row.thread_id, execution.nativeThreadId)
+    assert.equal(row.action, action)
+    assert.ok(Array.isArray(row.stages))
+    return Object.fromEntries(row.stages.map(object).map(({ stage, calls, failed_calls, wall_inclusive_seconds }) => {
+      assert.ok(typeof stage === 'string' && typeof calls === 'number' && typeof failed_calls === 'number'
+        && typeof wall_inclusive_seconds === 'number' && Number.isFinite(wall_inclusive_seconds) && wall_inclusive_seconds >= 0)
+      return [stage, { calls, failed_calls, wall_inclusive_seconds }] as const
+    }))
+  }
+}
+
 async function retainedCalculation(context: test.TestContext, installed: boolean) {
   const predecessor = installed ? process.env.VM_RH_TEST_PREVIOUS_RELEASE : undefined
   const previous = predecessor !== undefined ? await previousInstalledHost(predecessor) : undefined
@@ -1170,7 +1210,7 @@ async function retainedCalculation(context: test.TestContext, installed: boolean
   const live = await h.awaitStatus(first, value => executions(value).some(item => item.phase === 'running'))
   const original = executions(live)[0]!
   const executionId = String(original.executionId)
-  const call = (input: JsonObject) => h.native.invokeTool(executionId, 'rh_mission_calculation', input)
+  const call = (input: JsonObject, callId?: string) => h.native.invokeTool(executionId, 'rh_mission_calculation', input, callId)
   const before = await call({ action: 'usage' })
   assert.equal(before.success, true, JSON.stringify(before.body))
   const hold = randomUUID()
@@ -1327,7 +1367,8 @@ async function retainedCalculation(context: test.TestContext, installed: boolean
     assert.equal(refused.body.registration_effect, 'none')
     assert.equal(refused.directive, undefined)
   }
-  const launch = await call(request)
+  const launchId = randomUUID(), readId = randomUUID(), repeatId = randomUUID()
+  const launch = await call(request, launchId)
   assert.equal(launch.success, true, JSON.stringify(launch.body))
   assert.equal(launch.body.status, 'launch_requested')
   assert.ok(launch.directive)
@@ -1339,7 +1380,7 @@ async function retainedCalculation(context: test.TestContext, installed: boolean
   assert.equal(done.status, 0, done.stderr)
   h.native.commandAdmitted = true
   h.native.settle()
-  const read = await call({ action: 'read', execution_id: executionId, calculation_id: plan.calculationId })
+  const read = await call({ action: 'read', execution_id: executionId, calculation_id: plan.calculationId }, readId)
   assert.equal(read.success, true, JSON.stringify(read.body))
   const diagnostics = object(read.body.diagnostics)
   assert.equal(object(diagnostics.execution).result, 'completed')
@@ -1352,7 +1393,7 @@ async function retainedCalculation(context: test.TestContext, installed: boolean
     assert.equal(object(diagnostics.progress).ratePerSecond, 2)
     assert.equal(await fs.promises.readFile(path.join(workspace, 'answer.txt'), 'utf8'), '42')
   }
-  const repeated = await call(request)
+  const repeated = await call(request, repeatId)
   assert.equal(repeated.success, true, JSON.stringify(repeated.body))
   assert.equal(repeated.body.status, 'existing_launch')
   assert.equal(repeated.directive, undefined)
@@ -1360,6 +1401,25 @@ async function retainedCalculation(context: test.TestContext, installed: boolean
   assert.deepEqual(repeated.body.target, calculation.target)
   h.signalStop()
   await h.finish(second)
+  if (!installed) {
+    const measurement = await calculationTimings(h.config, execution)
+    const launchStages = measurement(launchId, 'register')
+    for (const stage of ['calculation', 'calculation_hold', 'calculation_hold_queue', 'calculation_support',
+      'calculation_launch_request', 'calculation_publication', 'calculation_publication_queue'] as const) {
+      assert.equal(launchStages[stage]?.calls, 1, stage)
+      assert.equal(launchStages[stage]?.failed_calls, 0, stage)
+    }
+    assert.equal(launchStages.writer_admission?.calls, 2)
+    assert.equal(launchStages.writer_queue?.calls, 2)
+    assert.equal(launchStages.writer_queue?.wall_inclusive_seconds, launchStages.calculation_hold_queue!.wall_inclusive_seconds
+      + launchStages.calculation_publication_queue!.wall_inclusive_seconds)
+    const recovered = measurement(repeatId, 'register')
+    assert.equal(recovered.calculation_hold_queue?.calls, 1)
+    assert.equal(recovered.calculation_publication_queue, undefined)
+    assert.equal(recovered.writer_queue?.calls, 1)
+    assert.equal(measurement(readId, 'read').writer_queue, undefined)
+    assert.equal(measurement(trialCall, 'usage').calculation?.calls, 1, 'replaying a trial adds no timing')
+  }
   if (closed) {
     const latest = await state()
     assert.equal(latest.bootstrapOperationId, closed.bootstrapOperationId)

@@ -344,7 +344,13 @@ def main(argv=None):
                              "in both roles and reuse a matching sealed release's frozen inventory when "
                              "available. SIGINT or SIGTERM stops after a range. Repeat with the same "
                              "snapshot, operation directory, option and limit to resume.")
+    parser.add_argument("--parallel", action="store_true",
+                        help="With --include-normal, use private readers pinned to the same WAL or sealed "
+                             "snapshot. Writers can advance but WAL reclamation may wait. A signal stops "
+                             "dispatch and saves the in-flight prefix. Resume requires the same snapshot.")
     args = parser.parse_args(argv)
+    if args.parallel and not args.include_normal:
+        parser.error("--parallel requires --include-normal")
     directory = args.operation.resolve(strict=True)
     workspace = args.workspace.resolve(strict=True)
     if directory == workspace or workspace in directory.parents or directory in workspace.parents:
@@ -376,8 +382,13 @@ def main(argv=None):
                 index = native_store_profile.index(connection, binding["owner_content_index"], source_cut=cut)
                 return index.bridge.call("rhx_read", index.descriptor, request)
         try:
-            receipt = generate(read, directory, limit=args.limit, progress=progress,
-                               include_normal=args.include_normal, release=args.release)
+            if args.parallel:
+                from .parallel_ordinary_owner_census import generate_parallel
+                receipt = generate_parallel(store, args.project, directory, release=args.release,
+                                            limit=args.limit, progress=progress, stopped=lambda: stopped)
+            else:
+                receipt = generate(read, directory, limit=args.limit, progress=progress,
+                                   include_normal=args.include_normal, release=args.release)
         except KeyboardInterrupt:
             return 130
     print(json.dumps(receipt), flush=True)

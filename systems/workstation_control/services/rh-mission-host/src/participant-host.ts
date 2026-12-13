@@ -44,7 +44,7 @@ import { exactOwnerRetrievalHandle, intermediateCaseKindRefusal, intermediateSec
 import { openingMissionHandle, planOpeningDelivery } from './opening-delivery.js'
 import { ParticipantSendRequestError, participantDigest, participantMessageId, type ParticipantCommunications, type ParticipantInputOpportunity } from './participant-communications.js'
 import { ParticipantAdmissionDeniedError } from './participant-control.js'
-import { ParticipantTimings, timedParticipantTool, timeParticipantStage } from './participant-timing.js'
+import { ParticipantTimings, timedParticipantTool, timeParticipantStage, type WriterTimings } from './participant-timing.js'
 import { CalculationReadFieldError, calculationReadFieldError, type CalculationRecord } from './participant-calculations.js'
 import { readLostCalculationProof } from './participant-stopped-calculation.js'
 import { ParticipantA1Archive, a1ArchiveIntent, type A1ArchiveInputs, type A1ScientificSource } from './participant-a1-archive.js'
@@ -99,7 +99,7 @@ export interface ParticipantBoundaryFactory {
 
 /** Operational restrictions are independent of scientific authority and proof state. */
 export interface ParticipantOperationalControl {
-  admit<T>(admission: () => Promise<T>, order?: 'ordered' | 'scientific_material', timings?: ParticipantTimings): Promise<T>
+  admit<T>(admission: () => Promise<T>, order?: 'ordered' | 'scientific_material', timings?: WriterTimings): Promise<T>
   settle<T>(settlement: () => Promise<T>, order?: 'ordered' | 'scientific_material' | 'materialization'): Promise<T>
   blocked(): boolean
   isShuttingDown?(): boolean
@@ -123,7 +123,7 @@ export interface ParticipantToolOwners {
   responsibilityChanged(responsibilityId: string): Promise<void>
   organizationChanged(event: { operationId: string; operation: string; changes: unknown[] }): Promise<JsonObject[]>
   proofAttention(notices: Role1ProofNotice[]): Promise<void>
-  calculation(request: unknown, caller: ParticipantBinding, operationId: string): Promise<JsonObject>
+  calculation(request: unknown, caller: ParticipantBinding, operationId: string, timings?: ParticipantTimings): Promise<JsonObject>
   /** Closed custody is supplied only after failed recovery is proved unbound and
    * physically closed; an absent boundary is not itself that authorization. */
   stopCalculations(executionId: string, pauseOperationId: string, closedCustodyId?: string, quotaOnly?: boolean,
@@ -1062,7 +1062,8 @@ export class ParticipantMissionHost {
     throw absent
   }
 
-  async withCalculationRegistration(caller: ParticipantBinding, originalId: string, register: () => Promise<JsonObject>): Promise<JsonObject> {
+  async withCalculationRegistration(caller: ParticipantBinding, originalId: string, register: () => Promise<JsonObject>,
+    timings?: ParticipantTimings): Promise<JsonObject> {
     const execution = this.lookupExecution(caller.executionId)
     const call = this.activeToolCalls.get(originalId)
     if (!execution?.nativeThreadId || execution.participantId !== caller.participantId
@@ -1074,7 +1075,7 @@ export class ParticipantMissionHost {
     let acquired = false
     let previouslyHeld = true
     try {
-      const ready = await this.requireControl().admit(async () => {
+      const ready = await this.requireControl().admit(() => timeParticipantStage(timings, 'calculation_hold', async () => {
         holds.add(originalId)
         this.calculationRegistrationHolds.set(execution.executionId, holds)
         const before = await boundary.readManagedParticipantState(execution.nativeThreadId!)
@@ -1088,7 +1089,7 @@ export class ParticipantMissionHost {
           && (held.familyAdmittedTools ?? member.admittedTools) === member.admittedTools
           && (held.familyActiveInference ?? member.activeInference) === member.activeInference
           && (held.familyActiveOwnerOperations ?? member.activeOwnerOperations) === member.activeOwnerOperations
-      })
+      }), 'ordered', timings?.calculationWriter('calculation_hold_queue'))
       if (!ready) return { state: 'pending', operation_id: originalId,
         reason: 'another_admitted_native_action_prevents_registration', registration_effect: 'none' }
       // Source and retained-history examination keeps only this execution held.
@@ -2386,14 +2387,15 @@ export class ParticipantMissionHost {
         const invalidRead = calculationReadFieldError(argumentsObject)
         if (invalidRead) throw invalidRead
         const action = object(call.arguments, 'calculation request').action
-        const dispatch = () => this.requireTools().calculation(call.arguments, recipient, originalId)
+        const dispatch = () => timeParticipantStage(timings, 'calculation', () =>
+          this.requireTools().calculation(call.arguments, recipient, originalId, timings))
         this.activeToolCalls.set(originalId, { executionId, nativeThreadId: call.threadId, turnId: text(call.turnId, 'native registration turn'), callId: call.callId })
         try {
           // The calculation owner checks authority and can never dispatch command control
           // against the authenticated caller's own execution. Preserve active pause and closure refusals.
           const needsWriter = ['write', 'interrupt', 'terminate'].includes(String(action))
             && (argumentsObject.execution_id !== executionId || this.requireControl().blocked())
-          output = needsWriter ? await this.requireControl().admit(dispatch) : await dispatch()
+          output = needsWriter ? await this.requireControl().admit(dispatch, 'ordered', timings) : await dispatch()
           if (output.managed_calculation_launch !== undefined) {
             if (output.status !== 'launch_requested' || (action !== 'launch' &&
                 !(action === 'register' && object(argumentsObject.plan, 'calculation plan').launch === true))) {

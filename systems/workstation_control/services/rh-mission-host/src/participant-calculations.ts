@@ -9,6 +9,7 @@ import { CalculationDeployment } from './participant-calculation-deployment.js'
 import { ParticipantOperationCustody, type ParticipantOperationState } from './participant-results.js'
 import type { LostCalculationProof } from './participant-stopped-calculation.js'
 import type { ParticipantClosedNativeCustody } from './participant-state.js'
+import { timeParticipantStage, type ParticipantTimings } from './participant-timing.js'
 
 /** References preserve the actual owner and identity; registration does not
  * certify their scientific content or create copies of the referenced work. */
@@ -95,7 +96,8 @@ export interface CalculationOwners {
   admissionHeld(caller: ParticipantBinding): Promise<boolean>
   /** Brief Host admission turn: refresh current control authority and the
    * original native hold, then publish this exact already-examined record. */
-  publishRegistration(caller: ParticipantBinding, action: 'write' | 'interrupt', publish: () => Promise<void>): Promise<void>
+  publishRegistration(caller: ParticipantBinding, action: 'write' | 'interrupt', publish: () => Promise<void>,
+    timings?: ParticipantTimings): Promise<void>
   authorizeDelivery(caller: ParticipantBinding, sourceExecutionId: string): Promise<void>
   publishDelivery(caller: ParticipantBinding, sourceExecutionId: string, publish: () => Promise<void>): Promise<void>
   control(target: CalculationTarget, operation: ManagedParticipantCommandOperation): Promise<ManagedParticipantCommandOutcome>
@@ -580,6 +582,8 @@ const registrationCodes = new Set([
 ])
 
 export class CalculationRegistrationAttempt {
+  constructor(readonly timings?: ParticipantTimings) {}
+
   stage: 'request' | 'native_admission' | 'inline_source' | 'plan_validation' | 'existing_registration'
     | 'authorization' | 'plan_support' | 'resume_materials' | 'launch_scope' | 'publication_admission'
     | 'publication' | 'native_hold_release' = 'request'
@@ -967,7 +971,7 @@ export class ParticipantCalculations {
         // new dispatch needs the executable package to still match this plan.
         await this.deployment.checkPackage(current.plan.parameters)
         current.automaticLaunch.operationId = operationId
-        await this.options.owners.publishRegistration(caller, current.plan.stop.action, () => this.write(current))
+        await this.options.owners.publishRegistration(caller, current.plan.stop.action, () => this.write(current), attempt.timings)
         return dispatch
       }
       if (issue) return { ...identity, status: 'launch_unconfirmed', reason: issue,
@@ -1003,7 +1007,8 @@ export class ParticipantCalculations {
       if (!(await this.options.owners.admissionHeld(caller))) throw new Error('calculation_registration_requires_native_hold')
       attempt.stage = 'plan_support'
       await this.deployment.checkPackage(plan.parameters)
-      const admission = await this.options.owners.readPlanSupport(caller, plan)
+      const admission = await timeParticipantStage(attempt.timings, 'calculation_support', () =>
+        this.options.owners.readPlanSupport(caller, plan))
       if (!['supported', 'unverified'].includes(admission.state) || admission.planDigest !== digest(plan)) throw new Error('calculation_source_support_binding_changed')
       if (plan.resumeFrom) {
         attempt.stage = 'resume_materials'
@@ -1049,7 +1054,7 @@ export class ParticipantCalculations {
       await this.options.owners.publishRegistration(caller, plan.stop.action, async () => {
         attempt.stage = 'publication'
         await this.write(record, attempt)
-      })
+      }, attempt.timings)
       return { record, created: true }
     })
   }
