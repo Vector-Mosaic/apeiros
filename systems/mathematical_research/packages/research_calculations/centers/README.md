@@ -393,13 +393,21 @@ same for the checked manifests. A worker can start its next block after
 the group is durable. The count advances for each committed block in
 the phase log. The latest snapshot covers the whole group. On reopening,
 only a valid manifest counts, and reassembly checks the data against its
-digest. A data file alone can be overwritten. Ordered reductions use
+digest. The active batch can recompute an unpublished block after
+interruption between the data and manifest writes. It gives no credit
+to a data file alone. The block must have its declared name and exact
+size and pass the regular-file checks. A missing acknowledged manifest,
+evidence of later center evaluation or unexpected scratch files stop
+recovery for inspection. Ordered reductions use
 the original input order regardless of completion order. An unexpected
 worker exit or publication failure aborts the run. Inspect the committed
 material before continuing.
 
-With `chart-fixed`, each complete plan has 1,008 consecutive blocks of
-64 rows. Recovery rebuilds the layout for exactly the missing wires.
+With `chart-fixed`, each complete plan has 31 consecutive blocks of
+2,048 rows and a last block of 1,024. Grouping these contiguous writes
+reduces the time spent saving a complete matrix. Each block still has
+its own manifest and digest. Recovery rebuilds the layout for exactly
+the missing wires.
 The coefficient generator shares one set of Fourier expansions across
 those wires. It can recompute shared intermediate charts while skipping
 every previously committed output row. Only an isolated child loads
@@ -411,7 +419,7 @@ A stop observed after geometry and before native dispatch leaves that
 layout to recompute. Once dispatched, the native call and the write of
 its checked groups drain before a requested stop returns. A forced
 interruption can repeat **all uncommitted wires in that one center**,
-up to 64,512 on a new plan. The 64-row file size is a recovery
+up to 64,512 on a new plan. The 2,048-row file size is a recovery
 granularity. The native call covers all missing rows together.
 
 Use the [Host's progress and continuation route](../README.md#launch-check-and-share).

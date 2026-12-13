@@ -19,7 +19,9 @@ geo = cf.geo
 METHOD = "chart-fixed"
 MODEL_ERROR = "6.46e-50"
 MODEL = math.ceil(F(MODEL_ERROR) * cf.U)
-BLOCK = 64
+# The native call has already evaluated all missing wires when it begins
+# publication. Coalesce contiguous rows while retaining independent digests.
+BLOCK = 2048
 
 
 def certificate():

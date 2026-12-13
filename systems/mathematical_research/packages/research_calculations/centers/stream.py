@@ -164,28 +164,48 @@ def active_state(active, plan_sha, *, jet, complete=False):
     require(case["plan_sha256"] == plan_sha and case["rows"] == geo.ROWS
             and case["labels"] == "plan", "active center differs from declared plan")
     blocks = binding["blocks"]
-    require(sorted(i for block in blocks.values() for i in block) == list(range(geo.ROWS)),
+    require(type(blocks) is dict
+            and all(type(block) is list and block and all(type(i) is int for i in block)
+                    for block in blocks.values())
+            and sorted(i for block in blocks.values() for i in block) == list(range(geo.ROWS)),
             "incorrect active orbit")
     digests = {"binding.json": q.sha(q.canonical(binding))}
-    rows = 0
+    finalized = complete or bool(members & {"partial/jets.json", "report.json",
+                                          "center.request", "center.expected"})
+    uncommitted = set()
+    rows = committed = 0
     # Reuse the numerical owner's checked block contents and exact identities.
     for key, indices in blocks.items():
         meta, data = f"partial/{key}.json", f"partial/{key}.q144"
         require(PART.fullmatch(meta) and PART.fullmatch(data), "invalid chart block name")
-        if not complete and meta not in members and data not in members:
+        size = len(indices) * geo.WIDTH * geo.COLUMNS
+        if meta not in members:
+            require(not finalized, "missing chart manifest after center evaluation")
+            if data in members:
+                # save_jets syncs the payloads before writing the manifests.
+                # A named, full-size payload alone gets neither credit nor a
+                # digest. The numerical owner regenerates and replaces it.
+                require(regular(active / data)[2] == size, "incorrect uncommitted chart size")
+                uncommitted.add(data)
             continue
         entry = unpack(active / meta)
         result = entry["result"]
         require(entry["run"] == digests["binding.json"] and entry["key"] == key
                 and len(result["errors"]) == len(indices) and data in members
-                and (active / data).stat().st_size == len(indices) * geo.WIDTH * geo.COLUMNS,
+                and regular(active / data)[2] == size,
                 "active chart checkpoint differs")
         if not complete:
             require(q.file_sha(active / data) == result["sha256"], "active chart data differs")
         digests[meta] = q.sha(q.canonical(envelope(entry)))
         digests[data] = result["sha256"]
         rows += len(indices)
-    require(members - FIXED == set(digests) - FIXED, "orphan chart data")
+        committed += 1
+    require(members - FIXED - uncommitted == set(digests) - FIXED, "orphan chart data")
+    if committed < len(blocks) and "progress.json" in members:
+        # The local snapshot may lag a manifest barrier, never lead it.
+        # Transferred checkpoints contain only bindings and partials.
+        saved = read(active / "progress.json")["completed"]
+        require(type(saved) is int and 0 <= saved <= committed, "missing acknowledged chart manifest")
     if complete:
         require(rows == geo.ROWS and FIXED <= members, "incomplete center output")
     return rows, digests

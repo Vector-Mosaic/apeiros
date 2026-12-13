@@ -26,12 +26,30 @@ u64 next_prime(u64 lower, bool three_mod_four = false) {
 template<class F> struct Checks {
     using Search = Hasse<F>;
     using Scratch = typename Search::Scratch;
+    using AffineLane = typename Search::AffineLane;
     using Row = typename Search::Row;
     using Probes = std::array<Probe, F::lanes>;
     using Evidence = std::array<Witnesses, F::lanes>;
     int paired = 0, fallback = 0;
     u64 checked = 0;
     u64 classified = 0, reduced_batches = 0;
+
+    // Force the production lookup for every point, including ordinates
+    // that a normal search never needs. Check canonicality separately
+    // from the projective comparisons, which reduce modulo p.
+    typename Search::Point point_at(const Search& s, const Scratch& work, int j) {
+        Row x,y;
+        for (int k=0; k<F::lanes; ++k) {
+            const auto view=s.paired_lane(work,k);
+            const auto p=Search::lane(s.p,k);
+            x[k]=view.x(j);
+            y[k]=view.y(j);
+            require(view.finite(j) && x[k]<p && y[k]<p, "invalid paired coordinate");
+        }
+        if constexpr (F::lanes==1)
+            require(work.points[j].z==s.one,"scalar point not affine");
+        return {Search::vector(x),Search::vector(y),s.one};
+    }
 
     // Count all points directly. Neither the quotient algebra nor a
     // discrete logarithm occurs in this independent small-field control.
@@ -145,7 +163,7 @@ template<class F> struct Checks {
         const auto unit=s.times(V{}+spacing,bits+1);
         const auto stride=s.times(V{}+u64(spacing*(2*m+1)),bits+1);
         auto check=[&](auto point,int at) {
-            auto& fast=reduced->points[at];
+            const auto fast=point_at(s,*reduced,at);
             auto z2=s.sq(point.z);
             require(!F::any(Search::zero_mask(point.z)) && !F::any(fast.z^s.one)
                     && !F::any(s.mul(fast.x,z2)^point.x)
@@ -188,24 +206,29 @@ template<class F> struct Checks {
                 const auto add = Search::unpack(s.add(a,b));
                 const auto sub = Search::unpack(s.sub(a,b));
                 const auto mul = Search::unpack(s.mul(a,b));
+                const auto loose = Search::unpack(s.loose_mul(a,b));
                 for (int k = 0; k < F::lanes; ++k) {
                     const u64 p = mod[k];
                     require(add[k] == (x[k]+y[k])%p, "addition mismatch");
                     require(sub[k] == (x[k]+p-y[k])%p, "subtraction mismatch");
                     require(mul[k] < p && (u128(mul[k]) << F::shift)%p == u128(x[k])*y[k]%p,
                             "noncanonical or incorrect Montgomery product");
+                    require(loose[k]<2*p && loose[k]%p==mul[k] && (F::lanes==1 || loose[k]),
+                            "incorrect loose representative");
                 }
             }
             // The center ladder delays reduction of additions. Include
             // the full loose range at the top of the allowed prime range.
-            for (int j=0; j<9; ++j) {
+            for (int j=0; j<18; ++j) {
                 for (int k=0; k<F::lanes; ++k) {
-                    x[k] = 9*mod[k]-1;
+                    x[k] = 18*mod[k]-1;
                     y[k] = (j+1)*mod[k]-(k%2 ? 2 : 1);
                 }
                 const auto got = Search::unpack(s.mul(Search::vector(x),Search::vector(y)));
+                const auto loose = Search::unpack(s.loose_mul(Search::vector(x),Search::vector(y)));
                 for (int k=0; k<F::lanes; ++k)
-                    require(got[k]<mod[k] && (u128(got[k])<<F::shift)%mod[k] ==
+                    require(loose[k]<2*mod[k] && loose[k]%mod[k]==got[k] &&
+                            got[k]<mod[k] && (u128(got[k])<<F::shift)%mod[k] ==
                             u128(x[k])*y[k]%mod[k], "loose product mismatch");
             }
         }
@@ -240,16 +263,18 @@ template<class F> struct Checks {
         V factors[columns], inverse[columns];
         factors[0] = s.q.y;
         for (int i=1; i<columns; ++i) factors[i] = s.twice(factors[i-1]);
+        for (int i=1; i<columns; i+=2) factors[i] += s.p;
         std::copy_n(factors,columns,inverse);
         require(s.template invert_columns<columns>(inverse,bits), "valid column failed");
         for (int i=0; i<columns; ++i)
             require(!F::any(s.mul(factors[i],inverse[i])^s.one), "wrong column inverse");
-        for (int i=0; i<columns; ++i) {
+        for (int i=0; i<columns; ++i) for (int high : {0,1}) {
             std::copy_n(factors,columns,inverse);
             Row invalid = Search::unpack(factors[i]);
-            invalid[i%F::lanes] = 0;
+            invalid[i%F::lanes] = high ? probes[i%F::lanes].p : 0;
             inverse[i] = Search::vector(invalid);
             require(!s.template invert_columns<columns>(inverse,bits), "zero column accepted");
+            require(!s.template invert_columns<1>(inverse+i,bits), "zero root accepted");
         }
     }
 
@@ -273,14 +298,14 @@ template<class F> struct Checks {
         for (int k = 0; k < F::lanes; ++k) {
             const int sign = k%2 ? -1 : 1;
             Witnesses a;
-            Search::match_lane(points, k, 4, 4, 4, p, p+1, 128, sign, a);
+            Search::match_lane(AffineLane{points,k}, 4, 4, 4, p, p+1, 128, sign, a);
             require(a.usable && a.count == 3 && a.candidates[0] == -8*sign &&
                     a.candidates[1] == -21*sign && a.candidates[2] == -27*sign,
                     "incorrect collision or sign handling");
         }
         points[3].x = points[0].x;
         Witnesses b;
-        Search::match_lane(points, 0, 4, 4, 4, p, p+1, 128, 1, b);
+        Search::match_lane(AffineLane{points,0}, 4, 4, 4, p, p+1, 128, 1, b);
         require(!b.usable, "failed to reject a duplicate baby");
     }
 
@@ -319,20 +344,35 @@ template<class F> struct Checks {
         for (int m=1; m<200; ++m) {
             for (int k=0; k<F::lanes; ++k) {
                 Witnesses full, fast;
-                Search::match_lane(work->points,k,m,199,1,p,201,28,1,full);
-                Search::template match_lane<true>(work->points,k,m,199,1,p,201,28,1,fast);
+                const AffineLane view{work->points,k};
+                Search::match_lane(view,m,199,1,p,201,28,1,full);
+                Search::template match_lane<true>(view,m,199,1,p,201,28,1,fast);
                 require(same(full,fast) && fast.usable==(m<100), "endpoint mismatch");
                 if (fast.usable)
                     require(fast.count==1 && !fast.candidates[0], "wrong endpoint trace");
             }
         }
         int start = 0;
+        // Both signs of [50]Q, then the zero ordinate at [100]Q and
+        // the repeated abscissa at [101]Q. All three endpoints are
+        // computed through the real paired rows, including their padding.
+        for (int m : {99,100,101}) for (u64 center : {150,250}) {
+            require(s.paired_table(*work,m,1,V{}+center,13,start), "endpoint table failed");
+            for (int k=0; k<F::lanes; ++k) {
+                Witnesses fast;
+                const auto view=s.paired_lane(*work,k);
+                require((view.y(m-1)==0)==(m==100),"wrong endpoint ordinate");
+                Search::template match_lane<true>(view,m,start,1,p,center,28,1,fast);
+                require(fast.usable==(m==99) && (!fast.usable || (fast.count==1 && !fast.candidates[0])),
+                        "paired endpoint or sign mismatch");
+            }
+        }
         // These deliberately oversized tables require extra multiplier bits.
         require(!s.paired_table(*work,201,1,V{}+201,13,start), "missed an interior infinity");
         s.jacobian_table(*work,201,202,V{}+201,13);
         require(!F::any(work->points[199].z), "missing interior infinity");
         Witnesses rejected;
-        Search::match_lane(work->points,0,201,201,1,p,201,28,1,rejected);
+        Search::match_lane(AffineLane{work->points,0},201,201,1,p,201,28,1,rejected);
         require(!rejected.usable, "accepted an exceptional probe");
     }
 
@@ -355,7 +395,7 @@ template<class F> struct Checks {
         require(search.paired_table(*current, m, giants, c, bits, start), "paired replay failed");
         for (int j = 0; j < m+giants; ++j) {
             const auto& a = previous->points[j];
-            const auto& b = current->points[j < m ? j : j-m+start];
+            const auto b = point_at(search,*current,j < m ? j : j-m+start);
             require(!F::any(Search::zero_mask(a.z)) && !F::any(b.z ^ search.one),
                     "unexpected infinite or non-affine point");
             require(!F::any(a.x ^ b.x) && !F::any(a.y ^ b.y), "point mismatch");

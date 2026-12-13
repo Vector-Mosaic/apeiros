@@ -146,6 +146,89 @@ class StreamTests(unittest.TestCase):
         self.assertEqual(batch.run(self.args), 0)
         self.assertEqual(self.invoked, [(0, 0), (1, 0), (2, 0)])
 
+    def test_resume_after_payload_barrier_credits_only_manifests(self):
+        self.stop = 0
+        self.assertEqual(batch.run(self.args), 75)
+        active = self.args.out / "active"
+        binding = batch.read(active / "binding.json")
+        state = q.Checkpoints(active, binding, [*binding["blocks"], "jets"])
+        old = state.parts / "jet-1.q144"
+        # Use distinct bytes so crediting or reusing the uncommitted block
+        # would fail the later comparison against the simulated producer.
+        payload = (1).to_bytes(batch.geo.WIDTH * batch.geo.COLUMNS, "little")
+        block = ("jet-1", 1, payload, {"errors": ["0"], "sha256": q.sha(payload)})
+        with q.ThreadPoolExecutor(1) as pool, patch.object(q, "sync_directory", side_effect=OSError("barrier")):
+            with self.assertRaisesRegex(OSError, "barrier"):
+                state.save_jets([block], pool)
+        self.assertEqual(old.read_bytes(), payload)
+        self.assertFalse(old.with_suffix(".json").exists())
+        plan = binding["cases"][0]["plan_sha256"]
+        rows, hashes = batch.active_state(active, plan, jet=q.jet_binding(None))
+        self.assertEqual(rows, 1)
+        self.assertNotIn("partial/jet-1.q144", hashes)
+        self.assertEqual(old.read_bytes(), payload)
+        self.stop = None
+        self.assertEqual(batch.run(self.args), 0)
+        self.assertEqual(self.invoked, [(0, 0), (0, 1), (1, 0), (2, 0)])
+        self.assertEqual(batch.read(self.args.out / "progress.json")["initialCompleted"], 1)
+        self.assertEqual(batch.read(self.args.out / "report.json")["outer"]["real"], "7")
+
+    def test_orphan_exception_does_not_hide_damage_or_unknown_files(self):
+        self.stop = 0
+        self.assertEqual(batch.run(self.args), 75)
+        active = self.args.out / "active"
+        committed = active / "partial/jet-0.q144"
+        pending = active / "partial/jet-1.q144"
+        raw = committed.read_bytes()
+
+        def reject(reason):
+            with self.assertRaisesRegex(ValueError, reason):
+                batch.run(self.args)
+            self.assertEqual(self.invoked, [(0, 0)])
+
+        pending.write_bytes(raw[:-1])
+        reject("uncommitted chart size")
+        pending.unlink()
+        pending.symlink_to(committed)
+        reject("nonregular")
+        pending.unlink()
+        pending.hardlink_to(committed)
+        reject("shared")
+        pending.unlink()
+        pending.write_bytes(raw)
+        foreign = active / "partial/jet-2.q144"
+        foreign.write_bytes(raw)
+        reject("orphan chart data")
+        foreign.unlink()
+        committed.write_bytes(bytes([1]) + raw[1:])
+        reject("active chart data differs")
+        committed.unlink()
+        reject("active chart checkpoint differs")
+        committed.write_bytes(raw)
+        snapshot = active / "progress.json"
+        q.publish(snapshot, q.canonical({**batch.read(snapshot), "completed": 2}))
+        reject("missing acknowledged chart manifest")
+
+    def test_completed_center_cannot_recompute_a_lost_manifest(self):
+        active = self.args.out / "active"
+        check = batch.checked_result
+
+        def remove_manifest(*args):
+            (active / "partial/jet-1.json").unlink()
+            return check(*args)
+
+        with patch.object(batch, "checked_result", remove_manifest):
+            with self.assertRaisesRegex(ValueError, "missing chart manifest"):
+                batch.run(self.args)
+        # Reopening the directory also sees evidence of evaluation, even
+        # without the latest progress snapshot or the completed flag.
+        (active / "progress.json").unlink()
+        with self.assertRaisesRegex(ValueError, "missing chart manifest"):
+            batch.run(self.args)
+        self.assertEqual(self.invoked, [(0, 0)])
+        self.assertTrue((active / "partial/jet-1.q144").is_file())
+        self.assertFalse((self.args.out / "partial/center-0.json").exists())
+
     def test_unexpected_files_and_corrupt_payload_stop_cleanup(self):
         out = self.args.out
         retire = batch.retire

@@ -80,8 +80,7 @@ class Driver(unittest.TestCase):
     def test_order_and_coverage(self):
         driver.check_orbit()
         blocks = driver.partition()
-        self.assertEqual(len(blocks), 1008)
-        self.assertTrue(all(len(ids) == 64 for ids in blocks.values()))
+        self.assertEqual([len(ids) for ids in blocks.values()], [2048]*31 + [1024])
         self.assertEqual([i for ids in blocks.values() for i in ids], list(range(64512)))
         broken = list(geo.orbit())
         broken[0] = broken[-1]
@@ -139,7 +138,8 @@ class Driver(unittest.TestCase):
     def test_real_noncontiguous_missing_rows_and_corrupt_replay(self):
         # Bound this wiring test to three groups. Only the test cardinality
         # is patched. Every coordinate, chart, byte and radius is physical.
-        n = 130
+        width = driver.BLOCK
+        n = 2*width + 2
         library = Path(os.environ["CHART_FIXED_LIBRARY"])
         signature = q.jet_binding(library)
         data = cf.layout(CENTER, list(range(n)))
@@ -164,10 +164,10 @@ class Driver(unittest.TestCase):
                 return q.Checkpoints(root, {"blocks": blocks, "jet": signature}, [*blocks, "jets"])
 
             state = open_state()
-            middle = matrix[64*cf.STRIDE:128*cf.STRIDE]
+            middle = matrix[width*cf.STRIDE:2*width*cf.STRIDE]
             old = state.parts / "jet-1.q144"
             q.publish(old, middle)
-            state.save("jet-1", {"sha256": q.sha(middle), "errors": list(map(str, radii[64:128]))})
+            state.save("jet-1", {"sha256": q.sha(middle), "errors": list(map(str, radii[width:2*width]))})
             stat = old.stat()
             state = open_state()
             with patch.object(cf, "layout", wraps=cf.layout) as layout:
@@ -176,8 +176,8 @@ class Driver(unittest.TestCase):
                 self.assertEqual(generate(True), {"rows": 0})
                 layout.assert_not_called()
                 report = generate()
-                self.assertEqual(report["rows"], 66)
-                layout.assert_called_once_with(CENTER, [*range(64), 128, 129])
+                self.assertEqual(report["rows"], width + 2)
+                layout.assert_called_once_with(CENTER, [*range(width), 2*width, 2*width + 1])
                 self.assertEqual(state.finished_jets, n)
                 state = open_state()
                 self.assertEqual(generate(), {"rows": 0})

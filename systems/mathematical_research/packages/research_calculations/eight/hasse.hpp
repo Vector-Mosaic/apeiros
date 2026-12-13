@@ -130,6 +130,7 @@ struct Ifma {
     }
     static V add(V x, V y, V p) { return min_unsigned(x+y, x+y-p); }
     static V sub(V x, V y, V p) { return min_unsigned(x-y, x-y+p); }
+    template<bool loose = false>
     static V mul(V x, V y, V p, V n) {
         const __m512i zero = _mm512_setzero_si512();
         // R=2^52, n=p^-1 mod R. Then m=xy*n mod R gives *equal*
@@ -138,8 +139,11 @@ struct Ifma {
         // are below p, so the same modular subtraction works here.
         const __m512i lo = _mm512_madd52lo_epu64(zero, (__m512i)x, (__m512i)y);
         const __m512i m = _mm512_madd52lo_epu64(zero, lo, (__m512i)n);
-        const V xy = (V)_mm512_madd52hi_epu64(zero, (__m512i)x, (__m512i)y);
+        // For another product, accumulate p in the high limb. This
+        // leaves a positive representative below 2p, including p for 0.
+        const V xy = (V)_mm512_madd52hi_epu64(loose ? (__m512i)p : zero, (__m512i)x, (__m512i)y);
         const V mp = (V)_mm512_madd52hi_epu64(zero, m, (__m512i)p);
+        if constexpr (loose) return xy-mp;
         return sub(xy, mp, p);
     }
 };
@@ -170,9 +174,13 @@ struct Hasse {
     static bool any(V x) { return F::any(x); }
     V add(V x, V y) const { return F::add(x, y, p); }
     V sub(V x, V y) const { return F::sub(x, y, p); }
-    // Products also accept the center ladder's loose inputs below 9p.
+    // In this search even the ladder's loose inputs are below 18p.
     // For p < 2^36 this gives xy < Rp with R = 2^52 or 2^64.
     V mul(V x, V y) const { return F::mul(x, y, p, inv); }
+    V loose_mul(V x, V y) const {
+        if constexpr (L == 1) return mul(x,y);
+        else return F::template mul<true>(x,y,p,inv);
+    }
     V sq(V x) const { return mul(x, x); }
     V twice(V x) const { return add(x, x); }
     V power(V x, V exponent, int bits) const {
@@ -232,19 +240,20 @@ struct Hasse {
             v = choose(mask,v,saved_z);
         };
         const V changes = n^(n>>1);
+        const V bound = L == 1 ? p : p+p;
         for (int i=bits-1; i>=0; --i) {
             exchange((changes>>i)&1);
-            // All products return canonical residues. Delay reducing
-            // linear combinations until the next multiplication.
-            const V xx = sq(x), xz = mul(x,z), zz = sq(z);
-            const V azz = mul(a,zz), bzz = mul(b,zz);
-            const V xu = mul(x,u), xv = mul(x,v), zu = mul(z,u), zv = mul(z,v);
-            const V sum = mul(xu+mul(a,zv),xv+zu);
-            const V denom = sq(xv+p-zu);
-            u = 2*sum+4*mul(mul(b,zv),zv)+p-mul(q.x,denom);
+            const V xx = loose_mul(x,x), xz = loose_mul(x,z), zz = loose_mul(z,z);
+            const V azz = loose_mul(a,zz), bzz = loose_mul(b,zz);
+            const V xu = loose_mul(x,u), xv = loose_mul(x,v);
+            const V zu = loose_mul(z,u), zv = loose_mul(z,v);
+            const V sum = loose_mul(xu+loose_mul(a,zv),xv+zu);
+            const V delta = xv+bound-zu, diff = xx+bound-azz;
+            const V denom = loose_mul(delta,delta);
+            u = 2*sum+4*loose_mul(loose_mul(b,zv),zv)+bound-loose_mul(q.x,denom);
             v = denom;
-            x = sq(xx+p-azz)+8*(p-mul(bzz,xz));
-            z = 4*(mul(xz,xx+azz)+mul(bzz,zz));
+            x = loose_mul(diff,diff)+8*(bound-loose_mul(bzz,xz));
+            z = 4*(loose_mul(xz,xx+azz)+loose_mul(bzz,zz));
         }
         exchange(n&1);
         x = mul(x,one);
@@ -307,20 +316,20 @@ struct Hasse {
         static_assert(n>0 && !(n&(n-1)));
         if constexpr (n==1) {
             V x = values[0], result = x;
-            if (F::any(zero_mask(x))) return false;
+            if (F::any(zero_mask(x) | zero_mask(x^p))) return false;
             // p-2 is odd. Square independently of the accumulator.
             for (int i=1; i<bits; ++i) {
-                x = sq(x);
-                result = choose(zero_mask(((p-2)>>i)&1),result,mul(result,x));
+                x = loose_mul(x,x);
+                result = choose(zero_mask(((p-2)>>i)&1),result,loose_mul(result,x));
             }
             values[0] = result;
         } else {
             V pairs[n/2];
-            for (int i=0; i<n/2; ++i) pairs[i] = mul(values[i],values[i+n/2]);
+            for (int i=0; i<n/2; ++i) pairs[i] = loose_mul(values[i],values[i+n/2]);
             if (!invert_columns<n/2>(pairs,bits)) return false;
             for (int i=0; i<n/2; ++i) {
-                const V right = mul(values[i],pairs[i]);
-                values[i] = mul(values[i+n/2],pairs[i]);
+                const V right = loose_mul(values[i],pairs[i]);
+                values[i] = loose_mul(values[i+n/2],pairs[i]);
                 values[i+n/2] = right;
             }
         }
@@ -356,10 +365,10 @@ struct Hasse {
     }
 
     // Each row stores A-wD, ..., A, ..., A+wD. The two points A+iD and
-    // A-iD share one denominator X(A)-X(iD). Their two slopes, squares
-    // and Y coordinates cost six multiplications plus three for the
-    // simultaneous inverse. Only offsets and row centers need projective
-    // recurrences. Keep one product chain per offset to expose parallelism.
+    // A-iD share one denominator X(A)-X(iD). In the vector table store
+    // their slopes and canonical X coordinates, evaluating Y on demand.
+    // The scalar path keeps complete affine points. Only offsets and
+    // row centers need projective recurrences.
     static constexpr int w = 16, width = 2*w+1;
     template<int spacing = 1>
     bool paired_table(Scratch& work, int m, int giants, V center, int bits,
@@ -422,54 +431,67 @@ struct Hasse {
         for (int i=0; i<w; ++i) column[i] = seeds[i]->z;
         for (int i=w; i<count; ++i) {
             work.prefix[i] = column[i%w];
-            column[i%w] = mul(column[i%w],seeds[i]->z);
+            column[i%w] = loose_mul(column[i%w],seeds[i]->z);
         }
         if (!invert_columns<w>(column,bits)) return false;
         auto normalize = [&](Point& t, V inverse) {
-            const V z2 = sq(inverse);
-            t = {mul(t.x,z2),mul(t.y,mul(z2,inverse)),one};
+            const V z2 = loose_mul(inverse,inverse);
+            t = {mul(t.x,z2),mul(t.y,loose_mul(z2,inverse)),one};
         };
         for (int i=count-1; i>=w; --i) {
             Point& t = *seeds[i];
-            const V inverse = mul(column[i%w],work.prefix[i]);
-            column[i%w] = mul(column[i%w],t.z);
+            const V inverse = loose_mul(column[i%w],work.prefix[i]);
+            column[i%w] = loose_mul(column[i%w],t.z);
             normalize(t,inverse);
         }
         for (int i=0; i<w; ++i) normalize(*seeds[i],column[i]);
 
-        // The first row is always on the baby side. Reuse the prefix
-        // storage for the remaining rows. 2*w*rows <= rows*width.
-        for (int i=0; i<w; ++i) column[i] = sub(anchor(0).x,offset[0][i].x);
+        // The first row is always on the baby side. A vanishing slope
+        // denominator is represented by p and rejected at the tree root.
+        for (int i=0; i<w; ++i) column[i] = anchor(0).x+p-offset[0][i].x;
         for (int j=1; j<rows; ++j) {
             const Point *d = offset[j >= babies];
-            V *before = work.prefix + 2*w*j, *dx = before+w;
-            const V x = anchor(j).x;
+            V *before = work.prefix + w*j;
+            const V xp = anchor(j).x+p;
             for (int i = 0; i < w; ++i) {
-                dx[i] = sub(x, d[i].x);
                 before[i] = column[i];
-                column[i] = mul(column[i], dx[i]);
+                column[i] = loose_mul(column[i],xp-d[i].x);
             }
         }
         if (!invert_columns<w>(column,bits)) return false;
+        // In reverse order, row j writes X at w+width*j and above.
+        // All still-needed prefixes, including row j, end before that.
+        if constexpr (L>1)
+            for (int i=0; i<w; ++i) work.prefix[i] = offset[0][i].x;
         for (int j = rows-1; j >= 0; --j) {
             const Point *d = offset[j >= babies];
-            const V *before = work.prefix + 2*w*j, *dx = before+w;
+            const V *before = work.prefix + w*j;
+            V *keys = work.prefix + 2*w + j*width;
             Point *a0 = &anchor(j);
             const V x = a0->x, y = a0->y;
+            if constexpr (L>1) keys[0] = x;
             for (int i = 0; i < w; ++i) {
                 V inverse = column[i];
                 if (j) {
-                    inverse = mul(inverse,before[i]);
-                    column[i] = mul(column[i],dx[i]);
+                    inverse = loose_mul(inverse,before[i]);
+                    column[i] = loose_mul(column[i],x+p-d[i].x);
                 }
-                const V sum = add(x, d[i].x);
-                auto point = [&](V numerator) -> Point {
-                    const V slope = mul(numerator, inverse);
-                    const V nx = sub(sq(slope), sum);
-                    return {nx, sub(mul(slope, sub(x, nx)), y), one};
+                auto point = [&](int pos, V numerator) {
+                    const V slope = loose_mul(numerator,inverse);
+                    if constexpr (L>1) {
+                        // The biased difference lies in [0,4p). Reduce
+                        // it fully before equality tests and hashing.
+                        const V t = loose_mul(slope,slope)+(2*p-x-d[i].x);
+                        const V r = F::min_unsigned(t,t-2*p);
+                        keys[pos] = F::min_unsigned(r,r-p);
+                        a0[pos].y = slope;
+                    } else {
+                        const V nx = sub(sq(slope),add(x,d[i].x));
+                        a0[pos] = {nx, sub(mul(slope, sub(x,nx)),y), one};
+                    }
                 };
-                a0[i+1] = point(sub(y, d[i].y));
-                a0[-i-1] = point(add(y, d[i].y));
+                point(i+1,y+p-d[i].y);
+                point(-i-1,y+d[i].y);
             }
         }
         giant_start = w + babies*width;
@@ -481,11 +503,48 @@ struct Hasse {
         else return value[k];
     }
 
-    // Pass the plain table pointer across this call boundary. Pulling the
+    struct AffineLane {
+        const Point *points;
+        int k;
+        u64 x(int i) const { return lane(points[i].x,k); }
+        u64 y(int i) const { return lane(points[i].y,k); }
+        bool finite(int i) const { return lane(points[i].z,k) != 0; }
+    };
+    struct SlopeLane {
+        const Point *points;
+        const V *keys;
+        int k;
+        u64 pk, factor;
+        u64 x(int i) const { return lane(keys[i],k); }
+        bool finite(int) const { return true; }
+        u64 y(int i) const {
+            static_assert(F::shift == 52);
+            const u64 value = lane(points[i].y,k);
+            // The initial offsets and every row center are already affine.
+            if (i<w) return value;
+            const int center = 2*w + ((i-w)/width)*width;
+            if (center==i) return value;
+            const Point& a0 = points[center];
+            const u64 dx = lane(a0.x,k)+pk-x(i), ay = lane(a0.y,k);
+            // Same Montgomery scale as the vector slope. Reduce in
+            // this lane only, then return the canonical signed ordinate.
+            const u128 z = u128(value)*dx;
+            const u64 m = (u64(z)*factor) & ((u64{1}<<52)-1);
+            const u64 t = pk + u64(z>>52) - u64((u128(m)*pk)>>52);
+            const u64 r = t<pk ? t : t-pk;
+            return r<ay ? r+pk-ay : r-ay;
+        }
+    };
+    auto paired_lane(const Scratch& work, int k) const {
+        if constexpr (L==1) return AffineLane{work.points,k};
+        else return SlopeLane{work.points,work.prefix,k,lane(p,k),lane(inv,k)};
+    }
+
+    // Pass plain table pointers across this call boundary. Pulling the
     // thread-local scratch lookup and a copy of the whole vector into each
     // scalar probe is particularly expensive for the eight-prime path.
-    template<bool paired = false, int spacing = 1>
-    [[gnu::noinline]] static void match_lane(const Point *points, int k, int m,
+    template<bool paired = false, int spacing = 1, class Lane>
+    [[gnu::noinline]] static void match_lane(Lane data, int m,
             int giant_start, int giants, u64 pk, u64 center, u64 h, int sign,
             Witnesses& out) {
         // Each bucket has a cheap negative test and a chain of all baby
@@ -501,14 +560,13 @@ struct Hasse {
         auto find = [&](const Bucket& bucket, u64 x) -> int {
             if (!(bucket.tags & bit(x))) return 0;
             int i = bucket.head;
-            while (i && lane(points[i-1].x, k) != x) i = next[i-1];
+            while (i && data.x(i-1) != x) i = next[i-1];
             return i;
         };
         for (int j = 0; j < m; ++j) {
-            const Point& t = points[j];
-            const u64 x = lane(t.x, k);
+            const u64 x = data.x(j);
             Bucket& bucket = table[(x >> 5) & mask];
-            if (!paired && (!lane(t.z, k) || !lane(t.y, k) || find(bucket, x))) {
+            if (!paired && (!data.finite(j) || !data.y(j) || find(bucket, x))) {
                 out.usable = false;
                 return;
             }
@@ -521,22 +579,21 @@ struct Hasse {
             // the baby check fails exactly when d <= 2m. At d=2m
             // the last Y vanishes. For d<2m, X_m repeats X_{d-m}.
             // next[m-1] skips the last baby in its own bucket.
-            const auto& last = points[m-1];
-            const u64 x = lane(last.x,k);
-            if (!lane(last.y,k) || find({bit(x),next[m-1]},x)) {
+            const u64 x = data.x(m-1);
+            if (!data.y(m-1) || find({bit(x),next[m-1]},x)) {
                 out.usable = false;
                 return;
             }
         }
         const int step = spacing*(2*m+1);
         for (int j = 0; j < giants; ++j) {
-            const Point& t = points[giant_start+j];
+            const int at = giant_start+j;
             i64 n = center + j*step;
-            if (paired || lane(t.z, k)) {
-                const u64 x = lane(t.x, k);
+            if (paired || data.finite(at)) {
+                const u64 x = data.x(at);
                 const int i = find(table[(x >> 5) & mask], x);
                 if (!i) continue;
-                const u64 baby = lane(points[i-1].y, k), giant = lane(t.y, k);
+                const u64 baby = data.y(i-1), giant = data.y(at);
                 if (giant == baby) n -= spacing*i;
                 else if (giant == pk - baby) n += spacing*i;
                 else throw std::runtime_error("matched X has inconsistent Y");
@@ -574,7 +631,7 @@ struct Hasse {
         if (!paired_table<spacing>(work,m,giants,vector(center),bits,start)) return false;
         for (int k=0; k<L; ++k) {
             const int sign = chi[k] == ones[k] ? 1 : -1;
-            match_lane<true,spacing>(work.points,k,m,start,giants,mod[k],center[k],h[k],sign,out[k]);
+            match_lane<true,spacing>(paired_lane(work,k),m,start,giants,mod[k],center[k],h[k],sign,out[k]);
         }
         return true;
     }
@@ -632,9 +689,9 @@ struct Hasse {
             const int sign = chi[k] == one0[k] ? 1 : -1;
             if (allow_paired) {
                 if (paired)
-                    match_lane<true>(points,k,m,giant_start,giants,pk,center[k],h[k],sign,out[k]);
+                    match_lane<true>(paired_lane(work,k),m,giant_start,giants,pk,center[k],h[k],sign,out[k]);
                 else
-                    match_lane(points,k,m,giant_start,giants,pk,center[k],h[k],sign,out[k]);
+                    match_lane(AffineLane{points,k},m,giant_start,giants,pk,center[k],h[k],sign,out[k]);
                 continue;
             }
             // Independent open-addressing reference for the native

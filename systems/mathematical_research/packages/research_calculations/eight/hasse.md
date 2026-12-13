@@ -98,16 +98,27 @@ complete fallback.
 
 ## Field bounds
 
-The ladder uses canonical Montgomery products, with unsimplified
-linear combinations between multiplications. The sum numerator is
-below \(7p\), the double numerator below \(9p\) and its denominator
-below \(8p\). The sum denominator is canonical. All subtractions
-include enough multiples of p to stay nonnegative. Thus every factor
-is below \(9p\) and \(xy<81p^2<Rp\) for \(R=2^{52}\) or \(2^{64}\).
-This bound concerns this search at \(p<2^{36}\). It lets the scalar
-reduction finish with one subtraction, and both high limbs in the
-IFMA reduction stay below p. Multiply by the encoded one to
-canonicalize each final word before recovering coordinates.
+Let \(R=2^{52}\) for IFMA. When \(0\le x,y<R\) and \(xy<Rp\), put
+\(q=xy\,p^{-1}\bmod R\) with \(0\le q<R\). The products \(xy\) and
+\(qp\) have equal low limbs. Their high limbs are both below p, so
+\[
+ T(x,y)=p+\lfloor xy/R\rfloor-\lfloor qp/R\rfloor
+       =p+(xy-qp)/R
+\]
+lies in \((0,2p)\) and represents \(xy/R\bmod p\). The high-limb
+multiply-add incorporates the bias p. The zero residue returns p,
+including when either input is zero. Use T where the next operation
+accepts both representations. Ordinary field products still return
+canonical residues. Scalar products remain canonical with \(R=2^{64}\).
+
+Let \(M=2p\) for the vector ladder, \(M=p\) for the scalar ladder.
+Each field product is below M. The ladder adds M before subtracting
+such a product. The sum numerator is below \(7M\), its denominator
+below M, the double numerator below \(9M\) and its denominator below
+\(8M\). This bound is invariant under the exchanges. All factors
+therefore lie below \(18p<R\) with \(xy<324p^2<Rp\) at \(p<2^{36}\).
+Multiplication by encoded one canonicalizes each final word before
+recovering coordinates or testing for infinity.
 
 ## Chains and simultaneous inverses
 
@@ -131,10 +142,44 @@ factor's reciprocal. Fewer serial dependencies are needed, while each
 batch still requires one Fermat inversion per lane.
 
 A vanishing denominator, including an equal-abscissa addition in a
-chain, rejects the paired construction. Retry the full interval and
-use the complete Jacobian table if necessary.
+chain, rejects the paired construction. Each seed denominator is
+canonical and each affine difference \(x_A+p-x_D\) lies in \((0,2p)\).
+Column products and inverses can use T. Test for both 0 and p at the
+root before the first inversion. A zero anywhere reaches that test
+because the factors lie in a field. Retry the full interval and use
+the complete Jacobian table if necessary.
 The complete path still checks every baby for infinity, a vanishing
 ordinate or a repeated abscissa, and handles giants at infinity.
+
+## Recovering only the ordinates used by the matcher
+
+Keep the initial 16 babies and all row centers as canonical affine
+points. For a center A and a positive offset D, the two slopes are
+\(\lambda_\pm=(y_A\mp y_D)/(x_A-x_D)\). The vector table keeps each
+slope in \((0,2p)\) and evaluates the abscissa as
+\[
+ T(\lambda_\pm,\lambda_\pm)+2p-x_A-x_D .
+\]
+This value lies in \([0,4p)\). Subtract \(2p\) and then p whenever
+the corresponding difference is nonnegative. Only full canonical
+abscissae enter the hash and equality checks.
+
+The contiguous abscissa array reuses the inverse prefixes. Row j
+stores prefixes at \(16j,\ldots,16j+15\) for \(j>0\). On the backwards
+pass its output begins at \(16+33j\), beyond all prefixes still
+required. The first 16 entries are free for the initial babies.
+The offset points' ordinate slots hold slopes. Their other point
+fields are unused. The scalar table retains both complete coordinates.
+
+For a request in a single lane, return a seed's ordinate directly or
+recover the offset ordinate as
+\(T(\lambda_\pm,x_A+p-x_\pm)-y_A\bmod p\). Here T uses an exact
+128-bit product and the same 52-bit Montgomery radix as the vector
+table. This gives the canonical ordinate, including zero. Only the
+final baby and actual abscissa matches require these lookups. Per
+offset pair the vector arithmetic uses two slopes and two squares
+in addition to the shared inversion work. It omits two vector
+ordinate products and pays for each requested ordinate individually.
 
 ## One duplicate check for a finite table
 
@@ -162,8 +207,10 @@ coordinates of each ladder result with the complete Jacobian multiply.
 They include leading zeros, the maximum bit pattern, mixed primes, a
 zero probe abscissa, separate cases with \(A=0\) and \(B=0\), and
 supersingular examples with a known group order. The controls exercise
-zero at each inverse-tree leaf, loose products and exceptional batches.
-They also compare the live affine points and ordered candidate lists.
+both zero representations at each inverse-tree leaf and the root, loose
+products and exceptional batches. They retrieve every live point through
+the lookup used by the matcher, check the coordinate bounds, compare
+both coordinates and compare ordered candidate lists.
 Directly enumerate the points of every nonsingular short model over
 the prime fields from 5 through 61. Check each residue against the
 count. At large primes compare the two reduced tables with complete
@@ -173,6 +220,8 @@ On \(y^2=x^3+x\) modulo 199, compare both matchers on all 199 finite
 prefixes of an order-200 generator. The last good prefix has length 99.
 The next has a zero endpoint ordinate, then every remaining prefix
 has a repeated endpoint abscissa. A prefix including the first infinity
-in its interior must leave the paired path.
+in its interior must leave the paired path. Construct actual paired
+rows with prefixes of lengths 99 through 101. Check both signs of the
+match at baby 50, the zero ordinate and the repeated abscissa.
 Use the independent physical-curve and timed controls before drawing
 conclusions about a research workload.
