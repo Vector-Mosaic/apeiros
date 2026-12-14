@@ -35,6 +35,7 @@ from .mission_operation_contract import (
     INTERMEDIATE_DECISION_GUIDANCE, INTERMEDIATE_REVIEW_GUIDANCE,
     validate_participant_admission_case_request, validate_admission_review_request,
     validate_admission_decision_request, validate_candidate_a1_review_request,
+    MissionOperationContractError, valid_a1_citation_selector,
 )
 from .participant_authority import authority_actor, validated_participant_binding
 from .research_model import deep_freeze, deep_thaw
@@ -228,8 +229,14 @@ def _require_undecided_case_or_original_grant(decision, reviews, grant_id):
 def _target_content(service: Any, scope: Mapping[str, Any], *, permit_triaged: bool, grant_id: str | None = None) -> Mapping[str, Any]:
     target = scope["target"]
     context = scope["context"]
+    from .workspace_store import StaleCommandError
+    if not context["id"].removeprefix("context:").strip():
+        _fail("participant_formal_context_absent", "The formal Context has no owner identity after context:.")
     kind, context_id = service._parse_record_id(context["id"])
-    persisted = read_context_revision(service._store, context_id=context_id, revision=context["revision"])
+    try:
+        persisted = read_context_revision(service._store, context_id=context_id, revision=context["revision"])
+    except StaleCommandError:
+        _fail("participant_formal_context_absent", "The exact Context revision is absent. Retain the full stored identity after context:.")
     if kind != "context" or persisted.payload_digest != context["payload_sha256"] or persisted.record.document["mission_id"] != service._mission_id:
         _fail("participant_formal_context_mismatch", "Formal Context differs from the exact assigned revision.")
     if scope["role"] == "candidate_a1_reviewer":
@@ -319,6 +326,8 @@ def issue_participant_formal_grant(service: Any, request: Mapping[str, Any], *, 
                                   retained_grant: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
     """Resolve a Role1-issued exact assignment into one personal execution grant."""
     from .mission_organization import pending_formal_assignment
+    from .mission_interface import FormalGrantReferenceRejected, MissionInterfaceError
+    from .workspace_store import StaleCommandError
 
     parsed = _closed(request, {"participant_id", "assignment_revision"}, "formal grant request")
     _text(parsed["participant_id"], "formal participant")
@@ -340,12 +349,26 @@ def issue_participant_formal_grant(service: Any, request: Mapping[str, Any], *, 
             assignment = pending
             scope = _formal_assignment_scope(assignment, participant["role"])
         if assignment["revision"] != parsed["assignment_revision"]:
-            _fail("participant_formal_assignment_stale", "The formal assignment has changed.")
+            raise FormalGrantReferenceRejected("participant_formal_assignment_stale", "The formal assignment has changed.")
+        if retained_grant is None and participant["execution_state"] in {"stopped", "failed"}:
+            raise FormalGrantReferenceRejected("participant_formal_execution_ended",
+                "The execution ended. Assignment edits do not restart it. Select a fresh eligible reviewer.")
         # This is the control/assignment snapshot cut; exact scientific owners
         # below may read their sources in later scopes.
         project_commit_cut = int(service._store.read_metadata()["current_project_commit"])
-    content = _target_content(service, scope, permit_triaged=False)
-    _check_independence(participant["record_id"], participant["native_thread_id"], content)
+    try:
+        content = _target_content(service, scope, permit_triaged=False)
+        _check_independence(participant["record_id"], participant["native_thread_id"], content)
+    except StaleCommandError as exc:
+        raise FormalGrantReferenceRejected("participant_formal_source_stale",
+            "A frozen mathematical source could not be resolved. Have Role1 inspect the exact assignment.") from exc
+    except MissionInterfaceError as exc:
+        if exc.code not in {"participant_formal_context_absent", "participant_formal_context_mismatch",
+                "participant_formal_role_conflict", "participant_formal_review_missing", "participant_formal_review_completed",
+                "participant_formal_author_unknown", "participant_formal_case_mismatch", "candidate_a1_review_candidate_invalid",
+                "candidate_a1_review_already_completed", "candidate_a1_review_candidate_closed"}:
+            raise
+        raise FormalGrantReferenceRejected(exc.code, str(exc)) from exc
     if pending is not None:
         from .mission_interface import FormalGrantLaunchPending
         raise FormalGrantLaunchPending()
@@ -362,7 +385,7 @@ def issue_participant_formal_grant(service: Any, request: Mapping[str, Any], *, 
         case_ref=content["case_ref"], review_ref=content["review_ref"],
         source_closure=content["source_closure"], project_commit_cut=project_commit_cut)
     if retained_grant is not None and canonical_json_bytes(grant) != canonical_json_bytes(retained_grant):
-        _fail("participant_formal_grant_invalid", "The retained grant differs from the exact authorized grant.")
+        raise FormalGrantReferenceRejected("participant_formal_grant_invalid", "The retained grant differs from the exact authorized grant.")
     return grant
 
 
@@ -466,12 +489,21 @@ def execute_participant_formal(service: Any, request: Mapping[str, Any], *, gran
     validator = {"candidate_a1_reviewer": validate_candidate_a1_review_request,
                  "admission_reviewer": validate_admission_review_request,
                  "admitter": validate_admission_decision_request}[role]
-    parsed = validator(request)
+    try:
+        parsed = validator(request)
+    except MissionOperationContractError as exc:
+        if role != "candidate_a1_reviewer" or request.get("mode") != "submit":
+            raise
+        return _a1_refusal(service, request, grant, exc.location)
     if parsed["mode"] == "usage":
         return _formal_usage(service, grant)
     if parsed["mode"] == "retrieve":
         packet = (service._candidate_a1_review_retrieve(parsed, grant) if role == "candidate_a1_reviewer"
                   else service._admission_retrieve(parsed, grant))
+        if role == "candidate_a1_reviewer":
+            packet = deep_freeze({**packet, "items": [
+                {**item, "citation": _a1_citation(item["reference"])} if item["reference"]["kind"] == "evidence" else item
+                for item in packet["items"]]})
         if parsed.get("page_size") == 1 and "cursor" not in parsed:
             opening = {"formal_guidance": _formal_usage(service, grant), **packet}
             if packet["next_cursor"] is not None:
@@ -486,14 +518,76 @@ def execute_participant_formal(service: Any, request: Mapping[str, Any], *, gran
             else _submit_admission(service, parsed, grant, authority))
 
 
+def _a1_refusal(service: Any, request: Mapping[str, Any], grant: Mapping[str, Any], location: str) -> Mapping[str, Any]:
+    """Only before capture. Show source metadata, never substitute it into a judgment."""
+    from .workspace_store import StaleCommandError
+
+    issues = []
+    citations = request.get("cited_basis")
+    if isinstance(citations, (tuple, list)):
+        by_digest = {entry["payload_sha256"]: entry for entry in grant["source_closure"] if entry["kind"] == "evidence"}
+        seen = set()
+        for index, item in enumerate(citations):
+            path = f"$.cited_basis[{index}]"
+            if not valid_a1_citation_selector(item):
+                issues.append({"location": path, "reason": "exact_evidence_id_and_revision_required"})
+                continue
+            digest = item.get("payload_sha256")
+            key = (item["id"], item["revision"])
+            try:
+                source = service._read_recovery_owner_revision(
+                    kind="evidence", identity=item["id"].removeprefix("evidence:"), revision=item["revision"])
+            except StaleCommandError:
+                source = None
+            if source is None or source["mission_id"] != service._mission_id:
+                issue = {"location": path, "reason": "evidence_revision_unavailable"}
+                match = by_digest.get(digest) if isinstance(digest, str) else None
+                if match:
+                    issue["same_digest_in_packet"] = _a1_citation(match)
+                issues.append(issue)
+            elif source["reference"]["payload_sha256"] != digest:
+                issues.append({"location": path + ".payload_sha256",
+                               "reason": ("digest_mismatch" if isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest)
+                                          else "expected_64_lowercase_hex_digits"),
+                               "stored_reference": _a1_citation(source["reference"])})
+            elif key in seen:
+                issues.append({"location": path, "reason": "duplicate_citation"})
+            seen.add(key)
+    if not re.fullmatch(r"\$(?:\.[a-z_][a-z0-9_]*|\[[0-9]+\])*", location):
+        location = "$"
+    return deep_freeze({"mode": "submit", "status": "rejected",
+        "error": {"code": "candidate_a1_review_request_invalid", "outcome": "not_executed",
+                  "location": issues[0]["location"] if issues and location == "$.cited_basis" else location},
+        "correction": {"citation_issues": issues, "usage_call": {"tool": "rh_mission_a1_review", "arguments": {"mode": "usage"}}},
+        "meaning": "No Capture or disposition was written. Check the indicated fields and re-read the sources. "
+                   "Use only exact Evidence revisions actually relied on. Correct the input in a fresh submit call."})
+
+
+def _a1_citation(reference: Mapping[str, Any]) -> dict[str, Any]:
+    return {"id": "evidence:" + reference["identity"], "revision": reference["revision"],
+            "payload_sha256": reference["payload_sha256"]}
+
+
 def _submit_triage(service: Any, parsed: Mapping[str, Any], grant: Mapping[str, Any], authority: Any) -> Mapping[str, Any]:
+    from .mission_interface import MissionInterfaceError
+    from .workspace_store import StaleCommandError
+
+    try:
+        basis = tuple(service._candidate_a1_review_evidence_ref(item, mission_id=service._mission_id)
+                      for item in parsed.get("cited_basis", ()))
+    except (StaleCommandError, MissionInterfaceError) as exc:
+        if isinstance(exc, MissionInterfaceError) and exc.code not in {"review_cited_basis_invalid", "candidate_a1_review_basis_invalid"}:
+            raise
+        return _a1_refusal(service, parsed, grant, "$.cited_basis")
+    if len(set(basis)) != len(basis):
+        return _a1_refusal(service, parsed, grant, "$.cited_basis")
     ref = grant["candidate_ref"]
     candidate_ref = CandidateA1Ref(service._mission_id, ref["candidate_id"], ref["revision"], ref["payload_sha256"])
     reviewer = CandidateA1ReviewerProvenance(reviewer_identity=authority_actor(authority),
         reviewer_thread_id=authority.native_thread_id, **_actor_values(grant))
     record = prepare_candidate_a1_triage(project_id=service.project_id, candidate_ref=candidate_ref, reviewer=reviewer,
         disposition=parsed["disposition"], review_finding=parsed["review_finding"],
-        cited_basis=tuple(service._candidate_a1_review_evidence_ref(item, mission_id=service._mission_id) for item in parsed.get("cited_basis", ())),
+        cited_basis=basis,
         concrete_defects=tuple(CandidateA1ConcreteDefect(**deep_thaw(item)) for item in parsed.get("concrete_defects", ())),
         no_remaining_material_objection=parsed["no_remaining_material_objection"],
         limitations=tuple(parsed.get("limitations", ())), non_inferences=tuple(parsed.get("non_inferences", ())))

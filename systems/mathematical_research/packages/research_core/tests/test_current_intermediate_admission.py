@@ -1119,7 +1119,10 @@ class BSDIntermediateAdmissionTests(IntermediateAdmissionHarness):
                 code, response = resolve(label, worker, **options)
                 self.assertNotEqual(code, 0)
                 error, = response["errors"]
-                self.assertNotIn("outcome", error)
+                if label == "stale":
+                    self.assertEqual(error["outcome"], "grant_not_issued")
+                else:
+                    self.assertNotIn("outcome", error)
                 if expected:
                     self.assertEqual(error["code"], expected)
 
@@ -1127,10 +1130,11 @@ class BSDIntermediateAdmissionTests(IntermediateAdmissionHarness):
             code, response = resolve("missing-review", missing_review)
             self.assertEqual(code, 1)
             self.assertEqual(response["errors"][0]["code"], "participant_formal_review_missing")
-            bogus_target = reserve("pending.wrong-case", "admission_reviewer", {**target, "payload_sha256": "0" * 64})
-            code, response = resolve("wrong-case", bogus_target)
-            self.assertNotEqual(code, 0)
-            self.assertNotIn("outcome", response["errors"][0])
+            self.assertEqual(response["errors"][0]["outcome"], "grant_not_issued")
+            from research_core.formal_assignment import FormalAssignmentError
+            with self.assertRaises(FormalAssignmentError) as invalid:
+                reserve("pending.wrong-case", "admission_reviewer", {**target, "payload_sha256": "0" * 64})
+            self.assertEqual(invalid.exception.code, "participant_formal_case_mismatch")
             withdrawn = reserve("pending.withdrawn", "admission_reviewer")
             self.h.change_state(self.h.role1, "assignment", withdrawn["assignment_id"], "withdrawn")
             code, response = resolve("withdrawn", withdrawn, revision=2)

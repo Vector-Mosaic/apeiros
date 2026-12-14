@@ -93,6 +93,7 @@ from research_core.mission_interface import (  # noqa: E402
     CheckpointCommittedSourceHandoffError,
     FormalCaseDecided,
     FormalGrantLaunchPending,
+    FormalGrantReferenceRejected,
     IntermediateSecondJudgmentUnneeded,
     IntermediateCaseCandidateKindIneligible,
     MissionInterface,
@@ -165,6 +166,7 @@ from research_core.workspace_store import (  # noqa: E402
 from research_core.mission_owner import (  # noqa: E402
     MissionOwnerError,
     SUPPORTED_EXECUTION_PROVIDERS,
+    owner_genesis_command_id,
     successor_mission_contract,
     validate_role1_collaboration,
 )
@@ -3159,7 +3161,7 @@ def _run_owner_genesis(
         seed = loads_strict_json_object(seed_raw)
     except (TypeError, ValueError, UnicodeError) as exc:
         raise ValueError(f"owner Mission seed is not strict UTF-8 JSON: {exc}") from exc
-    owner_command_id = f"owner-genesis:{source_commit}:{mission_id}"
+    owner_command_id = owner_genesis_command_id(source_commit, mission_id, selection)
     if selection is not None:
         try:
             contract = successor_mission_contract(
@@ -3171,8 +3173,6 @@ def _run_owner_genesis(
         if not isinstance(seed.get("mission"), dict):
             raise ValueError("owner Mission seed is missing its mission object")
         seed["mission"]["execution_policy"] = deep_thaw(contract["execution_policy"])
-        selection_sha = hashlib.sha256(canonical_json_bytes(selection)).hexdigest()
-        owner_command_id = f"owner-genesis:{source_commit}:{mission_id}:{selection_sha[:16]}"
     try:
         genesis_seed = WorkspaceStore.validate_direct_mission_genesis_seed(
             seed,
@@ -3638,13 +3638,15 @@ def _run_owner_scientific_context_initialization(
 
         fields = {"schema_version", "project_id", "mission_id", "workspace_root", "source_commit"}
         root = Path(workspace_root)
-        if (set(request) != fields or request["schema_version"] != "mathematical_research.fresh_opening_science_request.v1"
+        if (set(request) not in (fields, fields | {"execution_policy_selection"})
+            or ("execution_policy_selection" in request and not isinstance(request["execution_policy_selection"], Mapping))
+            or request["schema_version"] != "mathematical_research.fresh_opening_science_request.v1"
             or request["project_id"] != project_id or request["mission_id"] != mission_id or mission_id != CHARTER_MISSIONS[project_id]
             or not root.is_absolute() or Path(request["workspace_root"]) != root
             or _read_owner_release_commit() != request["source_commit"]):
             raise ValueError("fresh scientific initialization differs from the selected Mission, Store or installed release")
         return initialize_fresh_opening_science(repo_root=REPO_ROOT, workspace_root=root, source_commit=request["source_commit"],
-                                              project_id=project_id)
+                                              project_id=project_id, selection=request.get("execution_policy_selection"))
     scientific_keys = {
         "schema_version", "expected_mission_revision", "expected_mission_payload_sha256",
         "expected_canonical_authority_digest", "expected_store_cut", "context_document",
@@ -6197,7 +6199,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "location": getattr(exc, "location", None),
                     **({"dispatch_state": "not_started"} if isinstance(exc, _UndispatchedParticipantRequest) else {}),
                     **({"decision_handle": exc.decision_handle} if isinstance(exc, FormalCaseDecided) else {}),
-                    **({"outcome": "grant_not_issued"} if isinstance(exc, (FormalGrantLaunchPending, IntermediateSecondJudgmentUnneeded)) else {}),
+                    **({"outcome": "grant_not_issued"} if isinstance(exc, (FormalGrantLaunchPending, FormalGrantReferenceRejected, IntermediateSecondJudgmentUnneeded)) else {}),
                     **({"review_handle": exc.review_handle} if isinstance(exc, IntermediateSecondJudgmentUnneeded) and exc.review_handle else {}),
                     **({"outcome": "case_not_opened", "candidate_kind": exc.candidate_kind,
                         "eligible_candidate_kinds": list(INTERMEDIATE_CLAIM_KINDS)}

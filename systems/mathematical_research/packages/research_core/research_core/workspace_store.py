@@ -6768,8 +6768,13 @@ def _derive_organization_change(connection, *, project_id, mission_id, request, 
         document = {} if mission is None else loads_strict_json_object(str(mission["payload_json"]))
         if document.get("lifecycle") != "active" or document.get("effective") is not True:
             raise StaleCommandError("end-stage assignment cannot reactivate a fenced or ended Mission")
+    resolve_a1 = None
+    if request["operation"] == "commission_a1_review":
+        from .formal_assignment import commission_inputs
+        def resolve_a1(current, operation_id, value):
+            return commission_inputs(connection, project_id, current, operation_id, value)
     change = derive_organization_operation(state, request, binding=binding, host=host_action,
-        admitted_result=None if admitted is None else admitted["admitted_result"])
+        admitted_result=None if admitted is None else admitted["admitted_result"], resolve_a1=resolve_a1)
     if request["operation"] != "bootstrap":
         return change
     mission = _typed_head_from_connection(connection, TypedWorkspaceId(IdentityKind.MISSION, mission_id))
@@ -6807,6 +6812,17 @@ def _intermediate_admitter_assignment_target(project_id, request):
     return target if target["identity"].startswith("evidence:intermediate-") else None
 
 
+def _check_formal_directions(connection, project_id, mission_id, request, change, *, cas):
+    if request["operation"] not in ("assign_work", "revise_assignment", "commission_a1_review"):
+        return
+    from .formal_assignment import check_assignments
+    check_assignments(connection, project_id, mission_id, request, change, cas=cas)
+    target = _intermediate_admitter_assignment_target(project_id, request)
+    if target is not None:
+        from .intermediate_admission_store_read import require_admitter_assignment
+        require_admitter_assignment(connection, project_id, mission_id, request, target, cas=cas)
+
+
 def _validate_organization_transaction(
     connection: sqlite3.Connection, *, project_id: str, source: _SuccessorStorageCommandSource,
     prepared_auxiliary: Sequence[_PreparedAuxiliary], commit_no: int, cas: EvidenceCAS | None,
@@ -6819,10 +6835,7 @@ def _validate_organization_transaction(
     mission_id = _require_text(semantic["mission_id"], "mission_id")
     change = _derive_organization_change(connection, project_id=project_id, mission_id=mission_id,
         request=semantic["request"], binding=semantic["binding"], host_action=semantic["host_action"])
-    target = _intermediate_admitter_assignment_target(project_id, semantic["request"])
-    if target is not None:
-        from .intermediate_admission_store_read import require_admitter_assignment
-        require_admitter_assignment(connection, project_id, mission_id, semantic["request"], target, cas=cas)
+    _check_formal_directions(connection, project_id, mission_id, semantic["request"], change, cas=cas)
     expected = _organization_auxiliary(change, mission_id=mission_id, actor=semantic["actor"])
     if canonical_payload(change.result).sha256 != canonical_payload(semantic["result"]).sha256:
         raise StaleCommandError("organization result changed before commit")
@@ -38733,13 +38746,15 @@ class WorkspaceStore:
             case = read_record(connection, case_ref, IntermediateCase, cas=cas)
             return read_second_judgment_request(connection, case, cas=cas)
 
-    def check_intermediate_admitter_assignment(self, mission_id, request):
-        """Preflight a validated organization request before the Host holds or launches workers."""
-        target = _intermediate_admitter_assignment_target(self.project_id, request)
-        if target is not None:
-            from .intermediate_admission_store_read import require_admitter_assignment
-            with self._intermediate_read_snapshot() as (connection, cas):
-                require_admitter_assignment(connection, self.project_id, mission_id, request, target, cas=cas)
+    def prepare_organization_operation(self, mission_id, request, binding):
+        """Use the same owner derivation and formal checks as the writer, before any native hold."""
+        connection = self._direct_recovery_read_connection.get()
+        if connection is None or not connection.in_transaction:
+            raise WorkspaceIntegrityError("organization preflight requires a held Store snapshot")
+        change = _derive_organization_change(connection, project_id=self.project_id, mission_id=mission_id,
+            request=request, binding=binding, host_action=False)
+        _check_formal_directions(connection, self.project_id, mission_id, request, change, cas=EvidenceCAS(self.paths))
+        return change
 
     def read_intermediate_adjudication(self, case_ref: AdmissionEvidenceRef):
         from .intermediate_admission import IntermediateCase, IntermediateDecision, intermediate_decision_id

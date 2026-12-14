@@ -37,12 +37,13 @@ class BSDMissionGenesisCliTests(unittest.TestCase):
             "release_sha": self.release,
         }))
 
-    def run_genesis(self, project=TOOL.BSD_PROJECT_ID, mission=TOOL.BSD_MISSION_ID):
+    def run_genesis(self, project=TOOL.BSD_PROJECT_ID, mission=TOOL.BSD_MISSION_ID, *, selection=None):
         request = self.directory / "request.json"
         request.write_text(json.dumps({
             "schema_version": TOOL.MISSION_OWNER_GENESIS_REQUEST_SCHEMA_VERSION,
             "mission_id": mission, "workspace_root": str(self.workspace),
             "source_commit": self.release,
+            **({"execution_policy_selection": selection} if selection is not None else {}),
         }))
         output = io.StringIO()
         with patch.object(TOOL, "MISSION_RELEASE_RECORD_PATH", self.release_record), redirect_stdout(output):

@@ -18,13 +18,14 @@ class BSDOpeningScienceTests(unittest.TestCase):
     setUp = genesis.BSDMissionGenesisCliTests.setUp
     run_genesis = genesis.BSDMissionGenesisCliTests.run_genesis
 
-    def initialize(self):
+    def initialize(self, *, selection=None, expect_mismatch=False):
         tool = genesis.TOOL
         path = self.directory / "opening.json"
         path.write_text(json.dumps({
             "schema_version": "mathematical_research.fresh_opening_science_request.v1",
             "project_id": BSD.project_id, "mission_id": tool.BSD_MISSION_ID,
             "workspace_root": str(self.workspace), "source_commit": self.release,
+            **({"execution_policy_selection": selection} if selection is not None else {}),
         }))
         output = io.StringIO()
         with patch.object(tool, "MISSION_RELEASE_RECORD_PATH", self.release_record), redirect_stdout(output):
@@ -32,8 +33,22 @@ class BSDOpeningScienceTests(unittest.TestCase):
                               "--workspace-root", str(self.workspace), "--project-id", BSD.project_id,
                               "--mission-id", tool.BSD_MISSION_ID, "--format", "json"])
         data = json.loads(output.getvalue())
-        self.assertEqual(code, 0, data)
+        if expect_mismatch:
+            self.assertNotEqual(code, 0, data)
+            self.assertIn("selected fresh Mission genesis", data["errors"][0]["message"])
+        else:
+            self.assertEqual(code, 0, data)
         return data
+
+    def test_explicit_execution_selection_must_match_the_exact_opening(self):
+        selection = {"provider": "openai", "model": "gpt-6.3-astra", "reasoning_effort": "persistent",
+                     "helper_reasoning_effort": "persistent", "role1_collaboration": {"mode": "solo"}}
+        code, data = self.run_genesis(selection=selection)
+        self.assertEqual(code, 0, data)
+        self.initialize(expect_mismatch=True)
+        self.initialize(selection={**selection, "reasoning_effort": "ultra"}, expect_mismatch=True)
+        self.initialize(selection=selection)
+        self.initialize(selection=selection)
 
     def test_scientific_opening_replay_and_first_host_admission(self):
         code, data = self.run_genesis()

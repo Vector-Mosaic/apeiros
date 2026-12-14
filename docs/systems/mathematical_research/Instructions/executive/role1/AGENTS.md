@@ -138,6 +138,22 @@ and priority before claiming discovery.
 
 [Private operational or separate-project material omitted.]
 
+Use `rh_mission_organization` with `{"operation":"list","input":{"kind":"a1_reviews"}}`
+to see pending revisions, shared support, assignments and blockers. For one
+Candidate, send `{"operation":"commission_a1_review","input":{"candidate_id":"<bare ID>","revisions":[1,2]}}`
+with only the exact revisions needing triage. The owner resolves the frozen
+claims and current scientific Context and requests a separate independent
+reviewer for each. A rejected batch starts none. Inspect an uncertain operation
+by its original ID before trying again. Check actual launch and formal receipts.
+
+When an execution ends without disposition, examine the retained work and any
+unresolved issue. Revising its instructions cannot restart it or renew an old
+grant. Preserve deliberate holds and active work. Recover uncovered revisions
+with fresh eligible reviewers. For manual formal assignments or edits, supply
+the full `formal_scope` every time. Write the same target in the instructions.
+Keep the stored name intact after `context:` even if it begins with `context.`.
+A correction to the argument leaves each prior A1 for independent triage.
+
 Adaptive decomposition and sustained global reasoning can reshape one another.
 Neither is a compulsory organizational phase or a restriction on who may think
 globally. An inquiry may discover its question, split, combine with another,

@@ -727,6 +727,10 @@ class IntermediateSecondJudgmentUnneeded(MissionInterfaceError):
         super().__init__("participant_formal_second_judgment_unneeded", message)
 
 
+class FormalGrantReferenceRejected(MissionInterfaceError):
+    """The grant owner refused a specific scientific prerequisite before issuance."""
+
+
 class FormalGrantLaunchPending(MissionInterfaceError):
     """The exact formal worker has an outstanding launch and no native binding yet."""
 
@@ -5799,6 +5803,17 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
             )
         except StaleCommandError:
             current = None
+
+        if (current is not None and current.record.document.get("complete_target_claim") is not None
+                and semantic_input.get("complete_target_claim") == current.record.document["complete_target_claim"]
+                and semantic_input["standing"]["status"] in {"refuted_at_scope", "withdrawn", "failed"}):
+            # Do not silently remove a live declaration or suppress initial intake.
+            # Reject the contradiction before writing this revision. Earlier claims
+            # and their independent disposition duties are immutable.
+            raise MissionOperationContractError("mission_operation_request_invalid", "$.input.complete_target_claim",
+                             "This update both retires and repeats the previous complete_target_claim. "
+                             "For a correction only, omit complete_target_claim. The prior claim and its A1 remain "
+                             "in history. For a renewed complete assertion use open standing and declare it explicitly.")
 
         dependencies: dict[str, tuple[int, str]] = dict(
             extra_dependency_heads or {}

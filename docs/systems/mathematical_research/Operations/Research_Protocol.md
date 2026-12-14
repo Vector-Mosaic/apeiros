@@ -702,6 +702,11 @@ an independent semantic challenge. It is not required for every negative
 judgment and cannot write Mission state or establish truth. A later Candidate
 revision may explicitly retract, demote, or correct its current complete-target
 reach with mathematical basis; the earlier revision and A1 remain preserved.
+Omit `complete_target_claim` on a correction that solely refutes, withdraws
+or reports failure of the earlier argument. A new assertion needs its own
+declaration. A later revision cannot discharge an earlier review duty.
+Role1 can [commission exact related revisions](../Mission_Organization/Agent_Interfaces.md#commissioning-a1-reviews)
+together and share the checkable mathematics. Every disposition remains separate.
 
 Assign one independently hosted, role-disjoint Candidate A1 triage reviewer
 through its exact formal assignment to the frozen Candidate and only the

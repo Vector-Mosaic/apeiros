@@ -9,7 +9,7 @@ from .canonical_snapshot import load_canonical_snapshot
 from .context_revision import _validate_first_class_context_document
 from .evidence_store import EvidenceCAS
 from .mission_interface import MissionInterface
-from .mission_owner import BSD_MISSION_PURPOSE
+from .mission_owner import BSD_MISSION_PURPOSE, owner_genesis_command_id, successor_mission_contract
 from .mission_preparation import CHARTER_MISSIONS, MISSION_ID
 from .research_model import deep_thaw
 from .scientific_target import BSD
@@ -57,6 +57,7 @@ def bsd_opening_context(state: Mapping[str, Any]) -> dict[str, Any]:
 
 def initialize_fresh_opening_science(
     *, repo_root: Path, workspace_root: Path, source_commit: str, project_id: str = BSD.project_id,
+    selection: Mapping[str, Any] | None = None,
 ) -> Mapping[str, Any]:
     """Commit the initial Context as the genesis principal or verify its prior commit."""
     loaded = load_canonical_snapshot(repo_root, project_id=project_id, source_commit=source_commit)
@@ -73,11 +74,15 @@ def initialize_fresh_opening_science(
     metadata = store.read_metadata()
     mission_id = TypedWorkspaceId(IdentityKind.MISSION, mission_name)
     initial = store.get_revision(RevisionRef(mission_id, 1))
-    genesis_id = f"owner-genesis:{source_commit}:{mission_name}"
+    genesis_id = owner_genesis_command_id(source_commit, mission_name, selection)
     with store.snapshot_connection() as connection:
         origin = connection.execute("SELECT command_id FROM project_commit WHERE commit_no=1").fetchone()
     if initial is None or not origin or origin["command_id"] != genesis_id:
         raise WorkspaceIntegrityError("opening science requires the selected fresh Mission genesis")
+    if selection is not None:
+        policy = successor_mission_contract(project_id=project_id, execution_policy_selection=selection)["execution_policy"]
+        if deep_thaw(initial.payload["execution_policy"]) != deep_thaw(policy):
+            raise WorkspaceIntegrityError("opening science requires the original execution policy")
     if metadata["current_project_commit"] > 1:
         bound = store.get_revision(RevisionRef(mission_id, 2))
         context = store.get_revision(RevisionRef(TypedWorkspaceId(IdentityKind.CONTEXT, document["context_id"]), 1))

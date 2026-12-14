@@ -1,3 +1,4 @@
+import { formalCorrection } from './participant-proof-attention.js'
 import { projectScientificInstructions } from './participant-instructions.js'
 import { RH_PROJECT_ID, scientificProject } from './scientific-project.js'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
@@ -1759,12 +1760,17 @@ export function intermediateSecondJudgmentUnneeded(issue: unknown, outcome: 'gra
 
 export function participantFormalGrantRefusal(error: unknown):
   { code: 'participant_formal_grant_launch_pending' } | { code: 'participant_formal_case_decided'; decisionHandle: string }
-  | { code: 'participant_formal_second_judgment_unneeded'; reviewHandle: string | null } | null {
+  | { code: 'participant_formal_second_judgment_unneeded'; reviewHandle: string | null }
+  | { code: 'reference_rejected'; ownerCode: string; correction: string } | null {
   if (!(error instanceof MissionBridgeError) || error.exitCode !== 1 || error.terminationSignal !== null ||
       error.processDiagnostic.responseError !== null || error.commandDiagnostic?.action !== 'issue_participant_formal_grant' ||
       error.ownerErrors.length !== 1) return null
   const [issue] = error.ownerErrors
   if (!isRecord(issue)) return null
+  const correction = formalCorrection(issue.code)
+  if (correction && issue.outcome === 'grant_not_issued') {
+    return { code: 'reference_rejected', ownerCode: String(issue.code), correction }
+  }
   if (issue.code === 'participant_formal_grant_launch_pending' && issue.outcome === 'grant_not_issued') return { code: issue.code }
   if (issue.code === 'participant_formal_second_judgment_unneeded') return intermediateSecondJudgmentUnneeded(issue, 'grant_not_issued')
   if (issue.code !== 'participant_formal_case_decided' || typeof issue.decision_handle !== 'string') return null

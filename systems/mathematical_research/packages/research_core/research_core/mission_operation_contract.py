@@ -2995,13 +2995,7 @@ def validate_candidate_a1_review_grant_request(
 def candidate_a1_review_request_schema() -> Mapping[str, Any]:
     """Return the closed child request union for the separate A1 review plane."""
 
-    evidence_ref = _closed(
-        {
-            "id": _EVIDENCE_RECORD_ID,
-            "revision": {"type": "integer", "minimum": 1},
-            "payload_sha256": _LOWER_SHA256,
-        }
-    )
+    evidence_ref = _exact_evidence_ref_schema()
     concrete_defect = _closed(
         {
             "exact_defect": _TEXT,
@@ -3069,6 +3063,15 @@ def validate_candidate_a1_review_request(
             message,
         )
     return deep_freeze(deep_thaw(value))
+
+
+def valid_a1_citation_selector(item: Any) -> bool:
+    """A diagnostic may look up a well-formed selector even if its digest is wrong."""
+    if not isinstance(item, Mapping):
+        return False
+    fields = _exact_evidence_ref_schema()["properties"]
+    selector = _closed({key: fields[key] for key in ("id", "revision")})
+    return not _schema_violations({key: item.get(key) for key in ("id", "revision")}, selector, selector, "$")
 
 
 def _exact_evidence_ref_schema() -> Mapping[str, Any]:

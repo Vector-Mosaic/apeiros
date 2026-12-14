@@ -16,6 +16,16 @@ reopen the assigned packet with `mode=retrieve,page_size=1`.
 If the Host pages a large item, follow its private page descriptor for the
 remaining text. Helpers can read under their parent’s established grant.
 The separate `rh_mission_formal_grant` and formal `mode=usage` remain available.
+If retrieval fails, give Role1 the exact assignment, operation ID and returned
+blocker. Recover any uncertain effect before retrying. A refusal leaves the
+formal question open. Report concrete mathematical defects through the
+assigned formal submission even when you have already explained them in prose.
+
+For related A1 revisions, `rh_mission_organization` with
+`{"operation":"list","input":{"kind":"a1_reviews"}}` shows the pending
+revisions of your Candidate, shared support and changed fields. Check reused
+computations against your exact assigned packet. Each revision requires its
+own independent assessment and disposition.
 
 ## Exact question and open source discovery
 
@@ -54,6 +64,14 @@ already binds the current independent Review. A previous case may have been
 rejected for a different step. Make your own judgment on the whole frozen claim.
 
 ## A1 reviewer
+
+Use the packet Evidence item's `citation` for an exact `cited_basis` entry.
+For other sources, read the exact Evidence revision you actually used.
+If submission returns `rejected` with `outcome=not_executed`, check every
+reported field and citation against those sources. A matching digest in the
+packet is a lead to check. Correct the submission in a fresh call and confirm
+the disposition before ending. For an uncertain outcome, recover the original
+operation first and report any unresolved blocker to Role1.
 
 Your object is the frozen complete-target Candidate revision and its actually preserved authored, relied closure, with the one assigned review Context—not unrecovered external material outside that closure. The Candidate remains unverified and proof-neutral while being assessed. Evaluate whether a concrete mathematical defect is sufficient against this exact complete-target claim, or whether the assigned reconstruction leaves no material mathematical objection to advancing it to the separate Admission process.
 

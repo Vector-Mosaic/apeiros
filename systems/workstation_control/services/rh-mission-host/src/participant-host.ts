@@ -48,7 +48,7 @@ import { ParticipantTimings, timedParticipantTool, timeParticipantStage, type Wr
 import { CalculationReadFieldError, calculationReadFieldError, type CalculationRecord } from './participant-calculations.js'
 import { readLostCalculationProof } from './participant-stopped-calculation.js'
 import { ParticipantA1Archive, a1ArchiveIntent, type A1ArchiveInputs, type A1ScientificSource } from './participant-a1-archive.js'
-import { role1ProofNotices, type Role1ProofNotice } from './participant-proof-attention.js'
+import { formalCorrections, formalCorrection, role1ProofNotices, type Role1ProofNotice } from './participant-proof-attention.js'
 import { ParticipantInstructionBindingError, effectiveParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
 import { effectiveParticipantModelRequest, type ParticipantModelPolicy } from './participant-model-policy.js'
 import { deliverCurrentMissionPurpose, deliverParticipantRuntimePolicy, deliverHeldCalculationUpdate, deliverHeldHelperRecovery } from './participant-runtime-policy.js'
@@ -183,6 +183,7 @@ export function participantGoalObjective(purpose: string, missionId: string, res
   return carrier
 }
 const SAFE_OWNER_FAILURE_CODES = new Set([
+  ...Object.keys(formalCorrections),
   'mission_operation_not_allowed', 'mission_operation_request_invalid',
   'mission_host_bridge_request_invalid', 'mission_organization_invalid',
   'mission_organization_permission_denied', 'invalid_invocation', 'workspace_error',
@@ -274,12 +275,15 @@ function retainedAdmissionDenial(original: ParticipantOperationState): boolean {
       && (request?.arguments as JsonObject | null)?.operation === 'open_intermediate_admission_case')
   }
   if (tool === 'rh_mission_formal_grant' && (error?.code === 'participant_formal_case_decided' || error?.code === 'participant_formal_second_judgment_unneeded'
-    || error?.code === 'participant_formal_grant_launch_pending')) return error.outcome === 'grant_not_issued'
+    || error?.code === 'participant_formal_grant_launch_pending' || formalCorrection(error?.code))) return error?.outcome === 'grant_not_issued'
   if (error?.outcome !== 'not_executed') return false
+  if (tool === 'rh_mission_a1_review' && error.code === 'candidate_a1_review_request_invalid') {
+    return (request?.arguments as JsonObject | null)?.mode === 'submit'
+  }
   if (tool === 'rh_mission_admission' && error.code === 'participant_admission_empty_request') {
     return isDeepStrictEqual(request?.arguments, {})
   }
-  if (tool === 'rh_mission_organization' && (error.code === 'participant_organization_input_invalid' || error.code === 'participant_formal_second_judgment_unneeded')) return true
+  if (tool === 'rh_mission_organization' && (error.code === 'participant_organization_input_invalid' || error.code === 'participant_formal_second_judgment_unneeded' || formalCorrection(error.code))) return true
   if ((tool === 'rh_mission_admission' || retainedReview) && error.code === 'intermediate_admission_terminal_field') return true
   if (tool === 'rh_mission' && error.code === 'mission_operation_request_invalid') return true
   if (tool === 'rh_mission_message' && error.code === 'participant_message_send_invalid') return true
@@ -567,6 +571,10 @@ function participantMissionProjection(source: MissionHostConfig['missionModelPro
   const { checkpoint: _checkpoint, ...operationGuides } = projection.operationGuides
   projection.operationGuides = operationGuides
   if (operationGuides.interpret_material) projectParticipantEvidenceGuide(operationGuides.interpret_material)
+  // Refresh live guidance without changing retained threads' registered tool definitions.
+  if (operationGuides.record_candidate) {
+    operationGuides.record_candidate.complete_target_claim = 'Declare a complete proof or disproof asserted by this revision. Omit the declaration on a correction that only withdraws, refutes or reports failure of the earlier claim. The earlier A1 remains for independent triage. Renewed complete assertions require the declaration and a fresh A1.'
+  }
   projection.usageIndex.operations = (projection.usageIndex.operations as JsonObject[]).filter(item => item.operation !== 'checkpoint')
   projection.usageIndex.semantic_operation_count = Object.keys(operationGuides).length
   const operation = object(object(projection.inputSchema.properties, 'Mission tool properties').operation, 'Mission operation schema')
@@ -635,7 +643,7 @@ function isIndependentParticipantRead(call: DynamicToolCall, context: GoalEpochO
 }
 
 const participantOrganizationWrites = new Set(['establish_investigation', 'revise_investigation',
-  'assign_work', 'revise_assignment', 'set_work_state', 'prepare_successor', 'transfer_responsibility',
+  'assign_work', 'commission_a1_review', 'revise_assignment', 'set_work_state', 'prepare_successor', 'transfer_responsibility',
   'grant_maintenance', 'revoke_maintenance'])
 
 /** Select public submissions that carry scientific work or organization decisions. */
@@ -2776,7 +2784,10 @@ export class ParticipantMissionHost {
     } catch (error) {
       finishResearchRead?.(true)
       let response: JsonObject
-      const grantRefusal = call.tool === 'rh_mission_formal_grant' && admittedRequestDigest !== null && ownerDispatchStarted && !responseRecorded
+      const openingPacket = readOnly && ['rh_mission_a1_review', 'rh_mission_admission'].includes(call.tool)
+        && argumentsObject.mode === 'retrieve' && argumentsObject.cursor === undefined
+      const grantRefusal = ((call.tool === 'rh_mission_formal_grant' && admittedRequestDigest !== null) || openingPacket)
+        && ownerDispatchStarted && !responseRecorded
         ? participantFormalGrantRefusal(error) : null
       const intermediateRequest = call.tool === 'rh_mission_admission_open' ? argumentsObject
         : call.tool === 'rh_mission_organization' && argumentsObject.operation === 'open_intermediate_admission_case'
@@ -2788,7 +2799,12 @@ export class ParticipantMissionHost {
           ? argumentsObject.input as JsonObject | null : null
       const submissionCorrection = reviewRequest && admittedRequestDigest !== null && ownerDispatchStarted && !responseRecorded
         ? intermediateSubmissionCorrection(error, reviewRequest) : null
-      if (readOnly) {
+      if (grantRefusal?.code === 'reference_rejected') {
+        response = { status: readOnly ? 'read_failed' : 'rejected', operation_id: originalId,
+          error: { code: grantRefusal.ownerCode, outcome: 'grant_not_issued' },
+          ...(readOnly ? {} : { owner_read: originalOperationRead(originalId) }),
+          meaning: grantRefusal.correction }
+      } else if (readOnly) {
         response = { status: 'read_failed', operation_id: originalId,
           ...(formalCursorFailure(error, call.tool, argumentsObject) ?? { error: wireError(error),
             meaning: 'This read returned no usable result. Its operation_id identifies this call; it is not a mutating operation receipt. Use the tool usage contract to correct an invalid request; unresolved owner failures require diagnosis.' }) }
@@ -2989,11 +3005,22 @@ export class ParticipantMissionHost {
     // revisions. Inspection permission alone never licenses a native hold.
     const proposed = await timeParticipantStage(timings, 'bridge_call', () => this.bridge.readOrganization({ mode: 'prepare_operation', request }, binding, signal))
     if (proposed.state === 'not_prepared') {
-      const refusal = intermediateSecondJudgmentUnneeded(proposed.error, 'not_executed')
-      if (!refusal || proposed.operation_id !== request.operation_id || proposed.operation !== request.operation
-          || proposed.mission_id !== this.config.missionId || !['assign_work', 'revise_assignment'].includes(request.operation)) {
+      if (proposed.operation_id !== request.operation_id || proposed.operation !== request.operation
+          || proposed.mission_id !== this.config.missionId || !['assign_work', 'revise_assignment', 'commission_a1_review'].includes(request.operation)) {
         throw new Error('Organization owner returned a mismatched assignment refusal')
       }
+      const issue = object(proposed.error, 'formal assignment refusal')
+      const correction = formalCorrection(issue.code)
+      if (correction && issue.outcome === 'not_executed') {
+        const revision = typeof issue.revision === 'number' && Number.isSafeInteger(issue.revision) && issue.revision > 0
+          ? { revision: issue.revision } : {}
+        return { status: 'rejected', operation_id: request.operation_id,
+          error: { code: issue.code, outcome: 'not_executed', ...revision },
+          owner_read: originalOperationRead(request.operation_id), meaning: correction,
+          correction: { usage_call: { tool: 'rh_mission_organization', arguments: { operation: 'usage', input: { for_operation: request.operation } } } } }
+      }
+      const refusal = intermediateSecondJudgmentUnneeded(issue, 'not_executed')
+      if (!refusal || request.operation === 'commission_a1_review') throw new Error('Organization owner returned an unknown refusal')
       return unnecessaryAdmitterReceipt(request.operation_id, 'not_executed', refusal.reviewHandle)
     }
     const targets: JsonObject[] = []
@@ -3003,7 +3030,7 @@ export class ParticipantMissionHost {
       const before = this.organization.get(`${kind}:${id}`)?.document
       const after = object(change.document, 'proposed document')
       if (!before) continue
-      const fields = kind === 'participant' ? ['status'] : kind === 'assignment' ? ['instructions', 'lifecycle'] : kind === 'responsibility' ? ['mandate', 'lifecycle'] : []
+      const fields = kind === 'participant' ? ['status'] : kind === 'assignment' ? ['instructions', 'lifecycle', 'formal_scope'] : kind === 'responsibility' ? ['mandate', 'lifecycle'] : []
       if (fields.some(field => JSON.stringify(before[field]) !== JSON.stringify(after[field]))) targets.push({ kind, id })
     }
     const affected = this.executions().filter(execution => targets.some(target => this.scopeIncludes(execution, String(target.kind), String(target.id))))
@@ -4677,7 +4704,8 @@ export class ParticipantMissionHost {
           if (this.closeoutAssignmentId === null) {
             if (mission.open_a1 !== null) {
               const hadNotices = notices.length > 0
-              notices = role1ProofNotices(this.config.missionId, mission.open_a1, this.config.projectId)
+              notices = role1ProofNotices(this.config.missionId, mission.open_a1, this.config.projectId,
+                id => this.lookupExecution(id))
               proofProgressKey = text(mission.proof_progress_key, 'Core proof progress key')
               reconcileProof ||= hadNotices || notices.length > 0
             } else if (proofProgressKey === null || mission.proof_progress_key !== proofProgressKey) {

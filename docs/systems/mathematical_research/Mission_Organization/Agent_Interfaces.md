@@ -742,12 +742,48 @@ obligations regardless of which role finds it. A helper's completion message,
 an executive's favorable assessment or Role1's confidence cannot replace the
 actual Candidate, A1 and Admission owners.
 
+### Commissioning A1 reviews
+
+In `rh_mission_organization`, use `operation=list` with `kind=a1_reviews`
+inside `input`. The page groups pending triage by Candidate. A support index
+identifies one exact source on that page, including any passage selection.
+Field differences compare the two indicated revisions. A reviewer sees only
+their Candidate family and the assigned target marker. Current Role1 also
+sees staffing and concrete blockers. Follow `next_after` as `after`.
+
+Role1 can use `operation=commission_a1_review` with the bare `candidate_id`
+and an explicit array of distinct positive integer `revisions`. Core resolves
+each frozen open A1 and the Mission's current scientific Context in the
+transaction. It validates the entire selection before reserving independent
+assignments, participants and launches. Active, pending or deliberately held
+work prevents duplicate commissioning. A failed selection writes nothing.
+Reuse the original operation ID to reconcile uncertain delivery. A successful
+commission records no disposition and each reviewer obtains a personal grant.
+A common verification can be reused where the checked inputs still match.
+A decision never propagates across revisions.
+
+The A1 review packet includes an exact `citation` for each Evidence item.
+Before capturing a submission, Core can reject a malformed request, repeated
+citation or unavailable or mismatched Evidence reference. The Host retains
+the refusal and its field locations for the original reviewer. Corrections
+can identify the stored reference or an exact digest in the verified packet
+for inspection. Only the reviewer chooses the evidence and resubmits. An
+unconfirmed write still requires recovery of the original operation.
+
+For `assign_work` and `revise_assignment` on formal roles, supply the complete
+`formal_scope` with matching written target. The typed Context selector
+retains the full stored name. For example, the name `context.bsd.scientific`
+uses `context:context.bsd.scientific`. A revision reports the holder and launch
+state. An edit cannot restart an ended execution or transfer a personal grant.
+
 When a complete-target Candidate opens an A1, the Host sends its exact revision
 to the current Role1 through private Mission correspondence. It also sends the
 next actionable stage when triage, the Case, an independent Review or the
 admitter's authorization is recorded. A corrected Review carries its own exact
 reference. If the assigned reviewers finish without a disposition, Role1 can
-inspect their work and the unresolved mathematics. A pending launch, a running
+inspect the exact assignment revisions, launch and execution states,
+detected reference errors and personal grant retention where known. Ended
+executions need fresh eligible reviewers for outstanding work. A pending launch, a running
 review or an explicit hold retains its existing assignment.
 
 The Host derives outstanding notices from the shared Store after restart.

@@ -205,6 +205,13 @@ exact target participant and assignment revision; the role, frozen target and
 Context come from the current assignment's `formal_scope`, not self-declared
 grant fields or fictitious native parentage. Candidate A1 reviewer, Admission
 reviewer and admitter retain their distinct scopes and independence checks.
+Each new formal assignment or revision includes its complete scope. The
+Store resolves the exact Context and frozen Candidate or Case in the Mission
+during preparation and at commit. A conflicting written target or stale
+reference cannot reserve a launch. Role1 can also commission pending revisions
+by [exact selection](Mission_Organization/Agent_Interfaces.md#commissioning-a1-reviews).
+Only a definite owner refusal permits a corrective no-effect response.
+An uncertain transport still requires original operation recovery.
 Personal formal grants do not transfer with executive responsibility. Existing
 formal response schemas, exact original Session/Attempt identity, unknown-effect
 reconciliation and canonical/public exclusions remain in force.
@@ -1243,7 +1250,12 @@ Candidate identity follows the mathematics rather than its serialization
 version, so one stable Candidate can advance through supported revisions. A later
 revision may explicitly correct or demote current complete-target reach with a
 mathematical basis. The prior revision and its A1 remain immutable history and
-cannot be erased or silently resolved by that correction.
+cannot be erased or silently resolved by that correction. A participant
+correction that only withdraws, refutes or reports failure omits the
+declaration. Repeating the preceding declaration with `withdrawn`,
+`refuted_at_scope` or `failed` standing is rejected before saving so the
+author can resolve the contradiction. A first or renewed complete assertion
+retains immediate intake regardless of an earlier negative finding.
 
 Role1 assesses what the available mathematics establishes toward the selected
 Mission objective, including what follows from newly understood relationships

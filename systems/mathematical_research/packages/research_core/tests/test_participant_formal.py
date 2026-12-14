@@ -302,7 +302,7 @@ class _FormalService:
         if kind == "assignment" and identity == self.identity["assignment_id"]:
             return self.assignment
         if kind == "participant" and identity == self.identity["participant_id"]:
-            return {"document": {"record_id": identity, "role": self.role, "status": "active",
+            return {"document": {"record_id": identity, "role": self.role, "status": "active", "execution_state": "running",
                                  "execution_id": self.identity["execution_id"], "native_thread_id": self.identity["native_thread_id"]}}
         raise ValueError("fixture has no such exact owner")
 

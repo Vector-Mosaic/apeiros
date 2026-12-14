@@ -430,13 +430,16 @@ class ParticipantMissionInterfaceMixin:
             if set(request) != {"mode", "request"} or binding is None:
                 raise ValueError("operation preflight requires the original request and actual participant binding")
             from .mission_interface import IntermediateSecondJudgmentUnneeded
-            from .mission_organization import derive_organization_operation
+            from .formal_assignment import FormalAssignmentError
             with self._store.direct_recovery_read_scope():
                 self._participant_authority_in_snapshot(binding)
-                proposed = derive_organization_operation(self._organization_state(), request["request"], binding=binding,
-                    admitted_result=self._store.read_admitted_result(self._mission_id))
                 try:
-                    self._store.check_intermediate_admitter_assignment(self._mission_id, request["request"])
+                    proposed = self._store.prepare_organization_operation(self._mission_id, request["request"], binding)
+                except FormalAssignmentError as exc:
+                    return {"mission_id": self._mission_id, "state": "not_prepared",
+                            "operation_id": request["request"]["operation_id"], "operation": request["request"]["operation"],
+                            "error": {"code": exc.code, "outcome": "not_executed",
+                                      **({"revision": exc.revision} if exc.revision is not None else {})}}
                 except IntermediateSecondJudgmentUnneeded as exc:
                     return {"mission_id": self._mission_id, "state": "not_prepared",
                             "operation_id": request["request"]["operation_id"], "operation": request["request"]["operation"],
@@ -526,7 +529,8 @@ class ParticipantMissionInterfaceMixin:
             raise ValueError("organization read mode must be usage, read, list or inspect")
         kind = request.get("kind")
         coverage = mode == "list" and kind == "research_coverage"
-        if kind is not None and not coverage and kind not in ORGANIZATION_KINDS:
+        a1_reviews = mode == "list" and kind == "a1_reviews"
+        if kind is not None and not coverage and not a1_reviews and kind not in ORGANIZATION_KINDS:
             raise ValueError("organization read kind is invalid")
         if mode == "inspect" and kind not in {"responsibility", "assignment", "participant"}:
             raise ValueError("inspection targets a continuing responsibility, assignment or actual participant")
@@ -539,6 +543,18 @@ class ParticipantMissionInterfaceMixin:
         after = request.get("after")
         if after is not None and (not isinstance(after, list) or len(after) != 2 or not all(isinstance(v, str) for v in after)):
             raise ValueError("organization after must be the prior page's next_after pair")
+        if a1_reviews:
+            from .proof_stage import a1_review_page
+            if set(request) - {"mode", "kind", "after", "page_size"}:
+                raise ValueError("a1_reviews accepts only page_size and after")
+            authority = self._participant_authority_in_snapshot(binding) if binding is not None else None
+            if authority is None or authority.role not in {"role1", "candidate_a1_reviewer"}:
+                raise PermissionError("a1_reviews requires current Role1 or an assigned A1 reviewer")
+            facts = authority.material["authorization"]
+            if not facts["current_holder"] or facts["preparing"] or facts["work_disposition"] != "continue":
+                raise PermissionError("a1_reviews requires current effective work")
+            reviewer_target = facts["formal_scope"]["target"] if authority.role == "candidate_a1_reviewer" else None
+            return a1_review_page(self._store, self._mission_id, after, page_size, reviewer_target=reviewer_target)
         if coverage:
             if set(request) - {"mode", "kind", "after", "page_size"}:
                 raise ValueError("research_coverage accepts only page_size and after")

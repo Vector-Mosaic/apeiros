@@ -52,6 +52,7 @@ _INPUT_KEYS = {
     "establish_closeout": {"participant_id", "launch_id", "admitted_result_digest"},
     "establish_investigation": {"investigation_id", "mandate", "participant_id", "launch_id", "maintenance_scopes", "routine_succession"},
     "revise_investigation": {"investigation_id", "expected_revision", "expected_payload_digest", "mandate", "reason"},
+    "commission_a1_review": {"candidate_id", "revisions"},
     "assign_work": {"assignment_id", "responsibility_id", "parent_assignment_id", "role", "instructions", "participant_id", "launch_id", "routine_succession"},
     "revise_assignment": {"assignment_id", "expected_revision", "expected_payload_digest", "instructions", "reason"},
     "set_work_state": {"target_kind", "target_id", "expected_revision", "expected_payload_digest", "state", "reason"},
@@ -166,13 +167,14 @@ def validate_organization_document(document: Mapping[str, Any]) -> Mapping[str, 
         _choice(value["role"], _ASSIGNMENT_ROLES, "assignment role")
         if value["role"] in _FORMAL_ROLES:
             from .participant_formal import validate_formal_scope
+            from .formal_assignment import FormalAssignmentError
 
             try:
                 value["formal_scope"] = validate_formal_scope(value["formal_scope"])
             except (TypeError, ValueError) as exc:
-                _fail("mission_organization_invalid", f"invalid formal scope: {exc}")
+                raise FormalAssignmentError("participant_formal_scope_invalid", f"invalid formal scope: {exc}") from exc
             if value["formal_scope"]["role"] != value["role"]:
-                _fail("mission_organization_invalid", "formal scope differs from assignment role")
+                raise FormalAssignmentError("participant_formal_scope_invalid", "formal scope differs from assignment role")
         elif value["formal_scope"] is not None:
             _fail("mission_organization_invalid", "ordinary assignment cannot claim formal authority")
         _text(value["instructions"], "instructions")
@@ -872,13 +874,17 @@ def _launch_result(state: OrganizationState, launch: Mapping[str, Any], *, dispo
             "current_target_revision": target["revision"], "disposition": disposition or _disposition(state, launch["target_kind"], launch["target_id"])}
 
 
-def derive_organization_operation(state: OrganizationState, request: Mapping[str, Any], binding: Mapping[str, Any] | None = None, host: bool = False, *, admitted_result: Mapping[str, Any] | None = None) -> OrganizationChange:
+def derive_organization_operation(state: OrganizationState, request: Mapping[str, Any], binding: Mapping[str, Any] | None = None, host: bool = False, *, admitted_result: Mapping[str, Any] | None = None,
+                                  resolve_a1: Callable | None = None) -> OrganizationChange:
     """Derive one atomic owner change from the transaction's authenticated state."""
     parsed = _closed(request, {"operation_id", "operation", "input"}, "organization operation")
     _text(parsed["operation_id"], "operation_id")
     operation = _choice(parsed["operation"], set(_INPUT_KEYS), "operation")
     supplied = parsed["input"]
     if not isinstance(supplied, Mapping) or not _INPUT_KEYS[operation].issubset(supplied) or set(supplied) - _INPUT_KEYS[operation] - _OPTIONAL_INPUT_KEYS.get(operation, set()):
+        if operation == "commission_a1_review":
+            from .formal_assignment import FormalAssignmentError
+            raise FormalAssignmentError("participant_formal_selection_invalid", "Supply exactly candidate_id and revisions.")
         _fail("mission_organization_invalid", f"{operation} input has the wrong closed shape")
     value = deep_thaw(supplied)
     _boolean(host, "host")
@@ -909,6 +915,18 @@ def derive_organization_operation(state: OrganizationState, request: Mapping[str
         participant = state.read("participant", launch["participant_id"])["document"]
         if participant["role"] == "closeout":
             _fail("mission_closeout_authority_required", "closeout dispatch requires the current admitted result")
+    if operation == "commission_a1_review":
+        if facts["role"] != "role1" or resolve_a1 is None:
+            _fail("mission_organization_permission_denied", "A1 commissioning requires current Role1 and a Store snapshot")
+        assignments = []
+        for direction in resolve_a1(state, parsed["operation_id"], value):
+            # Reuse the normal authority, holder, assignment and launch lifecycle
+            # for each independent reviewer. Only the outer operation is journaled.
+            change = derive_organization_operation(state, {"operation_id": parsed["operation_id"],
+                "operation": "assign_work", "input": direction}, binding=binding)
+            writes.extend(change.writes)
+            assignments.append({**change.result, "formal_scope": direction["formal_scope"]})
+        return OrganizationChange(tuple(writes), {"assignments": assignments, "dispositions_recorded": 0})
     if operation == "establish_closeout":
         digest = closeout_admitted_result_digest(admitted_result)
         if value["admitted_result_digest"] != digest:
@@ -968,6 +986,9 @@ def derive_organization_operation(state: OrganizationState, request: Mapping[str
             _fail("mission_organization_permission_denied", "only the exact canonical end-stage owner establishes closeout")
         if role in _FORMAL_ROLES and facts["role"] != "role1":
             _fail("mission_organization_permission_denied", "formal assignment requires current Role1")
+        if role in _FORMAL_ROLES and value.get("formal_scope") is None:
+            from .formal_assignment import FormalAssignmentError
+            raise FormalAssignmentError("participant_formal_scope_required", "Supply the exact formal_scope or use commission_a1_review.")
         parent = _optional_text(value["parent_assignment_id"], "parent_assignment_id")
         if parent is None:
             allowed = facts["role"] == "role1" or (facts["role"] == "executive" and facts["responsibility_id"] == value["responsibility_id"])
@@ -1008,6 +1029,15 @@ def derive_organization_operation(state: OrganizationState, request: Mapping[str
             document["last_direction_by"] = issuer
             writes.append(_write(state, document))
             result = {"target_kind": kind, "target_id": identity, "direction_effective": True, "delivery": "not_established"}
+            if kind == "assignment" and document["formal_scope"] is not None:
+                participant = state.read("participant", document["current_holder_participant_id"])["document"]
+                launch = state.read("launch", participant["launch_id"])["document"]
+                ended = (participant["execution_state"] in {"stopped", "failed"} or
+                         launch["state"] in {"failed", "cancelled"} or participant["status"] == "retired")
+                result.update(formal_scope=document["formal_scope"], holder_execution_state=participant["execution_state"],
+                              launch_state=launch["state"], holder_ended=ended,
+                              grant_guidance="Changing an assignment does not restart its holder or renew a retained personal grant. "
+                                             "For ended work or a prior grant, select a fresh eligible reviewer. Preserve holds.")
         elif operation == "set_work_state":
             allowed = {"active", "suspended", "closed"} if kind == "responsibility" else {"active", "suspended", "withdrawn", "completed"}
             document["lifecycle"] = _choice(value["state"], allowed, "state")
@@ -1152,6 +1182,12 @@ def organization_usage(*, participant: bool, for_operation: str | None = None) -
         "authority": "current affected responsibility is checked at commit; original operation recovery does not reissue an effect",
     }
     if participant and for_operation in {None, "list"}:
+        terms["a1_reviews"] = {
+            "call": {"operation": "list", "input": {"kind": "a1_reviews"}},
+            "scope": "Role1 sees pending triage by Candidate with shared support, changed fields, assignments and blockers. "
+                     "An A1 reviewer sees only its Candidate family without staffing. Pass next_after as after.",
+            "commission": "Only Role1 can select exact revision numbers of a single Candidate with commission_a1_review.",
+        }
         terms["research_coverage"] = {
             "call": {"operation": "list", "input": {"kind": "research_coverage"}},
             "scope": "Role1 sees the Mission. An investigation executive sees its responsibility. "
@@ -1194,6 +1230,21 @@ def organization_usage(*, participant: bool, for_operation: str | None = None) -
                         "to leave that decision to a directing participant. Formal assignments require Role1 "
                         "for succession with either value. Neither choice launches a successor.",
         }
+    if for_operation == "commission_a1_review":
+        guide["selection"] = (
+            "Role1 only. Copy the bare candidate_id and an explicit nonempty list of distinct revision numbers from "
+            "list kind=a1_reviews. All selected revisions must still await triage without an active or suspended "
+            "reviewer. Core derives each digest, the Mission's current scientific Context and separate assignments "
+            "atomically. Inspect stopped work before replacement. Each reviewer needs a personal grant and a separate "
+            "recorded disposition. Recover an uncertain request by original_operation before commissioning again."
+        )
+    if for_operation in ("assign_work", "revise_assignment"):
+        guide["formal_scope"] = (
+            "On every formal direction supply role, target {kind,identity,revision,payload_sha256} and context "
+            "{id,revision,payload_sha256}. Use the bare Candidate ID or full Evidence ID. The Context ID is "
+            "context:<entire stored name>. A stored name beginning with context. retains that prefix. "
+            "Ensure instructions name only the exact assigned target. Use commission_a1_review for independent A1 triage."
+        )
     if for_operation == "assign_work":
         guide["assignment_roles"] = {
             "ordinary": sorted(_ASSIGNMENT_ROLES - _FORMAL_ROLES - {"closeout"}),

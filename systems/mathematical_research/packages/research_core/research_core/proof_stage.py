@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Mapping
 
 from .candidate_a1_triage import CandidateA1Ref, candidate_a1_triage_evidence_id
 from .complete_claim_admission import (
@@ -219,6 +220,88 @@ def valid_proof_progress_key(value):
     return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
 
 
+def _diagnose_assignments(store, mission_id, progress, checked):
+    """Augment private direction reads only. Do not infer a review from a finished turn."""
+    from .formal_assignment import FormalAssignmentError, _check_direction, require_context
+    state = store.read_mission_organization_state(mission_id)
+    with store._connection(read_only=True) as connection:
+        for assignment in progress["assignments"]:
+            document = state.read("assignment", assignment["assignment_id"])["document"]
+            context = document["formal_scope"]["context"]
+            key = (context["id"], context["revision"], context["payload_sha256"])
+            if key not in checked:
+                try:
+                    require_context(connection, store.project_id, mission_id, context)
+                    checked[key] = None
+                except FormalAssignmentError as exc:
+                    checked[key] = exc.code
+            issues = [checked[key]] if checked[key] else []
+            try:
+                _check_direction(document)
+            except FormalAssignmentError as exc:
+                issues.append(exc.code)
+            if assignment["work_disposition"] == "suspend":
+                issues.append("work_suspended")
+            elif assignment["launch_state"] in ("failed", "cancelled"):
+                issues.append("launch_" + assignment["launch_state"])
+            elif assignment["execution_state"] in ("failed", "stopped"):
+                issues.append("execution_" + assignment["execution_state"])
+            elif assignment["work_disposition"] == "stop":
+                issues.append("assignment_ended")
+            assignment["blockers"] = issues
+    return progress
+
+
+def a1_review_page(store, mission_id, after, page_size, *, reviewer_target=None):
+    """Group exact pending triage. Share references, never grants or decisions."""
+    from .research_model import deep_thaw
+    pending = [b for b in store._list_open_mission_candidate_a1_bindings(mission_id)
+               if b.triage_disposition is None and (reviewer_target is None or b.candidate_id == reviewer_target["identity"])]
+    def key(binding):
+        return (binding.candidate_id, binding.candidate_revision)
+    if after is not None:
+        if not re.fullmatch(r"[1-9][0-9]{0,18}", after[1]):
+            raise ValueError("use the previous a1_reviews next_after cursor")
+        pending = [b for b in pending if key(b) > (after[0], int(after[1]))]
+    selected = sorted(pending, key=key)[:page_size]
+    groups, checked, sources, source_ids = {}, {}, [], {}
+    previous = None
+    for binding in selected:
+        identity, revision = key(binding)
+        target = {"kind": "candidate", "identity": identity, "revision": revision, "payload_sha256": binding.candidate_digest}
+        exact = store._read_current_bound_owner_revision(**target)
+        document = exact["document"]
+        group = groups.setdefault(identity, [])
+        refs = []
+        for source in document.get("supporting_refs", ()):
+            # A different selected passage or owner revision is different support.
+            encoded = canonical_json_bytes(source)
+            if encoded not in source_ids:
+                source_ids[encoded] = len(sources)
+                sources.append(deep_thaw(source))
+            refs.append(source_ids[encoded])
+        row = {"revision": revision, "payload_sha256": binding.candidate_digest,
+               "support_indexes": refs,
+               "standing": document.get("standing", {}).get("status") if isinstance(document.get("standing"), Mapping) else None}
+        if reviewer_target is None:
+            progress = candidate_a1_progress_in_snapshot(store, mission_id, binding)
+            row["assignments"] = _diagnose_assignments(store, mission_id, progress, checked)["assignments"]
+        else:
+            row["assigned_target"] = reviewer_target == target
+        if group:
+            row["compared_with"] = group[-1]["revision"]
+            row["changed_fields"] = sorted(k for k in set(document) | set(previous)
+                                           if k not in document or k not in previous or document[k] != previous[k])
+        group.append(row)
+        previous = document
+    return {"mission_id": mission_id, "source_project_commit": store.read_metadata()["current_project_commit"],
+            "candidates": [{"candidate_id": identity, "revisions": rows} for identity, rows in groups.items()],
+            "support": sources, "next_after": [identity, str(revision)] if len(pending) > page_size else None,
+            "meaning": "Pending exact triage. Support indexes are zero-based within this page. Changed fields compare "
+                       "the indicated revisions only. Read your assigned packet and check reuse independently. "
+                       "An author correction, shared calculation or ended execution settles no disposition."}
+
+
 def host_proof_progress_in_snapshot(store, mission_id, metadata, known_key):
     """Host-only poll. A matching key reuses the previously verified projection."""
     key, has_open = _poll_key(store, mission_id, metadata)
@@ -226,6 +309,8 @@ def host_proof_progress_in_snapshot(store, mission_id, metadata, known_key):
         return {"proof_progress_key": key, "open_a1": None}
     claims = []
     if has_open:
+        checked = {}
         for binding in store._list_open_mission_candidate_a1_bindings(mission_id):
-            claims.append(candidate_a1_progress_in_snapshot(store, mission_id, binding))
+            claims.append(_diagnose_assignments(store, mission_id,
+                candidate_a1_progress_in_snapshot(store, mission_id, binding), checked))
     return {"proof_progress_key": key, "open_a1": claims}

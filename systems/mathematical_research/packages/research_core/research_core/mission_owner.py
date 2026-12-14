@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from datetime import datetime
 from enum import Enum
 from types import MappingProxyType
@@ -411,6 +412,14 @@ def validate_role1_collaboration(value: Any, location: str) -> Mapping[str, Any]
         "max_rounds": max_rounds,
         "on_peer_unavailable": on_peer_unavailable,
     }
+
+
+def owner_genesis_command_id(source_commit: str, mission_id: str, selection: Mapping[str, Any] | None) -> str:
+    """Opening science must identify the same exact genesis, including an explicit policy."""
+    identity = f"owner-genesis:{source_commit}:{mission_id}"
+    if selection is None:
+        return identity
+    return identity + ":" + hashlib.sha256(canonical_json_bytes(selection)).hexdigest()[:16]
 
 
 def successor_mission_contract(

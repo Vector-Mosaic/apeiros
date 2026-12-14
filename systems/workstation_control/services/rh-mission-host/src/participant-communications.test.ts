@@ -395,6 +395,23 @@ test('A1 attention follows live exact stages through native unavailability, rest
   await recovered.reconcileProofAttention('mission', ended)
   assert.match(f.calls[1]!.text, /ended without the required recorded disposition/)
   assert.equal(f.calls.length, 2)
+  const interrupted = { ...staffed, execution_state: 'stopped', blockers: ['participant_formal_context_absent', 'execution_stopped'] }
+  const blocked = project({ ...initial, assignments: [interrupted] })
+  assert.match(blocked[0]!.body, /entire stored name/)
+  assert.match(blocked[0]!.body, /commission_a1_review/)
+  const grantDetails = (formalGrant: Record<string, unknown> | null) => role1ProofNotices('mission',
+    [{ ...initial, assignments: [interrupted] }], undefined,
+    () => ({ participantId: 'reviewer', assignmentId: 'triage-1', formalGrant }))[0]!
+  assert.match(grantDetails(null).body, /No personal grant retained/)
+  const participant_binding = { participant_id: 'reviewer', assignment_id: 'triage-1', execution_id: 'triage-turn', assignment_revision: 1 }
+  assert.match(grantDetails({ participant_binding }).body, /retained for this assignment revision/)
+  assert.match(grantDetails({ participant_binding: { ...participant_binding, assignment_revision: 2 } }).body,
+    /different assignment revision/)
+  assert.doesNotMatch(grantDetails({ participant_binding: { ...participant_binding, participant_id: 'another' } }).body,
+    /grant was retained|different assignment revision/)
+  assert.notEqual(blocked[0]!.operationId, ended[0]!.operationId)
+  assert.deepEqual(project({ ...initial, assignments: [interrupted] }), blocked)
+  assert.deepEqual(project({ ...initial, assignments: [interrupted, { ...staffed, assignment_id: 'replacement' }] }), opened)
   const ready = project({ ...initial, stage: 'awaiting_admission_case',
     stage_ref: { kind: 'evidence', identity: 'triage', revision: 1, payload_sha256: 'b'.repeat(64) } })
   f.setOutcome({ state: 'uncertain', reason: 'reply lost after native admission' })
