@@ -24,6 +24,7 @@ import {
 } from './mission-bridge.js'
 import { MissionExecutionObserver, observeMissionProcessSource } from './execution-observer.js'
 import { createLogger } from '../../../packages/codex-thread-core/dist/logger.js'
+import { InferenceBroker } from './inference-broker.js'
 import { createParticipantRuntime } from './participant-runtime.js'
 import type { ParticipantControl } from './participant-control.js'
 import { ParticipantNotifications } from './participant-notifications.js'
@@ -733,6 +734,7 @@ export async function runMissionHostProcess(
       mission_id: config.missionId, state: 'degraded', error_code: 'initialization_failed',
     })
   }
+  let inference: InferenceBroker | undefined
   let participantBridge: PythonMissionBridge | null = null
   const notifications = new ParticipantNotifications(config.missionId, notificationSink, undefined, config.projectId)
   // The singleton class is reachable only above for exact historical stopped
@@ -745,6 +747,15 @@ export async function runMissionHostProcess(
       await fs.promises.lstat(path.join(config.runtimeDir, SINGLE_EPOCH_CANARY_PENDING_FILE))
       throw new Error('An unresolved legacy single-epoch canary requires its original operator reconciliation before independent participant activation')
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+    if (!overrides.participantBoundaries && config.expectedModelProvider !== 'antigravity') {
+      const account = assertSelectedAccountAvailable(config.codexHome)
+      const logger = createLogger('rh_mission_host')
+      const scope = account && { deployment: account.deployment_id, selection: account.selection_revision,
+        mission: config.missionId, release: config.releaseSha, invocation: process.env.INVOCATION_ID ?? '' }
+      await fs.promises.mkdir(config.runtimeDir, { recursive: true, mode: 0o700 })
+      inference = await InferenceBroker.open(config.runtimeDir, (event, data) => logger.info(event,
+        { mission_id: config.missionId, selection_revision: scope?.selection, ...data }), scope)
+    }
     const participantBoundaries: ParticipantBoundaryFactory = overrides.participantBoundaries ?? {
       create(workspaceRoot, callbacks, exclusions) {
         if (config.expectedModelProvider === 'antigravity') {
@@ -795,6 +806,7 @@ export async function runMissionHostProcess(
           })
         }
         return new CodexAppServerBoundary(config.codexCliPath, workspaceRoot, {
+          managedInferenceSocket: inference?.address,
           restartOnUnexpectedExit: false,
           ...(exclusions ? { managedDynamicToolExclusions: exclusions } : {}),
           goalPolicy: researchGoalProcessConfig(config),
@@ -809,7 +821,10 @@ export async function runMissionHostProcess(
           onNativeMaterialObserved: callbacks.onNativeMaterialObserved,
           onGoalTermination: callbacks.onGoalTermination, onMissionFence: callbacks.onMissionFence,
           onManagedParticipantIdentityMaterialized: callbacks.onManagedParticipantIdentityMaterialized,
-          onManagedParticipantBeforeRelease: callbacks.onManagedParticipantBeforeRelease,
+          onManagedParticipantBeforeRelease: async identity => {
+            await callbacks.onManagedParticipantBeforeRelease(identity)
+            inference?.register(identity.threadId, identity.executionId, callbacks.participantRole ?? 'unknown')
+          },
           mayReleaseManagedParticipant: callbacks.mayReleaseManagedParticipant,
           onParticipantInputOpportunity: callbacks.onParticipantInputOpportunity,
           onManagedHelperInputOpportunity: callbacks.onManagedHelperInputOpportunity,
@@ -834,6 +849,7 @@ export async function runMissionHostProcess(
     await runtime.server.start()
   } catch (error) {
     const failures: unknown[] = [error]
+    await inference?.close().catch(e => failures.push(e))
     // Initialization is no longer accepting signals. Close initialized owners
     // before releasing this process's runtime lease.
     removeSignalHandlers()
@@ -950,6 +966,7 @@ export async function runMissionHostProcess(
       }
     }
   }
+  await inference?.close()
   // The socket has now stopped accepting operations and its accepted work has
   // drained. Retain that final control state, not a snapshot taken before close.
   stoppedStatus = await runtime.control.execute({ operation_id: randomUUID(), operation: 'status', binding, input: {} })

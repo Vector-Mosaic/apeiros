@@ -629,6 +629,8 @@ export type CodexAppServerBoundaryOptions = {
   goalPolicy?: GoalProcessConfig
   /** Active tool advertisement for one managed family, including recovered native threads. */
   managedDynamicToolExclusions?: { executionId: string; tools: readonly string[] }
+  /** Private admission endpoint supplied by the owning Mission Host only. */
+  managedInferenceSocket?: string
   dynamicToolHandler?: (
     call: DynamicToolCall,
     context: GoalEpochOperationContext,
@@ -2341,6 +2343,10 @@ export class CodexAppServerBoundary
     delete childEnvironment.CODEX_RH_ROOT_REASONING_EFFORT
     delete childEnvironment.CODEX_RH_HELPER_REASONING_EFFORT
     delete childEnvironment.CODEX_RH_MANAGED_PROXY_CA_DIR
+    delete childEnvironment.CODEX_RH_INFERENCE_SOCKET
+    if (normalizedGoalPolicy && this.options.managedInferenceSocket) {
+      childEnvironment.CODEX_RH_INFERENCE_SOCKET = this.options.managedInferenceSocket
+    }
     delete childEnvironment.VM_RH_MANAGED_DYNAMIC_TOOL_EXCLUSIONS
     const exclusions = this.options.managedDynamicToolExclusions
     if (exclusions?.tools.length) {

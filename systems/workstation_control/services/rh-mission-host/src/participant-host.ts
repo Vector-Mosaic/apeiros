@@ -76,6 +76,7 @@ export interface ParticipantNativeExecution extends CodexManagedParticipantBound
 }
 
 export interface ParticipantBoundaryCallbacks {
+  readonly participantRole?: ParticipantRole
   prepareManagedHelperTool?: CodexAppServerBoundaryOptions['prepareManagedHelperTool']
   onGoalEpochDiagnostic(event: GoalEpochDiagnosticEvent): void
   onExecutionObservation(event: CodexExecutionObservation): RhObservationPosition | void
@@ -1711,6 +1712,7 @@ export class ParticipantMissionHost {
   private callbacks({ executionId, participantId, responsibilityId, assignmentId, role }: ParticipantExecutionRecord): ParticipantBoundaryCallbacks {
     const opportunity = { executionId, participantId, responsibilityId: assignmentId === null ? responsibilityId : null }
     return {
+      participantRole: role,
       onGoalEpochDiagnostic: event => { void this.diagnostic(executionId, event).catch(error => this.fail(error)) },
       onExecutionObservation: event => event.kind === 'tool' && event.source_method === 'item/tool/call'
         ? this.observer?.observe(event, executionId, true) : this.observer?.observe(event, executionId),

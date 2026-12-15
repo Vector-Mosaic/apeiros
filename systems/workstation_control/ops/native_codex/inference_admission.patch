@@ -1,0 +1,197 @@
+diff --git a/codex-rs/core/src/managed_participant.rs b/codex-rs/core/src/managed_participant.rs
+--- a/codex-rs/core/src/managed_participant.rs
++++ b/codex-rs/core/src/managed_participant.rs
+@@ -4,6 +4,7 @@
+ //! owning Host reconciles those separately from the held state reported here.
+ 
+ pub(crate) mod request_tools;
++pub(crate) mod sample;
+ 
+ use serde::Serialize;
+ use std::collections::BTreeMap;
+diff --git a/codex-rs/core/src/session/turn.rs b/codex-rs/core/src/session/turn.rs
+--- a/codex-rs/core/src/session/turn.rs
++++ b/codex-rs/core/src/session/turn.rs
+@@ -2219,22 +2219,18 @@
+     let mut notify_messages = Vec::new();
+     let mut executed_tool_calls_by_output = HashMap::new();
+     let mut sampling_request = SamplingRequest::new(SamplingKind::Sampling);
++    let mut mission_attempt = 0u64;
+     loop {
+         // Running code-mode cells can request review while this response is in flight.
+         // Keep the latest received ID until response.created replaces it.
+         // Admission precedes the snapshot: a direction accepted while held must
+         // be part of the first request after release, including retry attempts.
+-        let managed_inference_admission = sess
+-            .managed_participant
+-            .admit_inference(Some(&cancellation_token))
+-            .await
+-            .map_err(|reason| {
+-                if cancellation_token.is_cancelled() {
+-                    CodexErr::TurnAborted
+-                } else {
+-                    CodexErr::Fatal(reason)
+-                }
+-            })?;
++        mission_attempt += 1;
++        let (managed_inference_admission, mut mission_sample) =
++            crate::managed_participant::sample::Sample::acquire(
++                &sess.managed_participant, &cancellation_token, &turn_context.sub_id,
++                &step_context.settings.model_info.slug, mission_attempt,
++            ).await?;
+         // Input to an already-running helper belongs to this sampling boundary.
+         // Previous inference and compaction are finished; the new prompt is still unbuilt.
+         // Only after this parent's existing inference has been admitted. Never start a turn to collect mail.
+@@ -2376,11 +2372,13 @@
+             input_item_count,
+             unfinished_plan_id,
+             managed_inference_admission,
++            &mut mission_sample,
+             cancellation_token.child_token(),
+             &mut draining_for_mailbox,
+             &tool_cancellation,
+         )
+         .await;
++        mission_sample.finish(false, result.as_ref().err()).await;
+         if SamplingInterrupt::enabled(&turn_context) && tool_cancellation.is_cancelled() {
+             return Err(CodexErr::TurnAborted);
+         }
+@@ -3305,6 +3303,7 @@
+     input_item_count: usize,
+     unfinished_plan_id: &mut Option<String>,
+     managed_inference_admission: crate::managed_participant::ManagedActionGuard,
++    mission_sample: &mut crate::managed_participant::sample::Sample,
+     cancellation_token: CancellationToken,
+     draining_for_mailbox: &mut bool,
+     tool_cancellation: &CancellationToken,
+@@ -3399,6 +3398,7 @@
+             )
+             .await
+     };
++    mission_sample.event(serde_json::json!({"op":"start","effort":effort})).await;
+     let mut stream = match stream_request(prompt)
+         .or_cancel(&cancellation_token)
+         .await?
+@@ -3592,6 +3592,9 @@
+             }
+         };
+ 
++        if matches!(&event, ResponseEvent::Created { .. }) {
++            mission_sample.event(serde_json::json!({"op":"created"})).await;
++        }
+         audio_recovery.observe(&event);
+         // A steer can cut off unread items on an HTTP stream while the owner posts its bill.
+         // Consume the terminal accounting decision before opening the follow-up request.
+@@ -3955,6 +3958,12 @@
+                 reasoning_removals,
+                 end_turn,
+             } => {
++                if let Some(usage) = &token_usage {
++                    mission_sample.event(serde_json::json!({
++                        "op":"usage", "input":usage.input_tokens, "cached":usage.cached_input_tokens,
++                        "output":usage.output_tokens, "reasoning":usage.reasoning_output_tokens
++                    })).await;
++                }
+                 let retry_prompt = resampling.finish_response(
+                     end_turn,
+                     token_usage.is_some(),
+@@ -4202,6 +4211,7 @@
+     drop(sampling_timing_guard);
+     // Tool settlement below is not ongoing model inference.
+     drop(managed_inference_admission);
++    mission_sample.finish(response_completed, outcome.as_ref().err()).await;
+     flush_assistant_text_segments_all(
+         &sess,
+         &turn_context,
+diff --git a/codex-rs/core/src/managed_participant/sample.rs b/codex-rs/core/src/managed_participant/sample.rs
+new file mode 100644
+--- /dev/null
++++ b/codex-rs/core/src/managed_participant/sample.rs
+@@ -0,0 +1,87 @@
++//! The connected local socket is the grant. Dropping it releases a slot
++//! even on cancellation, early return or exit. Only operational data crosses it.
++use super::ManagedActionGuard;
++use super::ManagedParticipantControl;
++use codex_protocol::error::CodexErr;
++use codex_protocol::error::CodexErrorDetails;
++use codex_protocol::error::Result;
++use serde_json::json;
++use tokio::io::AsyncReadExt;
++use tokio::io::AsyncWriteExt;
++use tokio::net::UnixStream;
++use tokio_util::sync::CancellationToken;
++
++pub(crate) struct Sample {
++    socket: Option<UnixStream>,
++}
++
++impl Sample {
++    pub(crate) async fn acquire(
++        member: &ManagedParticipantControl, cancellation: &CancellationToken,
++        turn: &str, model: &str, attempt: u64,
++    ) -> Result<(ManagedActionGuard, Self)> {
++        let map_error = |reason: String| {
++            if cancellation.is_cancelled() { CodexErr::TurnAborted } else { CodexErr::Fatal(reason) }
++        };
++        let Some(path) = std::env::var_os("CODEX_RH_INFERENCE_SOCKET").filter(|_| member.is_bound()) else {
++            let local = member.admit_inference(Some(cancellation)).await.map_err(map_error)?;
++            return Ok((local, Self { socket: None }));
++        };
++        let mut hello = json!({
++            "op":"request", "thread":member.native_thread_id(), "root":member.root_thread_id(),
++            "turn":turn, "model":model, "attempt":attempt
++        }).to_string();
++        hello.push('\n');
++        loop {
++            // Never retain a local admission while queued. A hold cancels the
++            // ticket. Recheck atomically on grant, before the input snapshot.
++            if member.ensure_unheld().is_err() {
++                drop(member.admit_inference(Some(cancellation)).await.map_err(map_error)?);
++            }
++            let connect = async {
++                let mut stream = UnixStream::connect(std::path::Path::new(&path)).await?;
++                stream.write_all(hello.as_bytes()).await?;
++                if stream.read_u8().await? != b'+' {
++                    return Err(std::io::Error::other("invalid managed inference grant"));
++                }
++                Ok::<_, std::io::Error>(stream)
++            };
++            let socket = tokio::select! {
++                biased;
++                _ = cancellation.cancelled() => return Err(CodexErr::TurnAborted),
++                _ = member.wait_for_hold() => continue,
++                result = connect => result.map_err(|_| CodexErr::Fatal("managed inference admission unavailable".into()))?,
++            };
++            let local = tokio::select! {
++                biased;
++                _ = cancellation.cancelled() => return Err(CodexErr::TurnAborted),
++                _ = member.wait_for_hold() => continue,
++                guard = member.admit_inference(Some(cancellation)) => guard.map_err(map_error)?,
++            };
++            return Ok((local, Self { socket: Some(socket) }));
++        }
++    }
++
++    pub(crate) async fn event(&mut self, record: serde_json::Value) {
++        if let Some(stream) = &mut self.socket {
++            let mut line = record.to_string();
++            line.push('\n');
++            // Observation failure must never invalidate a model result.
++            let _ = stream.write_all(line.as_bytes()).await;
++        }
++    }
++
++    pub(crate) async fn finish(&mut self, completed: bool, error: Option<&CodexErr>) {
++        if self.socket.is_none() { return; }
++        let status = match error.map(CodexErr::details) {
++            Some(CodexErrorDetails::ServerOverloaded) => "overload",
++            Some(CodexErrorDetails::TurnAborted) => "cancel",
++            None if completed => "ok",
++            None => "cancel",
++            _ => "error",
++        };
++        let retry_ms = error.and_then(CodexErr::server_retry_delay).map(|d| d.as_millis() as u64);
++        self.event(json!({"op":"end", "outcome":status,"retryMs":retry_ms})).await;
++        self.socket.take();
++    }
++}
