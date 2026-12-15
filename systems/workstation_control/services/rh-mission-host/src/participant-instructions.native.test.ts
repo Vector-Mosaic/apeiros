@@ -1206,10 +1206,13 @@ test('first native requests after held recovery carry complete current Role1 ins
         const current = readReleaseModelRuntimeProfile(repo)
         assert.equal(current.native_runtime.cli_path, native)
         assert.equal(current.catalog.path, catalog)
+        // A patch upgrade keeps the model and instructions but seeds the
+        // family on the separately selected, receipt-verified predecessor.
+        assert.equal(profile.native_cli_version, process.env.RH_MANAGED_NATIVE_PREDECESSOR_VERSION ?? selectedRuntime.version)
+        assert.equal(current.profile.native_cli_version, selectedRuntime.version)
         for (const selection of [profile, current.profile]) {
           assert.equal(selection.provider, 'openai')
           assert.equal(selection.model, selectedRuntime.model)
-          assert.equal(selection.native_cli_version, selectedRuntime.version)
           assert.equal(selection.reasoning_effort, effort)
           assert.equal(selection.helper_reasoning_effort ?? selection.reasoning_effort, effort)
         }
@@ -1711,8 +1714,10 @@ test('retained BSD Role1 thread delivers updated Role1 and BSD project guides on
     if (prior) {
       for (const release of [prior, repo]) {
         const { profile } = readReleaseModelRuntimeProfile(release)
+        assert.equal(profile.provider, 'openai')
         assert.equal(profile.model, selectedRuntime.model)
-        assert.equal(profile.native_cli_version, selectedRuntime.version)
+        assert.equal(profile.native_cli_version, release === prior
+          ? process.env.RH_MANAGED_NATIVE_PREDECESSOR_VERSION ?? selectedRuntime.version : selectedRuntime.version)
         assert.equal(profile.reasoning_effort, effort)
         assert.equal(profile.helper_reasoning_effort ?? profile.reasoning_effort, effort)
       }

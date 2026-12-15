@@ -5176,7 +5176,7 @@ export class CodexAppServerBoundary
       ((this.options.goalPolicy?.nativeStartupRefusalQualified === true && isNativePreExecStartupRefusal(item)) ||
         (producer === NATIVE_PRE_EXEC_STARTUP_REFUSAL_EXECUTABLE_SHA256 && isNativePreExecStartupRefusal(item)) ||
         isQualifiedNativeArgumentListStartupRefusal(producer, item) ||
-        isQualifiedNativeNulStartupRefusal(producer, item) ||
+        isQualifiedNativeNulStartupRefusal(this.options.goalPolicy?.expectedCliVersion, producer, item) ||
         (producer === NATIVE_STARTUP_REFUSAL_EXECUTABLE_SHA256 && isNativeMissingPathStartupRefusal(item)))
     const previouslyFailedWithoutProcess = prior?.processId === null && prior.status === 'failed' && prior.descendantStatus === 'settled'
     const differentProcess = prior && typeof item.processId === 'string' &&

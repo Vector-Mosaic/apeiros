@@ -802,7 +802,7 @@ test('goalConfigArgs binds Astra root and native child defaults to the same ultr
 test('goalConfigArgs admits persistent reasoning effort for root and organic helpers', () => {
   const args = goalConfigArgs({
     ...GOAL_POLICY,
-    expectedCliVersion: '0.177.2',
+    expectedCliVersion: '0.177.4',
     expectedModel: 'gpt-6.3-astra',
     reasoningEffort: 'persistent',
     organicHelperReasoningEffort: 'persistent',

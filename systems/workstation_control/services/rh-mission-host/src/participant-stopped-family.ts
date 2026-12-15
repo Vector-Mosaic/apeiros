@@ -4,7 +4,7 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { isDeepStrictEqual as same } from 'node:util'
 import { managedInitialTurnDigest, isNativeArgumentListStartupRefusal, isQualifiedNativeArgumentListStartupRefusal, NATIVE_STARTUP_REFUSAL_EXECUTABLE_SHA256,
-  isQualifiedNativeNulStartupRefusal, NATIVE_NUL_STARTUP_REFUSAL_EXECUTABLE_SHA256, NATIVE_NUL_COMMAND_DISPLAY,
+  isQualifiedNativeNulStartupRefusal, isQualifiedNativeNulProducer, NATIVE_NUL_COMMAND_DISPLAY,
   type ManagedParticipantCommand } from '../../../packages/codex-thread-core/dist/index.js'
 import type { JsonObject } from './mission-bridge.js'
 import { isCollectionSettled, participantRequestBindingMetadata, type ParticipantClosedNativeCustody,
@@ -72,7 +72,7 @@ function failedCommandSource(target: CommandTarget, execution: ParticipantExecut
   const runtime = object(owner.native_runtime)
   const producer = runtime.version === '0.169.0'
     ? memberRefusal || (isHelperCommand(target) ? /^[0-9a-f]{64}$/.test(text(runtime.sha256)) : runtime.sha256 === NATIVE_STARTUP_REFUSAL_EXECUTABLE_SHA256)
-    : memberRefusal && runtime.version === '0.177.2' && runtime.sha256 === NATIVE_NUL_STARTUP_REFUSAL_EXECUTABLE_SHA256
+    : memberRefusal && isQualifiedNativeNulProducer(runtime.version, runtime.sha256)
   requireFact(producer && runtime.approval_policy === 'never' && runtime.environment === 'local', 'failed_command_native_runtime_changed')
   return {file:files[0]!, runtime, owner}
 }
@@ -161,7 +161,7 @@ function verifyFailedCommand(target: CommandTarget, execution: ParticipantExecut
     const qualified = memberRefusal && (runtime.version === '0.169.0'
       ? isQualifiedNativeArgumentListStartupRefusal(text(runtime.sha256),projection)
       : !Object.hasOwn(item,'processId') && item.command.some(arg => arg.includes('\0'))
-        && isQualifiedNativeNulStartupRefusal(text(runtime.sha256),{...projection,command:NATIVE_NUL_COMMAND_DISPLAY}))
+        && isQualifiedNativeNulStartupRefusal(runtime.version, runtime.sha256, {...projection,command:NATIVE_NUL_COMMAND_DISPLAY}))
     requireFact(!Object.hasOwn(item,'process_id') && same(duration,{secs:0,nanos:0}) && (memberRefusal
       ? qualified && natural(owner.start_unix_ms)
         && natural(body.started_at_ms) && body.started_at_ms === body.completed_at_ms && body.completed_at_ms === time(event.timestamp)

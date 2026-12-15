@@ -4,6 +4,7 @@ import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { NATIVE_NUL_STARTUP_REFUSAL_PRODUCERS } from '../../../packages/codex-thread-core/dist/index.js'
 import type { JsonObject } from './mission-bridge.js'
 import { ParticipantControl, readStoppedParticipantControl } from './participant-control.js'
 import { repeatedHeldPause } from './participant-stopped-recovery.js'
@@ -366,7 +367,12 @@ test('maintenance startup refusal binds a NUL in the original helper argv to its
   Object.assign(refusal,{processId:'197'})
   assert.throws(close,/startup_refusal_member_changed/)
   Object.assign(refusal,{processId:null})
-  for (const change of [{version:legacy.version},{sha256:legacy.sha256},{sha256:'a'.repeat(64)},
+  for (const qualified of NATIVE_NUL_STARTUP_REFUSAL_PRODUCERS) {
+    Object.assign(runtime,qualified)
+    assert.deepEqual(await read(),originals)
+  }
+  Object.assign(runtime,producer)
+  for (const change of [{version:'0.177.4'},{version:legacy.version},{sha256:legacy.sha256},{sha256:'a'.repeat(64)},
     {approval_policy:'on-request'},{environment:'remote'},legacy]) {
     Object.assign(runtime,change)
     await assert.rejects(read(),/native_runtime_changed|not_original_startup_refusal/)

@@ -133,6 +133,18 @@ export const NATIVE_PRE_EXEC_STARTUP_REFUSAL_EXECUTABLE_SHA256 = 'eeceb2af2655e2
 /** Patched Linux Codex 0.177.2 whose launcher rejects an embedded NUL before process creation. */
 export const NATIVE_NUL_STARTUP_REFUSAL_EXECUTABLE_SHA256 = '4e02bcce34b6f6bd421fcbc1cda5e25b94a2fbfbfc9187a94f70999c8bf2c847'
 
+/** Only exact Linux builds with original NUL rejection and executed lookalike controls.
+ * Retained families continue to bind their original producer across releases. */
+export const NATIVE_NUL_STARTUP_REFUSAL_PRODUCERS = Object.freeze([
+  Object.freeze({ version: '0.177.2', sha256: NATIVE_NUL_STARTUP_REFUSAL_EXECUTABLE_SHA256 }),
+  Object.freeze({ version: '0.177.2', sha256: 'ace747448dde22efa4cebe32c49399f074a2d2ba70c2a3c77d53231ea576277c' }),
+  Object.freeze({ version: '0.177.4', sha256: 'f36db3314f3fb01f22dad16e81da11bcb9d5013a022bb0061cdf76ed3f9fc4eb' }),
+])
+
+export function isQualifiedNativeNulProducer(version: unknown, sha256: unknown): boolean {
+  return NATIVE_NUL_STARTUP_REFUSAL_PRODUCERS.some(producer => producer.version === version && producer.sha256 === sha256)
+}
+
 const NATIVE_PRE_EXEC_STARTUP_REFUSAL_DIAGNOSTICS: ReadonlySet<string> = new Set([
   'Failed to create unified exec process: Argument list too long (os error 7)',
   'Failed to create unified exec process: No such file or directory (os error 2)',
@@ -175,8 +187,8 @@ export function isQualifiedNativeArgumentListStartupRefusal(executableSha256: st
 /** This pinned app-server uses a fixed display marker when its argv contains a NUL.
  * Stopped recovery has the original vector and must also prove the byte is present. */
 export const NATIVE_NUL_COMMAND_DISPLAY = '<command included NUL byte>'
-export function isQualifiedNativeNulStartupRefusal(executableSha256: string | null | undefined, item: unknown): boolean {
-  if (executableSha256 !== NATIVE_NUL_STARTUP_REFUSAL_EXECUTABLE_SHA256 ||
+export function isQualifiedNativeNulStartupRefusal(version: unknown, executableSha256: unknown, item: unknown): boolean {
+  if (!isQualifiedNativeNulProducer(version, executableSha256) ||
       !matchesNativeStartupRefusal(item, 'Failed to create unified exec process: nul byte found in provided data')) return false
   const { command } = item as Record<string, unknown>
   return command === NATIVE_NUL_COMMAND_DISPLAY
