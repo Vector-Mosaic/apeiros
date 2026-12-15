@@ -748,6 +748,7 @@ export class ParticipantMissionHost {
     boundaryClosed: boolean; originalCustodyParked: boolean;
   }>()
   private readonly nativeChanged = new Set<string>()
+  private readonly liveIncompleteOutputContinued = new Map<string, Set<string>>()
   private readonly suspendRecheckBackoff = new Map<string, { dueAt: number; delayMs: number; key: string }>()
   private readonly deferredRunningReports = new Set<string>()
   private readonly checkingHelperNotices = new Set<string>()
@@ -2091,7 +2092,8 @@ export class ParticipantMissionHost {
   }
 
   /** A released bounded assignment has no native scheduler to continue a turn
-   * interrupted by its owner or terminated by an exhausted account. */
+   * interrupted by its owner, terminated by an exhausted account, or ended
+   * with an incomplete max_output_tokens response. */
   private async recordTurnActivation(execution: ParticipantExecutionRecord, boundary: ParticipantNativeExecution,
     actual: ManagedParticipantState, resumed: boolean): Promise<void> {
     const binding = this.binding(execution)
@@ -2107,31 +2109,41 @@ export class ParticipantMissionHost {
     const previous = actual.latestTurn
     const quotaFailure = previous?.status === 'failed' && previous.quotaFailure === true
       && execution.assignmentId !== null && actual.pendingOwnerOperations === 0 && actual.control?.activeOwnerOperations === 0
+    const incompleteOutputFailure = !quotaFailure && previous?.status === 'failed' && previous.incompleteOutputFailure === true
+      && execution.assignmentId !== null && actual.pendingOwnerOperations === 0 && actual.control?.activeOwnerOperations === 0
     if (resumed && custodyId && actual.mode === 'turn' && actual.threadId === binding.nativeThreadId
         && actual.executionId === binding.executionId && actual.freshness === 'fresh' && actual.lifecycle === 'active'
         && actual.control?.custodyId === custodyId && !actual.control.held && !actual.control.unsupportedReason && !actual.uncertainInputs.length
-        && actual.activeTurnId === null && previous && (previous.status === 'interrupted' || quotaFailure) && eligible()) {
-      const kind = quotaFailure ? 'continue_quota_failed_turn' : 'continue_interrupted_turn'
+        && actual.activeTurnId === null && previous && (previous.status === 'interrupted' || quotaFailure || incompleteOutputFailure) && eligible()) {
+      const kind = quotaFailure ? 'continue_quota_failed_turn'
+        : incompleteOutputFailure ? 'continue_incomplete_output_turn'
+          : 'continue_interrupted_turn'
       const id = operationId(execution.executionId, kind + ':' + previous.id)
-      const request = quotaFailure
+      const request = (quotaFailure || incompleteOutputFailure)
         ? { kind, failed_turn_id: previous.id, assignment_id: execution.assignmentId }
         : { kind, interrupted_turn_id: previous.id, assignment_id: execution.assignmentId }
       let pending = false
       const continuation = quotaFailure
         ? 'The account reached its usage limit during your previous turn. Continue your existing assignment on this thread. For any previous submission, look up the outcome by its original operation ID and reconcile any uncertain outcome before submitting further work. If the work is complete, report its existing result and finish.'
-        : 'Your previous turn was interrupted. Continue the unfinished work of your current assignment from this thread. Check the original outcome of any pending submission. If the work is already complete, report its existing result and finish.'
+        : incompleteOutputFailure
+          ? 'Your previous turn ended with an incomplete response (max_output_tokens). Continue your existing assignment on this thread. For any previous submission, look up the outcome by its original operation ID and reconcile any uncertain outcome before submitting further work. If the work is already complete, report its existing result concisely and finish.'
+          : 'Your previous turn was interrupted. Continue the unfinished work of your current assignment from this thread. Check the original outcome of any pending submission. If the work is already complete, report its existing result and finish.'
       let outcome = await boundary.presentParticipantInput(binding.nativeThreadId, { deliveryId: id, text: continuation }, {
-        afterInterruptedTurn: { turnId: previous.id, custodyId, ...(quotaFailure ? { quotaFailure: true } : {}), admit: async () => {
-          if (!eligible()) return false
-          try {
-            const admission = await this.requireControl().admit(() => eligible() ? this.operations.begin(id, binding, request) : Promise.resolve(null))
-            pending = admission?.state === 'pending'
-            return admission?.state === 'new'
-          } catch (error) {
-            if (error instanceof ParticipantAdmissionDeniedError) return false
-            throw error
-          }
-        } },
+        afterInterruptedTurn: {
+          turnId: previous.id, custodyId,
+          ...(quotaFailure ? { quotaFailure: true } : incompleteOutputFailure ? { incompleteOutputFailure: true } : {}),
+          admit: async () => {
+            if (!eligible()) return false
+            try {
+              const admission = await this.requireControl().admit(() => eligible() ? this.operations.begin(id, binding, request) : Promise.resolve(null))
+              pending = admission?.state === 'pending'
+              return admission?.state === 'new'
+            } catch (error) {
+              if (error instanceof ParticipantAdmissionDeniedError) return false
+              throw error
+            }
+          },
+        },
       })
       if (pending || outcome.state === 'uncertain') {
         let cursor: string | null = null
@@ -2143,6 +2155,14 @@ export class ParticipantMissionHost {
       }
       if (outcome.state === 'accepted' && outcome.nativeTurnId && outcome.nativeTurnId !== previous.id) {
         await this.operations.complete(id, binding, request, { continued_turn_id: outcome.nativeTurnId })
+        if (incompleteOutputFailure) {
+          let continued = this.liveIncompleteOutputContinued.get(execution.executionId)
+          if (!continued) {
+            continued = new Set()
+            this.liveIncompleteOutputContinued.set(execution.executionId, continued)
+          }
+          continued.add(previous.id)
+        }
       }
       actual = await boundary.readManagedParticipantState(binding.nativeThreadId)
       if (await this.recordNativeCompletion(current(), actual)) return
@@ -4476,6 +4496,7 @@ export class ParticipantMissionHost {
       this.boundaries.delete(id)
       this.boundAssignmentInstructions.delete(id)
       this.suspendRecheckBackoff.delete(id)
+      this.liveIncompleteOutputContinued.delete(id)
       if (retired) await this.updateExecution(id, { phase: 'retired', lastNativeState: retired })
     }).finally(() => { if (this.nativeReleases.get(id) === release) this.nativeReleases.delete(id) })
     this.nativeReleases.set(id, release)
@@ -4592,7 +4613,13 @@ export class ParticipantMissionHost {
         && !this.calculationRegistrationHolds.has(current.executionId)
       if (checkActivation && !activationStillCurrent(this.lookupExecution(execution.executionId)!)) return
       if (await this.recordNativeCompletion(execution, actual)) return
-      if (actual.mode === 'turn' && (recheckActive || (execution.phase === 'unknown'
+      const liveIncompleteOutput = nativeChanged && execution.phase === 'running'
+        && !this.starts.has(execution.executionId) && actual.mode === 'turn'
+        && actual.freshness === 'fresh' && actual.lifecycle === 'active' && actual.activeTurnId === null
+        && actual.latestTurn?.status === 'failed' && actual.latestTurn.incompleteOutputFailure === true
+        && (this.liveIncompleteOutputContinued.get(execution.executionId)?.size ?? 0) < 2
+        && !this.liveIncompleteOutputContinued.get(execution.executionId)?.has(actual.latestTurn.id)
+      if (actual.mode === 'turn' && (recheckActive || liveIncompleteOutput || (execution.phase === 'unknown'
           && execution.failure?.reason === 'native_turn_not_active_after_release'))) {
         await this.recordTurnActivation(execution, boundary, actual, true)
         return
@@ -4783,6 +4810,7 @@ export class ParticipantMissionHost {
         this.boundaries.delete(id)
         this.boundAssignmentInstructions.delete(id)
         this.suspendRecheckBackoff.delete(id)
+        this.liveIncompleteOutputContinued.delete(id)
       }
     }))
     await this.toolOwners?.peerDiscuss?.close().catch(() => undefined)

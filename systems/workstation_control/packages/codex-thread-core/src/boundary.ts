@@ -2172,6 +2172,14 @@ function nativeTurnFailedForQuota(turn: { status?: unknown; error?: { codexError
   return turn?.status === 'failed' && turn.error?.codexErrorInfo === 'usageLimitExceeded'
 }
 
+function nativeTurnFailedForIncompleteOutput(
+  turn: { status?: unknown; error?: { codexErrorInfo?: unknown; message?: unknown } | null } | null | undefined,
+): boolean {
+  return turn?.status === 'failed'
+    && (turn.error?.codexErrorInfo === 'other' || turn.error?.codexErrorInfo === undefined || turn.error?.codexErrorInfo === null)
+    && typeof turn.error?.message === 'string' && turn.error.message.includes('max_output_tokens')
+}
+
 function safeCodexErrorInfo(value: unknown): Readonly<{
   subtype: GoalEpochDiagnosticErrorSubtype
   code: number | null
@@ -6017,7 +6025,8 @@ export class CodexAppServerBoundary
         if (turns[0]) {
           if (typeof turns[0].id !== 'string' || typeof turns[0].status !== 'string') throw new Error('invalid latest managed turn metadata')
           latestTurn = { id: turns[0].id, status: turns[0].status,
-            ...(nativeTurnFailedForQuota(turns[0]) ? { quotaFailure: true as const } : {}) }
+            ...(nativeTurnFailedForQuota(turns[0]) ? { quotaFailure: true as const } : {}),
+            ...(nativeTurnFailedForIncompleteOutput(turns[0]) ? { incompleteOutputFailure: true as const } : {}) }
         }
       }),
       read('goal', async () => {
@@ -6170,7 +6179,7 @@ export class CodexAppServerBoundary
     const after = options.afterInterruptedTurn
     if (after && (managed.identity.mode !== 'turn' || managed.internalHelperParentThreadId || active
         || options.requireHeld || options.prepared || options.onPrepared || input.inputKind
-        || !after.turnId || !after.custodyId)) throw new Error('interrupted turn continuation requires its original bounded root')
+        || !after.turnId || !after.custodyId || (after.quotaFailure === true && after.incompleteOutputFailure === true))) throw new Error('interrupted turn continuation requires its original bounded root')
     if (active && (!managed.internalHelperParentThreadId || input.inputKind !== undefined || options.requireHeld
         || options.prepared || !options.onPrepared || !active.turnId || !active.custodyId)) {
       throw new Error('active helper notices require the original child turn and its canonical receipt owner')
@@ -6197,8 +6206,12 @@ export class CodexAppServerBoundary
             || control.custodyId !== after.custodyId) return result
         const page = extractResult(await this.request('thread/turns/list', { threadId, limit: 1, sortDirection: 'desc' }))
         const latest = page?.data?.[0]
-        if (latest?.id !== after.turnId || (after.quotaFailure === true
-          ? !nativeTurnFailedForQuota(latest) : latest.status !== 'interrupted')) return result
+        const matchesTurn = after.quotaFailure === true
+          ? nativeTurnFailedForQuota(latest)
+          : after.incompleteOutputFailure === true
+            ? nativeTurnFailedForIncompleteOutput(latest)
+            : latest?.status === 'interrupted'
+        if (latest?.id !== after.turnId || !matchesTurn) return result
       }
       if (active && (control.held || managed.internalHelperClosed || managed.custodyId !== active.custodyId
           || control.custodyId !== active.custodyId || binding?.descendant?.parentThreadId !== managed.internalHelperParentThreadId

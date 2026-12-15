@@ -125,6 +125,7 @@ interface PersistedTurn {
   readonly id: string
   status: ManagedParticipantTurnStatus
   quotaFailure?: true
+  incompleteOutputFailure?: true
   readonly items: PersistedTurnItem[]
 }
 
@@ -1200,6 +1201,7 @@ export class AntigravityAcpBoundary implements CodexManagedParticipantBoundary {
             id: lastTurn.id,
             status: lastTurn.status,
             ...(lastTurn.quotaFailure ? { quotaFailure: true as const } : {}),
+            ...(lastTurn.incompleteOutputFailure ? { incompleteOutputFailure: true as const } : {}),
           }
         : null,
       control: this.buildControl(),
@@ -1298,6 +1300,9 @@ export class AntigravityAcpBoundary implements CodexManagedParticipantBoundary {
     }
 
     if (options?.afterInterruptedTurn) {
+      if (options.afterInterruptedTurn.quotaFailure === true && options.afterInterruptedTurn.incompleteOutputFailure === true) {
+        throw new Error('interrupted turn continuation requires its original bounded root')
+      }
       const admitted = await options.afterInterruptedTurn.admit()
       if (!admitted) {
         return {
