@@ -3,14 +3,12 @@
 export type ScheduleMode =
   | { kind: 'observe' }
   | { kind: 'fixed'; limit: number }
-  | { kind: 'cohort'; limit: number; sliceMs: number }
   | { kind: 'adaptive'; min: number; max: number; initial: number }
 
 type Outcome = 'ok' | 'overload' | 'error' | 'cancel'
 type Participant = {
   family: string
   lead: boolean
-  leadFamily?: boolean
   compaction?: boolean
 }
 type Request = Participant & {
@@ -30,7 +28,6 @@ function initialLimit(mode: ScheduleMode): number | null {
   const valid = (n: number) => Number.isSafeInteger(n) && n > 0
   if (mode.kind === 'observe') return null
   if (mode.kind === 'fixed' && valid(mode.limit)) return mode.limit
-  if (mode.kind === 'cohort' && valid(mode.limit) && mode.limit >= 2 && valid(mode.sliceMs)) return mode.limit
   if (mode.kind === 'adaptive' && valid(mode.min) && valid(mode.max) && valid(mode.initial)
       && mode.min <= mode.initial && mode.initial <= mode.max) return mode.initial
   throw new RangeError('Invalid inference schedule')
@@ -47,10 +44,6 @@ export class InferenceSchedule {
   private sampling = 0
   private readonly waiting = new Set<Request>()
   private readonly compactions = new Set<Request>()
-  // Only ordinary families use timed places. Role1 and its helpers always share
-  // the reserved place, including while the root is between model requests.
-  private readonly expires = new Map<string, number>()
-  private admissions = 0
   private readonly lead = new Set<Request>()
   private readonly families = new Map<string, Set<Request>>()
   private lastOrdinary?: string
@@ -74,19 +67,9 @@ export class InferenceSchedule {
     const old = this.mode
     if ((mode.kind === 'observe' && old.kind === 'observe')
         || (mode.kind === 'fixed' && old.kind === 'fixed' && mode.limit === old.limit)
-        || (mode.kind === 'cohort' && old.kind === 'cohort'
-          && mode.limit === old.limit && mode.sliceMs === old.sliceMs)
         || (mode.kind === 'adaptive' && old.kind === 'adaptive'
           && mode.initial === old.initial && mode.min === old.min && mode.max === old.max)) return
     this.mode = { ...mode }
-    this.expires.clear()
-    this.admissions = 0
-    if (mode.kind === 'cohort') {
-      // On a live change, count existing streams until they drain. They have
-      // no priority for a fresh slice over families already waiting.
-      const at = this.now()
-      for (const r of this.active) if (!r.leadFamily) this.expires.set(r.family, at)
-    }
     this.lastSample = this.baseline = undefined
     this.select(limit, 'initial')
   }
@@ -102,8 +85,7 @@ export class InferenceSchedule {
 
   enqueue(input: Participant, grant: () => void): (outcome: Outcome) => void {
     const queuedAt = this.accountTime()
-    const request: Request = { ...input, leadFamily: input.lead || input.leadFamily,
-      grant, queuedAt, phase: 'waiting', generation: -1 }
+    const request: Request = { ...input, grant, queuedAt, phase: 'waiting', generation: -1 }
     this.waiting.add(request)
     if (input.compaction) this.compactions.add(request)
     else if (input.lead) this.lead.add(request)
@@ -143,38 +125,9 @@ export class InferenceSchedule {
     this.schedule()
   }
 
-  private retire(at: number): void {
-    const busy = new Set(Array.from(this.active, r => r.family))
-    for (const [family, end] of this.expires) {
-      if (end <= at && !busy.has(family)) this.expires.delete(family)
-    }
-  }
-
-  private nextInCohort(at: number, mode: Extract<ScheduleMode, { kind: 'cohort' }>): Request | undefined {
-    this.retire(at)
-    // Scan in ticket order, skipping blocked requests. Each new family takes
-    // one slice from its first grant. Repeated calls never extend the slice.
-    for (const r of this.waiting) {
-      if (r.leadFamily) return r
-      const end = this.expires.get(r.family)
-      if (end !== undefined) {
-        if (end > at) return r
-        // Still streaming after expiry. Drain the whole family before reuse.
-      } else if (this.expires.size < mode.limit - 1) {
-        this.expires.set(r.family, at + mode.sliceMs)
-        this.admissions++
-        return r
-      }
-    }
-    return undefined
-  }
-
-  // The lead can jump the queue once, then an ordinary family gets a grant
-  // if waiting. Rotation uses arrival order of waiting families, then FIFO
-  // within a family. Extra helpers do not buy more places in the rotation.
-  private next(at: number): Request | undefined {
-    if (this.mode.kind === 'cohort') return this.nextInCohort(at, this.mode)
-    // Fixed and adaptive modes continue to govern ordinary sampling alone.
+  // A grant lasts for one attempt. When sampling is queued, the lead can go
+  // first once, then another family gets a turn. Helpers queue with their root.
+  private next(): Request | undefined {
     if (this.compactions.size) return this.compactions.values().next().value
     if (this.limit !== null && this.sampling >= this.limit) return undefined
     if (this.lead.size && (!this.leadLast || !this.families.size)) return this.lead.values().next().value!
@@ -190,7 +143,8 @@ export class InferenceSchedule {
     queueMicrotask(() => {
       this.scheduled = false
       if (!this.waiting.size) return
-      const request = this.next(this.accountTime())
+      this.accountTime()
+      const request = this.next()
       if (!request) return
       this.remove(request, true)
       if (!request.compaction) {
@@ -213,7 +167,7 @@ export class InferenceSchedule {
   // evidence for either faster or slower service. Use a monotonic clock.
   private accountTime(): number {
     const at = this.now()
-    if (this.mode.kind !== 'cohort' && this.waiting.size > this.compactions.size && this.sampling === this.limit) {
+    if (this.waiting.size > this.compactions.size && this.sampling === this.limit) {
       this.window.pressureMs += at - this.window.last
     }
     this.window.last = at
@@ -221,11 +175,6 @@ export class InferenceSchedule {
   }
 
   tick(): void {
-    if (this.mode.kind === 'cohort') {
-      this.retire(this.now())
-      this.schedule()
-      return
-    }
     if (this.mode.kind !== 'adaptive' || this.limit === null) return
     const at = this.accountTime()
     const w = this.window
@@ -271,10 +220,6 @@ export class InferenceSchedule {
       activeFamilies: new Set(Array.from(this.active, r => r.family)).size,
       waitingFamilies: new Set(Array.from(this.waiting, r => r.family)).size,
       activeCompactions: this.active.size - this.sampling, queuedCompactions: this.compactions.size,
-      ...(this.mode.kind === 'cohort' ? {
-        ordinarySlots: this.expires.size, admissions: this.admissions,
-        draining: Array.from(this.expires.values()).filter(end => end <= at).length,
-      } : {}),
       oldestWaitMs: oldest ? at - oldest.queuedAt : 0, deliveryErrors: this.deliveryErrors,
       decision: this.decision, windowMs: at - this.window.start, pressureMs: this.window.pressureMs,
       ok: this.window.ok, overload: this.window.overload, error: this.window.error,
