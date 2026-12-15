@@ -139,6 +139,7 @@ export const NATIVE_NUL_STARTUP_REFUSAL_PRODUCERS = Object.freeze([
   Object.freeze({ version: '0.177.2', sha256: NATIVE_NUL_STARTUP_REFUSAL_EXECUTABLE_SHA256 }),
   Object.freeze({ version: '0.177.2', sha256: 'ace747448dde22efa4cebe32c49399f074a2d2ba70c2a3c77d53231ea576277c' }),
   Object.freeze({ version: '0.177.4', sha256: 'f36db3314f3fb01f22dad16e81da11bcb9d5013a022bb0061cdf76ed3f9fc4eb' }),
+  Object.freeze({ version: '0.177.4', sha256: '5d4cbb973a737f5fd9e538ed4c80499b0ca36039a07d62cd212eb4cda2a4a50c' }),
 ])
 
 export function isQualifiedNativeNulProducer(version: unknown, sha256: unknown): boolean {

@@ -430,3 +430,33 @@ index ba21c5cd802c..ca3bdd1d911f 100644
                      error_details: error.details(),
                      session_store: &self.session_store,
                      thread_store: &self.thread_store,
+diff --git a/codex-rs/codex-api/src/sse/responses.rs b/codex-rs/codex-api/src/sse/responses.rs
+--- a/codex-rs/codex-api/src/sse/responses.rs
++++ b/codex-rs/codex-api/src/sse/responses.rs
+@@ -761,12 +761,12 @@
+         assert_eq!(
+             mapped
+-                .with_exhausted_sampling_gateway(Some(503))
+-                .exhausted_sampling_gateway_status(),
+-            Some(503)
++                .with_exhausted_sampling_failure(Some(503))
++                .exhausted_sampling_failure(),
++            Some(codex_protocol::error::ExhaustedSamplingFailure::Gateway(503))
+         );
+         assert_eq!(
+             generic
+-                .with_exhausted_sampling_gateway(Some(503))
+-                .exhausted_sampling_gateway_status(),
++                .with_exhausted_sampling_failure(Some(503))
++                .exhausted_sampling_failure(),
+             None
+         );
+@@ -799,6 +799,6 @@
+         assert_eq!(
+             crate::map_api_error(error)
+-                .with_exhausted_sampling_gateway(Some(503))
+-                .exhausted_sampling_gateway_status(),
++                .with_exhausted_sampling_failure(Some(503))
++                .exhausted_sampling_failure(),
+             None,
+         );

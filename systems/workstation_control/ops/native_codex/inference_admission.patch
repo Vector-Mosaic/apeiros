@@ -107,7 +107,7 @@ diff --git a/codex-rs/core/src/managed_participant/sample.rs b/codex-rs/core/src
 new file mode 100644
 --- /dev/null
 +++ b/codex-rs/core/src/managed_participant/sample.rs
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,128 @@
 +//! The connected local socket is the grant. Dropping it releases a slot
 +//! even on cancellation, early return or exit. Only operational data crosses it.
 +use super::ManagedActionGuard;
@@ -130,17 +130,44 @@ new file mode 100644
 +        member: &ManagedParticipantControl, cancellation: &CancellationToken,
 +        turn: &str, model: &str, attempt: u64,
 +    ) -> Result<(ManagedActionGuard, Self)> {
++        Self::acquire_inner(member, cancellation, turn, model, attempt, false).await
++    }
++
++    pub(crate) async fn acquire_compaction(
++        member: &ManagedParticipantControl,
++        step: &crate::session::step_context::StepContext,
++        attempt: u64,
++    ) -> Result<(ManagedActionGuard, Self)> {
++        Self::acquire_inner(
++            member, &step.turn_cancellation, &step.turn.sub_id,
++            &step.turn.model_info().slug, attempt, true,
++        ).await
++    }
++
++    async fn acquire_inner(
++        member: &ManagedParticipantControl, cancellation: &CancellationToken,
++        turn: &str, model: &str, attempt: u64, compaction: bool,
++    ) -> Result<(ManagedActionGuard, Self)> {
 +        let map_error = |reason: String| {
 +            if cancellation.is_cancelled() { CodexErr::TurnAborted } else { CodexErr::Fatal(reason) }
 +        };
 +        let Some(path) = std::env::var_os("CODEX_RH_INFERENCE_SOCKET").filter(|_| member.is_bound()) else {
-+            let local = member.admit_inference(Some(cancellation)).await.map_err(map_error)?;
++            let local = if compaction {
++                // Retain the original local-only compaction admission contract.
++                member.admit_inference(None).await.map_err(CodexErr::Fatal)?
++            } else {
++                member.admit_inference(Some(cancellation)).await.map_err(map_error)?
++            };
 +            return Ok((local, Self { socket: None }));
 +        };
 +        let mut hello = json!({
 +            "op":"request", "thread":member.native_thread_id(), "root":member.root_thread_id(),
 +            "turn":turn, "model":model, "attempt":attempt
-+        }).to_string();
++        });
++        if compaction {
++            hello["compaction"] = json!(true);
++        }
++        let mut hello = hello.to_string();
 +        hello.push('\n');
 +        loop {
 +            // Never retain a local admission while queued. A hold cancels the
@@ -172,6 +199,20 @@ new file mode 100644
 +        }
 +    }
 +
++    pub(crate) async fn start_compaction(&mut self) {
++        if self.socket.is_some() {
++            self.event(json!({"op":"start"})).await;
++        }
++    }
++
++    pub(crate) async fn finish_compaction(&mut self, error: Option<&CodexErr>) {
++        if matches!(error.map(CodexErr::details), Some(CodexErrorDetails::Interrupted)) {
++            self.finish(false, None).await;
++        } else {
++            self.finish(error.is_none(), error).await;
++        }
++    }
++
 +    pub(crate) async fn event(&mut self, record: serde_json::Value) {
 +        if let Some(stream) = &mut self.socket {
 +            let mut line = record.to_string();
@@ -195,3 +236,176 @@ new file mode 100644
 +        self.socket.take();
 +    }
 +}
+diff --git a/codex-rs/core/src/compact.rs b/codex-rs/core/src/compact.rs
+--- a/codex-rs/core/src/compact.rs
++++ b/codex-rs/core/src/compact.rs
+@@ -288,11 +288,11 @@
+     let (initial_input_for_turn, _) =
+         ResolvedUserInput::into_message(&input, LocalImagePreparation::Process);
+     let initial_input_for_turn: ResponseItem = initial_input_for_turn.into();
++    let mut attempt = 1u64;
+     let mut first_admission = Some(
+-        sess.managed_participant
+-            .admit_inference(None)
+-            .await
+-            .map_err(CodexErr::Fatal)?,
++        crate::managed_participant::sample::Sample::acquire_compaction(
++            &sess.managed_participant, &step_context, attempt,
++        ).await?,
+     );
+ 
+     let mut history = sess.clone_history().await;
+@@ -326,15 +326,14 @@
+     // Reuse one client session so turn-scoped state (sticky routing and websocket incremental
+     // request tracking) survives retries within this compact turn.
+     let mut client_session = sess.services.model_client.new_session();
+-    let (compaction_response, managed_admission) = loop {
+-        let admission = if let Some(first) = first_admission.take() {
++    let (compaction_response, managed_admission, mut sample) = loop {
++        let (admission, mut sample) = if let Some(first) = first_admission.take() {
+             first
+         } else {
+-            let guard = sess
+-                .managed_participant
+-                .admit_inference(None)
+-                .await
+-                .map_err(CodexErr::Fatal)?;
++            attempt += 1;
++            let guard = crate::managed_participant::sample::Sample::acquire_compaction(
++                &sess.managed_participant, &step_context, attempt,
++            ).await?;
+             if sess.managed_participant.is_bound() {
+                 // Preserve trimming from previous attempts, adding only newly
+                 // accepted managed inputs before constructing the next prompt.
+@@ -399,6 +398,7 @@
+             .compaction_responses_metadata(&step_context, compaction_metadata)
+             .await;
+         let mut prompt = Arc::new(prompt);
++        sample.start_compaction().await;
+         let attempt_result = loop {
+             let result = drain_to_completed(
+                 &mut request,
+@@ -427,10 +427,11 @@
+         };
+ 
+         let e = match attempt_result {
+-            Ok(response) => break (response, admission),
++            Ok(response) => break (response, admission, sample),
+             Err(error) => error,
+         };
+         drop(admission);
++        sample.finish_compaction(Some(&e)).await;
+         match e {
+             e if matches!(e.details(), CodexErrorDetails::ContextWindowExceeded) => {
+                 if turn_input_len > 1 {
+@@ -462,13 +463,16 @@
+ 
+     let history_snapshot = sess.clone_history().await;
+     let summary_suffix = if matches!(compaction_metadata.phase(), CompactionPhase::PostTurn) {
+-        get_last_assistant_message_from_turn(compaction_response.output.iter())
++        let Some(summary) = get_last_assistant_message_from_turn(compaction_response.output.iter())
+             .filter(|summary| !summary.trim().is_empty())
+-            .ok_or_else(|| {
+-                CodexErr::Stream(
+-                    "Post-turn compaction completed without an assistant summary".to_string(),
+-                )
+-            })?
++        else {
++            let error = CodexErr::Stream(
++                "Post-turn compaction completed without an assistant summary".to_string(),
++            );
++            sample.finish_compaction(Some(&error)).await;
++            return Err(error);
++        };
++        summary
+     } else {
+         get_last_assistant_message_from_turn(history_snapshot.raw_items()).unwrap_or_default()
+     };
+@@ -484,9 +488,11 @@
+     let pending_sequence =
+         crate::compact_pending_input::pending_mail_sequence(history.annotated_items());
+     if let Some(first) = pending_sequence {
+-        let summary = new_history
+-            .pop()
+-            .ok_or_else(|| CodexErr::Fatal("local compaction summary is missing".to_string()))?;
++        let Some(summary) = new_history.pop() else {
++            let error = CodexErr::Fatal("local compaction summary is missing".to_string());
++            sample.finish_compaction(Some(&error)).await;
++            return Err(error);
++        };
+         // A client may also have explicitly retained this mail. Use the final
+         // compactor input for pending mail so each delivery appears once.
+         new_history.retain(|item| !is_retained_pending_mail(item, first));
+@@ -512,6 +518,9 @@
+         new_history =
+             crate::compact_pending_input::insert_summary(new_history, summary, pending_sequence);
+     }
++    // Report success only after checking the summary. Keep the local guard
++    // through replacement, without occupying an inference slot during installation.
++    sample.finish_compaction(None).await;
+     let rendered = world_state.render_full_with_host_roster().await;
+     let (window_number, window_ids) = sess.advance_auto_compact_window().await;
+     let (updates, world_state_baseline) = sess
+diff --git a/codex-rs/core/src/compact_remote_v2_attempt.rs b/codex-rs/core/src/compact_remote_v2_attempt.rs
+--- a/codex-rs/core/src/compact_remote_v2_attempt.rs
++++ b/codex-rs/core/src/compact_remote_v2_attempt.rs
+@@ -106,19 +106,20 @@
+     let before = analytics_details.active_context_tokens_before;
+     let mut retry = crate::responses_retry::ResponsesStreamRetryState::default();
+     let mut rejected = BTreeSet::new();
++    let mut attempt = 0u64;
+     loop {
+         analytics_details.active_context_tokens_before = before;
+-        let guard = sess
+-            .managed_participant
+-            .admit_inference(None)
+-            .await
+-            .map_err(CodexErr::Fatal)?;
++        attempt += 1;
++        let (guard, sample) = crate::managed_participant::sample::Sample::acquire_compaction(
++            &sess.managed_participant, step_context, attempt,
++        ).await?;
+         let mut input = ManagedAttempt {
+             guard,
++            sample,
+             rejected: &mut rejected,
+             retry_rejected_audio: false,
+         };
+-        match run_single_attempt(
++        let outcome = run_single_attempt(
+             request,
+             sess,
+             step_context,
+@@ -128,8 +129,11 @@
+             RemoteCompactV2AttemptInput::Foreground(Some(client)),
+             Some(&mut input),
+         )
+-        .await
+-        {
++        .await;
++        // Release the provider grant before backoff or installation. The native
++        // guard still owns this snapshot until installation completes.
++        input.sample.finish_compaction(outcome.as_ref().err()).await;
++        match outcome {
+             Ok(mut result) => {
+                 result.managed_admission = Some(input.guard);
+                 result.owned_client_session = owned;
+@@ -159,6 +163,7 @@
+ 
+ struct ManagedAttempt<'a> {
+     guard: crate::managed_participant::ManagedActionGuard,
++    sample: crate::managed_participant::sample::Sample,
+     rejected: &'a mut BTreeSet<String>,
+     retry_rejected_audio: bool,
+ }
+@@ -349,6 +354,10 @@
+     responses_metadata.tool_namespaces_info = tool_router.tool_namespaces_info().cloned();
+     let mut audio_retries = 0;
+     let mut retried_file = false;
++    // Inline audio adjustments reuse the admitted snapshot, never a second slot.
++    if let Some(attempt) = managed.as_deref_mut() {
++        attempt.sample.start_compaction().await;
++    }
+     let RemoteCompactionV2Output {
+         compaction_output,
+         response_id,

@@ -24,6 +24,8 @@ export function readInferenceLease(raw: string, scope: Scope, now: number): Sche
       || !positive(p.from) || !positive(p.until) || p.until <= p.from || !p.mode) throw new Error('invalid lease')
   const m = p.mode
   if (m.kind === 'fixed' && exact(m, ['kind','limit']) && positive(m.limit)
+      || m.kind === 'cohort' && exact(m, ['kind','limit','sliceMs'])
+      && positive(m.limit) && m.limit >= 2 && positive(m.sliceMs)
       || m.kind === 'adaptive' && exact(m, ['kind','initial','min','max']) && positive(m.min)
       && positive(m.initial) && positive(m.max) && m.min <= m.initial && m.initial <= m.max) {
     return p.from <= now && now < p.until ? m : observe
@@ -103,7 +105,7 @@ export class InferenceBroker {
     catch { invalid = true; this.schedule.configure(observe) }
     this.schedule.tick()
     const s = this.schedule.snapshot()
-    const status = JSON.stringify([s.mode, s.limit, s.decision, invalid])
+    const status = JSON.stringify([s.mode, s.limit, s.decision, invalid, s.ordinarySlots, s.admissions, s.draining])
     if (status !== this.lastStatus || performance.now() - this.lastAt >= 30_000) {
       this.lastAt = performance.now()
       this.lastStatus = status
@@ -138,16 +140,20 @@ export class InferenceBroker {
       if (done) throw new Error()
       if (!release) {
         if (r.op !== 'request' || !id(r.thread) || !id(r.root) || !id(r.turn) || !id(r.model) || !positive(r.attempt)) throw new Error()
+        if (r.compaction !== undefined && typeof r.compaction !== 'boolean') throw new Error()
         const family = this.families.get(r.root)
-        const lead = family?.role === 'role1' && r.root === r.thread
+        const leadFamily = family?.role === 'role1'
+        const lead = leadFamily && r.root === r.thread
+        const compaction = r.compaction === true
         label = { sample: ++this.serial, thread: r.thread, root: r.root, turn: r.turn, model: r.model,
-          attempt: r.attempt, execution: family?.execution, role: family?.role, lead, helper: r.root !== r.thread }
+          attempt: r.attempt, execution: family?.execution, role: family?.role, lead, helper: r.root !== r.thread, compaction }
         queued = performance.now()
-        release = this.schedule.enqueue({ family: r.root, lead }, () => {
+        release = this.schedule.enqueue({ family: r.root, lead, leadFamily, compaction }, () => {
           if (socket.destroyed || socket.readableEnded) { finish('cancel'); return }
           grant = performance.now()
           const s = this.schedule.snapshot()
-          label = { ...label, mode: s.mode.kind, limit: s.limit }
+          label = { ...label, mode: s.mode.kind, limit: s.limit, active_families: s.activeFamilies,
+            waiting_families: s.waitingFamilies, ordinary_slots: s.ordinarySlots, admissions: s.admissions }
           socket.write('+')
         })
         return

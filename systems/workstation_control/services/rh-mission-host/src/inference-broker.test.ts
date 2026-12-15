@@ -20,6 +20,12 @@ test('operator selection is bounded to its deployment, account revision, release
   }
   const adaptive = { kind: 'adaptive', min: 2, max: 4, initial: 3 }
   assert.deepEqual(read({ mode: adaptive }), adaptive)
+  const cohort = { kind: 'cohort', limit: 25, sliceMs: 300_000 }
+  assert.deepEqual(read({ mode: cohort }), cohort)
+  assert.deepEqual(read({ mode: cohort }, 20), { kind: 'observe' })
+  for (const invalid of [{ limit: 1 }, { sliceMs: -1 }, { sliceMs: 0.5 }, { sliceMs: undefined }, { more: true }]) {
+    assert.throws(() => read({ mode: { ...cohort, ...invalid } }))
+  }
 })
 
 test('shared admission accounts for helpers, queued holds, preemption, dropped grants and operator release', {timeout: 7000}, async t => {
