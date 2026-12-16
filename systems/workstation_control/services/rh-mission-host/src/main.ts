@@ -9,7 +9,7 @@ import { CodexAppServerBoundary } from '../../../packages/codex-thread-core/dist
 import { AntigravityAcpBoundary } from '../../../packages/antigravity-acp-core/dist/index.js'
 
 import {
-  RESEARCH_LEAN_PIN_RELATIVE_PATH,
+  researchLeanMounts,
   acquireRuntimeLock,
   assertSelectedAccountAvailable,
   readMissionHostConfigFromEnvironment,
@@ -762,19 +762,6 @@ export async function runMissionHostProcess(
           if (!config.agyCliPath) {
             throw new Error('Antigravity provider requires config.agyCliPath')
           }
-          const readOnlyRoots: string[] = [config.repoRoot]
-          let shellBinPath: string | undefined
-          try {
-            const lean = JSON.parse(
-              fs.readFileSync(path.join(config.repoRoot, RESEARCH_LEAN_PIN_RELATIVE_PATH), 'utf8'),
-            ) as { install_root?: unknown }
-            if (typeof lean.install_root === 'string' && path.isAbsolute(lean.install_root)) {
-              readOnlyRoots.push(lean.install_root)
-              shellBinPath = path.join(lean.install_root, 'bin')
-            }
-          } catch {
-            // Optional Lean pin on non-Lean test fixtures.
-          }
           return new AntigravityAcpBoundary(config.agyCliPath, workspaceRoot, {
             expectedBinarySha256: config.agyCliSha256,
             expectedModel: config.expectedModel,
@@ -784,8 +771,7 @@ export async function runMissionHostProcess(
             agyHome: config.agyHome,
             geminiApiKey: config.agyGeminiApiKey,
             geminiBaseUrl: config.agyGeminiBaseUrl,
-            readOnlyRoots,
-            shellBinPath,
+            ...researchLeanMounts(config.repoRoot, true),
             pythonModulePath: path.join(config.repoRoot, 'native', 'research-python'),
             ...(exclusions ? { managedDynamicToolExclusions: exclusions } : {}),
             dynamicToolHandler: callbacks.onDynamicToolCall,

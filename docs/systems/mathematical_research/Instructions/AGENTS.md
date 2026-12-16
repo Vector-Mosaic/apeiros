@@ -186,13 +186,7 @@ distinct relationships.
 
 [Private operational or separate-project material omitted.]
 
-Every participant and helper can use the shared Lean and mathlib environment
-in their private research shell.
-Consider Lean when stating a conjectured step precisely could expose a missing
-hypothesis, when later work will reuse an implication, or when a decisive step
-would benefit from independent checking. For example, a computer algebra system
-can find a point and Lean can check why a point on that equation has the claimed
-consequence.
+[Private operational or separate-project material omitted.]
 
 Use `lean Proof.lean` to check a file importing `Mathlib`. For a private Lake
 project, copy the shared template into an empty directory with
