@@ -3264,6 +3264,168 @@ test('crashed_service accepts an active maintenance pause as lastNativeState.pau
   assert.ok((original.quota_ids as string[]).includes(pauseId))
 })
 
+test('crashed_service accepts a dormant closed suspended peer without a maintenance observation row and rejects non-dormant or open suspended peers', rootLane, async t => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-crash-dormant-suspended-'))
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true }))
+  const runtime = path.join(root, 'runtime')
+  const donorRelease = '0000000000000000000000000000000000000000'
+  const donorRoot = path.join(root, 'releases', donorRelease)
+  const boundaryFile = path.join(donorRoot, 'systems/workstation_control/packages/codex-thread-core/dist/boundary.js')
+  const hostFile = path.join(donorRoot, 'systems/workstation_control/services/rh-mission-host/dist/participant-host.js')
+  await fs.promises.mkdir(path.dirname(boundaryFile), { recursive: true, mode: 0o755 })
+  await fs.promises.mkdir(path.dirname(hostFile), { recursive: true, mode: 0o755 })
+  await fs.promises.writeFile(boundaryFile, "throw new Error('complete historical custody requires the immediately preceding closed Session and its actual final cut')\n", { mode: 0o644 })
+  await fs.promises.writeFile(hostFile, "this.boundaries.get(executionId)?.restoreClosedManagedCustody(threadId, Object.values(execution.closedNativeCustodies), null)\nconst content = await callbacks.onManagedParticipantIdentityMaterialized(identity)\n", { mode: 0o644 })
+
+  const live = await readLiveCgroupIdentity()
+  const bound = { mission_id: 'mission.example.bsd.fixture1', workspace_root: path.join(root, 'workspace'), release_sha: donorRelease }
+  const observedAt = '2026-12-02T22:15:00.000Z', afterAt = '2026-12-02T22:15:10.000Z'
+
+  const active = execution(root, randomUUID(), randomUUID(), randomUUID())
+  active.nativeHelpers = {}
+  active.failure = { outcome: 'unresolved', execution_id: active.executionId, phase: 'suspending', site: 'recover_native_participant', error_class: 'Error',
+    source_locations: [{ module: 'codex-thread-core/boundary', line: 1, column: 1 }, { module: 'participant-host', line: 1, column: 1 }, { module: 'participant-host', line: 2, column: 1 }] }
+  active.lastNativeState = {
+    state: 'retained_execution', pause_operation_id: pauseId,
+    participant: { executionId: active.executionId, threadId: active.nativeThreadId, mode: 'goal', freshness: 'fresh', lifecycle: 'parking', observedAt,
+      threadStatus: { type: 'idle' }, latestTurn: { id: randomUUID(), status: 'completed' }, activeTurnId: null, pendingOwnerOperations: 0,
+      uncertainInputs: [], readErrors: [], commands: [], commandCoverage: 'recovered_partial', internalHelpers: [], goalStatus: 'paused',
+      control: { executionId: active.executionId, custodyId: randomUUID(), helpersCoverage: 'current_family_incarnation', helperMembers: [], helperGeneration: 0,
+        held: true, admittedToolCalls: [], unresolvedCodeModeExecutions: [], admittedTools: 0, activeInference: 0, activeOwnerOperations: 0,
+        waitingInference: 0, blockedTools: 0, familyAdmittedTools: 0, familyActiveInference: 0, familyActiveOwnerOperations: 0, familyWaitingInference: 0, commandSequence: 0 } },
+    calculations: { status: 'pending', command_coverage: 'recovered_partial', observed_at: observedAt,
+      unregistered_pending_commands: [], unresolved_native_helpers: [], calculations: [] },
+    nativeOutputs: { status: 'pending', execution_id: active.executionId, receipts: [], pending: [{ reason: 'native_execution_read_not_current' }] },
+  }
+
+  const helperThread = randomUUID(), helperCustody = randomUUID()
+  const dormant = execution(root, randomUUID(), randomUUID(), randomUUID())
+  dormant.phase = 'suspended'
+  dormant.disposition = 'suspend'
+  dormant.nativeHelpers = {
+    [helperThread]: {
+      nativeThreadId: helperThread, parentThreadId: dormant.nativeThreadId!, nativeCustodyId: helperCustody,
+      nativeCodeModeCollections: {}, closedNativeCustodies: {},
+    },
+  }
+  const dormantRootClosed: ParticipantClosedNativeCustody = {
+    executionId: dormant.executionId, nativeThreadId: dormant.nativeThreadId!, custodyId: dormant.nativeCustodyId!,
+    closedAt: '2026-12-01T10:00:00.000Z', finalCommandSequence: 0, commands: [],
+  }
+  const dormantHelperClosed: ParticipantClosedNativeCustody = {
+    executionId: dormant.executionId, nativeThreadId: helperThread, custodyId: helperCustody,
+    closedAt: '2026-12-01T10:00:00.000Z', finalCommandSequence: 0, commands: [],
+  }
+  const collectionKey = hash(JSON.stringify([dormant.nativeCustodyId!, 'turn-1', 'call-1', 'cell-1']))
+
+  const controlDir = path.join(runtime, 'participant-control')
+  const forbidden = async (): Promise<never> => { throw new Error('staging recovery cannot run a worker') }
+  const control = new ParticipantControl({ directory: controlDir, binding: bound, accountBinding: 'fixture', owners: {
+    stop: async () => ({ state: 'pending', result: { participant_quiescence: null } }), prepareResume: forbidden, prepareRecoverySource: forbidden,
+    reconcileOperation: forbidden, readCapacity: forbidden, readAllowance: forbidden } })
+  t.after(() => control.close())
+  await control.execute({ operation: 'pause', operation_id: pauseId, binding: bound, input: { reason: 'operator', detail: 'Post-crash operator hold' } })
+  const pause = await readStoppedParticipantControl(controlDir, bound, pauseId)
+
+  const store = new ParticipantStateStore(path.join(runtime, 'participants.json'), bound.mission_id)
+  await store.load()
+  await store.update(state => { state.executions = { [active.executionId]: active, [dormant.executionId]: dormant } })
+  await fs.promises.mkdir(path.join(runtime, 'participant-communications'), { mode: 0o700 })
+  await new ParticipantDirectionCustody(path.join(runtime, 'participant-directions'), bound.mission_id).pending()
+
+  const maintInv = '88ee751107fb322490e1538b526ebd9e'
+  const manifest = await writeCrashMaintenanceFixture(runtime, bound, { boot_id: live.liveBootUuid, maintenance_invocation: maintInv },
+    [{ epoch_id: active.executionId, thread_id: active.nativeThreadId! }])
+  const crash = {
+    ...manifest, source_release_root: donorRoot,
+    physical_scope: await seal(root, 'dormant-peer-scope.json', makeCrashScopeSource({
+      ...live, donorRelease, originalInv: '12d1de74331d3679a63249890563ccbb', maintInv, observedAt, afterAt,
+    })),
+    calculation_custody: await seal(root, 'dormant-peer-calcs.json', {
+      schema_version: 'workstation_control.rh_stopped_calculation_evidence.v1', mission_id: bound.mission_id, release_sha: bound.release_sha, checks: [],
+    }),
+  }
+  const makeRequest = (participantIndexSha256: string) => ({
+    schema_version: 'workstation_control.rh_stopped_participant_recovery_request.v1' as const, ...bound,
+    runtime_dir: runtime, operation_id: randomUUID(), participant_index_sha256: participantIndexSha256,
+    anchor_execution_id: active.executionId,
+    original_pause: { operation_id: pauseId, revision: pause.state.revision, state_sha256: pause.stateSha256, operation_sha256: pause.operationSha256 },
+    crashed_service: crash, input_reconciliations: [], collection_reconciliations: [],
+  })
+
+  // Open root custody on absent-observation suspended peer is rejected.
+  const openRoot = await store.readStoppedRecoveryState()
+  await assert.rejects(inspectStoppedParticipantRecovery(makeRequest(openRoot.participantIndexSha256)),
+    /stopped_recovery_terminal_original_not_closed/)
+
+  // Closed root custody with open helper custody is still rejected.
+  await store.update(state => {
+    const peer = structuredClone(state.executions[dormant.executionId]!)
+    peer.closedNativeCustodies[dormant.nativeCustodyId!] = dormantRootClosed
+    state.executions[dormant.executionId] = peer
+  })
+  const openHelper = await store.readStoppedRecoveryState()
+  await assert.rejects(inspectStoppedParticipantRecovery(makeRequest(openHelper.participantIndexSha256)),
+    /stopped_recovery_terminal_original_not_closed/)
+
+  // Closed root and helper custody with an unsettled code-mode collection is still rejected.
+  await store.update(state => {
+    const peer = structuredClone(state.executions[dormant.executionId]!)
+    peer.nativeHelpers![helperThread]!.closedNativeCustodies[helperCustody] = dormantHelperClosed
+    peer.nativeCodeModeCollections[collectionKey] = {
+      custodyId: dormant.nativeCustodyId!, turnId: 'turn-1', callId: 'call-1', cellId: 'cell-1',
+      ordinal: 0, pendingOperationId: 'op-1', lastRetainedOperationId: null, collected: false,
+    }
+    state.executions[dormant.executionId] = peer
+  })
+  const unsettledCollection = await store.readStoppedRecoveryState()
+  await assert.rejects(inspectStoppedParticipantRecovery(makeRequest(unsettledCollection.participantIndexSha256)),
+    /stopped_recovery_terminal_original_not_closed/)
+
+  // Fully closed and settled suspended peer with disposition='continue' is rejected as unaccounted.
+  await store.update(state => {
+    const peer = structuredClone(state.executions[dormant.executionId]!)
+    peer.nativeCodeModeCollections[collectionKey] = {
+      ...peer.nativeCodeModeCollections[collectionKey]!, pendingOperationId: null, collected: true,
+    }
+    peer.disposition = 'continue'
+    state.executions[dormant.executionId] = peer
+  })
+  const continuingSuspended = await store.readStoppedRecoveryState()
+  await assert.rejects(inspectStoppedParticipantRecovery(makeRequest(continuingSuspended.participantIndexSha256)),
+    /stopped_recovery_crash_unaccounted_execution/)
+
+  // Dormant closed suspended peer (disposition='suspend') is admitted and left untouched through inspect, apply, and read.
+  await store.update(state => {
+    const peer = structuredClone(state.executions[dormant.executionId]!)
+    peer.disposition = 'suspend'
+    state.executions[dormant.executionId] = peer
+  })
+  const initial = await store.readStoppedRecoveryState()
+  const dormantBefore = structuredClone(initial.state.executions[dormant.executionId]!)
+  const request = makeRequest(initial.participantIndexSha256)
+
+  const inspected = await inspectStoppedParticipantRecovery(request)
+  assert.equal(inspected.status, 'ready')
+  assert.deepEqual(inspected.execution_ids, [active.executionId, dormant.executionId].sort())
+  assert.deepEqual(inspected.recovered_execution_ids, [active.executionId])
+
+  const applied = await applyStoppedParticipantRecovery(request)
+  assert.equal(applied.status, 'completed')
+  assert.deepEqual(asObject(applied.receipt).execution_ids, [active.executionId, dormant.executionId].sort())
+  assert.deepEqual(asObject(applied.receipt).recovered_execution_ids, [active.executionId])
+  assert.deepEqual(await readStoppedParticipantRecovery(request), applied)
+  assert.deepEqual(await applyStoppedParticipantRecovery(request), applied)
+
+  const retained = (await store.readStoppedRecoveryState()).state.executions
+  assert.deepEqual(retained[dormant.executionId], dormantBefore)
+  assert.equal(retained[active.executionId]!.closedNativeCustodies[active.nativeCustodyId!]!.finalCommandSequence, null)
+  const results = new ParticipantResultCustody(path.join(runtime, 'participant-results'))
+  const operations = new ParticipantOperationCustody(path.join(runtime, 'participant-operations'), results)
+  await validateParticipantRecoveryReferences(retained[active.executionId]!, operations, results)
+  await validateParticipantRecoveryReferences(retained[dormant.executionId]!, operations, results)
+})
+
 test('verifyStoppedClosedCustody accepts cleanly closed cohort with empty pauses and rejects open custody or present quiescence', async context => {
   const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'vm-closed-custody-'))
   context.after(() => fs.promises.rm(dir, { recursive: true, force: true }))

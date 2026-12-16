@@ -932,6 +932,12 @@ async function crashEffects(context: Context, baselines: ParticipantExecutionRec
   for (const execution of baselines) {
     const row = observations.get(execution.executionId)
     if (!row) {
+      if (execution.phase === 'suspended') {
+        if (!previouslyClosed(execution, true)) {
+          throw new Error('stopped_recovery_crash_unaccounted_execution')
+        }
+        continue
+      }
       if (!['completed','retired','failed'].includes(execution.phase) || execution.pendingStoppedRecovery) {
         throw new Error('stopped_recovery_crash_unaccounted_execution')
       }
