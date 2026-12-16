@@ -6373,6 +6373,14 @@ export class CodexAppServerBoundary
     })
   }
 
+  private static readonly CLOCKSLEEP_INTERRUPT_SETTLE_TIMEOUT_MS = 1500
+  private static readonly CLOCKSLEEP_INTERRUPT_POLL_INTERVAL_MS = 50
+
+  private isManagedCommandSettled(command: ManagedParticipantCommand): boolean {
+    return (command.status === 'declined' && command.processId === null) ||
+      (['completed', 'failed'].includes(command.status) && command.descendantStatus === 'settled')
+  }
+
   private managedExecutionRemains(state: ManagedParticipantState,
     permitsCommand?: (member: ManagedParticipantState, command: ManagedParticipantCommand) => boolean): boolean {
     // A held RegularTask can retain its unfinished turn while waiting at native
@@ -6382,10 +6390,95 @@ export class CodexAppServerBoundary
       (state.control.familyAdmittedTools ?? 0) !== 0 || (state.control.familyActiveInference ?? 0) !== 0 || (state.control.familyActiveOwnerOperations ?? 0) !== 0 ||
       (permitsCommand !== undefined && !!state.control.unsupportedReason) ||
       (state.internalHelpers?.some(helper => this.managedExecutionRemains(helper, permitsCommand)) ?? false) ||
-      state.commands.some((command) => !(command.status === 'declined' && command.processId === null) &&
-        (!['completed', 'failed'].includes(command.status) || command.descendantStatus !== 'settled') &&
-        !permitsCommand?.(state, command)) ||
+      state.commands.some((command) => !this.isManagedCommandSettled(command) && !permitsCommand?.(state, command)) ||
       state.commandCoverage === 'recovered_partial' || state.pendingOwnerOperations > 0 || state.uncertainInputs.length > 0
+  }
+
+  private clocksleepTargetKey(target: Readonly<{ threadId: string; turnId: string }>): string {
+    return `${target.threadId}\0${target.turnId}`
+  }
+
+  private pureClocksleepInterruptTargets(state: ManagedParticipantState): { threadId: string; turnId: string }[] {
+    const members: ManagedParticipantState[] = [
+      ...(state.internalHelpers ?? []).filter(helper => !helper.internalHelperClosed),
+      ...(!state.internalHelperClosed ? [state] : []),
+    ]
+    const seen = new Set<string>()
+    const targets: { threadId: string; turnId: string }[] = []
+    for (const member of members) {
+      const control = member.control
+      if (member.freshness !== 'fresh' || !control || !control.held || control.unsupportedReason ||
+          control.activeInference !== 0 || control.activeOwnerOperations !== 0 ||
+          member.pendingOwnerOperations !== 0 || member.uncertainInputs.length !== 0 ||
+          control.unresolvedCodeModeExecutions.length !== 0 ||
+          member.commandCoverage === 'recovered_partial' ||
+          member.commands.some(command => !this.isManagedCommandSettled(command)) ||
+          control.admittedToolCalls.length === 0 ||
+          control.admittedToolCalls.length !== control.admittedTools ||
+          control.admittedToolCalls.some(call => call.toolName !== 'clocksleep' || call.handler !== 'other' ||
+            typeof call.turnId !== 'string' || call.turnId.trim().length === 0)) {
+        continue
+      }
+      for (const call of control.admittedToolCalls) {
+        const target = { threadId: member.threadId, turnId: call.turnId }
+        const key = this.clocksleepTargetKey(target)
+        if (seen.has(key)) continue
+        seen.add(key)
+        targets.push(target)
+      }
+    }
+    return targets
+  }
+
+  private isAwaitingInterruptedClocksleep(
+    state: ManagedParticipantState,
+    interruptedKeys: ReadonlySet<string>,
+    interruptedThreadIds: ReadonlySet<string>,
+  ): boolean {
+    if (state.freshness !== 'fresh') return true
+    const members: ManagedParticipantState[] = [
+      state,
+      ...(state.internalHelpers ?? []).filter(helper => !helper.internalHelperClosed),
+    ]
+    for (const member of members) {
+      if (!interruptedThreadIds.has(member.threadId)) continue
+      if (member.freshness !== 'fresh') return true
+      if (member.control?.admittedToolCalls.some(call =>
+          call.toolName === 'clocksleep' && call.handler === 'other' &&
+          interruptedKeys.has(this.clocksleepTargetKey({ threadId: member.threadId, turnId: call.turnId })))) {
+        return true
+      }
+    }
+    return false
+  }
+
+  private async interruptPureClocksleepTargets(
+    rootThreadId: string,
+    targets: readonly Readonly<{ threadId: string; turnId: string }>[],
+  ): Promise<ManagedParticipantState> {
+    for (const target of targets) {
+      try {
+        await this.request('turn/interrupt', { threadId: target.threadId, turnId: target.turnId })
+      } catch (error) {
+        if (error instanceof JsonRpcResponseError && error.jsonRpcMethod === 'turn/interrupt' &&
+            error.jsonRpcCode === -32600 && error.message === 'no active turn to interrupt') {
+          continue
+        }
+        throw error
+      }
+    }
+    const interruptedKeys = new Set(targets.map(target => this.clocksleepTargetKey(target)))
+    const interruptedThreadIds = new Set(targets.map(target => target.threadId))
+    const deadline = Date.now() + CodexAppServerBoundary.CLOCKSLEEP_INTERRUPT_SETTLE_TIMEOUT_MS
+    let participant = await this.readManagedParticipantState(rootThreadId)
+    while (this.managedExecutionRemains(participant) &&
+        this.isAwaitingInterruptedClocksleep(participant, interruptedKeys, interruptedThreadIds)) {
+      const remainingMs = deadline - Date.now()
+      if (remainingMs <= 0) break
+      await new Promise(resolve => setTimeout(resolve, Math.min(CodexAppServerBoundary.CLOCKSLEEP_INTERRUPT_POLL_INTERVAL_MS, remainingMs)))
+      participant = await this.readManagedParticipantState(rootThreadId)
+    }
+    return participant
   }
 
   private async retainFailedManagedActivation(runtime: GoalRuntime, cause: unknown): Promise<never> {
@@ -6416,7 +6509,13 @@ export class CodexAppServerBoundary
     managed.signalInactive()
     if (runtime) runtime.acceptingTools = false
     await this.holdManagedContinuation(threadId, reason === 'usage_limited' ? 'usageLimited' : 'paused')
-    const participant = await this.readManagedParticipantState(threadId)
+    let participant = await this.readManagedParticipantState(threadId)
+    if (this.managedExecutionRemains(participant)) {
+      const clocksleepTargets = this.pureClocksleepInterruptTargets(participant)
+      if (clocksleepTargets.length > 0) {
+        participant = await this.interruptPureClocksleepTargets(threadId, clocksleepTargets)
+      }
+    }
     if (this.managedExecutionRemains(participant)) {
       if (reason === 'usage_limited' && continuingLocalCommands.length > 0
           && participant.control?.helpersCoverage === 'current_family_incarnation' && participant.internalHelpers) {
