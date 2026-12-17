@@ -107,9 +107,39 @@ export class ParticipantNativeOutputCustody {
 
   /** Reopen every original poll under the selected root or helper's own binding.
    * A durably admitted tail can still be pending when its service exits. */
-  async readInterruptedYields(execution: ParticipantExecutionRecord, nativeThreadId: string, key: string) {
+  async readInterruptedYields(execution: ParticipantExecutionRecord, nativeThreadId: string, key: string,
+    options?: { interruptedMissingCell?: boolean }) {
     const member = outputMember(execution, nativeThreadId)
     const head = member?.nativeCodeModeCollections[key]
+    if (options?.interruptedMissingCell === true) {
+      if (!member || !head || !execution.nativeThreadId || member.nativeCustodyId !== head.custodyId
+          || head.collected || head.cellId === null || collectionKey(head) !== key
+          || head.ordinal !== 0 || head.lastRetainedOperationId !== null
+          || head.pendingAction !== undefined || !/^(?:g\d+:)?\d+$/.test(head.cellId)) {
+        throw new Error('participant_interrupted_output_head_changed')
+      }
+      const id = operationId(execution.executionId, key, 0)
+      if (head.pendingOperationId !== id) throw new Error('participant_interrupted_output_poll_changed')
+      const caller = { participantId: execution.participantId, executionId: execution.executionId, nativeThreadId }
+      const original = await this.operations.read(id, caller)
+      if (original.nativeSource !== undefined || !sameJSON(original.request, this.request(member, head, id, 'poll'))) {
+        throw new Error('participant_interrupted_output_poll_changed')
+      }
+      const outcome = original.response as unknown as ManagedParticipantCodeModeOutcome | undefined
+      const result = outcome?.result
+      const missing = result?.runtimeResponse?.Result
+      const expectedError = `exec cell ${head.cellId.replace(/^g\d+:/, '')} not found`
+      if (original.success !== true || original.state !== 'completed' || !outcome || outcome.state !== 'completed'
+          || outcome.reason !== 'native_code_mode_cell_missing' || !this.matches(outcome, member, head, id)
+          || result?.source !== 'missing' || result.terminal !== false || result.acknowledged !== false
+          || !record(result.runtimeResponse) || Object.keys(result.runtimeResponse).length !== 1
+          || !Object.hasOwn(result.runtimeResponse, 'Result') || !record(missing)
+          || missing.cell_id !== head.cellId || missing.error_text !== expectedError
+          || !Array.isArray(missing.content_items)) {
+        throw new Error('participant_interrupted_output_original_not_missing')
+      }
+      return [{ ordinal: 0, id, state: 'missing_cell', request_digest: original.requestDigest, response_digest: participantDigest(original.response) }]
+    }
     if (!member || !head || !execution.nativeThreadId || member.nativeCustodyId !== head.custodyId
         || head.collected || head.cellId === null || collectionKey(head) !== key
         || !Number.isSafeInteger(head.ordinal) || head.ordinal < 1) {
@@ -152,14 +182,20 @@ export class ParticipantNativeOutputCustody {
   }
 
   async reconcileInterruptedCollection(input: { executionId: string; nativeThreadId: string; collectionKey: string;
-    expectedHead: ParticipantCodeModeCollection; originalYieldsSha256: string; recovery: ParticipantRecoveryReference }) {
+    expectedHead: ParticipantCodeModeCollection; originalYieldsSha256: string; recovery: ParticipantRecoveryReference;
+    interruptedMissingCell?: true }) {
     input = structuredClone(input)
     if (this.active.has(input.executionId)) throw new Error('participant_native_output_collection_active')
     validateParticipantRecoveryReference(input.recovery)
-    const polls = await this.readInterruptedYields(this.execution(input.executionId), input.nativeThreadId, input.collectionKey)
+    const missingCell = input.interruptedMissingCell === true
+    if (input.interruptedMissingCell !== undefined && !missingCell) throw new Error('participant_interrupted_output_head_changed')
+    const polls = await this.readInterruptedYields(this.execution(input.executionId), input.nativeThreadId, input.collectionKey,
+      missingCell ? { interruptedMissingCell: true } : undefined)
     if (participantDigest(polls) !== input.originalYieldsSha256) throw new Error('participant_interrupted_output_yields_changed')
-    await this.state.reconcileStoppedCollection({ ...input, resolution: { kind:'interrupted_by_service_closure',
-      recovery:input.recovery, originalYieldsSha256:input.originalYieldsSha256 } })
+    const { interruptedMissingCell: _missing, ...reconcileInput } = input
+    await this.state.reconcileStoppedCollection({ ...reconcileInput, resolution: { kind:'interrupted_by_service_closure',
+      recovery:input.recovery, originalYieldsSha256:input.originalYieldsSha256,
+      ...(missingCell ? { interruptedMissingCell: true as const } : {}) } })
   }
 
   private execution(executionId: string): ParticipantExecutionRecord {

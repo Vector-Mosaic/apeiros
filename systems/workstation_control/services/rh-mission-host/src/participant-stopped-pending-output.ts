@@ -9,7 +9,7 @@ import type { ParticipantExecutionRecord } from './participant-state.js'
 
 type Range = {path:string; start_byte:number; end_byte:number; sha256:string}
 export type PendingOutputCell = {execution_id:string; native_thread_id:string; custody_id:string; turn_id:string; call_id:string;
-  cell_id:string; canonical_call:Range; canonical_yield:Range; canonical_tail:Range}
+  cell_id:string; canonical_call:Range; canonical_yield:Range | null; canonical_tail:Range; interrupted_missing_cell?:true}
 
 const digest = (value: Buffer) => createHash('sha256').update(value).digest('hex')
 function requireFact(value: unknown, name: string): asserts value {
@@ -33,19 +33,30 @@ export function parsePendingOutputCells(input: unknown, anchor: string, anchored
   const cells = rows(input).map(row => {
     const ids = ['execution_id','native_thread_id','custody_id','turn_id','call_id','cell_id']
     const ranges = ['canonical_call','canonical_yield','canonical_tail']
-    requireFact(exact(row,[...ids,...ranges]) && ids.every(k=>validText(row[k])), 'cell_invalid')
-    for (const key of ranges) {
-      const r = object(row[key])
+    const hasMissing = Object.hasOwn(row, 'interrupted_missing_cell')
+    requireFact(exact(row, hasMissing ? [...ids, ...ranges, 'interrupted_missing_cell'] : [...ids, ...ranges])
+      && (!hasMissing || row.interrupted_missing_cell === true)
+      && ids.every(k=>validText(row[k])), 'cell_invalid')
+    const validateRange = (value: unknown) => {
+      const r = object(value)
       requireFact(exact(r,['path','start_byte','end_byte','sha256']) && validText(r.path) && path.isAbsolute(r.path)
         && path.normalize(r.path) === r.path && path.basename(r.path).startsWith('rollout-')
         && r.path.endsWith('-' + row.native_thread_id + '.jsonl') && Number.isSafeInteger(r.start_byte)
         && Number(r.start_byte) >= 0 && Number.isSafeInteger(r.end_byte) && Number(r.end_byte) > Number(r.start_byte)
         && typeof r.sha256 === 'string' && /^[0-9a-f]{64}$/.test(r.sha256), 'range_invalid')
     }
+    validateRange(row.canonical_call)
+    validateRange(row.canonical_tail)
+    if (!(row.interrupted_missing_cell === true && row.canonical_yield === null)) validateRange(row.canonical_yield)
     const cell = row as unknown as PendingOutputCell
     const {canonical_call:call,canonical_yield:yielded,canonical_tail:tail} = cell
-    requireFact(call.path === tail.path && yielded.path === tail.path && call.start_byte === tail.start_byte
-      && call.end_byte <= yielded.start_byte && yielded.end_byte <= tail.end_byte,'range_order_invalid')
+    if (yielded === null) {
+      requireFact(cell.interrupted_missing_cell === true && call.path === tail.path
+        && call.start_byte === tail.start_byte && call.end_byte <= tail.end_byte, 'range_order_invalid')
+    } else {
+      requireFact(call.path === tail.path && yielded.path === tail.path && call.start_byte === tail.start_byte
+        && call.end_byte <= yielded.start_byte && yielded.end_byte <= tail.end_byte,'range_order_invalid')
+    }
     return cell
   })
   requireFact((anchoredCalculation || cells.some(c=>c.execution_id === anchor))
@@ -60,7 +71,7 @@ function originalOwner(cell: PendingOutputCell, execution: ParticipantExecutionR
   requireFact(cell.execution_id === execution.executionId && member && member.nativeCustodyId === cell.custody_id
     && member.nativeThreadId === cell.native_thread_id && holders.length === 1, 'owner_changed')
   const files = rows(holders[0]!.canonical_fds).filter(fd=>fd.path === cell.canonical_tail.path)
-  requireFact(files.length === 1 && Number.isSafeInteger(files[0]!.bytes) && cell.canonical_yield.end_byte <= Number(files[0]!.bytes)
+  requireFact(files.length === 1 && Number.isSafeInteger(files[0]!.bytes) && (cell.canonical_yield ?? cell.canonical_call).end_byte <= Number(files[0]!.bytes)
     && Number(files[0]!.bytes) <= cell.canonical_tail.end_byte, 'fd_changed')
   return files[0]!
 }
@@ -94,20 +105,33 @@ function yieldedCell(output: unknown): string | undefined {
   return typeof text === 'string' ? /^Script running with cell ID (\S+)\nWall time \d+(?:\.\d+)? seconds\nOutput:\n/.exec(text)?.[1] : undefined
 }
 
+function abortedByUser(output: unknown): boolean {
+  const first = Array.isArray(output) ? output[0] : undefined
+  const text = Array.isArray(output)
+    ? (output.length === 1 && first !== null && typeof first === 'object' && !Array.isArray(first)
+      && Object.keys(first).length === 2 && first.type === 'input_text' ? first.text : undefined)
+    : output
+  return typeof text === 'string' && /^aborted by user after \d+(?:\.\d+)?s$/.test(text)
+}
+
 /** Only the reader is resolved. Preserve lower operations in their original raw transcript and under their own owners. */
 export function verifyPendingOutputTail(cell: PendingOutputCell, execution: ParticipantExecutionRecord, before: JsonObject, encoded: string): JsonObject {
   const fd = originalOwner(cell,execution,before)
   const {canonical_tail:tail,canonical_call:call,canonical_yield:yielded} = cell
+  if (yielded === null) requireFact(cell.interrupted_missing_cell === true, 'cell_invalid')
   const raw = gunzipSync(Buffer.from(encoded,'base64'),{maxOutputLength:tail.end_byte-tail.start_byte})
   requireFact(raw.length === tail.end_byte-tail.start_byte && digest(raw) === tail.sha256 && raw.at(-1) === 10,'tail_digest_changed')
   const utf8 = new TextDecoder('utf-8',{fatal:true}), waits = new Map<string,{turn:unknown; response?:string}>()
   const outputIds = new Set<string>()
-  let opened = false, yieldedOnce = false
+  let opened = false, yieldedOnce = false, abortedTurn = false
+  let abortedCallOutput: string | null = null
   for (let start=0;start<raw.length;) {
     const end = raw.indexOf(10,start)+1
     requireFact(end>start,'line_truncated')
     const line = raw.subarray(start,end), event = object(JSON.parse(utf8.decode(line))), v = object(event.payload)
-    if (event.type === 'response_item') {
+    if (event.type === 'event_msg' && v.type === 'turn_aborted' && v.reason === 'interrupted' && v.turn_id === cell.turn_id) {
+      abortedTurn = true
+    } else if (event.type === 'response_item') {
       const turn = (v.internal_chat_message_metadata_passthrough as JsonObject | undefined)?.turn_id
       const at = start + tail.start_byte, ident = v.call_id
       if (ident === cell.call_id && v.type === 'custom_tool_call_output' && v.name === 'exec') {
@@ -116,17 +140,25 @@ export function verifyPendingOutputTail(cell: PendingOutputCell, execution: Part
           && typeof v.output === 'string' && v.output.trim().length > 0, 'notification_invalid')
         outputIds.add(v.id)
       } else if (ident === cell.call_id) {
-        const origin = v.type === 'custom_tool_call', ref = origin ? call : yielded
-        requireFact(at === ref.start_byte && end + tail.start_byte === ref.end_byte && digest(line) === ref.sha256
-          && turn === cell.turn_id, 'original_changed')
+        const origin = v.type === 'custom_tool_call'
         if (origin) {
-          requireFact(!opened && !yieldedOnce && v.name === 'exec' && typeof v.input === 'string' && v.input.length,'call_changed')
+          requireFact(at === call.start_byte && end + tail.start_byte === call.end_byte && digest(line) === call.sha256
+            && turn === cell.turn_id, 'original_changed')
+          requireFact(!opened && !yieldedOnce && abortedCallOutput === null && v.name === 'exec' && typeof v.input === 'string' && v.input.length,'call_changed')
           opened = true
-        } else {
+        } else if (yielded !== null) {
+          requireFact(at === yielded.start_byte && end + tail.start_byte === yielded.end_byte && digest(line) === yielded.sha256
+            && turn === cell.turn_id, 'original_changed')
           requireFact(opened && !yieldedOnce && v.type === 'custom_tool_call_output' && v.name == null
             && yieldedCell(v.output) === cell.cell_id && (v.id == null || (validText(v.id) && !outputIds.has(v.id))), 'yield_changed')
           if (typeof v.id === 'string') outputIds.add(v.id)
           yieldedOnce = true
+        } else {
+          requireFact(cell.interrupted_missing_cell === true && opened && !yieldedOnce && abortedCallOutput === null
+            && turn === cell.turn_id && v.type === 'custom_tool_call_output' && v.name == null
+            && abortedByUser(v.output) && (v.id == null || (validText(v.id) && !outputIds.has(v.id))), 'yield_changed')
+          if (typeof v.id === 'string') outputIds.add(v.id)
+          abortedCallOutput = digest(line)
         }
       } else if (v.type === 'custom_tool_call_output' && yieldedCell(v.output) === cell.cell_id) {
         throw new Error('stopped_recovery_pending_output_cell_reused')
@@ -138,15 +170,25 @@ export function verifyPendingOutputTail(cell: PendingOutputCell, execution: Part
         }
       } else if (v.type === 'function_call_output' && typeof ident === 'string' && waits.has(ident)) {
         const wait = waits.get(ident)!
-        requireFact(!wait.response && turn === wait.turn && yieldedCell(v.output) === cell.cell_id, 'wait_not_yielded')
+        const matched = yieldedCell(v.output) === cell.cell_id || (cell.interrupted_missing_cell === true && abortedByUser(v.output))
+        requireFact(!wait.response && turn === wait.turn && matched, 'wait_not_yielded')
         wait.response = digest(line)
       }
     }
     start=end
   }
+  if (cell.interrupted_missing_cell === true) {
+    requireFact(opened && abortedTurn && (yielded !== null ? yieldedOnce : abortedCallOutput !== null), 'original_missing')
+    return {basis:'interrupted_turn_missing_code_mode_cell',native_terminal_result:null,execution_outcome:'unknown_after_last_yield',
+      lower_operation_outcomes:'retained_under_original_owners',native_thread_id:cell.native_thread_id,turn_id:cell.turn_id,call_id:cell.call_id,
+      cell_id:cell.cell_id,original_call_sha256:call.sha256,original_yield_sha256:yielded ? yielded.sha256 : null,
+      ...(abortedCallOutput ? {original_aborted_call_output_sha256:abortedCallOutput} : {}),
+      turn_aborted_interrupted:true,stopped_tail_sha256:tail.sha256,
+      device:fd.device,inode:fd.inode,waits:[...waits].map(([id,w])=>({call_id:id,turn_id:w.turn,response_sha256:w.response ?? null}))}
+  }
   requireFact(opened && yieldedOnce,'original_missing')
   return {basis:'physically_interrupted_native_collection',native_terminal_result:null,execution_outcome:'unknown_after_last_yield',
     lower_operation_outcomes:'retained_under_original_owners',native_thread_id:cell.native_thread_id,turn_id:cell.turn_id,call_id:cell.call_id,
-    cell_id:cell.cell_id,original_call_sha256:call.sha256,original_yield_sha256:yielded.sha256,stopped_tail_sha256:tail.sha256,
+    cell_id:cell.cell_id,original_call_sha256:call.sha256,original_yield_sha256:yielded!.sha256,stopped_tail_sha256:tail.sha256,
     device:fd.device,inode:fd.inode,waits:[...waits].map(([id,w])=>({call_id:id,turn_id:w.turn,response_sha256:w.response ?? null}))}
 }

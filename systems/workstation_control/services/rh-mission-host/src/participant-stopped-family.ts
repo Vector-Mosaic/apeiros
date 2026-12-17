@@ -41,7 +41,7 @@ export interface FailedCommandFamily {
 export interface StoppedOutputHelper {
   nativeThreadId: string
   custodyId: string
-  cells: {turnId:string; callId:string; cellId:string}[]
+  cells: {turnId:string; callId:string; cellId:string; interruptedMissingCell?:true}[]
 }
 
 export interface ContainedHelperCommand extends FailedCommandFamily {
@@ -324,7 +324,7 @@ function sameCells(value: unknown, cells: StoppedOutputHelper['cells']): boolean
 }
 
 function checkOutputMembers(execution: ParticipantExecutionRecord, row: JsonObject, outputs: StoppedOutputHelper[]) {
-  const pendingOwners = new Map<string,string>()
+  const pendingOwners = new Map<string,{nativeThreadId:string; interruptedMissingCell:boolean}>()
   const members = new Set<string>()
   for (const output of outputs) {
     const root = output.nativeThreadId === execution.nativeThreadId
@@ -332,7 +332,8 @@ function checkOutputMembers(execution: ParticipantExecutionRecord, row: JsonObje
     requireFact(member && member.nativeCustodyId === output.custodyId && !members.has(output.nativeThreadId) && output.cells.length > 0
       && new Set(output.cells.map(cell=>cell.callId)).size === output.cells.length
       && new Set(output.cells.map(cell=>cell.cellId)).size === output.cells.length
-      && output.cells.every(cell=>text(cell.cellId) && text(cell.callId) && text(cell.turnId)), 'output_target_invalid')
+      && output.cells.every(cell=>text(cell.cellId) && text(cell.callId) && text(cell.turnId)
+        && (cell.interruptedMissingCell === undefined || cell.interruptedMissingCell === true)), 'output_target_invalid')
     members.add(output.nativeThreadId)
     const heads = Object.entries(member.nativeCodeModeCollections).filter(([,head])=>!isCollectionSettled(head))
     requireFact(heads.every(([,head])=>head.custodyId === member.nativeCustodyId)
@@ -342,9 +343,10 @@ function checkOutputMembers(execution: ParticipantExecutionRecord, row: JsonObje
     requireFact(matched.length===1 && matched[0]!.nativeCustodyId===member.nativeCustodyId
       && Array.isArray(matched[0]!.pending_native_output_collections)
       && same([...matched[0]!.pending_native_output_collections].sort(),keys), 'output_head_binding_changed')
-    for (const key of keys) {
-      requireFact(!pendingOwners.has(key), 'output_head_binding_changed')
-      pendingOwners.set(key,output.nativeThreadId)
+    for (const [key, head] of heads) {
+      const selected = output.cells.find(cell => cell.turnId === head.turnId && cell.callId === head.callId && cell.cellId === head.cellId)
+      requireFact(selected && !pendingOwners.has(key), 'output_head_binding_changed')
+      pendingOwners.set(key, { nativeThreadId: output.nativeThreadId, interruptedMissingCell: selected.interruptedMissingCell === true })
     }
   }
   for (const last of [object(row.lastNativeState),object(execution.lastNativeState)]) {
@@ -353,15 +355,21 @@ function checkOutputMembers(execution: ParticipantExecutionRecord, row: JsonObje
       && same(pending.map(p=>p.collection_key).sort(),[...pendingOwners.keys()].sort())
       && pending.every(p=>{
         const owner = pendingOwners.get(text(p.collection_key))
-        return (owner === execution.nativeThreadId ? !Object.hasOwn(p,'native_thread_id') : p.native_thread_id === owner)
-          && p.reason==='native_cell_continues_after_retained_output' && text(p.operation_id)
+        return !!owner && (owner.nativeThreadId === execution.nativeThreadId ? !Object.hasOwn(p,'native_thread_id') : p.native_thread_id === owner.nativeThreadId)
+          && p.reason===(owner.interruptedMissingCell ? 'native_collection_not_resolved' : 'native_cell_continues_after_retained_output') && text(p.operation_id)
       }), 'output_park_obligation_changed')
   }
 }
 
-function failedOutputTurn(member: JsonObject, output: StoppedOutputHelper, quota: boolean) {
+function failedOutputTurn(member: JsonObject, output: StoppedOutputHelper, quota: boolean, allowInterruptedMissingCell = false) {
   const turn = object(member.latestTurn), control = object(member.control)
-  return member.activeTurnId === null && object(member.threadStatus).type === 'systemError' && turn.status === 'failed'
+  if (allowInterruptedMissingCell && output.cells.every(cell => cell.interruptedMissingCell === true)) {
+    return member.activeTurnId === null && object(member.threadStatus).type === 'idle' && turn.status === 'interrupted'
+      && output.cells.every(cell => cell.turnId === turn.id)
+      && control.waitingInference === 0 && (quota ? natural(control.blockedTools) : control.blockedTools === 0)
+  }
+  return output.cells.every(cell => cell.interruptedMissingCell !== true)
+    && member.activeTurnId === null && object(member.threadStatus).type === 'systemError' && turn.status === 'failed'
     && (!quota || turn.quotaFailure === true) && output.cells.every(cell=>cell.turnId===turn.id)
     && control.waitingInference === 0 && (quota ? natural(control.blockedTools) : control.blockedTools === 0)
 }
@@ -609,7 +617,7 @@ function inspectFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
       containedOriginal = structuredClone(original[0]!)
     }
     const cells = outputsByThread.get(id)
-    if (cells) requireFact(member.closed === false && !old && actual.threadId === id && failedOutputTurn(actual,cells,!!serviceStop?.quotaOutput),
+    if (cells) requireFact(member.closed === false && !old && actual.threadId === id && failedOutputTurn(actual,cells,!!serviceStop?.quotaOutput,!!serviceStop?.quotaOutput),
       'output_helper_not_held')
     const memberRefusals=refusals.filter(r=>r.native_thread_id===id)
     requireFact(!memberRefusals.length || (!old && member.closed===false),'startup_refusal_owner_not_current')

@@ -1431,6 +1431,8 @@ function normalizeCapabilitySelections(
 function goalProcessFeatureConfig(networkAccess = true): Record<string, boolean> {
   return {
     browser_use_full_cdp_access: false,
+    // Disable direct turn-interrupt cell teardown so explicit Host code-mode collection custody survives interrupted turns.
+    code_mode_interrupt: false,
     goals: true,
     in_app_browser: false,
     multi_agent: networkAccess,

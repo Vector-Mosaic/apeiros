@@ -30,6 +30,7 @@ export type ParticipantCodeModeResolution = {
   kind: 'interrupted_by_service_closure'
   recovery: ParticipantRecoveryReference
   originalYieldsSha256: string
+  interruptedMissingCell?: true
 }
 
 export interface ParticipantClosedCustodyRecovery {
@@ -192,6 +193,16 @@ export function validateParticipantRecoveryReference(value: unknown): asserts va
 function validateCollectionResolution(head: ParticipantCodeModeCollection): void {
   const value: unknown = head.resolution
   if (record(value) && value.kind === 'interrupted_by_service_closure') {
+    if (value.interruptedMissingCell === true) {
+      if (!exact(value, ['kind', 'recovery', 'originalYieldsSha256', 'interruptedMissingCell']) || head.collected || head.cellId === null
+          || head.ordinal !== 0 || head.lastRetainedOperationId !== null
+          || typeof head.pendingOperationId !== 'string' || head.pendingOperationId.length === 0
+          || head.pendingOperationId.trim() !== head.pendingOperationId
+          || head.pendingAction !== undefined || typeof value.originalYieldsSha256 !== 'string'
+          || !/^[a-f0-9]{64}$/.test(value.originalYieldsSha256)) throw new Error('Invalid interrupted native collection')
+      validateParticipantRecoveryReference(value.recovery)
+      return
+    }
     if (!exact(value, ['kind','recovery','originalYieldsSha256']) || head.collected || head.cellId === null
         || head.ordinal < 1 || !head.lastRetainedOperationId || typeof value.originalYieldsSha256 !== 'string'
         || !/^[a-f0-9]{64}$/.test(value.originalYieldsSha256)) throw new Error('Invalid interrupted native collection')

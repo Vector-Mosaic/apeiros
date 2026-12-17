@@ -48,7 +48,7 @@ export type MaintenanceObligations = ParticipantControlBinding & {runtime_dir:st
   contained_helper_commands?:ContainedHelperCommand[]; cells?:PendingOutputCell[];
   failed_calculations:CalculationSelector[]; unavailable_calculations:UnavailableCalculation[]}
 type InterruptedOutput = HeldServiceEvidence & { guard: Evidence; rollout: Evidence; drafts: Array<Evidence & {call_id: string}> }
-type InterruptedCollection = { nativeThreadId: string; collectionKey: string; expectedHead: ParticipantCodeModeCollection; originalYieldsSha256: string }
+type InterruptedCollection = { nativeThreadId: string; collectionKey: string; expectedHead: ParticipantCodeModeCollection; originalYieldsSha256: string; interruptedMissingCell?: true }
 type Rejection = { requestSequence: number; responseSequence: number; error: Evidence }
 export interface StoppedParticipantRecoveryRequest {
   schema_version: 'workstation_control.rh_stopped_participant_recovery_request.v1'
@@ -1263,15 +1263,18 @@ async function pendingOutputMaterial(request: Pick<HeldPauseRequest, 'contained_
     const matches = Object.entries(member?.nativeCodeModeCollections ?? {}).filter(([,h])=>h.turnId === cell.turn_id
       && h.callId === cell.call_id && h.cellId === cell.cell_id && h.custodyId === cell.custody_id && !isCollectionSettled(h))
     if (matches.length !== 1) throw new Error('stopped_recovery_pending_output_head_missing')
-    const [key,head] = matches[0]!, polls = await output.readInterruptedYields(execution,thread,key)
+    const [key,head] = matches[0]!, missing = cell.interrupted_missing_cell === true
+    const polls = await output.readInterruptedYields(execution,thread,key,missing ? { interruptedMissingCell: true } : undefined)
     const tail = saved ? str(saved[index]) : await readPendingOutputTail(cell,execution,before)
     const original = verifyPendingOutputTail(cell,execution,before,tail)
     tails.push(tail)
     facts.push({call_id:cell.call_id,collection_key:key,original,polls})
     let group = allowed.find(v=>v.nativeThreadId === thread)
     if (!group) { group={nativeThreadId:thread,custodyId:cell.custody_id,cells:[]}; allowed.push(group) }
-    group.cells.push({turnId:cell.turn_id,callId:cell.call_id,cellId:cell.cell_id})
-    interruptions.push({nativeThreadId:thread,collectionKey:key,expectedHead:head,originalYieldsSha256:participantDigest(polls)})
+    group.cells.push({turnId:cell.turn_id,callId:cell.call_id,cellId:cell.cell_id,
+      ...(missing ? { interruptedMissingCell: true as const } : {})})
+    interruptions.push({nativeThreadId:thread,collectionKey:key,expectedHead:head,originalYieldsSha256:participantDigest(polls),
+      ...(missing ? { interruptedMissingCell: true as const } : {})})
   }
   return {allowed,facts,interruptions,tails}
 }
@@ -1819,7 +1822,8 @@ async function replayHeldServiceSource(request: StoppedParticipantRecoveryReques
     const member = execution.nativeThreadId === cell.nativeThreadId ? execution : execution.nativeHelpers?.[cell.nativeThreadId]
     const stored = member?.nativeCodeModeCollections[cell.collectionKey]
     if (!stored || !same(stored,{...cell.expectedHead,resolution:{kind:'interrupted_by_service_closure',recovery:reference,
-      originalYieldsSha256:cell.originalYieldsSha256}})) throw new Error('stopped_recovery_interrupted_collection_receipt_changed')
+      originalYieldsSha256:cell.originalYieldsSha256,
+      ...(cell.interruptedMissingCell ? { interruptedMissingCell: true } : {})}})) throw new Error('stopped_recovery_interrupted_collection_receipt_changed')
   }
 }
 

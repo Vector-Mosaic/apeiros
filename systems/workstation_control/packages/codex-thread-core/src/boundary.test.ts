@@ -900,6 +900,7 @@ test('goalConfigArgs selects launch preferences and enforces process containment
   assert.doesNotMatch(joined, /features\.browser_use=/)
   assert.doesNotMatch(joined, /features\.browser_use_external=/)
   assert.match(joined, /features\.browser_use_full_cdp_access=false/)
+  assert.match(joined, /features\.code_mode_interrupt=false/)
   assert.doesNotMatch(joined, /features\.computer_use=/)
   assert.doesNotMatch(joined, /features\.enable_mcp_apps=/)
   assert.match(joined, /features\.in_app_browser=false/)
@@ -927,7 +928,7 @@ test('offline goalConfigArgs disables network and provider-hosted or ambient cap
   assert.match(joined, /orchestrator\.skills\.enabled=false/)
   assert.match(joined, /orchestrator\.mcp\.enabled=false/)
   for (const name of [
-    'apps', 'browser_use', 'browser_use_external', 'computer_use', 'enable_mcp_apps',
+    'apps', 'browser_use', 'browser_use_external', 'code_mode_interrupt', 'computer_use', 'enable_mcp_apps',
     'hooks', 'image_generation', 'memories', 'multi_agent', 'plugins', 'remote_plugin',
     'standalone_web_search',
   ]) {
@@ -963,7 +964,7 @@ test('offline Goal start and resume retain local tools and reject network readba
     assert.equal(config['features.shell_tool'], true)
     assert.equal(config['features.goals'], true)
     for (const name of [
-      'apps', 'browser_use', 'browser_use_external', 'computer_use', 'enable_mcp_apps',
+      'apps', 'browser_use', 'browser_use_external', 'code_mode_interrupt', 'computer_use', 'enable_mcp_apps',
       'hooks', 'image_generation', 'memories', 'multi_agent', 'plugins', 'remote_plugin',
       'standalone_web_search',
     ]) {
@@ -1484,6 +1485,7 @@ test('start launches one bounded Goal with pinned root policy and simple state',
   assert.equal(startConfig['features.browser_use'], false)
   assert.equal(startConfig['features.browser_use_external'], false)
   assert.equal(startConfig['features.browser_use_full_cdp_access'], false)
+  assert.equal(startConfig['features.code_mode_interrupt'], false)
   assert.equal(startConfig['features.computer_use'], false)
   assert.equal(startConfig['features.enable_mcp_apps'], false)
   assert.equal(startConfig['features.in_app_browser'], false)
@@ -1513,6 +1515,7 @@ test('start launches one bounded Goal with pinned root policy and simple state',
       'features.browser_use': false,
       'features.browser_use_external': false,
       'features.browser_use_full_cdp_access': false,
+      'features.code_mode_interrupt': false,
       'features.computer_use': false,
       'features.enable_mcp_apps': false,
       'features.in_app_browser': false,
@@ -1823,6 +1826,7 @@ test('deliberate optional families expose only exact roots, ids, and tools', asy
   assert.equal(config['features.browser_use'], true)
   assert.equal(config['features.browser_use_external'], true)
   assert.equal(config['features.browser_use_full_cdp_access'], false)
+  assert.equal(config['features.code_mode_interrupt'], false)
   assert.equal(config['features.computer_use'], true)
   assert.equal(config['features.enable_mcp_apps'], true)
   assert.equal(config['features.in_app_browser'], false)

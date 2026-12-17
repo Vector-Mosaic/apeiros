@@ -14,7 +14,7 @@ import type { ParticipantNativeExecution } from './participant-host.js'
 import { participantDigest } from './participant-communications.js'
 import { ParticipantNativeOutputCustody } from './participant-native-output.js'
 import { ParticipantOperationCustody, ParticipantResultCustody } from './participant-results.js'
-import { ParticipantStateStore, type ParticipantExecutionRecord, type ParticipantRecoveryReference } from './participant-state.js'
+import { ParticipantStateStore, type ParticipantCodeModeCollection, type ParticipantExecutionRecord, type ParticipantRecoveryReference } from './participant-state.js'
 
 const hash = (value: string): string => createHash('sha256').update(value).digest('hex')
 const binding: ParticipantBinding = { participantId: 'participant-one', executionId: 'execution-one', nativeThreadId: 'native-thread-one' }
@@ -793,4 +793,211 @@ test('terminateContinuing arriving during an in-flight non-terminating collect r
   assert.equal(first.status, 'pending')
   assert.equal(second.status, 'ready')
   assert.deepEqual(h.native.calls.map(call => call.action), ['poll', 'acknowledge', 'poll', 'acknowledge', 'terminate', 'acknowledge'])
+})
+
+test('readInterruptedYields and reconcileInterruptedCollection settle an ordinal-0 interruptedMissingCell poll and reject drift', async context => {
+  for (const [cellId, expectedBareId] of [['g2:10', '10'], ['5', '5']] as const) {
+    const h = await helperFixture(context), caller = { ...binding, nativeThreadId: h.threadId }
+    await h.state.reconcileNativeHelpers({
+      executionId: binding.executionId, rootNativeThreadId: binding.nativeThreadId,
+      rootCustodyId: custodyId, members: [{ threadId: h.threadId, parentThreadId: binding.nativeThreadId, custodyId: h.helperCustody }],
+    })
+    const missingCell = { turnId: 'interrupted-turn', callId: 'call-' + expectedBareId, cellId }
+    const key = hash(JSON.stringify([h.helperCustody, missingCell.turnId, missingCell.callId, missingCell.cellId]))
+    const op0 = hash(`${binding.executionId}\0host-code-mode:${key}:0`)
+    const makeRequest = (action: 'poll' | 'terminate' = 'poll') => ({
+      tool: 'host_code_mode_collection',
+      source: {
+        kind: 'host_native_execution_observation', execution_id: binding.executionId,
+        native_thread_id: h.threadId, custody_id: h.helperCustody,
+        root_native_thread_id: binding.nativeThreadId, parent_native_thread_id: binding.nativeThreadId,
+      },
+      operation: {
+        operationId: op0, action, custodyId: h.helperCustody,
+        turnId: missingCell.turnId, callId: missingCell.callId, cellId: missingCell.cellId,
+      },
+    })
+    const missingResponse = {
+      executionId: binding.executionId, custodyId: h.helperCustody, operationId: op0,
+      state: 'completed', reason: 'native_code_mode_cell_missing',
+      result: {
+        ...missingCell, source: 'missing', terminal: false, acknowledged: false,
+        runtimeResponse: { Result: { cell_id: cellId, error_text: `exec cell ${expectedBareId} not found`, content_items: [] } },
+      },
+    }
+    const pollReq = makeRequest('poll')
+    await h.operations.begin(op0, caller, pollReq)
+    await h.operations.complete(op0, caller, pollReq, missingResponse)
+    const expectedHead: ParticipantCodeModeCollection = {
+      ...missingCell, custodyId: h.helperCustody, ordinal: 0,
+      pendingOperationId: op0, lastRetainedOperationId: null, collected: false,
+    }
+    await h.state.update(state => {
+      state.executions[binding.executionId]!.nativeHelpers![h.threadId]!.nativeCodeModeCollections[key] = expectedHead
+    })
+    const exec = () => h.state.snapshot().executions[binding.executionId]!
+
+    // Normal readInterruptedYields still rejects ordinal-0 heads without interruptedMissingCell.
+    await assert.rejects(h.output.readInterruptedYields(exec(), h.threadId, key), /head_changed/)
+
+    const polls = await h.output.readInterruptedYields(exec(), h.threadId, key, { interruptedMissingCell: true })
+    const storedOp = await h.operations.read(op0, caller)
+    assert.deepEqual(polls, [{
+      ordinal: 0, id: op0, state: 'missing_cell',
+      request_digest: storedOp.requestDigest, response_digest: participantDigest(storedOp.response),
+    }])
+
+    // Negative head invariants fail closed.
+    const mutateHead = (changes: Partial<typeof expectedHead>) => ({
+      ...exec(),
+      nativeHelpers: {
+        ...exec().nativeHelpers,
+        [h.threadId]: {
+          ...exec().nativeHelpers![h.threadId]!,
+          nativeCodeModeCollections: { [key]: { ...expectedHead, ...changes } },
+        },
+      },
+    })
+    await assert.rejects(h.output.readInterruptedYields(mutateHead({ ordinal: 1 }), h.threadId, key, { interruptedMissingCell: true }), /head_changed/)
+    await assert.rejects(h.output.readInterruptedYields(mutateHead({ lastRetainedOperationId: op0 }), h.threadId, key, { interruptedMissingCell: true }), /head_changed/)
+    await assert.rejects(h.output.readInterruptedYields(mutateHead({ pendingAction: 'poll' }), h.threadId, key, { interruptedMissingCell: true }), /head_changed/)
+    await assert.rejects(h.output.readInterruptedYields(mutateHead({ pendingOperationId: null }), h.threadId, key, { interruptedMissingCell: true }), /poll_changed/)
+    await assert.rejects(h.output.readInterruptedYields(mutateHead({ pendingOperationId: hash('other') }), h.threadId, key, { interruptedMissingCell: true }), /poll_changed/)
+
+    const recovery = terminalRecovery()
+    const request = {
+      executionId: binding.executionId, nativeThreadId: h.threadId, collectionKey: key,
+      expectedHead, originalYieldsSha256: participantDigest(polls), recovery, interruptedMissingCell: true as const,
+    }
+    await assert.rejects(h.output.reconcileInterruptedCollection({ ...request, interruptedMissingCell: false as unknown as true }), /head_changed/)
+    await assert.rejects(h.output.reconcileInterruptedCollection({ ...request, originalYieldsSha256: '0'.repeat(64) }), /yields_changed/)
+
+    await h.output.reconcileInterruptedCollection(request)
+    await h.output.reconcileInterruptedCollection(request)
+    const settled = h.state.snapshot().executions[binding.executionId]!.nativeHelpers![h.threadId]!.nativeCodeModeCollections[key]!
+    assert.deepEqual(settled, {
+      ...expectedHead,
+      resolution: { kind: 'interrupted_by_service_closure', recovery, originalYieldsSha256: request.originalYieldsSha256, interruptedMissingCell: true },
+    })
+    assert.deepEqual(h.calls, [])
+  }
+})
+
+test('readInterruptedYields with interruptedMissingCell rejects non-missing poll outcomes and malformed runtimeResponse', async context => {
+  const cases: Array<{ name: string; cellId?: string; action?: 'poll' | 'terminate'; response: Record<string, unknown>; error: RegExp }> = [
+    {
+      name: 'live source instead of missing',
+      response: {
+        state: 'completed', reason: 'native_code_mode_cell_missing',
+        result: { source: 'live', terminal: false, acknowledged: false, runtimeResponse: { Result: { cell_id: 'g2:10', error_text: 'exec cell 10 not found', content_items: [] } } },
+      },
+      error: /original_not_missing/,
+    },
+    {
+      name: 'terminal true',
+      response: {
+        state: 'completed', reason: 'native_code_mode_cell_missing',
+        result: { source: 'missing', terminal: true, acknowledged: false, runtimeResponse: { Result: { cell_id: 'g2:10', error_text: 'exec cell 10 not found', content_items: [] } } },
+      },
+      error: /original_not_missing/,
+    },
+    {
+      name: 'acknowledged true',
+      response: {
+        state: 'completed', reason: 'native_code_mode_cell_missing',
+        result: { source: 'missing', terminal: false, acknowledged: true, runtimeResponse: { Result: { cell_id: 'g2:10', error_text: 'exec cell 10 not found', content_items: [] } } },
+      },
+      error: /original_not_missing/,
+    },
+    {
+      name: 'wrong reason',
+      response: {
+        state: 'completed', reason: null,
+        result: { source: 'missing', terminal: false, acknowledged: false, runtimeResponse: { Result: { cell_id: 'g2:10', error_text: 'exec cell 10 not found', content_items: [] } } },
+      },
+      error: /original_not_missing/,
+    },
+    {
+      name: 'wrong error_text keeping prefix',
+      response: {
+        state: 'completed', reason: 'native_code_mode_cell_missing',
+        result: { source: 'missing', terminal: false, acknowledged: false, runtimeResponse: { Result: { cell_id: 'g2:10', error_text: 'exec cell g2:10 not found', content_items: [] } } },
+      },
+      error: /original_not_missing/,
+    },
+    {
+      name: 'extra key in runtimeResponse',
+      response: {
+        state: 'completed', reason: 'native_code_mode_cell_missing',
+        result: { source: 'missing', terminal: false, acknowledged: false, runtimeResponse: { Result: { cell_id: 'g2:10', error_text: 'exec cell 10 not found', content_items: [] }, Extra: {} } },
+      },
+      error: /original_not_missing/,
+    },
+    {
+      name: 'Yielded instead of Result',
+      response: {
+        state: 'completed', reason: 'native_code_mode_cell_missing',
+        result: { source: 'missing', terminal: false, acknowledged: false, runtimeResponse: { Yielded: { cell_id: 'g2:10', error_text: 'exec cell 10 not found', content_items: [] } } },
+      },
+      error: /original_not_missing/,
+    },
+    {
+      name: 'terminate request action instead of poll',
+      action: 'terminate',
+      response: {
+        state: 'completed', reason: 'native_code_mode_cell_missing',
+        result: { source: 'missing', terminal: false, acknowledged: false, runtimeResponse: { Result: { cell_id: 'g2:10', error_text: 'exec cell 10 not found', content_items: [] } } },
+      },
+      error: /poll_changed/,
+    },
+    {
+      name: 'invalid cellId format',
+      cellId: 'not-a-cell',
+      response: {
+        state: 'completed', reason: 'native_code_mode_cell_missing',
+        result: { source: 'missing', terminal: false, acknowledged: false, runtimeResponse: { Result: { cell_id: 'not-a-cell', error_text: 'exec cell not-a-cell not found', content_items: [] } } },
+      },
+      error: /head_changed/,
+    },
+  ]
+  for (const c of cases) {
+    const h = await helperFixture(context), caller = { ...binding, nativeThreadId: h.threadId }
+    await h.state.reconcileNativeHelpers({
+      executionId: binding.executionId, rootNativeThreadId: binding.nativeThreadId,
+      rootCustodyId: custodyId, members: [{ threadId: h.threadId, parentThreadId: binding.nativeThreadId, custodyId: h.helperCustody }],
+    })
+    const cellId = c.cellId ?? 'g2:10'
+    const missingCell = { turnId: 'interrupted-turn', callId: 'call-10', cellId }
+    const key = hash(JSON.stringify([h.helperCustody, missingCell.turnId, missingCell.callId, missingCell.cellId]))
+    const op0 = hash(`${binding.executionId}\0host-code-mode:${key}:0`)
+    const req = {
+      tool: 'host_code_mode_collection',
+      source: {
+        kind: 'host_native_execution_observation', execution_id: binding.executionId,
+        native_thread_id: h.threadId, custody_id: h.helperCustody,
+        root_native_thread_id: binding.nativeThreadId, parent_native_thread_id: binding.nativeThreadId,
+      },
+      operation: {
+        operationId: op0, action: c.action ?? 'poll', custodyId: h.helperCustody,
+        turnId: missingCell.turnId, callId: missingCell.callId, cellId: missingCell.cellId,
+      },
+    }
+    const resp = {
+      executionId: binding.executionId, custodyId: h.helperCustody, operationId: op0,
+      ...c.response,
+      result: { ...missingCell, ...(c.response.result as Record<string, unknown>) },
+    }
+    await h.operations.begin(op0, caller, req)
+    await h.operations.complete(op0, caller, req, resp)
+    await h.state.update(state => {
+      state.executions[binding.executionId]!.nativeHelpers![h.threadId]!.nativeCodeModeCollections[key] = {
+        ...missingCell, custodyId: h.helperCustody, ordinal: 0,
+        pendingOperationId: op0, lastRetainedOperationId: null, collected: false,
+      }
+    })
+    await assert.rejects(
+      h.output.readInterruptedYields(h.state.snapshot().executions[binding.executionId]!, h.threadId, key, { interruptedMissingCell: true }),
+      c.error, c.name,
+    )
+  }
 })

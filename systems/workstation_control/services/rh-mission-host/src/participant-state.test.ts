@@ -918,6 +918,72 @@ test('stopped collection recovery rejects changed originals and cannot rewrite p
   assert.equal(await fs.promises.readFile(filename, 'utf8'), published)
 })
 
+test('interruptedMissingCell resolution requires exact ordinal-0 missing-cell head and rejects drift', async context => {
+  const { filename, store } = await fixture(context)
+  const helperThread = 'helper-thread', helperCustody = 'helper-custody'
+  const head: ParticipantCodeModeCollection = {
+    custodyId: helperCustody, turnId: 'interrupted-turn', callId: 'call-10',
+    cellId: 'g2:10', ordinal: 0, pendingOperationId: hash('one\0host-code-mode:k:0'),
+    lastRetainedOperationId: null, collected: false,
+  }
+  const key = hash(JSON.stringify([head.custodyId, head.turnId, head.callId, head.cellId]))
+  const resolution: ParticipantCodeModeResolution = {
+    kind: 'interrupted_by_service_closure',
+    recovery: stoppedRecoveryReference(),
+    originalYieldsSha256: hash('missing-cell-poll-0'),
+    interruptedMissingCell: true,
+  }
+  await store.update(state => {
+    state.executions.one = {
+      ...execution('one'), nativeThreadId: 'root-thread', nativeCustodyId: 'root-custody', phase: 'suspending',
+      nativeHelpers: {
+        [helperThread]: {
+          nativeThreadId: helperThread, parentThreadId: 'root-thread', nativeCustodyId: helperCustody,
+          nativeCodeModeCollections: { [key]: head }, closedNativeCustodies: {},
+        },
+      },
+    }
+  })
+  const exact = { executionId: 'one', nativeThreadId: helperThread, collectionKey: key, expectedHead: head, resolution }
+  const before = await fs.promises.readFile(filename, 'utf8')
+  for (const invalid of [
+    { ...exact, resolution: { kind: 'interrupted_by_service_closure' as const, recovery: resolution.recovery, originalYieldsSha256: resolution.originalYieldsSha256 } },
+    { ...exact, resolution: { ...resolution, interruptedMissingCell: false as unknown as true } },
+    { ...exact, resolution: { ...resolution, interruptedMissingCell: undefined } },
+    { ...exact, resolution: { ...resolution, extra: true } as unknown as ParticipantCodeModeResolution },
+    { ...exact, resolution: { ...resolution, originalYieldsSha256: 'not-a-digest' } },
+    { ...exact, expectedHead: { ...head, ordinal: 1 } },
+    { ...exact, expectedHead: { ...head, lastRetainedOperationId: 'poll-0' } },
+    { ...exact, expectedHead: { ...head, pendingOperationId: null } },
+    { ...exact, expectedHead: { ...head, pendingAction: 'poll' as const } },
+    { ...exact, expectedHead: { ...head, pendingAction: 'terminate' as const } },
+    { ...exact, expectedHead: { ...head, collected: true } },
+    { ...exact, expectedHead: { ...head, cellId: null } },
+  ]) {
+    await assert.rejects(store.reconcileStoppedCollection(invalid))
+    assert.equal(await fs.promises.readFile(filename, 'utf8'), before)
+  }
+  assert.throws(() => isCollectionSettled({ ...head, resolution: { ...resolution, interruptedMissingCell: false as unknown as true } }))
+  await store.reconcileStoppedCollection(exact)
+  const published = await fs.promises.readFile(filename, 'utf8')
+  const restarted = new ParticipantStateStore(filename, 'mission-rh')
+  await restarted.load()
+  await restarted.reconcileStoppedCollection(exact)
+  assert.equal(await fs.promises.readFile(filename, 'utf8'), published)
+  const settled = restarted.snapshot().executions.one!.nativeHelpers![helperThread]!.nativeCodeModeCollections[key]!
+  assert.deepEqual(settled, { ...head, resolution })
+  assert.equal(isCollectionSettled(settled), true)
+  assert.equal((await restarted.readStoppedRecoverySnapshot()).executions[0]!.nativeHelpers[0]!.pendingNativeOutputCollections, 0)
+  await assert.rejects(restarted.update(state => {
+    delete state.executions.one!.nativeHelpers![helperThread]!.nativeCodeModeCollections[key]!.resolution
+  }), /helper terminal preservation originals/)
+  await assert.rejects(restarted.update(state => {
+    const res = state.executions.one!.nativeHelpers![helperThread]!.nativeCodeModeCollections[key]!.resolution
+    if (res && res.kind === 'interrupted_by_service_closure') delete res.interruptedMissingCell
+  }), /Invalid interrupted native collection|helper terminal preservation originals/)
+  assert.equal(await fs.promises.readFile(filename, 'utf8'), published)
+})
+
 test('external custody closure preserves command originals with separate immutable recovery provenance', async context => {
   const { filename, store } = await fixture(context)
   const closed: ParticipantClosedNativeCustody = { custodyId: 'stopped-custody', executionId: 'one', nativeThreadId: 'original-thread',

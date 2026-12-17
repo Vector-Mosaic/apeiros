@@ -982,3 +982,124 @@ test('inspectMaintenanceFamily and stoppedPendingOutputFamily accept parked fail
   persistedReport.state = 'continuing'
   assert.throws(() => stoppedPendingOutputFamily(f.execution, f.row, f.before, f.after, 'pause', receipt, 'pause', [], []), /original_calculation_obligation_changed/)
 })
+
+test('stoppedPendingOutputFamily and inspectMaintenanceFamily accept interruptedMissingCell on an idle interrupted helper and reject mismatched states', async t => {
+  const f = await fixture(t, true)
+  const child = f.native.internalHelpers[0]!
+  const cell = { turnId: 'helper-int-turn', callId: 'call-g2-10', cellId: 'g2:10', interruptedMissingCell: true as const }
+  const helperOutput = { nativeThreadId: 'helper', custodyId: 'helper-session', cells: [cell] }
+  f.execution.phase = f.row.phase = 'suspending'
+  f.execution.nativeHelpers!.helper!.nativeCodeModeCollections['col-missing'] = {
+    custodyId: 'helper-session', turnId: cell.turnId, callId: cell.callId, cellId: cell.cellId,
+    ordinal: 0, pendingOperationId: 'poll-missing-0', lastRetainedOperationId: null, collected: false,
+  }
+  Object.assign(f.native, { lifecycle: 'parking', goalStatus: 'paused' })
+  Object.assign(child, {
+    lifecycle: 'parking', activeTurnId: null,
+    threadStatus: { type: 'idle' }, latestTurn: { id: cell.turnId, status: 'interrupted' },
+  })
+  Object.assign(child.control, {
+    unresolvedCodeModeExecutions: [{ turnId: cell.turnId, callId: cell.callId, cellId: cell.cellId }],
+    waitingInference: 0, blockedTools: 0,
+  })
+  const pending = [{ collection_key: 'col-missing', operation_id: 'poll-missing-0', native_thread_id: 'helper', reason: 'native_collection_not_resolved' }]
+  const last = f.execution.lastNativeState as JsonObject
+  Object.assign(last, {
+    state: 'retained_execution',
+    nativeOutputs: { execution_id: 'execution', status: 'pending', receipts: [], pending },
+  })
+  Object.assign(last.calculations as JsonObject, { command_coverage: f.native.commandCoverage })
+  f.row.native_helpers = [{ nativeThreadId: 'helper', nativeCustodyId: 'helper-session', pending_native_output_collections: ['col-missing'] }]
+  const receipt = { basis: 'verified_service_cgroup_closure', observed_at: stoppedAt, evidence_sha256: '7'.repeat(64) }
+
+  const preflight = inspectMaintenanceFamily(f.execution, f.row, f.before, 'pause', 'pause', [], [], undefined, observedAt, undefined, false, [helperOutput])
+  assert.deepEqual(preflight.proof.pending_output_members, [helperOutput])
+  const closed = stoppedPendingOutputFamily(f.execution, f.row, f.before, f.after, 'pause', receipt, 'pause', [helperOutput])
+  assert.equal(closed.proof.basis, 'held_member_outputs_at_service_closure')
+  assert.deepEqual(closed.proof.pending_output_members, [helperOutput])
+
+  // Non-zero blockedTools is allowed under quotaOutput (natural(control.blockedTools)).
+  child.control.blockedTools = 2
+  assert.equal(stoppedPendingOutputFamily(f.execution, f.row, f.before, f.after, 'pause', receipt, 'pause', [helperOutput]).proof.basis,
+    'held_member_outputs_at_service_closure')
+  child.control.blockedTools = 0
+
+  // Negative: wrong pending reason fails closed.
+  pending[0]!.reason = 'native_cell_continues_after_retained_output'
+  assert.throws(() => stoppedPendingOutputFamily(f.execution, f.row, f.before, f.after, 'pause', receipt, 'pause', [helperOutput]), /output_park_obligation_changed/)
+  pending[0]!.reason = 'native_collection_not_resolved'
+
+  // Negative: normal cell (without interruptedMissingCell) rejects native_collection_not_resolved.
+  const normalCell = { turnId: cell.turnId, callId: cell.callId, cellId: cell.cellId }
+  assert.throws(() => stoppedPendingOutputFamily(f.execution, f.row, f.before, f.after, 'pause', receipt, 'pause',
+    [{ ...helperOutput, cells: [normalCell] }]), /output_park_obligation_changed/)
+
+  // Negative: wrong helper turn status or threadStatus fails closed.
+  child.latestTurn = { id: cell.turnId, status: 'failed' }
+  assert.throws(() => stoppedPendingOutputFamily(f.execution, f.row, f.before, f.after, 'pause', receipt, 'pause', [helperOutput]), /output_helper_not_held/)
+  child.latestTurn = { id: cell.turnId, status: 'interrupted' }
+  child.threadStatus = { type: 'systemError' }
+  assert.throws(() => stoppedPendingOutputFamily(f.execution, f.row, f.before, f.after, 'pause', receipt, 'pause', [helperOutput]), /output_helper_not_held/)
+  child.threadStatus = { type: 'idle' }
+  child.latestTurn = { id: 'other-turn', status: 'interrupted' }
+  assert.throws(() => stoppedPendingOutputFamily(f.execution, f.row, f.before, f.after, 'pause', receipt, 'pause', [helperOutput]), /output_helper_not_held/)
+  child.latestTurn = { id: cell.turnId, status: 'interrupted' }
+
+  // Negative: interruptedMissingCell: false fails closed.
+  assert.throws(() => stoppedPendingOutputFamily(f.execution, f.row, f.before, f.after, 'pause', receipt, 'pause',
+    [{ ...helperOutput, cells: [{ ...normalCell, interruptedMissingCell: false as unknown as true }] }]), /output_target_invalid/)
+
+  // Negative: interruptedMissingCell is NOT allowed on the legacy stoppedOutputFamily path.
+  const secondCell = { turnId: cell.turnId, callId: 'call-g2-11', cellId: 'g2:11', interruptedMissingCell: true as const }
+  f.execution.nativeHelpers!.helper!.nativeCodeModeCollections['col-missing-2'] = {
+    custodyId: 'helper-session', turnId: secondCell.turnId, callId: secondCell.callId, cellId: secondCell.cellId,
+    ordinal: 0, pendingOperationId: 'poll-missing-1', lastRetainedOperationId: null, collected: false,
+  }
+  Object.assign(child.control, {
+    unresolvedCodeModeExecutions: [
+      { turnId: cell.turnId, callId: cell.callId, cellId: cell.cellId },
+      { turnId: secondCell.turnId, callId: secondCell.callId, cellId: secondCell.cellId },
+    ],
+  })
+  pending.push({ collection_key: 'col-missing-2', operation_id: 'poll-missing-1', native_thread_id: 'helper', reason: 'native_collection_not_resolved' })
+  f.row.native_helpers = [{ nativeThreadId: 'helper', nativeCustodyId: 'helper-session', pending_native_output_collections: ['col-missing', 'col-missing-2'] }]
+  assert.throws(() => stoppedOutputFamily(f.execution, f.row, f.before, f.after, 'pause', receipt,
+    { nativeThreadId: 'helper', custodyId: 'helper-session', cells: [cell, secondCell] }), /output_helper_not_held/)
+
+  // Negative: mixed missing + normal cells on the same helper fail closed even on systemError/failed.
+  pending[1]!.reason = 'native_cell_continues_after_retained_output'
+  child.threadStatus = { type: 'systemError' }
+  Object.assign(child.latestTurn, { id: cell.turnId, status: 'failed', quotaFailure: true })
+  assert.throws(() => stoppedPendingOutputFamily(f.execution, f.row, f.before, f.after, 'pause', receipt, 'pause',
+    [{ nativeThreadId: 'helper', custodyId: 'helper-session', cells: [cell, { turnId: secondCell.turnId, callId: secondCell.callId, cellId: secondCell.cellId }] }]), /output_helper_not_held/)
+
+  // Negative: interruptedMissingCell on root fails closed even if root has systemError/failed/quotaFailure.
+  const rf = await fixture(t, true)
+  const rootCell = { turnId: 'root-turn', callId: 'call-root', cellId: 'g2:1', interruptedMissingCell: true as const }
+  rf.execution.phase = rf.row.phase = 'suspending'
+  rf.execution.nativeCodeModeCollections['col-root'] = {
+    custodyId: 'root-session', turnId: rootCell.turnId, callId: rootCell.callId, cellId: rootCell.cellId,
+    ordinal: 0, pendingOperationId: 'poll-root-0', lastRetainedOperationId: null, collected: false,
+  }
+  Object.assign(rf.native, {
+    lifecycle: 'parking', goalStatus: 'usageLimited', activeTurnId: null,
+    threadStatus: { type: 'systemError' }, latestTurn: { id: rootCell.turnId, status: 'failed', quotaFailure: true },
+  })
+  Object.assign(rf.native.control, {
+    unresolvedCodeModeExecutions: [{ turnId: rootCell.turnId, callId: rootCell.callId, cellId: rootCell.cellId }],
+    waitingInference: 0, blockedTools: 0,
+  })
+  const rLast = rf.execution.lastNativeState as JsonObject
+  Object.assign(rLast, {
+    state: 'retained_execution',
+    nativeOutputs: {
+      execution_id: 'execution', status: 'pending', receipts: [],
+      pending: [{ collection_key: 'col-root', operation_id: 'poll-root-0', reason: 'native_collection_not_resolved' }],
+    },
+  })
+  Object.assign(rLast.calculations as JsonObject, { command_coverage: rf.native.commandCoverage })
+  rf.row.pending_native_output_collections = ['col-root']
+  rf.row.native_helpers = [{ nativeThreadId: 'helper', nativeCustodyId: 'helper-session', pending_native_output_collections: [] }]
+  assert.throws(() => stoppedPendingOutputFamily(rf.execution, rf.row, rf.before, rf.after, 'pause', receipt, 'pause',
+    [{ nativeThreadId: 'root', custodyId: 'root-session', cells: [rootCell] }]), /output_root_not_held/)
+})
