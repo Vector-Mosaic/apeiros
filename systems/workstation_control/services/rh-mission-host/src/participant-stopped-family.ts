@@ -9,6 +9,7 @@ import { managedInitialTurnDigest, isNativeArgumentListStartupRefusal, isQualifi
 import type { JsonObject } from './mission-bridge.js'
 import { isCollectionSettled, participantRequestBindingMetadata, type ParticipantClosedNativeCustody,
   type ParticipantExecutionRecord } from './participant-state.js'
+import { isStoppedAuxiliaryReaderRow } from './participant-stopped-readers.js'
 
 function requireFact(value: unknown, cause: string): asserts value {
   if (!value) throw new Error('stopped_recovery_peer_' + cause)
@@ -65,7 +66,7 @@ function failedCommandSource(target: CommandTarget, execution: ParticipantExecut
     && source.path.endsWith('-' + target.native_thread_id + '.jsonl') && natural(source.start_byte)
     && natural(source.end_byte) && source.end_byte > source.start_byte
     && source.end_byte - source.start_byte <= 32 * 1024 * 1024 && /^[0-9a-f]{64}$/.test(source.sha256), 'failed_command_range_invalid')
-  const owners = rows(before.processes).filter(p => p.workspace_root === execution.workspaceRoot)
+  const owners = rows(before.processes).filter(p => p.workspace_root === execution.workspaceRoot && !isStoppedAuxiliaryReaderRow(p))
   requireFact(owners.length === 1, 'failed_command_process_ambiguous')
   const owner = owners[0]!, files = rows(owner.canonical_fds).filter(f => f.path === source.path)
   requireFact(files.length === 1 && natural(files[0]!.bytes) && source.end_byte <= files[0]!.bytes, 'failed_command_original_unbound')
@@ -651,7 +652,7 @@ function inspectFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
       || helper.closedNativeCustodies[helper.nativeCustodyId] !== undefined), 'historical_helper_custody_unresolved')
     retainedIds.add(id)
   }
-  const processes = rows(before.processes), owners = processes.filter(p => p.workspace_root === execution.workspaceRoot)
+  const processes = rows(before.processes), owners = processes.filter(p => p.workspace_root === execution.workspaceRoot && !isStoppedAuxiliaryReaderRow(p))
   requireFact(owners.length === 1, 'process_owner_ambiguous')
   const owner = owners[0]!, files = rows(owner.canonical_fds), mainPid = Number(object(before.unit).MainPID)
   requireFact(natural(owner.pid) && owner.pid > 1 && natural(owner.start_ticks) && owner.start_ticks > 0 && owner.ppid === mainPid

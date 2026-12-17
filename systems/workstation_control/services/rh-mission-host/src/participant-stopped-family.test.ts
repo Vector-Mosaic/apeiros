@@ -1103,3 +1103,32 @@ test('stoppedPendingOutputFamily and inspectMaintenanceFamily accept interrupted
   assert.throws(() => stoppedPendingOutputFamily(rf.execution, rf.row, rf.before, rf.after, 'pause', receipt, 'pause',
     [{ nativeThreadId: 'root', custodyId: 'root-session', cells: [rootCell] }]), /output_root_not_held/)
 })
+
+test('inspectMaintenanceFamily and stoppedPendingOutputFamily skip co-located auxiliary readers while rejecting duplicate scientific processes', async t => {
+  const f = await fixture(t, true)
+  f.row.native_helpers = [{ nativeThreadId: 'helper', nativeCustodyId: 'helper-session', pending_native_output_collections: [] }]
+  Object.assign(f.execution.lastNativeState!.calculations as JsonObject, { command_coverage: f.native.commandCoverage })
+  const readerRow: JsonObject = {
+    pid: 299, ppid: 17, start_ticks: 9999, workspace_root: f.execution.workspaceRoot,
+    canonical_fds: [] as JsonObject[],
+    native_control_stdio: [0, 1, 2].map(fd => ({ fd, inode: 800 + fd, host_fd: 30 + fd, host_inode: 900 + fd, host_pid: 17 })),
+  }
+  const procs = f.before.processes as JsonObject[]
+  procs.push(readerRow)
+  const receipt = { basis: 'verified_service_cgroup_closure', observed_at: stoppedAt, evidence_sha256: '8'.repeat(64) }
+
+  const preflight = inspectMaintenanceFamily(f.execution, f.row, f.before, 'pause', 'pause', [], [], undefined, observedAt)
+  assert.deepEqual(preflight.proof.open_native_threads, ['helper', 'root'])
+  const closed = stoppedPendingOutputFamily(f.execution, f.row, f.before, f.after, 'pause', receipt, 'pause', [])
+  assert.equal(closed.proof.process_id, 19)
+
+  // Negative: an auxiliary reader carrying an open rollout FD is NOT excluded and fails closed.
+  readerRow.canonical_fds = [f.files[0]!]
+  assert.throws(() => stoppedPendingOutputFamily(f.execution, f.row, f.before, f.after, 'pause', receipt, 'pause', []), /process_owner_ambiguous/)
+  readerRow.canonical_fds = []
+
+  // Negative: two scientific processes in the same workspace (without native_control_stdio) still fail closed.
+  procs.pop()
+  procs.push({ pid: 300, ppid: 17, start_ticks: 10000, workspace_root: f.execution.workspaceRoot, canonical_fds: [] })
+  assert.throws(() => stoppedPendingOutputFamily(f.execution, f.row, f.before, f.after, 'pause', receipt, 'pause', []), /process_owner_ambiguous/)
+})

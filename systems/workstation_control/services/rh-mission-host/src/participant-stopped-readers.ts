@@ -24,6 +24,13 @@ function rows(value: unknown): JsonObject[] {
 }
 const positive = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value)>0
 
+/** Read-only auxiliary App Servers carry native stdio socketpairs and zero open rollout FDs.
+ * Callers that skip these rows when locating a family's scientific process still rely on
+ * identifyStoppedAuxiliaryReaders in the scope verifier to authenticate every stdio process. */
+export function isStoppedAuxiliaryReaderRow(proc: JsonObject): boolean {
+  return Object.hasOwn(proc, 'native_control_stdio') && Array.isArray(proc.canonical_fds) && proc.canonical_fds.length === 0
+}
+
 /** Socket peers are captured from both the native process and the original Host. */
 export function verifyStoppedNativeStdio(proc: JsonObject, mainPid: number, endpoints: Set<number>, hostFds: Set<number>) {
   const transport = rows(proc.native_control_stdio), fds = new Set<number>()
@@ -41,6 +48,15 @@ export function verifyStoppedNativeStdio(proc: JsonObject, mainPid: number, endp
 function historyOwner(owner: string, executions: ReadonlyMap<string, ParticipantExecutionRecord>): ParticipantExecutionRecord {
   const [prefix, id, sourceThread, ...extra] = owner.split(':')
   const execution = executions.get(id ?? '')
+  if (prefix === 'a1-history') {
+    // Private A1 history readers can inspect an active, suspended, completed, or retired
+    // actor execution while its own scientific App Server remains open in the same workspace.
+    requireReader(id && sourceThread && !extra.length && execution && !execution.pendingStoppedRecovery
+      && execution.nativeThreadId, 'history_owner_unestablished')
+    const members = [execution, ...Object.values(execution.nativeHelpers ?? {})]
+    requireReader(members.some(member => member.nativeThreadId === sourceThread), 'history_custody_unestablished')
+    return execution
+  }
   requireReader(prefix === 'history' && id && !extra.length && execution && !execution.pendingStoppedRecovery
     && (execution.phase === 'completed' || execution.phase === 'retired') && execution.nativeThreadId,
   'history_owner_unestablished')

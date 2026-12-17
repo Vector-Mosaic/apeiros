@@ -62,6 +62,27 @@ test('preserves exact lower-layer failure, original yield and outstanding wait u
   await fs.appendFile(file,'{}\n')
   await assert.rejects(readPendingOutputTail(cell,execution,before),/inode_or_eof_changed/)
   assert.deepEqual(verifyPendingOutputTail(cell,execution,before,bytes),proof)
+
+  // Co-located auxiliary reader (native_control_stdio + empty canonical_fds) is ignored when locating the scientific process.
+  const withReader = {
+    processes: [
+      ...before.processes,
+      { workspace_root: dir, canonical_fds: [], native_control_stdio: [{ fd: 0 }, { fd: 1 }, { fd: 2 }] },
+    ],
+  }
+  assert.deepEqual(verifyPendingOutputTail(cell, execution, withReader, bytes), proof)
+  // Two scientific processes (or an auxiliary reader holding a rollout FD) still fail closed.
+  const duplicateScientific = {
+    processes: [...before.processes, { workspace_root: dir, canonical_fds: [] }],
+  }
+  assert.throws(() => verifyPendingOutputTail(cell, execution, duplicateScientific, bytes), /owner_changed/)
+  const readerWithFd = {
+    processes: [
+      ...before.processes,
+      { workspace_root: dir, canonical_fds: before.processes[0]!.canonical_fds, native_control_stdio: [{ fd: 0 }, { fd: 1 }, { fd: 2 }] },
+    ],
+  }
+  assert.throws(() => verifyPendingOutputTail(cell, execution, readerWithFd, bytes), /owner_changed/)
 })
 
 test('rejects a native terminal, incomplete original, conflicting reader or unowned file',async t=>{

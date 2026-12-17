@@ -2,6 +2,7 @@ import { isDeepStrictEqual as same } from 'node:util'
 import type { JsonObject } from './mission-bridge.js'
 import type { ParticipantExecutionRecord } from './participant-state.js'
 import { verifyOriginalCommandScope } from './participant-stopped-physical-closure.js'
+import { isStoppedAuxiliaryReaderRow } from './participant-stopped-readers.js'
 
 type Ref = {path:string;sha256:string}
 type Binding = {mission_id:string;release_sha:string;workspace_root:string;runtime_dir:string;original_pause:{operation_id:string}}
@@ -14,7 +15,7 @@ function continuing(row:JsonObject) {
   return row.disposition==='continue' && !!row.nativeThreadId && !['retiring','execution_custody','retired','completed','failed'].includes(String(row.phase))
 }
 function familyProcess(before:JsonObject,workspace:unknown) {
-  const matches=rows(before.processes).filter(p=>p.workspace_root===workspace)
+  const matches=rows(before.processes).filter(p=>p.workspace_root===workspace && !isStoppedAuxiliaryReaderRow(p))
   need(matches.length===1,'native_owner_changed')
   const p=matches[0]!
   return {pid:p.pid,start_ticks:p.start_ticks,ppid:p.ppid,exe:p.exe,workspace_root:p.workspace_root,

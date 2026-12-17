@@ -196,3 +196,41 @@ test('previouslyClosed accepts dormant suspended workers with disposition=suspen
     /stopped_recovery_terminal_original_not_closed/,
   )
 })
+
+test('verifyHeldBeforeScope and verifyHeldRestartScope accept a co-located a1-history reader alongside the live scientific process and fail closed on drift', () => {
+  const f = fixture()
+  const a1Reader = {
+    uid: 999, start_ticks: 2100, ppid: 101, pid: 105,
+    exe: f.participant.exe, cwd: f.binding.runtime_dir,
+    workspace_root: f.execution.workspaceRoot,
+    permission_profile_id: f.participant.permission_profile_id,
+    canonical_fds: [] as JsonObject[],
+    native_control_stdio: [0, 1, 2].map(fd => ({ fd, inode: 500 + fd, host_fd: 22 + fd, host_inode: 600 + fd, host_pid: 101 })),
+  }
+  ;(f.before.processes as JsonObject[]).push(a1Reader)
+  f.after.original_identities_checked = f.before.processes.length
+  const node = f.scope.before.hierarchy.nodes[0]!
+  node.pids.push(a1Reader.pid)
+  node.members.push({
+    pid: a1Reader.pid, start_ticks: a1Reader.start_ticks, cgroup: f.before.unit.ControlGroup,
+    uid: [999, 999, 999, 999], effective_caps: '0'.repeat(16), permitted_caps: '0'.repeat(16), ambient_caps: '0'.repeat(16),
+  })
+  f.host.retained_readers.push({ owner: 'a1-history:one:thread-104', failure: null })
+
+  const beforeProof = verifyHeldBeforeScope(f.before, f.scope.before, f.host, [f.execution], f.families, f.binding)
+  assert.deepEqual(beforeProof.participant_files, [{ execution_id: 'one', pid: 104, start_ticks: 2000, files: [f.file] }])
+  const restartProof = f.run(true)
+  assert.equal(restartProof.basis, 'verified_service_cgroup_closure')
+  assert.deepEqual(restartProof.participant_files, [{ execution_id: 'one', pid: 104, start_ticks: 2000, files: [f.file] }])
+
+  // Negative: removing the retained_readers entry fails closed.
+  f.host.retained_readers.pop()
+  assert.throws(() => verifyHeldBeforeScope(f.before, f.scope.before, f.host, [f.execution], f.families, f.binding), /unbound_native_process/)
+  assert.throws(() => f.run(true), /unbound_native_process/)
+  f.host.retained_readers.push({ owner: 'a1-history:one:thread-104', failure: null })
+
+  // Negative: open rollout FD on the a1-history reader fails closed.
+  a1Reader.canonical_fds = [f.file]
+  assert.throws(() => verifyHeldBeforeScope(f.before, f.scope.before, f.host, [f.execution], f.families, f.binding), /unbound_native_process/)
+  assert.throws(() => f.run(true), /unbound_native_process/)
+})

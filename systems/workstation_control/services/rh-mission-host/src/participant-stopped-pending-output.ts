@@ -6,6 +6,7 @@ import { gunzipSync, gzipSync } from 'node:zlib'
 
 import type { JsonObject } from './mission-bridge.js'
 import type { ParticipantExecutionRecord } from './participant-state.js'
+import { isStoppedAuxiliaryReaderRow } from './participant-stopped-readers.js'
 
 type Range = {path:string; start_byte:number; end_byte:number; sha256:string}
 export type PendingOutputCell = {execution_id:string; native_thread_id:string; custody_id:string; turn_id:string; call_id:string;
@@ -67,7 +68,7 @@ export function parsePendingOutputCells(input: unknown, anchor: string, anchored
 
 function originalOwner(cell: PendingOutputCell, execution: ParticipantExecutionRecord, before: JsonObject) {
   const member = cell.native_thread_id === execution.nativeThreadId ? execution : execution.nativeHelpers?.[cell.native_thread_id]
-  const holders = rows(before.processes).filter(proc=>proc.workspace_root === execution.workspaceRoot)
+  const holders = rows(before.processes).filter(proc=>proc.workspace_root === execution.workspaceRoot && !isStoppedAuxiliaryReaderRow(proc))
   requireFact(cell.execution_id === execution.executionId && member && member.nativeCustodyId === cell.custody_id
     && member.nativeThreadId === cell.native_thread_id && holders.length === 1, 'owner_changed')
   const files = rows(holders[0]!.canonical_fds).filter(fd=>fd.path === cell.canonical_tail.path)
