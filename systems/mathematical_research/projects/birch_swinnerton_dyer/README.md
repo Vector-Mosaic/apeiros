@@ -1,5 +1,7 @@
 # Birch and Swinnerton-Dyer research project
 
+[Private operational or separate-project material omitted.]
+
 Role1 and researchers can use the [participant opening](AGENTS.md) to choose a
 first question, apply the project's
 [arithmetic and analytic discipline](AGENTS.md#arithmetic-and-analytic-discipline),
