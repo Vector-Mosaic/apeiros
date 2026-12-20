@@ -1,0 +1,35 @@
+# Operator and compiler products
+/.apeiros-build/
+/native/
+/.vector-mosaic-*.json
+**/node_modules/
+**/dist/
+**/dist-artifacts/
+**/win-unpacked/
+**/*.tsbuildinfo
+**/target/
+**/.lake/
+/systems/workstation_control/services/rh-mission-host/runtime/
+/systems/workstation_control/services/rh-mission-host/assets/
+
+# Local analysis and test environments
+__pycache__/
+*.py[cod]
+*.so
+*.o
+.venv*/
+.pytest_cache/
+.mypy_cache/
+.coverage
+*.profraw
+.DS_Store
+*.log
+*.sqlite*
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+.codex/
+auth.json
+models_cache.json

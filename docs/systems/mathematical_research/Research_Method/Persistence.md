@@ -2,7 +2,7 @@
 
 This chapter develops the persistence requirement of the [research
 method](../Research_Method.md) under the system's
-[Architecture](../Architecture.md). The Mission must be capable of sustained
+[Architecture](../../../architecture.md). The Mission must be capable of sustained
 engagement with difficult mathematics, including work whose significance is
 delayed and whose route is not known in advance. It must also remain responsive
 to what the work actually reveals about its grounds, possibilities and

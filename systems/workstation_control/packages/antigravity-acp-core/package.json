@@ -12,14 +12,13 @@
     }
   },
   "scripts": {
-    "build": "tsc -b --force ../codex-remote-core/tsconfig.json ../codex-thread-core/tsconfig.json tsconfig.json",
-    "test": "pnpm run build && node ../../ops/run_node_tests.mjs run dist"
+    "build": "tsc -b --force"
   },
   "dependencies": {
     "@workstation-control/codex-thread-core": "workspace:*"
   },
   "devDependencies": {
-    "@types/node": "^24.3.0",
-    "typescript": "~5.8.3"
+    "@types/node": "24.12.0",
+    "typescript": "5.8.3"
   }
 }

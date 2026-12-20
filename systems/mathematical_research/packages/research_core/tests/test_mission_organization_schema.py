@@ -173,7 +173,7 @@ class MissionOrganizationSchemaTests(unittest.TestCase):
             connection_profile=schema.ConnectionProfile(True, "wal", 2, 0, schema.ACTIVE_BUSY_RETRY_POLICY, False))
         original_scientific = schema.registered_schema_contract(12)
         original_native = profile.declared_physical_contract(12)
-        witness = {"source_project_commit": 100, "source_schema_contract": original_scientific,
+        witness = {"contract_version": 1, "source_project_commit": 100, "source_schema_contract": original_scientific,
                    "target_schema_contract": original_native}
         transition = {"source_project_commit": 300, "source_schema_contract": original_native,
                       "target_schema_contract": profile.contract_value(physical)}
@@ -193,13 +193,13 @@ class MissionOrganizationSchemaTests(unittest.TestCase):
                       "target_schema_contract": profile.contract_value(physical)}
         with patch.object(profile, "_schema13_transition", return_value=transition):
             profile._verify_introduction_schema_lineage(None,
-                {"source_project_commit": 100, "target_schema_contract": original}, physical)
+                {"contract_version": 1, "source_project_commit": 100, "target_schema_contract": original}, physical)
             with self.assertRaises(store.WorkspaceIntegrityError):
                 profile._verify_introduction_schema_lineage(None,
-                    {"source_project_commit": 100, "target_schema_contract": profile.contract_value(physical)}, physical)
+                    {"contract_version": 1, "source_project_commit": 100, "target_schema_contract": profile.contract_value(physical)}, physical)
             with self.assertRaises(store.WorkspaceIntegrityError):
                 profile._verify_introduction_schema_lineage(None,
-                    {"source_project_commit": 300, "target_schema_contract": original}, physical)
+                    {"contract_version": 1, "source_project_commit": 300, "target_schema_contract": original}, physical)
 
     def test_schema_transition_proof_is_reused_only_in_the_owning_read_snapshot(self):
         physical = schema.SchemaContractVerification(

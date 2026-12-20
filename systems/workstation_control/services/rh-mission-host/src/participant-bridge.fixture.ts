@@ -10,7 +10,7 @@ export const shellQuote = (text: string): string => `'${text.replaceAll("'", "'\
 
 export function resolvePythonExecutable(ownerRoot: string): string {
   const completed = spawnSync(
-    process.platform === 'linux' ? '/usr/bin/python3' : 'python',
+    process.env.RH_MISSION_HOST_PYTHON_PATH ?? 'python3',
     ['-c', 'import sys; print(sys.executable)'],
     { cwd: ownerRoot, encoding: 'utf8', windowsHide: true },
   )
@@ -21,11 +21,11 @@ export function resolvePythonExecutable(ownerRoot: string): string {
 }
 
 export function initializeParticipantWorkspace(python: string, workspace: string, projectId: string, missionId: string, releaseSha: string, projectionPath: string,
-  nativeRecovery: boolean, ownerRoot: string): JsonObject {
+  ownerRoot: string): JsonObject {
   const preamble = [
     'import json,sys', 'from pathlib import Path', 'repo=Path(sys.argv[1])',
     "research=repo/'systems'/'mathematical_research'/'packages'/'research_core'",
-    "sys.path[:0]=[str(research),str(research/'tests'),str(repo/'systems'/'workstation_control'/'packages')]",
+    "sys.path[:0]=[str(research),str(repo/'systems'/'workstation_control'/'packages')]",
     'from research_core.canonical_snapshot import load_canonical_snapshot',
     'from research_core.mission_interface import MissionInterface',
     'from research_core.mission_operation_contract import project_mission_host_model_projection',
@@ -36,26 +36,11 @@ export function initializeParticipantWorkspace(python: string, workspace: string
   ]
   const initialize = [
     'workspace=Path(sys.argv[2])',
-    'if sys.argv[8]=="native":',
-    ' import unittest',
-    ' from test_workspace_organization_store import organization_store_fixture',
-    ' from research_core.native_store_profile import requires_runtime',
-    ' harness=organization_store_fixture(unittest.TestCase(),quiesced=True,commissioning_parent=workspace.parent,commissioning_source_commit=sys.argv[5],commissioning_project_id=sys.argv[3])',
-    ' store=harness.store',
-    ' assert store.paths.root==workspace and harness.mission_id==sys.argv[4]',
-    ' with store.snapshot_connection() as connection: assert requires_runtime(connection)',
-    ' owner=MissionInterface.open(workspace,store.project_id,harness.mission_id,canonical_snapshot=harness.fixture.canonical_snapshot)',
-    ' owner.admit_participant_runtime()',
-    'else:',
-    ' loaded=load_canonical_snapshot(repo,project_id=sys.argv[3],source_commit=sys.argv[5])',
-    ' assert loaded.ok and loaded.value is not None, loaded.failure',
-    ' if sys.argv[3]=="project.birch_swinnerton_dyer":',
-    '  seed=json.loads((repo/"systems/mathematical_research/contracts/bsd_autonomous_mission_seed.v1.json").read_text())',
-    ' else:',
-    '  from test_mission_interface_direct import _direct_genesis_fixture',
-    '  seed=_direct_genesis_fixture(project_id=sys.argv[3],mission_id=sys.argv[4])',
-    ' owner=MissionInterface.initialize_from_owner(workspace,project_id=sys.argv[3],mission_id=sys.argv[4],canonical_snapshot=loaded.value,genesis_seed=seed,owner_command_id="participant-process.fixture.bootstrap")',
-    ' store=WorkspaceStore.open(WorkspacePaths.from_root(owner.workspace_root),expected_project_id=owner.project_id)',
+    'loaded=load_canonical_snapshot(repo,project_id=sys.argv[3],source_commit=sys.argv[5])',
+    'assert loaded.ok and loaded.value is not None, loaded.failure',
+    'seed=json.loads((repo/"systems/mathematical_research/contracts/bsd_autonomous_mission_seed.v1.json").read_text())',
+    'owner=MissionInterface.initialize_from_owner(workspace,project_id=sys.argv[3],mission_id=sys.argv[4],canonical_snapshot=loaded.value,genesis_seed=seed,owner_command_id="participant-process.fixture.bootstrap")',
+    'store=WorkspaceStore.open(WorkspacePaths.from_root(owner.workspace_root),expected_project_id=owner.project_id)',
     'metadata=store.read_metadata()',
     'store.release_writer(store.reissue_writer_lease(attest_current_principal()),expected_project_commit=metadata["current_project_commit"],expected_root_digest=metadata["current_root_digest"],expected_canonical_authority_digest=metadata["canonical_authority_digest"])',
     'metadata=store.read_metadata()',
@@ -79,7 +64,7 @@ export function initializeParticipantWorkspace(python: string, workspace: string
       'with release_native_environment(repo):', ...initialize.map(line => ' ' + line)]
     : [...preamble, ...initialize]).join('\n')
   const selection = { model: PINNED_MODEL, reasoning_effort: PINNED_REASONING_EFFORT, helper_reasoning_effort: PINNED_REASONING_EFFORT }
-  const done = spawnSync(python, ['-X', 'utf8', '-c', source, ownerRoot, workspace, projectId, missionId, releaseSha, JSON.stringify(selection), projectionPath, nativeRecovery ? 'native' : 'direct'], {
+  const done = spawnSync(python, ['-X', 'utf8', '-c', source, ownerRoot, workspace, projectId, missionId, releaseSha, JSON.stringify(selection), projectionPath], {
     cwd: ownerRoot, encoding: 'utf8', windowsHide: true,
     env: { ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' },
   })
@@ -92,17 +77,7 @@ export function initializeParticipantWorkspace(python: string, workspace: string
 export async function fixtureBridgePython(root: string, ownerRoot: string, python: string,
   barrier?: { entered: string; release: string }): Promise<string> {
   let pythonPath = python
-  // The real Host intentionally clears the bridge environment. Uninstalled
-  // staging tests need the same explicit native library and digest that Core
-  // admitted during workspace setup. Installed products select their own
-  // sealed release descriptor. Never inherit the rest of the build environment.
   const setup: string[] = []
-  const library = process.env.RH_NATIVE_INDEX_LIBRARY, digest = process.env.RH_NATIVE_INDEX_SHA256
-  if (library && digest && !fs.existsSync(path.join(ownerRoot, '.vector-mosaic-rh-native-runtime.json'))
-      && !fs.existsSync(path.join(ownerRoot, '.vector-mosaic-rh-mission-release.json'))) {
-    assert.ok(path.isAbsolute(library) && /^[a-f0-9]{64}$/.test(digest))
-    setup.push('export RH_NATIVE_INDEX_LIBRARY=' + shellQuote(library), 'export RH_NATIVE_INDEX_SHA256=' + shellQuote(digest))
-  }
   if (barrier) setup.push(': > ' + shellQuote(barrier.entered), 'while [ ! -f ' + shellQuote(barrier.release) + ' ]; do /bin/sleep 0.02; done')
   if (setup.length) {
     pythonPath = path.join(root, 'fixture-python')

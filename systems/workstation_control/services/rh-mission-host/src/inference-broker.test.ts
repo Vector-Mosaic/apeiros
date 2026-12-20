@@ -1,3 +1,4 @@
+import os from 'node:os'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import fs from 'node:fs'
@@ -26,7 +27,7 @@ test('operator selection is bounded to its deployment, account revision, release
 })
 
 test('shared admission accounts for helpers, queued holds, preemption, dropped grants and operator release', {timeout: 7000}, async t => {
-  const dir = fs.mkdtempSync('/tmp/rh-broker-')
+  const dir = fs.mkdtempSync(os.tmpdir() + '/ab-')
   const logs: Array<Record<string, unknown>> = []
   let mode: ScheduleMode | null = { kind: 'fixed', limit: 1 }
   const broker = new InferenceBroker(dir, (event, data) => logs.push({ event, ...data }), () => {

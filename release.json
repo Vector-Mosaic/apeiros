@@ -1,0 +1,25 @@
+{
+  "schema": "apeiros.software-edition.v1",
+  "name": "Apeiros",
+  "owner": "Justin Sublette",
+  "version": "1.0.0-rc.1",
+  "tag": "v1.0.0-rc.1",
+  "repository": "https://github.com/Vector-Mosaic/apeiros",
+  "license": "MIT",
+  "third_party_notices": "THIRD_PARTY.md",
+  "source_history": "HISTORICAL_SOURCE.md",
+  "assistance": "AI agents assisted software development, tests, documentation and the mathematical investigations.",
+  "entry": "docs/reproducing.md",
+  "supported_host": {
+    "platform": "x86_64-linux",
+    "target": "project.birch_swinnerton_dyer",
+    "native_runtime": "patched-codex-0.177.4",
+    "live_provider": "operator-supplied"
+  },
+  "research_edition": {
+    "project": "project.birch_swinnerton_dyer",
+    "scientific_commit": 97152,
+    "tag": "bsd-research-97152",
+    "included_in_software_checkout": false
+  }
+}

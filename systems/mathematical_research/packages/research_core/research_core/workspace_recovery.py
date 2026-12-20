@@ -182,7 +182,7 @@ _STAGING_MIGRATION_SCOPE_ISSUER = object()
 # every semantic and data-plane check.
 _STAGING_MIGRATION_OPERATION_PROJECT_ID_V1 = "riemann_hypothesis"
 _RH_STAGING_PROJECT_ID = "project.riemann_hypothesis"
-_STAGING_PATH_COMPONENT = "research-staging"
+_STAGING_PATH_COMPONENT = "rh-staging"
 _STAGING_WORKSPACES_COMPONENT = "workspaces"
 _PRODUCTION_PATH_MARKERS = frozenset({"production", "prod", "rh-mission"})
 _STAGING_CREDENTIAL_FILENAMES = frozenset(
@@ -205,7 +205,7 @@ _STAGING_FORBIDDEN_ENVIRONMENT_KEYS = (
     "GH_TOKEN",
     "GITHUB_TOKEN",
     "HCLOUD_TOKEN",
-    "remote-host_API_TOKEN",
+    "HETZNER_API_TOKEN",
     "OPENAI_API_KEY",
     "OPENAI_API_KEYS",
 )
@@ -2318,7 +2318,7 @@ class StagingPortableMigrationResult:
             or self.migration_operation_sha256
             != expected_operation_id.removeprefix(_STAGING_MIGRATION_OPERATION_PREFIX)
             or self.migration_id
-            != f"research-staging-{self.migration_operation_id}-schema{self.migrated.backup_schema_version}"
+            != f"rh-staging-{self.migration_operation_id}-schema{self.migrated.backup_schema_version}"
             or self.migrated.backup_id != f"{self.source.backup_id}.schema{self.migrated.backup_schema_version}"
             or not BACKUP_ID_RE.fullmatch(self.migration_id)
             or not BACKUP_ID_RE.fullmatch(self.migration_attempt_id)
@@ -9226,7 +9226,7 @@ def _validated_staging_target_path(
     *,
     mission_id: str,
 ) -> tuple[Path, Path, tuple[int, int]]:
-    """Require the one staging-only ``research-staging/workspaces/<Mission>`` shape."""
+    """Require the one staging-only ``rh-staging/workspaces/<Mission>`` shape."""
 
     if (
         not isinstance(mission_id, str)
@@ -9245,7 +9245,7 @@ def _validated_staging_target_path(
     ):
         raise RecoveryError(
             "staging_path_invalid",
-            "staging Workspace must be exactly research-staging/workspaces/<Mission>",
+            "staging Workspace must be exactly rh-staging/workspaces/<Mission>",
         )
     if any(part.casefold() in _PRODUCTION_PATH_MARKERS for part in target.parts):
         raise RecoveryError(
@@ -13363,7 +13363,7 @@ def migrate_portable_backup_to_staging(
     )
     target_schema_version = 10 if source_schema_version == 9 else 12
     source_root_digest_version = 5 if source_schema_version == 9 else 6
-    migration_id = f"research-staging-{migration_operation_id}-schema{target_schema_version}"
+    migration_id = f"rh-staging-{migration_operation_id}-schema{target_schema_version}"
     migrated_backup_id = f"{expected_backup_id}.schema{target_schema_version}"
     supplied = Path(backup_directory).expanduser()
     if not supplied.is_absolute():

@@ -1,10 +1,10 @@
-[Private operational or separate-project material omitted.]
-
 # One Mission and continuing investigations
+
+> This reference includes design decisions and earlier execution models. See the [operator guide](../../../operators.md) for supported launch, controls and recovery in the portable edition.
 
 This chapter develops the scientific organization selected in
 [Mission Organization](../Mission_Organization.md), within the existing
-[Architecture](../Architecture.md). It explains what remains integrated across
+[Architecture](../../../architecture.md). It explains what remains integrated across
 the selected mathematical undertaking, why some work warrants distinct continuing investigative
 responsibility, and how that work can change identity without losing useful
 mathematics. [Vocabulary](../Vocabulary.md) owns shared term meanings. The
@@ -14,7 +14,7 @@ adaptive decomposition, sustained global reasoning and usable accumulation.
 The arrangement is a selected target, not a claim that every observed epoch lacks
 strategy, that role compression caused a particular scientific decision, or that
 the proposed organization has already proved superior. Current implementation
-and observed behavior remain at [Status](../Status.md). The account does not
+and observed behavior remain at [Status](../../../operators.md). The account does not
 choose staffing, model policy, resource allocation or runtime representation.
 
 ## An integrated mathematical undertaking

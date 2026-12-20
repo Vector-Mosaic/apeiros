@@ -14,7 +14,7 @@ from .workspace_paths import WorkspacePaths
 
 
 PROJECT_ID = BSD.project_id
-MISSION_ID = "mission.example.bsd.fixture1"
+MISSION_ID = "mission.bsd.autonomous.1"
 CHARTER_MISSIONS = {BSD.project_id: MISSION_ID}
 PREPARATION_SCHEMA = "mathematical_research.pending_mission.v1"
 

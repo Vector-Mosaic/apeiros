@@ -242,11 +242,7 @@ def tensor_module():
 
 
 def projected_module():
-    if __package__:
-        from . import projected
-    else:
-        import projected
-    return projected
+    raise ValueError("projected backend is unavailable in this distribution")
 
 
 def jet_binding(library):
@@ -903,10 +899,8 @@ def main():
     parser.add_argument("--emit-folded", action="store_true",
                         help="export the last complete orbit as an additional checked dyadic-folded tile")
     parser.add_argument("--comparator", type=Path, help="vm-performance for paired selection and checked dispatch")
-    parser.add_argument("--method", choices=("sparse-fused", "folded-fused", "tensor-fused", "projected"),
-                        help="execute a single checked route for a declared plan. With --jet-library, "
-                             "projected retains signed sums per group instead of per-character coefficients. "
-                             "It uses project-cpu beside --binary and libproject_oracle.so beside --jet-library.")
+    parser.add_argument("--method", choices=("sparse-fused", "folded-fused", "tensor-fused"),
+                        help="execute a single checked route for a declared plan")
     parser.add_argument("--reuse", type=Path,
                         help="prior paired jet report.json, requires --comparator. Recompute the oracle "
                              "and dispatch one checked method, falling back to sparse-fused on mismatch")

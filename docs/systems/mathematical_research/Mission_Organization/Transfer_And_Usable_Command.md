@@ -1,6 +1,6 @@
-[Private operational or separate-project material omitted.]
-
 # Transfer of investigative responsibility and usable command
+
+> This reference includes design decisions and earlier execution models. See the [operator guide](../../../operators.md) for supported launch, controls and recovery in the portable edition.
 
 This chapter develops the scientific meaning of taking responsibility for an
 existing or emerging investigation within the [Mission organization](../Mission_Organization.md).
@@ -8,7 +8,7 @@ existing or emerging investigation within the [Mission organization](../Mission_
 context renewal, appointment, effective transfer and recovery. The
 [succession cases](Succession_Cases.md) examine both Role1 and investigation
 executive transitions while work continues. These are the selected target;
-[Status](../Status.md) and the applying implementation owners distinguish what
+[Status](../../../operators.md) and the applying implementation owners distinguish what
 the current runtime actually supports. This chapter assigns no additional
 resource, changes no proof authority and does not make appointment proof of
 scientific understanding.
@@ -371,7 +371,7 @@ inadequate. The [agent interfaces](Agent_Interfaces.md) now define the selected
 scoped permissions and effective-operation boundaries. Their concrete runtime
 realization remains implementation work, including the continuing access and
 control developed by the
-[participant-hosting owner](../../workstation_control/Architecture/RH_Participant_Hosting.md).
+[participant-hosting owner](../../../operators.md).
 
 Role1 retains the wider undertaking, can examine subordinate work, contribute
 arguments, identify missed relationships and revise wider commitments within

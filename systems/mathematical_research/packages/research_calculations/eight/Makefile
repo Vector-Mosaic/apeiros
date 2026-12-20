@@ -1,4 +1,4 @@
-# Build only in the RH staging guest, with isolated outputs.
+# Use OUT=... to keep the shared library and objects outside the source tree.
 CXX ?= g++
 CXXFLAGS ?= -O3
 OUT ?= libeight.so

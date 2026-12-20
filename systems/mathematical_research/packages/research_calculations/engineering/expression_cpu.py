@@ -1,6 +1,6 @@
 """Generate a private C++20 calculation from a validated recurrence32 request.
 
-Use the companion native.py to build and inspect the emitted source. The
+Use a C++20 compiler and include this source directory. The
 executable reads one request on stdin and writes only raw answers on stdout.
 """
 

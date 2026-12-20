@@ -1,6 +1,6 @@
-[Private operational or separate-project material omitted.]
-
 # Authority, investigative autonomy and informed disagreement
+
+> This reference includes design decisions and earlier execution models. See the [operator guide](../../../operators.md) for supported launch, controls and recovery in the portable edition.
 
 This chapter develops the relationship between Role1's Mission-wide decisions
 and investigation executives' continuing scientific responsibility under
@@ -17,7 +17,7 @@ reasons to revise them. Developing mathematics can change what needs deciding,
 and an organizational decision can guide the work without settling every
 scientific uncertainty. This is the selected target relationship. It is not a
 claim that current single-executive runtime permissions already implement it;
-[Status](../Status.md) owns implementation and deployment truth.
+[Status](../../../operators.md) owns implementation and deployment truth.
 
 The relationship is more demanding than assigning strategy to Role1 and
 execution to everyone else. Role1 must perform substantive mathematics to

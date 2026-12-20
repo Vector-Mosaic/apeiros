@@ -1,6 +1,6 @@
-[Private operational or separate-project material omitted.]
-
 # Shared and coupled mathematical work
+
+> This reference includes design decisions and earlier execution models. See the [operator guide](../../../operators.md) for supported launch, controls and recovery in the portable edition.
 
 This chapter develops the relationships between continuing investigations in
 [Mission Organization](../Mission_Organization.md). It applies the scientific

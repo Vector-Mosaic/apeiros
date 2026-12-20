@@ -8,7 +8,6 @@ type Scope = { mission: string; release: string; invocation: string; selection: 
 type Log = (event: string, data: Record<string, unknown>) => void
 type End = 'ok' | 'error' | 'overload' | 'cancel'
 const observe = { kind: 'observe' } as const
-const policyFile = '/etc/vector-mosaic/rh-mission/inference-policy.json'
 const natural = (x: unknown): x is number => Number.isSafeInteger(x) && Number(x) >= 0
 const positive = (x: unknown): x is number => natural(x) && x > 0
 const id = (x: unknown): x is string => typeof x === 'string' && /^[a-zA-Z0-9_.:-]{1,160}$/.test(x)
@@ -31,22 +30,6 @@ export function readInferenceLease(raw: string, scope: Scope, now: number): Sche
   throw new Error('invalid mode')
 }
 
-function policy(scope: Scope): ScheduleMode {
-  // The enclosing configuration directory is verified by account selection under runtime.lock.
-  let fd: number
-  try {
-    fd = fs.openSync(policyFile, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return observe
-    throw e
-  }
-  try {
-    const st = fs.fstatSync(fd)
-    if (!st.isFile() || st.uid !== 0 || st.nlink !== 1 || (st.mode & 0o022) || st.size > 2048) throw new Error('unsafe lease')
-    return readInferenceLease(fs.readFileSync(fd, 'utf8'), scope, Date.now())
-  } finally { fs.closeSync(fd) }
-}
-
 /** Nested in the Host runtime lock. One selection owns all native roots and
  * helpers. No credentials, prompts or model outputs travel on this socket. */
 export class InferenceBroker {
@@ -65,8 +48,8 @@ export class InferenceBroker {
     this.address = path.join(directory, '.i' + randomBytes(7).toString('hex'))
   }
 
-  static async open(directory: string, log: Log, scope: Scope | null) {
-    const owner = new InferenceBroker(directory, log, () => scope ? policy(scope) : observe)
+  static async open(directory: string, log: Log) {
+    const owner = new InferenceBroker(directory, log, () => observe)
     await owner.start()
     return owner
   }

@@ -1,11 +1,9 @@
-[Private operational or separate-project material omitted.]
-
 <a id="cumulative-mathematical-research-toward-rh"></a>
 # Cumulative mathematical research
 
 This is the detailed research-method account of the existing
-[Mathematical Research Architecture](Architecture.md), under the
-[project charter](../../north_star/Project_Charter_Mathematical_Research.md).
+[Mathematical Research Architecture](../../architecture.md), under the
+[project charter](../../../README.md).
 It explains the purpose and relationships that govern research design and
 evaluation. It does not replace the Mission's proof constitution, scientific
 owners, operating protocol, security boundaries or implementation documentation.
@@ -246,7 +244,7 @@ delivery and actual behavioral effectiveness remain distinct questions.
 
 Publication of this documentation is not deployment of changed scientific
 instructions or evidence that live agents comply with the account. Those
-questions belong to [Status](Status.md#research-method-promotion--october-27)
+questions belong to [Status](../../operators.md)
 and appropriately scoped source and behavioral investigation. Mechanism choice
 must serve the accepted purpose without using stale wording to override it or
 silently deciding questions left open.

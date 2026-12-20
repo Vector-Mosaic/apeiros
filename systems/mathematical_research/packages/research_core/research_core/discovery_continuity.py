@@ -17,7 +17,7 @@ from typing import Any, Mapping
 from .json_support import canonical_json_bytes
 from .workspace_store import WorkspaceIntegrityError
 
-DIRECTORY = Path("/etc/vector-mosaic/discovery-continuity")
+DIRECTORY = Path("/etc/apeiros/discovery-continuity")
 SCHEMA = "mathematical_research.discovery_stopped_transfer.v1"
 CUT_FIELDS = ("project_commit", "root_digest", "transition_head_digest", "canonical_authority_digest")
 HEX = re.compile(r"[a-f0-9]{64}\Z")

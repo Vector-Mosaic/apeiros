@@ -1,0 +1,86 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .: {}
+
+  systems/workstation_control/packages/antigravity-acp-core:
+    dependencies:
+      '@workstation-control/codex-thread-core':
+        specifier: workspace:*
+        version: link:../codex-thread-core
+    devDependencies:
+      '@types/node':
+        specifier: 24.12.0
+        version: 24.12.0
+      typescript:
+        specifier: 5.8.3
+        version: 5.8.3
+
+  systems/workstation_control/packages/codex-remote-core:
+    devDependencies:
+      '@types/node':
+        specifier: 24.12.0
+        version: 24.12.0
+      typescript:
+        specifier: 5.8.3
+        version: 5.8.3
+
+  systems/workstation_control/packages/codex-thread-core:
+    dependencies:
+      '@workstation-control/remote-core':
+        specifier: workspace:*
+        version: link:../codex-remote-core
+    devDependencies:
+      '@types/node':
+        specifier: 24.12.0
+        version: 24.12.0
+      typescript:
+        specifier: 5.8.3
+        version: 5.8.3
+
+  systems/workstation_control/services/rh-mission-host:
+    dependencies:
+      '@workstation-control/antigravity-acp-core':
+        specifier: workspace:*
+        version: link:../../packages/antigravity-acp-core
+      '@workstation-control/codex-thread-core':
+        specifier: workspace:*
+        version: link:../../packages/codex-thread-core
+      '@workstation-control/remote-core':
+        specifier: workspace:*
+        version: link:../../packages/codex-remote-core
+    devDependencies:
+      '@types/node':
+        specifier: 24.12.0
+        version: 24.12.0
+      typescript:
+        specifier: 5.8.3
+        version: 5.8.3
+
+packages:
+
+  '@types/node@24.12.0':
+    resolution: {integrity: sha512-GYDxsZi3ChgmckRT9HPU0WEhKLP08ev/Yfcq2AstjrDASOYCSXeyjDsHg4v5t4jOj7cyDX3vmprafKlWIG9MXQ==}
+
+  typescript@5.8.3:
+    resolution: {integrity: sha512-p1diW6TqL9L07nNxvRMM7hMMw4c5XOo/1ibL4aAIGmSAt9slTE1Xgw5KWuof2uTOvCg9BY7ZRi+GaF+7sfgPeQ==}
+    engines: {node: '>=14.17'}
+    hasBin: true
+
+  undici-types@7.16.0:
+    resolution: {integrity: sha512-Zz+aZWSj8LE6zoxD+xrjh4VfkIG8Ya6LvYkZqtUQGJPZjYl53ypCaUwWqo7eI0x66KBGeRo+mlBEkMSeSZ38Nw==}
+
+snapshots:
+
+  '@types/node@24.12.0':
+    dependencies:
+      undici-types: 7.16.0
+
+  typescript@5.8.3: {}
+
+  undici-types@7.16.0: {}

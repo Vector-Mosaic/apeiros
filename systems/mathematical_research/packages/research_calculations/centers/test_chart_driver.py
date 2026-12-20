@@ -136,6 +136,12 @@ class Driver(unittest.TestCase):
                 driver._compute(None, [], None, library, sig)
 
     def test_real_noncontiguous_missing_rows_and_corrupt_replay(self):
+        # Start clean even when another test has already used OpenMP.
+        if __name__ != "__main__":
+            import subprocess
+            subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()),
+                            "Driver." + self._testMethodName], check=True, timeout=120)
+            return
         # Bound this wiring test to three groups. Only the test cardinality
         # is patched. Every coordinate, chart, byte and radius is physical.
         width = driver.BLOCK

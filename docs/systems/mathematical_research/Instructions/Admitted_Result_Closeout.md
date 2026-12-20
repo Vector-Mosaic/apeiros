@@ -13,7 +13,10 @@ final Strategy. The shared scientific reader remains available. Use
 do not invent new scientific work, obligations, proof confidence or disclosure
 authority merely to populate the Strategy.
 
-[Private operational or separate-project material omitted.]
+In the private handoff to the operator, identify the exact preserved manuscript or
+certificate for the admitted Candidate revision and the independent review.
+Point out any remaining work to make that material readable or replayable.
+Mention its actual state if the writing assignment ended before a final draft.
 
 Use the configured reasoning depth. You can use native subagents as internal
 helpers to read, check, draft and help complete the exact finalization within

@@ -1,6 +1,6 @@
-[Private operational or separate-project material omitted.]
-
 <a id="sustained-rh-wide-attention"></a>
+
+> This reference includes design decisions and earlier execution models. See the [operator guide](../../../operators.md) for supported launch, controls and recovery in the portable edition.
 # Sustained attention to the whole Mission
 
 This chapter develops Role1's attention within the selected
@@ -24,7 +24,7 @@ target.
 
 The [agent-interface inspection account](Agent_Interfaces.md#inspecting-the-actual-work)
 owns practical access to assignments, ongoing recorded work, exact results and
-their changing relationships. The [Host presentation account](../../workstation_control/Architecture/RH_Participant_Hosting.md#attributed-arrivals-and-timely-presentation)
+their changing relationships. The [Host presentation account](../../../operators.md)
 owns supported delivery and execution behavior. This chapter explains why
 material deserves attention, how Role1 deliberately seeks beyond incoming
 selection, and how its judgment preserves both concentration and timely
@@ -442,7 +442,7 @@ at the next supported input opportunity without requiring a fresh poll; Role1
 judges the scientific consequence and appropriate response. That normal
 presentation requirement is stronger than background retention, while stronger
 execution interruption retains separate authority. The
-[Host presentation and delivery-state account](../../workstation_control/Architecture/RH_Participant_Hosting.md#attributed-arrivals-and-timely-presentation)
+[Host presentation and delivery-state account](../../../operators.md)
 owns what happens during a model turn, tool wait, pause or succession and what
 actual delivery can be claimed. A supported input opportunity is not proof that
 Role1 has completed a useful mathematical portion of its argument.
@@ -588,7 +588,7 @@ warranted action depends on Role1's decision, however, the exchange needs enough
 clarity to avoid leaving it to guess whether the request was rejected,
 overlooked, deferred or never delivered. This follows the actual dependency,
 not a universal acknowledgement ritual. The
-[delivery and unfinished-attention owner](../../workstation_control/Architecture/RH_Participant_Hosting.md#delivery-state-and-unfinished-attention)
+[delivery and unfinished-attention owner](../../../operators.md)
 preserves the distinction between failed delivery and unresolved scientific
 attention without making the sender repeatedly manufacture messages to keep
 the original matter available.

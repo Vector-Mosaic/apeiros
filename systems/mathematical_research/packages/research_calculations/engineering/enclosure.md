@@ -7,16 +7,11 @@ and bounds on a whole range. The arithmetic runs in your process.
 
 ## Decide a sign or target an absolute error
 
-[Check the installed package and pin](../README.md#discover-and-verify-the-installation)
-and set `entry` to that absolute launcher path. Try this short calculation in
-your private workspace. Use the same import setup in your own script.
+Run this Python example from the calculation package directory with
+python-flint 0.8.0 available.
 
 ```sh
-/usr/bin/python3 -I -B - "$entry" <<'PY'
-import sys
-from pathlib import Path
-root = Path(sys.argv[1]).parent
-sys.path[:0] = [str(root / "python"), str(root)]
+python3 -B - <<'PY'
 from flint import acb, arb, ctx
 from engineering.enclosure import Taylor, dyadics, jet, refine
 
@@ -110,6 +105,4 @@ to increase that precision. For large batches compare the default
 `algorithm="iter"` with `algorithm="fast"` on the same inputs and check
 the widths as well as time. Fast multipoint evaluation can lose accuracy.
 FLINT precision and series length share process state. Use separate processes
-for concurrent precision changes. For long runs follow the package's
-[pilot](../README.md#assess-feasibility) and
-[workspace custody](../README.md#retain-the-program-and-inputs) guidance.
+for concurrent precision changes.

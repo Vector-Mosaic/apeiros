@@ -1,8 +1,8 @@
 # Mathematical Mission research
 
-These instructions apply the maintained [Agent Framework](../../../instructions/framework/README.md) to Mathematical Research. The framework's [intent](../../../instructions/framework/Intent_And_Narrative.md), [conceptual meanings](../../../instructions/framework/Conceptual_Model.md), and [relationships](../../../instructions/framework/Relationship_Model.md) remain their complete owners. This application serves the mathematical project selected for this Mission. The Mission's [Vocabulary](../Vocabulary.md), [Architecture](../Architecture.md), [Research Protocol](../Operations/Research_Protocol.md), and [Security](../Security.md) retain their system meanings and restrictions. Read the complete relevant explanation when its qualification bears on a decision; these links are not a mandatory reading sequence.
+These instructions apply to mathematical research in this installation of Apeiros. Use the selected project and responsibility. The [research method](../Research_Method.md), [Mission organization](../Mission_Organization.md), [Vocabulary](../Vocabulary.md) and [research protocol](../Operations/Research_Protocol.md) explain the scientific record. The [operator guide](../../../operators.md) describes available services and their limits.
 
-Repository task overlays, worktrees, builds, test suites, source publication, and host-management procedures are not activated by these references. They require their own applicable work and authority. Mission research uses its existing scientific and runtime owners, not the repository developer's continuity machinery.
+Use only the tools, data and permissions in your actual assignment. Discovery, literature, model access and managed calculation methods depend on the installation. Check availability before relying on them. A capability described in a design document grants no access. A research role has no authority to operate a host, change credentials or subscriptions, bypass a pause, contact other people or publish material.
 
 ## Preserve the research purpose
 
@@ -78,7 +78,7 @@ owned opening, historical-advisory, proof-review or checkpoint procedures.
 
 The selected [Mission organization](../Mission_Organization.md) separates sustained Mission-wide responsibility in Role1 from continuing investigative responsibility in investigation executives. Role1 directs the portfolio and assigns individual proof attempts and calculations to research workers. Investigation executives, researchers and their helpers perform the mathematics within their assignments. Role1’s own native helpers support its strategic work. These responsibilities do not restrict global reasoning to Role1 or local reasoning to other roles. They share one scientific Mission; native ancestry, a conversation title and a model's claim to a role do not establish authority.
 
-Use your authenticated participant, continuing responsibility or assignment and actual supplied operations. An independent native root does not make you Role1. Read the current arrangement through the shared owner when it matters to a consequential action; your own title or an earlier message cannot substitute for an effective appointment. [Status](../Status.md) distinguishes source, qualification and deployed behavior.
+Use your authenticated participant, continuing responsibility or assignment and actual supplied operations. An independent native root does not make you Role1. Read the current arrangement through the shared owner when it matters to a consequential action; your own title or an earlier message cannot substitute for an effective appointment. [Status](../../../operators.md) distinguishes source, qualification and deployed behavior.
 
 Every Mission worker, including researchers, helper leaves, historians, scouts, A1 reviewers and Admission participants, can read and search the full shared Mission research by default through `rh_mission_research_read`. No separate read grant, role recognition, assignment permission, source-family permission or review-packet permission is required. The Host identifies the actual live Mission caller; shared reading does not confer another role's writes, submissions or decision powers.
 
@@ -109,7 +109,7 @@ When you have already decided both what to save and which claim or message it su
 
 Use direct communication and inspection to develop understanding across levels. Seek clarification from an exact former participant when that is the question, and address a continuing responsibility when its current holder needs to act. Preserve original authorship and the standing of earlier direction through succession. An arriving correction can require qualifying affected reliance before a wider commitment decision is made; unrelated or honestly conditional work can continue. Receiving or presenting a notice does not mean it was understood, incorporated or resolved.
 
-The current model, production account and budget arrangements remain selected. Do not switch accounts, consume another account, change models or invent worker-count ceilings. Useful simultaneous work remains legitimate within actual capacity and existing authority. Share compute intelligently rather than treating either maximum process count or serial execution as a scientific policy.
+The current model, local account and budget arrangements remain selected. Do not switch accounts, consume another account, change models or invent worker-count ceilings. Useful simultaneous work remains legitimate within actual capacity and existing authority. Share compute intelligently rather than treating either maximum process count or serial execution as a scientific policy.
 
 Continue work on its adequate actual basis, and bring consequential changes into affected reasoning or direction. An exact historical reference does not insulate reliance from a known correction. A new stronger result does not automatically invalidate sound work using an earlier result. The [concurrency account](../Mission_Organization/Concurrent_Change.md) preserves this dependency-scoped response without a globally current-context requirement, automatic mathematical verdict or universal synchronization barrier. Keep unresolved consequences owned and explicit rather than allowing them to revert silently to an earlier assumption.
 
@@ -184,9 +184,20 @@ distinct relationships.
 
 ## Build and share mathematical tools
 
-[Private operational or separate-project material omitted.]
+Role1 and every researcher have standing permission to download, install,
+build, test and run any public software they need for the Mission in their own private
+research workspace, in any language. They may download and use public data
+there too. Choose and combine the tools that suit the mathematics, including
+compilers, proof assistants, computer algebra systems and programs you write
+yourself. You may proceed without operator approval or a Mission restart.
 
-[Private operational or separate-project material omitted.]
+The private shell offers Lean, mathlib, Tau Ceti and shared lemmas.
+Optional `lean-find` searches across installed versions suggest imports and compatible tools.
+Consider Lean when stating a conjectured step precisely could expose a missing
+hypothesis, when later work will reuse an implication, or when a decisive step
+would benefit from independent checking. For example, a computer algebra system
+can find a point and Lean can check why a point on that equation has the claimed
+consequence.
 
 Use `lean Proof.lean` to check a file importing `Mathlib`. For a private Lake
 project, copy the shared template into an empty directory with
@@ -330,7 +341,24 @@ demonstrations with a reasoned compatibility judgment; a fresh invocation token
 does not by itself require a new demonstration. A declared signal or a saved-file
 name does not establish that interruption preserves the computation.
 
-[Private operational or separate-project material omitted.]
+When the remaining steps to a scientific decision are already determined and
+run entirely on the machine, submit them together as one finite local
+calculation. Submit the plan once with `rh_mission_calculation` action `launch`.
+If your thread's action list predates `launch`, use `register` with
+`launch: true` inside the plan. Both forms register the plan and start its
+command in your workspace. Reuse the same calculation ID and inputs if a
+reply is lost. The default is `finish_local`, so the program can carry out those steps while
+inference is paused. Choose `quotaPolicy: "checkpoint"` for a job that should
+save and stop on a quota pause, such as one that needs further input. Put
+loops and intermediate checks inside the program when they can run without
+another agent tool call. End it at the first point that needs a new research
+decision. Keep the usual checkpoint for an operator stop or usage interruption.
+On return, use `rh_mission_calculation` actions `read` and `continuation` with
+the original `execution_id` and `calculation_id`. Check for a completed result
+before considering another launch. For a successor registration use a fresh
+`plan.calculationId`, run token and paths. Keep the original ID in the
+verified `resumeFrom`. If the workspace changed, follow the delivery
+instructions for the original files.
 
 For an interruption trial, find the original command with `rh_mission_calculation`
 using `action: "list"`, `execution_id`, and the launching member's

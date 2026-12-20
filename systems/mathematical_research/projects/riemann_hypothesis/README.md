@@ -1,18 +1,17 @@
-# Riemann Hypothesis research project
+# Riemann Hypothesis specimen
 
-`research_state.json` is the canonical machine-readable state for this project.
-It records audited claims, dependency edges, counterexample dispositions,
-literature provenance, and the sole immediate theorem target.
+[research_state.json](research_state.json) is the small charter from the
+earlier public example repository. It contains the target and a conditional
+moment-program obligation. The status of that obligation is `unproved_gap`.
+No admitted result, evidence archive, account or active investigation is
+included here.
 
-Read the system status and protocol before changing it:
+The [four historical examples](../../../../examples/README.md) have their
+own records, calculations and limitations. They illustrate what researchers
+learned about particular approaches. They do not establish RH. The
+[historical source notes](../../../../HISTORICAL_SOURCE.md) identify the
+earlier software edition.
 
-- `docs/systems/mathematical_research/Status.md`
-- `docs/systems/mathematical_research/Operations/Research_Protocol.md`
-
-Validate changes with:
-
-```text
-python scripts/tools/validate_mathematical_research.py validate --root .
-```
-
-The current state does not contain a proof of RH.
+The [current startup guide](../../../../docs/operators.md) selects the
+[BSD charter](../birch_swinnerton_dyer/README.md) for its fresh Mission.
+Do not substitute this specimen for that opening's project binding.

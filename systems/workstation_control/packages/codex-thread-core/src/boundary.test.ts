@@ -3132,8 +3132,8 @@ test('same-Goal cross-parent communication preserves branch ownership and contin
 })
 
 test('incident sibling communication continues and captures one actual-author output across recipients', async () => {
-  const sender = 'feedface-aefd-72cd-b6b5-7a0a8d4cb14e'
-  const receiver = 'feedface-3a6e-70a1-be8c-dd4e1674a7d6'
+  const sender = '11111111-1111-7111-8111-111111111111'
+  const receiver = '22222222-2222-7222-8222-222222222222'
   const materials: GoalEpochNativeMaterialObservation[] = []
   const events: CodexExecutionObservation[] = []
   const stops: GoalEpochStopContext[] = []

@@ -1,6 +1,6 @@
-[Private operational or separate-project material omitted.]
-
 # Visibility, interpretation and mathematical command
+
+> This reference includes design decisions and earlier execution models. See the [operator guide](../../../operators.md) for supported launch, controls and recovery in the portable edition.
 
 This chapter develops Role1's mathematical engagement within the selected
 [Mission organization](../Mission_Organization.md). Role1 sustains its own
@@ -17,7 +17,7 @@ capability means. [Vocabulary](../Vocabulary.md) owns shared system meanings.
 [sustained attention](Sustained_Attention.md) and
 [cross-level communication](Cross_Level_Communication.md) develop how command
 supports decisions and engagement without absorbing every investigation into
-Role1. The [participant hosting and custody owner](../../workstation_control/Architecture/RH_Participant_Hosting.md#custody-through-continuing-work)
+Role1. The [participant hosting and custody owner](../../../operators.md)
 defines the continuing access, execution control and retirement arrangements
 that make recorded work usable beyond its creator. The
 [agent inspection interface](Agent_Interfaces.md#inspecting-the-actual-work)
@@ -27,7 +27,7 @@ that access contributes to scientific examination and judgment; it does not
 create a second interface, lifecycle or retention owner. These are target
 responsibilities. The current implementation and its visibility limits remain
 distinct, as explained
-below and in [Status](../Status.md).
+below and in [Status](../../../operators.md).
 
 ## Complementary sources of understanding
 
@@ -148,7 +148,7 @@ Execution inspection does not narrow that reading into investigation-specific
 silos or revive source-family, packet or per-worker read grants. Conversely,
 shared research access does not open protected credentials or every private
 operational record. Actual formal submission powers and review-independence
-requirements retain their own subjects under [Security](../Security.md).
+requirements retain their own subjects under [Security](../../../operators.md).
 Inspection neither transfers another participant's effect powers nor erases
 prior authorship or exposure relevant to an independently controlled act.
 
@@ -214,7 +214,7 @@ temporary transport, its needed content and provenance must become available
 through appropriate custody before that transport is retired. Once the exact
 material is genuinely accessible through its proper owner, obsolete transport
 copies need not remain merely because the first recipient used them. The
-[hosting and retirement arrangement](../../workstation_control/Architecture/RH_Participant_Hosting.md#retirement-and-surviving-material)
+[hosting and retirement arrangement](../../../operators.md)
 owns the dependencies and unresolved effects that govern this transition.
 
 Planned retirement should preserve consequential reasoning otherwise available
@@ -583,7 +583,7 @@ reused where it fits without assuming either that no foundation exists or that
 the target is already implemented. Practical inspection belongs to that
 interface owner; supported delivery, actual execution, surviving access and
 retirement belong to the
-[participant hosting owner](../../workstation_control/Architecture/RH_Participant_Hosting.md)
+[participant hosting owner](../../../operators.md)
 and the competent scientific and execution owners. Visibility does not grant
 another role's effect powers, alter the formal review or Admission boundaries, reveal
 unavailable private reasoning, or determine an inspection schedule. The governing

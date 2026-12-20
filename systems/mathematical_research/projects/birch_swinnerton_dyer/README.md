@@ -1,6 +1,6 @@
 # Birch and Swinnerton-Dyer research project
 
-[Private operational or separate-project material omitted.]
+The [public research edition](https://vmosaic.com/research/bsd) records the completed experiment. This charter starts a separate workspace with the original research question.
 
 Role1 and researchers can use the [participant opening](AGENTS.md) to choose a
 first question, apply the project's
@@ -81,23 +81,6 @@ ordered by height. Castella and Hsieh study a rank-two Selmer criterion.
 The [external source catalog](discovery_sources.json) lists the exact editions,
 page locators and scope of each result.
 
-## Prepare or inspect the Mission
+## Run a local demonstration
 
-From the selected source checkout, use the full Git commit that contains
-the scientific target. The first command creates an independent offline Store
-for `mission.example.bsd.fixture1`. The second reads the same binding in a new
-process. Repeating preparation checks the original Store.
-
-[Private operational or separate-project material omitted.]
-
-The prepared Store records the project, Mission ID, target, source digest and
-objective for inspection. For autonomous research, the
-[fresh Mission procedure](../../../../docs/systems/workstation_control/Operations/remote-host_RH_Mission_Host.md#fresh-bsd-mission)
-creates a separate writable Store and its opening scientific Context. The Host
-opens a new Role1 thread on that Store. Its private index follows research
-written under this Mission. An A1 names the rank conjecture and its proposed
-direction. Filing starts independent review and alerts the operator. A final
-verdict requires the reviewed proof or counterexample. RH's Store and its
-operator pause retain their own identities across the changeover.
-
-[Search the BSD collection and the shared mathematical library](Discovery.md) by exact text or mathematical description.
+See [reproduction](../../../../docs/reproducing.md) for the offline path and [operations](../../../../docs/operators.md) for a separate installation on your own account. The catalog contains bibliographic metadata. It does not include the source PDFs.

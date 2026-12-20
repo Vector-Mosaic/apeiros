@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://apeiros.example.invalid/schemas/mathematical_research/research_admission_review_outcome.v1.schema.json",
+  "$id": "https://vectormosaic.local/schemas/mathematical_research/research_admission_review_outcome.v1.schema.json",
   "title": "Proof-Neutral Autonomous Admission Review Outcome v1",
   "type": "object",
   "additionalProperties": false,

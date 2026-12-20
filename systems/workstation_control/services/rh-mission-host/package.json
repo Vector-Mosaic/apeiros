@@ -4,17 +4,15 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "build": "tsc -b --force ../../packages/codex-remote-core/tsconfig.json ../../packages/codex-thread-core/tsconfig.json ../../packages/antigravity-acp-core/tsconfig.json tsconfig.json && node scripts/generate-agent-roles.mjs",
-    "typecheck": "pnpm run build",
-    "test": "pnpm run build && node ../../ops/run_node_tests.mjs run dist",
-    "start": "node dist/main.js",
-    "staging-rehearsal": "node dist/staging-rehearsal.js"
+    "build": "tsc -b --force ../../packages/codex-remote-core/tsconfig.json ../../packages/codex-thread-core/tsconfig.json ../../packages/antigravity-acp-core/tsconfig.json tsconfig.json && node scripts/generate-agent-roles.mjs"
   },
   "dependencies": {
-    "@workstation-control/codex-thread-core": "workspace:*"
+    "@workstation-control/codex-thread-core": "workspace:*",
+    "@workstation-control/remote-core": "workspace:*",
+    "@workstation-control/antigravity-acp-core": "workspace:*"
   },
   "devDependencies": {
-    "@types/node": "^24.3.0",
-    "typescript": "~5.8.3"
+    "@types/node": "24.12.0",
+    "typescript": "5.8.3"
   }
 }

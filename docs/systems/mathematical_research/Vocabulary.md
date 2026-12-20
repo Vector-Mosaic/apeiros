@@ -1,6 +1,6 @@
-[Private operational or separate-project material omitted.]
-
 # Mathematical Research Vocabulary
+
+> This reference includes design decisions and earlier execution models. See the [operator guide](../../operators.md) for supported launch, controls and recovery in the portable edition.
 
 ## Authority and use
 
@@ -14,7 +14,7 @@ activation decisions, operational commands, or verification results. Those
 remain with their applying owners. An applying document may specialize a term
 within its stated scope, but it may not silently redefine the term.
 
-Read this file after [the system index](INDEX.md) and before task-relevant
+Read this file after the system index and before task-relevant
 current, target, or applying documents.
 
 ## Admission rule
@@ -30,8 +30,8 @@ meet that threshold independently.
 ## Horizon and proof boundary
 
 This Vocabulary states accepted meaning now but is application-horizon-neutral.
-[Status](Status.md), [Behavior](Behavior.md), [Contracts](Contracts.md),
-[Data](Data.md), [Testing](Testing.md), and the applying target documents own
+[Status](../../operators.md), Behavior, [Contracts](../../architecture.md),
+Data, Testing, and the applying target documents own
 whether a concept is current, target, qualified only against synthetic or
 disposable inputs, live, persisted, implemented, or deferred.
 
@@ -68,7 +68,7 @@ distinguish access responsibilities and methods, not additional scientific entit
 These shared meanings govern research design and interpretation across the
 Mission. They are not new stored entities, role assignments or claims of live
 effectiveness. The [research-method account](Research_Method.md) under
-[Architecture](Architecture.md#cumulative-mathematical-capability-and-research-method)
+[Architecture](../../architecture.md)
 owns their complete rationale, examples and application relationships.
 
 **Usable cumulative mathematical capability** is the ability of researchers
@@ -123,7 +123,7 @@ new records, universal review or reproof. The selected opening is developed in
 [Executive opening](Research_Method/Executive_Opening.md). Other history,
 summary, allocation and checkpoint choices retain their actual owners and
 unresolved design boundaries. Definition here establishes neither implementation nor
-successful scientific behavior; [Status](Status.md#research-method-promotion--october-27)
+successful scientific behavior; [Status](../../operators.md)
 preserves that distinction.
 
 ## Research storage and retrieval names
@@ -157,9 +157,9 @@ adopted Mission Store. “Shared mathematical-source discovery” remains the na
 of the broader retrieval capability, not a synonym for vector search.
 
 These names do not rename wire operations or select a physical layout, model or
-deployment. [Data](Data.md#successor-mission-store) owns storage and original
-custody; [Contracts](Contracts.md#shared-mathematical-source-discovery) owns query
-semantics; [Status](Status.md#shared-mathematical-source-discovery) owns installed
+deployment. Data owns storage and original
+custody; [Contracts](../../architecture.md) owns query
+semantics; [Status](../../operators.md) owns installed
 coverage and qualification. Future changes preserve these distinctions rather
 than inferring current capability from a name.
 
@@ -191,17 +191,17 @@ item. A Candidate may propose mathematics but is not canonical. Admission may
 authorize a verdict transition; Strategy, Session, Mission, Campaign, compute,
 and derived views cannot.
 
-**Applying owners.** [Architecture](Architecture.md) owns the logical identity
-and authority model. [Contracts](Contracts.md) and the canonical state schema
-own the current record contract. [Data](Data.md) owns the current transaction
-and storage representation. [Status](Status.md) owns current item and project
+**Applying owners.** [Architecture](../../architecture.md) owns the logical identity
+and authority model. [Contracts](../../architecture.md) and the canonical state schema
+own the current record contract. Data owns the current transaction
+and storage representation. [Status](../../operators.md) owns current item and project
 state.
 
 **Effective version.** For intermediate claims the release-bound record, if
 present, is the initial version. An authorized live publication gives the
 claim a successor at a particular Mission Store cut. A historical citation
 keeps its exact version even when its downstream applicability changes.
-[Intermediate mathematical publication](Architecture.md#intermediate-mathematical-publication)
+[Intermediate mathematical publication](../../architecture.md)
 owns this scoped change. The terminal project verdict remains release-bound.
 
 ### Proof Program
@@ -229,10 +229,10 @@ one Proof Program; it is never authored independently. A **Construction
 Cursor** is the obligation currently receiving Strategy attention and does not
 define the program's frontier or the universe of discovery.
 
-**Applying owners.** [Architecture](Architecture.md) owns program topology,
-frontiers, and composition. [Reference Model Qualification](Reference_Model_Qualification.md)
+**Applying owners.** [Architecture](../../architecture.md) owns program topology,
+frontiers, and composition. Reference Model Qualification
 owns the current compatibility projection and its qualified read-only scope.
-[Status](Status.md) owns the current implemented program/gap view.
+[Status](../../operators.md) owns the current implemented program/gap view.
 
 **Intentionally deferred.** A live multi-program schema, program-admission
 workflow, and physical program store are not established by this entry.
@@ -261,8 +261,8 @@ Recognition ceremony; Role1's ongoing mathematical responsibility remains.
 Failure to notice a composition is a reasoning failure to correct, not
 a reason to turn Recognition into a software gate.
 
-**Applying owners.** [Architecture](Architecture.md) owns its place in the
-success path. [Behavior](Behavior.md) and [Research
+**Applying owners.** [Architecture](../../architecture.md) owns its place in the
+success path. Behavior and [Research
 Protocol](Operations/Research_Protocol.md) own the executive practice.
 
 ### Admission
@@ -321,13 +321,13 @@ The terminal writer remains a mechanical consumer of one exact persisted authori
 Decision; Mission, Strategy, Candidate, review, checkpoint, and operator
 confidence cannot substitute for that Decision or decide mathematical truth.
 
-**Applying owners.** [Architecture](Architecture.md) owns the enduring ordering,
+**Applying owners.** [Architecture](../../architecture.md) owns the enduring ordering,
 independence, correction, and failure model. [Research Protocol](Operations/Research_Protocol.md)
-owns research handling and potential-proof protection. [Contracts](Contracts.md)
+owns research handling and potential-proof protection. [Contracts](../../architecture.md)
 owns the exact case/review/decision and effect boundary. The [Research
 Workspace blueprint](Subsystems/research_workspace/Architecture.md) owns the
-noncanonical storage and recovery boundaries; [Behavior](Behavior.md) and
-[Status](Status.md) own current source and deployment truth.
+noncanonical storage and recovery boundaries; Behavior and
+[Status](../../operators.md) own current source and deployment truth.
 
 **Current implementation boundary.** Admission Case, review, and Decision are
 immutable reserved Evidence meanings in the existing Store/Evidence/CAS owner,
@@ -418,11 +418,11 @@ not mathematical meaning, provenance, independence, or sufficiency. Useful
 mathematical residue remains in the owner whose future decision uses it; there
 is no Residue store.
 
-**Applying owners.** [Architecture](Architecture.md) owns Evidence's logical
-role and proof-strength boundary. [Data](Data.md), [Contracts](Contracts.md),
+**Applying owners.** [Architecture](../../architecture.md) owns Evidence's logical
+role and proof-strength boundary. Data, [Contracts](../../architecture.md),
 and `mission_evidence.py` own current Raw Capture custody and explicit Evidence
-interpretation in the direct workspace. [Security](Security.md) owns
-sensitive-proof handling. [Testing](Testing.md) owns what executable Evidence
+interpretation in the direct workspace. [Security](../../operators.md) owns
+sensitive-proof handling. Testing owns what executable Evidence
 can and cannot establish.
 
 **Authority boundary.** Evidence does not itself authorize Admission, canonical
@@ -454,10 +454,10 @@ exact scope. A structural obstruction is not a generic negative result; it
 requires a general no-go proof for its predefined class. No-Result and invalid
 derivation remain non-refuting.
 
-**Applying owners.** [Architecture](Architecture.md) owns the constitutional
+**Applying owners.** [Architecture](../../architecture.md) owns the constitutional
 meaning and scope rule. [Research Protocol](Operations/Research_Protocol.md)
 owns the current counterexample and route-disposition procedure.
-[Contracts](Contracts.md) owns current claim/refutation and counterexample
+[Contracts](../../architecture.md) owns current claim/refutation and counterexample
 record requirements.
 
 **Intentionally deferred.** Specific theorem-project witnesses, mechanism
@@ -495,10 +495,10 @@ revision. Separately interpreted residue, blocker, prerequisite, non-exclusion,
 changed capability, or changed Context may supply a causal reason for the next
 decision; repeated No-Results count toward nothing.
 
-**Applying owners.** [Architecture](Architecture.md) owns separation of truth,
+**Applying owners.** [Architecture](../../architecture.md) owns separation of truth,
 research yield, and attention. [Research Protocol](Operations/Research_Protocol.md),
-[Contracts](Contracts.md), and current Evidence/Branch/Strategy owners govern
-its application. [Status](Status.md) owns current route dispositions.
+[Contracts](../../architecture.md), and current Evidence/Branch/Strategy owners govern
+its application. [Status](../../operators.md) owns current route dispositions.
 
 **Intentionally deferred.** Historical outcome enum spellings and Campaign
 closeout fields remain provenance. This entry creates no universal
@@ -542,9 +542,9 @@ recombination hooks, or revival conditions. Merge only established semantic
 duplicates while preserving provenance. A material question or leverage change
 uses a linked successor rather than silently rewriting the predecessor.
 
-**Applying owners.** [Architecture](Architecture.md) owns the general identity,
+**Applying owners.** [Architecture](../../architecture.md) owns the general identity,
 continuation, dormancy, succession, and exclusion boundaries.
-[Contracts](Contracts.md), `mission_frontier.py`, and the direct
+[Contracts](../../architecture.md), `mission_frontier.py`, and the direct
 `record_branch` operation own current Branch persistence. [Reference Model
 Qualification](Reference_Model_Qualification.md) preserves only historical
 synthetic assurance.
@@ -624,10 +624,10 @@ agreement, result count, checkpoint creation, or desire for variety cannot.
 Unchanged decision, basis, and reconsideration is a no-op. Local failures never
 become global method, model, Branch-family, or worker penalties.
 
-**Applying owners.** [Architecture](Architecture.md) owns portfolio,
-continuation, dormancy, revival, and supersession meaning. [Contracts](Contracts.md),
+**Applying owners.** [Architecture](../../architecture.md) owns portfolio,
+continuation, dormancy, revival, and supersession meaning. [Contracts](../../architecture.md),
 `mission_frontier.py`, and the direct `record_strategy` operation own current
-Strategy persistence. [Reference Model Qualification](Reference_Model_Qualification.md)
+Strategy persistence. Reference Model Qualification
 preserves only historical synthetic assurance.
 
 **Authority boundary.** Strategy does not itself authorize Admission, canonical
@@ -691,18 +691,18 @@ A Candidate may cite native Executive Epoch provenance or a deliberately
 selected formal Session/Attempt. Native executive reasoning and synthesis do
 not manufacture Session/Attempt ancestry merely to issue a Candidate.
 
-**Applying owners.** [Architecture](Architecture.md) owns the general Candidate
+**Applying owners.** [Architecture](../../architecture.md) owns the general Candidate
 identity and proof boundary. [Research Protocol](Operations/Research_Protocol.md)
-owns candidate handling and potential-proof protection. [Contracts](Contracts.md),
+owns candidate handling and potential-proof protection. [Contracts](../../architecture.md),
 `candidate_revision.py`, `candidate_a1_triage.py`, and the direct
 `record_candidate` operation own current Candidate persistence and source-side
 triage, including Candidate A1. [Reference Model
 Qualification](Reference_Model_Qualification.md) preserves only historical
-synthetic assurance. [Security](Security.md) owns sensitive potential-proof
+synthetic assurance. [Security](../../operators.md) owns sensitive potential-proof
 handling.
 
 **Authority boundary.** No automatic completeness classifier or public-release
-workflow is established by this entry. [Status](Status.md) owns current source,
+workflow is established by this entry. [Status](../../operators.md) owns current source,
 selected-release, use, and outcome truth for Candidate A1 triage and the
 complete-claim Admission route.
 
@@ -800,10 +800,10 @@ qualifications cannot be replaced with directory titles. Unselected and
 genuinely unlinked history remains discoverable outside this maintained account;
 Context is not the sole filter on what the Mission may later recognize.
 
-**Applying owners.** [Architecture](Architecture.md) owns context authority,
-anchoring, and invalidation principles. [Contracts](Contracts.md),
+**Applying owners.** [Architecture](../../architecture.md) owns context authority,
+anchoring, and invalidation principles. [Contracts](../../architecture.md),
 `context_revision.py`, and the direct `record_context` operation own current
-Context revisions. [Reference Model Qualification](Reference_Model_Qualification.md)
+Context revisions. Reference Model Qualification
 preserves only the historical rendering assurance.
 
 **Intentionally deferred.** Admission-review and external-review packaging are
@@ -858,12 +858,12 @@ proposal for a consequential lifecycle decision, a separate Lifecycle
 Historian must test that decision and lineage. A promising mathematical bridge
 then goes to ordinary proof workers and a separate hostile checker.
 
-**Applying owners.** [Architecture](Architecture.md) owns the advisory role,
+**Applying owners.** [Architecture](../../architecture.md) owns the advisory role,
 historical-read semantics, and executive integration boundary. The
-[historical advisory materiality ADR](../../adr/20260831_mathematical_research_historical_advisory_materiality_obligation.md)
+historical advisory materiality ADR
 owns the decision-local action rule; the current shared worker-read contract
 supersedes its former read-access grants.
-[Status](Status.md) owns whether that action rule and access exist in current
+[Status](../../operators.md) owns whether that action rule and access exist in current
 code or deployment.
 
 **Intentionally deferred.** This term creates no persisted Scout entity,
@@ -910,12 +910,12 @@ retrieval is insufficient because the relevant lineage is not selected, the
 executive must assign the Historian before resolving only that decision. This
 decision-local obligation is not an automatic spawn or standing review service.
 
-**Applying owners.** [Architecture](Architecture.md) owns lifecycle relevance,
+**Applying owners.** [Architecture](../../architecture.md) owns lifecycle relevance,
 advisory flow, and executive judgment. The [historical advisory materiality
 ADR](../../adr/20260831_mathematical_research_historical_advisory_materiality_obligation.md)
 owns the decision-local action rule; the current shared worker-read contract
 supersedes its former read-access grants.
-[Status](Status.md) owns current implementation and activation truth.
+[Status](../../operators.md) owns current implementation and activation truth.
 
 **Intentionally deferred.** This term creates no persisted Historian entity,
 second coordinator, persisted or Host-enforced decision gate, standing review
@@ -963,11 +963,11 @@ budget, Attempt count, elapsed deadline, payload ceiling, or research stopping
 rule. `UNKNOWN` remains an open nonsettling fact, and restart reconciliation
 never relaunches the Attempt.
 
-**Applying owners.** [Architecture](Architecture.md) owns the semantic identity
+**Applying owners.** [Architecture](../../architecture.md) owns the semantic identity
 and authority boundary. [Research Protocol](Operations/Research_Protocol.md)
 owns when the explicit formal action is appropriate. `research_core`'s
 `formal_session.py` and `mission_attempt_runtime.py` own the current persisted
-Session and operational bridge. [Worker Host Control](../workstation_control/Subsystems/worker_host_control/INDEX.md)
+Session and operational bridge. Worker Host Control
 and the Workstation Control Research Attempt adapter own concrete Attempt
 effects and custody; no competing local Attempt definition is admitted here.
 
@@ -1028,16 +1028,16 @@ capability that validates and routes typed owner state
 transitions through the writer; it is not the Mission, the Strategy function,
 an adaptive research executive, or a supervisor of Codex cognition.
 
-**Applying owners.** [Architecture](Architecture.md) owns the logical Mission
+**Applying owners.** [Architecture](../../architecture.md) owns the logical Mission
 identity and execution-policy boundary. The
-[Research Workspace subsystem](Subsystems/research_workspace/INDEX.md) and its
-[Architecture](Subsystems/research_workspace/Architecture.md) own Mission
-application. [Status](Status.md) and the
-[workspace Status](Subsystems/research_workspace/Status.md) own current
+Research Workspace subsystem and its
+[Architecture](../../architecture.md) own Mission
+application. [Status](../../operators.md) and the
+[workspace Status](../../operators.md) own current
 implementation and activation truth.
 
 **Current activation boundary.** Source integration or deployment alone does
-not activate a long RH Mission. [Status](Status.md) owns exact runtime truth.
+not activate a long RH Mission. [Status](../../operators.md) owns exact runtime truth.
 Canonical Admission and public effect remain separate owner boundaries and are
 not implied by Mission activation.
 Historical Campaign/Card 11 roots are provenance, not effective Mission roots
@@ -1198,7 +1198,14 @@ or determine scientific investigation boundaries merely because it exists.
 Its adaptation or retirement, including needed historical readers, is an
 applying decision; extension is not assumed.
 
-[Private operational or separate-project material omitted.]
+**Current definition and scope.** An Executive Epoch is one period in which one
+coordinating Codex holds semantic executive authority for a Mission. It binds
+the executive identity, predecessor checkpoint when any, objective, non-goals,
+filesystem/network/effect boundaries, validation criteria, semantic stopping
+conditions, and either one final Continuation Checkpoint or an explicit factual
+failed-before-checkpoint terminal. This describes the historical single-executive arrangement. The repository does not
+assign the epoch a token, elapsed-time, count, compute, content-volume,
+objective-length, tool-count, or request deadline.
 
 Each current epoch begins from an Executive orientation with automatically supplied
 Mission-wide scientific Context independent of Strategy, complete current
@@ -1211,7 +1218,7 @@ Complete current and historical owner material
 remains losslessly addressable through deliberate retrieval; the global private
 reconstruction is not the startup payload. Orientation is a regenerable read
 projection, not a new owner, a numerical research quota or a replacement summary.
-The [Research Workspace contract](Subsystems/research_workspace/Architecture.md#executive-orientation-and-deliberate-retrieval)
+The [Research Workspace contract](../../architecture.md)
 owns its fields and exact-reference boundaries.
 
 A fresh ordinary executive inherits a mathematical position, not a predecessor's
@@ -1312,16 +1319,16 @@ Continuation Checkpoint carries compact
 continuity anchors but owns no semantic meaning; Mission Host owns only
 lifecycle mechanics.
 
-**Applying owners.** [Architecture](Architecture.md) owns semantic authority
-and continuity. The [Research Workspace blueprint](Subsystems/research_workspace/Architecture.md)
-owns identity, ledger, checkpoint, and Host application. [Status](Status.md)
+**Applying owners.** [Architecture](../../architecture.md) owns semantic authority
+and continuity. The [Research Workspace blueprint](../../architecture.md)
+owns identity, ledger, checkpoint, and Host application. [Status](../../operators.md)
 owns implementation truth.
 
 **Current implementation and target delta.** The current source implements the direct executive,
 Context/Evidence/Candidate/Branch/Strategy owners, exact nine-operation
 semantic surface, checkpointed successor rollover, and optional formal Session
 bridge. The genuine-smoke findings and current recovery frontier are recorded in
-[Status](Status.md). Source integration and runtime health do not themselves
+[Status](../../operators.md). Source integration and runtime health do not themselves
 activate a long Mission or establish mathematical progress. Independent Role1
 and investigation executions, scoped appointments and lifetime-preserving
 succession remain selected target work. That distinction does not change the
@@ -1345,7 +1352,7 @@ Routine succession at one responsibility must not automatically terminate
 warranted work at other responsibilities or depend on an obsolete model root
 remaining alive as a hidden parent. This meaning selects no native reparenting
 API, exact process layout or guarantee that all processes survive a shared
-outage. [Participant hosting](../workstation_control/Architecture/RH_Participant_Hosting.md)
+outage. [Participant hosting](../../operators.md)
 owns the full target and its current implementation delta.
 
 Custody of work, scientific responsibility and technical execution control
@@ -1359,61 +1366,13 @@ unresolved effects retain their actual owners and lifecycles. Retirement
 accounts for outstanding dependencies and late outcomes without requiring the
 whole Mission to drain.
 
-[Private operational or separate-project material omitted.]
+Operational pause restricts actual execution at its authorized scope without
+automatically withdrawing the scientific assignment or replacing its holder.
+A deliberate pause remains in force until its authorized release. Restoring capacity alone cannot release it. The Host guide describes local control.
 
-**Current application.** The implemented Host supervises one Mission-wide
-Executive Epoch/root Goal and its native descendants. It may start, resume, wake, stop, or roll an
-already-authorized epoch; observe and mechanically persist a
-controller-constructed checkpoint after the executive has settled consequential
-handoff meaning in its true owners; bind the Mathematical Research-owned
-semantic epoch id to local Goal/thread/process identity; enforce filesystem, network,
-process, and effect boundaries; reconcile explicit cancellation and process
-effects; and expose factual liveness, integrity, provider-capacity,
-containment, cancellation, and uncertain-effect state through the canonical
-Workstation boundary. For native cognition it also observes and hands exact
-explicit assignments and returned material into the existing Mathematical
-Research raw-capture path before destructive cleanup. Formal Attempt artifacts,
-effects, journals, and telemetry remain Workstation Control-owned. The Host
-cannot author or repair capture interpretation or checkpoint meaning. It does
-not enforce repository research budgets or stop useful work on a hidden
-deadline. It exposes the shared research reader to every active Mission worker
-using actual caller/Epoch facts, without read grants, but it cannot decide that
-a historical advisory trigger fired, select the search lens or records, spawn
-the role automatically, or interpret the return.
+The Host supervises participants and reconciles process effects. It does not choose the mathematics, promote a proof or decide that a line of research has stagnated. A healthy process or a high token count is insufficient evidence of progress.
 
-**Truth and non-claim boundary.** A Mission Host cannot select mathematical
-Context, originate or rank Strategy, construct semantic worker assignments,
-interpret Evidence, summarize a new research direction, choose continuation,
-or declare conclusions. Successor-rollover mechanics alone do not make the Host
-a strategist. Process health, token movement, or unattended uptime is not
-mathematical progress.
-
-The Host cannot infer semantic stagnation or stop research because mathematics
-has not changed within an elapsed, token, result, worker, or checkpoint
-interval. That judgment belongs to the responsible scientific role. In the
-current runtime, graceful stop cancels,
-reconciles, and waits without a hidden repository deadline; force-stop is a
-separate explicit operator action against the owned process tree.
-
-**Distinctions and relationships.** Role1 and investigation executives hold
-their distinct scientific responsibilities; the current coordinating Codex
-combines them. The Mission Host is their operational substrate; Mission Controller validates
-typed state transitions; Workstation Control owns concrete Attempts; Admission
-owns canonical promotion. These roles must not collapse into one controller.
-
-[Private operational or separate-project material omitted.]
-
-**Current operating boundary and remaining design.** The target systemd unit is configured disabled with
-`Restart=no`; deployment and each start remain explicit operator actions. The
-actual runtime and verification posture is recorded in [Status](Status.md).
-Canonical mutation, public disclosure, provider expansion, credentials in the
-research shell, and destructive infrastructure effects remain outside the
-Mission Host. The selected participant arrangement defines scoped role
-authority, direct contribution and maintenance, assignment launch/revision/
-withdrawal, and participant custody/control/retirement. Concrete operation
-schemas, native execution and lifetime enforcement, outcome-recovery mechanisms
-and resource decisions remain implementation work. Those gaps do not restore
-the single-root topology as the governing target.
+The scientific roles retain responsibility for interpretation. The Store enforces the rules for each scientific transition. The operator decides when the service may run.
 
 ### Native Research Campaign
 
@@ -1442,9 +1401,9 @@ may be retrieved as provenance and interpreted into current Evidence or Branch
 meaning only through an explicit current owner decision.
 
 **Applying owners.** Historical Campaign documents, receipts, schemas, and Git
-history own what those records meant. [Data](Data.md) owns their current
-read-only provenance status. [Architecture](Architecture.md) and the
-[Research Workspace blueprint](Subsystems/research_workspace/Architecture.md)
+history own what those records meant. Data owns their current
+read-only provenance status. [Architecture](../../architecture.md) and the
+[Research Workspace blueprint](../../architecture.md)
 own the successor Mission model.
 
 **Intentionally excluded.** This term does not universalize Campaign v4,

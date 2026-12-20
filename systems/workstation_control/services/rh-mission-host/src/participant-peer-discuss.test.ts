@@ -291,7 +291,7 @@ test('Scenario 1: solo mode returns disabled/solo_selected and adds zero instruc
     const backend = new FakePeerBackend()
     backend.strategicInstructionId = () => { throw new Error('Solo mode must never resolve peer instructions') }
     const controller = new Role1PeerDeliberationController({
-      missionId: 'mission.example.rh.fixture1',
+      missionId: 'mission.rh.1',
       runtimeDir: dir,
       backend,
     })
@@ -361,7 +361,7 @@ test('Scenario 2: paired begin withholds Role1 draft, exchange 1 reveals draft +
     const backend = new FakePeerBackend()
     backend.responseFn = (_text, _sid) => 'Independent peer view: check conductor 389a1 obstructions.'
     const controller = new Role1PeerDeliberationController({
-      missionId: 'mission.example.bsd.fixture1',
+      missionId: 'mission.bsd.1',
       runtimeDir: dir,
       backend,
     })
@@ -688,7 +688,7 @@ rl.on('line', async (line) => {
 
       // Live ACP + real mcp-stdio-relay.js wire test.
       const sess = await backend.ensureSession({
-        missionId: 'mission.example.rh.fixture1',
+        missionId: 'mission.rh.1',
         holderGeneration: CALLER_A.participantId,
         policy: PAIRED_POLICY,
         existingSessionId: null,
@@ -706,7 +706,7 @@ rl.on('line', async (line) => {
       assert.ok(!peerRuleText.includes('withhold `PEER_VERDICT: CONCUR`'))
       assert.ok(Buffer.byteLength(peerRuleText) < 24 * 1024)
 
-      const controller = new Role1PeerDeliberationController({ runtimeDir: dir, missionId: 'mission.example.rh.fixture1', backend })
+      const controller = new Role1PeerDeliberationController({ runtimeDir: dir, missionId: 'mission.rh.1', backend })
       const context = {
         caller: CALLER_A, turnId: 't1', holderGeneration: CALLER_A.participantId, policy: PAIRED_POLICY,
         storeCut: SAMPLE_STORE_CUT, strategicOrientation: { mission: { purpose: 'EXACT_BSD_PURPOSE' } },
@@ -751,7 +751,7 @@ rl.on('line', async (line) => {
       assert.equal(followup.text.includes(sources[0]!), false)
       await backend.closeSession('role1_strategic')
       const resumed = await backend.ensureSession({
-        missionId: 'mission.example.rh.fixture1', holderGeneration: CALLER_A.participantId,
+        missionId: 'mission.rh.1', holderGeneration: CALLER_A.participantId,
         policy: PAIRED_POLICY, existingSessionId: sess.sessionId, caller: CALLER_A,
       })
       assert.equal(resumed.resumed, true)
@@ -771,7 +771,7 @@ test('Scenarios 4 & 5: enforces max_rounds, expected_revision, closed runs, and 
   await withTempDir('rh-peer-s45-', async (dir) => {
     const backend = new FakePeerBackend()
     const controller = new Role1PeerDeliberationController({
-      missionId: 'mission.example.rh.fixture1',
+      missionId: 'mission.rh.1',
       runtimeDir: dir,
       backend,
     })
@@ -857,7 +857,7 @@ test('Scenarios 6 & 7: handles on_peer_unavailable policies and tracks all 4 tur
     const backend = new FakePeerBackend()
     const pauseEvents: Array<{ reason: string; detail: JsonObject }> = []
     const controller = new Role1PeerDeliberationController({
-      missionId: 'mission.example.rh.fixture1',
+      missionId: 'mission.rh.1',
       runtimeDir: dir,
       backend,
     })
@@ -941,7 +941,7 @@ test('Scenario 9: pause and cold controller reload preserve open deliberation ru
   await withTempDir('rh-peer-s9-', async (dir) => {
     const backend1 = new FakePeerBackend()
     const controller1 = new Role1PeerDeliberationController({
-      missionId: 'mission.example.bsd.fixture1',
+      missionId: 'mission.bsd.1',
       runtimeDir: dir,
       backend: backend1,
     })
@@ -961,7 +961,7 @@ test('Scenario 9: pause and cold controller reload preserve open deliberation ru
     // Cold reload with brand-new controller & backend instances.
     const backend2 = new FakePeerBackend()
     const controller2 = new Role1PeerDeliberationController({
-      missionId: 'mission.example.bsd.fixture1',
+      missionId: 'mission.bsd.1',
       runtimeDir: dir,
       backend: backend2,
     })
@@ -2744,7 +2744,7 @@ rl.on('line', async (line) => {
 
     try {
       const role1Sess = await backend.ensureSession({
-        missionId: 'mission.example.rh.fixture1',
+        missionId: 'mission.rh.1',
         holderGeneration: CALLER_A.participantId,
         policy: PAIRED_POLICY,
         existingSessionId: null,
@@ -2752,7 +2752,7 @@ rl.on('line', async (line) => {
         peerKind: 'role1_strategic',
       })
       const formalSess = await backend.ensureSession({
-        missionId: 'mission.example.rh.fixture1',
+        missionId: 'mission.rh.1',
         holderGeneration: formalScope,
         policy: PAIRED_POLICY,
         existingSessionId: null,

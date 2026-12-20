@@ -1,0 +1,218 @@
+{
+  "case": {
+    "evidence": {
+      "availability_state": "verified_available",
+      "blob_roles": [],
+      "canonical_effect": "none",
+      "evidence_id": "evidence:complete-claim-admission-case:7ad9752b996e9cbc88b4a4e3b446c206832bafe3ec8d3cf837423784b8e11612",
+      "exact_scope": "Admission Case for exact Candidate candidate.participant-admission-fixture@1:82f30eeed13e99dfd1c4cfcfccc780b482adc7f035b0b47758f5dfe97e712565",
+      "limitations": [
+        "canonical result creation remains a separate authorized effect"
+      ],
+      "non_inferences": [
+        "does not authorize public disclosure",
+        "does not change Candidate A1 state",
+        "does not change Mission or Strategy state",
+        "does not change canonical RH truth"
+      ],
+      "retention": "mission_complete_claim_admission",
+      "revision": 1,
+      "rigor": "exact_admission_case_freeze",
+      "security_classification": "workspace_internal",
+      "subject": {
+        "candidate_author_thread_id": "native.l.role1",
+        "candidate_disposition": "disproof",
+        "candidate_ref": {
+          "candidate_id": "candidate.participant-admission-fixture",
+          "digest_sha256": "82f30eeed13e99dfd1c4cfcfccc780b482adc7f035b0b47758f5dfe97e712565",
+          "mission_id": "mission.a1-terminal-rehearsal.disproof",
+          "revision": 1
+        },
+        "canonical_effect": "none",
+        "exact_claim": "Synthetic engineering input purporting to exhibit a nontrivial zero off the critical line.",
+        "mathematical_effect": "none",
+        "mission_effect": "none",
+        "mission_id": "mission.a1-terminal-rehearsal.disproof",
+        "project_id": "project.riemann_hypothesis",
+        "public_effect": "none",
+        "source_closure": [],
+        "strategy_effect": "none",
+        "triage_ref": {
+          "evidence_id": "evidence:candidate-a1-triage:9d802e77f082127d16feb691e3bbe856996e399f482411a0a3fa01ace36b5311",
+          "payload_sha256": "1b0c06b1344da8caf475c89832514efe0d9a74ed93b7de46362d783f6c817dcd",
+          "revision": 1
+        },
+        "triage_reviewer_thread_id": "native.l.assignment.admission-fixture.candidate_a1_reviewer"
+      },
+      "subtype": "complete_claim_admission_case"
+    },
+    "sha256": "60d99687d7cbdf6b210e7928aa9050a64dc92d830d472d120f897eec35ae22f2"
+  },
+  "decision": {
+    "evidence": {
+      "availability_state": "verified_available",
+      "blob_roles": [],
+      "canonical_effect": "none",
+      "evidence_id": "evidence:complete-claim-admission-decision:bb25dbaa12b561e0c03960aa8f180300952bfb5bdf2ac7d104a8125e3c832bef",
+      "exact_scope": "role-disjoint Admission Decision for evidence:complete-claim-admission-case:7ad9752b996e9cbc88b4a4e3b446c206832bafe3ec8d3cf837423784b8e11612@1:60d99687d7cbdf6b210e7928aa9050a64dc92d830d472d120f897eec35ae22f2",
+      "limitations": [
+        "The canonical writer is not invoked by this fixture."
+      ],
+      "non_inferences": [
+        "No RH proof, production authorization or publication follows.",
+        "does not authorize public disclosure",
+        "does not change Mission or Strategy state",
+        "does not change canonical RH truth",
+        "does not rewrite immutable Candidate A1 triage history"
+      ],
+      "retention": "mission_complete_claim_admission",
+      "revision": 1,
+      "rigor": "role_disjoint_exact_complete_claim_admission_decision",
+      "security_classification": "workspace_internal",
+      "subject": {
+        "admitter": {
+          "context_ref": {
+            "context_id": "context:context.participant-admission-fixture",
+            "digest_sha256": "0b74cdec8a4b93ee90625fd13143f5e947e27b8116388a6e87263eb48fc6744e",
+            "revision": 1
+          },
+          "grant_ref": {
+            "digest_sha256": "5899f1df0d93890b55c20b87f79fecd10fe4ca4279ec633e3dc4e709bd49bbc5",
+            "grant_id": "5899f1df0d93890b55c20b87f79fecd10fe4ca4279ec633e3dc4e709bd49bbc5"
+          },
+          "identity": "mission-participant:p.assignment.admission-fixture.admitter:execution.l.assignment.admission-fixture.admitter",
+          "participant_binding": {
+            "assignment_id": "assignment.admission-fixture.admitter",
+            "assignment_revision": 1,
+            "execution_id": "execution.l.assignment.admission-fixture.admitter",
+            "native_thread_id": "native.l.assignment.admission-fixture.admitter",
+            "participant_id": "p.assignment.admission-fixture.admitter",
+            "responsibility_id": "investigation.admission-fixture"
+          },
+          "role": "independent_complete_claim_admitter",
+          "thread_id": "native.l.assignment.admission-fixture.admitter"
+        },
+        "candidate_ref": {
+          "candidate_id": "candidate.participant-admission-fixture",
+          "digest_sha256": "82f30eeed13e99dfd1c4cfcfccc780b482adc7f035b0b47758f5dfe97e712565",
+          "mission_id": "mission.a1-terminal-rehearsal.disproof",
+          "revision": 1
+        },
+        "canonical_effect": "none",
+        "canonical_result_binding": {
+          "candidate_disposition": "disproof",
+          "candidate_ref": {
+            "candidate_id": "candidate.participant-admission-fixture",
+            "digest_sha256": "82f30eeed13e99dfd1c4cfcfccc780b482adc7f035b0b47758f5dfe97e712565",
+            "mission_id": "mission.a1-terminal-rehearsal.disproof",
+            "revision": 1
+          },
+          "case_ref": {
+            "evidence_id": "evidence:complete-claim-admission-case:7ad9752b996e9cbc88b4a4e3b446c206832bafe3ec8d3cf837423784b8e11612",
+            "payload_sha256": "60d99687d7cbdf6b210e7928aa9050a64dc92d830d472d120f897eec35ae22f2",
+            "revision": 1
+          },
+          "exact_claim": "Synthetic engineering input purporting to exhibit a nontrivial zero off the critical line.",
+          "result": "disproved",
+          "review_ref": {
+            "evidence_id": "evidence:complete-claim-admission-review:b197c0a0df1fc567cc661b07ccbf6b4c09d6906b35aa0ecfe678689acd15eba2",
+            "payload_sha256": "6b5ccea3e6393b895220d232ac797fab55c06626e1ce9fc1aa9d5b614bab3ef3",
+            "revision": 1
+          },
+          "target": "riemann_hypothesis"
+        },
+        "case_ref": {
+          "evidence_id": "evidence:complete-claim-admission-case:7ad9752b996e9cbc88b4a4e3b446c206832bafe3ec8d3cf837423784b8e11612",
+          "payload_sha256": "60d99687d7cbdf6b210e7928aa9050a64dc92d830d472d120f897eec35ae22f2",
+          "revision": 1
+        },
+        "cited_basis": [],
+        "decision_basis": "Fixed synthetic decision input bound to the actual persisted Case and Review.",
+        "disposition": "authorize_exact_delta",
+        "mathematical_effect": "none",
+        "mission_effect": "none",
+        "mission_id": "mission.a1-terminal-rehearsal.disproof",
+        "objections": [],
+        "public_effect": "none",
+        "review_ref": {
+          "evidence_id": "evidence:complete-claim-admission-review:b197c0a0df1fc567cc661b07ccbf6b4c09d6906b35aa0ecfe678689acd15eba2",
+          "payload_sha256": "6b5ccea3e6393b895220d232ac797fab55c06626e1ce9fc1aa9d5b614bab3ef3",
+          "revision": 1
+        },
+        "strategy_effect": "none"
+      },
+      "subtype": "complete_claim_admission_decision"
+    },
+    "sha256": "868972cac65e0a581740445a1a30d0e6009d1325b0199cc0bb4bf2226c3f3f15"
+  },
+  "review": {
+    "evidence": {
+      "availability_state": "verified_available",
+      "blob_roles": [],
+      "canonical_effect": "none",
+      "evidence_id": "evidence:complete-claim-admission-review:b197c0a0df1fc567cc661b07ccbf6b4c09d6906b35aa0ecfe678689acd15eba2",
+      "exact_scope": "independent Admission Review of evidence:complete-claim-admission-case:7ad9752b996e9cbc88b4a4e3b446c206832bafe3ec8d3cf837423784b8e11612@1:60d99687d7cbdf6b210e7928aa9050a64dc92d830d472d120f897eec35ae22f2",
+      "limitations": [
+        "Engineering fixture only; canonical mutation remains separate."
+      ],
+      "non_inferences": [
+        "No real independent mathematical review is claimed.",
+        "does not authorize public disclosure",
+        "does not change Candidate A1 state",
+        "does not change Mission or Strategy state",
+        "does not change canonical RH truth"
+      ],
+      "retention": "mission_complete_claim_admission",
+      "revision": 1,
+      "rigor": "independent_exact_complete_claim_admission_review",
+      "security_classification": "workspace_internal",
+      "subject": {
+        "candidate_ref": {
+          "candidate_id": "candidate.participant-admission-fixture",
+          "digest_sha256": "82f30eeed13e99dfd1c4cfcfccc780b482adc7f035b0b47758f5dfe97e712565",
+          "mission_id": "mission.a1-terminal-rehearsal.disproof",
+          "revision": 1
+        },
+        "canonical_effect": "none",
+        "case_ref": {
+          "evidence_id": "evidence:complete-claim-admission-case:7ad9752b996e9cbc88b4a4e3b446c206832bafe3ec8d3cf837423784b8e11612",
+          "payload_sha256": "60d99687d7cbdf6b210e7928aa9050a64dc92d830d472d120f897eec35ae22f2",
+          "revision": 1
+        },
+        "cited_basis": [],
+        "disposition": "no_material_objection",
+        "mathematical_effect": "none",
+        "mission_effect": "none",
+        "mission_id": "mission.a1-terminal-rehearsal.disproof",
+        "objections": [],
+        "public_effect": "none",
+        "review_finding": "Fixed synthetic review input over the exact Case; actual reviewer cognition is not exercised.",
+        "reviewer": {
+          "context_ref": {
+            "context_id": "context:context.participant-admission-fixture",
+            "digest_sha256": "0b74cdec8a4b93ee90625fd13143f5e947e27b8116388a6e87263eb48fc6744e",
+            "revision": 1
+          },
+          "grant_ref": {
+            "digest_sha256": "8a7491b5cd30a7f2ab9da79670c41e1b3a435d59678a937867c8b66bf79f69ec",
+            "grant_id": "8a7491b5cd30a7f2ab9da79670c41e1b3a435d59678a937867c8b66bf79f69ec"
+          },
+          "identity": "mission-participant:p.assignment.admission-fixture.admission_reviewer:execution.l.assignment.admission-fixture.admission_reviewer",
+          "participant_binding": {
+            "assignment_id": "assignment.admission-fixture.admission_reviewer",
+            "assignment_revision": 1,
+            "execution_id": "execution.l.assignment.admission-fixture.admission_reviewer",
+            "native_thread_id": "native.l.assignment.admission-fixture.admission_reviewer",
+            "participant_id": "p.assignment.admission-fixture.admission_reviewer",
+            "responsibility_id": "investigation.admission-fixture"
+          },
+          "role": "independent_complete_claim_admission_reviewer",
+          "thread_id": "native.l.assignment.admission-fixture.admission_reviewer"
+        },
+        "strategy_effect": "none"
+      },
+      "subtype": "complete_claim_admission_review"
+    },
+    "sha256": "6b5ccea3e6393b895220d232ac797fab55c06626e1ce9fc1aa9d5b614bab3ef3"
+  }
+}

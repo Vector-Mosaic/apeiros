@@ -28,7 +28,7 @@ else:  # Direct invocation of the installed runtime.py remains supported.
 
 
 MODEL_ID = "Qwen/Qwen3-Embedding-8B"
-MODEL_REVISION = "0000000000000000000000000000000000000000"
+MODEL_REVISION = "1d8ad4ca9b3dd8059ad90a75d4983776a23d44af"
 DIMENSIONS = 4096
 VECTOR_ENCODINGS = ("json", "f32-le-base64")
 MAX_TOKENS = 32768  # Published embedding context; not the larger base config.

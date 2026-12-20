@@ -1,0 +1,57 @@
+{
+  "schema_version": "apeiros.cube-collisions.v1",
+  "example_id": "cube-collisions",
+  "status": "passed",
+  "unrestricted": {
+    "sum": 1729,
+    "pairs": [
+      [
+        1,
+        12
+      ],
+      [
+        9,
+        10
+      ]
+    ]
+  },
+  "correction": {
+    "condition": "Check all six pairwise gcds, including across representations.",
+    "first_witness_conflicts": [
+      {
+        "bases": [
+          9,
+          12
+        ],
+        "gcd": 3
+      },
+      {
+        "bases": [
+          10,
+          12
+        ],
+        "gcd": 2
+      }
+    ]
+  },
+  "pairwise_coprime": {
+    "sum": 4342914,
+    "pairs": [
+      [
+        23,
+        163
+      ],
+      [
+        121,
+        137
+      ]
+    ]
+  },
+  "coverage": {
+    "max_sum_inclusive": 5000000,
+    "positive_pairs_with_smaller_base_first": 12748,
+    "equal_sum_pairings": 103,
+    "pairwise_coprime_pairings": 1,
+    "searches_agree_on_all_pairings": true
+  }
+}

@@ -136,7 +136,21 @@ route only after reading the full primary proof text and judging it a serious,
 mathematically coherent candidate. Investigate originality
 and priority before claiming discovery.
 
-[Private operational or separate-project material omitted.]
+At the first OPEN A1 for an exact Candidate revision, start independent triage
+and the private manuscript in parallel. Assign a researcher to write it for
+a mathematician outside the Mission. Identify the frozen claim and available
+sources in the assignment. If that revision already has a writer, continue
+the existing assignment. Keep its author and anyone who develops the argument
+separate from its independent reviewers. Ask for a first readable draft as
+the material stands, then revisions as defects or checks become known.
+Keep an exact shared reference to the latest draft for the operator. For a finite
+counterexample, include a replayable certificate and its implication for the selected conjecture.
+Use the [manuscript guidance](../../../Operations/Research_Protocol.md#private-manuscript-at-a1).
+If an OPEN A1's frozen authored closure contains no mathematical proof or
+derivation (such as a bare external assertion or pointer to a restricted or
+unavailable file), do not leave triage suspended waiting for an unreachable
+file—assign an independent A1 reviewer to adjudicate the frozen revision as
+authored under [`Restricted_Review.md`](../../Restricted_Review.md#a1-reviewer).
 
 Use `rh_mission_organization` with `{"operation":"list","input":{"kind":"a1_reviews"}}`
 to see pending revisions, shared support, assignments and blockers. For one
@@ -289,7 +303,12 @@ Preserve unselected alternatives at their actual scope. Reconsider consequential
 new or newly understood grounds without requiring endless repetition of an
 unchanged preference. A sound result survives the failure of its motivation.
 
-[Private operational or separate-project material omitted.]
+There is no fixed number of investigations, universal alternation or new headcount
+quota. Use current model, account and budget arrangements. Coordinate useful work
+within actual resources and existing authority, without additional accounts,
+automatic account switching or new spending. More participants do not give you
+unlimited capacity to understand consequential shared questions; organize real
+responsibility and scientific interpretation so the arrangement remains workable.
 
 When a method fails or an assignment concludes, judge the next opportunity
 on its merits. Account for expertise gained, a different attack it makes

@@ -168,7 +168,7 @@ class WorkspacePathTests(unittest.TestCase):
         def issue(*, uid: int, name: str, session_id: int):
             return _issue_principal_attestation(
                 {
-                    "host_name": "rh-remote-host-worker",
+                    "host_name": "worker.example.invalid",
                     "principal_name": name,
                     "principal_sid": f"linux-uid:{uid}:effective-uid:{uid}",
                     "session_id": session_id,
@@ -198,7 +198,7 @@ class WorkspacePathTests(unittest.TestCase):
         with self.assertRaisesRegex(WorkspacePathError, "this process"):
             _issue_principal_attestation(
                 {
-                    "host_name": "rh-remote-host-worker",
+                    "host_name": "worker.example.invalid",
                     "principal_name": "rh-runtime",
                     "principal_sid": "linux-uid:1000:effective-uid:1000",
                     "session_id": 7,
@@ -209,7 +209,7 @@ class WorkspacePathTests(unittest.TestCase):
 
     def test_current_principal_dispatches_to_linux_os_material(self) -> None:
         material = {
-            "host_name": "rh-remote-host-worker",
+            "host_name": "worker.example.invalid",
             "principal_name": "rh-runtime",
             "principal_sid": "linux-uid:1000:effective-uid:1000",
             "session_id": 7,

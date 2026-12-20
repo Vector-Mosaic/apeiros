@@ -1,136 +1,69 @@
-# First derivative sign for elliptic curves
+# Audit a first-derivative enclosure
 
-The `eight` CPU operation accepts **one or more** elliptic curves over the
-rationals. It encloses `L'(E,1)` for the supplied physical model, conductor and
-odd functional equation (root number −1). Degree 3 or 8 selects a Taylor
-polynomial. Second and third derivatives require a different computation.
-An interval containing zero leaves the sign inconclusive. This calculation
-establishes no rank and publishes no Mission result.
+[replay.py](replay.py) computes an enclosure for `L′(E,1)` on supplied
+minimal elliptic curves with root number −1. An interval containing zero
+leaves the sign open. Polynomial degrees 3 and 8 are approximation settings.
+The calculation establishes no higher derivative, rank or general theorem.
 
-Use the [installed launcher and calculation plan](../README.md). The
-entrypoint's `usage` gives `managed.eight`, `managed.eightRows` and
-`managed.eightExampleFiles`. The example below uses a public curve and
-does not require historical Mission materials.
+## Run a public control
 
-## Input files
-
-Write one row of whitespace-separated ASCII decimal integers per line,
-without headers. Declare captures for `curves`, `bad` and optional
-`fallback` in that order. Keep file paths relative to the private
-calculation directory.
-
-| File | Fields | Meaning |
-|---|---|---|
-| models | d a1 a2 a3 a4 a6 N P T | A unique integer label, the minimal **physical** Weierstrass equation, its conductor, included prime frontier and maximum coefficient index. Supply the twist itself, with no further character to apply. |
-| bad | d p a_p | Every prime dividing N and its bad Euler trace, including zero. |
-| fallback | d M | Optional full coefficient and prime cutoff for a stronger check if the previous enclosure includes zero. |
-
-For the public curve \(y^2+y=x^3-x\), put the following row in `models.txt`.
-
-```text
-1 0 0 1 -1 0 37 98304 98304
-```
-
-Put this row in `bad.txt`.
-
-```text
-1 37 -1
-```
-
-A corresponding `eight-parameters.json` for the read-only estimate is
-
-```json
-{"operation":"eight","curves":"models.txt","bad":"bad.txt","priority":2,
- "layout":"auto","schedule":"auto","tail":"wheel30","traceReuse":"auto"}
-```
-
-Add the verified `calculationPackage` to the parameters for the managed
-run. The [program and input instructions](../README.md#retain-the-program-and-inputs)
-show how to bind both files and the source separately.
-
-The arithmetic domain is \(3\le P\le T<2^{36}\), \(T<(P+1)^2\).
-Both original rows and selected cutoffs must satisfy it. Check that the
-data represent the intended twist. The numerical controls check the equation,
-minimality, conductor, root number, every bad local factor and sampled
-prime traces against [PARI/GP](https://pari.math.u-bordeaux.fr/dochtml/html/Elliptic_curves.html#ellminimalmodel).
-These checks cannot identify which curve the research question intended.
-
-## Choose bounds and execution
-
-Omitting scale selectors requests the supplied cutoffs. Choose at most one
-of these changes to the primary calculation. They leave the physical
-conductor unchanged.
-
-| Parameter | Effect |
-|---|---|
-| `prefix` | Override both cutoffs with one integer. For a degree-eight control use `"degree":8,"prefix":98304`. |
-| `pilotDivisor` | Divide each cutoff by an integer greater than one, rounding down. Check the resulting range before using a pilot. |
-| `fraction` | Multiply both by a positive fraction below one, such as `"7/8"`, rounding down. Choose the fraction for the particular margins under study. |
-
-Degree three is the default. Degree eight raises the selected prime
-frontier to the selected T and includes every prime through T. With degree
-three, `fallback` can name a file of unique `d M` rows. Each label must occur
-in the models. Use \(\text{selected }T \le M < 2^{36}\). A listed curve
-gets a second pass with degree eight and `P=T=M` only if its primary
-enclosure contains zero. The pilot selectors do **not** shrink M. Check
-the resulting fallback cost. A forced degree-eight run takes no fallback file.
-
-Each choice recomputes omitted-prime and tail bounds at its actual scope.
-A weaker enclosure that excludes zero still settles the sign. If it is
-inconclusive, the original or stronger frontier is a separate calculation.
-Preserve the bound and the inputs behind each decision.
-
-The first `priority` input rows run before the rest, including their
-triggered fallbacks. The default is two. Within that order, `schedule`
-controls which curves can run together.
-
-| Schedule | Work assignment |
-|---|---|
-| `auto` (default) | Share the selected workers among ready blocks. If a whole group exceeds observed RAM, split it into fitting batches. Process the largest prime frontiers first within each group, keeping related rows together where possible. This preserves the requested mathematical scope. |
-| `dynamic` | Use the same worker pool and require the whole group to fit. |
-| `serial` | Process one curve at a time. |
-| `groups` | Balance rows by descending P among fixed teams. |
-
-`workers` defaults to the current affinity set. `lanes` selects the team
-size in `serial` and `groups`, default 16, bounded by `workers`. A result
-lists the actual `automaticBatches` in automatic mode. Output rows retain
-declaration order. After a stop, different available RAM can change the
-batches. It cannot change the covering trace source, row cutoffs or saved
-block identities.
-
-`traceReuse="auto"` derives overlapping prime traces only when the
-[physical equations prove a quadratic twist](twists.md). No other curve
-is needed. A lone or unrelated curve takes the direct path. The weaker
-of two frontiers limits reuse. A longer target continues with a direct
-search. Check `traceSource` and `sharedPrimes` on each affected result.
-That count includes the exceptional primes evaluated separately within
-the shared prefix. Set `traceReuse="direct"` for a matching direct control.
-
-`backend="auto"` selects the eight-prime AVX-512 IFMA trace search where
-supported. `"scalar"` selects its portable implementation. `"ifma"`
-requires processor support. The moment reducers independently use the
-available arithmetic instructions.
-
-`traceSpan` is the maximum number of prime positions per checkpoint.
-By default choose the largest power of two at most the largest selected
-prime cutoff divided by twice the number of lanes on the job or team.
-Include declared fallback cutoffs. Clamp this choice between 16,384 and
-4,194,304 positions. `termSpan` defaults to 8,388,608 coefficient
-positions before bin alignment, with at most 2,048 bins per checkpoint.
-Explicit sizes must be positive and at most \(2^{24}\) and
-\(2^{24}-32768\) respectively. Use identical sizes for byte comparisons.
-Regrouping complete bins can alter the last digits of an outward-rounded
-enclosure. Compare the underlying moment stream and check both bounds in
-that case.
-
-## Memory, storage and scale
-
-Use the same parameters and actual files in the calculation directory.
-Set `entry` to the absolute CPU entrypoint returned by the Host.
+On x86-64 Linux install GNU Make, a C++20 compiler, development headers and
+libraries for FLINT 3, GMP and MPFR, PARI/GP on PATH, Python 3.11+ and
+python-flint 0.8.0. From this directory build into fresh scratch space.
+The input is the public curve `y² + y = x³ − x`.
 
 ```sh
-/usr/bin/python3 -I -B "$entry" estimate < eight-parameters.json
+set -eu
+src="$PWD"
+work="$(mktemp -d)"
+make -j"$(nproc)" OUT="$work/libeight.so"
+cd "$work"
+printf '%s\n' '1 0 0 1 -1 0 37 98304 98304' > models.txt
+printf '%s\n' '1 37 -1' > bad.txt
+python3 -B "$src/replay.py" estimate --curves models.txt --bad bad.txt > estimate.json
+cat estimate.json
+python3 -B "$src/replay.py" run --curves models.txt --bad bad.txt \
+    --lib "$work/libeight.so" --state "$work/state" > result.json
+python3 -B "$src/audit.py" --curves models.txt --bad bad.txt \
+    --lib "$work/libeight.so" --state "$work/state" > audit.json
+python3 -B - <<'PY'
+import json
+from pathlib import Path
+r, a = [json.loads(Path(name).read_bytes()) for name in ("result.json", "audit.json")]
+if not (r["status"] == "completed" and a["status"] == "checked" and
+        r["run"] == a["run"] and a["samePythonDriver"] and
+        r["completed"] == r["total"] == a["blocks"] and
+        len(a["checks"]) == len(r["results"]) == 1 and
+        r["results"][0]["decision"] == a["checks"][0]["decision"] == "positive"):
+    raise ValueError("public curve check failed")
+print("positive on the public curve", a["blocks"], "blocks checked")
+PY
 ```
+
+[The audit](audit.py) checks committed blocks and coverage, recomputes
+the enclosure and verifies the decision. The control above covers 98,304
+coefficients. [controls.py](controls.py) supplies additional direct and
+PARI/GP comparisons. Keep the implementation, inputs and entire state directory
+together. After a graceful stop, repeat the identical run against that
+directory, then repeat the audit. A changed bound or function needs new state.
+
+## Input and scale
+
+Use one line of ASCII decimal integers per row, without headers.
+
+| File | Fields |
+|---|---|
+| `--curves` | Unique integer label, `a1 a2 a3 a4 a6` of the minimal model, conductor `N`, prime cutoff `P` and coefficient cutoff `T` |
+| `--bad` | Label, prime dividing `N`, bad Euler trace, with every bad prime present including zero traces |
+| `--fallback` | Optional label and full stronger cutoff `M` used as `P=T=M` on an inconclusive result |
+
+Use the actual twisted model if applicable. Require `3 ≤ P ≤ T < 2^36`
+and `T < (P+1)²`. Review `replay.py run --help` for scale, packing,
+batching and recovery options. Examine the estimate and available resources
+before committing to a larger calculation. Changing inputs calls for new
+arithmetic checks. Check the conductor, sign and omitted terms separately.
+
+## Memory, storage and scale
 
 The estimate reads the models, cutoffs and visible memory limits without
 generating prime lists or allocating the tables. Compare `estimatedPeakBytes`
@@ -194,88 +127,6 @@ It is independent of the chosen in-memory index. Each signed trace fits by
 the Hasse bound, including the special values at bad primes. The
 [checkpoint reader](twists.md#checkpoint-reconstruction) restores the
 original signed integers and checks their digest.
-
-The managed default `checkpoints="grouped"` lets workers whose results
-are waiting at the same time publish those blocks together. Choose
-`checkpoints="files"` to save each logical block separately. The
-standalone `replay.py` defaults to individual files. Pass
-`--checkpoints grouped` there to match a managed run. Keep the
-selection fixed during recovery.
-A worker receives its next block only after publication. A stop drains
-current blocks and can repeat at most one unpublished block per active
-worker after an abrupt loss. Each pack contains a digest-bound directory
-of names, offsets and lengths followed by the original blocks. Each
-block retains its checksums and job identity, including the donor if
-applicable. The completed count always refers to logical blocks.
-`checkpointFiles` counts the physical files in the block directory.
-Pack membership can change from run to run. Both the original run
-and the audit require the same block coverage and mathematical checks.
-
-`checkpointPayloadBytesUpper` bounds the combined trace and moment
-payloads before framing. It counts all declared rows, including fallbacks,
-at their respective maximum widths without credit for shared traces.
-Inspect `tracePayloadBytesUpper` and `momentPayloadBytesUpper` per row.
-Estimate the additional framing, metadata and file allocation on the
-target volume from a pilot with the selected block sizes.
-
-A fully covered twist target stores the identity of the source
-block and the digest of its complete transformed stream in place of a
-duplicate prime payload. Partial overlaps retain full target blocks.
-Check free space on both guest and physical volume. Removing a pilot
-selector requests the original declared bounds. Confirm those bounds and
-the cost through verification before committing substantial resources.
-
-## Recovery and observations
-
-Read the [managed calculation](../README.md#launch-check-and-share) by its
-original identifiers. The computation reports `checked_blocks`. Its total
-can grow when an inconclusive primary row activates a declared fallback.
-The audit starts a new counter in `audited_curves` including each triggered
-fallback. Use the matching unit and elapsed time. A trace block, coefficient
-block and omitted-prime block can have very different costs. The latest
-sample alone cannot establish liveness or completion.
-
-The private numerical state contains `run.json`, checksummed `blocks/`,
-`events.jsonl` and `progress.json`. After a stop request the runner stops
-admitting blocks. At most one active block per numerical lane can still
-finish, plus pending short checks. A verified saved receipt includes
-`checkpoint.tar` with the run binding and committed blocks. Resume through
-the Host with the original parameters, code, package and inputs. Recovery
-checks identities, hashes and ranges, rebuilds the temporary index and
-computes missing blocks. It repeats the independent prefix check even
-if GP returned a partial response at the stop. An unpublished block may repeat. If stopped
-during the audit, the saved calculation supports repeating the audit.
-Investigate mismatches, duplicate contributions or corruption before
-attempting to continue. Preserve suspect material.
-
-## Check the result
-
-A completed receipt lists `run.json`, `result.json` and `audit.json`.
-Match `run` across result and audit, check `status="completed"` on the result
-and `status="checked"` with `samePythonDriver=true` on the audit. Match
-`completed` and `total` to the audit's `blocks`. Compare `results` against
-`checks` in order by `label`, `degree` and `decision`. Preserve the primary
-and any fallback rows and verify the selected P and T against the intended
-scope.
-
-The [audit](audit.py) checks every committed block, coverage and order,
-repeats contractions and error calculations and repeats the decision using
-integer endpoints. It divides the selected workers among independent
-curves when memory permits. The parent publishes progress as curves
-finish and returns checks in result order. A stop releases all readers
-before checkpointing. It compares the recorded trace stream in a high window
-ending at each P with PARI, and the moment prefix with PARI coefficients
-and unbounded integer arithmetic. The full recontraction uses the original
-native mathematics. The independent checks cover the selected windows
-reported as `gpFrontier` and `independentPrefixTerms`.
-
-Use the two signed `enclosureNumerators` over `denominator`, \(2^{192}\).
-The decimal `approximate` fields are for display. A strictly positive lower
-endpoint certifies a positive sign. A strictly negative upper endpoint
-certifies a negative sign. Otherwise the program reports `inconclusive`.
-The result retains the finite, omitted-prime and tail contributions, exact
-digests and aggregate lane seconds. Lane seconds can exceed elapsed time.
-For end-to-end comparisons include launch, setup, audit and collection.
 
 ## Arithmetic and controls
 

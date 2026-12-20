@@ -1,5 +1,3 @@
-[Private operational or separate-project material omitted.]
-
 # Fresh executive opening and independent scientific responsibility
 
 This chapter develops the fresh executive opening within the [research
@@ -832,7 +830,7 @@ observations establish neither the necessity of every revision, a missed
 connection under any alternative encounter, eventual success of the proposed
 mathematics nor complete understanding of all work under Strategy. Exact
 activity and public-argument evidence remain at their retained observation
-owners, referenced from [Status](../Status.md#selected-executive-opening--october-27).
+owners, referenced from [Status](../../../operators.md).
 
 The design preserves the scientific opportunity shown by that episode without
 claiming an unavailable counterfactual about its best preparation. It removes
@@ -854,7 +852,7 @@ In particular, the implemented discovery search is lexical over selected
 fields; raw mathematical bodies are not automatically indexed by that search.
 Traversal follows recorded relationships. Neither operation alone notices a
 missing parameter condition or discovers an averaging relationship. The
-[workspace architecture](../Subsystems/research_workspace/Architecture.md)
+[workspace architecture](../../../architecture.md)
 owns those actual interfaces and limits. Positive encounter must use them for
 mathematical investigation rather than equating a search result or recorded
 link with recognition.
@@ -865,7 +863,7 @@ and ordered whole-treatment portions. The existing private pager carries the
 complete selected snapshot, including Strategy and qualifications; partitioning
 does not choose scientific significance or create a readiness gate. This source
 capability is distinct from its qualification, deployment and actual scientific
-use, as recorded in [Status](../Status.md). It does not establish automatic
+use, as recorded in [Status](../../../operators.md). It does not establish automatic
 comprehension or remove the need for wider encounter.
 
 There is no Host-enforced full-review-completed gate to disable. The
@@ -885,6 +883,6 @@ finding, not a reason to claim the target was already proven superior.
 
 The scientific purpose and selected behavioral distinction are settled. Actual
 implementation, faithful delivery and effectiveness remain separate questions,
-with their current state owned by [Status](../Status.md). These boundaries
+with their current state owned by [Status](../../../operators.md). These boundaries
 preserve both serious ambition and truthful claims about what the Mission has
 actually achieved.

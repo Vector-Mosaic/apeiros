@@ -838,7 +838,7 @@ export class ParticipantCalculations {
     if (!path.isAbsolute(options.directory)) throw new Error('calculation_directory_invalid')
     string(options.missionId)
     this.deliveryOperations = new ParticipantOperationCustody(path.join(options.directory, 'delivery-operations'))
-    this.deployment = options.deployment ?? new CalculationDeployment({})
+    this.deployment = options.deployment ?? new CalculationDeployment()
   }
   private locked<T>(id: string, action: () => Promise<T>): Promise<T> {
     const result = (this.tails.get(id) ?? Promise.resolve()).then(action)

@@ -2,7 +2,7 @@
 
 This chapter develops the global-reasoning and interaction account within the
 [Research Method](../Research_Method.md), subordinate to the Mission purpose,
-proof constitution and system boundaries in [Architecture](../Architecture.md).
+proof constitution and system boundaries in [Architecture](../../../architecture.md).
 It explains an intended mathematical capability, not a claim that the live
 Mission already realizes it consistently. Shared scientific record meanings
 remain in [Vocabulary](../Vocabulary.md), and actual research, review and
@@ -1242,6 +1242,6 @@ empirical questions. The separately developed [selected opening](Executive_Openi
 now applies these concepts to fresh executive inheritance, encounter and
 commitment; it does not settle every other behavioral boundary. Existing
 scientific and operating owners retain their applicable boundaries, and
-[Status](../Status.md#selected-executive-opening--october-27) distinguishes
+[Status](../../../operators.md) distinguishes
 selected documentation from deployment and observed behavior. Their presence
 does not establish that this research method is being realized well.

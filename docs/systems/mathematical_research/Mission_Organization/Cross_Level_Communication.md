@@ -1,6 +1,6 @@
-[Private operational or separate-project material omitted.]
-
 # Cross-level communication and continuing responsibility
+
+> This reference includes design decisions and earlier execution models. See the [operator guide](../../../operators.md) for supported launch, controls and recovery in the portable edition.
 
 This chapter develops direct scientific engagement within the selected
 [Mission organization](../Mission_Organization.md). Role1 can examine and

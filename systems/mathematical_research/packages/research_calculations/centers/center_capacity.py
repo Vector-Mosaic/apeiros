@@ -21,7 +21,7 @@ else:
         sys.path.pop(0)
 
 MATRIX = geo.ROWS * geo.COLUMNS * geo.WIDTH
-# Observed peak of one active native center on the workstation worker, including
+# Observed peak of one active native center on a reference worker, including
 # charged cache. Price additional schedule and pattern storage separately.
 SINGLE = 1_470_017_536
 SELECTORS = 4 * geo.SUPPORT

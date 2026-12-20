@@ -252,10 +252,10 @@ class ReleaseNativeRuntimeTests(unittest.TestCase):
             self.assertIsNone(native._INSTALLED_RUNTIME_COMPATIBILITY.get())
             self.assertEqual(dict(os.environ), {})
 
-    def test_cleared_host_observer_and_backup_cli_dispatch_receive_only_bound_runtime(self):
+    def test_cleared_host_and_opening_cli_dispatch_receive_only_bound_runtime(self):
         for verb, owner in (("host-bridge", "_run_host_bridge"),
-                            ("owner-create-asr0a-backup", "_run_owner_create_asr0a_backup"),
-                            ("owner-inspect-asr0a-backup", "_run_owner_create_asr0a_backup")):
+                            ("owner-genesis", "_run_owner_genesis"),
+                            ("owner-initialize-scientific-context", "_run_owner_scientific_context_initialization")):
             with self.subTest(verb=verb):
                 def dispatched(*_args, **_kwargs):
                     self._assert_runtime()
@@ -273,9 +273,9 @@ class ReleaseNativeRuntimeTests(unittest.TestCase):
     def test_dispatch_failure_restores_environment_and_identical_explicit_selection(self):
         explicit = dict(zip(runtime._LIBRARY_ENV, (str(self.library), self.digest)))
         with patch.dict(os.environ, explicit), patch.object(TOOL, "REPO_ROOT", self.root), \
-                patch.object(TOOL, "_run_owner_asr0a_preflight", side_effect=ValueError("fixture failure")), \
+                patch.object(TOOL, "_run_owner_genesis", side_effect=ValueError("fixture failure")), \
                 patch.object(TOOL, "_emit"):
-            self.assertEqual(TOOL.main(["owner-asr0a-preflight", "--request", "unused.json"]), 2)
+            self.assertEqual(TOOL.main(["owner-genesis", "--request", "unused.json"]), 2)
             self.assertEqual({key: os.environ.get(key) for key in explicit}, explicit)
 
     def test_discovery_feed_cli_keeps_qualified_legacy_reader_scope(self):

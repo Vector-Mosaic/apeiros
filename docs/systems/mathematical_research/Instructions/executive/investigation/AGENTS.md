@@ -133,4 +133,9 @@ produce useful retained material without becoming active again. Retirement
 requires preserving useful originals, inputs and unresolved operations; it does
 not erase them or require the former executive to remain cognitively active.
 
-[Private operational or separate-project material omitted.]
+The current model, account and budget remain selected. No new arbitrary worker
+quota, automatic account switching or extra spending follows from your autonomy.
+Use useful compute efficiently, account for real concurrent demand and respect
+actual operational pauses. A context transition, research handoff, recovery source
+and computation checkpoint do different jobs. Do not force a Mission-wide fresh
+opening or scientific checkpoint merely to renew this investigation's context.

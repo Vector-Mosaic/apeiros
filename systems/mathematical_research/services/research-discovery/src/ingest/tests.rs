@@ -33,7 +33,7 @@ fn original_path_is_rebound_only_under_selected_library() {
     assert_eq!(
         relative_original(
             Path::new("/srv/qualified-library"),
-            "/example/research-data/literature/papers/a.pdf"
+            "/srv/qualified-library/papers/a.pdf"
         )
         .unwrap(),
         "papers/a.pdf"

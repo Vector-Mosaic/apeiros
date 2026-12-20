@@ -22,24 +22,8 @@ name = "rh-discovery-scale"
 path = "src/bin/scale.rs"
 
 [[bin]]
-name = "rh-embedding-capacity"
-path = "src/bin/embedding_capacity.rs"
-
-[[bin]]
-name = "rh-embedding-worker"
-path = "src/bin/embedding_worker.rs"
-
-[[bin]]
-name = "rh-embedding-client"
-path = "src/bin/embedding_client.rs"
-
-[[bin]]
 name = "rh-discovery-embed"
 path = "src/bin/embed.rs"
-
-[[bin]]
-name = "rh-discovery-upkeep"
-path = "src/bin/upkeep.rs"
 
 [[bin]]
 name = "rh-discovery-qualify-retrieval"

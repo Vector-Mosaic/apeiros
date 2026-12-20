@@ -1,93 +1,67 @@
-# research-core
+# Research Core
 
-`research-core` is the Mathematical Research package for proof-neutral research
-state, autonomous Mission and formal Session semantics, durable Evidence,
-operational control, recovery, and exact settlement. It does not decide whether
-a mathematical claim is true, publish a result, or silently promote work into
-the canonical mathematical record.
+A scientific workspace holds a Mission and its changing mathematical
+record. A Git commit fixes the initial charter. A **project commit**
+counts a committed scientific or organizational change in that workspace.
+A candidate and an admitted claim have separate identities. A revision
+and digest let another participant recover the precise argument under
+discussion even if later work supersedes it.
 
-Formal execution is an optional, explicit Host operational action. It is not a
-tenth Mission semantic operation and is never an automatic scheduler. Its
-current lifecycle is:
+Start with the [architecture](../../../../docs/architecture.md) and
+[offline review](../../../../docs/reproducing.md). For a persistent
+**inactive** project, use the preparation utility below.
 
-1. The coordinating executive explicitly identifies one exact `formal_request`
-   selected by the current Strategy through its `selected_bet_sha256`. Only an
-   explicit corrected retry adds a non-empty correction basis.
-2. Mathematical Research deterministically creates or replays the open
-   revision-one formal Session from the exact current Mission, Strategy,
-   selected bet, and Context facts. The WorkspaceStore persists it before any
-   provider effect.
-3. The Host constructs the Attempt intent from protected runtime facts, the
-   immutable release, current Mission policy, and the exact persisted Context.
-   The model cannot author provider parameters, tools, paths, credentials,
-   limits, clocks, identities, or digests.
-4. Workstation Control prepares, dispatches, and reconciles the one concrete
-   Attempt. Its Attempt-owned durable worker survives a replacement controller
-   process; restart observes the same running or terminal Attempt and never
-   relaunches it.
-5. Mathematical Research accepts operational facts only after fresh
-   `verify_result()` and sealed-artifact verification. Verified files are
-   retained through exact file-backed Raw Capture; this boundary creates zero
-   Evidence, Admission, canonical, public, or mathematical meaning.
-6. Only a known `succeeded` or nonretryable `fenced` Attempt with an eligible
-   verified result can settle the Session. A known `failed`, `cancelled`, or
-   `force_stopped` Attempt preserves its exact result and Raw Capture but leaves
-   the Session open; only an explicit materially corrected request may create a
-   distinct successor Attempt under that same immutable Session. `UNKNOWN`,
-   active, mismatched, or unverifiable results remain factual custody and cannot
-   retry. Fenced or late output remains evidence-only even when the nonretryable
-   fenced result closes the Session; no fake receipt or artifact is
-   manufactured.
-7. Exact replay after a lost reply reuses the Session, Attempt, Raw Capture,
-   and any terminal revision rather than duplicating or automatically retrying
-   any of them. Retry has no count ceiling, but every successor requires its own
-   explicit correction basis and a material operational or readiness change.
+## Prepare an inactive foundation
 
-This boundary uses owner-rooted Mission, Strategy, selected-bet, Context,
-formal-Session, executive-authority, Attempt, source, capability, containment,
-provider, and execution-policy identities. Agents pursue the Mission directly
-with the applicable mathematical context and tools allowed by its execution
-envelope. Owner authorization governs resource, credential, infrastructure,
-destructive, and public-disclosure boundaries.
+From a clean checkout, use the same unprivileged account and Linux
+dependencies as the [Core demo](../../../../docs/reproducing.md#2-reproduce-the-review-and-handoff).
+Pick a private workspace outside every Git checkout and existing Store.
 
-The reusable safety properties remain strict:
-
-- one canonical WorkspaceStore writer and CAS-bound transitions;
-- stable Mission, Session, Attempt, authorization, and coordination identity;
-- persist-before-effect dispatch and reconciliation without relaunch after
-  restart;
-- exact source, provider, configuration, capability, Context, and policy
-  binding;
-- append-only Attempt journaling, cancellation, fencing, and reconciliation;
-- complete sealed-artifact custody with settlement-time reopen and rehash;
-- explicit uncertainty, provenance, collision checks, alerts, and holds;
-- no automatic Strategy, canonical-state, proof, publication, or public effect.
-
-The repository adds no token, elapsed-time, Attempt-count, worker-count,
-tool-count, output-size, Context-size, objective-length, RPC, shutdown, or other
-research ceiling to this operation. Polling cadence is a transport fact, not a
-deadline. Graceful cancellation calls the Workstation cancellation path and
-waits without hidden escalation; explicit force-stop is a distinct operator
-choice against the exact owned process tree and also has no hidden deadline.
-
-The package now supplies the direct Mission owner, Strategy-selected formal
-request discovery, deterministic Session owner, persisted Context staging, and
-the explicit formal-Attempt controller. The controller still chooses no
-Strategy, Context, synthesis, Evidence meaning, Admission, or mathematical
-result: the coordinating executive owns those semantic decisions. The absence
-of an automatic formal scheduler is deliberate and must not be confused with
-proof or research completion.
-
-Canonical documentation:
-
-- `docs/systems/mathematical_research/INDEX.md`
-- `docs/systems/mathematical_research/Architecture.md`
-- `docs/systems/mathematical_research/Contracts.md`
-- `docs/systems/mathematical_research/Operations/Research_Protocol.md`
-- `docs/systems/mathematical_research/Subsystems/research_workspace/INDEX.md`
-
-Stable repository validation entrypoint:
-
-```text
-python scripts/tools/validate_mathematical_research.py validate --root .
+```bash
+set -euo pipefail
+umask 077
+python3 -IB tools/apeiros.py build
+state=$(mktemp -d)
+foundation=(python3 -IB tools/apeiros.py run -- python3 -IB scripts/tools/prepare_research_mission.py
+            --workspace-root "$state/foundation" --source-commit "$(git rev-parse HEAD)")
+"${foundation[@]}" prepare
+"${foundation[@]}" inspect
 ```
+
+Check for `prepared_inactive`, `operating_mode` equal to
+`inactive_foundation`, project commit 0 and a null writer epoch. Preparing
+the same foundation again checks the existing binding. A different source
+or another project cannot silently adopt it. The command leaves the
+workspace in the directory named by `$state`. Choose persistent storage
+for work you want to keep.
+
+The foundation has no active participant or attached provider. The
+`read` operation requires a configured Discovery source. For a standalone
+search exercise, use [the demo with Discovery](../../../../docs/reproducing.md#3-add-retrieval-from-the-same-investigation).
+The [Host installer](../../../workstation_control/services/rh-mission-host/README.md#initialize-one-workspace)
+opens a different fresh workspace. Give it an absent path.
+
+## Reading the implementation
+
+| Question | Code |
+| --- | --- |
+| What is the target and how is it pinned? | [Target](research_core/scientific_target.py) · [Snapshot](research_core/canonical_snapshot.py) · [Opening](research_core/opening_science.py) |
+| How does one participant's operation enter the system? | [Interface](research_core/mission_interface.py) · [Operation contract](research_core/mission_operation_contract.py) |
+| What protects a writer and a transition? | [Operation lease](research_core/workspace_operation_lease.py) · [Store](research_core/workspace_store.py) · [Organization](research_core/mission_organization.py) |
+| How do scientific records and derived indexes relate? | [Evidence](research_core/evidence_store.py) · [Native dispatch](research_core/native_store.py) · [Index implementation](native_index_engine/src/lib.rs) · [Discovery feed](research_core/discovery_feed.py) |
+| What can a reviewer actually do? | [Formal assignment](research_core/formal_assignment.py) · [Intermediate authority](research_core/intermediate_admission_authority.py) · [Complete claim](research_core/complete_claim_admission.py) |
+
+Core implementations also contain readers and recovery helpers for earlier
+workspace formats. No migration from a private site is part of this release.
+Use the documented entry points. Direct edits to SQLite tables, embedded
+evidence or revision files can invalidate the record.
+
+## Run the native index tests
+
+```sh
+cargo test --locked --manifest-path systems/mathematical_research/packages/research_core/native_index_engine/Cargo.toml --lib
+```
+
+Four large calibration exercises are marked ignored by the crate.
+[Python tests](../../../../docs/reproducing.md#more-checks) exercise the
+scientific interfaces and invariants that surround native dispatch.

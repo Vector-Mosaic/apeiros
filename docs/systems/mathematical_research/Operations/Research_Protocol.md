@@ -1,5 +1,3 @@
-[Private operational or separate-project material omitted.]
-
 # Mathematical Research Protocol
 
 ## Purpose and authority
@@ -9,8 +7,8 @@ interprets results, learns from failure, synthesizes across branches, and
 handles potential proof/disproof material.
 
 It does not authorize deployment, provider/infrastructure lifecycle, canonical
-mutation, public disclosure, or destructive effects. [Architecture](../Architecture.md)
-owns the research constitution, [Contracts](../Contracts.md) owns the exact
+mutation, public disclosure, or destructive effects. [Architecture](../../../architecture.md)
+owns the research constitution, [Contracts](../../../architecture.md) owns the exact
 owner/operation contracts, and Workstation Control owns concrete execution
 effects.
 
@@ -38,8 +36,8 @@ Mission-wide Strategy belongs to the current Role1. The full
 [interfaces](../Mission_Organization/Agent_Interfaces.md),
 [concurrent-change account](../Mission_Organization/Concurrent_Change.md) and
 [succession](../Mission_Organization/Continuity_And_Succession.md) govern that
-organization; [Contracts](../Contracts.md#participant-organization-and-scientific-contracts)
-owns its scientific interfaces and [Status](../Status.md) distinguishes source,
+organization; [Contracts](../../../architecture.md)
+owns its scientific interfaces and [Status](../../../operators.md) distinguishes source,
 selected production, qualification and observed behavior. Historical V1 native
 delegation and Executive-Epoch checkpoint contracts retain their original
 read/recovery scope; they are not the current participant procedure.
@@ -53,7 +51,7 @@ qualification gates, or closeout receipts.
 Pursue the theorem named in the authenticated Mission purpose. For the
 [BSD project](../../../../systems/mathematical_research/projects/birch_swinnerton_dyer/README.md),
 this means proving rank equality for every elliptic curve over the rationals
-or giving a rigorous counterexample. The [RH project](../Architecture.md#rh-project-profile)
+or giving a rigorous counterexample. The [RH project](../../../architecture.md)
 retains its own target and mathematical records. Choose work on the selected
 conjecture according to what it can establish:
 
@@ -146,8 +144,8 @@ An unbound or locally unavailable view is an explicit awareness limit, not
 permission to infer a Context or reconstruct every retained owner. Successful
 owner-write results already expose the exact changed meaning; a material
 result does not require a full `orient` after every operation. The
-[Context constitution](../Architecture.md#purpose-shaped-context-and-derived-execution-views) owns the full behavior;
-[Status](../Status.md) distinguishes source
+[Context constitution](../../../architecture.md) owns the full behavior;
+[Status](../../../operators.md) distinguishes source
 support from verified or deployed behavior.
 
 The opportunity portfolio is a disposable comparison view, not a queue. It may
@@ -175,7 +173,7 @@ do not exhaust the discovery space.
 
 ## Bounded historical advisory assignments
 
-The [historical advisory materiality ADR](../../../adr/20260831_mathematical_research_historical_advisory_materiality_obligation.md)
+The historical advisory materiality ADR
 defines two executive-delegated assignment modes: Historical Opportunity Scout
 and Lifecycle Historian. The shared organization owner records their actual
 advisory assignments and participants; these modes introduce no separate
@@ -184,7 +182,7 @@ They use the same full shared-research reader as other participants. Their
 advisory Context and assignment focus the work, not source access. Attributed
 contributions and interpretations use the supplied scientific operations within
 their actual role and authority; advisory work grants no Mission-wide Strategy
-or formal-review decision power. [Status](../Status.md) owns exact release,
+or formal-review decision power. [Status](../../../operators.md) owns exact release,
 runtime, activation and use truth.
 
 Alongside its own substantive opening encounter above, the executive
@@ -248,7 +246,7 @@ within their respective responsibilities without retyping every contribution.
 Mission-wide Strategy remains Role1's decision; formal review, closeout and
 effective succession retain their separate owners. The advisory sequence
 creates no automatic owner mutation, handoff gate or transfer of direction.
-The [participant contract](../Contracts.md#participant-organization-and-scientific-contracts)
+The [participant contract](../../../architecture.md)
 and [agent interfaces](../Mission_Organization/Agent_Interfaces.md) own those
 effect-specific permissions.
 
@@ -418,7 +416,7 @@ worth retaining, not as a required disposition for every output.
 When one ordinary Evidence result has an explicitly authored unfinished
 scientific continuation and necessary opening exposure, the narrow
 `scientific_continuation` publication preserves that pair atomically under
-the [existing writer contract](../Contracts.md#narrow-scientific-continuation-publication).
+the [existing writer contract](../../../architecture.md).
 Do not turn this into a whole-synthesis transaction, a duty for every result,
 or a reason to delay immediate Candidate/A1 preservation. Independent valid
 siblings survive a Context failure; completed research is not rerun merely to
@@ -618,7 +616,7 @@ as protection for an operational stop, or treat a saved recovery source as
 permission to resume. Historical Executive-Epoch checkpoints remain readable
 at their exact recorded cuts. Their versions, derived unresolved pointers,
 retrieval materializations and retained reopening/closeout procedure belong to
-the [historical checkpoint contract](../Contracts.md#checkpoint-and-recovery-contract),
+the [historical checkpoint contract](../../../architecture.md),
 not the current participant handoff procedure.
 
 ## Intermediate lemmas and corrections
@@ -771,7 +769,16 @@ inputs, checker and instructions for independent replay. Explain why verifying
 that finite object settles the assertion. Use mathematical notation and
 ordinary prose that carry their meaning without access to Mission records.
 
-[Private operational or separate-project material omitted.]
+Preserve each material draft and any certificate as a private scientific Capture.
+Give each revised draft its own Evidence record and cite the preceding artifact.
+Give Role1 the exact artifact reference, Candidate revision, and current review
+standing. When the independent review arrives, cite the reviewer's actual
+reconstruction and identify what it settles. Keep an invalidated draft linked
+to its objection. Identify a repaired claim as a new revision. At an admitted
+verdict include the exact latest manuscript and verification materials in the
+private handoff to the operator. Filing, reviewing and recording a decision can
+proceed while writing continues. the operator controls sharing, publication and
+any public claim of priority.
 
 For the exact mathematical dependencies actually relied on by an Admission
 Case, require:
@@ -823,36 +830,7 @@ Review by digest and records why the inference reaches the frozen target.
 The Decision carries no objections and permits only the exact symmetric project
 result bound to that Candidate and Decision. The separate writer applies it.
 
-The exclusive operator-mediated writer applies that delta only while the
-retained Mission is inactive at its authenticated predecessor. Current
-participants use achieved Host quiescence and the exact Store cut; the
-historical Executive-Epoch route retains its latest durable checkpoint. The
-[Admission contract](../Contracts.md#admission-canonical-mutation-and-disclosure-boundary) and
-[Host operator boundary](../../workstation_control/Operations/remote-host_RH_Mission_Host.md#complete-claim-admission-and-canonical-result-deployed-capability)
-own the actual readback, custody and canonical-effect checks.
-
-Rebinding the exact committed result admits no successor. A separate explicit
-start under the same service principal can establish one same-Mission end-stage
-assignment bound to that result's exact digest. It does not replace Role1 or
-revive ordinary research. The assignment may read the needed shared science,
-recover original operation outcomes and record the warranted final Strategy
-closeout. It may use direct organic helpers to read, check, draft and assist
-with exact finalization within its own permissions and the one-generation rule.
-The participant remains responsible; the Host settles its helper family through
-the existing lifecycle. Closeout cannot create independent continuing
-assignments, appoint successors, start research calculations, contribute new
-research or invoke a historical checkpoint. Once that Strategy is effective,
-a later exact-purpose terminal-custody start can only drain and reconcile existing
-original execution, without another assignment, dispatch or Strategy. The
-historical route retains its actual closeout-only Epoch/checkpoint protocol.
-Source qualification and installed operator acceptance remain separate facts.
-
-Admission creates the canonical result; the canonical result warrants closeout.
-Never use closeout as evidence for Admission or proof validity.
-Canonical admission does not itself authorize public disclosure. Disclosure is
-a separate owner decision. A rejecting Decision never enters this operator-
-mediated writer route; preserving that exclusive effect boundary is
-intentional.
+A complete-target decision is distinct from a change to the canonical project files. That operator step and the historical closeout deployment are outside the portable release. Retain the exact reviewed evidence, objections and decision for the operator. Admission has no public effect. Only the operator decides on disclosure.
 
 ## Historical recovery
 
@@ -874,11 +852,7 @@ the recurring coordinator may only observe, diagnose, report, and propose that
 action. Current participant pause seeks achieved quiescence and reconciles
 original operation outcomes while preserving needed outputs, registered
 calculation continuity and material custody without a hidden deadline.
-The [production operator's standing recovery grant](../../workstation_control/Operations/remote-host_RH_Mission_Host.md#standing-authority-to-recover-the-live-mission)
-covers force-quitting a stuck service to continue the same Mission. Deliberate terminal
-force-stop remains a separate explicit containment action. Researchers report
-errors and continue useful work within their authority rather than invoking
-either Host control.
+Researchers report errors within their assigned authority. Only the local operator controls this service.
 
 Provider usage exhaustion, machine failure, network loss, or interruption
 causes an operational recovery problem, not a mathematical verdict. Preserved

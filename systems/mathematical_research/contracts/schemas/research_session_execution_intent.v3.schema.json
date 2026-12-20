@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://apeiros.example.invalid/schemas/mathematical_research/research_session_execution_intent.v3.schema.json",
+  "$id": "https://vectormosaic.local/schemas/mathematical_research/research_session_execution_intent.v3.schema.json",
   "title": "Mathematical Research Mission Session Execution Intent v3",
   "type": "object",
   "additionalProperties": false,

@@ -2,11 +2,11 @@
 
 This chapter develops the composition and correction account of the
 [research method](../Research_Method.md), within the
-[Architecture](../Architecture.md). It explains how findings change the
+[Architecture](../../../architecture.md). It explains how findings change the
 mathematical work surrounding the investigation that produced them, how
 separately correct results become jointly usable, and what corrections or
 improvements do to existing uses. The
-[proof constitution](../Architecture.md#proof-constitution) and
+[proof constitution](../../../architecture.md) and
 [Vocabulary](../Vocabulary.md) retain the exact scientific-authority and
 Admission boundaries. This account does not create a record schema, dependency
 registry, automatic propagation mechanism, or mandatory integration stage.

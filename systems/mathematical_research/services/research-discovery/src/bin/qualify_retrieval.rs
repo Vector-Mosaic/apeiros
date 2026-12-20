@@ -432,7 +432,7 @@ fn usage() -> Value {
         "signals":"SIGTERM/SIGINT finish and save the in-flight request, then stop. Resume with the identical plan, needs, executable and output. A forced loss can repeat only the uncommitted read; recorded failures require diagnosis, not automatic replay.",
         "output":"Private directory: frozen manifest, profile bindings, exact paired request/response files, progress.jsonl. Existing changed/failed results refuse reuse.",
         "example_plan":{"source_ref":"exact-admitted-source","socket":"/private/reader.sock","index_id":"exact-index","snapshot":1,
-            "binding":{"project_id":"project.riemann_hypothesis","mission_id":"mission.example.rh.fixture6","root_identity":"exact-root","project_commit_cut":15208},
+            "binding":{"project_id":"project.example","mission_id":"mission.example","root_identity":"exact-root","project_commit_cut":12},
             "needs_path":"/private/strong_vector_needs.json","partitions":["development"],"limit":10,
             "profiles":[{"id":"baseline","ranking_profile":"legacy_cosine_v1"},{"id":"strong"}]},
         "qualification":"No rankings or numerical scores establish theorem truth, applicability, absence, complete recall or Mission-level improvement."})

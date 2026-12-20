@@ -32,7 +32,7 @@ from research_core.research_model import deep_thaw  # noqa: E402
 class CandidateA1TriageTests(unittest.TestCase):
     def candidate_ref(self, **overrides) -> CandidateA1Ref:
         values = {
-            "mission_id": "mission.example.rh.fixture6",
+            "mission_id": "mission.rh.autonomous.6",
             "candidate_id": "candidate.rh.complete.1",
             "revision": 3,
             "digest_sha256": "a" * 64,
@@ -42,7 +42,7 @@ class CandidateA1TriageTests(unittest.TestCase):
 
     def evidence_ref(self, **overrides) -> EvidenceRevisionRef:
         values = {
-            "mission_id": "mission.example.rh.fixture6",
+            "mission_id": "mission.rh.autonomous.6",
             "evidence_id": "evidence.hostile-review.1",
             "revision": 2,
             "digest_sha256": "b" * 64,

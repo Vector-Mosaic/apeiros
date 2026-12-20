@@ -1,7 +1,7 @@
-"""Partition a researcher's finite calculation inside its existing Goal.
+"""Partition a researcher's finite calculation in a local workspace.
 
 Run the callback in persistent forked processes. Only the coordinator writes
-the stream and Host receipt. Check the actual intervals independently of
+the stream and receipt. Check the actual intervals independently of
 dispatch order before crediting a checkpoint or completed calculation.
 """
 from __future__ import annotations
@@ -113,7 +113,7 @@ def _scan(path, spec, expected, count, *, copy=None, collect=None, observe=None)
 
 
 def verify(path, receipt):
-    """Check a local or shared completed stream against its original Host receipt.
+    """Check a local or shared completed stream against its original local receipt.
 
     Return ordered (lo, hi, value) triples. The caller obtains the trustworthy
     receipt and independently checks that its program and inputs are intended.
@@ -258,14 +258,14 @@ def _compute(spec, monitor, progress, output, compute, inputs):
     return initial, done, total, expected["identity"]
 
 
-def run(compute):
-    """Run compute(lo, hi, options, inputs) from an inline Host program."""
-    spec, destination, monitor = managed.begin()
+def run(compute, request):
+    """Run compute(lo, hi, options, inputs) under a local execution request."""
+    spec, destination, monitor = managed.begin(request)
     issue = "dependency_mismatch"
     work = None
     try:
         monitor.sample()
-        require(calculate.installed()[0] == spec["parameters"]["calculationPackage"],
+        require(calculate.source_pin() == spec["parameters"]["calculationPackage"],
                 "calculation package changed")
         issue = "input_invalid"
         _layout(spec)

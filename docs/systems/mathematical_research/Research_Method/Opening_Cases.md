@@ -1,5 +1,3 @@
-[Private operational or separate-project material omitted.]
-
 # Illustrative executions of the executive opening
 
 These cases develop the selected [executive opening](Executive_Opening.md)
@@ -686,7 +684,7 @@ itself as visibly. The general responsibilities and selected behavior remain
 those of the linked primary opening chapters; these illustrations supply
 neither a new runtime mechanism nor empirical verification.
 
-The [research workspace](../Subsystems/research_workspace/Architecture.md)
+The [research workspace](../../../architecture.md)
 provides independently authored scientific Context, complete Strategy,
 current and historical reads, retained-material discovery and exact-source
 access. Inventory and search expose descriptors; the search is lexical over
@@ -706,7 +704,7 @@ unaffected inquiry follow the actual dependence. The Host source now provides
 larger selected accounts through an explicitly partial initial item and exact
 header and whole-treatment portions. The private pager preserves the selected
 snapshot, qualifications and authored order; it does not decide what the
-executive understands or must investigate. [Status](../Status.md) keeps source,
+executive understands or must investigate. [Status](../../../operators.md) keeps source,
 qualification, deployment and behavioral evidence separate. Physical capacity
 still cannot silently justify removing qualifications, replacing mathematics
 with headlines or claiming unlimited initial context.

@@ -1,6 +1,6 @@
-[Private operational or separate-project material omitted.]
-
 # Concurrent work and consequential change
+
+> This reference includes design decisions and earlier execution models. See the [operator guide](../../../operators.md) for supported launch, controls and recovery in the portable edition.
 
 This chapter applies [Mission organization](../Mission_Organization.md) and
 [agent interfaces](Agent_Interfaces.md) while investigations, scientific
@@ -11,11 +11,11 @@ corrections and affected reliance. The scientific
 requirements retain their shared meanings. The
 [continuing-work owner](Continuity_And_Succession.md) owns assignment and
 responsibility transitions, and
-[participant hosting](../../workstation_control/Architecture/RH_Participant_Hosting.md)
+[participant hosting](../../../operators.md)
 owns native custody, control and retirement.
 
 This is the selected target. Current storage, caller and Epoch contracts remain
-separately described in [Contracts](../Contracts.md); selected applying
+separately described in [Contracts](../../../architecture.md); selected applying
 semantics are not evidence that independently managed participants already
 implement them.
 
@@ -471,7 +471,7 @@ whether a disputed publication actually committed.
 These rules preserve entrusted work without an unrestricted tail of old
 executive intentions. The [assignment and succession owner](Continuity_And_Succession.md)
 applies them to launch, revision and withdrawal; the
-[hosting owner](../../workstation_control/Architecture/RH_Participant_Hosting.md#recovery-through-the-original-execution)
+[hosting owner](../../../operators.md)
 applies them to original execution, control and custody.
 
 ## Independent effects and atomic scientific publication

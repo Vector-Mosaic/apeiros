@@ -198,13 +198,8 @@ pub fn bound_original(root: &Path, relative: &str, expected_sha256: &str) -> Res
 }
 
 fn relative_original(root: &Path, recorded: &str) -> Result<String> {
-    // Acquisition manifests are portable records. Their declared collection
-    // root was /example/research-data/literature; staging may mount that library at a
-    // different explicitly configured root. Never resolve the recorded host path.
-    let path = Path::new(recorded);
-    let rel = path
-        .strip_prefix(root)
-        .or_else(|_| path.strip_prefix("/example/research-data/literature"))?;
+    // Accept only paths recorded under the operator's selected library.
+    let rel = Path::new(recorded).strip_prefix(root)?;
     if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
         return Err(error("unsafe manifest path"));
     }

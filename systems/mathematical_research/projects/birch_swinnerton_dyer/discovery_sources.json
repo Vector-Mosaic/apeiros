@@ -1,0 +1,148 @@
+{
+  "kind": "open_originals",
+  "project_id": "project.birch_swinnerton_dyer",
+  "scope": "Selected full-text BSD sources. Each locator identifies a useful passage within its exact edition and the mathematical scope to check when using it.",
+  "files": [
+    {
+      "id": "source.wiles_clay_bsd",
+      "status": "reference_only",
+      "title": "The Birch and Swinnerton-Dyer Conjecture",
+      "authors": [
+        "Andrew Wiles"
+      ],
+      "edition": "Clay Mathematics Institute official problem description, five-page PDF",
+      "publication": {
+        "title": "The Millennium Prize Problems",
+        "year": 2006,
+        "recorded_url": "https://www.claymath.org/wp-content/uploads/2022/02/MPPc.pdf",
+        "relation": "Publication of Wiles's description in the Clay volume. Page locators in this record refer to the separately paginated official PDF."
+      },
+      "source_url": "https://www.claymath.org/wp-content/uploads/2022/05/birchswin.pdf",
+      "sha256": "c25dc966dd0051a60ac04593aef344d8aa89a51abedccbedadc5dc42099ddc6a",
+      "bytes": 142908,
+      "pages": 5,
+      "recorded_locator": "Page 2, Conjecture and Remark 1 on the leading coefficient. Page 4, Theorem for analytic rank zero or one.",
+      "verification": "Checked the two statements against the PDF. Page 2 uses an incomplete L-series. The finitely many omitted Euler factors are regular and nonzero at s = 1, so restoring them preserves the order of vanishing. Their values matter for the leading coefficient. On page 4 the hypothesis is on the analytic order of vanishing.",
+      "rights_qualification": "Public copy from the official problem site, retained for private mathematical research. Link to the original for external distribution."
+    },
+    {
+      "id": "source.bhargava_skinner_zhang_bsd_majority",
+      "status": "reference_only",
+      "title": "A majority of elliptic curves over Q satisfy the Birch and Swinnerton-Dyer conjecture",
+      "authors": [
+        "Manjul Bhargava",
+        "Christopher Skinner",
+        "Wei Zhang"
+      ],
+      "edition": "arXiv:1407.1826v2",
+      "publication_year": 2014,
+      "recorded_url": "https://arxiv.org/abs/1407.1826v2",
+      "source_url": "https://arxiv.org/pdf/1407.1826v2",
+      "sha256": "035f471e70fd44377a196a763bb0a499926bbc0725d1a005d9b519e7b1ccef04",
+      "bytes": 230480,
+      "pages": 17,
+      "recorded_locator": "Pages 1–2, height convention, Theorems 1 and 2, equation (1). Sections 2.1–2.4 give the local conditions and Selmer inputs.",
+      "verification": "In equation (1) the lower limit exceeds 66.48% for curves ordered by the authors' naive height. The joint condition is equality of ranks and finiteness of the Tate–Shafarevich group. Applying a result to an individual curve requires its own hypotheses.",
+      "rights_qualification": "Public versioned arXiv copy retained for private research. Link to the versioned paper for external distribution."
+    },
+    {
+      "id": "source.castella_hsieh_kato_rank_two",
+      "status": "reference_only",
+      "title": "On the non-vanishing of generalized Kato classes for elliptic curves of rank two",
+      "authors": [
+        "Francesc Castella",
+        "Ming-Lun Hsieh"
+      ],
+      "edition": "29-page manuscript on Castella's UCSB site",
+      "publication": {
+        "title": "Forum of Mathematics, Sigma",
+        "year": 2022,
+        "doi": "10.1017/fms.2021.85",
+        "relation": "The journal version appeared in 2022. Page locators in this record refer to the author's manuscript."
+      },
+      "source_url": "https://web.math.ucsb.edu/~castella/Kato.pdf",
+      "sha256": "c227f5e1469c7f5f3dd87add38087f7be14c4d1112b53eb8919d78a764273e17",
+      "bytes": 649165,
+      "pages": 29,
+      "recorded_locator": "Page 2, exact sequence relating rational points, the Selmer group and Sha. Page 4, section 1.2 and Theorem A (1.9)–(1.10). Page 5, Theorem B. Section 6, numerical examples.",
+      "verification": "Under the setup and hypotheses of Theorem A, nonvanishing of the specified generalized Kato class implies Selmer dimension two. The reverse implication also requires nonzero localization. For a rational-point conclusion the Sha term in the exact sequence matters. Theorem B uses the order of an anticyclotomic p-adic L-function. The BSD target concerns the complex L-function.",
+      "rights_qualification": "Public manuscript from the author's site retained for private research. Link to the author copy for external distribution."
+    },
+    {
+      "id": "source.gross_zagier_heegner_derivatives",
+      "status": "reference_only",
+      "title": "Heegner points and derivatives of L-series",
+      "authors": [
+        "Benedict H. Gross",
+        "Don B. Zagier"
+      ],
+      "edition": "Inventiones mathematicae 84 (1986), 225–320, journal scan on Zagier's MPIM site",
+      "publication_year": 1986,
+      "doi": "10.1007/BF01388809",
+      "source_url": "https://people.mpim-bonn.mpg.de/zagier/files/doi/10.1007/BF01388809/fulltext.pdf",
+      "sha256": "8afee839cdc0e2056c6dcbe348e39c0a6aa27344125d8c3b80dd735f2e6d9521",
+      "bytes": 4395679,
+      "pages": 96,
+      "recorded_locator": "Physical page 6 (journal p. 230), chapter I section 6, Theorem (6.3). Physical page 7 (journal p. 231), section 7 on modular parametrization and the order-one application.",
+      "verification": "The height formula is for the character component of the Heegner divisor and the derivative of the corresponding character-twisted L-series. The paper distinguishes heights over the Hilbert class field, the imaginary quadratic field and Q. Read the original equations for the normalizing factors.",
+      "readability": "All pages have a text layer over a scan. Extracted formulas visibly corrupt symbols and normalizations. Consult the source image for exact mathematics.",
+      "rights_qualification": "Author-hosted copy of the Springer journal article used for private research. Link to the DOI or original site for external distribution."
+    },
+    {
+      "id": "source.zhang_selmer_heegner_indivisibility",
+      "status": "reference_only",
+      "title": "Selmer groups and the indivisibility of Heegner points",
+      "authors": [
+        "Wei Zhang"
+      ],
+      "edition": "63-page 2014 manuscript on Zhang's MIT site",
+      "publication_year": 2014,
+      "source_url": "https://math.mit.edu/~wz2113/math/online/Kconj.pdf",
+      "sha256": "8382dbd133388390fbbd0d6730d84e5bf24100a6418ed3cd12737a63b2a38ae3",
+      "bytes": 516472,
+      "pages": 63,
+      "recorded_locator": "Pages 3–5 define the Kolyvagin classes, the local ramification hypothesis and Theorem 1.1. Sections 9, 10 and 11 apply the system to indivisibility, the rank-one p-part and Selmer groups.",
+      "verification": "Theorem 1.1 proves nonvanishing of some derived class modulo p. Its hypotheses include the specified imaginary quadratic field and conductor factorization, surjective residual representation, ordinary p at least five, coprimality, and the stated ramification hypothesis. The conclusion quantifies over squarefree products of Kolyvagin primes.",
+      "readability": "All pages have a text layer. Its mathematical font maps symbols poorly in plain text. Check formulas against the page images.",
+      "rights_qualification": "Public author manuscript retained for private research. Link to the author's site for external distribution."
+    },
+    {
+      "id": "source.skinner_multiplicative_converse",
+      "status": "reference_only",
+      "title": "A converse to a theorem of Gross, Zagier, and Kolyvagin",
+      "authors": [
+        "Christopher Skinner"
+      ],
+      "edition": "arXiv:1405.7294v1",
+      "publication_year": 2014,
+      "recorded_url": "https://arxiv.org/abs/1405.7294v1",
+      "source_url": "https://arxiv.org/pdf/1405.7294v1",
+      "sha256": "9e4650618c83394c400a10e990759f9fba42113eedc79fe2fcbe029d6c8381ff",
+      "bytes": 259635,
+      "pages": 23,
+      "recorded_locator": "Page 2, Theorem A prime, the elliptic curve case. The introduction explains how Iwasawa theory detects a Heegner point.",
+      "verification": "For a semistable E/Q of algebraic rank one with finite Sha, the theorem gives analytic rank one if E has nonsplit multiplicative reduction at an odd prime or split multiplicative reduction at two distinct odd primes. Both the reduction conditions and the finiteness hypothesis matter in using the converse.",
+      "rights_qualification": "Public versioned arXiv copy retained for private research. Link to the versioned paper for external distribution."
+    },
+    {
+      "id": "source.creutz_miller_second_isogeny_descent",
+      "status": "reference_only",
+      "title": "Second isogeny descents and the Birch and Swinnerton-Dyer conjectural formula",
+      "authors": [
+        "Brendan Creutz",
+        "Robert L. Miller"
+      ],
+      "edition": "arXiv:1105.4018v2, revised definition 2.1",
+      "publication_year": 2012,
+      "doi": "10.1016/j.jalgebra.2012.09.029",
+      "recorded_url": "https://arxiv.org/abs/1105.4018v2",
+      "source_url": "https://arxiv.org/pdf/1105.4018v2",
+      "sha256": "a453154035f4e415ffb997e369d0e5518c95835d31d095038b9b335ff5997c58",
+      "bytes": 408379,
+      "pages": 33,
+      "recorded_locator": "Pages 2–3, Theorem 1.1 and the 11 remaining isogeny-class/prime pairs in Table 1. Section 6 computes the Selmer set and section 7 works examples.",
+      "verification": "Second isogeny descent completes earlier computations for the bounded family of rational elliptic curves of conductor below 5000 and analytic rank at most one. The theorem covers the refined formula in this family. The algorithm and examples supply concrete local obstructions and Selmer computations for curves with the requisite isogeny.",
+      "rights_qualification": "Public versioned arXiv copy retained for private research. Link to the versioned paper for external distribution."
+    }
+  ]
+}

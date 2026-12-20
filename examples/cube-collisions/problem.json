@@ -1,0 +1,12 @@
+{
+  "example_id": "cube-collisions",
+  "question": "Can two different pairs of positive integers, written with the smaller base first and unequal bases in each pair, have the same sum of cubes? Find the least such sum if it occurs within the search bound.",
+  "refinement": "What if every two of the four bases must be coprime, including bases in different pairs? Test whether the first witness survives and find the least sum under this stronger condition.",
+  "max_sum": 5000000,
+  "requirements": [
+    "Use exact integers and include the upper endpoint.",
+    "Preserve the first witness even if it fails the stronger check.",
+    "Explain why the search covers every smaller sum and verify the result by a second method.",
+    "A failed bounded search would leave larger sums unresolved."
+  ]
+}

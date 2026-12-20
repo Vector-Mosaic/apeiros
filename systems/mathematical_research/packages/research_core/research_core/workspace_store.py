@@ -18491,7 +18491,7 @@ _ADMITTED_RESULT_REBIND_COMMAND_KIND = "rebind_admitted_result"
 _ADMITTED_RESULT_REBIND_CONTRACT = (
     "mathematical_research.admitted_result_rebind.v1"
 )
-_ADMITTED_RESULT_REBIND_ACTOR = "workstation-admitted-result-rebind"
+_ADMITTED_RESULT_REBIND_ACTOR = "nuc-admitted-result-rebind"
 _ADMITTED_RESULT_REBIND_AUTHORIZATION_KEYS = frozenset(
     {
         "authority_kind",
@@ -23876,9 +23876,9 @@ def _root5_cutover_authorization(
         or authorization.get("contract")
         != "mathematical_research.dot6_successor_upgrade.v1"
         or authorization.get("source_contract")
-        != "mission.example.rh.fixture6.source.v1"
+        != "mission.rh.autonomous.6.source.v1"
         or authorization.get("target_contract")
-        != "mission.example.rh.fixture6.successor.v1"
+        != "mission.rh.autonomous.6.successor.v1"
         or any(
             not isinstance(authorization.get(field), str)
             or re.fullmatch(r"[0-9a-f]{64}", str(authorization[field])) is None

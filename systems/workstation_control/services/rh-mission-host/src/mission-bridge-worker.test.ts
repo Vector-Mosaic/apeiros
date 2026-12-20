@@ -13,9 +13,9 @@ import {
   type MissionBridgeConfig,
 } from './mission-bridge.js'
 
-const A = 'feedface-74cb-45cc-859a-c8216972b6de'
-const B = 'feedface-8613-4806-81ab-e7698286dd36'
-const C = 'feedface-0b99-4ce2-8289-23101a0303e3'
+const A = '11111111-1111-4111-8111-111111111111'
+const B = '22222222-2222-4222-8222-222222222222'
+const C = '33333333-3333-4333-8333-333333333333'
 const ordinalFor = (id: string) => {
   const ordinal = [A, B, C].indexOf(id) + 1
   assert.ok(ordinal > 0, 'unknown fixture invocation identity')

@@ -636,13 +636,14 @@ export async function acquireMissionStartupLock(
 export interface MissionHostProcessOverrides {
   config?: MissionHostConfig
   participantBoundaries?: ParticipantBoundaryFactory
+  argv?: readonly string[]
 }
 
 export async function runMissionHostProcess(
   env: NodeJS.ProcessEnv = process.env,
   overrides: MissionHostProcessOverrides = {},
 ): Promise<void> {
-  const recovery = parseMissionHostInvocation(process.argv.slice(2))
+  const recovery = parseMissionHostInvocation(overrides.argv ?? process.argv.slice(2))
   const notificationConfiguration = readAgentCommunicationsNotificationConfig(env)
   const config = overrides.config ?? readMissionHostConfigFromEnvironment(env)
   clearAgentCommunicationsEnvironmentForChildren(process.env)
@@ -748,13 +749,12 @@ export async function runMissionHostProcess(
       throw new Error('An unresolved legacy single-epoch canary requires its original operator reconciliation before independent participant activation')
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
     if (!overrides.participantBoundaries && config.expectedModelProvider !== 'antigravity') {
-      const account = assertSelectedAccountAvailable(config.codexHome)
+
+      assertSelectedAccountAvailable(config.codexHome)
       const logger = createLogger('rh_mission_host')
-      const scope = account && { deployment: account.deployment_id, selection: account.selection_revision,
-        mission: config.missionId, release: config.releaseSha, invocation: process.env.INVOCATION_ID ?? '' }
       await fs.promises.mkdir(config.runtimeDir, { recursive: true, mode: 0o700 })
       inference = await InferenceBroker.open(config.runtimeDir, (event, data) => logger.info(event,
-        { mission_id: config.missionId, selection_revision: scope?.selection, ...data }), scope)
+        { mission_id: config.missionId, ...data }))
     }
     const participantBoundaries: ParticipantBoundaryFactory = overrides.participantBoundaries ?? {
       create(workspaceRoot, callbacks, exclusions) {
@@ -772,7 +772,6 @@ export async function runMissionHostProcess(
             geminiApiKey: config.agyGeminiApiKey,
             geminiBaseUrl: config.agyGeminiBaseUrl,
             ...researchLeanMounts(config.repoRoot, true),
-            pythonModulePath: path.join(config.repoRoot, 'native', 'research-python'),
             ...(exclusions ? { managedDynamicToolExclusions: exclusions } : {}),
             dynamicToolHandler: callbacks.onDynamicToolCall,
             onManagedToolParkedBeforeDispatch: callbacks.onManagedToolParkedBeforeDispatch,
@@ -992,14 +991,6 @@ export async function runMissionHostProcess(
 }
 
 if (isDirectEntryPoint()) {
-  runMissionHostProcess().catch((error: unknown) => {
-    process.stderr.write(`${JSON.stringify({
-      status: 'error',
-      error_class: errorClassForLog(error),
-      ...jsonRpcErrorFieldsForLog(error),
-      error: serializeErrorForLog(error),
-    })}\n`)
-    process.exitCode = error instanceof MissionSandboxProbeError && error.exitCode !== null && error.exitCode > 0
-      ? error.exitCode : 1
-  })
+  process.stderr.write('Use node dist/operate.js --help to inspect or start the Host.\n')
+  process.exitCode = 2
 }

@@ -1,4 +1,4 @@
-"""Provider-free range checks for the staging guest, optionally against an installed package."""
+"""Interrupt, recover and challenge local CPU range calculations."""
 from __future__ import annotations
 
 from copy import deepcopy
@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -16,10 +17,10 @@ import time
 import unittest
 from uuid import uuid4
 
-INSTALLED = os.environ.get("VM_RH_CALCULATION_ROOT")
-ROOT = Path(INSTALLED) if INSTALLED else Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import managed
+import calculate
 from choice import encode, identity
 from engineering import range as ranges
 from engineering.range_example import forms
@@ -48,11 +49,7 @@ def _sha(data):
 class RangeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if INSTALLED:
-            check = subprocess.check_output(["/usr/bin/python3", "-I", "-B", str(ROOT / "calculate.py"), "check"])
-            cls.pin = json.loads(check)["calculationPackage"]
-        else:
-            cls.pin = {"packageId": "range-fixture", "identity": _sha(b"fixture")}
+        cls.pin = calculate.source_pin()
 
     def setUp(self):
         area = tempfile.TemporaryDirectory(dir=Path.cwd())
@@ -64,13 +61,11 @@ class RangeTests(unittest.TestCase):
     def _state(self, workspace=None, prior=None, delivery=None):
         workspace = workspace or self.work
         token = uuid4().hex
-        # Source mode substitutes only the unavailable sealed installation.
-        # The installed case loads solely from the selected package.
-        install = "" if INSTALLED else f"import calculate\ncalculate.installed = lambda: ({self.pin!r}, {{}})\n"
-        self.program = ("exec /usr/bin/python3 -I -B - <<'PY'\nimport sys\n"
-                        f"sys.path.insert(0, {str(ROOT)!r})\n{install}"
+        self.program = (f"exec {shlex.quote(sys.executable)} -I -B - <<'PY'\nimport json, os, sys\n"
+                        f"sys.path.insert(0, {str(ROOT)!r})\n"
                         "from engineering.range import run\n"
-                        f"{self.callback}\nraise SystemExit(run(compute))\nPY")
+                        f"{self.callback}\n"
+                        "raise SystemExit(run(compute, json.loads(os.environ['TEST_REQUEST'])))\nPY")
         inputs = [dict(reference="fixture-" + name, identity=identity(workspace / name))
                   for name in self.params.get("inputPaths", [])]
         return dict(calculationId="range-" + token, runToken=token, sourceIdentity=_sha(self.program.encode()),
@@ -84,7 +79,7 @@ class RangeTests(unittest.TestCase):
         progress = Path(state["progress"]["reference"])
         workspace = receipt.parent
         with subprocess.Popen(["/bin/sh", "-c", self.program], cwd=workspace, start_new_session=True,
-                              env=dict(os.environ, RH_CALCULATION_STATE=json.dumps(state)),
+                              env=dict(os.environ, TEST_REQUEST=json.dumps(state)),
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
             try:
                 if stop:

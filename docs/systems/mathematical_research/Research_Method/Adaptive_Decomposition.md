@@ -2,7 +2,7 @@
 
 This chapter develops the adaptive-decomposition account owned by
 [Research Method](../Research_Method.md) within the system's
-[Architecture](../Architecture.md). It explains how useful mathematical pieces,
+[Architecture](../../../architecture.md). It explains how useful mathematical pieces,
 questions and relationships are discovered and revised; how their relevance and
 consequences can be understood under uncertainty; and what investigations can
 contribute. It is not a research-selection algorithm, a task schema, a worker-role
@@ -695,7 +695,7 @@ role, not its validity. A new framing may reveal that an earlier failure was
 narrower than assumed, but only by understanding and preserving its scope.
 
 The mathematical unit is not automatically a Branch record, a worker assignment,
-an epoch or a lifecycle operation. The [research topology](../Architecture.md#research-topology)
+an epoch or a lifecycle operation. The [research topology](../../../architecture.md)
 distinguishes the focused construction obligation from the discovery space and
 the Branch's question from Strategy's attention. Direct reasoning and composition
 can cross Branches, and a scientific Context can support several workers.

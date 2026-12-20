@@ -2,7 +2,7 @@
 
 This chapter develops the cumulative-capability part of the [research
 method](../Research_Method.md), within the accepted target design owned by
-[Architecture](../Architecture.md). It explains what earlier mathematical work
+[Architecture](../../../architecture.md). It explains what earlier mathematical work
 should make available to later inquiry, and the distinctions needed to preserve,
 recognize and use that work correctly. It is not a new scientific record type,
 workflow, proof authority or claim that the live Mission already realizes the
@@ -856,7 +856,7 @@ distinguish cumulative advantage from the appearance of continuity.
 ## Context serves the method without defining all mathematical capability
 
 The [Vocabulary](../Vocabulary.md#context) owns Context's accepted shared meaning;
-[Architecture](../Architecture.md#purpose-shaped-context-and-derived-execution-views)
+[Architecture](../../../architecture.md)
 owns its design. This chapter explains the mathematical purpose those facilities
 serve without replacing either owner or redefining the record.
 Mission scientific Context preserves useful understanding independently of

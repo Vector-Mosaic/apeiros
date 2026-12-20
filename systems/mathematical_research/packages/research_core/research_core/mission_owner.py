@@ -46,7 +46,7 @@ LEGACY_MISSION_PURPOSE = deep_freeze({
         ),
         "Treating the system as an automated theorem prover.",
         (
-            "Requiring research operator to act as the mathematical strategist or "
+            "Requiring Justin to act as the mathematical strategist or "
             "routine proof reviewer, or treating AI agreement as a "
             "substitute for checkable mathematics."
         ),

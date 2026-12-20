@@ -51,7 +51,8 @@ def storage(snapshot, peak):
     if local is not None:
         local = natural(local, "workspaceAvailableBytes")
     available = None
-    if physical.get("state") == "observed" and physical.get("volume") == "/example/research-data":
+    if (physical.get("state") == "observed" and isinstance(snapshot.get("selectedVolume"), str)
+            and snapshot["selectedVolume"] and physical.get("volume") == snapshot["selectedVolume"]):
         sampled = datetime.fromisoformat(physical["sampledAt"])
         if sampled.tzinfo and 0 <= (datetime.now(timezone.utc) - sampled).total_seconds() <= 120:
             available = natural(physical["physicalAvailableBytes"], "physicalAvailableBytes")

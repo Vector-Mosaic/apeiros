@@ -1,6 +1,6 @@
 # Constructing, correcting, and composing
 
-This guide applies the common [Mission instructions](AGENTS.md) to mathematical invention, correction, composition, and justified conclusions. The framework's [conceptual](../../../instructions/framework/Conceptual_Model.md) and [relationship](../../../instructions/framework/Relationship_Model.md) owners supply the complete meanings of inquiry, positive epistemic agency, creative exploration, legitimate substitution, truth and warrant, verification, continued fitness, learning, and consequential dependence. The system [Architecture](../Architecture.md), [Vocabulary](../Vocabulary.md), and [Research Protocol](../Operations/Research_Protocol.md) own the mathematical proof standard and scientific record meanings.
+This guide applies the common [Mission instructions](AGENTS.md) to mathematical invention, correction, composition, and justified conclusions. The system [Architecture](../../../architecture.md), [Vocabulary](../Vocabulary.md), and [Research Protocol](../Operations/Research_Protocol.md) own the mathematical proof standard and scientific record meanings.
 
 ## Pursue the actual mathematical contribution
 
@@ -107,7 +107,7 @@ bounds. Its moment integral excludes nonreal poles of `h'/h`, and C-02
 gives `h(x)>0` for `x>=0`. The unresolved step is proving positivity from
 independent source facts on the whole chosen ladder. Check the argument's
 actual object, domains and all-order reach before interpreting a component
-sign or a finite test. [Conrey, §11](https://aimath.org/~kaur/publications/90.pdf#page=20) · [Single-ladder criterion and derivation](../Scientific_Results.md#single-ladder-criterion)
+sign or a finite test. [Conrey, §11](https://aimath.org/~kaur/publications/90.pdf#page=20) · [Single-ladder criterion and derivation](../../../../examples/README.md)
 
 A useful composition has a real producer result and a real consumer obligation. Recover both in full where the bridge depends on them. Align definitions, domain, quantifiers, normalization, assumptions, strength, and exceptional cases; derive any conversion or missing implication rather than assuming that matching labels make the pieces interchangeable. Preserve where independent premises or evidence are still required.
 

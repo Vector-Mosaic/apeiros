@@ -1,6 +1,6 @@
-[Private operational or separate-project material omitted.]
-
 # Agent actions through the shared Mission owners
+
+> This reference includes design decisions and earlier execution models. See the [operator guide](../../../operators.md) for supported launch, controls and recovery in the portable edition.
 
 This chapter applies the [Mission organization](../Mission_Organization.md) to
 the actions through which participants establish investigations, delegate,
@@ -11,13 +11,13 @@ authority and original-action recovery. [Concurrent change](Concurrent_Change.md
 owns reconciliation when the mathematics, records and responsibilities change
 together. The [continuing-work owner](Continuity_And_Succession.md) owns
 assignment and succession lifecycles; the
-[participant hosting design](../../workstation_control/Architecture/RH_Participant_Hosting.md)
+[participant hosting design](../../../operators.md)
 owns native execution, custody and retirement.
 
 These are selected target behaviors, not a new tool schema, mandatory sequence
 or claim of live capability. [Vocabulary](../Vocabulary.md) and the
 [Research Method](../Research_Method.md) retain shared mathematical meanings.
-Existing [Contracts](../Contracts.md), schemas and implementation retain the
+Existing [Contracts](../../../architecture.md), schemas and implementation retain the
 exact supported requests and caller permissions until deliberately changed.
 
 ## Expressive mathematics and explicit consequential effects
@@ -324,7 +324,7 @@ access. A running process does not establish useful mathematical progress.
 
 Inspection itself does not cancel, restart or modify C. Those are distinct
 effects with their actual authority, dependencies and consequences. The
-[calculation owner account](../../workstation_control/Architecture/RH_Participant_Hosting.md#calculations-and-their-execution-owners)
+[calculation owner account](../../../operators.md)
 preserves exact custody, control and recovery. Recorded command activity and a
 supported live job route must not be treated as interchangeable capabilities.
 
@@ -358,7 +358,7 @@ what Role1 previously knew enough to follow.
 The [attention account](Sustained_Attention.md#information-arrival-and-deliberate-examination)
 owns scientific reasons for unsolicited arrival, examination, timely attention
 and responsible deferral.
-The [Host's presentation account](../../workstation_control/Architecture/RH_Participant_Hosting.md#attributed-arrivals-and-timely-presentation)
+The [Host's presentation account](../../../operators.md)
 owns supported delivery and its execution consequences. Direct inspection,
 arrivals and following are complementary ways to encounter work; availability,
 notification, examination and changed reliance remain different outcomes.
@@ -557,7 +557,7 @@ A former holder can remain available for a bounded explanation, custody or
 contributory purpose where actually authorized. That does not create indefinite
 governing powers under the description of finishing earlier work. Preserving
 material does not require keeping the old conversation alive forever; the
-[hosting custody owner](../../workstation_control/Architecture/RH_Participant_Hosting.md#custody-through-continuing-work)
+[hosting custody owner](../../../operators.md)
 owns the actual execution and preservation arrangement.
 
 ## Direction and cross-level exchanges
@@ -820,7 +820,7 @@ solely because some executive changed, if the actual formal contract and
 eligibility continue to hold. No general target continuity claim overrides
 the current implemented revocation and regrant rules.
 
-The [current contract](../Contracts.md#admission-canonical-mutation-and-disclosure-boundary)
+The [current contract](../../../architecture.md)
 distinguishes immutable Cases and Reviews from epoch-bound caller grants and
 pages; it also retains exact independence conditions and canonical boundaries.
 The selected organization must preserve those substantive separations while
@@ -852,9 +852,9 @@ Existing identities, expected-head checks and readback help preserve those
 distinctions. An uncertain result is recovered through the original operation
 and original execution where necessary, without recreating its effect or
 reviving expired scientific authority. The
-[hosting recovery owner](../../workstation_control/Architecture/RH_Participant_Hosting.md#recovery-through-the-original-execution)
+[hosting recovery owner](../../../operators.md)
 owns native control, original-process recovery and custody; its
-[retirement account](../../workstation_control/Architecture/RH_Participant_Hosting.md#retirement-and-surviving-material)
+[retirement account](../../../operators.md)
 owns when the participant can end while useful work survives.
 
 ## Discoverability and the implementation boundary
@@ -883,7 +883,7 @@ architecture deferred their development.
 Existing shared scientific retrieval, bounded operator activity and exact
 recorded-content readers provide useful foundations for inspection. The
 [visibility account](Visibility_And_Mathematical_Command.md#target-capability-and-implementation-boundary)
-and [Host custody account](../../workstation_control/Architecture/RH_Participant_Hosting.md#custody-through-continuing-work)
+and [Host custody account](../../../operators.md)
 retain their actual scope and limits. Operator selection currently follows
 Mission, Epoch and native root; that is not already an authorized agent-facing
 encounter organized around continuing investigations, assignments and current
@@ -902,7 +902,7 @@ must implement the selected meanings, including bounded expansion, exact
 originals, truthful source coverage and continuing authorized inspection.
 This design alone adds no runtime action, schema field, role installation or
 current caller permission. The authorized implementation retains the existing
-model, production account and budget arrangements, with no automatic account
+model, local account and budget arrangements, with no automatic account
 switching, additional accounts or new arbitrary worker limits. Actual capacity,
 existing constraints and covered resource authority remain applicable; no fixed
 staffing number or scheduling ratio follows from the role structure.

@@ -1,6 +1,6 @@
-[Private operational or separate-project material omitted.]
-
 # Continuing work, context renewal and effective succession
+
+> This reference includes design decisions and earlier execution models. See the [operator guide](../../../operators.md) for supported launch, controls and recovery in the portable edition.
 
 This chapter owns the selected responsibility lifecycle within the
 [Mission organization](../Mission_Organization.md). It connects the enduring
@@ -10,18 +10,7 @@ owns the scientific meaning of receiving responsibility;
 [Succession cases](Succession_Cases.md) develops its application while Role1,
 investigations, researchers and helpers continue substantive work.
 
-The selected target is distinct from the current single-executive runtime.
-[Status](../Status.md), the [Research Workspace implementation owner](../Subsystems/research_workspace/Architecture.md)
-and the [Mission Host operating owner](../../workstation_control/Operations/remote-host_RH_Mission_Host.md)
-retain actual implementation and operating facts. Their current epoch,
-checkpoint and process behavior does not silently define the target lifecycle.
-This chapter creates no additional scientific apex, resource grant, fixed
-succession schedule or proof authority. The
-[participant-hosting owner](../../workstation_control/Architecture/RH_Participant_Hosting.md)
-applies this lifecycle to coordinated stopping, acceptable stopping points,
-usage exhaustion and operational recovery. Ordinary usage exhaustion has a
-selected automatic-continuation policy; that target is distinct from the
-current explicit-resume implementation.
+This chapter describes the design of durable responsibility. The operator guide explains actual startup and recovery.
 
 ## Work, responsibility, context and execution
 
@@ -195,7 +184,17 @@ fresh full-history opening. Same identity also does not certify that command
 remained adequate: missing or changed grounding must be recovered for actual
 decisions.
 
-[Private operational or separate-project material omitted.]
+**Same-holder resume** is appropriate when interruption did not end the
+appointment and useful execution can be restored. The responsible agent must
+still be the current holder, reconcile consequential operations and recover
+relevant changes during the pause. Its old context is useful continuity, not
+proof that all old premises and directions remain current. If A2 assumed the
+role while A1 was paused, reopening A1 cannot restore its old authority. A1 may
+explain prior work or receive a bounded new contribution, but cannot direct A
+merely because its conversation resumed. The interruption's cause must be
+understood enough for the response: replacing an agent does not fix an unchanged
+account limit or shared runtime defect. Availability, authority and mathematical
+command are different questions.
 
 Same-holder continuation need not retain one operating-system process forever.
 Reconnection, a process restart or supported context renewal can change physical
@@ -259,15 +258,7 @@ so that interruption and recovery can proceed without another model turn.
 This is operational capability, not another scientific supervisor or a grant
 for the Host to choose a new research direction.
 
-[Private operational or separate-project material omitted.]
-
-Capacity availability is not itself permission. Maintenance requested during a
-quota suspension remains effective after a reset; completed maintenance does
-not establish that model capacity returned. The
-[resumption owner](../../workstation_control/Architecture/RH_Participant_Hosting.md#explicit-and-automatic-resumption)
-develops current-state recovery, supported availability/continuation attempts,
-and the treatment of remaining restrictions. The policy does not prescribe a
-new hold-registry service, fixed retry count or repeated replacement launches.
+The operator's instructions govern continuity. Exhaustion grants no authority to change sign-in, spend or activate a new service. Independent holds remain in force.
 
 Planned maintenance can preserve available reasoning before supported
 interruption. Unexpected exhaustion may remove that opportunity. Both preserve
@@ -276,8 +267,8 @@ saves remain committed, completed helpers remain completed, and withdrawn
 assignments remain withdrawn. Valid later work is not discarded or rolled back
 to an older executive checkpoint merely because that checkpoint supplies a
 tidier handoff. The detailed
-[stopping account](../../workstation_control/Architecture/RH_Participant_Hosting.md#scoped-stop-interruption-and-failure)
-and [original-execution recovery](../../workstation_control/Architecture/RH_Participant_Hosting.md#recovery-through-the-original-execution)
+[stopping account](../../../operators.md)
+and [original-execution recovery](../../../operators.md)
 own the operational cases and their evidence boundaries.
 
 An interrupted holder recovers command needed for its actual upcoming decisions.
@@ -295,7 +286,12 @@ transition are different responsibilities. Anyone may identify a problem,
 preserve evidence or propose renewal, support, recovery or replacement.
 Appointment authority does not follow from reporting it.
 
-[Private operational or separate-project material omitted.]
+| Responsibility | Succession authority |
+|---|---|
+| Role1 | the operator's selected Mission lifecycle governs routine succession and operational recovery. The incumbent may initiate ordinary succession within that authority; an authorized recovery path can act when the incumbent is genuinely unavailable. |
+| Investigation executive | Role1 retains appointment authority and can grant standing authority for ordinary succession within the investigation's current developed mandate. |
+| Researcher | The investigation executive controls the assignment and its continuing responsibility, including replacement or deliberately granted routine succession. |
+| Helper | The actual supervising researcher or executive controls the bounded assignment and continuation within established delegation scope. |
 
 Higher-level intervention retains its actual authority and must keep continuing
 supervision coherent. It must not leave the ordinary supervisor unaware that
@@ -319,7 +315,16 @@ the arrangement and make a warranted explicit replacement without incumbent
 agreement. The incumbent's valid arguments and unresolved objections retain
 their mathematical meaning.
 
-[Private operational or separate-project material omitted.]
+Role1's own standing lifecycle comes from the operator's Mission authorization, not
+another scientific supervisor. Ordinary authorized succession need not seek
+the operator's permission at every fresh context. An incumbent can initiate it while
+preserving purpose, standards, current commitments and operating boundaries.
+Nomination uses standing authority; it does not create it. Recovery must also
+be possible under the selected policy when the incumbent cannot participate.
+The mechanism reconciles factual execution conditions and performs the
+authorized appointment. It does not judge a route unpromising or infer
+mathematical ineffectiveness from telemetry. A subordinate does not become
+emergency Role1 merely by reporting a concern.
 
 An otherwise functioning Role1's qualitative replacement differs from recovery
 after a reconciled operational failure. It must not enter through an automatic
@@ -491,7 +496,7 @@ supply inheritance before activation if the real native route supports that.
 If creation itself begins work, authorization must precede creation. An
 after-the-fact completed-spawn observation cannot be the sole authorization
 boundary where the first child turn can precede it. The
-[participant-hosting owner](../../workstation_control/Architecture/RH_Participant_Hosting.md)
+[participant-hosting owner](../../../operators.md)
 owns concrete custody, startup and control; these requirements do not assert
 that the current native spawn path implements the selected contract.
 
@@ -631,7 +636,7 @@ can retain suitable responsibilities, with Role1 handling wider commitments
 when affected. Original authorship and creation lineage remain unchanged.
 Potential future usefulness is not a permanent exemption from stopping.
 
-The [participant-hosting design](../../workstation_control/Architecture/RH_Participant_Hosting.md)
+The [participant-hosting design](../../../operators.md)
 owns locating, inspecting and controlling actual participant, helper, command
 and remote-calculation execution. Interruption of a conversation is not proof
 that all such work ended. The relationship to real activity must exist while
@@ -676,7 +681,7 @@ activity running indefinitely without an accountable disposition.
 Stopping, retirement and deletion have different subjects. Ending execution
 does not authorize deleting useful results, needed inputs or resume state.
 The full material-dependency, pending-operation and disposal rules belong to
-[participant custody and retirement](../../workstation_control/Architecture/RH_Participant_Hosting.md#retirement-and-surviving-material).
+[participant custody and retirement](../../../operators.md).
 The continuing scientific responsibility must retain a usable route to useful
 material and outcomes, not require the former context to remain alive forever.
 An absence of present readers does not establish that an old working area is
@@ -753,7 +758,7 @@ An effective transfer can precede completion of bounded predecessor effects or
 retirement cleanup when current responsibility, discovery, access and control
 remain effective. This does not grant the predecessor continuing general powers
 or let cleanup delete what pending work still needs. The
-[hosting lifecycle](../../workstation_control/Architecture/RH_Participant_Hosting.md#disposal-with-pending-users-and-writers)
+[hosting lifecycle](../../../operators.md)
 owns the concrete retention and control obligations; transfer must not require
 the departing agent to remain alive as their only custodian.
 
@@ -789,7 +794,7 @@ assignment rather than a predecessor's private execution handle. The current
 holder obtains its own authorized access; succession is not impersonation or
 inheritance of the predecessor's credentials. Exact retained material remains
 distinguishable from a new query of current state. The
-[hosting custody account](../../workstation_control/Architecture/RH_Participant_Hosting.md#custody-through-continuing-work)
+[hosting custody account](../../../operators.md)
 owns the concrete discovery and access relationships.
 
 An arriving result remains attached to its actual assignment, authors,
@@ -864,7 +869,7 @@ the shared writer to be stopped still needs that actual stopping boundary.
 Unfinished interpretation may remain unfinished; uncertainty that could conceal
 an active writer cannot be treated as merely missing mathematical understanding.
 The Host reports what has actually stopped or remains unresolved under its
-[selected stopping account](../../workstation_control/Architecture/RH_Participant_Hosting.md#acceptable-stopping-points).
+[selected stopping account](../../../operators.md).
 
 The inheritance remains a developing present. New findings and changed consumer
 requirements can alter the needed preparation or even the reason for a planned
@@ -892,8 +897,7 @@ actually preserved, do not invent private intentions, and retain explicit
 uncertainty. Reconcile consequential missing replies before repeating effects.
 Operational recovery establishes facts; it does not interpret mathematical
 significance, select a new research direction or declare completed work.
-The standing ordinary-usage continuation policy allows the Host to restore
-eligible execution without a new scientific commitment from Role1. It does not
+An authorized continuation may restore eligible execution without a new scientific commitment from Role1. It does not
 resolve an uncertain appointment, ignore a pending cancellation or reinstate a
 former holder. Original-operation recovery and current authority remain the
 basis for the actual continuation.
@@ -920,7 +924,7 @@ by itself terminate the author or its descendants. Effective transfer changes
 the holder without requiring every subordinate to finish. A calculation needs
 its actual saved state if resumption relies on it; a conversation checkpoint
 cannot perform that job. The
-[hosting lifecycle allocation](../../workstation_control/Architecture/RH_Participant_Hosting.md#lifecycle-functions-without-a-universal-epoch-boundary)
+[hosting lifecycle allocation](../../../operators.md)
 connects these meanings to their competent owners.
 
 An epoch remains useful only to the extent that it supplies a needed function.
@@ -942,7 +946,7 @@ The selected normal backup function also has its own purpose. A consistent
 source can protect an exact scientific cut without every investigation ending.
 That protection does not establish successor understanding, and effective
 succession does not prove that later writes are protected. The
-[recovery-source account](../../workstation_control/Architecture/RH_Participant_Hosting.md#recovery-sources-and-scientific-continuity)
+[recovery-source account](../../../operators.md)
 requires preserving the selected recovery function while replacing its old
 dependence on global executive termination. It does not require a full database
 source for each context change, new holder or helper completion. The concrete
@@ -999,9 +1003,7 @@ system per executive or record for each thought.
 The concrete assignment, launch, revision, withdrawal, pause, continuation and
 original-effect relationships in this chapter are selected behavior. The
 linked agent interfaces own scientific-write permissions and the hosting owner
-owns participant custody, control, operational cases and retirement. Ordinary
-usage exhaustion has a selected automatic-continuation policy, not an unresolved
-choice between automatic and explicit recovery. Independent deliberate pauses
+owns participant custody, control, operational cases and retirement. Recovery must respect the local operator's controls. Independent deliberate pauses
 and exceptional decisions retain their actual authority.
 
 Exact native realization, wire/storage schemas, process layout, resource

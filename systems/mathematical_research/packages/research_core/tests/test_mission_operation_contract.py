@@ -1660,7 +1660,7 @@ class MissionOperationContractTests(unittest.TestCase):
         search_query = next(branch for branch in retrieve["oneOf"] if branch["properties"]["mode"]["const"] == "search")["properties"]["query"]
         self.assertIn("Free nonempty substring", search_query["description"])
         self.assertIn(
-            "feedface-e926-74fb-810c-7383ab69412c",
+            "01a00000-0000-7000-8000-000000000001",
             search_query["examples"],
         )
         self.assertEqual(

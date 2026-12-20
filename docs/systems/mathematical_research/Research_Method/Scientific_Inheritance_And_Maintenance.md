@@ -1,12 +1,10 @@
-[Private operational or separate-project material omitted.]
-
 # Scientific inheritance and maintenance
 
 This chapter develops the inheritance and continuing maintenance needed by the
 [selected executive opening](Executive_Opening.md). It is bounded detail within
 the existing [research method](../Research_Method.md) and
-[Architecture](../Architecture.md), not another scientific authority or memory
-store. The [Context owner](../Subsystems/research_workspace/Architecture.md#context)
+[Architecture](../../../architecture.md), not another scientific authority or memory
+store. The [Context owner](../../../architecture.md)
 retains representation, source roles, publication and exact-read semantics.
 [Encounter and commitment](Opening_Encounter_And_Commitment.md) owns how the
 executive develops command, expands its inquiry and judges readiness. The
@@ -270,7 +268,7 @@ quantifier order, domains and failure mechanism. Conversely, differently named
 failures can share an actual condition. The relationship requires examination;
 grouping alone establishes neither equivalence nor a common obstruction.
 
-The [discovery contract](../Subsystems/research_workspace/Architecture.md#authenticated-content-discovery)
+The [discovery contract](../../../architecture.md)
 provides current and historical access beyond existing Strategy and Context
 links, including retained older or retired material. Its inventory descriptors
 and lexical search over selected fields are navigation rather than full
@@ -396,7 +394,7 @@ discover an opaque identifier and then decide its value solely through current
 Strategy. That would permit the selected undertaking to govern whether wider
 mathematics is ever encountered.
 
-The [orientation contract](../Subsystems/research_workspace/Architecture.md#executive-orientation-and-deliberate-retrieval)
+The [orientation contract](../../../architecture.md)
 retains complete current Strategy, the independently bound root's local
 treatments and explicitly selected deeper treatments. The actual authored
 qualifications travel with exposed content, including relevant enclosing
@@ -447,7 +445,7 @@ partial delivery and the remaining portions; complete Strategy, enclosing
 qualifications, source-reference meaning and authored selection remain intact.
 This is transport, not automatic scientific encounter or a replacement account.
 It does not imply unlimited context, mathematical comprehension or an
-all-portions-read readiness gate. [Status](../Status.md) distinguishes this
+all-portions-read readiness gate. [Status](../../../operators.md) distinguishes this
 source capability, its qualification and deployment, and actual live use.
 
 Faithful scientific material exceeding physical capacity is a concrete
@@ -531,7 +529,7 @@ The parameter case corrects the claimed reach of sound estimates. The averaging
 case preserves the derived transformation bound and its unresolved consumer
 relationship. Neither requires rewriting all unaffected owners.
 
-The current [local evolution contract](../Subsystems/research_workspace/Architecture.md#local-evolution-and-opening-membership)
+The current [local evolution contract](../../../architecture.md)
 provides explicit authored updates and exposure changes at actual owner heads.
 It does not infer new source meanings, silently rebase conflicts or cascade an
 Evidence write into Strategy and Context. Ordinary Evidence may be written
@@ -570,7 +568,7 @@ unfinished-work information should be scientifically meaningful where that
 meaning has actually been developed; a factual checkpoint cannot become a
 second scientific author.
 
-The [narrow Evidence continuation](../Subsystems/research_workspace/Architecture.md#narrow-authored-evidence-continuation)
+The [narrow Evidence continuation](../../../architecture.md)
 can preserve one explicitly authored Evidence consequence together with its
 unfinished scientific treatment and necessary exposure. It is a bounded
 publication option within existing owners, not an aggregate synthesis

@@ -1,0 +1,11 @@
+{
+  "name": "apeiros",
+  "private": true,
+  "packageManager": "pnpm@10.14.0",
+  "type": "module",
+  "scripts": {
+    "build": "pnpm --filter @workstation-control/rh-mission-host build",
+    "test": "node systems/workstation_control/services/rh-mission-host/scripts/test.mjs unit",
+    "test:host": "node systems/workstation_control/services/rh-mission-host/scripts/test.mjs host"
+  }
+}

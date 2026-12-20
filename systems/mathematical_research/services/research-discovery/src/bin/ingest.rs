@@ -60,7 +60,7 @@ fn execute(args: &[String]) -> Result<Value, Box<dyn std::error::Error + Send + 
                 {"command":"inspect-dataset --library-root DIR","effects":"Read exact acquired Parquet digests, schemas, row-group sizes and a few paper identities; no preparation/index mutation."},
                 {"command":"render-page --library-root DIR --output-root DIR --page N --context-id ID [--dpi N]","input":"Exact trusted engine source record on stdin; caller must select it through authorized read, not supply an arbitrary path.","effects":"Verify selected original digest; render one PDF page; remove successful temporary render; retain failed diagnostic output."}
             ],"recovery":"SIGTERM/SIGINT stops exact active extraction child and retains completed pages/sources/dataset batches; repeat same config to resume. Read output_root/progress.jsonl and result.json.",
-            "qualification":"Source support is not qualified execution. Build/test/prepare on staging.example.invalid with admitted source. Corpus-scale duration/recovery qualification required before long operation."
+            "qualification":"Test a bounded local sample and recovery before processing a corpus."
         })),
         "prepare" => {
             let path = PathBuf::from(arg(args, "--config")?);

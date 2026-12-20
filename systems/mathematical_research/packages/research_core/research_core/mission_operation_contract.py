@@ -341,7 +341,7 @@ _RETRIEVAL_SEARCH_QUERY = {
         "result, copy its exact child-thread id without adding a prefix. Read "
         "handles belong in retrieve.read.ids instead."
     ),
-    "examples": ["feedface-e926-74fb-810c-7383ab69412c", "saddle normalization"],
+    "examples": ["01a00000-0000-7000-8000-000000000001", "saddle normalization"],
 }
 _HISTORICAL_SOURCE_FAMILY = _enum(*HISTORICAL_SOURCE_FAMILIES)
 _HISTORICAL_SOURCE_FAMILIES = _array(_HISTORICAL_SOURCE_FAMILY, nonempty=True)
@@ -1254,7 +1254,7 @@ _MODEL_INPUT_EXAMPLES: Mapping[str, Sequence[Mapping[str, Any]]] = {
             "input": {
                 "mode": "search",
                 "purpose": "Resolve the automatically captured returned result.",
-                "query": "feedface-e926-74fb-810c-7383ab69412c",
+                "query": "01a00000-0000-7000-8000-000000000001",
             },
         },
         {

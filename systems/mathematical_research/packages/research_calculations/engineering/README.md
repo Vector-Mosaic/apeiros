@@ -1,67 +1,103 @@
-# Make a computation feasible
+# Generate a numerical program and check its output
 
-Start with the decision. State what output would change it, what domain
-has to be covered and what error would leave it unresolved. A witness
-can often be substituted directly. A negative answer needs a coverage
-argument for the original domain, including every filter and symmetry.
-For an analytic sign you must also bound the omitted terms.
+Use an independent mathematical control wherever possible. The same bug can
+survive translation, optimization and repeated execution.
 
-Use your own workspace program for new mathematics. The installed
-launcher supplies examples and libraries. Its `managed.inlineProgram`
-executes the supplied operations only. [Check the current package
-pin](../README.md#discover-and-verify-the-installation) before depending
-on a library or reviving old work. A retained program using this package
-needs the same pin through trial, launch and recovery. Give your own
-program its own source identity.
+## Compile a recurrence
 
-## Choose the work worth doing
+[The two worked examples](expression_examples.py) use a determinant and a
+cellular automaton. The determinant calculation evaluates the recurrence
+`Dₖ = d·Dₖ₋₁ − e²·Dₖ₋₂` over a composite ring. An independent expansion
+counts disjoint adjacent transpositions. The automaton uses binary rings
+and an independent set-based model.
 
-A useful pilot includes the slow cases, an independently checkable case
-and the cost of getting back a usable answer. Compare against the best
-approach you already have. Check the effect of changing the mathematics
-first when it might remove most of the work. An exact count by residue
-periods can replace a search over billions of integers. An interval
-calculation can certify a whole region in one step. Sometimes a change
-of representation avoids the intermediate files that made a search
-unaffordable.
+Run this from the calculation package directory with Python 3.11+,
+C++20 and OpenMP on a little-endian 64-bit Linux system.
 
-| If your obstacle is… | Start here |
-|---|---|
-| You need help turning a mathematical specification into working code | [Give a direct helper a checkable problem and replay its return](assistance.md) |
-| You need a custom native implementation, assembly inspection or measured comparisons | [Check the companion C++ and Rust toolkit and benchmark complete programs](native.md) |
-| You need modular arithmetic, prime tables, rational-square filters or exact witnesses | [Adapt the C++ headers and compare with independent Python arithmetic](arithmetic.md) |
-| You need precision, derivative data or a bound across a region | [Use real or complex ball arithmetic and explicit remainder bounds](enclosure.md) |
-| You need to cover a large finite domain and continue after interruption | [Partition, checkpoint and verify the ranges in a private program](range.md) |
+```sh
+set -eu
+kit="$PWD"
+work="$(mktemp -d)"
+cd "$work"
+python3 -IB - "$kit" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from engineering.expression_examples import determinants
 
-Run the selected entrypoint's `usage` for this release's guide paths
-and `engineering.nativeSdk`. A null identity means the companion
-toolchain was omitted. If `managed.guides.expressionCpu` is present you
-can also turn your own modular recurrences and word operations into
-vectorized native programs. Other guides can appear when the installation
-offers additional comparisons. A compiler probe tests connectivity to
-the tools. Check your actual implementation independently.
+job, witness = determinants()
+if job.reference() != witness:
+    raise ValueError("interpreter disagrees with the expansion")
+Path("input.bin").write_bytes(job.encode())
+Path("expected.bin").write_bytes(witness)
+PY
+python3 -IB "$kit/engineering/expression_cpu.py" emit --input input.bin --out determinant.cpp
+g++ -O3 -std=c++20 -fopenmp -I "$kit/engineering" determinant.cpp -o portable
+./portable < input.bin > portable.bin
+cmp expected.bin portable.bin
+g++ -O3 -march=native -std=c++20 -fopenmp -I "$kit/engineering" determinant.cpp -o native
+./native < input.bin > native.bin
+cmp expected.bin native.bin
+```
 
-## Decide and follow through
+Both `cmp` calls should exit successfully with no output. The executable
+writes diagnostics to stderr and only the answers to stdout. The binary
+request fixes the expression and shape. The same executable can handle
+different columns or parameters of matching shape. It rejects a different
+graph and a truncated or extended request.
 
-1. Write a small reference with different assumptions or a different
-   algorithm. Test boundary values, negative cases, overflow and hard
-   inputs. Preserve exact arithmetic or a justified error bound.
-2. Measure preparation, computation, peak memory and physical storage,
-   data movement, verification and delivery. Check how much must be
-   repeated if interrupted. [Estimate the full cost](../README.md#assess-feasibility)
-   from measured units. Include unmeasured phases explicitly.
-3. Keep the best applicable method. Describe the domain, arithmetic,
-   input shape, hardware, software and checks under which the choice
-   held. If the result would matter and the work is feasible, carry
-   it through. If it remains out of reach, record what would change the
-   decision and which alternatives you tried.
-4. For managed work [retain the exact program and inputs](../README.md#retain-the-program-and-inputs),
-   test interruption and [launch and recover](../README.md#launch-check-and-share)
-   under the original execution. A stored interval or a matching hash
-   establishes neither a mathematical identity nor progress outside that
-   interval.
-5. Share the method, input contract, reference, checked results, costs,
-   recovery instructions and limitations through existing Capture,
-   Evidence and communication. Preserve the researcher's responsibility
-   for the inference. A new user should be able to replay a small case
-   and decide whether the acceleration applies to their problem.
+[The emitter](expression_cpu.py) specializes the fixed graph, hoists
+invariants and folds eligible products. [The header](expression_cpu.hpp)
+contains scalar and AVX-512 paths. The compiler targets the current CPU
+when passed `-march=native`. Such a binary may require rebuilding elsewhere.
+A portable build or scalar implementation can win for small jobs. Record
+the actual compiler flags and machine when comparing results.
+
+To see the machine instructions, use `objdump -drwC native`. To challenge
+changed inputs, boundary residues and incomplete vectors, run the following.
+The longer check compiles and runs each selected variant. Omit `--case`
+arguments to run the complete set.
+
+```sh
+python3 -IB "$kit/engineering/expression_cpu_test.py" --case determinants --case words
+```
+
+The output has one unsigned 32-bit word per input lane and parameter row.
+For large cases keep a coverage plan over contiguous parameter rows.
+`job.part(lo, hi)` preserves lane numbering for a half-open row interval.
+A changed final batch size needs a corresponding executable. Splitting lanes
+changes the value of `p.lane`. A foreground invocation has no checkpoint.
+
+## Test exact arithmetic
+
+From the original package directory with GCC, OpenMP, GMP and its C++ bindings,
+use these controls. The check compiles three programs in a temporary directory,
+then compares their results to an [independent Python oracle](arithmetic_oracle.py)
+on generated examples, including edge cases and invalid inputs.
+
+```sh
+cd "$kit"
+python3 -IB engineering/arithmetic_check.py
+```
+
+[The arithmetic headers](arithmetic.hpp) provide reusable prime and residue
+operations. [The exact search](arithmetic_exact.hpp) tests whether
+`P(a/b)/s` is a rational square over a specified rectangle. With
+`k = ceil(degree(P)/2)`, the integer `N = s·b^(2k)·P(a/b)` satisfies
+`P(a/b)/s = N/(s·b^k)²`. A nonsquare residue excludes a candidate.
+Passing the modular filters requires an exact integer and rational check.
+
+These commands compare a sieve with the independent reference on `P(x) = x`,
+`s = 1`, `−80 ≤ a < 81` and `1 ≤ b < 22`. The square root is nonnegative.
+The enumeration covers a finite affine rectangle.
+
+```sh
+g++ -O3 -std=c++20 -fopenmp engineering/arithmetic_squares.cpp -lgmpxx -lgmp -o "$work/squares"
+"$work/squares" sieve -80 81 1 22 1 0 1 > "$work/squares.txt"
+python3 -IB engineering/arithmetic_oracle.py squares -80 81 1 22 1 0 1 > "$work/reference.txt"
+cmp "$work/reference.txt" "$work/squares.txt"
+```
+
+For weighted estimates, derivatives and precision retries, see
+[enclosure.md](enclosure.md). Always distinguish an interval containing zero
+from a proof that a quantity vanishes.

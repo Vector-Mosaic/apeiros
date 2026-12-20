@@ -1,9 +1,9 @@
-[Private operational or separate-project material omitted.]
-
 # Continuing mathematical responsibility within one Mission
 
+> This reference includes design decisions and earlier execution models. See the [operator guide](../../operators.md) for supported launch, controls and recovery in the portable edition.
+
 This is the organization and execution account of the existing
-[Mathematical Research Architecture](Architecture.md). It applies the
+[Mathematical Research Architecture](../../architecture.md). It applies the
 [cumulative research method](Research_Method.md) to enduring responsibilities,
 investigations, their participants and their shared scientific environment.
 [Vocabulary](Vocabulary.md) owns shared meanings; the chapters below own the
@@ -13,7 +13,7 @@ the rest of the Mission documentation.
 
 The selected target is one continuing Mission with distributed scientific
 work, explicit current responsibility and independently managed participant
-execution. [Status](Status.md#continuing-mission-organization--selected-target)
+execution. [Status](../../operators.md)
 records the installed capabilities. Role1 directs scientific work across the
 Mission. Independently assigned researchers and investigation executives
 execute its individual proof attempts, calculations and research projects.
@@ -130,7 +130,7 @@ complementary entry paths into the same attributable work. Producer selection
 and prior following do not bound discovery; extensive access does not require
 universal transcript ingestion. The attention owner develops what should arrive,
 what Role1 must be able to seek, and how consequences of waiting inform its
-response. The Host's [presentation account](../workstation_control/Architecture/RH_Participant_Hosting.md#attributed-arrivals-and-timely-presentation)
+response. The Host's [presentation account](../../operators.md)
 makes timely requests encounterable at the next supported input opportunity,
 without treating presentation as understanding, scientific direction or forceful
 execution control.
@@ -182,13 +182,21 @@ preserving coherent investigative responsibility.
 
 ## Independently managed hosting with scoped authority
 
-The [participant-hosting design](../workstation_control/Architecture/RH_Participant_Hosting.md)
+The [participant-hosting design](../../operators.md)
 provides independently managed Role1 and investigation-executive contexts and
 execution boundaries within the existing Host ownership. Researchers and
 helpers remain addressable through their continuing assignments and current
 supervision. A bounded helper need not become an indefinitely active Goal.
 
-[Private operational or separate-project material omitted.]
+the operator separately selected parent-owned organic native assistants on November 10.
+These are internal executions within one participant's responsibility, not new
+continuing research assignments. They can reason, inspect shared material,
+contribute ordinary work and perform scoped computations under the parent's
+current permissions. Their actual native authorship and original operations
+remain attributable; their use does not create an independent scientific role,
+organization-changing authority or formal-review/Admission independence.
+Continuing delegation still uses the independently managed arrangement above.
+Work needing its own continuing lifetime or authority must use that arrangement.
 
 Each independently hosted participant may use **one organic helper generation**:
 the participant is depth 0 and its direct assistants are depth 1. Organic
@@ -262,7 +270,7 @@ and writers as well as observed current users. Scientific retention follows
 the useful mathematics and examination it supports, including plausible later
 reuse; immediate relevance to the current Strategy is not its sole test.
 Temporary transport and scratch can end when their real dependencies do.
-The [hosting owner](../workstation_control/Architecture/RH_Participant_Hosting.md)
+The [hosting owner](../../operators.md)
 develops these distinctions without adding a retention service, physical
 disk-failure backup requirement or mandatory exposure of all retained history.
 
@@ -311,7 +319,7 @@ lifecycle; the Host applies its actual execution consequences.
 The previously deployed nine-operation console uses root-only semantic
 permissions. The participant implementation under qualification adds current
 responsibility and scoped permission checks through the shared owners;
-[Contracts](Contracts.md) distinguishes these source paths from the deployed
+[Contracts](../../architecture.md) distinguishes these source paths from the deployed
 release. A `record_branch` call is not an investigation appointment in either
 arrangement. Concrete operations must realize the accepted meanings without
 inventing a generic adoption authority over existing scientific owners.
@@ -411,7 +419,7 @@ deadline or requirement that Role1 personally clear every uncertainty.
 ## Lifecycle, interruption and continuing work
 
 The [continuity owner](Mission_Organization/Continuity_And_Succession.md)
-and [participant-hosting owner](../workstation_control/Architecture/RH_Participant_Hosting.md#scoped-stop-interruption-and-failure)
+and [participant-hosting owner](../../operators.md)
 connect independent lifetimes with planned maintenance, acceptable stopping,
 unexpected usage exhaustion and recovery. Operational interruption preserves
 the continuing undertaking without claiming that every context or process
@@ -420,7 +428,7 @@ and job owners establish execution and original outcomes. A deliberately
 scoped stop can encompass the whole Mission without making ordinary
 succession a global ending.
 
-[Private operational or separate-project material omitted.]
+A usage interruption does not permit another sign-in, a model change or a new purchase. A deliberate pause remains in force until the operator releases it.
 
 Epochs and checkpoints retain only useful functions at their proper owners.
 The old coupling of one global executive tenure, terminal scientific handoff,
@@ -428,41 +436,3 @@ descendant containment and backup-source trigger must not govern the new
 organization. Exact history, usable inheritance, computation checkpoints and
 selected recovery protection remain distinct needs; none requires a universal
 per-role epoch or a new scientific beginning after every interruption.
-
-## Selected meaning, current realization and remaining decisions
-
-[Private operational or separate-project material omitted.]
-
-Actual concurrent execution is limited by the selected resources and must
-account for memory, computation, I/O and other useful work. Shared storage can
-order necessary mutations without serializing every participant's reasoning.
-Many running conversations without coherent integration would not satisfy
-this design; several nominal roles waiting behind one conversational relay
-would not satisfy its purpose either.
-
-Implementation must realize the selected permissions and effect boundaries
-in each concrete operation, coordinate them with actual authority transitions,
-and provide supported native access, control, original-outcome recovery and
-disposal coordination. Wire schemas, process layouts and tool names remain
-implementation choices; the accepted behavior is not reopened merely because
-current code lacks it. Each operation must make its effective point, valid
-remaining effects and relevant intervening conditions concrete. A genuinely
-unsettled semantic case remains explicit rather than being decided through
-runtime convenience. Mechanism and focused qualification must demonstrate the
-properties claimed, including across failed startup, late outcomes and Host
-recovery.
-
-The previously deployed opening release supplies useful scientific owners,
-exact history, retrieval, custody and operation recovery through a single
-nonterminal Mission Executive Epoch. The new participant source is being
-qualified against this target; retained historical readers and compatibility
-paths do not supply new participants' authority. Source implementation,
-qualification and production activation remain separate facts at the status,
-contract and behavior owners. Neither retained code nor installation alone
-establishes the target behavior.
-
-Documentation promotion does not change live role authority, create agents,
-alter scientific records or deploy a new runtime. Subsequent implementation
-must be judged against the complete connected account, with relevant source
-and behavior evidence appropriate to the actual changed properties. The
-architecture alone does not establish sound research or progress toward a proof or disproof of the selected conjecture.

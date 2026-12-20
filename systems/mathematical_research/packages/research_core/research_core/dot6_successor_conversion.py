@@ -12,9 +12,9 @@ from .mission_owner import LEGACY_MISSION_PURPOSE, successor_mission_contract
 
 
 CONVERSION_CONTRACT = "mathematical_research.dot6_successor_conversion.v1"
-DOT6_SOURCE_CONTRACT = "mission.example.rh.fixture6.source.v1"
-DOT6_TARGET_CONTRACT = "mission.example.rh.fixture6.successor.v1"
-DOT6_MISSION_ID = "mission.example.rh.fixture6"
+DOT6_SOURCE_CONTRACT = "mission.rh.autonomous.6.source.v1"
+DOT6_TARGET_CONTRACT = "mission.rh.autonomous.6.successor.v1"
+DOT6_MISSION_ID = "mission.rh.autonomous.6"
 DOT6_PROJECT_ID = "project.riemann_hypothesis"
 DOT6_OBSOLETE_BRANCH_ID = "branch.rh.primary.6"
 DOT6_OBSOLETE_STRATEGY_ID = "strategy.rh.primary.6"

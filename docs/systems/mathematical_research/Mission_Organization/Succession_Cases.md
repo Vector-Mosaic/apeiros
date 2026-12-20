@@ -1,6 +1,6 @@
-[Private operational or separate-project material omitted.]
-
 # Succession while the Mission continues
+
+> This reference includes design decisions and earlier execution models. See the [operator guide](../../../operators.md) for supported launch, controls and recovery in the portable edition.
 
 These cases apply the [Mission organization](../Mission_Organization.md),
 [transfer and usable command](Transfer_And_Usable_Command.md), and
@@ -13,7 +13,7 @@ The mathematical statements are schematic. They are not claims about an actual
 proof of the target, prescribed research routes, a fixed number of investigations, or a
 resource allocation. They expose what the organization must preserve when a
 finding changes the position during succession. These are target requirements;
-[Status](../Status.md) and the applying execution owners distinguish current
+[Status](../../../operators.md) and the applying execution owners distinguish current
 implementation and evidence. Scientific continuity is not proof that the present
 runtime can preserve every subordinate execution through a particular transition.
 
@@ -463,7 +463,7 @@ from launch through changed direction, helper continuation, cancellation and
 retirement. It applies the concrete lifecycle in
 [Continuity and succession](Continuity_And_Succession.md#assignment-establishment-and-bounded-launch-across-succession);
 physical custody and disposal remain with the
-[participant-hosting owner](../../workstation_control/Architecture/RH_Participant_Hosting.md).
+[participant-hosting owner](../../../operators.md).
 
 Suppose A1 establishes assignment R: examine an estimate for a transformation,
 identify missing conditions and explain their significance for the intended
@@ -687,7 +687,7 @@ proves those dependencies absent. Useful arguments, actual operation outcomes
 and needed inputs retain their appropriate custody. Unrelated disposable scratch
 can retire at its proper scope without waiting for the whole Mission to become
 idle. Full pending-reader/writer and material-disposal decisions remain with
-the [hosting retirement owner](../../workstation_control/Architecture/RH_Participant_Hosting.md#retirement-and-surviving-material).
+the [hosting retirement owner](../../../operators.md).
 
 A1's general authority can remain ended throughout. Its optional bounded
 explanation remains attributable to it; A2's later reconstruction is A2's

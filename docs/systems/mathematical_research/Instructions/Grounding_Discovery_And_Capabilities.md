@@ -1,6 +1,6 @@
 # Grounding, discovery, and capabilities
 
-This guide applies the common [Mission instructions](AGENTS.md) to understanding the actual question, finding useful scientific material, and using real capabilities. The framework's complete [conceptual](../../../instructions/framework/Conceptual_Model.md) and [relationship](../../../instructions/framework/Relationship_Model.md) owners govern purpose-relative grounding, provenance, currentness, recognition, authority, and exposure. The system's [Vocabulary](../Vocabulary.md), [Research Protocol](../Operations/Research_Protocol.md), and [Security](../Security.md) govern the Mission records and boundaries.
+This guide applies the common [Mission instructions](AGENTS.md) to understanding the actual question, finding useful scientific material, and using real capabilities. The system's [Vocabulary](../Vocabulary.md), [Research Protocol](../Operations/Research_Protocol.md), and [Security](../../../operators.md) govern the Mission records and boundaries.
 
 ## Recover meaning adequate to the decision
 
@@ -46,7 +46,7 @@ This is the executive's own scientific grounding, not a required Scout/Historian
 
 ## Discover by mathematical contribution
 
-Use the [shared-source discovery contract](../Contracts.md#shared-mathematical-source-discovery)
+Use the [shared-source discovery contract](../../../architecture.md)
 and [shared retrieval names](../Vocabulary.md#research-storage-and-retrieval-names).
 The production Mission and staging both have Discovery readers. Check the selected
 reader's `usage` for its available modes and `discovery_status` for source coverage.

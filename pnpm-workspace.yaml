@@ -1,0 +1,5 @@
+packages:
+  - 'systems/workstation_control/packages/codex-remote-core'
+  - 'systems/workstation_control/packages/codex-thread-core'
+  - 'systems/workstation_control/packages/antigravity-acp-core'
+  - 'systems/workstation_control/services/rh-mission-host'

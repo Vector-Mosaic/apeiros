@@ -9,7 +9,7 @@
     "expires_at": null
   },
   "mission": {
-    "mission_id": "mission.example.bsd.fixture1",
+    "mission_id": "mission.bsd.autonomous.1",
     "revision": 1,
     "project_id": "project.birch_swinnerton_dyer",
     "coordination_epoch": "epoch.bsd.autonomous.1",
@@ -30,7 +30,7 @@
         "Inferring the universal rank equality from finitely many tested curves, approximate L-values, model agreement or success of a tool run.",
         "Making the stronger leading-coefficient formula a required part of a solution to the selected rank conjecture.",
         "Treating the system as an automated theorem prover.",
-        "Requiring research operator to act as the mathematical strategist or routine proof reviewer, or treating AI agreement as a substitute for checkable mathematics.",
+        "Requiring Justin to act as the mathematical strategist or routine proof reviewer, or treating AI agreement as a substitute for checkable mathematics.",
         "Treating an immortal process, unattended daemon, completed Goal, worker count, artifact count, or infrastructure qualification as research success."
       ],
       "closeout_conditions": {
@@ -80,7 +80,7 @@
     "schema_version": 1,
     "kind": "discovery_branch",
     "project_id": "project.birch_swinnerton_dyer",
-    "mission_id": "mission.example.bsd.fixture1",
+    "mission_id": "mission.bsd.autonomous.1",
     "branch_id": "branch.bsd.primary.1",
     "question": "Which open question about the rank equality for elliptic curves over Q is most likely to yield a proof, a counterexample, or a mathematical result that changes the next decision?",
     "leverage_fingerprint": "Identify what the analysis establishes about the same curves on the algebraic and analytic sides, and which gap remains for those curves or for passage to the universal statement.",
@@ -101,7 +101,7 @@
     "schema_version": 1,
     "kind": "mission_strategy",
     "project_id": "project.birch_swinnerton_dyer",
-    "mission_id": "mission.example.bsd.fixture1",
+    "mission_id": "mission.bsd.autonomous.1",
     "strategy_id": "strategy.bsd.primary.1",
     "mission_continuation": "continue",
     "integrated_comparison": "The analytic-rank-zero and analytic-rank-one cases are known. Compare possible advances in higher rank, a uniform argument or an exact counterexample. Choose an opening for its mathematical promise.",

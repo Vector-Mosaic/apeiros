@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://apeiros.example.invalid/schemas/mathematical_research/research_strategy_decision.v1.schema.json",
+  "$id": "https://vectormosaic.local/schemas/mathematical_research/research_strategy_decision.v1.schema.json",
   "title": "Proof-Neutral Autonomous Strategy Decision v1",
   "type": "object",
   "additionalProperties": false,

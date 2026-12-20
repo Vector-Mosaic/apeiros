@@ -1,5 +1,3 @@
-[Private operational or separate-project material omitted.]
-
 # Opening encounter and warranted commitment
 
 The fresh ordinary Executive Epoch develops its own view of the scientific
@@ -251,7 +249,7 @@ search. Exhausting a query does not establish the absence of a relevant
 resource. Traversal follows recorded relationships; it does not discover
 implicit connections. Original bodies and exact historical revisions remain
 distinct from current-head views. The
-[research-workspace discovery contract](../Subsystems/research_workspace/Architecture.md#authenticated-content-discovery)
+[research-workspace discovery contract](../../../architecture.md)
 owns the actual interfaces and their limitations.
 
 An executive must therefore examine the construction or argument, not credit
@@ -809,7 +807,7 @@ its existing private pager. The initial item states what it does not contain;
 available, unread and incompletely delivered material remain distinct. This
 does not perform the executive's encounter, replace wider investigation or
 certify readiness. A delivery limitation still cannot justify silent truncation,
-scientific deselection or invented content. [Status](../Status.md) separates the
+scientific deselection or invented content. [Status](../../../operators.md) separates the
 source mechanism from qualification, deployment and observed scientific use.
 
 This design specifies governing behavior, not evidence that it is already
