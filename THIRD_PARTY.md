@@ -1,7 +1,10 @@
 # Third-party notices
 
-The [MIT license](LICENSE) covers Justin Sublette's original software
-and accompanying documentation. This repository also includes modifications
+The [current license](LICENSE) applies only to material Justin Sublette
+can license under those terms. [Previous MIT grants](LICENSES/MIT-previous.txt)
+and third-party licenses remain in effect.
+
+This repository also includes modifications
 to the source of OpenAI Codex, distributed as seven patch files under
 [the native runtime directory](systems/workstation_control/ops/native_codex/README.md#what-changes-upstream).
 The patches identify the changes to the pinned upstream release. Preserve

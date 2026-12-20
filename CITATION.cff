@@ -6,8 +6,7 @@ authors:
   - family-names: Sublette
     given-names: Justin
     affiliation: Vector Mosaic
-version: "1.0.0-rc.1"
 repository-code: "https://github.com/Vector-Mosaic/apeiros"
 url: "https://vmosaic.com/research/apeiros"
-license: MIT
-abstract: "An open system for coordinating sustained mathematical investigations across AI sessions, with a versioned scientific record, scoped review, local computation and retrieval. AI agents assisted development, testing, documentation and research."
+license-url: "https://github.com/Vector-Mosaic/apeiros/blob/main/LICENSE"
+abstract: "A source-available system for coordinating sustained mathematical investigations across AI sessions, with a versioned scientific record, scoped review, local computation and retrieval. AI agents assisted development, testing, documentation and research."

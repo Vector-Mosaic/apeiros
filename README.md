@@ -1,6 +1,8 @@
 # Apeiros
 
-**An open system for running long mathematical investigations across many AI sessions.**
+**A system for running long mathematical investigations across many AI sessions.**
+
+[Source-available under MITNC-1.0](#licensing)
 
 A participant can leave, a promising claim can fail review, and the next
 researcher still needs the exact statement, its evidence and the reason it
@@ -75,4 +77,21 @@ describe the reconstructed history, portable edition and limits of testing.
 Running live models requires your own compatible account, isolated infrastructure
 and explicit authorization. It can incur costs.
 
-[MIT license](LICENSE) · [Third-party notices](THIRD_PARTY.md) · [Contributing](CONTRIBUTING.md)
+## Licensing
+
+For revisions after [c53e5abe](https://github.com/Vector-Mosaic/apeiros/commit/c53e5abeec8f99b3c7d0262c4fb82928c1d82a60),
+Justin Sublette offers original code, writing and
+research data under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)
+to the extent he holds the relevant rights.
+
+The license excludes Anthropic and the other parties defined in Section 2.
+Redistributions and derivatives, including derived datasets and model weights,
+must preserve that exclusion. Section 2(c) explains how independent users can
+choose their own tools.
+
+Earlier grants remain in effect. [Apeiros v1.0.0-rc.1](https://github.com/Vector-Mosaic/apeiros/blob/c53e5abeec8f99b3c7d0262c4fb82928c1d82a60/LICENSE)
+and earlier MIT distributions retain their [MIT terms](LICENSES/MIT-previous.txt).
+The [BSD research edition](https://github.com/Vector-Mosaic/apeiros/releases/tag/bsd-research-97152)
+retains the terms in its own archive. Third-party material keeps its own licenses.
+
+[Third-party notices](THIRD_PARTY.md) · [Contributing](CONTRIBUTING.md)

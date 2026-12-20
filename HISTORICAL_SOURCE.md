@@ -15,4 +15,4 @@ A historical claim, checker or review records what was being investigated. Inclu
 
 ## Rights
 
-The original framework contributions are under the accompanying MIT license. Third-party code retains its own license. Changes to the OpenAI Codex source are carried as patches. Revisions containing those patches include Apache License 2.0 and the upstream notice under systems/workstation_control/ops/native_codex/upstream/.
+The reconstructed framework history through [v1.0.0-rc.1](https://github.com/Vector-Mosaic/apeiros/blob/c53e5abeec8f99b3c7d0262c4fb82928c1d82a60/LICENSE) retains its [MIT terms](LICENSES/MIT-previous.txt). See the [current license](LICENSE) for subsequent original work. Third-party code retains its own license. Changes to the OpenAI Codex source are carried as patches. Revisions containing those patches include Apache License 2.0 and the upstream notice under systems/workstation_control/ops/native_codex/upstream/.

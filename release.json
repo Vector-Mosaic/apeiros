@@ -1,11 +1,15 @@
 {
-  "schema": "apeiros.software-edition.v1",
+  "schema": "apeiros.software-edition.v2",
   "name": "Apeiros",
   "owner": "Justin Sublette",
-  "version": "1.0.0-rc.1",
-  "tag": "v1.0.0-rc.1",
+  "base_release": {
+    "version": "1.0.0-rc.1",
+    "tag": "v1.0.0-rc.1",
+    "license": "MIT"
+  },
   "repository": "https://github.com/Vector-Mosaic/apeiros",
-  "license": "MIT",
+  "license": "LicenseRef-MITNC-1.0",
+  "license_file": "LICENSE",
   "third_party_notices": "THIRD_PARTY.md",
   "source_history": "HISTORICAL_SOURCE.md",
   "assistance": "AI agents assisted software development, tests, documentation and the mathematical investigations.",

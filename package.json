@@ -1,6 +1,7 @@
 {
   "name": "apeiros",
   "private": true,
+  "license": "SEE LICENSE IN LICENSE",
   "packageManager": "pnpm@10.14.0",
   "type": "module",
   "scripts": {
