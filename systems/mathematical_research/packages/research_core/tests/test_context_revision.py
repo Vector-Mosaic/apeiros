@@ -635,6 +635,7 @@ class DirectContextRevisionTests(unittest.TestCase):
         )
         self.assertEqual(deep_thaw(created.record.document), create)
         self.assertEqual(created.changed_treatment_ids, ("A", "B"))
+        self.assertIsNone(created.removals)
         previous = read_context_revision(
             _ContextStore(current_authority=authority, history=(created.record,)),
             context_id=CONTEXT_ID,
@@ -667,6 +668,12 @@ class DirectContextRevisionTests(unittest.TestCase):
         self.assertTrue(prepared.changed)
         self.assertEqual(deep_thaw(prepared.record.document), expected)
         self.assertEqual(prepared.changed_treatment_ids, ("C",))
+        self.assertEqual(deep_thaw(prepared.removals), {
+            "remove": [{"treatment_id": "B", "reason": "Replace the defeated instance."}],
+            "exposure_remove": [{**removed, "reason": "The selected instance was removed."}],
+        })
+        with self.assertRaises(TypeError):
+            prepared.removals["remove"][0]["reason"] = "A different reason."
         self.assertEqual(
             prepared.dependency_heads,
             {"evidence:evidence.new": (2, inserted_source["payload_sha256"])},

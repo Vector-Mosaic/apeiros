@@ -76,7 +76,7 @@ python3 -m json.tool "$reports/demo.json"
 A successful run returns exit code 0 and `status` equal to `passed`.
 Runtime-specific identifiers can differ. The demo removes its temporary
 Store on normal exit and leaves the report you requested. To inspect a
-persistent, inactive BSD foundation, see the [Core guide](../systems/mathematical_research/packages/research_core/README.md).
+persistent, inactive BSD or Collatz foundation, see the [Core guide](../systems/mathematical_research/packages/research_core/README.md).
 
 ## 3. Add retrieval from the same investigation
 

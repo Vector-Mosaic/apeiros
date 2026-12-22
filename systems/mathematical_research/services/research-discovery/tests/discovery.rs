@@ -40,6 +40,106 @@ fn ingest(engine: &mut Engine, source: Value) -> Value {
 }
 
 #[test]
+fn external_headers_pin_passages_observe_current_security_and_project_only_identity() {
+    let mut f = Fixture::new();
+    let metadata = json!({
+        "edition":"example", "untrusted":true, "scientific_authority":false,
+        "archive_schema":"apeiros.scientific_edition.v1","project":"project.example",
+        "mission":"mission.example","cut":200,"root":"0".repeat(64),
+        "citation":"Published edition","projection":"test-projection","passage_count":1
+    });
+    let original = json!({"kind":"dataset","dataset_revision":"1".repeat(64),"archive":"data.zip"});
+    let mut article = source("archive:example:1", "Never deliver this body as a header");
+    article["metadata"] = metadata.clone();
+    article["metadata"]["other"] = json!({"unrelated":"omitted"});
+    article["original"] = original.clone();
+    article["original"]["sha256"] = json!(sha256(b"original"));
+    article["original"]["path"] = json!("unused/private/path");
+    article["relations"] = json!([{"kind":"citation","target_source_id":"other"}]);
+    let saved = ingest(&mut f.engine, article);
+    let mut internal = source("private", "Private text");
+    internal["corpus"] = json!("internal");
+    internal["mission_id"] = json!("mission.example");
+    internal["source_commit"] = json!(1);
+    internal["metadata"] = json!({"source_handle":"private:1","project_id":"project.example"});
+    let private = ingest(&mut f.engine, internal);
+    let mut partial = source("partial", "Only one chapter");
+    partial["availability"] = json!("partial");
+    partial["metadata"]["citation"] = json!({"nested":"never part of the header"});
+    let selected = ingest(&mut f.engine, partial);
+    let later = ingest(&mut f.engine, source("newer", "Too late for this snapshot"));
+    let handle = |r: &Value| format!("rd1:{}:p1", r["record_id"].as_str().unwrap());
+    let first = handle(&saved);
+    let handles = json!([
+        first,
+        handle(&private),
+        handle(&later),
+        format!("{first}-missing"),
+        handle(&selected),
+        format!("rd1:{}:p1", "a".repeat(64)),
+        first
+    ]);
+    let query = json!({"operation":"external_source_headers","index_id":selected["index_id"],
+                       "snapshot":selected["generation"],"handles":handles});
+    let mut reader = Engine::open(&f.root.join("index.sqlite"), false).unwrap();
+    let response = reader.execute(query.clone()).unwrap();
+    assert_eq!(response["snapshot"], selected["generation"]);
+    assert_eq!(response["index_id"], selected["index_id"]);
+    let items = response["items"].as_array().unwrap();
+    assert_eq!(items.len(), handles.as_array().unwrap().len());
+    for (i, item) in items.iter().enumerate() {
+        let expected = match i {
+            0 | 6 => json!({"source_id":"archive:example:1","corpus":"external",
+                             "metadata":metadata,"original":original}),
+            4 => json!({"source_id":"partial","corpus":"external","metadata":{},"original":{}}),
+            _ => Value::Null,
+        };
+        assert_eq!(item, &json!({"handle":handles[i],"source":expected}));
+    }
+    for state in ["quarantined", "unavailable", "disposed"] {
+        f.engine
+            .execute(
+                json!({"operation":"set_source_state","source_id":"archive:example:1",
+                                "availability":state,"notices":[]}),
+            )
+            .unwrap();
+        let result = reader.execute(query.clone()).unwrap();
+        assert_eq!(result["items"][0], json!({"handle":first,"source":null}));
+        assert_eq!(result["items"][6], result["items"][0]);
+        assert_eq!(result["items"][4], items[4]);
+    }
+}
+
+#[test]
+fn external_headers_require_the_exact_index_generation_and_handle_shape() {
+    let mut f = Fixture::new();
+    let reply = ingest(&mut f.engine, source("item", "One passage"));
+    let base = json!({"operation":"external_source_headers","index_id":reply["index_id"],
+                      "snapshot":reply["generation"],"handles":[]});
+    assert_eq!(f.engine.execute(base.clone()).unwrap()["items"], json!([]));
+    for key in ["index_id", "snapshot", "handles"] {
+        let mut request = base.clone();
+        request.as_object_mut().unwrap().remove(key);
+        assert_eq!(
+            f.engine.execute(request).unwrap_err().code,
+            "invalid_request"
+        );
+    }
+    for (key, value, code) in [
+        ("index_id", json!("wrong"), "index_identity_mismatch"),
+        ("snapshot", json!(20), "snapshot_unavailable"),
+        ("snapshot", json!(-1), "snapshot_unavailable"),
+        ("handles", json!(["rd1:r:p:extra"]), "invalid_handle"),
+        ("handles", json!([42]), "invalid_handle"),
+        ("handles", json!({}), "invalid_request"),
+    ] {
+        let mut request = base.clone();
+        request[key] = value;
+        assert_eq!(f.engine.execute(request).unwrap_err().code, code);
+    }
+}
+
+#[test]
 fn unenrolled_capture_identity_is_retrievable_and_can_later_be_enriched() {
     use flate2::{Compression, write::GzEncoder};
     use rh_research_discovery::{InternalRoot, SourceConfig};

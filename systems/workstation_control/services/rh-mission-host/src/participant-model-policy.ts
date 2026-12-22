@@ -1,13 +1,17 @@
 import type { ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
 import { BSD_PROJECT_ID, RH_PROJECT_ID, scientificProject } from './scientific-project.js'
+import { DISCOVERY_REQUEST_GUIDANCE, discoveryGuidance, discoveryReaderFeatures, workingResearchGuidance } from './research-reader-guidance.js'
 import type { MissionHostConfig, Role1CollaborationPolicy } from './config.js'
 import type { ParticipantRole } from './participant-state.js'
+import { continuingRole } from './participant-continuation.js'
+import { continuationGuidance } from './participant-continuation-guidance.js'
 import { participantRuntimeHelperAuthorityText, participantRuntimeAssignmentText } from './participant-runtime-policy.js'
 
 export type ParticipantModelPolicy = Readonly<Pick<MissionHostConfig,
   'expectedModelProvider' | 'expectedModel' | 'reasoningEffort' | 'helperReasoningEffort'> & {
   projectId?: string
   role?: ParticipantRole
+  researchReadRequestSchema?: MissionHostConfig['researchReadRequestSchema']
   role1Collaboration?: Role1CollaborationPolicy
   /** True when a formal review participant (candidate_a1_reviewer, admitter, or A1 complete-target admission_reviewer) is gated for paired cross-model review. */
   formalReviewPeerGated?: boolean
@@ -77,17 +81,36 @@ function instructionsBeforeModelPolicy(instructions: string): string {
     ? instructions.slice(0, boundary) : instructions
 }
 
-// Native thread/resume keeps the dynamic tools from thread/start, including their
-// descriptions. The original BSD release advertised an RH-specific obligation
-// inside the read selector. Correct the existing families when they are resumed;
-// new families already see the selected project's current schema.
-function retainedReaderCorrection(request: ManagedParticipantRequest, projectId: string): string[] {
-  if (projectId !== BSD_PROJECT_ID) return []
+// Native thread/resume retains the opening tool descriptions. Code Mode passes
+// the supplied JSON to the current reader, which enforces the installed contract.
+// Drop each correction when no continuing family retains that earlier opening.
+function retainedReaderCorrection(request: ManagedParticipantRequest, policy: ParticipantModelPolicy): string[] {
   const reader = request.dynamicTools?.find(tool => tool.name === 'rh_mission_research_read')
-  if (!reader || !JSON.stringify(reader.inputSchema).includes('Read canonical:obligations/obligation.stieltjes for its proof requirements')) return []
-  return [
-    'Your original reader tool still names a Stieltjes obligation under ids. That obligation belongs to another project. For the current BSD rank conjecture, use rh_mission_research_read with {"mode":"retrieve","selection":{"mode":"read","purpose":"Read the current BSD rank statement","ids":["canonical:claims/claim.BSD-RANK"]}}. Use canonical_items to find separately reviewed intermediate claims.',
-  ]
+  if (!reader) return []
+  const corrections: string[] = []
+  if (policy.projectId === BSD_PROJECT_ID && JSON.stringify(reader.inputSchema).includes('Read canonical:obligations/obligation.stieltjes for its proof requirements')) {
+    corrections.push('Your original reader tool still names a Stieltjes obligation under ids. That obligation belongs to another project. For the current BSD rank conjecture, use rh_mission_research_read with {"mode":"retrieve","selection":{"mode":"read","purpose":"Read the current BSD rank statement","ids":["canonical:claims/claim.BSD-RANK"]}}. Use canonical_items to find separately reviewed intermediate claims.')
+  }
+  const retained = discoveryReaderFeatures(reader.inputSchema)
+  const installed = discoveryReaderFeatures(policy.researchReadRequestSchema)
+  if (installed.grouped && !retained.grouped) {
+    corrections.push('Your saved rh_mission_research_read description and schema predate grouped Discovery. Within your assignment, Code Mode accepts the installed options directly. '
+      + discoveryGuidance(policy.researchReadRequestSchema, true)
+      + ' Check full sources before reliance. Your existing independence requirements still apply.')
+  } else if (installed.grouped && !reader.description.includes(DISCOVERY_REQUEST_GUIDANCE)) {
+    // The first grouped release already explains scope. Only the request
+    // envelope was missing, so do not repeat all the other guidance.
+    corrections.push(DISCOVERY_REQUEST_GUIDANCE)
+  } else if (retained.collections.includes('shared-library') && !retained.collections.includes('mission-archive')
+      && installed.collections.includes('mission-archive')) {
+    corrections.push('Your saved reader schema predates collection="mission-archive". Within your assignment, Code Mode can check available coverage with text(await tools.rh_mission_research_read({"mode":"retrieve","selection":{"mode":"discovery_status","purpose":"Check earlier Mission coverage","collection":"mission-archive"}})). Set collection on discover or each relevant discover_batch query. Keep the returned selections intact for source reads and continuations. Earlier work carries no current authority.')
+  }
+  // A pre-grouped reader already received the full current guidance above.
+  if (!(installed.grouped && !retained.grouped)) {
+    const working = workingResearchGuidance(policy.researchReadRequestSchema, reader.inputSchema)
+    if (working) corrections.push(working)
+  }
+  return corrections
 }
 
 /** Derive native continuation instructions without changing the retained opening. */
@@ -106,12 +129,17 @@ export function effectiveParticipantModelRequest(
   }
   const role1Collaboration = participantRole1CollaborationText(policy)
   const formalReviewCollaboration = participantFormalReviewCollaborationText(policy)
+  if (original.continuation && (!continuingRole(policy.role) || policy.expectedModelProvider !== 'openai'
+      || original.mode !== 'turn' || policy.reasoningEffort !== 'persistent' || helperReasoningEffort !== 'persistent')) {
+    throw new Error('Apeiros continuation requires a continuing root with Persistent reasoning for both root and helpers')
+  }
   const clarification = [
     POLICY_HEADING,
     JSON.stringify({ provider: policy.expectedModelProvider, model: policy.expectedModel,
       reasoning_effort: policy.reasoningEffort, helper_reasoning_effort: helperReasoningEffort }),
     `The reasoning_effort applies to this independently hosted ${shortName} participant. The helper_reasoning_effort applies to its organic native subagents. Continuing research delegates are independently hosted participants, not organic helpers; they retain their own assignments and the participant reasoning setting.`,
-    ...retainedReaderCorrection(original, projectId),
+    ...retainedReaderCorrection(original, policy),
+    ...(original.continuation && continuingRole(policy.role) ? [continuationGuidance(policy.role)] : []),
     participantRuntimeHelperAuthorityText(original.allowInternalHelpers !== false, policy.projectId),
     ...(role1Collaboration ? [role1Collaboration] : []),
     ...(formalReviewCollaboration ? [formalReviewCollaboration] : []),

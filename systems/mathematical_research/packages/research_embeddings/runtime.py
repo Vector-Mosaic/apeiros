@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 from array import array
 import base64
+from collections import OrderedDict
 from contextlib import nullcontext
 import hashlib
 import importlib.metadata
@@ -30,7 +31,9 @@ else:  # Direct invocation of the installed runtime.py remains supported.
 MODEL_ID = "Qwen/Qwen3-Embedding-8B"
 MODEL_REVISION = "1d8ad4ca9b3dd8059ad90a75d4983776a23d44af"
 DIMENSIONS = 4096
+FUSED_EXECUTION = "fused-rms-rope-v1"
 VECTOR_ENCODINGS = ("json", "f32-le-base64")
+QUERY_REUSE_ENTRIES = 128  # Disposable CPU results, about 2.7 MiB on the compact wire.
 MAX_TOKENS = 32768  # Published embedding context; not the larger base config.
 DEPENDENCIES = {
     "torch": "2.11.0+cpu", "transformers": "5.22.2", "numpy": "2.3.5",
@@ -128,7 +131,9 @@ def reranker_manifest() -> dict[str, Any]:
     return pin
 
 
-def reranker_recipe(device: str = "cuda") -> dict[str, Any]:
+def reranker_recipe(device: str = "cuda", *, execution: str = "standard") -> dict[str, Any]:
+    if execution != "standard" and (execution != FUSED_EXECUTION or device != "cuda"):
+        raise EmbeddingError("reranker_execution_invalid", "The selected reranker execution is unavailable for this device.")
     pin = reranker_manifest()
     numerical = recipe(device)
     value = {
@@ -163,6 +168,13 @@ def reranker_recipe(device: str = "cuda") -> dict[str, Any]:
             "sequence_isolation": "explicit_int32_cumulative_sequence_boundaries",
             "fallback": "forbidden",
         })
+        if execution == FUSED_EXECUTION:
+            value.update({
+                "schema": "rh-mathematical-reranker-v3",
+                "pointwise_execution": "qwen3_bf16_rms_rope_triton_v1",
+                "normalization": "torch_fp32_mean_rsqrt_bf16_before_weight",
+                "rotation": "bf16_round_each_product_before_add",
+            })
     return value
 
 
@@ -264,6 +276,36 @@ def input_metrics(counts: list[int]) -> dict[str, int]:
     return {"input_tokens": sum(counts), "padded_tokens": len(counts) * max(counts)}
 
 
+def causal_prefix_layout(inputs: dict[str, Any], lengths: list[int], torch: Any) -> tuple[dict[str, Any], Any]:
+    """Execute left-padded Qwen rows with the valid tokens first in storage.
+
+    Keep the original RoPE position of *every* token. In a full, causal
+    decoder with no cache, no real query can see a trailing pad. The last
+    unmasked state can therefore use SDPA's causal flag without expanding
+    the padding mask or repeating the KV heads. Never infer the layout from
+    token values (the pad id itself can occur in a document).
+    """
+    if set(inputs) != {"input_ids", "attention_mask"} or not lengths or min(lengths) < 1:
+        raise EmbeddingError("invalid_tokens", "Expected complete Qwen token rows and a padding mask.")
+    ids, mask = inputs["input_ids"], inputs["attention_mask"]
+    width = max(lengths)
+    if ids.shape != (len(lengths), width) or mask.shape != ids.shape:
+        raise EmbeddingError("invalid_tokens", "Padded dimensions disagree with the encoded lengths.")
+    offsets = width - torch.tensor(lengths, device=ids.device, dtype=torch.long).unsqueeze(1)
+    columns = torch.arange(width, device=ids.device).unsqueeze(0)
+    if not torch.equal(mask, columns >= offsets):
+        raise EmbeddingError("invalid_tokens", "Expected contiguous left padding on complete token sequences.")
+    positions = (columns + offsets).remainder(width)
+    return {
+        "input_ids": ids.gather(1, positions),
+        "position_ids": positions,
+        # The pinned Qwen3 implementation accepts a mask per layer type.
+        # Passing a bare None with nonmonotone physical positions can invoke
+        # packed-sequence detection, which would split the sequence again.
+        "attention_mask": {"full_attention": None},
+    }, mask.gather(1, positions)
+
+
 class LocalModel:
     def __init__(self, model_dir: Path, device: str = "cpu") -> None:
         self.model_dir = model_dir
@@ -314,6 +356,11 @@ class LocalModel:
         if self.model.config.hidden_size != DIMENSIONS:
             raise EmbeddingError("model_dimensions_mismatch", "The model dimensions differ from the pinned recipe.")
         if self.device == "cuda":
+            config = self.model.config
+            if (config.model_type != "qwen3" or config._attn_implementation != "sdpa"
+                    or config.layer_types != ["full_attention"] * config.num_hidden_layers
+                    or not all(layer.self_attn.is_causal for layer in self.model.layers)):
+                raise EmbeddingError("cuda_model_mismatch", "Expected full causal Qwen3 SDPA for embedding.")
             for parameter in self.model.parameters():
                 if parameter.device != torch.device("cuda:0") or parameter.dtype != torch.bfloat16:
                     raise EmbeddingError("cuda_model_mismatch", "Model parameters do not reside on the selected CUDA device in BF16.")
@@ -435,11 +482,16 @@ class LocalModel:
             from torch.nn.attention import SDPBackend, sdpa_kernel
             attention_context = sdpa_kernel([getattr(SDPBackend, name) for name in self.recipe["cuda_policy"]["sdpa_backends"]])
         with self.torch.inference_mode(), attention_context:
+            pooling_mask = inputs["attention_mask"]
+            if self.device == "cuda":
+                lengths = [len(row) for row in encoded["input_ids"]]
+                if len(set(lengths)) > 1:
+                    inputs, pooling_mask = causal_prefix_layout(inputs, lengths, self.torch)
             output = self.model(**inputs, use_cache=False)
             if self.device == "cuda" and (output.last_hidden_state.device != self.torch.device("cuda:0")
                                            or output.last_hidden_state.dtype != self.torch.bfloat16):
                 raise EmbeddingError("cuda_output_mismatch", "Inference output differs from the selected CUDA device or BF16 dtype.")
-            vectors = pool_and_normalize(output.last_hidden_state, inputs["attention_mask"], self.torch)
+            vectors = pool_and_normalize(output.last_hidden_state, pooling_mask, self.torch)
             # Retain the already-computed float32 values. Representation is
             # selected later; compact callers never allocate Python float lists.
             result = vectors.cpu()
@@ -526,9 +578,19 @@ def rerank_memory(torch: Any) -> dict[str, int]:
 class LocalReranker(LocalModel):
     """Pinned joint scorer in the same capacity-owned process as embeddings."""
 
-    def __init__(self, model_dir: Path, device: str = "cuda") -> None:
+    def __init__(self, model_dir: Path, device: str = "cuda", *, execution: str = "standard") -> None:
         super().__init__(model_dir, device)
-        self.recipe = reranker_recipe(device)
+        self.recipe = reranker_recipe(device, execution=execution)
+        self.pointwise_exact: dict[str, bool] | None = None
+        self.fusion = None
+        if execution == FUSED_EXECUTION:
+            if not all(Path(__file__).with_name(name).is_file() for name in ("fused_rerank.py", "fused_kernels.py")):
+                raise EmbeddingError("reranker_fusion_unavailable", "Selected fused reranker sources are incomplete.")
+            if __package__:
+                from . import fused_rerank
+            else:
+                import fused_rerank
+            self.fusion = fused_rerank
         self.batch_fit: RerankBatchFit | None = None
 
     def verify_files(self) -> None:
@@ -583,8 +645,28 @@ class LocalReranker(LocalModel):
             raise EmbeddingError("cuda_model_mismatch", "Reranker parameters differ from the selected CUDA device or BF16 dtype.")
         if self.device == "cuda":
             packed_attention.validate_model(self.model)
+            if self.fusion is not None:
+                self.prepare_fusion()
         self.batch_fit = None
         self.loaded = True
+
+    def prepare_fusion(self) -> None:
+        """Compile and check the selected pointwise operators before reporting warm."""
+        self.pointwise_exact = None
+        try:
+            self.pointwise_exact = self.fusion.check_primitives(self.model, self.torch)
+            if (self.pointwise_exact.keys() != self.fusion.CHECKS
+                    or not all(value is True for value in self.pointwise_exact.values())):
+                raise EmbeddingError("reranker_pointwise_mismatch",
+                                     "Fused normalization or rotation differs from the pinned CUDA operators.")
+        except Exception as exc:
+            self.model = None
+            self.loaded = False
+            if isinstance(exc, (EmbeddingError, self.torch.cuda.OutOfMemoryError)):
+                raise
+            raise EmbeddingError("reranker_fusion_unavailable",
+                                 "Fused device preparation failed. No other implementation was used.",
+                                 exception_type=type(exc).__name__) from None
 
     def encode(self, texts: list[str]) -> tuple[Any, list[int]]:
         self.load_tokenizer()
@@ -598,10 +680,15 @@ class LocalReranker(LocalModel):
                                  indices=too_long, token_counts=counts, max_tokens=MAX_TOKENS)
         return encoded, counts
 
+    def packed_logits(self, encoded: Any) -> Any:
+        if self.fusion is not None:
+            return self.fusion.packed_logits(self.model, encoded, self.torch)
+        return packed_attention.infer_logits(self.model, encoded, self.torch)
+
     def infer(self, encoded: Any) -> list[float]:
         with self.torch.inference_mode():
             if self.device == "cuda":
-                logits = packed_attention.infer_logits(self.model, encoded, self.torch)
+                logits = self.packed_logits(encoded)
             else:
                 inputs = self.tokenizer.pad(encoded, padding=True, return_tensors="pt")
                 output = self.model(**inputs, use_cache=False, logits_to_keep=1)
@@ -769,19 +856,67 @@ def serialize_vectors(vectors: Any, count: int, dimensions: int, encoding: str) 
             "vectors_base64": base64.b64encode(payload).decode("ascii")}
 
 
+def _query_payload(encoded: dict[str, Any]) -> dict[str, Any]:
+    # The compact fields are immutable. Detach the sole JSON row from both
+    # the backend's list on insert and each new response on lookup.
+    if "vectors" in encoded:
+        return {**encoded, "vectors": [list(encoded["vectors"][0])]}
+    return encoded
+
+
 class Runtime:
     def __init__(self, model_dir: Path, backend: Any | None = None, device: str = "cpu",
-                 reranker_model_dir: Path | None = None, reranker_backend: Any | None = None) -> None:
+                 reranker_model_dir: Path | None = None, reranker_backend: Any | None = None,
+                 reranker_execution: str = "standard", *, reuse_queries: bool = False) -> None:
+        if reranker_execution != "standard" and (reranker_backend is not None or reranker_model_dir is None):
+            raise EmbeddingError("reranker_execution_invalid",
+                                 "An explicit device implementation requires the configured local reranker.")
         self.recipe = recipe(device)
         self.recipe_id = recipe_id(self.recipe)
         self.backend = backend if backend is not None else LocalModel(model_dir, device)
         self.reranker = (reranker_backend if reranker_backend is not None
-                         else LocalReranker(reranker_model_dir, device) if reranker_model_dir is not None else None)
+                         else LocalReranker(reranker_model_dir, device, execution=reranker_execution)
+                         if reranker_model_dir is not None else None)
         self.reranker_recipe = self.reranker.recipe if self.reranker is not None else None
         self.reranker_recipe_id = recipe_id(self.reranker_recipe) if self.reranker_recipe is not None else None
+        # serve serializes requests from this one admitted numerical peer.
+        # Dropping the process drops every entry alongside the selected model.
+        self._queries: OrderedDict[tuple[str, str, bytes], tuple[int, dict[str, Any]]] | None = (
+            OrderedDict() if reuse_queries else None
+        )
 
     def prepare_texts(self, kind: str, texts: list[str]) -> list[str]:
         return prepare_texts(kind, texts)
+
+    def _embed(self, texts: list[str], encoding: str, single_query: bool) -> tuple[dict[str, Any], list[int], dict[str, Any]]:
+        cache = self._queries if single_query else None
+        if cache is not None:
+            started = time.perf_counter()
+            key = (self.recipe_id, encoding, hashlib.sha256(texts[0].encode("utf-8")).digest())
+            if self.backend.loaded and key in cache:
+                count, encoded = cache[key]
+                cache.move_to_end(key)
+                counts = [count]
+                payload = _query_payload(encoded)
+                return payload, counts, {**input_metrics(counts), "query_embedding_reuse": 1,
+                                         "tokenization_seconds": 0.0, "model_load_seconds": 0.0,
+                                         "inference_seconds": 0.0, "serialization_seconds": 0.0,
+                                         "total_seconds": time.perf_counter() - started}
+        vectors, counts = self.backend.embed(texts)
+        if len(vectors) != len(texts) or len(counts) != len(texts):
+            raise EmbeddingError("invalid_vectors", "Inference output count does not match the request.")
+        if any(type(count) is not int or not 0 < count <= MAX_TOKENS for count in counts):
+            raise EmbeddingError("invalid_token_counts", "Inference token counts violate the selected context contract.")
+        started = time.perf_counter()
+        encoded = serialize_vectors(vectors, len(texts), DIMENSIONS, encoding)
+        metrics = {**getattr(self.backend, "last_metrics", {}), "serialization_seconds": time.perf_counter() - started}
+        if cache is not None:
+            cache[key] = counts[0], _query_payload(encoded)
+            cache.move_to_end(key)
+            if len(cache) > QUERY_REUSE_ENTRIES:
+                cache.popitem(last=False)
+            metrics["query_embedding_reuse"] = 0
+        return encoded, counts, metrics
 
     def handle(self, request: Any) -> dict[str, Any]:
         request_id = request.get("id") if isinstance(request, dict) else None
@@ -865,14 +1000,9 @@ class Runtime:
                 return {"status": "ok", "id": request_id, "recipe_id": self.recipe_id,
                         "model_revision": MODEL_REVISION, "dimensions": DIMENSIONS, "token_counts": counts, "truncated": [False] * len(texts),
                         "metrics": getattr(self.backend, "last_metrics", {})}
-            vectors, counts = self.backend.embed(texts)
-            if len(vectors) != len(texts) or len(counts) != len(texts):
-                raise EmbeddingError("invalid_vectors", "Inference output count does not match the request.")
-            if any(type(count) is not int or not 0 < count <= MAX_TOKENS for count in counts):
-                raise EmbeddingError("invalid_token_counts", "Inference token counts violate the selected context contract.")
-            started = time.perf_counter()
-            encoded_vectors = serialize_vectors(vectors, len(texts), DIMENSIONS, encoding)
-            metrics = {**getattr(self.backend, "last_metrics", {}), "serialization_seconds": time.perf_counter() - started}
+            single_query = (request.get("kind") == "query" and len(texts) == 1
+                            and expected == self.recipe_id and request.get("dimensions") == DIMENSIONS)
+            encoded_vectors, counts, metrics = self._embed(texts, encoding, single_query)
             return {"status": "ok", "id": request_id, "recipe_id": self.recipe_id, "model_revision": MODEL_REVISION,
                     "dimensions": DIMENSIONS, **encoded_vectors, "token_counts": counts, "truncated": [False] * len(texts),
                     "all_models_loaded": self.backend.loaded and (self.reranker is None or self.reranker.loaded),
@@ -902,8 +1032,13 @@ def main() -> int:
     parser.add_argument("--model-dir", type=Path, required=True, help="Explicit previously acquired local model directory; never a model URL.")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="Explicit numerical recipe; CUDA never falls back to CPU. Default preserves the original CPU recipe.")
     parser.add_argument("--reranker-model-dir", type=Path, help="Optional exact pinned local joint reranker; shares the selected device and process lifetime.")
+    parser.add_argument("--reranker-execution", choices=("standard", FUSED_EXECUTION), default="standard",
+                        help="Explicit joint ranking implementation. Fusion requires CUDA and its own pinned recipe.")
     args = parser.parse_args()
-    runtime = Runtime(args.model_dir, device=args.device, reranker_model_dir=args.reranker_model_dir)
+    if args.reranker_execution == FUSED_EXECUTION and (args.device != "cuda" or args.reranker_model_dir is None):
+        parser.error("Fused reranking requires --device cuda and --reranker-model-dir.")
+    runtime = Runtime(args.model_dir, device=args.device, reranker_model_dir=args.reranker_model_dir,
+                      reranker_execution=args.reranker_execution, reuse_queries=args.command == "serve")
     if args.command == "describe":
         print(json.dumps(runtime.handle({"operation": "describe"}), indent=2))
     else:

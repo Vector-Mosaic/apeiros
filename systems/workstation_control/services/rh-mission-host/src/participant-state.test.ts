@@ -918,6 +918,34 @@ test('stopped collection recovery rejects changed originals and cannot rewrite p
   assert.equal(await fs.promises.readFile(filename, 'utf8'), published)
 })
 
+test('runtime failure receipts keep distinct ordinal-zero shapes and cannot assert an acknowledgement', () => {
+  for (const runtimeFailure of ['start_rejected', 'stream_closed'] as const) {
+    const rejected = runtimeFailure === 'start_rejected'
+    const head: ParticipantCodeModeCollection = { custodyId: 'session', turnId: 'turn', callId: 'call',
+      cellId: rejected ? null : 'g2:7', ordinal: 0, collected: false,
+      pendingOperationId: rejected ? null : hash('poll'), lastRetainedOperationId: null }
+    const resolution = { kind: 'interrupted_by_service_closure' as const, recovery: stoppedRecoveryReference(),
+      runtimeFailure, originalYieldsSha256: hash(rejected ? '[]' : 'pending poll') }
+    assert.equal(isCollectionSettled(head), false)
+    assert.equal(isCollectionSettled({ ...head, resolution }), true)
+    for (const invalid of [
+      { ...head, ordinal: 1 }, { ...head, collected: true }, { ...head, lastRetainedOperationId: hash('retained') },
+      { ...head, cellId: rejected ? '7' : null }, { ...head, cellId: 'unknown' },
+      { ...head, pendingAction: 'poll' as const }, { ...head, pendingAction: 'terminate' as const },
+      { ...head, pendingOperationId: rejected ? hash('poll') : null }, { ...head, pendingOperationId: 'wrong-id' },
+    ]) assert.throws(() => isCollectionSettled({ ...invalid, resolution }), /Invalid interrupted native collection/)
+    for (const invalid of [
+      { ...resolution, interruptedMissingCell: true as const },
+      { ...resolution, runtimeFailure: 'unknown' as typeof runtimeFailure },
+      { ...resolution, originalYieldsSha256: 'wrong-digest' },
+      { ...resolution, originalYieldsSha256: hash(rejected ? 'pending poll' : '[]') },
+    ]) assert.throws(() => isCollectionSettled({ ...head, resolution: invalid }), /Invalid interrupted native collection/)
+    assert.throws(() => isCollectionSettled({ ...head, resolution: {
+      ...resolution, recovery: { ...resolution.recovery, requestDigest: 'bad reference' },
+    } }), /Invalid participant recovery/)
+  }
+})
+
 test('interruptedMissingCell resolution requires exact ordinal-0 missing-cell head and rejects drift', async context => {
   const { filename, store } = await fixture(context)
   const helperThread = 'helper-thread', helperCustody = 'helper-custody'

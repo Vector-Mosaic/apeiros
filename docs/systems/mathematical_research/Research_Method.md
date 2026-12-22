@@ -24,9 +24,29 @@ asks whether every nontrivial zero of the Riemann zeta function has real part
 one half. The
 [BSD project](../../../systems/mathematical_research/projects/birch_swinnerton_dyer/README.md)
 asks whether the algebraic and analytic ranks agree for every elliptic curve
-over the rationals. The research method applies to either problem. Each
+over the rationals. The
+[Collatz project](../../../systems/mathematical_research/projects/collatz/README.md)
+asks whether every positive integer reaches 1 under repeated application
+of the ordinary Collatz map. The research method applies across projects. Each
 Mission's arguments, open obligations and criteria for a solution derive
 their meaning from that Mission's target and scientific records.
+
+The target fixes what must ultimately be shown. Researchers can reconsider
+the mathematical objects, vocabulary, apparent obstacles, division of work
+and even the relevance of whole fields. The Mission's own terms distinguish
+responsibilities, provenance and the standing of claims. Researchers can
+introduce a mathematical distinction before anyone knows how it relates to
+an existing one. Explain it in its own terms and make the relationship clear
+as it becomes understood.
+
+[Developing a theory](Research_Method/Access_Exploration_And_Choice.md#developing-a-theory-as-a-commitment)
+can warrant an investigation in its own right. A researcher or an entire
+new investigation can begin with an
+[independent formulation](Research_Method/Access_Exploration_And_Choice.md#independent-formulation).
+An executive can develop a different account of the whole problem. Compare
+what each account makes possible, including whether apparently separate
+inquiries would benefit from the
+[same missing capability](Research_Method/Cumulative_Capability.md#comparing-what-remains-out-of-reach).
 
 Earlier work should change what later research can understand, distinguish,
 construct, test, combine or establish, rather than
@@ -150,6 +170,11 @@ applicable without being the best work to pursue now. These distinctions are
 not a compulsory pipeline: inquiry can move in either direction, discover a new
 question from an old resource, or reveal a missing resource from a new question.
 
+This applies [across Missions](Research_Method/Cumulative_Capability.md#learning-across-missions)
+where access permits. A useful argument may survive a failed objective in
+a different project. Its standing and scope travel with it, while its use
+here needs justification in the receiving mathematics.
+
 Meaningful accumulated capability belongs to the researchers with usable
 mathematics, not to record volume. That does not require every capability to be
 currently exercised or every useful result to be already recognized. It does
@@ -219,11 +244,14 @@ rule. Judgments may remain difficult. The account does not mechanically select
 the best investigation from all conceivable work, dictate allocation, or
 declare every remaining design question settled.
 
-The selected fresh-epoch opening is developed in
+The selected executive opening is developed in
 [Executive opening](Research_Method/Executive_Opening.md) and its connected
 chapters. It requires substantive inheritance, independent command and positive
-wider encounter before scientifically warranted commitment. Historical depth
-follows the mathematical job; extensive or full reconstruction remains available
+wider encounter before a consequential research commitment. A new investigation
+can develop its first view before that encounter when no existing obligation
+requires the inherited account immediately. Succession carries real commitments
+from the start. The mathematical job determines how much history to recover.
+Extensive or full reconstruction remains available
 without a universal progression prerequisite. This does not authorize a
 latest-summary shortcut or narrow task-only retrieval.
 

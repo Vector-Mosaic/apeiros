@@ -2,9 +2,8 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
-import { PINNED_MODEL, PINNED_REASONING_EFFORT } from './config.js'
+import { PINNED_MODEL, PINNED_REASONING_EFFORT, type MissionHostConfig } from './config.js'
 import type { JsonObject } from './mission-bridge.js'
-import { BSD_PROJECT_ID } from './scientific-project.js'
 
 export const shellQuote = (text: string): string => `'${text.replaceAll("'", "'\\''")}'`
 
@@ -21,7 +20,7 @@ export function resolvePythonExecutable(ownerRoot: string): string {
 }
 
 export function initializeParticipantWorkspace(python: string, workspace: string, projectId: string, missionId: string, releaseSha: string, projectionPath: string,
-  ownerRoot: string): JsonObject {
+  ownerRoot: string, effort: MissionHostConfig['reasoningEffort'] = PINNED_REASONING_EFFORT): JsonObject {
   const preamble = [
     'import json,sys', 'from pathlib import Path', 'repo=Path(sys.argv[1])',
     "research=repo/'systems'/'mathematical_research'/'packages'/'research_core'",
@@ -35,10 +34,13 @@ export function initializeParticipantWorkspace(python: string, workspace: string
     'from research_core.workspace_store import WorkspaceStore',
   ]
   const initialize = [
+    // The recovery test starts on a supported native Store. Historical
+    // schema12 introduction belongs to Core's separate migration fixtures.
     'workspace=Path(sys.argv[2])',
     'loaded=load_canonical_snapshot(repo,project_id=sys.argv[3],source_commit=sys.argv[5])',
     'assert loaded.ok and loaded.value is not None, loaded.failure',
-    'seed=json.loads((repo/"systems/mathematical_research/contracts/bsd_autonomous_mission_seed.v1.json").read_text())',
+    'seed_file="collatz_autonomous_mission_seed.v1.json" if sys.argv[3]=="project.collatz" else "bsd_autonomous_mission_seed.v1.json"',
+    'seed=json.loads((repo/"systems/mathematical_research/contracts"/seed_file).read_text())',
     'owner=MissionInterface.initialize_from_owner(workspace,project_id=sys.argv[3],mission_id=sys.argv[4],canonical_snapshot=loaded.value,genesis_seed=seed,owner_command_id="participant-process.fixture.bootstrap")',
     'store=WorkspaceStore.open(WorkspacePaths.from_root(owner.workspace_root),expected_project_id=owner.project_id)',
     'metadata=store.read_metadata()',
@@ -56,14 +58,14 @@ export function initializeParticipantWorkspace(python: string, workspace: string
     'projection.write_text(json.dumps(deep_thaw(project_mission_host_model_projection(project_id=sys.argv[3]))),encoding="utf-8")',
     'projection.chmod(0o600)',
   ]
-  // The installed BSD fixture uses the same sealed interpreter binding as
+  // Every installed fixture uses the same sealed interpreter binding as
   // the bridge. A bare staging tree keeps its explicit offline test inputs.
-  const installedBsd = projectId === BSD_PROJECT_ID && fs.existsSync(path.join(ownerRoot, '.vector-mosaic-rh-native-runtime.json'))
-  const source = (installedBsd
+  const installed = fs.existsSync(path.join(ownerRoot, '.vector-mosaic-rh-native-runtime.json'))
+  const source = (installed
     ? [...preamble, 'from research_core.release_native_runtime import release_native_environment',
       'with release_native_environment(repo):', ...initialize.map(line => ' ' + line)]
     : [...preamble, ...initialize]).join('\n')
-  const selection = { model: PINNED_MODEL, reasoning_effort: PINNED_REASONING_EFFORT, helper_reasoning_effort: PINNED_REASONING_EFFORT }
+  const selection = { model: PINNED_MODEL, reasoning_effort: effort, helper_reasoning_effort: effort }
   const done = spawnSync(python, ['-X', 'utf8', '-c', source, ownerRoot, workspace, projectId, missionId, releaseSha, JSON.stringify(selection), projectionPath], {
     cwd: ownerRoot, encoding: 'utf8', windowsHide: true,
     env: { ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' },

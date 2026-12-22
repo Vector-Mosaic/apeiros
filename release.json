@@ -1,6 +1,8 @@
 {
   "schema": "apeiros.software-edition.v2",
   "name": "Apeiros",
+  "version": "1.0.0",
+  "tag": "v1.0.0",
   "owner": "Justin Sublette",
   "base_release": {
     "version": "1.0.0-rc.1",
@@ -8,7 +10,7 @@
     "license": "MIT"
   },
   "repository": "https://github.com/Vector-Mosaic/apeiros",
-  "license": "LicenseRef-MITNC-1.0",
+  "license": "MIT",
   "license_file": "LICENSE",
   "third_party_notices": "THIRD_PARTY.md",
   "source_history": "HISTORICAL_SOURCE.md",
@@ -17,7 +19,13 @@
   "supported_host": {
     "platform": "x86_64-linux",
     "target": "project.birch_swinnerton_dyer",
+    "targets": [
+      "project.birch_swinnerton_dyer",
+      "project.collatz"
+    ],
     "native_runtime": "patched-codex-0.177.4",
+    "reasoning_effort": "persistent",
+    "continuation": "apeiros",
     "live_provider": "operator-supplied"
   },
   "research_edition": {

@@ -6,6 +6,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { TextDecoder } from 'node:util'
 import { researchPageImages } from './research-page-images.js'
+import { DISCOVERY_REQUEST_GUIDANCE, discoveryGuidance, discoveryReaderFeatures } from './research-reader-guidance.js'
 
 import type {
   BoundedGoalEpochIdentity,
@@ -1820,7 +1821,16 @@ export function participantResearchReadCorrection(
       error.ownerErrors.length !== 1) return null
   const [issue] = error.ownerErrors
   if (!isRecord(issue) || issue.code !== 'research_read_request_invalid') return null
-  const correction = { usage_call: { tool: 'rh_mission_research_read', arguments: { mode: 'usage' } } }
+  const correction: JsonObject = { usage_call: { tool: 'rh_mission_research_read', arguments: { mode: 'usage' } } }
+  // A bare selection fails at the root, where the field projection alone
+  // cannot show how to nest it. Never echo a rejected query or reconstruct a
+  // call from untrusted fields. The caller chooses whether and how to retry.
+  const bare = request.mode === 'discover' || request.mode === 'discover_batch'
+    || request.mode === 'source_read' || request.mode === 'discovery_status'
+  const batch = request.mode === 'retrieve' && isRecord(request.selection) && request.selection.mode === 'discover_batch'
+  if ((bare || batch) && discoveryReaderFeatures(schema).grouped) {
+    correction.request_shape = DISCOVERY_REQUEST_GUIDANCE
+  }
   if (typeof issue.location !== 'string' || !/^\$(?:\.|\[|$)/.test(issue.location)) return correction
   return projectedFieldCorrection(correction, issue.location, '$', request, schema, true)
 }
@@ -3632,8 +3642,8 @@ export function constructMissionGoalRequest(
         + 'canonical_items lists official intermediate claims and corrections. Read canonical:claims/<claim id> '
         + 'for the effective version, @0 for its release seed, or @N for its exact published version. '
         + `${subject.proofGuidance} `
-        + 'discover defaults to indexed text without embeddings; discover_batch explores text/literal queries together. '
-        + 'Description/combined matching is explicitly optional. Read full source context before mathematical reliance. '
+        + `${discoveryGuidance(config.researchReadRequestSchema)} `
+        + 'Follow hit.read via mode=retrieve. Read full source context before mathematical reliance. '
         + 'This does not authorize semantic writes, Strategy, checkpoint, formal execution or Admission.'
       ),
       inputSchema: config.researchReadRequestSchema,

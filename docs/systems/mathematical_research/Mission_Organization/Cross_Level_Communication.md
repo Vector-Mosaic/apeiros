@@ -424,6 +424,7 @@ preserving useful mathematics.
 This target does not require compulsory routing through every intermediary,
 universal acknowledgments or constant intervention. Implementation must make
 the actual meanings reliable through its selected interfaces and execution
-arrangement. Current single-executive tools and lineage rules retain their
-actual factual scope until the target is implemented; their existence does not
-silently narrow this selected design.
+arrangement. Preserve the original sender, work and relevant exposure when
+comparing accounts. A shared source or copied argument can explain agreement.
+Reports from different participants alone cannot establish independent
+discovery.

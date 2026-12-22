@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "kind": "mathematical_research_project_preparation",
+  "project": {
+    "id": "project.collatz",
+    "title": "Collatz conjecture",
+    "proof_status": "incomplete",
+    "active_target": "claim.COLLATZ"
+  },
+  "target": {
+    "id": "claim.COLLATZ",
+    "objective": "Resolve the Collatz conjecture. For every positive integer n, some nonnegative integer k satisfies T^k(n) = 1, where T(n) = n/2 for even n and T(n) = 3n + 1 for odd n. Prove this assertion or rigorously disprove it.",
+    "quantifier": "for_every_positive_integer",
+    "left_hand_side": "T^k(n)_for_some_integer_k_at_least_zero",
+    "right_hand_side": "1",
+    "proof_criterion": "Prove unconditionally that every positive integer reaches 1 after finitely many iterations. A proof that each n > 1 eventually drops strictly below n suffices by strong induction.",
+    "counterexample_criterion": "Prove that some positive integer n satisfies T^k(n) != 1 for every nonnegative integer k. A finite cycle avoiding 1, an orbit tending to infinity or an indirect proof of existence suffices.",
+    "related_refinement": "A quantitative upper bound on the first hitting time of 1 can imply convergence. The target requires only a finite hitting time for each start.",
+    "source_ref": "source.tao_collatz"
+  },
+  "sources": [
+    {
+      "id": "source.tao_collatz",
+      "author": "Terence Tao",
+      "title": "Almost all orbits of the Collatz map attain almost bounded values",
+      "url": "https://arxiv.org/abs/1909.03562v7",
+      "locator": "Page 1, section 1.1, definition of the Collatz map and Conjecture 1.1"
+    }
+  ]
+}

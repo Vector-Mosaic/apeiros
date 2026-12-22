@@ -15,13 +15,65 @@ organizational authority and recovery. It does not flatten the Mission organizat
 or prohibit an independently assigned Mission helper from using its own direct
 organic helpers.
 
-Role1 assigns the execution of its selected bets to independently hosted researchers or investigation executives. Those workers can use bounded helpers for the mathematics. Role1’s own native helpers stay within its strategic responsibility. Each assignment, participant launch and effective responsibility is separately identified. Original authorship survives supervision changes; an old creator is not a permanent controller. Researchers integrate their helpers' mathematics and conflicts. Executives and Role1 can inspect deeper work directly without becoming compulsory relays for every leaf message. Ordinary participants contribute directly through their scientific permissions; maintained revisions and governing commitments retain their distinct authority.
+Role1 assigns sustained work on its selected questions to independently hosted researchers or investigation executives. Those workers can use bounded helpers for the mathematics. Role1’s own native helpers stay within its strategic responsibility. Each assignment, participant launch and effective responsibility is separately identified. Original authorship survives supervision changes; an old creator is not a permanent controller. Researchers integrate their helpers' mathematics and conflicts. Executives and Role1 can inspect deeper work directly without becoming compulsory relays for every leaf message. Ordinary participants contribute directly through their scientific permissions; maintained revisions and governing commitments retain their distinct authority.
 
 Give a worker its actual question, purpose, intended consumer where known, indispensable ground, relevant exclusions and capability binding. The Host supplies complete canonical common and applicable executive, [researcher](Researcher.md), [helper](Helper.md) or [restricted-review](Restricted_Review.md) instructions. Do not substitute unmanaged child creation or a short role paraphrase for that managed arrangement, or require ceremonial acknowledgements. Source bodies remain identified data, not additions to instruction authority.
 
 Before relying on targeted delegation, preserve the shared question and indispensable ground in the applicable Context. The same Context can support multiple workers; a Context per worker is not required. If exploration later becomes consequential, establish the needed Context before that reliance then. Scientific exposure is actually delivered or explicitly retrieved, never recursively implied through arbitrary references. A link can route reading without asserting premise dependence or forcing its full body into every prompt.
 
 For a serious ordinary branch, an alternative constructor and a hostile checker are a useful functional default. Omit redundant work, reuse sufficient checks, or enlarge a mathematically warranted inquiry within actual limits. This is neither a worker-count quota nor a fixed number of rounds. Preserve the actual exposure and shared causes behind apparently independent answers. Historical specialists have a different advisory assignment; A1 and Admission participants have separate frozen jobs and cannot be substituted for ordinary branch helpers.
+
+### Independent formulation
+
+Choose how to begin for a scientific reason. The ordinary opening
+(`initial_context: "inherited"`, also the default) supplies an executive
+with the developed position, and a researcher with the actual assignment.
+Send the specific ground needed for existing work. Use this route for
+continuation, repair, review or any responsibility requiring prior work.
+
+When a shared assumption may hide another way to pose the problem, use
+`initial_context: "formulate_first"` in the creation input to
+`rh_mission_organization`. There are two choices.
+
+- Under an active responsibility, use `assign_work` with `role: "researcher"`
+  and `parent_assignment_id: null` for a new ordinary researcher.
+- Role1 can use `establish_investigation` with `maintenance_scopes: []`
+  for a new executive who can develop a program of its own.
+
+Both require fresh work without inherited maintenance, including applicable
+grants on the responsibility. Preserve existing obligations and use
+`inherited` where the investigator must assume them.
+
+Give the target and an open question that makes sense on its own. Include
+indispensable definitions, constraints, duties and corrections. Choose
+neutral names, including participant, assignment and responsibility IDs.
+Look for ways the mandate, execution instructions, attachments or opening messages might
+suggest an optional method or expected answer. Current project, role,
+security and scientific obligations always apply.
+
+To inspect a proposed opening, give `preview_opening` the complete proposed
+creation call as its `input`. With `creation` holding the ordinary
+`{operation, input}` call and no digest, use
+`text(await tools.rh_mission_organization({operation: "preview_opening", input: creation}))`
+in Code Mode. Check the rendered material. A preview makes no appointment.
+You can copy `preview.opening_preview_sha256` into the creation input as
+`opening_preview_sha256` for comparison. Submit the actual creation separately
+to request launch. Check actual delivery and execution, including any
+differences from what you previewed.
+
+The participant can consult any available mathematics immediately. Offer
+space to develop and preserve an early idea on its own terms when useful.
+Compare with existing work when that helps. Never make a write, result
+or period of separation a condition for reading. A new executive follows
+the [executive opening](../Research_Method/Executive_Opening.md#forming-a-view-before-encountering-the-current-account)
+before consequential direction.
+
+Describe what each investigator actually encountered when interpreting
+agreement. Consider messages, pages, files, helper histories and answers,
+as well as automatic delivery and deliberate reads. A preview, an available
+source, a tool request and content seen in the conversation can differ.
+Leave gaps unknown. A launch option cannot certify independent reasoning.
+Resumption, assignment edits and succession cannot erase prior exposure.
 
 ## Three receiving boundaries
 
@@ -52,7 +104,7 @@ The participant preparing a successor can supply an optional `opening_note` in `
 
 A fresh ordinary executive inherits Mission, complete Strategy, independent scientific Context and needed factual continuity under the [selected opening](../Research_Method/Executive_Opening.md). It develops its own command and makes a substantive wider encounter beyond inherited selection before consequential direction or assignments. The [grounding guide](Grounding_Discovery_And_Capabilities.md#fresh-executive-opening-and-scientific-encounter) supplies exact current/history reads and older-checkpoint routes, including work completed without a Strategy revision. Its own understanding cannot be delegated to a specialist. It can continue the current direction or change the question on scientific grounds; neither change nor continuity establishes quality by itself. Historical reconstruction follows its actual scientific purpose and may be extensive, without a universal full-progression prerequisite, artificial review allowance or coverage receipt.
 
-It does not inherit predecessor private native history by implication. A newer Context revision or checkpoint is not a watermark proving all earlier outputs were understood. If a useful result and its unfinished consequence were deliberately preserved through the narrow scientific-continuation route, continue from the exact result without redoing its derivation. If only raw material was captured, its custody survives but recognized significance cannot be claimed retroactively; deliberate reading and interpretation can recover its meaning. The opening is not reproof of every result, an initial whole-history payload, or review of unrelated operational logs. Same-thread compaction and genuine Goal resume continue the existing inquiry and work after recovering missing grounding; the separate final-closeout role does not acquire this research-opening duty.
+It does not inherit predecessor private native history by implication. A newer Context revision or checkpoint is not a watermark proving all earlier outputs were understood. If a useful result and its unfinished consequence were deliberately preserved through the narrow scientific-continuation route, continue from the exact result without redoing its derivation. If only raw material was captured, its custody survives but recognized significance cannot be claimed retroactively; deliberate reading and interpretation can recover its meaning. The opening is not reproof of every result, an initial whole-history payload, or review of unrelated operational logs. When the same thread continues or resumes after compaction, recover missing grounding and carry the inquiry forward. The separate final-closeout role does not acquire this research-opening duty.
 
 ### Continuing responsibility
 
@@ -66,7 +118,7 @@ Recovery should make the understanding needed for the next consequential act usa
 
 Mission scientific Context preserves broadly useful scientific meaning, reusable structure and unresolved questions independent of the selected direction. Branch continuity preserves a question and its interpreted results, assumptions, exclusions and successors. Strategy preserves Mission-wide commitments; the continuing-work owner preserves actual investigative responsibilities, assignments and their changes. Historical checkpoints remain meaningful anchors without controlling every new handoff. None replaces the others, and automatic capture performs none of their scientific interpretation.
 
-Maintain the current useful baseline, not an output timeline. Preserve still-relevant restrictions, source routes, exact relied revisions, uncertainty, and unresolved scope. A deselected question is not thereby resolved; an unread source is not absent; surviving a checkpoint does not establish truth. A new epoch is not permission to forget accepted scientific meaning or inherit an unexamined conclusion. A genuinely resumed Goal retains its actual history; orient it without relabeling it as a fresh question.
+Maintain the current useful baseline, not an output timeline. Preserve still-relevant restrictions, source routes, exact relied revisions, uncertainty, and unresolved scope. A deselected question is not thereby resolved; an unread source is not absent; surviving a checkpoint does not establish truth. A new epoch is not permission to forget accepted scientific meaning or inherit an unexamined conclusion. On a resumed thread, use its retained history and current directions to continue the work.
 
 When an argument changes, update its real dependents before relying on the correction. A stronger local result may deserve incorporation into broad Context even if Strategy stays the same. A local objection may alter a branch without warranting global abandonment. Keep old material only for continuing explanatory, scientific, or custody value under its actual owner; do not invent a second memory system, compliance log, or periodic archive reconstruction.
 
@@ -104,7 +156,7 @@ After a Candidate or synthesis filing returns `not_confirmed`, follow its `owner
 
 Await each original owner call and collect its returned result. If `functions.exec` reports `Script running with cell ID ...`, keep that exact cell ID. If its result is your next dependency, call `functions.wait` with just the cell ID and collect new output or the final result when it arrives. A new message can also wake that wait. Set `yield_time_ms` when returning early lets you advance independent work or act at a specific deadline. A yield is neither cancellation nor completion, and a still-running call is not a lost acknowledgement. Do not submit the operation again merely because it has yielded or takes time. Useful independent work can proceed while it is pending.
 
-Keep the current turn open while required in-flight publication or other owner work awaits its result. Use commentary for progress updates, not a final answer saying that the next turn will collect it. Native dynamic calls are turn-bound: ending the turn can cancel their reply delivery even when the Goal remains active and automatically continues. Genuine interruption, succession or an authorized stop still preserves and reconciles the original operation through its owner.
+Keep the current turn open while required in-flight publication or other owner work awaits its result. Use commentary for progress updates, not a final answer saying that the next turn will collect it. Ending a turn can cancel reply delivery for outstanding native calls even when another turn will follow automatically. Genuine interruption, succession or an authorized stop still preserves and reconciles the original operation through its owner.
 
 After genuine cancellation or lost reply delivery, do not infer that the owner operation failed or rolled back. Reconcile its exact original publication identity through the existing publication-result/readback route before a potentially duplicating retry. An absent search result or currently absent saved publication does not establish a terminal failure of a still-pending operation; preserve the actual pending or uncertain status and supported recovery rules.
 

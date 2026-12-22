@@ -18,6 +18,7 @@ import type { ExecutiveOrientation } from './mission-host.js'
 import { ParticipantInstructionBindingError, strategicPeerSources } from './participant-instructions.js'
 import { timeParticipantStage, type ParticipantTimings } from './participant-timing.js'
 import { RH_PROJECT_ID } from './scientific-project.js'
+import { discoveryGuidance } from './research-reader-guidance.js'
 
 export const PEER_DISCUSS_TOOL_NAME = 'rh_mission_peer_discuss'
 export const PEER_DISCUSS_ORGANIZATION_OPERATION = 'peer_discuss'
@@ -767,7 +768,7 @@ export function buildDefaultPeerReadOnlyTools(
     {
       type: 'function',
       name: 'rh_mission_research_read',
-      description: 'Read-only shared scientific discovery and exact-source reading.',
+      description: `Read-only shared scientific discovery and exact-source reading. ${discoveryGuidance(researchReadRequestSchema)} Follow hit.read via mode=retrieve and examine the source before reliance.`,
       inputSchema: researchReadRequestSchema ?? { type: 'object', additionalProperties: true },
     },
     {

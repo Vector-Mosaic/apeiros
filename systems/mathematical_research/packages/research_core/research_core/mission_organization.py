@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import re
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 from .json_support import canonical_json_bytes
 from .mission_owner import FINITE_EVIDENCE_MISSION_PURPOSE, LEGACY_MISSION_PURPOSE
@@ -45,6 +45,8 @@ _FORMAL_ROLES = {"candidate_a1_reviewer", "admission_reviewer", "admitter"}
 _ASSIGNMENT_ROLES = {"researcher", "helper", "advisory", "closeout"} | _FORMAL_ROLES
 _ROLES = {"role1", "executive"} | _ASSIGNMENT_ROLES
 _TARGET_KINDS = {"responsibility", "assignment"}
+_INITIAL_CONTEXTS = {"inherited", "formulate_first"}
+_OPENING_FIELDS = {"initial_context", "opening_preview_sha256"}
 _HOST_OPERATIONS = {"bootstrap", "reconcile_role1_mandate", "establish_closeout", "authorize_dispatch", "bind_materialization", "report_execution", "report_launch_failure"}
 _INPUT_KEYS = {
     "bootstrap": {"participant_id", "launch_id", "maintenance_scopes"},
@@ -68,7 +70,8 @@ _INPUT_KEYS = {
 ORGANIZATION_OPERATIONS = tuple(_INPUT_KEYS)
 _OPTIONAL_INPUT_KEYS = {
     "bootstrap": {"mandate"},
-    "assign_work": {"formal_scope"},
+    "establish_investigation": _OPENING_FIELDS,
+    "assign_work": {"formal_scope"} | _OPENING_FIELDS,
     "revise_assignment": {"formal_scope"},
     "prepare_successor": {"opening_note"},
 }
@@ -146,6 +149,9 @@ def validate_organization_document(document: Mapping[str, Any]) -> Mapping[str, 
     keys = _COMMON | _KEYS[kind]
     if kind == "launch" and document.get("purpose") == "succession" and "opening_note" in document:
         keys.add("opening_note")
+    if kind == "launch" and document.get("purpose") == "initial":
+        # Keep the exact closed shape and digest of launches predating this choice.
+        keys.update(_OPENING_FIELDS.intersection(document))
     value = _closed(document, keys, f"{kind} document")
     if type(value["schema_version"]) is not int or value["schema_version"] != ORGANIZATION_SCHEMA_VERSION:
         _fail("mission_organization_invalid", "unsupported organization schema")
@@ -201,6 +207,14 @@ def validate_organization_document(document: Mapping[str, Any]) -> Mapping[str, 
         _choice(value["purpose"], {"initial", "succession"}, "launch purpose")
         if "opening_note" in value:
             _text(value["opening_note"], "opening_note")
+        if _OPENING_FIELDS.intersection(value):
+            if value["target_kind"] == "responsibility" and value["target_id"] == role1_responsibility_id(value["mission_id"]):
+                _fail("mission_organization_invalid", "Role1 always inherits Mission obligations")
+            if "initial_context" in value:
+                _choice(value["initial_context"], _INITIAL_CONTEXTS, "initial_context")
+            if "opening_preview_sha256" in value and not re.fullmatch(
+                    r"[0-9a-f]{64}", _text(value["opening_preview_sha256"], "opening_preview_sha256")):
+                _fail("mission_organization_invalid", "opening_preview_sha256 must be a lowercase SHA256")
         _choice(value["state"], {"authorized", "dispatched", "materialized", "failed", "cancelled"}, "launch state")
         for key in ("dispatch_id", "execution_id", "native_thread_id", "failure"):
             _optional_text(value[key], key)
@@ -709,12 +723,9 @@ def derive_context_entrustment(state: OrganizationState, binding: Mapping[str, A
     return OrganizationChange((_write(state, document),), result)
 
 
-def _maintenance_scope(state: OrganizationState, facts: Mapping[str, Any], scope: Mapping[str, Any],
-                       grant_id: str | None = None, *, lifecycle: str = "active") -> bool:
-    if lifecycle == "active" and facts["current_holder"] and not facts["preparing"] and facts["assignment_id"] is None:
-        responsibility = state.read("responsibility", facts["responsibility_id"])["document"]
-        if any(_covers(item, scope) for item in responsibility["maintenance_scopes"]):
-            return True
+def _applicable_grants(state: OrganizationState, facts: Mapping[str, Any],
+                       grant_id: str | None = None) -> Iterator[Mapping[str, Any]]:
+    """Select by actual grantee. Lookup alone confers no scientific permission."""
     if grant_id is not None:
         grant_ids = (grant_id,)
     else:
@@ -730,14 +741,21 @@ def _maintenance_scope(state: OrganizationState, facts: Mapping[str, Any], scope
             _fail("mission_organization_integrity", "persistent authority requires an indexed applicable-grant lookup")
     for identity in grant_ids:
         grant = state.read("maintenance_grant", identity)["document"]
-        if grant["lifecycle"] != lifecycle or not _covers(grant["scope"], scope):
-            continue
         if grant["grantee_kind"] == "participant":
             if grant["grantee_id"] == facts["participant_id"]:
-                return True
+                yield grant
         elif facts["current_holder"] and not facts["preparing"] and grant["grantee_id"] == facts["responsibility_id" if grant["grantee_kind"] == "responsibility" else "assignment_id"]:
+            yield grant
+
+
+def _maintenance_scope(state: OrganizationState, facts: Mapping[str, Any], scope: Mapping[str, Any],
+                       grant_id: str | None = None, *, lifecycle: str = "active") -> bool:
+    if lifecycle == "active" and facts["current_holder"] and not facts["preparing"] and facts["assignment_id"] is None:
+        responsibility = state.read("responsibility", facts["responsibility_id"])["document"]
+        if any(_covers(item, scope) for item in responsibility["maintenance_scopes"]):
             return True
-    return False
+    return any(grant["lifecycle"] == lifecycle and _covers(grant["scope"], scope)
+               for grant in _applicable_grants(state, facts, grant_id))
 
 
 def authorize_scientific_effect(state: OrganizationState, binding: Mapping[str, Any], command_kind: str, semantic_payload: Mapping[str, Any], *, admitted_result: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
@@ -851,8 +869,40 @@ def authorize_scientific_effect(state: OrganizationState, binding: Mapping[str, 
     return facts
 
 
+def _can_formulate_first(state: OrganizationState, target: Mapping[str, Any]) -> bool:
+    """Check opening obligations. This establishes neither independence nor authority."""
+    if target["holder_generation"] != 1 or target["lifecycle"] != "active":
+        return False
+    if target["record_kind"] == "responsibility":
+        if target["role"] != "investigation" or target["maintenance_scopes"]:
+            return False
+        responsibility_id, assignment_id = target["record_id"], None
+    else:
+        if target["role"] != "researcher" or target["parent_assignment_id"] is not None or target["formal_scope"] is not None:
+            return False
+        responsibility_id, assignment_id = target["responsibility_id"], target["record_id"]
+    # An assignee can already be covered by a responsibility grant. A new
+    # personal or work-specific grant may also arrive before native dispatch.
+    holder = {"participant_id": target["current_holder_participant_id"],
+              "responsibility_id": responsibility_id, "assignment_id": assignment_id,
+              "current_holder": True, "preparing": False}
+    return not any(grant["lifecycle"] == "active" for grant in _applicable_grants(state, holder))
+
+
+def _opening_choice(state: OrganizationState, target: Mapping[str, Any], value: Mapping[str, Any]) -> dict[str, Any]:
+    opening = {key: value[key] for key in sorted(_OPENING_FIELDS) if key in value}
+    if not opening:
+        return {}
+    if target["role"] != "investigation" and not (target["role"] == "researcher" and target["parent_assignment_id"] is None):
+        _fail("mission_organization_invalid", "Opening options require a new investigation or top-level researcher.")
+    if opening.get("initial_context") == "formulate_first" and not _can_formulate_first(state, target):
+        _fail("mission_organization_invalid",
+              "Use inherited for existing obligations. formulate_first requires an opening without inherited maintenance.")
+    return opening
+
+
 def _new_participant_and_launch(state: OrganizationState, *, participant_id: str, launch_id: str, kind: str, target_id: str, responsibility_id: str, role: str, issuer: str, purpose: str,
-                                opening_note: str | None = None) -> tuple[OrganizationWrite, OrganizationWrite]:
+                                opening_note: str | None = None, opening: Mapping[str, Any] | None = None) -> tuple[OrganizationWrite, OrganizationWrite]:
     participant = _document(state, "participant", participant_id, role=role, responsibility_id=responsibility_id,
                             assignment_id=target_id if kind == "assignment" else None, status="pending", launch_id=launch_id,
                             execution_id=None, native_thread_id=None, execution_state="not_started", created_by=issuer)
@@ -861,6 +911,8 @@ def _new_participant_and_launch(state: OrganizationState, *, participant_id: str
                        execution_id=None, native_thread_id=None, created_by=issuer, failure=None)
     if opening_note is not None:
         launch["opening_note"] = opening_note
+    if opening:
+        launch.update(opening)
     return _write(state, participant, new=True), _write(state, launch, new=True)
 
 
@@ -868,7 +920,16 @@ def _launch_result(state: OrganizationState, launch: Mapping[str, Any], *, dispo
     target = _target(state, launch["target_kind"], launch["target_id"])
     document = target["document"]
     role = ("role1" if document["role"] == "role1" else "executive") if launch["target_kind"] == "responsibility" else document["role"]
-    return {"launch_id": launch["record_id"], "participant_id": launch["participant_id"], "dispatch_id": launch["dispatch_id"],
+    # Preserve the election on the launch. A revised or reassigned target
+    # cannot use it to defer new duties. This result describes what may be
+    # delivered, never what a native thread has already seen.
+    opening = {key: launch[key] for key in sorted(_OPENING_FIELDS) if key in launch}
+    if opening.get("initial_context") == "formulate_first" and (
+            launch["purpose"] != "initial" or target["revision"] != 1
+            or document["current_holder_participant_id"] != launch["participant_id"]
+            or not _can_formulate_first(state, document)):
+        opening["initial_context"] = "inherited"
+    return {**opening, "launch_id": launch["record_id"], "participant_id": launch["participant_id"], "dispatch_id": launch["dispatch_id"],
             "target_kind": launch["target_kind"], "target_id": launch["target_id"], "role": role,
             "instructions": document["mandate"] if launch["target_kind"] == "responsibility" else document["instructions"],
             "current_target_revision": target["revision"], "disposition": disposition or _disposition(state, launch["target_kind"], launch["target_id"])}
@@ -972,9 +1033,10 @@ def derive_organization_operation(state: OrganizationState, request: Mapping[str
                              holder_generation=1, routine_succession=True if bootstrap else _boolean(value["routine_succession"], "routine_succession"),
                              maintenance_scopes=scopes, created_by=issuer, last_direction_by=issuer, reason="initial establishment")
         writes.append(_write(state, document, new=True))
+        opening = _opening_choice(state, document, value)
         writes.extend(_new_participant_and_launch(state, participant_id=value["participant_id"], launch_id=value["launch_id"], kind="responsibility", target_id=identity,
-                                                  responsibility_id=identity, role="role1" if bootstrap else "executive", issuer=issuer, purpose="initial"))
-        result = {"responsibility_id": identity, "participant_id": value["participant_id"], "launch_id": value["launch_id"], "execution_state": "not_started"}
+                                                  responsibility_id=identity, role="role1" if bootstrap else "executive", issuer=issuer, purpose="initial", opening=opening))
+        result = {**opening, "responsibility_id": identity, "participant_id": value["participant_id"], "launch_id": value["launch_id"], "execution_state": "not_started"}
     elif operation == "assign_work":
         if facts["role"] not in {"role1", "executive", "researcher"}:
             _fail("mission_organization_permission_denied", "this role has no delegation authority")
@@ -1004,9 +1066,10 @@ def derive_organization_operation(state: OrganizationState, request: Mapping[str
                              role=role, formal_scope=value.get("formal_scope"), instructions=_text(value["instructions"], "instructions"), lifecycle="active", current_holder_participant_id=_text(value["participant_id"], "participant_id"),
                              holder_generation=1, routine_succession=_boolean(value["routine_succession"], "routine_succession"), created_by=issuer, last_direction_by=issuer, reason="initial assignment")
         writes.append(_write(state, document, new=True))
+        opening = _opening_choice(state, document, value)
         writes.extend(_new_participant_and_launch(state, participant_id=value["participant_id"], launch_id=value["launch_id"], kind="assignment", target_id=value["assignment_id"],
-                                                  responsibility_id=value["responsibility_id"], role=role, issuer=issuer, purpose="initial"))
-        result = {"assignment_id": value["assignment_id"], "participant_id": value["participant_id"], "launch_id": value["launch_id"], "execution_state": "not_started"}
+                                                  responsibility_id=value["responsibility_id"], role=role, issuer=issuer, purpose="initial", opening=opening))
+        result = {**opening, "assignment_id": value["assignment_id"], "participant_id": value["participant_id"], "launch_id": value["launch_id"], "execution_state": "not_started"}
     elif operation in {"revise_investigation", "revise_assignment", "set_work_state", "prepare_successor", "transfer_responsibility"}:
         kind = "responsibility" if operation == "revise_investigation" else "assignment" if operation == "revise_assignment" else value["target_kind"]
         identity = value["investigation_id"] if operation == "revise_investigation" else value["assignment_id"] if operation == "revise_assignment" else value["target_id"]
@@ -1203,6 +1266,22 @@ def organization_usage(*, participant: bool, for_operation: str | None = None) -
             "details": "Read the full mandate, instructions and reason with operation=read and the row's kind, id and revision. "
                        "For the work itself use rh_mission_inspect operation=organization with target {kind,id}.",
         }
+        terms["research_decisions"] = {
+            "call": {"operation": "list", "input": {"kind": "research_decisions"}},
+            "scope": "Executives can compare selected questions with accounts in current scientific Context, "
+                     "including exact source overlap, Evidence lookup and continuity reads. "
+                     "Accounts without an explicit connection appear separately.",
+            "meaning": "Shared sources alone establish no agreement or dependence. Inspect the accounts before "
+                       "allocating work. This read neither scores nor reassigns anyone. Use page_size and pass next_after as after.",
+        }
+    if participant and for_operation in {None, "preview_opening", "assign_work", "establish_investigation"}:
+        terms["preview_opening"] = {
+            "call": {"operation": "preview_opening", "input": {"operation": "assign_work", "input": {}}},
+            "guidance": "Choose assign_work for a new top-level researcher or establish_investigation for a new lead. "
+                        "Fill the inner input with that operation's complete proposed inputs, omitting opening_preview_sha256. "
+                        "Check the question, names and material offered. This read-only preview reserves nothing, "
+                        "launches nobody and guarantees no eligibility or authorization. Submit creation separately.",
+        }
     if for_operation is None:
         return {"operations": deep_thaw(operations), **terms}
     read_inputs = {
@@ -1210,6 +1289,8 @@ def organization_usage(*, participant: bool, for_operation: str | None = None) -
         "read": (["id", "kind"], ["revision"]),
         "list": ([], ["after", "kind", "page_size"]),
     }
+    if participant:
+        read_inputs["preview_opening"] = (["operation", "input"], [])
     if for_operation in read_inputs:
         required, optional = read_inputs[for_operation]
     elif for_operation in operations:
@@ -1230,6 +1311,25 @@ def organization_usage(*, participant: bool, for_operation: str | None = None) -
                         "to leave that decision to a directing participant. Formal assignments require Role1 "
                         "for succession with either value. Neither choice launches a successor.",
         }
+    if for_operation in {"assign_work", "establish_investigation"}:
+        guide["initial_context"] = {
+            "choices": sorted(_INITIAL_CONTEXTS), "default": "inherited",
+            "guidance": "Opening options apply only when creating a new investigation or a researcher with parent_assignment_id=null. "
+                        "Omit for other roles. Choose formulate_first for a fresh view without inherited maintenance "
+                        "(maintenance_scopes=[] for a new lead). Give a neutral name, question and necessary constraints. "
+                        "Keep corrections and obligations explicit. Use ordinary inheritance for continuity, repair or review. "
+                        "The launch choice never limits shared reads, resets exposure or certifies independence.",
+        }
+        guide["opening_preview_sha256"] = (
+            "Optionally copy preview.opening_preview_sha256 from preview_opening into the creation input to "
+            "compare the opening at delivery. This lowercase SHA256 grants no authority."
+        )
+    if for_operation == "establish_investigation":
+        guide["mandate"] = (
+            "Role1 can commission distinct investigations of the same question. Each lead may choose a framing, "
+            "staff its own inquiry, develop theory and explain a disagreement with exact support. Share findings "
+            "across investigations. Role1 retains integrated Strategy and formal commissioning."
+        )
     if for_operation == "commission_a1_review":
         guide["selection"] = (
             "Role1 only. Copy the bare candidate_id and an explicit nonempty list of distinct revision numbers from "
@@ -1250,9 +1350,10 @@ def organization_usage(*, participant: bool, for_operation: str | None = None) -
             "ordinary": sorted(_ASSIGNMENT_ROLES - _FORMAL_ROLES - {"closeout"}),
             "formal": sorted(_FORMAL_ROLES),
             "guidance": "Use researcher for branch research, helper for delegated support, or advisory for a bounded single turn. "
+                        "Researchers may pursue a connection across investigations or a construction whose application is still unknown. "
                         "For a historical Scout or Historian, put the exact advisory Context and question in instructions. "
                         "Ordinary roles omit formal_scope. Current Role1 must supply the matching formal_scope for formal roles. "
-                        "A top-level assignment uses parent_assignment_id=null; a child uses its actual parent assignment ID.",
+                        "A top-level assignment uses parent_assignment_id=null. A child uses its actual parent assignment ID.",
         }
     elif for_operation == "prepare_successor":
         guide["opening_note"] = (

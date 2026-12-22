@@ -23,6 +23,6 @@ by the maintainer if available. Avoid testing against someone else's
 service or data. Check the [third-party notices](THIRD_PARTY.md) before
 contributing material created by others.
 
-For new contributions, use [MITNC-1.0](LICENSE) for original material you have
-the right to license on those terms. Identify third-party material and preserve
-its license, copyright notices and attribution.
+For new contributions, use the [MIT License](LICENSE) for original material you
+have the right to license on those terms. Identify third-party material and
+preserve its license, copyright notices and attribution.

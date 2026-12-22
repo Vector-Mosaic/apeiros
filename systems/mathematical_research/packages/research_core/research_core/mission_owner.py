@@ -10,7 +10,7 @@ from typing import Any, Mapping, Sequence
 
 from .json_support import canonical_json_bytes
 from .research_model import deep_freeze, deep_thaw
-from .scientific_target import BSD
+from .scientific_target import BSD, COLLATZ
 from .workspace_schema import IdentityKind, TypedWorkspaceId
 
 
@@ -141,7 +141,31 @@ BSD_MISSION_PURPOSE = deep_freeze({
         "to reconstruct each mathematical inference and computational certificate."
     ),
 })
-_CHARTER_PURPOSES = {BSD.project_id: BSD_MISSION_PURPOSE}
+COLLATZ_MISSION_PURPOSE = deep_freeze({
+    "objective": (
+        "Aim to be the first to produce a correct, independently checkable proof or "
+        "disproof of the Collatz conjecture. " + COLLATZ.statement + " " + _RESEARCH_DIRECTIONS
+    ),
+    "proof_standard": (
+        "Give an unconditional proof for every positive integer, directly or through "
+        "a proved reduction, or prove that at least one positive integer never reaches "
+        "1. A cycle avoiding 1, an orbit tending to infinity or an indirect existence "
+        "proof suffices for disproof. State the exact dependencies and provide enough "
+        "evidence to reconstruct each mathematical inference and computational certificate."
+    ),
+    "non_goals": [
+        "Inferring convergence of all positive orbits from a finite search, a statistical "
+        "model or an almost-everywhere estimate without a rigorous argument covering every exception.",
+        "Inferring a counterexample from a long excursion, a nonintegral trajectory or the "
+        "failure of a proposed proof method.",
+        *LEGACY_MISSION_PURPOSE["non_goals"][3:],
+    ],
+    "closeout_conditions": LEGACY_MISSION_PURPOSE["closeout_conditions"],
+})
+_CHARTER_PURPOSES = {
+    BSD.project_id: BSD_MISSION_PURPOSE,
+    COLLATZ.project_id: COLLATZ_MISSION_PURPOSE,
+}
 _HISTORICAL_PURPOSES = {
     purpose["objective"]: purpose
     for purpose in (LEGACY_MISSION_PURPOSE, FINITE_EVIDENCE_MISSION_PURPOSE)
@@ -446,6 +470,12 @@ def successor_mission_contract(
     helper_reasoning_effort: str | None = None
     role1_collaboration: Mapping[str, Any] | None = None
     if contract is None:
+        if project_id == COLLATZ.project_id and execution_policy_selection is None:
+            execution_policy_selection = {
+                "provider": "openai", "runtime": "codex", "model": "gpt-6.3-astra",
+                "reasoning_effort": "persistent", "helper_reasoning_effort": "persistent",
+                "role1_collaboration": {"mode": "solo"},
+            }
         if execution_policy_selection is None:
             model = "gpt-6.2-astra" if charter else _CURRENT_MODEL
             if charter:
@@ -1204,6 +1234,7 @@ __all__ = [
     "SUPPORTED_EXECUTION_PROVIDERS",
     "CURRENT_MISSION_PURPOSE",
     "BSD_MISSION_PURPOSE",
+    "COLLATZ_MISSION_PURPOSE",
     "BSD_EXHIBITED_CURVE_MISSION_PURPOSE",
     "FINITE_EVIDENCE_MISSION_PURPOSE",
     "LEGACY_MISSION_PURPOSE",

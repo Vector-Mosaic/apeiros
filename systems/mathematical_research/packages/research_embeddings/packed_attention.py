@@ -87,19 +87,25 @@ def validate_model(model: Any) -> None:
         raise ValueError("Packed reranker requires the pinned full-attention Qwen3 model and default RoPE.")
 
 
-def infer_logits(model: Any, encoded: dict[str, Any], torch: Any) -> Any:
-    validate_model(model)
+def device_inputs(encoded: dict[str, Any], torch: Any) -> tuple[Any, Any, Any, Any, int]:
+    """One token layout for the ordinary forward and its paired device trials."""
     layout = pack_layout(encoded)
     device = torch.device("cuda:0")
     inputs = torch.tensor([layout["input_ids"]], dtype=torch.long, device=device)
     positions = torch.tensor([layout["position_ids"]], dtype=torch.long, device=device)
     boundaries = torch.tensor(layout["cu_seqlens"], dtype=torch.int32, device=device)
     ends = torch.tensor(layout["last_indices"], dtype=torch.long, device=device)
+    return inputs, positions, boundaries, ends, layout["max_length"]
+
+
+def infer_logits(model: Any, encoded: dict[str, Any], torch: Any) -> Any:
+    validate_model(model)
+    inputs, positions, boundaries, ends, max_length = device_inputs(encoded, torch)
     # Passing an already-prepared mask mapping bypasses dense mask generation.
     # Each callback must instead receive the same complete segment boundaries.
     output = model(input_ids=inputs, position_ids=positions,
                    attention_mask={"full_attention": None}, use_cache=False,
                    logits_to_keep=ends, rh_cu_seqlens=boundaries,
-                   rh_max_seqlen=layout["max_length"], rh_total_tokens=len(layout["input_ids"]))
+                   rh_max_seqlen=max_length, rh_total_tokens=inputs.shape[1])
     # LM-head projection was restricted to each segment's final hidden state.
     return output.logits[0]

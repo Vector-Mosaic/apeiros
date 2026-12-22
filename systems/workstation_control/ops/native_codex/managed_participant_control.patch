@@ -59,10 +59,10 @@ index cdf6ca20..bae19c10 100644
      /// Absolute path to the server's $CODEX_HOME directory.
      pub codex_home: AbsolutePathBuf,
 diff --git a/codex-rs/app-server-protocol/src/protocol/v2/thread.rs b/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
-index 03349ac9..a73bc793 100644
+index 03349ac9..ad30a961 100644
 --- a/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
 +++ b/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
-@@ -1329,6 +1329,410 @@ pub struct ThreadApproveGuardianDeniedActionParams {
+@@ -1329,6 +1329,412 @@ pub struct ThreadApproveGuardianDeniedActionParams {
  #[ts(export_to = "v2/")]
  pub struct ThreadApproveGuardianDeniedActionResponse {}
  
@@ -102,6 +102,8 @@ index 03349ac9..a73bc793 100644
 +    pub family_active_inference: u64,
 +    pub family_waiting_inference: u64,
 +    pub family_active_owner_operations: u64,
++    /// Host must negotiate this before using managedContinuation on turn/start.
++    pub managed_continuation: String,
 +    pub command_sequence: u64,
 +    pub held: bool,
 +    pub admitted_tools: usize,
@@ -473,7 +475,7 @@ index 03349ac9..a73bc793 100644
  #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
  #[serde(rename_all = "camelCase")]
  #[ts(export_to = "v2/")]
-@@ -1969,6 +2373,19 @@ pub struct ThreadInjectItemsParams {
+@@ -1969,6 +2375,19 @@ pub struct ThreadInjectItemsParams {
      pub thread_id: String,
      /// Raw Responses API items to append to the thread's model-visible history.
      pub items: Vec<JsonValue>,
@@ -823,7 +825,7 @@ index 93393e91..b55aa3fc 100644
          if command.is_empty() {
              return Err(invalid_request("command must not be empty"));
 diff --git a/codex-rs/app-server/src/request_processors/turn_processor.rs b/codex-rs/app-server/src/request_processors/turn_processor.rs
-index 8b86652f..63e7ee8c 100644
+index 8b86652f..dca8f76a 100644
 --- a/codex-rs/app-server/src/request_processors/turn_processor.rs
 +++ b/codex-rs/app-server/src/request_processors/turn_processor.rs
 @@ -1,5 +1,6 @@
@@ -833,7 +835,115 @@ index 8b86652f..63e7ee8c 100644
  use super::*;
  use codex_app_server_protocol::ImageReference as V2ImageReference;
  use codex_app_server_protocol::ThreadEnvironmentAttachParams;
-@@ -1232,6 +1233,16 @@ impl TurnRequestProcessor {
+@@ -662,6 +663,24 @@ impl TurnRequestProcessor {
+                 })?;
+         self.ensure_direct_input_allowed(&request_id, thread.as_ref())
+             .await?;
++        if let Some(condition) = &params.managed_continuation
++            && (params
++                .client_user_message_id
++                .as_deref()
++                .is_none_or(|id| id.trim().is_empty())
++                || condition
++                    .after_turn_id
++                    .as_deref()
++                    .is_some_and(|id| id.trim().is_empty())
++                || !matches!(params.input.as_slice(), [V2UserInput::Text { text, .. }] if !text.trim().is_empty())
++                || params.parent_turn_id.is_some()
++                || params.root_turn_id.is_some()
++                || params.tool_output.is_some())
++        {
++            return Err(invalid_request(
++                "managed continuation requires one nonempty root text message with clientUserMessageId",
++            ));
++        }
+         let requirements = self
+             .config_manager
+             .check_thread_model_provider(thread.config().await.as_ref())
+@@ -802,35 +821,36 @@ impl TurnRequestProcessor {
+             )
+             .await?;
+
+-        let submission = thread
+-            .start_or_steer_turn(
+-                TurnInputRequest::new(input)
+-                    .with_thread_settings(thread_settings)
+-                    .on_start(TurnStartOptions {
+-                        inferred_workspace_kind,
+-                        turn_trigger: params.turn_trigger,
+-                        parent_turn_id: params.parent_turn_id,
+-                        root_turn_id: params.root_turn_id,
+-                        final_output_json_schema: params.output_schema,
+-                        service_tier: params.service_tier_for_turn,
+-                        prompt_cache_ttl: None,
+-                        cyber_access_program: params.cyber_access_program.map(Into::into),
+-                        ..Default::default()
+-                    })
+-                    .with_additional_context(additional_context)
+-                    .with_responses_metadata(params.responsesapi_client_metadata)
+-                    .with_responses_metadata_patch(params.responsesapi_client_metadata_patch)
+-                    .with_trace(self.request_trace_context(&request_id).await),
+-            )
+-            .await
+-            .map_err(|err| {
+-                let error = match err.details() {
+-                    CodexErrorDetails::InvalidRequest(message) => invalid_request(message.clone()),
+-                    _ => internal_error(format!("failed to submit turn input: {err}")),
+-                };
+-                self.track_error_response(&request_id, &error, /*error_type*/ None);
+-                error
+-            })?;
++        let request = TurnInputRequest::new(input)
++            .with_thread_settings(thread_settings)
++            .on_start(TurnStartOptions {
++                inferred_workspace_kind,
++                turn_trigger: params.turn_trigger,
++                parent_turn_id: params.parent_turn_id,
++                root_turn_id: params.root_turn_id,
++                final_output_json_schema: params.output_schema,
++                service_tier: params.service_tier_for_turn,
++                prompt_cache_ttl: None,
++                cyber_access_program: params.cyber_access_program.map(Into::into),
++                ..Default::default()
++            })
++            .with_additional_context(additional_context)
++            .with_responses_metadata(params.responsesapi_client_metadata)
++            .with_responses_metadata_patch(params.responsesapi_client_metadata_patch)
++            .with_trace(self.request_trace_context(&request_id).await);
++        let managed = params.managed_continuation.is_some();
++        let submission = match params.managed_continuation {
++            Some(condition) => thread.start_managed_turn_if_idle(request, condition).await,
++            None => thread.start_or_steer_turn(request).await,
++        }
++        .map_err(|err| {
++            let error = match err.details() {
++                CodexErrorDetails::InvalidRequest(message) => invalid_request(message.clone()),
++                _ => internal_error(format!("failed to submit turn input: {err}")),
++            };
++            self.track_error_response(&request_id, &error, /*error_type*/ None);
++            error
++        })?;
+         let (turn_id, root_turn_id, started) = match submission {
+             TurnInputSubmission::Accepted => {
+                 return Err(internal_error(
+@@ -846,7 +866,15 @@ impl TurnRequestProcessor {
+                 root_turn_id,
+             } => (turn_id, root_turn_id, false),
+             TurnInputSubmission::NotSubmitted { reason } => {
+-                let error = if reason == NotSubmittedReason::ServerDraining {
++                let error = if managed
++                    && matches!(
++                        reason,
++                        NotSubmittedReason::Superseded
++                            | NotSubmittedReason::NotIdle
++                            | NotSubmittedReason::PendingTriggerTurn
++                    ) {
++                    invalid_request("managed continuation was not submitted")
++                } else if reason == NotSubmittedReason::ServerDraining {
+                     crate::error_code::server_draining_error()
+                 } else {
+                     internal_error(format!("failed to submit turn input: {reason:?}"))
+@@ -1232,6 +1260,16 @@ impl TurnRequestProcessor {
          params: ThreadInjectItemsParams,
      ) -> Result<ThreadInjectItemsResponse, JSONRPCErrorError> {
          let (_, thread) = self.load_thread(&params.thread_id).await?;
@@ -850,7 +960,7 @@ index 8b86652f..63e7ee8c 100644
          let items = params
              .items
              .into_iter()
-@@ -1261,7 +1272,7 @@ impl TurnRequestProcessor {
+@@ -1261,7 +1299,7 @@ impl TurnRequestProcessor {
                          )
                  })
          }) && !thread.config().await.multi_agent_v2.disable_native_tools;
@@ -859,7 +969,7 @@ index 8b86652f..63e7ee8c 100644
              self.ensure_direct_input_allowed(request_id, thread.as_ref())
                  .await?;
          }
-@@ -1270,7 +1281,24 @@ impl TurnRequestProcessor {
+@@ -1270,7 +1308,24 @@ impl TurnRequestProcessor {
              validate_response_item_image_urls(std::slice::from_ref(&item.item))?;
          }
  
@@ -934,10 +1044,26 @@ index d11f1e22..b02d5f91 100644
              items: vec![injected_value.clone()],
          })
 diff --git a/codex-rs/app-server/tests/suite/v2/turn_start.rs b/codex-rs/app-server/tests/suite/v2/turn_start.rs
-index 36f3d71e..7cf8ac5a 100644
+index 36f3d71e..833da012 100644
 --- a/codex-rs/app-server/tests/suite/v2/turn_start.rs
 +++ b/codex-rs/app-server/tests/suite/v2/turn_start.rs
-@@ -5037,6 +5037,7 @@ async fn direct_input_to_multi_agent_v2_subagent_is_rejected(
+@@ -3717,6 +3717,7 @@ async fn turn_start_explicit_local_environment_updates_legacy_cwd_between_turns(
+         .request(|request_id| ClientRequest::TurnStart {
+             request_id,
+             params: TurnStartParams {
++                managed_continuation: None,
+                 disabled_plugin_ids: None,
+                 environments: None,
+                 thread_id: thread.id.clone(),
+@@ -3769,6 +3770,7 @@ async fn turn_start_explicit_local_environment_updates_legacy_cwd_between_turns(
+         .request(|request_id| ClientRequest::TurnStart {
+             request_id,
+             params: TurnStartParams {
++                managed_continuation: None,
+                 disabled_plugin_ids: None,
+                 environments: Some(vec![TurnEnvironmentParams {
+                     environment_id: LOCAL_ENVIRONMENT_ID.to_string(),
+@@ -5037,6 +5039,7 @@ async fn direct_input_to_multi_agent_v2_subagent_is_rejected(
      ] {
          let direct_inject_req = mcp
              .send_thread_inject_items_request(ThreadInjectItemsParams {
@@ -1093,10 +1219,28 @@ index e0889373..7870f1cc 100644
          let mut builder = IoBuilder::new();
          for chunk in chunks {
 diff --git a/codex-rs/core/src/codex_thread.rs b/codex-rs/core/src/codex_thread.rs
-index dc317d5c..ece4b2ff 100644
+index dc317d5c..21c871e0 100644
 --- a/codex-rs/core/src/codex_thread.rs
 +++ b/codex-rs/core/src/codex_thread.rs
-@@ -932,6 +932,191 @@ impl CodexThread {
+@@ -682,6 +682,17 @@ impl CodexThread {
+             .await
+     }
+
++    /// Send normal user text through the ordinary admission and attribution path,
++    /// conditional on the owning root and predecessor still matching at reservation.
++    pub async fn start_managed_turn_if_idle(
++        &self,
++        request: TurnInputRequest,
++        condition: codex_protocol::turn_input::ManagedTurnContinuation,
++    ) -> CodexResult<TurnInputSubmission> {
++        self.submit_turn_input_with_mode(request, TurnInputMode::ManagedStartIfIdle(condition))
++            .await
++    }
++
+     /// Starts a regular turn only when the thread is idle.
+     ///
+     /// Core declines the input without recording or enqueueing it when idle
+@@ -932,6 +943,191 @@ impl CodexThread {
          self.io.submit_turn_input(request, mode).await
      }
  
@@ -1288,7 +1432,7 @@ index dc317d5c..ece4b2ff 100644
      /// Persist whether this thread is eligible for future memory generation.
      pub async fn set_thread_memory_mode(&self, mode: ThreadMemoryMode) -> anyhow::Result<()> {
          self.session.set_thread_memory_mode(mode).await
-@@ -1287,6 +1472,60 @@ impl CodexThread {
+@@ -1287,6 +1483,60 @@ impl CodexThread {
              .await
      }
  
@@ -1687,10 +1831,10 @@ index 00000000..3f26b0e1
 +}
 diff --git a/codex-rs/core/src/managed_participant.rs b/codex-rs/core/src/managed_participant.rs
 new file mode 100644
-index 00000000..deecbf7a
+index 00000000..c2a29385
 --- /dev/null
 +++ b/codex-rs/core/src/managed_participant.rs
-@@ -0,0 +1,1979 @@
+@@ -0,0 +1,2284 @@
 +//! Opt-in, process-local admission control for a Host-managed participant.
 +//!
 +//! Holding admission does not cancel an active response, tool, or process. The
@@ -1727,6 +1871,7 @@ index 00000000..deecbf7a
 +    pub family_active_inference: u64,
 +    pub family_waiting_inference: u64,
 +    pub family_active_owner_operations: u64,
++    pub managed_continuation: &'static str,
 +    #[serde(skip_serializing_if = "Option::is_none")]
 +    pub unsupported_reason: Option<String>,
 +}
@@ -1806,6 +1951,45 @@ index 00000000..deecbf7a
 +    pub cell_id: Option<String>,
 +}
 +
++// Only unframed native errors delivered by the original execute handler
++// participate. The same words printed by a script are ordinary framed output.
++const REPLACED_EXEC_RUNTIME: &str = concat!(
++    "The exec runtime was replaced. Stored values and running cells were lost. ",
++    "Prior external tool operations may have completed; inspect their results before retrying. ",
++    "You may continue with a fresh exec call.",
++);
++const BROKEN_EXEC_STREAM: &str = concat!(
++    "gRPC code-mode execution outcome failed: code: 'Unknown error', ",
++    r#"message: "h2 protocol error: error reading a body from connection", "#,
++    r#"source: hyper::Error(Body, Error { kind: Io(Custom { kind: BrokenPipe, error: "stream closed because of a broken pipe" }) })"#,
++);
++
++fn code_mode_receipts(items: &[codex_history::RolloutItem]) -> impl Iterator<Item = (&str, &str)> {
++    items.iter().filter_map(|item| {
++        let codex_history::RolloutItem::ResponseItem(envelope) = item else {
++            return None;
++        };
++        let codex_protocol::models::ResponseItem::CustomToolCallOutput {
++            name: None,
++            call_id,
++            output,
++            ..
++        } = &envelope.item
++        else {
++            return None;
++        };
++        let message = output.text_content()?;
++        (message == REPLACED_EXEC_RUNTIME || message == BROKEN_EXEC_STREAM)
++            .then_some((call_id.as_str(), message))
++    })
++}
++
++struct LostInitialResponse {
++    cell_id: String,
++    replaced: CancellationToken,
++    persisted: bool,
++}
++
 +#[derive(Default)]
 +struct State {
 +    execution_id: Option<String>,
@@ -1814,6 +1998,7 @@ index 00000000..deecbf7a
 +    admitted_tools: u64,
 +    admitted_tool_calls: BTreeMap<(String, String), ManagedAdmittedToolCall>,
 +    unresolved_code_mode_executions: BTreeMap<(String, String), ManagedCodeModeExecution>,
++    lost_initial_responses: BTreeMap<(String, String), LostInitialResponse>,
 +    code_mode_terminal_received: BTreeSet<String>,
 +    code_mode_collections: BTreeMap<String, (String, String, String)>,
 +    active_inference: u64,
@@ -2585,6 +2770,7 @@ index 00000000..deecbf7a
 +            family_active_inference: family.count(|state| state.active_inference),
 +            family_waiting_inference: family.count(|state| state.waiting_inference),
 +            family_active_owner_operations: family.count(|state| state.active_owner_operations),
++            managed_continuation: "compare_and_start_v1",
 +            unsupported_reason: state.unsupported_reason.clone(),
 +        };
 +        drop(family);
@@ -2645,6 +2831,13 @@ index 00000000..deecbf7a
 +    /// A check for externally submitted activation/compaction, not an admission
 +    /// permit. Inference and tool dispatch still take their atomic admissions.
 +    pub fn ensure_unheld(&self) -> Result<(), String> {
++        self.ensure_input_allowed(None)
++    }
++
++    pub(crate) fn ensure_input_allowed(
++        &self,
++        managed_root: Option<(&str, &str)>,
++    ) -> Result<(), String> {
 +        let family = self
 +            .inner
 +            .state
@@ -2657,6 +2850,13 @@ index 00000000..deecbf7a
 +        }
 +        if state.execution_id.is_some() && state.held {
 +            return Err("managed participant admission is held".to_string());
++        }
++        if let Some((execution, custody)) = managed_root
++            && (family.root_thread_id.as_deref() != Some(self.thread_id.as_str())
++                || state.execution_id.as_deref() != Some(execution)
++                || state.custody_id.as_deref() != Some(custody))
++        {
++            return Err("managed continuation requires exact root custody".to_string());
 +        }
 +        Ok(())
 +    }
@@ -2755,6 +2955,109 @@ index 00000000..deecbf7a
 +        execution.cell_id = Some(cell_id.to_string());
 +    }
 +
++    /// The driver had already supplied a cell. Failure is not a terminal
++    /// response. Keep custody until both durable reports and an actual
++    /// replacement of this exact binding establish that its output is lost.
++    pub(crate) fn note_initial_response_loss(
++        &self,
++        turn_id: &str,
++        call_id: &str,
++        cell_id: &str,
++        replaced: CancellationToken,
++        error: &str,
++    ) {
++        if error != BROKEN_EXEC_STREAM {
++            return;
++        }
++        let mut family = self
++            .inner
++            .state
++            .lock()
++            .expect("managed participant lock poisoned");
++        if self.ensure_member_live(&family).is_err() {
++            return;
++        }
++        let state = &mut family.member_mut(&self.thread_id, self.incarnation).state;
++        let key = (turn_id.to_owned(), call_id.to_owned());
++        if state.execution_id.is_some()
++            && state.admitted_tool_calls.get(&key).is_some_and(|call| {
++                call.handler == ManagedToolHandler::CodeModeExecute
++                    && call.cell_id.as_deref() == Some(cell_id)
++            })
++            && state
++                .unresolved_code_mode_executions
++                .get(&key)
++                .is_some_and(|entry| entry.cell_id.as_deref() == Some(cell_id))
++        {
++            state.lost_initial_responses.insert(
++                key,
++                LostInitialResponse {
++                    cell_id: cell_id.to_owned(),
++                    replaced,
++                    persisted: false,
++                },
++            );
++        }
++    }
++
++    pub(crate) fn needs_code_mode_barrier(&self, items: &[codex_history::RolloutItem]) -> bool {
++        code_mode_receipts(items).next().is_some() && self.is_bound()
++    }
++
++    /// Invoked only after the original Session appended and flushed these
++    /// exact items. No RPC, new control privilege, or historical replay.
++    pub(crate) fn code_mode_reports_flushed(
++        &self,
++        turn_id: &str,
++        items: &[codex_history::RolloutItem],
++    ) {
++        let mut family = self
++            .inner
++            .state
++            .lock()
++            .expect("managed participant lock poisoned");
++        if self.ensure_member_live(&family).is_err() {
++            return;
++        }
++        let state = &mut family.member_mut(&self.thread_id, self.incarnation).state;
++        for (call_id, message) in code_mode_receipts(items) {
++            if message != REPLACED_EXEC_RUNTIME {
++                let key = (turn_id.to_owned(), call_id.to_owned());
++                if let Some(loss) = state.lost_initial_responses.get_mut(&key) {
++                    loss.persisted = true;
++                }
++                continue;
++            }
++
++            // The error and later reset remain in the canonical conversation.
++            // External effects are unknown. Never acknowledge an owner poll,
++            // another member's cell or a previously yielded response here.
++            state.lost_initial_responses.retain(|key, loss| {
++                if !loss.persisted
++                    || !loss.replaced.is_cancelled()
++                    || key.1 == call_id
++                    || state.code_mode_terminal_received.contains(&loss.cell_id)
++                    || state.code_mode_collections.values().any(|(_, _, cell)| cell == &loss.cell_id)
++                    || !state.unresolved_code_mode_executions.get(key)
++                        .is_some_and(|entry| entry.cell_id.as_ref() == Some(&loss.cell_id))
++                {
++                    return true;
++                }
++                state.unresolved_code_mode_executions.remove(key);
++                tracing::warn!(
++                    thread_id = %self.thread_id,
++                    turn_id = %key.0,
++                    call_id = %key.1,
++                    cell_id = %loss.cell_id,
++                    replacement_turn_id = %turn_id,
++                    replacement_call_id = %call_id,
++                    "Code Mode replaced after lost initial response; external effects remain unknown"
++                );
++                false
++            });
++        }
++    }
++
 +    /// Only actual collected terminal responses call this. Dispatch cancellation,
 +    /// transport closure and synthetic MissingCell results are not settlement.
 +    pub(crate) fn finish_code_mode_execution(&self, cell_id: &str) {
@@ -2786,6 +3089,9 @@ index 00000000..deecbf7a
 +            state
 +                .unresolved_code_mode_executions
 +                .retain(|_, execution| execution.cell_id.as_deref() != Some(cell_id));
++            state
++                .lost_initial_responses
++                .retain(|_, loss| loss.cell_id != cell_id);
 +            state.code_mode_terminal_received.remove(cell_id);
 +        }
 +    }
@@ -3015,6 +3321,35 @@ index 00000000..deecbf7a
 +    }
 +
 +    #[test]
++    fn managed_continuation_requires_live_unheld_root_custody() {
++        let (family, root) = bound_family();
++        let snapshot = root.control("execution", "read").unwrap();
++        let exact = Some(("execution", snapshot.custody_id.as_str()));
++        assert!(root.ensure_input_allowed(exact).is_err());
++        root.control("execution", "release").unwrap();
++        root.ensure_input_allowed(exact).unwrap();
++        assert!(
++            root.ensure_input_allowed(Some(("other", &snapshot.custody_id)))
++                .is_err()
++        );
++        assert!(
++            root.ensure_input_allowed(Some(("execution", "other")))
++                .is_err()
++        );
++        let child = family
++            .member("child".to_string(), Some("root".to_string()))
++            .unwrap();
++        let child_custody = child.control("execution", "read").unwrap().custody_id;
++        assert!(
++            child
++                .ensure_input_allowed(Some(("execution", &child_custody)))
++                .is_err()
++        );
++        root.control("execution", "hold").unwrap();
++        assert!(root.ensure_input_allowed(exact).is_err());
++    }
++
++    #[test]
 +    fn managed_family_late_spawn_inherits_hold_without_losing_admitted_work() {
 +        let (family, root) = bound_family();
 +        root.control("execution", "release").unwrap();
@@ -3049,6 +3384,120 @@ index 00000000..deecbf7a
 +        drop(owner);
 +        root.control("execution", "release").unwrap();
 +        assert!(!child.control("execution", "read").unwrap().held);
++    }
++
++    fn native_error(call: &str, diagnostic: &str) -> codex_history::RolloutItem {
++        use codex_protocol::models::FunctionCallOutputPayload;
++        use codex_protocol::models::ResponseItem;
++        codex_history::RolloutItem::ResponseItem(codex_history::ResponseItemEnvelope::new(
++            ResponseItem::CustomToolCallOutput {
++                id: None,
++                call_id: call.to_owned(),
++                name: None,
++                output: FunctionCallOutputPayload::from_text(diagnostic.to_owned()),
++                internal_chat_message_metadata_passthrough: None,
++            },
++        ))
++    }
++
++    #[test]
++    fn only_original_flushed_stream_loss_and_a_replaced_binding_release_the_unreadable_output() {
++        let (family, root) = bound_family();
++        let child = family
++            .member("child".to_string(), Some("root".to_string()))
++            .unwrap();
++        root.control("execution", "release").unwrap();
++        let replaced = CancellationToken::new();
++        for member in [&root, &child] {
++            let _call = member
++                .try_admit_tool(tool(ManagedToolHandler::CodeModeExecute))
++                .unwrap();
++            member.begin_code_mode_execution("turn", "call");
++            member.record_code_mode_cell("turn", "call", "cell");
++            member.note_initial_response_loss(
++                "turn",
++                "call",
++                "cell",
++                replaced.clone(),
++                BROKEN_EXEC_STREAM,
++            );
++        }
++        let count = |member: &ManagedParticipantControl| {
++            member
++                .control("execution", "read")
++                .unwrap()
++                .unresolved_code_mode_executions
++                .len()
++        };
++        let reset = [native_error("reset", REPLACED_EXEC_RUNTIME)];
++        let original = [native_error("call", BROKEN_EXEC_STREAM)];
++        root.code_mode_reports_flushed("turn", &original);
++        root.code_mode_reports_flushed("later", &reset);
++        assert_eq!(count(&root), 1); // A string alone is not a generation retirement.
++        replaced.cancel();
++        child.code_mode_reports_flushed("different-turn", &original);
++        child.code_mode_reports_flushed("later", &reset);
++        assert_eq!(count(&child), 1);
++        root.code_mode_reports_flushed("later", &reset);
++        assert_eq!(count(&root), 0);
++        assert_eq!(count(&child), 1);
++        child.code_mode_reports_flushed("turn", &original);
++        child.code_mode_reports_flushed("later", &reset);
++        assert_eq!(count(&child), 0);
++    }
++
++    #[test]
++    fn code_mode_loss_never_acknowledges_unrelated_cells_or_an_owner_observation() {
++        let (_family, root) = bound_family();
++        root.control("execution", "release").unwrap();
++        let replaced = CancellationToken::new();
++        for call in [
++            "polled",
++            "yielded",
++            "invalid",
++            "null",
++            "unreported",
++            "disconnect",
++        ] {
++            let mut entry = tool(ManagedToolHandler::CodeModeExecute);
++            entry.call_id = call.to_owned();
++            let _call = root.try_admit_tool(entry).unwrap();
++            root.begin_code_mode_execution("turn", call);
++            if call != "null" {
++                root.record_code_mode_cell("turn", call, call);
++            }
++            if call != "yielded" {
++                let reason = if call == "invalid" {
++                    "unknown"
++                } else {
++                    BROKEN_EXEC_STREAM
++                };
++                root.note_initial_response_loss("turn", call, call, replaced.clone(), reason);
++            }
++            if call != "unreported" {
++                root.code_mode_reports_flushed("turn", &[native_error(call, BROKEN_EXEC_STREAM)]);
++            }
++        }
++        root.control("execution", "hold").unwrap();
++        root.begin_code_mode_collection("turn", "polled", "polled", "original-poll")
++            .unwrap();
++        replaced.cancel();
++        root.code_mode_reports_flushed("later", &[native_error("reset", REPLACED_EXEC_RUNTIME)]);
++        let pending = root
++            .control("execution", "read")
++            .unwrap()
++            .unresolved_code_mode_executions;
++        assert_eq!(
++            pending
++                .iter()
++                .map(|cell| cell.call_id.as_str())
++                .collect::<Vec<_>>(),
++            ["invalid", "null", "polled", "unreported", "yielded"]
++        );
++        assert!(
++            root.begin_code_mode_collection("turn", "polled", "polled", "another-poll")
++                .is_err()
++        );
 +    }
 +
 +    #[test]
@@ -3879,7 +4328,7 @@ index fa05e254..529dec54 100644
          &self.launch.command
      }
 diff --git a/codex-rs/core/src/session/mod.rs b/codex-rs/core/src/session/mod.rs
-index cb66dd82..10563f6e 100644
+index cb66dd82..ceafa6e2 100644
 --- a/codex-rs/core/src/session/mod.rs
 +++ b/codex-rs/core/src/session/mod.rs
 @@ -700,6 +700,10 @@ impl Session {
@@ -4021,7 +4470,27 @@ index cb66dd82..10563f6e 100644
      async fn record_prepared_conversation_items(
          &self,
          turn_context: &TurnContext,
-@@ -5023,7 +5134,7 @@ impl Session {
+@@ -4552,8 +4663,17 @@ impl Session {
+                 {
+                     let _ = recording.await;
+                 }
+-            } else {
+-                self.persist_rollout_items(&rollout_items).await;
++            } else if self.persist_rollout_items(&rollout_items).await
++                && self.managed_participant.needs_code_mode_barrier(&rollout_items)
++                && let Some(live) = self.live_thread()
++            {
++                match live.flush().await {
++                    Ok(()) => self.managed_participant.code_mode_reports_flushed(
++                        &turn_context.sub_id,
++                        &rollout_items,
++                    ),
++                    Err(_) => tracing::warn!("could not confirm durable Code Mode failure reports"),
++                }
+             }
+             drop(settings_guard);
+         }
+@@ -5023,7 +5143,7 @@ impl Session {
              return Err(CodexErr::TurnAborted);
          }
          let (executor_hook_sources, mcp, tool_router, extension_data) = prepared_tools??;
@@ -4030,7 +4499,7 @@ index cb66dd82..10563f6e 100644
              active_collaboration_mode,
              sampled_through_sequence: None,
              native_realtime_origin: Default::default(),
-@@ -5049,7 +5160,9 @@ impl Session {
+@@ -5049,7 +5169,9 @@ impl Session {
              mcp,
              tool_router,
              loaded_agents_md,
@@ -4204,20 +4673,29 @@ index 20b82522..aab90334 100644
                      session_store: &self.services.session_extension_data,
                      thread_store: &self.services.thread_extension_data,
 diff --git a/codex-rs/core/src/tools/code_mode/execute_handler.rs b/codex-rs/core/src/tools/code_mode/execute_handler.rs
-index 367af5ee..2beb237f 100644
+index 367af5ee..1d47eb29 100644
 --- a/codex-rs/core/src/tools/code_mode/execute_handler.rs
 +++ b/codex-rs/core/src/tools/code_mode/execute_handler.rs
-@@ -79,6 +79,9 @@ impl CodeModeExecuteHandler {
+@@ -79,6 +79,7 @@
              .map_err(|error| FunctionCallError::Fatal(error.to_string()))?
              .apply_code_mode(&mut enabled_tools);
          let started_at = std::time::Instant::now();
-+        exec.session
-+            .managed_participant
-+            .begin_code_mode_execution(&exec.turn.sub_id, &call_id);
++        let mut replaced = None;
          let started_cell = exec
              .session
              .services
-@@ -97,6 +100,11 @@ impl CodeModeExecuteHandler {
+@@ -92,11 +93,22 @@
+                     max_output_tokens: args.max_output_tokens,
+                 },
+                 Arc::clone(&step_context),
++                |token| {
++                    replaced = token;
++                    exec.session
++                        .managed_participant
++                        .begin_code_mode_execution(&exec.turn.sub_id, &call_id);
++                },
+             )
+             .await
              .map_err(FunctionCallError::RespondToModel)?;
          let cell_id = started_cell.cell_id.clone();
          tracing::Span::current().record("cell.id", trace_id(cell_id.as_str()));
@@ -4229,7 +4707,30 @@ index 367af5ee..2beb237f 100644
          telemetry.cell_id = Some(cell_id.to_string());
          exec.session
              .services
-@@ -146,6 +154,9 @@ impl CodeModeExecuteHandler {
+@@ -126,10 +138,18 @@
+             .services
+             .code_mode_service
+             .mark_cell_ready_for_dispatch(&cell_id, originating_call);
+-        let response = started_cell
+-            .initial_response()
+-            .await
+-            .map_err(FunctionCallError::RespondToModel)?;
++        let response = started_cell.initial_response().await.map_err(|error| {
++            if let Some(replaced) = replaced {
++                exec.session.managed_participant.note_initial_response_loss(
++                    &exec.turn.sub_id,
++                    &call_id,
++                    cell_id.as_str(),
++                    replaced,
++                    &error,
++                );
++            }
++            FunctionCallError::RespondToModel(error)
++        })?;
+         if let Some(code_mode_host_duration) = response.code_mode_host_duration() {
+             telemetry.record_code_mode_host_duration(code_mode_host_duration);
+         }
+@@ -146,6 +166,9 @@
              );
          } else {
              code_cell_trace.record_ended(&response);
@@ -4239,9 +4740,9 @@ index 367af5ee..2beb237f 100644
              exec.session
                  .services
                  .code_mode_service
-@@ -253,6 +264,16 @@ impl CodeModeExecuteHandler {
+@@ -253,6 +276,16 @@
  }
- 
+
  impl CoreToolRuntime for CodeModeExecuteHandler {
 +    fn managed_tool_details(
 +        &self,
@@ -6377,3 +6878,485 @@ index fc1b14c1..33fb7afa 100644
          }
      }
  
+diff --git a/codex-rs/code-mode-protocol/src/session.rs b/codex-rs/code-mode-protocol/src/session.rs
+index 77fe5202..b7d31f0d 100644
+--- a/codex-rs/code-mode-protocol/src/session.rs
++++ b/codex-rs/code-mode-protocol/src/session.rs
+@@ -219,6 +219,23 @@
+         preempt: Option<CancellationToken>,
+     ) -> CodeModeSessionResultFuture<'a, StartedCell>;
+
++    /// Signal possible execution before passing control to work that may
++    /// outlive the caller. Once signalled, losing the reply does not prove
++    /// that no work ran. Providers without a later known boundary conservatively
++    /// signal before executing. A present token belongs to the exact binding
++    /// and is signalled only when a new binding replaces it. This callback
++    /// is local and never part of an RPC.
++    fn execute_with_dispatch_notice<'a>(
++        &'a self,
++        request: ExecuteRequest,
++        delegate: Arc<dyn CodeModeSessionDelegate>,
++        preempt: Option<CancellationToken>,
++        before_dispatch: Box<dyn FnOnce(Option<CancellationToken>) + Send + 'a>,
++    ) -> CodeModeSessionResultFuture<'a, StartedCell> {
++        before_dispatch(None);
++        self.execute(request, delegate, preempt)
++    }
++
+     /// Waits for a cell, yielding the observation if `preempt` is signaled while the cell continues.
+     /// Server mode applies the request's output limit; Client mode ignores it.
+     fn wait<'a>(
+diff --git a/codex-rs/code-mode/src/grpc_session/reconnect.rs b/codex-rs/code-mode/src/grpc_session/reconnect.rs
+index 4e5fb7bc..ff15a177 100644
+--- a/codex-rs/code-mode/src/grpc_session/reconnect.rs
++++ b/codex-rs/code-mode/src/grpc_session/reconnect.rs
+@@ -47,6 +47,7 @@
+ struct SessionBinding {
+     session: Arc<GrpcCodeModeSession>,
+     generation: u64,
++    replaced: CancellationToken,
+ }
+
+ impl ReconnectableSession {
+@@ -87,6 +88,16 @@
+         delegate: Arc<dyn CodeModeSessionDelegate>,
+         preempt: Option<CancellationToken>,
+     ) -> CodeModeSessionResultFuture<'a, StartedCell> {
++        self.execute_with_dispatch_notice(request, delegate, preempt, Box::new(|_| {}))
++    }
++
++    fn execute_with_dispatch_notice<'a>(
++        &'a self,
++        request: ExecuteRequest,
++        delegate: Arc<dyn CodeModeSessionDelegate>,
++        preempt: Option<CancellationToken>,
++        before_dispatch: Box<dyn FnOnce(Option<CancellationToken>) + Send + 'a>,
++    ) -> CodeModeSessionResultFuture<'a, StartedCell> {
+         // Capture before polling so queued calls cannot silently cross a runtime reset.
+         let generation = self.inner.binding().map(|binding| binding.generation);
+         Box::pin(async move {
+@@ -95,7 +106,16 @@
+                 delegate,
+                 generation: binding.generation,
+             });
+-            let started = binding.session.execute(request, delegate, preempt).await?;
++            let replaced = binding.replaced;
++            let started = binding
++                .session
++                .execute_with_dispatch_notice(
++                    request,
++                    delegate,
++                    preempt,
++                    Box::new(move |_| before_dispatch(Some(replaced))),
++                )
++                .await?;
+             Ok(generation::public_started_cell(binding.generation, started))
+         })
+     }
+@@ -207,13 +227,18 @@
+         let binding = SessionBinding {
+             session,
+             generation,
++            replaced: CancellationToken::new(),
+         };
+         let published = {
+             let mut current = self.binding.lock().unwrap_or_else(PoisonError::into_inner);
+             if self.shutdown_requested.is_cancelled() {
+                 false
+             } else {
+-                *current = Some(binding.clone());
++                // An RPC failure, shutdown request or failed open is not replacement.
++                // The old session has finished shutdown and drained its stream tasks.
++                if let Some(previous) = current.replace(binding.clone()) {
++                    previous.replaced.cancel();
++                }
+                 self.output_truncation
+                     .get_or_init(|| binding.session.output_truncation());
+                 true
+diff --git a/codex-rs/code-mode/src/grpc_session/mod.rs b/codex-rs/code-mode/src/grpc_session/mod.rs
+index df7f21a7..579a60df 100644
+--- a/codex-rs/code-mode/src/grpc_session/mod.rs
++++ b/codex-rs/code-mode/src/grpc_session/mod.rs
+@@ -404,7 +404,20 @@
+         delegate: Arc<dyn CodeModeSessionDelegate>,
+         preempt: Option<CancellationToken>,
+     ) -> CodeModeSessionResultFuture<'a, StartedCell> {
+-        Box::pin(self.inner.execute(request, delegate, preempt))
++        self.execute_with_dispatch_notice(request, delegate, preempt, Box::new(|_| {}))
++    }
++
++    fn execute_with_dispatch_notice<'a>(
++        &'a self,
++        request: ExecuteRequest,
++        delegate: Arc<dyn CodeModeSessionDelegate>,
++        preempt: Option<CancellationToken>,
++        before_dispatch: Box<dyn FnOnce(Option<CancellationToken>) + Send + 'a>,
++    ) -> CodeModeSessionResultFuture<'a, StartedCell> {
++        Box::pin(
++            self.inner
++                .execute(request, delegate, preempt, before_dispatch),
++        )
+     }
+
+     fn wait<'a>(
+diff --git a/codex-rs/code-mode/src/grpc_session/operations.rs b/codex-rs/code-mode/src/grpc_session/operations.rs
+index 7863c06e..572630c5 100644
+--- a/codex-rs/code-mode/src/grpc_session/operations.rs
++++ b/codex-rs/code-mode/src/grpc_session/operations.rs
+@@ -76,6 +76,7 @@
+         request: ExecuteRequest,
+         delegate: Arc<dyn CodeModeSessionDelegate>,
+         preempt: Option<CancellationToken>,
++        before_dispatch: Box<dyn FnOnce(Option<CancellationToken>) + Send + '_>,
+     ) -> Result<StartedCell, String> {
+         self.require_open()?;
+         if !self.supports_tool_catalog_signature
+@@ -123,6 +124,11 @@
+         }
+         let (started_tx, started_rx) = oneshot::channel();
+         let inner = Arc::clone(self);
++        // Reconnection and local validation can reject this call without
++        // dispatching a cell. The detached driver, however, may send Execute
++        // even after its caller is cancelled. Signal before the handoff, with
++        // no suspension between these steps.
++        before_dispatch(None);
+         self.stream_tasks.spawn(async move {
+             let _watcher = preempt.map(|signal| {
+                 inner.watch_yield(
+diff --git a/codex-rs/core/src/tools/code_mode/mod.rs b/codex-rs/core/src/tools/code_mode/mod.rs
+index a0f22f1e..55067152 100644
+--- a/codex-rs/core/src/tools/code_mode/mod.rs
++++ b/codex-rs/core/src/tools/code_mode/mod.rs
+@@ -145,6 +145,7 @@
+         &self,
+         mut request: codex_code_mode::ExecuteRequest,
+         step_context: Arc<StepContext>,
++        before_dispatch: impl FnOnce(Option<CancellationToken>) + Send,
+     ) -> Result<codex_code_mode::StartedCell, String> {
+         request
+             .yield_time_ms
+@@ -156,7 +157,7 @@
+         });
+         self.session()
+             .await?
+-            .execute(request, delegate, preempt)
++            .execute_with_dispatch_notice(request, delegate, preempt, Box::new(before_dispatch))
+             .await
+     }
+
+diff --git a/codex-rs/code-mode-host/tests/grpc.rs b/codex-rs/code-mode-host/tests/grpc.rs
+index 98f60391..95db3fad 100644
+--- a/codex-rs/code-mode-host/tests/grpc.rs
++++ b/codex-rs/code-mode-host/tests/grpc.rs
+@@ -1,6 +1,8 @@
+ use std::collections::HashMap;
+ use std::sync::Arc;
+ use std::sync::PoisonError;
++use std::sync::atomic::AtomicUsize;
++use std::sync::atomic::Ordering;
+ use std::time::Duration;
+
+ use anyhow::Context;
+@@ -535,12 +537,27 @@
+     let mut pending = request("await new Promise(() => {});");
+     pending.yield_time_ms = Some(/*value*/ 1);
+
+-    assert!(
+-        session
+-            .execute(pending, delegate.clone(), /*preempt*/ None)
+-            .now_or_never()
+-            .is_none()
+-    );
++    // Cancellation before handoff has no cell. Cancellation while the driver
++    // awaits a start response may still lead to real execution.
++    let dispatches = AtomicUsize::new(0);
++    let observe = |_| {
++        dispatches.fetch_add(1, Ordering::Relaxed);
++    };
++    let start = |request| {
++        session.execute_with_dispatch_notice(
++            request,
++            delegate.clone(),
++            /*preempt*/ None,
++            Box::new(observe),
++        )
++    };
++    drop(start(pending.clone()));
++    let mut invalid = pending.clone();
++    invalid.tool_call_id.clear();
++    assert!(start(invalid).await.is_err());
++    assert_eq!(dispatches.load(Ordering::Relaxed), 0);
++    assert!(start(pending).now_or_never().is_none());
++    assert_eq!(dispatches.load(Ordering::Relaxed), 1);
+
+     let abandoned_cell = cell_id("1");
+     timeout(TEST_TIMEOUT, async {
+@@ -1383,10 +1400,17 @@
+     let mut pending = request("await tools.echo({generation: 1}); await new Promise(() => {});");
+     pending.enabled_tools = vec![tool("echo")];
+     pending.yield_time_ms = Some(/*value*/ 1);
++    let mut retirement = None;
+     let started = session
+-        .execute(pending, delegate.clone(), /*preempt*/ None)
+-        .await
+-        .map_err(anyhow::Error::msg)?;
++        .execute_with_dispatch_notice(
++            pending,
++            delegate.clone(),
++            /*preempt*/ None,
++            Box::new(|token| retirement = token),
++        )
++        .await
++        .map_err(anyhow::Error::msg)?;
++    let retirement = retirement.expect("the original binding must be known");
+     let old_cell_id = started.cell_id.clone();
+     assert_eq!(old_cell_id, cell_id("g2:2"));
+     assert!(matches!(
+@@ -1446,11 +1470,23 @@
+     let _replacement = HostHarness::start(&listen_url).await?;
+     assert!(session.terminate(old_cell_id.clone().into()).await.is_err());
+
++    assert!(!retirement.is_cancelled(), "failure alone is not replacement");
+     let mut rejected = request(r#"await tools.echo({must_not_run: true});"#);
+     rejected.enabled_tools = vec![tool("echo")];
+-    let first = session.execute(rejected.clone(), delegate.clone(), /*preempt*/ None);
+-    let concurrent = session.execute(rejected.clone(), delegate.clone(), /*preempt*/ None);
+-    let queued = session.execute(rejected, delegate.clone(), /*preempt*/ None);
++    let dispatches = AtomicUsize::new(0);
++    let attempt = || {
++        session.execute_with_dispatch_notice(
++            rejected.clone(),
++            delegate.clone(),
++            /*preempt*/ None,
++            Box::new(|_| {
++                dispatches.fetch_add(1, Ordering::Relaxed);
++            }),
++        )
++    };
++    let first = attempt();
++    let concurrent = attempt();
++    let queued = attempt();
+     let queued_wait = session.wait(
+         WaitRequest {
+             cell_id: old_cell_id.clone(),
+@@ -1475,6 +1511,10 @@
+     // Calls created before recovery must still fail even if first polled afterward.
+     assert_eq!(queued.await.err().expect("queued call must fail"), reset);
+     assert_eq!(queued_wait.await.unwrap_err(), reset);
++    // None of these attempts belongs to the original lost cell. Creating
++    // pending native custody for any one of them would block a later hold.
++    assert_eq!(dispatches.load(Ordering::Relaxed), 0);
++    assert!(retirement.is_cancelled());
+     let mut callback = request(
+         r#"const result = await tools.echo({generation: 2}); notify("reconnected"); text([result.value, load("saved") ?? null]);"#,
+     );
+diff --git a/codex-rs/app-server-protocol/src/protocol/v2/turn.rs b/codex-rs/app-server-protocol/src/protocol/v2/turn.rs
+index 628231fb..ed0afc16 100644
+--- a/codex-rs/app-server-protocol/src/protocol/v2/turn.rs
++++ b/codex-rs/app-server-protocol/src/protocol/v2/turn.rs
+@@ -17,6 +17,7 @@ use codex_protocol::openai_models::ReasoningEffort;
+ use codex_protocol::plan_tool::PlanItemArg as CorePlanItemArg;
+ use codex_protocol::plan_tool::StepStatus as CorePlanStepStatus;
+ use codex_protocol::turn_input::CyberAccessProgram as CoreCyberAccessProgram;
++use codex_protocol::turn_input::ManagedTurnContinuation;
+ use codex_protocol::user_input::ByteRange as CoreByteRange;
+ use codex_protocol::user_input::TextElement as CoreTextElement;
+ use codex_protocol::user_input::UserInput as CoreUserInput;
+@@ -173,6 +174,14 @@ pub struct TurnToolOutput {
+     pub retain: bool,
+ }
+
++// Omission keeps ordinary start-or-steer behavior. A malformed or null
++// condition must never silently downgrade a Host request to an ordinary steer.
++fn deserialize_managed_continuation<'de, D: serde::Deserializer<'de>>(
++    deserializer: D,
++) -> Result<Option<ManagedTurnContinuation>, D::Error> {
++    ManagedTurnContinuation::deserialize(deserializer).map(Some)
++}
++
+ #[derive(
+     Serialize, Deserialize, Debug, Default, Clone, PartialEq, JsonSchema, TS, ExperimentalApi,
+ )]
+@@ -180,6 +189,14 @@ pub struct TurnToolOutput {
+ #[ts(export_to = "v2/")]
+ pub struct TurnStartParams {
+     pub thread_id: String,
++    /// Only start on this idle managed root after the exact previous turn.
++    #[serde(
++        default,
++        skip_serializing_if = "Option::is_none",
++        deserialize_with = "deserialize_managed_continuation"
++    )]
++    #[ts(optional)]
++    pub managed_continuation: Option<ManagedTurnContinuation>,
+     /// Replace this thread's disabled plugin IDs.
+     /// Omitted/null preserves the list; [] clears it.
+     #[ts(optional = nullable)]
+diff --git a/codex-rs/app-server-protocol/src/protocol/v2/tests.rs b/codex-rs/app-server-protocol/src/protocol/v2/tests.rs
+index 3d33688d..b2ffb3c9 100644
+--- a/codex-rs/app-server-protocol/src/protocol/v2/tests.rs
++++ b/codex-rs/app-server-protocol/src/protocol/v2/tests.rs
+@@ -5440,6 +5440,7 @@ fn turn_start_params_preserve_explicit_null_service_tier() {
+     );
+
+     let without_override = TurnStartParams {
++        managed_continuation: None,
+         disabled_plugin_ids: None,
+         thread_id: "thread_123".to_string(),
+         client_user_message_id: None,
+diff --git a/codex-rs/exec/src/lib.rs b/codex-rs/exec/src/lib.rs
+index 00d0418a..abe895a6 100644
+--- a/codex-rs/exec/src/lib.rs
++++ b/codex-rs/exec/src/lib.rs
+@@ -1429,6 +1429,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
+                 ClientRequest::TurnStart {
+                     request_id: request_ids.next(),
+                     params: TurnStartParams {
++                        managed_continuation: None,
+                         disabled_plugin_ids: None,
+                         thread_id: primary_thread_id_for_span.clone(),
+                         turn_trigger: Some("exec".to_string()),
+diff --git a/codex-rs/app-server/src/message_processor_tracing_tests.rs b/codex-rs/app-server/src/message_processor_tracing_tests.rs
+index 9f85ed0b..21552667 100644
+--- a/codex-rs/app-server/src/message_processor_tracing_tests.rs
++++ b/codex-rs/app-server/src/message_processor_tracing_tests.rs
+@@ -682,6 +682,7 @@ async fn turn_start_jsonrpc_span_parents_core_turn_spans() -> Result<()> {
+             ClientRequest::TurnStart {
+                 request_id: RequestId::Integer(3),
+                 params: TurnStartParams {
++                    managed_continuation: None,
+                     disabled_plugin_ids: None,
+                     environments: None,
+                     thread_id,
+diff --git a/codex-rs/core/src/session/turn_input.rs b/codex-rs/core/src/session/turn_input.rs
+index abcc1b54..2e5afe56 100644
+--- a/codex-rs/core/src/session/turn_input.rs
++++ b/codex-rs/core/src/session/turn_input.rs
+@@ -377,6 +377,18 @@ pub(super) async fn admit(
+             )
+             .await
+         }
++        TurnInputMode::ManagedStartIfIdle(condition) => {
++            start_if_idle(
++                session,
++                request,
++                submission_id,
++                TurnStartKind::User,
++                Some(IdlePredecessor::Managed(condition)),
++                realtime_admission,
++                /*goal_daybreak*/ None,
++            )
++            .await
++        }
+         TurnInputMode::ContinueIfIdle {
+             expected_previous_turn_id,
+         } => {
+@@ -402,7 +414,7 @@ pub(super) async fn admit(
+                 request,
+                 submission_id,
+                 TurnStartKind::Recovery,
+-                Some(expected_previous_turn_id),
++                Some(IdlePredecessor::Internal(expected_previous_turn_id)),
+                 realtime_admission,
+                 /*goal_daybreak*/ None,
+             )
+@@ -636,6 +648,11 @@ async fn start_or_steer(
+     }
+ }
+
++enum IdlePredecessor {
++    Internal(String),
++    Managed(codex_protocol::turn_input::ManagedTurnContinuation),
++}
++
+ #[expect(
+     clippy::await_holding_invalid_type,
+     reason = "the previous turn check and idle reservation must be atomic"
+@@ -645,7 +662,7 @@ async fn start_if_idle(
+     request: WithTurnExtensionData<TurnInputRequest>,
+     submission_id: String,
+     kind: TurnStartKind,
+-    expected_previous_turn_id: Option<String>,
++    expected_previous_turn_id: Option<IdlePredecessor>,
+     realtime_admission: Option<RealtimeAdmission<'_>>,
+     goal_daybreak: Option<Arc<GoalDaybreakAdmission>>,
+ ) -> CodexResult<TurnInputSubmission> {
+@@ -702,13 +719,29 @@ async fn start_if_idle(
+
+     let turn_state = {
+         let mut active_turn = session.active_turn.lock().await;
+-        if let Some(expected) = expected_previous_turn_id {
++        if let Some(expected) = &expected_previous_turn_id {
+             let state = session.state.lock().await;
+-            // A registered successor already owns this work, even if it is still running.
+-            // An unregistered reservation can still fail to start and must be retried.
+-            if state.last_started_turn_id.as_ref() != Some(&expected)
+-                && (state.last_started_turn_id.is_some() || active_turn.is_none())
+-            {
++            let superseded = match expected {
++                IdlePredecessor::Internal(turn_id) => {
++                    // An unregistered reservation can still fail and must be retried.
++                    state.last_started_turn_id.as_ref() != Some(turn_id)
++                        && (state.last_started_turn_id.is_some() || active_turn.is_none())
++                }
++                IdlePredecessor::Managed(condition) => {
++                    session
++                        .managed_participant
++                        .ensure_input_allowed(Some((
++                            &condition.execution_id,
++                            &condition.custody_id,
++                        )))
++                        .map_err(CodexErr::InvalidRequest)?;
++                    // Rollout reconstruction restores the last registered task on resume.
++                    // A cleared continuation ID with surviving attribution is not a new root.
++                    state.last_started_turn_id != condition.after_turn_id
++                        || (condition.after_turn_id.is_none() && state.turn_attribution.is_some())
++                }
++            };
++            if superseded {
+                 return Ok(TurnInputSubmission::NotSubmitted {
+                     reason: NotSubmittedReason::Superseded,
+                 });
+@@ -721,7 +754,9 @@ async fn start_if_idle(
+         }
+         // Idle observers can retry a failed turn. Check before reserving so a permanent
+         // stop cannot create a loop of new turns that never reach the provider.
+-        if kind != TurnStartKind::User {
++        if kind != TurnStartKind::User
++            || matches!(expected_previous_turn_id, Some(IdlePredecessor::Managed(_)))
++        {
+             session.check_rollout_budget()?;
+         }
+         let active_turn = active_turn.get_or_insert_with(ActiveTurn::default);
+diff --git a/codex-rs/protocol/src/turn_input.rs b/codex-rs/protocol/src/turn_input.rs
+index 959b965a..2f658df6 100644
+--- a/codex-rs/protocol/src/turn_input.rs
++++ b/codex-rs/protocol/src/turn_input.rs
+@@ -253,6 +253,18 @@ impl<I> TurnInputRequest<I> {
+     }
+ }
+
++/// A Host-owned ordinary turn can only start on the observed managed root.
++/// Explicit null is the no-predecessor case, never a wildcard.
++#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
++#[serde(rename_all = "camelCase", deny_unknown_fields)]
++#[ts(export_to = "v2/")]
++pub struct ManagedTurnContinuation {
++    pub execution_id: String,
++    pub custody_id: String,
++    #[serde(deserialize_with = "Deserialize::deserialize")]
++    pub after_turn_id: Option<String>,
++}
++
+ /// How Core should route submitted turn input.
+ #[derive(Clone, Debug, Eq, PartialEq)]
+ pub enum TurnInputMode {
+@@ -260,6 +272,8 @@ pub enum TurnInputMode {
+     StartOrSteer,
+     /// Start only when the thread is idle.
+     StartIfIdle,
++    /// Start ordinary managed user input without steering a concurrent turn.
++    ManagedStartIfIdle(ManagedTurnContinuation),
+     /// Start an internal continuation when idle.
+     /// Reject if another task has started since the expected previous turn.
+     ContinueIfIdle { expected_previous_turn_id: String },

@@ -296,10 +296,11 @@ impl Engine {
             "SELECT p.id,p.text_sha256,length(CAST(p.text AS BLOB)) {from}
              WHERE p.id>? AND p.id<=?
                AND NOT EXISTS(SELECT 1 FROM vectors v WHERE v.recipe_id=? AND v.text_sha256=p.text_sha256)
-               AND {predicate} ORDER BY p.id LIMIT ?"
+               AND {predicate} AND {} ORDER BY p.id LIMIT ?", crate::transport::VECTOR_INPUT
         );
         bound.extend([cursor.into(), upper.into(), recipe.into()]);
         bound.append(&mut args);
+        bound.push(request["snapshot"].as_i64().unwrap().into());
         bound.push(batch.into());
         self.db.rows(&sql, &bound)
     }
@@ -374,9 +375,12 @@ impl Engine {
             }
             let mut selected = json!({"corpora":["internal"],"revision_scope":"retained","snapshot":request["snapshot"],"index_id":request["index_id"]});
             MissionCut::from_request(request)?.fields(&mut selected);
-            let (predicate, bindings) = crate::search::retained_passage_predicate(self, &selected)?;
+            let (predicate, mut bindings) =
+                crate::search::retained_passage_predicate(self, &selected)?;
+            bindings.push(request["snapshot"].as_i64().unwrap().into());
             let alternate = format!(
-                "SELECT p.id FROM passages p INDEXED BY passage_vector_lookup JOIN sources s ON s.record_id=p.record_id WHERE p.text_sha256=? AND {predicate} LIMIT 1"
+                "SELECT p.id FROM passages p INDEXED BY passage_vector_lookup JOIN sources s ON s.record_id=p.record_id WHERE p.text_sha256=? AND {predicate} AND {} LIMIT 1",
+                crate::transport::VECTOR_INPUT
             );
             let mut reused = 0i64;
             let mut reused_bytes = 0i64;

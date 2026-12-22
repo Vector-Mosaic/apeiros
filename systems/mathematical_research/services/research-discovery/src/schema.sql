@@ -125,6 +125,28 @@ CREATE TABLE IF NOT EXISTS embedding_mission_populations (
  withdrawn_texts INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS embedding_population_root ON embedding_mission_populations(index_id,project_id,mission_id,root_identity,project_commit_cut);
+
+-- A derived description belongs to *all* of its authenticated inputs. Keep
+-- independent dispositions of the description separate from member holds.
+CREATE TABLE IF NOT EXISTS capture_projections (
+ source_id TEXT PRIMARY KEY,
+ record_id TEXT NOT NULL UNIQUE REFERENCES sources(record_id),
+ generation INTEGER NOT NULL,
+ own_availability TEXT NOT NULL,
+ own_notices TEXT NOT NULL,
+ profile TEXT NOT NULL,
+ encoded_bytes INTEGER NOT NULL,
+ encoded_passages INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS capture_projection_members (
+ projection_id TEXT NOT NULL REFERENCES capture_projections(source_id),
+ source_id TEXT NOT NULL,
+ record_id TEXT NOT NULL REFERENCES sources(record_id),
+ carrier INTEGER NOT NULL CHECK(carrier IN (0,1)),
+ PRIMARY KEY(projection_id,source_id)
+);
+CREATE INDEX IF NOT EXISTS capture_projection_input ON capture_projection_members(source_id);
+CREATE INDEX IF NOT EXISTS capture_projection_carrier ON capture_projection_members(record_id,carrier);
 -- Important for routine incremental cohorts: seek newly ingested internal
 -- sources and changed custody records without visiting historical passage text.
 CREATE INDEX IF NOT EXISTS internal_source_generation ON sources(mission_id,generation) WHERE corpus='internal';

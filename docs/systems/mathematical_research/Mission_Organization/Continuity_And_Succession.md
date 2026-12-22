@@ -497,8 +497,10 @@ If creation itself begins work, authorization must precede creation. An
 after-the-fact completed-spawn observation cannot be the sole authorization
 boundary where the first child turn can precede it. The
 [participant-hosting owner](../../../operators.md)
-owns concrete custody, startup and control; these requirements do not assert
-that the current native spawn path implements the selected contract.
+owns concrete custody, startup and control. Previewing a first view acquires
+no assignment or launch permission. A successor needs the developed
+responsibility, including relevant corrections, from the start even where
+the original investigator began with independent formulation.
 
 Startup uses the governing assignment without requiring the whole Mission to
 remain unchanged. Holder-only succession leaves it valid. A clarification or
@@ -969,25 +971,19 @@ recovery. “Always on” requires sustained substantive attention and responsiv
 not literally uninterrupted inference and not a persistent title backed only
 by occasional status checks.
 
-The current implementation combines a single active Mission Executive Epoch,
-root-scoped scientific mutation, a terminal checkpoint and descendant
-containment. Its checkpoint path also invokes backup-source publication.
-Current same-thread compaction, same-Goal resume, proof-neutral checkpoint
-custody, factual terminalization and exact operation reconciliation remain useful
-mechanisms at their actual scopes. They do not establish the selected independent
-organization or automatic ordinary-usage recovery merely by existing. Current
-operating procedures remain descriptions of the implemented runtime.
+The direct executive path coupled one active Mission Executive Epoch,
+root-scoped scientific mutation, a terminal checkpoint, descendant containment
+and backup-source publication. Those records still identify what happened.
+The participant organization preserves same-thread compaction, same-Goal
+resume, proof-neutral checkpoint custody, factual terminalization and exact
+operation reconciliation at their actual scopes.
 
-The target must replace the incompatible couplings: one global epoch as the
-authority structure of the independently managed organization, native root
-status as a proxy for scientific permission, checkpoint termination of warranted
-subordinate work, and recovery-source preparation dependent on global executive
-termination. It must also avoid making a global terminal checkpoint necessary
-for pause, renewal or succession. Useful functions must retain competent owners
-while those couplings disappear. Separate roots, a larger delegation depth or
-renamed epoch records alone do not realize that change. Concrete lifetime control,
-routing, permissions and original-outcome recovery must satisfy the selected
-behavior.
+Participant authority follows the effective appointment or assignment.
+Pausing, renewing a context or changing a holder requires no global terminal
+checkpoint. Warranted subordinate work can continue through succession.
+Preparation of an authorized recovery source has its own operating owner.
+Concrete lifetime control, routing, permissions and original-outcome recovery
+must preserve these distinctions.
 
 Research Core and existing scientific owners preserve current responsibility,
 assignments, effective permissions and scientific changes. The Host manages

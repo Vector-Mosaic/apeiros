@@ -15,8 +15,8 @@ The selected target is one continuing Mission with distributed scientific
 work, explicit current responsibility and independently managed participant
 execution. [Status](../../operators.md)
 records the installed capabilities. Role1 directs scientific work across the
-Mission. Independently assigned researchers and investigation executives
-execute its individual proof attempts, calculations and research projects.
+Mission and can explore briefly to inform a decision. Independently assigned
+researchers and investigation executives carry sustained mathematical work.
 
 ## Why the responsibilities are separated
 
@@ -34,15 +34,24 @@ not a periodic status aggregator, and executives are not merely executors of
 predefined questions. Findings from any level can change the questions and
 possibilities the whole Mission ought to consider.
 
+Several executives can develop competing judgments about the whole problem
+within distinct mandates. Role1 can commission a
+[fresh account](Research_Method/Executive_Opening.md#forming-a-view-before-encountering-the-current-account)
+without supplying its own proposed explanation. The
+[comparison of proposals](Mission_Organization/Investigations_And_Integration.md#deciding-between-different-accounts-of-the-problem)
+can change what the Mission pursues while preserving disagreement and the
+authority of one integrated Strategy.
+
 Role1 reads the underlying mathematics, judges its reach, originates
 questions and combines findings across investigations. It keeps independently
 worthwhile research moving in parallel as opportunities become actionable,
 and brings investigators' findings together when a relationship changes a
 scientific decision. An executive or researcher can discover a global
-reformulation. Role1 can examine the exact argument and its consequences,
-then commission any new proof or calculation it calls for. A private helper
-of Role1 shares that strategic remit. No fixed number of workers, bets or
-reconciliation meetings follows from this division.
+reformulation. Role1 can examine its argument and test an implication
+directly. [Sustained attention](Mission_Organization/Sustained_Attention.md#detailed-mathematics-and-the-emergence-of-investigative-responsibility)
+explains when to hand the work over and how a broad researcher assignment
+can connect investigations. Role1's native helpers retain strategic duties.
+The mathematics determines how many inquiries deserve attention.
 
 Existing scientific functions remain useful: research, bounded help,
 historical opportunity scouting, lifecycle history, alternative construction,
@@ -218,9 +227,11 @@ Host and keeps that branch stopped. Remaining work returns to the independent
 participant or a permitted direct helper; the offending descendant is not resumed
 or relabeled to evade the limit.
 
-Ultra and native subagents remain selected for all Mission roles, including the
-admitted-result closeout assignment. Closeout helpers may read, check, draft and
-help complete that assignment within the parent's existing permissions. The
+The Mission's execution policy selects the model and reasoning effort for
+dedicated roles and their helpers. Native subagents remain available to all
+Mission roles, including the admitted-result closeout assignment. Closeout
+helpers may read, check, draft and help complete that assignment within the
+parent's existing permissions. The
 parent remains responsible for the integrated result; the existing orchestration
 settles the full family. No independent assignment, new research, succession or
 public disclosure is authorized by that helper availability. Closeout is scoped

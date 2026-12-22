@@ -9,6 +9,7 @@ import { projectNativeObservation } from '../../../packages/codex-thread-core/di
 import type { RhObservation, RhObservationContentHandle } from '../../../packages/codex-remote-core/dist/rh-observation.js'
 import { MissionExecutionObserver, type MissionExecutionObserverOptions } from './execution-observer.js'
 import { readRhObservationContent, readRhObservationRows } from './observation-store.js'
+import { planOpeningDelivery } from './opening-delivery.js'
 
 async function fixture(t: test.TestContext, options: MissionExecutionObserverOptions = {}) {
   const runtimeDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-execution-observer-'))
@@ -50,6 +51,61 @@ async function fixture(t: test.TestContext, options: MissionExecutionObserverOpt
   }
   return { runtimeDir, observer, journal, draft, send, output, rows, text, field }
 }
+
+test('opening receipts bind actual activation, distinguish available portions and never reset on continuation', async (t) => {
+  const context = await fixture(t)
+  const owner = { executionId: 'epoch-one', participantId: 'PRIVATE-participant', nativeThreadId: 'root',
+    launchId: 'PRIVATE-launch', request: { initialContextText: 'PRIVATE legacy' }, openingPortions: [] }
+  const continuity = { schema_version: 'workstation_control.rh_participant_continuity.v1',
+    execution_id: owner.executionId, participant_id: owner.participantId, launch_id: owner.launchId,
+    initial_context: 'formulate_first', requested_initial_context: 'formulate_first', target_revision: 2,
+    observed_project_commit: 26, opening_preview_match: false }
+  const actual = JSON.stringify({ participant_continuity: continuity, assignment: 'PRIVATE' })
+  context.observer.observeOpening(owner, false, actual)
+  context.observer.observeOpening({ ...owner, request: { initialContextText: actual } }, true)
+  context.observer.observeOpening(owner, false)
+  context.observer.observeOpening({ ...owner, launchId: 'another' }, false, actual)
+  const plan = planOpeningDelivery({ inherited: 'PRIVATE'.repeat(90000) },
+    { ...continuity, initial_context: 'inherited' }, '/private')
+  context.observer.observeOpening({ ...owner, openingPortions: [...plan.portions] }, false, plan.initialContextText)
+  await context.observer.flush()
+  const rows = await context.rows()
+  assert.deepEqual(rows.map(x => x.kind === 'work' && x.details.status), ['initial', 'continuation', 'initial', 'initial', 'initial'])
+  const seen = (await context.field(rows, 'result')).map(x => JSON.parse(x.text))
+  assert.equal(seen[0].carrier, 'assignment')
+  assert.equal(seen[0].initial, 'formulate_first')
+  assert.equal(seen[0].preview_match, false)
+  assert.equal(seen[0].project_commit, 26)
+  assert.match(seen[0].initial_sha256, /^[a-f0-9]{64}$/)
+  assert.equal(seen[1].initial_sha256, null)
+  assert.equal(seen[2].initial, 'unknown')
+  assert.equal(seen[3].initial, 'unknown')
+  assert.equal(seen[4].carrier, 'descriptor')
+  assert.equal(seen[4].portions, plan.portions.length)
+  assert.equal(seen[4].requested, 'formulate_first')
+  assert.equal(seen[4].initial, 'inherited')
+  assert.doesNotMatch(JSON.stringify([rows, seen]), /PRIVATE/)
+})
+
+test('correspondence observations require the recipient and retain the native outcome only', async (t) => {
+  const context = await fixture(t)
+  const owner = { executionId: 'epoch-one', participantId: 'PRIVATE-participant', nativeThreadId: 'root', launchId: 'PRIVATE' }
+  const target = { ...owner, acceptsInput: true, nativeThreadId: 'child' }
+  const id = 'participant-mail:PRIVATE'
+  context.observer.observeCorrespondence(owner, { ...target, participantId: 'other' }, id, { state: 'accepted' }, false)
+  context.observer.observeCorrespondence(owner, target, id, { state: 'uncertain', reason: 'PRIVATE' }, false)
+  context.observer.observeCorrespondence(owner, target, id, { state: 'accepted', nativeInputId: 'PRIVATE' }, true)
+  await context.observer.flush()
+  const rows = await context.rows()
+  assert.deepEqual(rows.map(x => x.kind === 'work' && x.details.status), ['uncertain', 'accepted'])
+  assert.equal(rows[0].identity.thread_id, 'child')
+  assert.equal(rows[0].identity.root_thread_id, 'root')
+  assert.equal(rows[0].identity.operation_id, rows[1].identity.operation_id)
+  const seen = (await context.field(rows, 'result')).map(x => JSON.parse(x.text))
+  assert.equal(seen[0].channel, 'mail')
+  assert.equal(seen[1].reconciled, true)
+  assert.doesNotMatch(JSON.stringify([rows, seen]), /PRIVATE/)
+})
 
 test('native output is committed while still active and sanitized UTF-8 offsets join across receipts', async (t) => {
   const context = await fixture(t)

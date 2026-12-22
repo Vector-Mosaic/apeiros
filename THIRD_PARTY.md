@@ -1,8 +1,8 @@
 # Third-party notices
 
-The [current license](LICENSE) applies only to material Justin Sublette
-can license under those terms. [Previous MIT grants](LICENSES/MIT-previous.txt)
-and third-party licenses remain in effect.
+The [MIT License](LICENSE) applies to original Apeiros code, writing and
+documentation to the extent Justin Sublette holds the relevant rights.
+Third-party material retains its own licenses.
 
 This repository also includes modifications
 to the source of OpenAI Codex, distributed as seven patch files under

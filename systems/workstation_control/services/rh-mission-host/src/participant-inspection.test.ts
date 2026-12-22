@@ -39,6 +39,22 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
     setAuthorized: (value: ParticipantInspectionExecution[]) => { authorized = value } }
 }
 
+test('authorized inspection distinguishes voluntary wait from active work without exposing continuation contents', async t => {
+  const f = await fixture(t)
+  const continuation = { state: 'waiting' as const, phase: 'running' as const, updatedAt: '2026-12-01T02:03:04Z',
+    pending: { text: 'private-prompt' }, decision: { operationId: 'private-operation' } }
+  f.setAuthorized([{ ...execution, continuation }])
+  const inspect = () => f.instance.execute({ operation: 'organization', target }, caller)
+  const result = await inspect()
+  const rows = result.executions as Array<Record<string, unknown>>
+  assert.deepEqual(rows[0]!.continuation, { state: 'waiting', phase: 'running', updated_at: continuation.updatedAt })
+  assert.doesNotMatch(JSON.stringify(result), /private-prompt|private-operation/)
+  f.setAuthorized([])
+  assert.deepEqual((await inspect()).executions, [])
+  assert.equal(f.authorizations.length, 2)
+  assert.equal(f.nativeReads.length, 0)
+})
+
 test('diagnostic reader receives only freshly authorized execution scope, never model paths', async (t) => {
   const f = await fixture(t)
   const timings = new ParticipantTimings()

@@ -5,8 +5,9 @@ import { participantDigest } from './participant-communications.js'
 import type { JsonObject, ParticipantBinding } from './mission-bridge.js'
 import type { ParticipantNativeExecution } from './participant-host.js'
 import { ParticipantOperationCustody, type ParticipantOperationState } from './participant-results.js'
-import { ParticipantStateStore, isCollectionSettled, validateParticipantRecoveryReference,
-  type ParticipantCodeModeCollection, type ParticipantExecutionRecord, type ParticipantRecoveryReference } from './participant-state.js'
+import { ParticipantStateStore, isCollectionSettled, matchesRuntimeFailureHead, validateParticipantRecoveryReference,
+  type ParticipantCodeModeCollection, type ParticipantCodeModeRuntimeFailure,
+  type ParticipantExecutionRecord, type ParticipantRecoveryReference } from './participant-state.js'
 
 const hash = (value: string): string => createHash('sha256').update(value).digest('hex')
 const collectionKey = (value: Pick<ParticipantCodeModeCollection, 'custodyId' | 'turnId' | 'callId' | 'cellId'>): string =>
@@ -108,19 +109,37 @@ export class ParticipantNativeOutputCustody {
   /** Reopen every original poll under the selected root or helper's own binding.
    * A durably admitted tail can still be pending when its service exits. */
   async readInterruptedYields(execution: ParticipantExecutionRecord, nativeThreadId: string, key: string,
-    options?: { interruptedMissingCell?: boolean }) {
+    options?: { interruptedMissingCell?: boolean; runtimeFailure?: ParticipantCodeModeRuntimeFailure }) {
     const member = outputMember(execution, nativeThreadId)
     const head = member?.nativeCodeModeCollections[key]
+    if (!member || !head || !execution.nativeThreadId || !member.nativeCustodyId || member.nativeCustodyId !== head.custodyId
+        || head.collected !== false || collectionKey(head) !== key) throw new Error('participant_interrupted_output_head_changed')
+    const caller = { participantId: execution.participantId, executionId: execution.executionId, nativeThreadId }
+    if (options?.runtimeFailure !== undefined) {
+      if (options.interruptedMissingCell !== undefined || Object.hasOwn(head, 'resolution')
+          || !matchesRuntimeFailureHead(head, options.runtimeFailure)) throw new Error('participant_interrupted_output_head_changed')
+      const id = operationId(execution.executionId, key, 0)
+      const original = await this.operations.readIfAdmitted(id, caller)
+      if (options.runtimeFailure === 'start_rejected') {
+        // Absence is checked under the actual caller even when the head has no
+        // operation ID. Admission can precede publication of that ID.
+        if (original !== null) throw new Error('participant_interrupted_output_poll_changed')
+        return []
+      }
+      if (head.pendingOperationId !== id || !original || original.state !== 'pending'
+          || original.nativeSource !== undefined || original.response !== undefined || original.success !== undefined
+          || !sameJSON(original.request, this.request(member, head, id, 'poll'))) {
+        throw new Error('participant_interrupted_output_poll_changed')
+      }
+      return [{ ordinal: 0, id, state: 'pending', request_digest: original.requestDigest }]
+    }
     if (options?.interruptedMissingCell === true) {
-      if (!member || !head || !execution.nativeThreadId || member.nativeCustodyId !== head.custodyId
-          || head.collected || head.cellId === null || collectionKey(head) !== key
-          || head.ordinal !== 0 || head.lastRetainedOperationId !== null
+      if (head.cellId === null || head.ordinal !== 0 || head.lastRetainedOperationId !== null
           || head.pendingAction !== undefined || !/^(?:g\d+:)?\d+$/.test(head.cellId)) {
         throw new Error('participant_interrupted_output_head_changed')
       }
       const id = operationId(execution.executionId, key, 0)
       if (head.pendingOperationId !== id) throw new Error('participant_interrupted_output_poll_changed')
-      const caller = { participantId: execution.participantId, executionId: execution.executionId, nativeThreadId }
       const original = await this.operations.read(id, caller)
       if (original.nativeSource !== undefined || !sameJSON(original.request, this.request(member, head, id, 'poll'))) {
         throw new Error('participant_interrupted_output_poll_changed')
@@ -140,12 +159,9 @@ export class ParticipantNativeOutputCustody {
       }
       return [{ ordinal: 0, id, state: 'missing_cell', request_digest: original.requestDigest, response_digest: participantDigest(original.response) }]
     }
-    if (!member || !head || !execution.nativeThreadId || member.nativeCustodyId !== head.custodyId
-        || head.collected || head.cellId === null || collectionKey(head) !== key
-        || !Number.isSafeInteger(head.ordinal) || head.ordinal < 1) {
+    if (head.cellId === null || !Number.isSafeInteger(head.ordinal) || head.ordinal < 1) {
       throw new Error('participant_interrupted_output_head_changed')
     }
-    const caller = { participantId: execution.participantId, executionId: execution.executionId, nativeThreadId }
     const polls = []
     for (let ordinal = 0; ordinal <= head.ordinal; ordinal++) {
       const id = operationId(execution.executionId, key, ordinal), tail = ordinal === head.ordinal
@@ -183,19 +199,31 @@ export class ParticipantNativeOutputCustody {
 
   async reconcileInterruptedCollection(input: { executionId: string; nativeThreadId: string; collectionKey: string;
     expectedHead: ParticipantCodeModeCollection; originalYieldsSha256: string; recovery: ParticipantRecoveryReference;
-    interruptedMissingCell?: true }) {
+    interruptedMissingCell?: true; runtimeFailure?: ParticipantCodeModeRuntimeFailure }) {
     input = structuredClone(input)
     if (this.active.has(input.executionId)) throw new Error('participant_native_output_collection_active')
     validateParticipantRecoveryReference(input.recovery)
     const missingCell = input.interruptedMissingCell === true
     if (input.interruptedMissingCell !== undefined && !missingCell) throw new Error('participant_interrupted_output_head_changed')
-    const polls = await this.readInterruptedYields(this.execution(input.executionId), input.nativeThreadId, input.collectionKey,
-      missingCell ? { interruptedMissingCell: true } : undefined)
+    const { interruptedMissingCell, runtimeFailure, ...reconcileInput } = input
+    const resolution = { kind: 'interrupted_by_service_closure' as const,
+      recovery: input.recovery, originalYieldsSha256: input.originalYieldsSha256,
+      ...(missingCell ? { interruptedMissingCell: true as const } : {}),
+      ...(runtimeFailure !== undefined ? { runtimeFailure } : {}) }
+    const execution = this.execution(input.executionId)
+    if (runtimeFailure !== undefined) {
+      const head = outputMember(execution, input.nativeThreadId)?.nativeCodeModeCollections[input.collectionKey]
+      if (head?.resolution !== undefined) {
+        if (!sameJSON(head, { ...input.expectedHead, resolution })) throw new Error('participant_interrupted_output_head_changed')
+        // The detached read can replay only this exact receipt. Recheck the
+        // original admission below, leaving the stored resolution untouched.
+        delete head.resolution
+      }
+    }
+    const polls = await this.readInterruptedYields(execution, input.nativeThreadId, input.collectionKey,
+      { interruptedMissingCell, runtimeFailure })
     if (participantDigest(polls) !== input.originalYieldsSha256) throw new Error('participant_interrupted_output_yields_changed')
-    const { interruptedMissingCell: _missing, ...reconcileInput } = input
-    await this.state.reconcileStoppedCollection({ ...reconcileInput, resolution: { kind:'interrupted_by_service_closure',
-      recovery:input.recovery, originalYieldsSha256:input.originalYieldsSha256,
-      ...(missingCell ? { interruptedMissingCell: true as const } : {}) } })
+    await this.state.reconcileStoppedCollection({ ...reconcileInput, resolution })
   }
 
   private execution(executionId: string): ParticipantExecutionRecord {
@@ -249,7 +277,7 @@ export class ParticipantNativeOutputCustody {
       lastRetainedOperationId: null, collected: false } satisfies ParticipantCodeModeCollection))
     const old = execution.nativeCodeModeCollections
     const resolvedNulls = Object.entries(old).filter(([, head]) => head.custodyId === custodyId && head.cellId === null
-      && head.ordinal === 0 && !head.collected
+      && head.ordinal === 0 && !isCollectionSettled(head)
       && head.pendingOperationId === null && head.lastRetainedOperationId === null
       && cells.filter(cell => cell.turnId === head.turnId && cell.callId === head.callId && cell.cellId !== null).length === 1
       && !cells.some(cell => cell.turnId === head.turnId && cell.callId === head.callId && cell.cellId === null))
@@ -261,7 +289,7 @@ export class ParticipantNativeOutputCustody {
       }
       for (const [key, previous] of resolvedNulls) {
         const retained = owner.nativeCodeModeCollections[key]
-        if (retained?.cellId === null && retained.custodyId === previous.custodyId
+        if (retained?.cellId === null && retained.custodyId === previous.custodyId && !isCollectionSettled(retained)
             && retained.pendingOperationId === null && retained.lastRetainedOperationId === null) {
           // This only replaces a never-dispatched unknown ID with the native
           // owner's exact ID for the same original turn/call. No receipt moves.

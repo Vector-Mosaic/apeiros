@@ -65,6 +65,25 @@ index d16e4e4d..664ec17d 100644
  shlex = { workspace = true }
  similar = { workspace = true }
  tempfile = { workspace = true }
+diff --git a/codex-rs/core/src/agent/child_config.rs b/codex-rs/core/src/agent/child_config.rs
+index 41b9aa0a..591b125d 100644
+--- a/codex-rs/core/src/agent/child_config.rs
++++ b/codex-rs/core/src/agent/child_config.rs
+@@ -106,6 +106,14 @@ pub(crate) async fn prepare_agent_spawn_config(
+                 .clone_from(&turn.developer_instructions);
+         }
+     }
++    if !options.full_history_fork {
++        session
++            .apply_managed_helper_instructions(
++                &mut config.developer_instructions,
++                turn.developer_instructions.as_deref(),
++            )
++            .await;
++    }
+     let requested_tier = options
+         .service_tier
+         .filter(|_| turn.config.multi_agent_v2.expose_spawn_agent_service_tier);
 diff --git a/codex-rs/core/src/codex_thread.rs b/codex-rs/core/src/codex_thread.rs
 index 1a706cbe..8be36de6 100644
 --- a/codex-rs/core/src/codex_thread.rs
@@ -114,11 +133,11 @@ index f8892401..440ba824 100644
          CompactionRequestTransport::Background(turn_state, auth_owner) => {
              let settings = &step_context.settings;
 diff --git a/codex-rs/core/src/context_manager/history.rs b/codex-rs/core/src/context_manager/history.rs
-index bb2f2374..a81acb44 100644
+index bb2f2374..bdb4c239 100644
 --- a/codex-rs/core/src/context_manager/history.rs
 +++ b/codex-rs/core/src/context_manager/history.rs
 @@ -13,6 +13,10 @@
- 
+
  #[path = "history_rejected_audio.rs"]
  pub(crate) mod rejected_audio;
 +#[path = "history_organization_notices.rs"]
@@ -127,7 +146,7 @@ index bb2f2374..a81acb44 100644
 +mod participant_mail;
  #[path = "history_user_authorization.rs"]
  mod user_authorization;
- 
+
 @@ -60,6 +64,7 @@ use codex_protocol::models::AgentMessageInputContent;
  use codex_protocol::models::AudioReference;
  use codex_protocol::models::BaseInstructions;
@@ -136,10 +155,10 @@ index bb2f2374..a81acb44 100644
  use codex_protocol::models::FunctionCallOutputBody;
  use codex_protocol::models::FunctionCallOutputContentItem;
  use codex_protocol::models::ImageDetail;
-@@ -123,6 +128,95 @@ impl LiveGuardianEvidenceChanges {
+@@ -123,6 +128,98 @@ impl LiveGuardianEvidenceChanges {
      }
  }
- 
+
 +/// The Host preserves complete policy receipts. In a request, refer back to the
 +/// exact configuration already present at developer authority. Changed policy,
 +/// truncated history and missing provenance must keep the complete text.
@@ -226,13 +245,44 @@ index bb2f2374..a81acb44 100644
 +    {
 +        return None;
 +    }
++    // The Host writes the opening before every developer byte and the final
++    // close after them all. Even whole delimiter lines inside an assignment or
++    // a role guide are data. Never split the body at its first closing tag.
 +    let (body, _) = section.rsplit_once("\n</rh_current_participant_instructions>\n")?;
 +    Some((policy.len() - section.len(), body))
 +}
  /// Transcript of thread history
  #[derive(Clone)]
  pub(crate) struct ContextManager {
-@@ -952,14 +1046,20 @@ impl ContextManager {
+@@ -434,6 +531,27 @@ impl Default for ContextManager {
+ }
+
+ impl ContextManager {
++    /// Only the held canonical input path can select this configuration.
++    /// Opaque developer notices and equally shaped user text are not settings.
++    pub(crate) fn managed_policy_instructions(envelope: &ResponseItemEnvelope) -> Option<&str> {
++        let metadata = envelope.metadata.as_ref()?;
++        let input = metadata.managed_input.as_ref()?;
++        if !metadata.client_authored
++            || input.input_kind.as_deref() != Some("runtime_policy")
++            || input.expected_turn_id.is_some()
++        {
++            return None;
++        }
++        let ResponseItem::Message { id: Some(_), role, content, .. } = &envelope.item else {
++            return None;
++        };
++        let [ContentItem::InputText { text }] = content.as_slice() else {
++            return None;
++        };
++        let (_, body) = managed_developer_configuration(text)?;
++        (role == "developer" && !body.is_empty()).then_some(body)
++    }
++
+     pub(crate) fn context_ids(&self) -> &ThreadContextIds {
+         &self.context_ids
+     }
+@@ -952,14 +1070,20 @@ impl ContextManager {
      /// normalization and drops un-suited items. Unsupported image and audio content
      /// is stripped from messages and tool outputs according to `input_modalities`.
      /// Unavailable file images and tool audio are replaced with text placeholders.
@@ -846,10 +896,10 @@ index 00000000..cc59855c
 +}
 diff --git a/codex-rs/core/src/managed_input.rs b/codex-rs/core/src/managed_input.rs
 new file mode 100644
-index 00000000..6c749b1d
+index 00000000..6f7ce1e3
 --- /dev/null
 +++ b/codex-rs/core/src/managed_input.rs
-@@ -0,0 +1,831 @@
+@@ -0,0 +1,837 @@
 +//! Attributed owner input recorded at an original canonical-history boundary.
 +//!
 +//! The Host retains the prepared locator before dispatching append. Reconciliation never
@@ -1101,8 +1151,8 @@ index 00000000..6c749b1d
 +        }
 +        let scan = self.managed_input_scan(&locator, text, cursor, limit).await?;
 +        if pending && matches!(&scan, InputScan::Absent) { return Ok(queued_notice_response(&locator)); }
-+        let applied = if let InputScan::Found { envelope, .. } = &scan {
-+            Some(self.managed_input_is_in_model(envelope).await?)
++        let applied = if let InputScan::Found { envelope, ordinal, .. } = &scan {
++            Some(self.managed_input_is_in_model(envelope, *ordinal).await?)
 +        } else { None };
 +        // With the serial lock held, an expired regular turn can never consume
 +        // its pending entry again. A different Session needs independent proof
@@ -1250,9 +1300,9 @@ index 00000000..6c749b1d
 +        } else { None };
 +        let _serial = self.managed_input_serial.lock().await;
 +        let scan = self.managed_input_scan(&locator, text, cursor, limit).await?;
-+        let context_applied = if let InputScan::Found { envelope, .. } = &scan {
-+            if reconcile { self.record_managed_input_for_model(envelope).await?; }
-+            Some(self.managed_input_is_in_model(envelope).await?)
++        let context_applied = if let InputScan::Found { envelope, ordinal, .. } = &scan {
++            if reconcile { self.record_managed_input_for_model(envelope, *ordinal).await?; }
++            Some(self.managed_input_is_in_model(envelope, *ordinal).await?)
 +        } else { None };
 +        let original_append_absent = matches!(&scan, InputScan::Absent) && locator.custody_id == custody_id;
 +        let mut response = scan_response(&locator, scan);
@@ -1345,11 +1395,11 @@ index 00000000..6c749b1d
 +            match scan {
 +                InputScan::More(next) => cursor = next,
 +                InputScan::Absent => break,
-+                InputScan::Found { ref envelope, .. } => {
++                InputScan::Found { ref envelope, ordinal, .. } => {
 +                    // A previous checked append may have reached canonical history before a
 +                    // later metadata or flush error. The hold remains until this exact original
 +                    // operation is resolved; apply by native item identity without writing again.
-+                    self.record_managed_input_for_model(envelope).await?;
++                    self.record_managed_input_for_model(envelope, ordinal).await?;
 +                    let mut response = scan_response(locator, scan);
 +                    response["contextApplied"] = json!(true);
 +                    return Ok(response);
@@ -1375,6 +1425,12 @@ index 00000000..6c749b1d
 +                    "appended input was not found in its canonical suffix".to_string(),
 +                ))),
 +                result => {
++                    // Only a checked canonical suffix can change live settings.
++                    if locator.input_kind == Some(InputKind::RuntimePolicy)
++                        && let InputScan::Found { envelope, ordinal, .. } = &result
++                    {
++                        self.record_managed_input_for_model(envelope, *ordinal).await?;
++                    }
 +                    let mut response = scan_response(locator, result);
 +                    response["contextApplied"] = json!(true);
 +                    return Ok(response);
@@ -1682,7 +1738,7 @@ index 00000000..6c749b1d
 +    }
 +}
 diff --git a/codex-rs/core/src/managed_participant.rs b/codex-rs/core/src/managed_participant.rs
-index d90d9ca5..30e4f0a6 100644
+index 41bf9246..0bd7516b 100644
 --- a/codex-rs/core/src/managed_participant.rs
 +++ b/codex-rs/core/src/managed_participant.rs
 @@ -3,6 +3,8 @@
@@ -1694,7 +1750,7 @@ index d90d9ca5..30e4f0a6 100644
  use serde::Serialize;
  use std::collections::BTreeMap;
  use std::collections::BTreeSet;
-@@ -120,6 +122,7 @@ struct State {
+@@ -159,6 +161,7 @@ struct State {
      execution_id: Option<String>,
      custody_id: Option<String>,
      held: bool,
@@ -1702,7 +1758,7 @@ index d90d9ca5..30e4f0a6 100644
      admitted_tools: u64,
      admitted_tool_calls: BTreeMap<(String, String), ManagedAdmittedToolCall>,
      unresolved_code_mode_executions: BTreeMap<(String, String), ManagedCodeModeExecution>,
-@@ -132,6 +135,12 @@ struct State {
+@@ -172,6 +175,12 @@ struct State {
      unsupported_reason: Option<String>,
  }
  
@@ -1715,7 +1771,7 @@ index d90d9ca5..30e4f0a6 100644
  struct Member {
      incarnation: u64,
      parent_thread_id: Option<String>,
-@@ -765,6 +774,21 @@ impl ManagedParticipantControl {
+@@ -805,6 +814,21 @@ impl ManagedParticipantControl {
          Ok(())
      }
  
@@ -1737,7 +1793,7 @@ index d90d9ca5..30e4f0a6 100644
      pub fn native_thread_id(&self) -> &str {
          &self.thread_id
      }
-@@ -870,6 +894,9 @@ impl ManagedParticipantControl {
+@@ -910,6 +934,9 @@ impl ManagedParticipantControl {
                  {
                      return Err("original helper retirement is still pending".to_string());
                  }
@@ -1747,7 +1803,7 @@ index d90d9ca5..30e4f0a6 100644
                  for member in family.members.values_mut() {
                      if !member.closed {
                          member.state.held = false;
-@@ -998,16 +1025,60 @@ impl ManagedParticipantControl {
+@@ -1038,16 +1065,60 @@ impl ManagedParticipantControl {
          Ok(())
      }
  
@@ -1810,7 +1866,7 @@ index d90d9ca5..30e4f0a6 100644
          let state = &mut family.member_mut(&self.thread_id, self.incarnation).state;
          let managed = state.execution_id.is_some();
          if managed && state.held {
-@@ -1026,15 +1097,15 @@ impl ManagedParticipantControl {
+@@ -1066,15 +1137,15 @@ impl ManagedParticipantControl {
                  .checked_add(1)
                  .expect("managed tool count overflow");
              state.admitted_tool_calls.insert(key.clone(), call);
@@ -1829,7 +1885,7 @@ index d90d9ca5..30e4f0a6 100644
      }
  
      /// Retain start uncertainty even if the backend fails after receiving work
-@@ -1630,6 +1701,10 @@ mod family_tests {
+@@ -1890,6 +1961,10 @@ mod family_tests {
              .member("leaf".to_string(), Some("child".to_string()))
              .unwrap();
          let child_custody = child.control("execution", "read").unwrap().custody_id;
@@ -2166,10 +2222,91 @@ index 77bb389f..ec829f63 100644
          &self,
          mut envelope: ResponseItemEnvelope,
 diff --git a/codex-rs/core/src/session/mod.rs b/codex-rs/core/src/session/mod.rs
-index 10563f6e..02e60d6d 100644
+index ceafa6e2..bff340de 100644
 --- a/codex-rs/core/src/session/mod.rs
 +++ b/codex-rs/core/src/session/mod.rs
-@@ -4427,6 +4427,16 @@ impl Session {
+@@ -4399,34 +4399,88 @@ impl Session {
+         Ok(())
+     }
+
+-    /// Reapply the exact canonical envelope after an uncertain append. Preserve
+-    /// native retained-source revisions and sampling state across reconciliation.
++    /// The caller holds settled managed admission and has checked the original
++    /// locator, native ID, kind, role and exact bytes against canonical history.
++    /// Bind on reconciliation even when the message already survived a restart.
+     pub(crate) async fn record_managed_input_for_model(
+         &self,
+         envelope: &ResponseItemEnvelope,
++        ordinal: u64,
+     ) -> Result<(), String> {
+         let mut state = self.state.lock().await;
+-        if Self::managed_input_in_history(state.history.annotated_items(), envelope)? {
+-            return Ok(());
++        let present = Self::managed_input_in_history(state.history.annotated_items(), envelope)?;
++        if let Some(body) = ContextManager::managed_policy_instructions(envelope) {
++            if let Some((latest, active)) = &state.managed_runtime_policy
++                && (ordinal < *latest || (ordinal == *latest && envelope.item != active.item))
++            {
++                return Err("managed runtime policy is older than the active receipt or conflicts with it".into());
++            }
++            state.session_configuration.developer_instructions = Some(body.to_owned());
++            state.managed_runtime_policy = Some((ordinal, envelope.clone()));
++        }
++        if !present {
++            state.current_time_reminder.note_recorded_items(std::slice::from_ref(&envelope.item));
++            state.history.replay_annotated_item(
++                envelope, codex_utils_output_truncation::TruncationPolicy::Bytes(0),
++            );
+         }
+-        state.current_time_reminder.note_recorded_items(std::slice::from_ref(&envelope.item));
+-        state.history.replay_annotated_item(
+-            envelope, codex_utils_output_truncation::TruncationPolicy::Bytes(0),
+-        );
+         Ok(())
+     }
+
+     pub(crate) async fn managed_input_is_in_model(
+         &self,
+         envelope: &ResponseItemEnvelope,
++        ordinal: u64,
+     ) -> Result<bool, String> {
+-        Self::managed_input_in_history(self.state.lock().await.history.annotated_items(), envelope)
++        let state = self.state.lock().await;
++        if ContextManager::managed_policy_instructions(envelope).is_some()
++            && !state.managed_runtime_policy.as_ref().is_some_and(|(latest, active)| {
++                *latest == ordinal && active.item == envelope.item
++            })
++        {
++            return Ok(false);
++        }
++        Self::managed_input_in_history(state.history.annotated_items(), envelope)
++    }
++
++    /// A held revision may arrive after the invoking step captured its settings.
++    /// Keep explicit child-role restrictions alongside the current parent scope.
++    pub(crate) async fn apply_managed_helper_instructions(
++        &self,
++        child: &mut Option<String>,
++        captured_parent: Option<&str>,
++    ) {
++        let state = self.state.lock().await;
++        let Some((_, active)) = &state.managed_runtime_policy else { return };
++        let Some(body) = ContextManager::managed_policy_instructions(active) else { return };
++        if child.as_deref() == Some(body) {
++            return;
++        }
++        if let Some(role) = child.as_mut()
++            && Some(role.as_str()) != captured_parent
++            && !role.is_empty()
++        {
++            role.push_str("\n\n");
++            role.push_str(body);
++        } else {
++            *child = Some(body.to_owned());
++        }
+     }
+
+     fn managed_input_in_history(
          history: &[ResponseItemEnvelope],
          envelope: &ResponseItemEnvelope,
      ) -> Result<bool, String> {
@@ -2186,7 +2323,7 @@ index 10563f6e..02e60d6d 100644
          let ResponseItem::Message { id: Some(expected_id), role: expected_role,
              content: expected_content, phase: expected_phase, .. } = &envelope.item else {
              return Err("managed input has no original message identity".to_string());
-@@ -4869,7 +4879,10 @@ impl Session {
+@@ -4878,7 +4932,10 @@ impl Session {
                  settings = Arc::new(inherited_settings);
              }
          }
@@ -2198,7 +2335,7 @@ index 10563f6e..02e60d6d 100644
          let token_budget = token_budget::resolve_token_budget(
              turn_context.configured_token_budget.as_ref(),
              turn_context.use_model_token_budget_defaults,
-@@ -5136,6 +5149,7 @@ impl Session {
+@@ -5145,6 +5202,7 @@ impl Session {
          let (executor_hook_sources, mcp, tool_router, extension_data) = prepared_tools??;
          let step_context = Arc::new(StepContext {
              active_collaboration_mode,
@@ -2206,7 +2343,28 @@ index 10563f6e..02e60d6d 100644
              sampled_through_sequence: None,
              native_realtime_origin: Default::default(),
              worker_self_stop: None,
-@@ -6626,12 +6640,30 @@ impl Session {
+@@ -5500,6 +5558,20 @@ impl Session {
+                         .cloned(),
+                 );
+             }
++            // Rebuilding a context window can drop every earlier developer
++            // message. Carry the selected canonical receipt forward once, with
++            // its original identity and provenance, including across prefix
++            // compaction. Never manufacture another append or Host operation.
++            if let Some((_, active)) = &state.managed_runtime_policy {
++                if let Some(retained) = items.iter_mut().find(|entry| entry.item.id() == active.item.id()) {
++                    // A retained item can have been clipped by the compaction budget.
++                    if retained.item != active.item {
++                        *retained = active.clone();
++                    }
++                } else {
++                    items.push(active.clone());
++                }
++            }
+             state.history.checkpoint_sampling(&mut items);
+             let replacement_history = items.clone();
+             state
+@@ -6635,12 +6707,30 @@ impl Session {
                  codex_history::HEARTBEAT_CONTENT_KIND.to_owned(),
              )]);
          }
@@ -2335,6 +2493,28 @@ index cb5bea65..2e896e49 100644
          let mut prompt_input = projected
              .into_iter()
              .map(ResponseItemEnvelope::into_item)
+diff --git a/codex-rs/core/src/state/session.rs b/codex-rs/core/src/state/session.rs
+index faa2bb41..c52c7913 100644
+--- a/codex-rs/core/src/state/session.rs
++++ b/codex-rs/core/src/state/session.rs
+@@ -74,6 +74,9 @@ impl ReasoningEffortPin {
+ /// Persistent, session-scoped state previously stored directly on `Session`.
+ pub(crate) struct SessionState {
+     pub(crate) session_configuration: SessionConfiguration,
++    /// Original canonical receipt selected by the held Host for this live Session.
++    /// A restored rollout by itself cannot establish the active policy.
++    pub(crate) managed_runtime_policy: Option<(u64, ResponseItemEnvelope)>,
+     /// Config identities reachable from the current one through Guardian-only publications.
+     /// A mismatch with the last entry means another kind of update replaced the config.
+     pub(crate) guardian_config_snapshots: Vec<Weak<Config>>,
+@@ -148,6 +151,7 @@ impl SessionState {
+             active_disabled_plugin_ids: Vec::new(),
+             persisted_dynamic_tools: Arc::clone(&session_configuration.dynamic_tools),
+             session_configuration,
++            managed_runtime_policy: None,
+             guardian_config_snapshots: Vec::new(),
+             shared_service_tier_pending: false,
+             service_tier_acceptance: None,
 diff --git a/codex-rs/core/src/tools/handlers/multi_agents_v2.rs b/codex-rs/core/src/tools/handlers/multi_agents_v2.rs
 index 5f1146cc..2f0f6303 100644
 --- a/codex-rs/core/src/tools/handlers/multi_agents_v2.rs

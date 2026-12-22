@@ -1,0 +1,211 @@
+{
+  "kind": "open_originals",
+  "project_id": "project.collatz",
+  "scope": "Selected full texts for the ordinary positive integer Collatz problem. Page numbers count physical PDF pages from one. The verification notes concern statements, scope and dependencies. They do not certify the proofs or replay formalizations. The year is the year of the recorded version.",
+  "files": [
+    {
+      "id": "source.tao_collatz",
+      "status": "reference_only",
+      "title": "Almost all orbits of the Collatz map attain almost bounded values",
+      "authors": [
+        "Terence Tao"
+      ],
+      "edition": "arXiv:1909.03562v7",
+      "publication_year": 2026,
+      "recorded_url": "https://arxiv.org/abs/1909.03562v7",
+      "recorded_locator": "Page 1, Conjecture 1.1. Pages 2–3, Definition 1.2, Theorem 1.3 and Remark 1.4. Pages 3–4 distinguish raw, shortcut and Syracuse iteration.",
+      "verification": "The conjecture asks for minimum 1 for every positive input. Theorem 1.3 gives a smaller minimum than any prescribed threshold tending to infinity for logarithmic-density-one many inputs. The theorem allows exceptions and the threshold cannot be set to a constant. This is the July 2026 revision.",
+      "source_url": "https://arxiv.org/pdf/1909.03562v7",
+      "sha256": "62cf49d4d8e8e681c7a4738ebaf56f3dbb7b67de95f37ccbac6e428ef3fc394e",
+      "bytes": 1774306,
+      "pages": 58,
+      "rights_qualification": "Public versioned arXiv PDF retained for private research. Link to the exact arXiv record for external distribution."
+    },
+    {
+      "id": "source.lagarias_overview",
+      "status": "reference_only",
+      "title": "The 3x+1 Problem: An Overview",
+      "authors": [
+        "Jeffrey C. Lagarias"
+      ],
+      "edition": "arXiv:2111.02635v1",
+      "publication_year": 2021,
+      "recorded_url": "https://arxiv.org/abs/2111.02635v1",
+      "recorded_locator": "Page 1, the conjecture and the relation between C and T. Section 3 starts on page 5.",
+      "verification": "This survey covers work through 2010. C is the Mission's ordinary map. The survey's T combines an odd step with one halving. Translate step counts before comparing conclusions.",
+      "source_url": "https://arxiv.org/pdf/2111.02635v1",
+      "sha256": "e8afbab2fe4e904391d189bbb112d904851b24ca7881e7341f3043fd82d4995b",
+      "bytes": 548762,
+      "pages": 27,
+      "rights_qualification": "Public versioned arXiv PDF retained for private research. Link to the exact arXiv record for external distribution."
+    },
+    {
+      "id": "source.mazur_almost_bounded",
+      "status": "reference_only",
+      "title": "Natural-Density Almost-Bounded Collatz Orbits in Logarithmic Time",
+      "authors": [
+        "Lech Mazur"
+      ],
+      "edition": "ProofAtlas manuscript v2, July 21, 2026",
+      "publication_year": 2026,
+      "recorded_url": "https://www.proofatlas.ai/formalizations/natural-density-log-time-collatz/",
+      "recorded_locator": "Page 3, equation (2), Theorem 1.1(i)–(ii) and Theorem 1.2. Page 4, Corollary 1.3.",
+      "verification": "In Theorem 1.1(ii) the threshold grows on all positive integers. A set of natural density one reaches below it within 436 log n ordinary steps. In part (i) the threshold grows along odd inputs, the density is relative to odd inputs and the clock counts Syracuse steps. The successful set may depend on the threshold function.",
+      "source_url": "https://www.proofatlas.ai/papers/natural-density-log-time-collatz/Mazur_Natural_Density_Collatz_Orbits_in_Logarithmic_Time_v2.pdf",
+      "sha256": "08a46dd1cdd9183beb2e09af517361f24d3b7945a6ee00db563a944a4a2373cf",
+      "bytes": 253981,
+      "pages": 27,
+      "rights_qualification": "Public author-authorized hosting on ProofAtlas. Retain for private research and link to the original for external distribution."
+    },
+    {
+      "id": "source.mazur_positive_density",
+      "status": "reference_only",
+      "title": "Explicit Positive-Density Collatz Convergence in Logarithmic Time",
+      "authors": [
+        "Lech Mazur"
+      ],
+      "edition": "ProofAtlas manuscript v2.1, September 6, 2026",
+      "publication_year": 2026,
+      "recorded_url": "https://www.proofatlas.ai/formalizations/positive-density-log-time-collatz/",
+      "recorded_locator": "Page 1, Theorem 1.1 and equation (1.2). Sections 3–5 develop inverse histories, a convergent seed and terminal selection.",
+      "verification": "The manuscript counts positive starts below X reaching 1 within 10.46 log n ordinary steps, with a positive lower bound for their proportion for every sufficiently large integer X. The bound need not approach one. The v2 URL serves a PDF marked version 2.1.",
+      "source_url": "https://www.proofatlas.ai/papers/positive-density-log-time-collatz/Mazur_Explicit_Positive_Density_Collatz_Convergence_in_Logarithmic_Time_v2.pdf",
+      "sha256": "a7e8a0ad049bc1de16d67be5cb5c3b5890f85ee231bb079f4289c657753fb64a",
+      "bytes": 186494,
+      "pages": 13,
+      "rights_qualification": "Public author-authorized hosting on ProofAtlas. Retain for private research and link to the original for external distribution."
+    },
+    {
+      "id": "source.mazur_predecessors",
+      "status": "reference_only",
+      "title": "Positive Lower Density of Collatz Predecessors",
+      "authors": [
+        "Lech Mazur"
+      ],
+      "edition": "ProofAtlas manuscript v1.0, September 6, 2026",
+      "publication_year": 2026,
+      "recorded_url": "https://www.proofatlas.ai/formalizations/positive-lower-density-collatz-predecessors/",
+      "recorded_locator": "Page 1, Theorem 1.1 and Corollary 1.2. Page 4, Proposition 3.1 imports the weighted inverse-path input. Section 5 starts on page 5.",
+      "verification": "For each fixed positive target indivisible by 3, the manuscript gives a positive lower natural density of distinct starts reaching it. Both the constant and the cutoff can depend on that target. If the upper natural density of starts reaching 1 equals one then all positive starts reach 1. This sufficient hypothesis remains to be established.",
+      "source_url": "https://www.proofatlas.ai/papers/positive-lower-density-collatz-predecessors/paper-v1.pdf",
+      "sha256": "a848cf459f814e753286a525e88af008734e1ca9dd9e3d10db46ed3ecb68883c",
+      "bytes": 128014,
+      "pages": 8,
+      "rights_qualification": "Public author-authorized hosting on ProofAtlas. Retain for private research and link to the original for external distribution."
+    },
+    {
+      "id": "source.lau_positive_density",
+      "status": "reference_only",
+      "title": "Explicit positive lower density for the Collatz Conjecture",
+      "authors": [
+        "Kenny Lau"
+      ],
+      "edition": "Hexagon 2610.00249v2",
+      "publication_year": 2026,
+      "recorded_url": "https://hexagonmath.org/2610.00249v2",
+      "recorded_locator": "Page 1, Corollary 1.2, Theorem 1.3 and Remark 1.4. Page 2, Corollary 1.6.",
+      "verification": "Theorem 1.3 counts odd starts below N hitting the specified positive t indivisible by 3 under ordinary iteration. Under Syracuse iteration the target is its odd part. The coefficient depends on t. The author reports the use of AxiomProver. A lower bound on a proportion does not establish that all starts converge.",
+      "readability": "Use the page image for the tower in the denominator of the density bound and the clock formulas. Text extraction flattens exponents.",
+      "rights_qualification": "Hexagon marks this version CC BY 4.0. Preserve attribution and the version link.",
+      "source_url": "https://hexagonmath.org/pdf/2610.00249v2",
+      "sha256": "25ff7f66d5b7feea4b795dc6dd7ce79b153752b4d738b5a66557a2753d0a12b2",
+      "bytes": 1015790,
+      "pages": 71
+    },
+    {
+      "id": "source.laarhoven_de_weger",
+      "status": "reference_only",
+      "title": "The Collatz conjecture and De Bruijn graphs",
+      "authors": [
+        "Thijs Laarhoven",
+        "Benne de Weger"
+      ],
+      "edition": "arXiv:1209.3495v1",
+      "publication_year": 2012,
+      "recorded_url": "https://arxiv.org/abs/1209.3495v1",
+      "recorded_locator": "Page 3, Theorem 2.1 and equation (4) for finite parity coding. Page 4, Theorem 3.1 and equations (7)–(8) for the 2-adic map.",
+      "verification": "The graph isomorphisms concern residue classes and the 2-adic domain. An infinite path there still needs a positive integer representative for a disproof. The arXiv version stamp is September 2012. The title block also displays November 27, 2024.",
+      "source_url": "https://arxiv.org/pdf/1209.3495v1",
+      "sha256": "ffc518643cd06f71d8f13892d08c5f643d2e8f30f0e0dd987c9682394eb75327",
+      "bytes": 241098,
+      "pages": 9,
+      "rights_qualification": "Public versioned arXiv PDF retained for private research. Link to the exact arXiv record for external distribution."
+    },
+    {
+      "id": "source.hercher_cycles",
+      "status": "reference_only",
+      "title": "There are no Collatz m-Cycles with m ≤ 91",
+      "authors": [
+        "Christian Hercher"
+      ],
+      "edition": "arXiv:2201.00406v3",
+      "publication_year": 2023,
+      "recorded_url": "https://arxiv.org/abs/2201.00406v3",
+      "recorded_locator": "Page 1, Definition 1. Page 2, Definitions 4 and 5. Pages 15–16, Theorem 23 and its proof.",
+      "verification": "The proof uses an initial verified interval and a bound on the number of odd members. Here m counts local minima on a nontrivial cycle of the shortcut map. A bound on m leaves larger cycles and escaping orbits to address.",
+      "source_url": "https://arxiv.org/pdf/2201.00406v3",
+      "sha256": "fe86c84a776dc7b9362e94c55c0f99914507b0909aa5f0a91fe07cf33da628f4",
+      "bytes": 236361,
+      "pages": 22,
+      "rights_qualification": "Public versioned arXiv PDF retained for private research. Link to the exact arXiv record for external distribution."
+    },
+    {
+      "id": "source.sadeghi_ma_pasumarthi_cycles",
+      "status": "reference_only",
+      "title": "Mechanized Padé Linear-Form Bounds and Verified 2-Adic Certificates for Collatz m-Cycles (m ≤ 100) in Lean 4",
+      "authors": [
+        "Hamed Sadeghi",
+        "Evelyn Ma",
+        "Rama Kumar Pasumarthi"
+      ],
+      "edition": "Hexagon 2612.00599v2",
+      "publication_year": 2026,
+      "recorded_url": "https://hexagonmath.org/2612.00599v2",
+      "recorded_locator": "Page 2, Theorem 1.1. Section 2 defines the block structure. Section 6 starts on page 8 and describes the trust boundary.",
+      "verification": "The formalization as reported assumes convergence for every positive start through 2^71. It excludes nontrivial shortcut cycles with at most 100 blocks under that assumption. Verify the imported computation and the proof checker boundary if relying on this result.",
+      "rights_qualification": "Hexagon marks this version CC BY 4.0. Preserve attribution and the version link.",
+      "source_url": "https://hexagonmath.org/pdf/2612.00599v2",
+      "sha256": "a63bb0febe532f81cab80eb3e380baf62e0a3dcf2cb2984d60129d235dd420ae",
+      "bytes": 412982,
+      "pages": 10
+    },
+    {
+      "id": "source.petojevic_tamura_coalescence",
+      "status": "reference_only",
+      "title": "Coalescence of orbits, natural density of invariant sets and primes for Collatz-type maps",
+      "authors": [
+        "Aleksandar Petojević",
+        "Shunya Tamura"
+      ],
+      "edition": "arXiv:2611.39424v1",
+      "publication_year": 2026,
+      "recorded_url": "https://arxiv.org/abs/2611.39424v1",
+      "recorded_locator": "Page 4, definition of balanced coalescence and statement for canonical residues. Sections 11–13 cover ergodicity, quantitative coalescence and generalized maps.",
+      "verification": "For canonical residues and negative drift, the stated estimate measures failure to merge at a common time with equal counts of nonzero branches for Haar-distributed inputs. Apply the correct map and shift hypotheses. An almost-sure result alone leaves individual positive integer starts unsettled.",
+      "readability": "Poppler reports an embedded font type mismatch. The count and drift conditions are legible in the page 4 image. Use original pages for mathematical notation.",
+      "source_url": "https://arxiv.org/pdf/2611.39424v1",
+      "sha256": "b0a9e2c1f0ce3d56aa9737232f08df89c5c5de6c641b1fcb6725f91c36ecf0aa",
+      "bytes": 996525,
+      "pages": 121,
+      "rights_qualification": "Public versioned arXiv PDF retained for private research. Link to the exact arXiv record for external distribution."
+    },
+    {
+      "id": "source.younso_first_landings",
+      "status": "reference_only",
+      "title": "Individual first landings and joint passage times for the Collatz map",
+      "authors": [
+        "Akram Younso"
+      ],
+      "edition": "Hexagon 2612.01860v1",
+      "publication_year": 2026,
+      "recorded_url": "https://hexagonmath.org/2612.01860v1",
+      "recorded_locator": "Pages 1–2, Theorems 1 and 2 and the definition of the individual landing count.",
+      "verification": "Theorem 2 specifies an odd landing label coprime to 3 at a growing floor. Its time restriction concerns only the final segment after hitting the larger floor. The lower estimate uses Valbuena's preprint as an input. Check that input and the relation among the cutoffs before using this work.",
+      "rights_qualification": "Hexagon marks this version CC BY-SA 4.0. Preserve attribution, the version link and the applicable share-alike terms.",
+      "source_url": "https://hexagonmath.org/pdf/2612.01860v1",
+      "sha256": "0160ea5cc01a5f06f9fb48c70e157c1674ebff66491026e16c9fbe53807e80c5",
+      "bytes": 294050,
+      "pages": 12
+    }
+  ]
+}

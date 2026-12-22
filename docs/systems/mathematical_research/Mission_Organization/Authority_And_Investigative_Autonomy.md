@@ -15,9 +15,11 @@ Role1 directs the Mission's wider research commitments. Investigation executives
 exercise substantive judgment within those commitments, including discovering
 reasons to revise them. Developing mathematics can change what needs deciding,
 and an organizational decision can guide the work without settling every
-scientific uncertainty. This is the selected target relationship. It is not a
-claim that current single-executive runtime permissions already implement it;
-[Status](../../../operators.md) owns implementation and deployment truth.
+scientific uncertainty. Executives can develop competing accounts of the
+same mathematical need. Agreement is unnecessary for either to make a useful
+contribution. [Status](../../../operators.md)
+distinguishes the selected responsibilities from actual implementation and
+deployment.
 
 The relationship is more demanding than assigning strategy to Role1 and
 execution to everyone else. Role1 must perform substantive mathematics to

@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { GoalProcessConfig } from '../../../packages/codex-thread-core/dist/index.js'
-import { BSD_PROJECT_ID, RH_PROJECT_ID, scientificProject } from './scientific-project.js'
+import { RH_PROJECT_ID, scientificProject, scientificProjectIds } from './scientific-project.js'
 import type { RhObservationStoreLimits } from './observation-store.js'
 
 export type ModelProvider = 'openai' | 'antigravity'
@@ -123,7 +123,7 @@ const RESEARCH_READ_USAGE_TOPICS = ['reads', 'sources', 'continuations', 'author
 const RESEARCH_READ_SELECTION_MODES = [
   'discover', 'discover_batch', 'source_read', 'discovery_status',
   'read', 'search', 'history_inventory', 'history_search', 'history_read', 'history_traverse',
-  'selected_context', 'canonical_items',
+  'selected_context', 'canonical_items', 'compare', 'contributions',
 ] as const
 const CANDIDATE_A1_REVIEW_MODES = ['usage', 'retrieve', 'submit'] as const
 const CANDIDATE_A1_REVIEW_DISPOSITIONS = ['invalidated', 'admission_ready'] as const
@@ -1777,8 +1777,7 @@ export function readMissionHostConfig(
   }
   const projectId = overrides.projectId ?? RH_PROJECT_ID
   const subject = scientificProject(projectId)
-  if ((missionId.startsWith('mission.bsd.') && projectId !== BSD_PROJECT_ID) ||
-      (missionId.startsWith('mission.rh.') && projectId !== RH_PROJECT_ID)) {
+  if (scientificProjectIds.some(id => id !== projectId && missionId.startsWith(scientificProject(id).missionPrefix))) {
     throw new Error('Mission identity and scientific project launch binding disagree')
   }
   const repoRoot = requireAbsolutePath(overrides.repoRoot ?? DEFAULT_REPO_ROOT, 'RH Mission repo root')
@@ -1961,10 +1960,10 @@ export function readMissionHostConfigFromEnvironment(env: NodeJS.ProcessEnv = pr
   const { profile } = readModelRuntimeProfile(repoRoot)
   if (profile.provider !== PINNED_MODEL_PROVIDER || profile.model !== PINNED_MODEL ||
       profile.native_cli_version !== PINNED_CODEX_CLI_VERSION ||
-      profile.reasoning_effort !== PINNED_REASONING_EFFORT ||
-      profile.helper_reasoning_effort !== PINNED_REASONING_EFFORT || profile.peer_runtime ||
+      profile.reasoning_effort !== 'persistent' ||
+      profile.helper_reasoning_effort !== 'persistent' || profile.peer_runtime ||
       profile.catalog_relative_path !== PINNED_MODEL_CATALOG_RELATIVE_PATH) {
-    throw new Error('This standalone release requires its own single-operator Codex runtime profile')
+    throw new Error('This standalone release requires its own single-operator Codex Persistent runtime profile')
   }
   const runtimeDir = requireAbsolutePath(required('RH_MISSION_HOST_RUNTIME_DIR'), 'runtime directory')
   const config = readMissionHostConfig(required('RH_MISSION_HOST_MISSION_ID'), {

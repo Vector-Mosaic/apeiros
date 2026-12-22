@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from 'node:util'
 
 import { hasQualifiedCanonicalStartupFailure, isManagedParticipantLostSession, type ManagedParticipantLostSession, type ManagedParticipantCommand, type ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
 import type { JsonObject } from './mission-bridge.js'
+import { validateContinuation, type ContinuationBinding, type TurnProgress } from './participant-continuation.js'
 
 export type ParticipantRole = 'role1' | 'executive' | 'researcher' | 'helper' | 'advisory' | 'candidate_a1_reviewer' | 'admission_reviewer' | 'admitter' | 'closeout'
 /** Core's continuing responsibility identity, independent of its current holder. */
@@ -21,6 +22,8 @@ export interface ParticipantRecoveryReference {
   evidence: { handle: string; operationId: string; payloadSha256: string; totalBytes: number }
 }
 
+export type ParticipantCodeModeRuntimeFailure = 'start_rejected' | 'stream_closed'
+
 export type ParticipantCodeModeResolution = {
   kind: 'not_admitted_terminal_preserved'
   recovery: ParticipantRecoveryReference
@@ -31,6 +34,7 @@ export type ParticipantCodeModeResolution = {
   recovery: ParticipantRecoveryReference
   originalYieldsSha256: string
   interruptedMissingCell?: true
+  runtimeFailure?: ParticipantCodeModeRuntimeFailure
 }
 
 export interface ParticipantClosedCustodyRecovery {
@@ -113,6 +117,8 @@ export interface ParticipantExecutionRecord {
   role: ParticipantRole
   workspaceRoot: string
   phase: ParticipantExecutionPhase
+  continuation?: ContinuationBinding
+  turnProgress?: TurnProgress
   request: ManagedParticipantRequest
   originalOperationId: string
   dispatchRequest: JsonObject
@@ -190,9 +196,29 @@ export function validateParticipantRecoveryReference(value: unknown): asserts va
       || value.evidence.operationId === value.operationId) throw new Error('Invalid participant recovery evidence')
 }
 
+/** Both failures precede the first retained output. Only a closed stream has
+ * a cell and a pending poll. The output owner verifies its exact admission. */
+export function matchesRuntimeFailureHead(head: ParticipantCodeModeCollection, failure: unknown): boolean {
+  if (head.ordinal !== 0 || head.collected !== false || head.lastRetainedOperationId !== null
+      || Object.hasOwn(head, 'pendingAction')) return false
+  if (failure === 'start_rejected') return head.cellId === null && head.pendingOperationId === null
+  return failure === 'stream_closed' && typeof head.cellId === 'string' && /^(?:g\d+:)?\d+$/.test(head.cellId)
+    && typeof head.pendingOperationId === 'string' && /^[a-f0-9]{64}$/.test(head.pendingOperationId)
+}
+
 function validateCollectionResolution(head: ParticipantCodeModeCollection): void {
   const value: unknown = head.resolution
   if (record(value) && value.kind === 'interrupted_by_service_closure') {
+    if (Object.hasOwn(value, 'runtimeFailure')) {
+      if (!exact(value, ['kind', 'recovery', 'originalYieldsSha256', 'runtimeFailure'])
+          || !matchesRuntimeFailureHead(head, value.runtimeFailure)
+          || typeof value.originalYieldsSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(value.originalYieldsSha256)
+          || (value.runtimeFailure === 'start_rejected') !== (value.originalYieldsSha256 === emptyPollInventorySha256)) {
+        throw new Error('Invalid interrupted native collection')
+      }
+      validateParticipantRecoveryReference(value.recovery)
+      return
+    }
     if (value.interruptedMissingCell === true) {
       if (!exact(value, ['kind', 'recovery', 'originalYieldsSha256', 'interruptedMissingCell']) || head.collected || head.cellId === null
           || head.ordinal !== 0 || head.lastRetainedOperationId !== null
@@ -240,6 +266,7 @@ interface ControlReference { sha256: string; text: string }
 
 const payloadKeys = ['request', 'openingPortions', 'dispatchRequest', 'formalGrant', 'closedNativeCustodies'] as const
 const digest = (value: string): string => createHash('sha256').update(value).digest('hex')
+const emptyPollInventorySha256 = digest('[]')
 const json = (value: unknown): string => `${JSON.stringify(value)}\n`
 
 /** Operational path bindings and digests, never scientific inputs or tool bodies. */
@@ -485,6 +512,7 @@ function validateState(value: unknown, missionId: string, previous?: Participant
     if (execution.nativeThreadId !== null) required(execution.nativeThreadId, 'native thread identity')
     if (execution.nativeCustodyId !== null) required(execution.nativeCustodyId, 'native execution custody identity')
     validateCodeModeCollections(execution.nativeCodeModeCollections)
+    validateContinuation(execution as unknown as ParticipantExecutionRecord, previous?.executions[id])
     if (execution.pendingStoppedRecovery !== undefined) validateParticipantRecoveryReference(execution.pendingStoppedRecovery)
     // Closure is supplied by the actual Host boundary. Storage checks retained
     // facts; it does not infer closure from a phase, thread ID or current session.

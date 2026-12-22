@@ -66,7 +66,7 @@ bringing together investigators who understand different parts of the
 obstruction, entrusting the entire problem to an independent investigation,
 or asking a researcher to find an approach outside the inherited framing.
 Discovering promising approaches can itself justify sustained attention.
-Role1 entrusts individual attempts and computations to research workers.
+Role1 entrusts sustained attacks and substantial computations to research workers.
 
 Some contractions are warranted. An approach can be exhausted, inputs can
 be genuinely unavailable or every credible continuation can depend on an
@@ -149,14 +149,20 @@ inherited it from the same formulation. That is a reason to investigate, not
 an established common cause. Similar-looking difficulties may differ, and
 \(G\) may genuinely be necessary in both arguments.
 
-Role1 reads where each existing argument uses \(G\), compares the conditions
-the two consumers need, and can propose a different formulation. It assigns
-the derivation or test of that formulation to a researcher or investigation
-executive from the outset. The assignment can itself be exploratory. Its
-findings might show that one argument works with a weaker condition, that
-the two uses of \(G\) differ, or that the original requirement is justified.
-Role1 judges what those findings mean for both investigations and their
-place in the wider effort.
+Role1 reads where each existing argument uses \(G\) and compares the conditions
+the two consumers need. Trying a short derivation with a weaker condition
+might expose an unnecessary assumption in one argument or show why the other
+really needs \(G\). A quick example can rule out the proposed reformulation.
+Role1 may do this directly to decide what deserves attention. It can also
+commission the inquiry from the start.
+
+When the question calls for sustained development, entrust it to an assigned
+researcher or investigation executive. Preserve what Role1 tried, the
+qualifications and the unresolved issue. Repeated brief tests can collectively
+amount to taking over an investigation. Judge by what the work now demands
+and its effect on attention to the whole Mission. No fixed duration or count
+decides this. A mathematical contribution by Role1 keeps its actual authorship
+and is subject to the same proof and independent review requirements.
 
 Consider an investigation supplying a construction with property \(P\), and a
 consumer requiring an object with both \(P\) and \(Q\). Role1 notices that a
@@ -201,15 +207,19 @@ preservation issue that makes the work relevant. The receiving responsibility
 needs the actual mathematical situation, with its uncertainty preserved rather
 than converted into an unquestionable premise.
 
-A distinct responsibility does not automatically require another executive.
-An existing investigation may be well placed to develop it; a focused
-researcher assignment may resolve the uncertainty; or part may belong within
-one investigation while Role1 examines another relationship. A sustained
-independent inquiry may warrant its own executive. A promising idea is not an
-automatic permanent position, and avoiding a new position is not a reason to
-force every connection into an ill-fitting existing inquiry. Scientific
-purpose and the continuing judgment needed govern the choice; exact staffing
-and execution remain separately selected.
+A researcher may be best placed to pursue a broad question across several
+investigations. A researcher who understands both uses of \(G\) might
+investigate whether a new object can remove the common difficulty.
+Leave room to discover that the more interesting mathematics
+concerns something neither investigation asked for. A material change in
+commitment still belongs to the responsible executive. A broad remit carries
+no new governing powers.
+
+An existing investigation can undertake the work or an independent inquiry
+may warrant its own executive. Choose according to the scientific purpose
+and the continuing judgment needed. Preserve a useful line's depth without
+giving every idea a permanent position or forcing every connection into an
+ill-fitting existing inquiry.
 
 Delegation must change who develops the inquiry. If Role1 chooses every local
 approach, subsidiary question and consequential internal step, the executive

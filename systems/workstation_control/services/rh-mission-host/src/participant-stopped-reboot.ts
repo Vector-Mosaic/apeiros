@@ -4,6 +4,7 @@ import path from 'node:path'
 import { isDeepStrictEqual as same } from 'node:util'
 import type { JsonObject } from './mission-bridge.js'
 import { heldMemberClosure } from './participant-stopped-family.js'
+import { hasContinuation, stoppedModeMatches } from './participant-stopped-mode.js'
 import { isCollectionSettled, type ParticipantExecutionRecord, type ParticipantClosedNativeCustody } from './participant-state.js'
 
 function check(ok: unknown, why: string): asserts ok {
@@ -68,8 +69,8 @@ export function heldFamilyAtReboot(execution: ParticipantExecutionRecord, parked
   check(execution.phase === 'suspending' && execution.nativeThreadId && execution.nativeCustodyId
     && !execution.closedNativeCustodies[execution.nativeCustodyId] && parked.execution_id === execution.executionId
     && parked.state === 'parked' && parked.pause_operation_id === pause && native.threadId === execution.nativeThreadId
-    && native.mode === execution.request.mode && native.lifecycle === 'suspended'
-    && (native.mode === 'goal' ? ['paused','usageLimited'].includes(String(native.goalStatus)) : native.mode === 'turn' && native.goalStatus === null)
+    && native.lifecycle === 'suspended' && stoppedModeMatches(execution, native, ['paused','usageLimited'])
+    && (!hasContinuation(execution) || latest.goalStatus === native.goalStatus)
     && time(native.observedAt) <= time(shutdown.time_utc) && time(latest.observedAt) <= time(boot.observed_at)
     && c.helpersCoverage === 'current_family_incarnation' && Number.isSafeInteger(c.helperGeneration)
     && ['familyAdmittedTools','familyActiveInference','familyActiveOwnerOperations'].every(k => c[k] === 0)

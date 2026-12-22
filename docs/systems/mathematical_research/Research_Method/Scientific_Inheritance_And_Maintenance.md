@@ -38,11 +38,14 @@ mathematical contribution and the whole-process cost of its choices.
 
 ## The inherited position and its existing owners
 
-The fresh executive directly encounters the Mission's governing purpose and
-scientific standards, complete current Strategy, independently authored
-scientific Context, and necessary factual continuity. These are connected
-responsibilities, not four new documents, a fixed reading sequence or a new
-initialization form.
+The executive needs the Mission's governing purpose, scientific standards
+and necessary factual continuity from the outset. The inherited account
+includes complete current Strategy and independently authored scientific
+Context. An executive entrusted with a
+[new independent formulation](Executive_Opening.md#forming-a-view-before-encountering-the-current-account)
+can develop a view before engaging that account. The account remains directly
+available and its qualifications remain intact. Every successor receives the
+inheritance of the actual work it takes over.
 
 Purpose includes the selected project's objective, essential definitions,
 proof standard, authority and actual conditions of the work. Strategy explains what is being

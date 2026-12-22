@@ -57,6 +57,7 @@ import {
   type ManagedParticipantRetirement,
   type ManagedParticipantState,
   type ManagedParticipantTurnStatus,
+  type ManagedSamplingFailure,
 } from './managed-participant.js'
 import {
   classifyCollaborationPrompt,
@@ -791,6 +792,14 @@ type ManagedParticipantRecord = {
   retainedClosedState?: ManagedParticipantState
   acknowledgedClosedCustodies?: Set<string>
   policyDigest: string
+  continuation?: ManagedParticipantRequest['continuation']
+  /** Protect the interval between a successful start reply and its lifecycle events. */
+  lastStartedTurnId?: string
+  /** A request to hold or present mail can arrive during the Host's durable admission. */
+  pendingHolds?: number
+  inputRevision?: number
+  /** Only a fully closed original Session can supply a transferred retry receipt. */
+  closedSamplingCustodies?: Set<string>
   custodyId: string | null
   initialBindingPending: boolean
   unsubmittedInitialTurnSha256?: string
@@ -812,8 +821,12 @@ type ManagedParticipantRecord = {
   inputQueue: Promise<void>
   inactive: Promise<void>
   signalInactive: () => void
-  inputs: Map<string, { text: string | null; inputKind?: 'runtime_policy'; result: ManagedParticipantInputResult; preparationNotSubmitted?: true }>
+  inputs: Map<string, { text: string | null; inputKind?: 'runtime_policy'; result: ManagedParticipantInputResult;
+    preparationNotSubmitted?: true; afterTurnId?: string | null }>
 }
+
+type ContinuationClaim = NonNullable<ManagedParticipantInputOptions['afterInterruptedTurn' | 'afterCompletedTurn']>
+type ContinuationPredecessor = Pick<ContinuationClaim, 'turnId' | 'custodyId'>
 
 type GoalEpochDiagnosticEventInput = Readonly<
   Pick<GoalEpochDiagnosticEvent, 'kind'> &
@@ -1860,6 +1873,8 @@ class ReasoningPolicyNotSubmittedError extends Error {
   }
 }
 
+class BoundaryTransportNotSubmittedError extends Error {}
+
 function mayStartInference(method: string, params: unknown): boolean {
   const input = params as { status?: unknown; action?: unknown } | null
   return method === 'thread/start' || method === 'turn/start' || method === 'turn/steer'
@@ -1946,6 +1961,58 @@ function coerceThreadGoal(value: unknown): ThreadGoal {
     throw new Error('thread Goal has the wrong shape')
   }
   return candidate as ThreadGoal
+}
+
+function managedGoalFromReply(reply: unknown): ThreadGoal | null {
+  const response = extractThreadResult(reply)
+  if (!response || !Object.hasOwn(response, 'goal') || response.goal === undefined) {
+    throw new Error('managed recovery could not establish native Goal presence')
+  }
+  return response.goal === null ? null : coerceThreadGoal(response.goal)
+}
+
+/** A retained native Goal is evidence of the original execution only. Requiring
+ * its inert state on every binding prevents installing a second scheduler. */
+function matchesManagedGoal(goal: ThreadGoal | null, threadId: string, objective: string,
+  mode: ManagedParticipantRequest['mode'], continuation: ManagedParticipantRequest['continuation']): boolean {
+  if (!goal) return !continuation?.retainedGoal
+  if (goal.threadId !== threadId || goal.objective !== objective) return false
+  return mode === 'goal' || (continuation?.retainedGoal === true && (goal.status === 'paused' || goal.status === 'usageLimited'))
+}
+
+function validateContinuation(request: ManagedParticipantRequest): void {
+  if (request.continuation === undefined) return
+  const policy = requireClosedObject(request.continuation,
+    request.continuation?.retainedGoal === true ? ['owner', 'retainedGoal'] : ['owner'], 'managed continuation')
+  if (request.mode !== 'turn' || policy.owner !== 'apeiros') throw new Error('managed continuation requires an Apeiros turn root')
+}
+
+function validateContinuationClaim(managed: ManagedParticipantRecord, input: ManagedParticipantInput,
+  options: ManagedParticipantInputOptions): ContinuationClaim | undefined {
+  const interrupted = options.afterInterruptedTurn
+  const completed = options.afterCompletedTurn
+  if (interrupted === undefined && completed === undefined) return undefined
+  const claim = interrupted ?? completed
+  const flags = [interrupted?.quotaFailure, interrupted?.incompleteOutputFailure, interrupted?.samplingFailure]
+  const prior = interrupted?.priorSamplingFailure
+  if (!claim || (interrupted !== undefined && completed !== undefined) ||
+      managed.identity.mode !== 'turn' || managed.internalHelperParentThreadId ||
+      options.activeHelperTurn || options.requireHeld || options.prepared || options.onPrepared || input.inputKind ||
+      typeof claim.admit !== 'function' || flags.some(flag => flag !== undefined && flag !== true) ||
+      flags.filter(Boolean).length > 1 || ((completed || interrupted?.samplingFailure) && !managed.continuation) ||
+      (claim.turnId === null && (!completed || !managed.continuation?.retainedGoal)) ||
+      (interrupted?.priorSamplingCustodyId !== undefined) !== (prior !== undefined) ||
+      (prior !== undefined && !interrupted?.samplingFailure)) {
+    throw new Error('turn continuation requires its original bounded root and one exact predecessor')
+  }
+  if (claim.turnId !== null) requireExactIdentifier(claim.turnId, 'continuation predecessor')
+  requireExactIdentifier(claim.custodyId, 'continuation custody')
+  if (interrupted?.priorSamplingCustodyId !== undefined) requireExactIdentifier(interrupted.priorSamplingCustodyId, 'sampling custody')
+  if (prior !== undefined) {
+    requireClosedObject(prior, ['kind', 'httpStatus'], 'prior managed sampling failure')
+    if (!validSamplingCause(prior.kind, prior.httpStatus)) throw new Error('invalid prior managed sampling failure')
+  }
+  return claim
 }
 
 function asThreadSummary(value: unknown): CodexRawThreadSummary | null {
@@ -2170,16 +2237,60 @@ const NORMAL_ROOT_ACTIVITY_METHODS = new Set([
   'thread/tokenUsage/updated',
 ])
 
+/** Pinned turn/steer uses invalid-request for NotSubmitted, including turn
+ * mismatch and non-steerable compaction. For turn/start only the explicit
+ * managed refusals prove that native did not submit. */
+function managedInputNotSubmitted(error: unknown, method: 'turn/start' | 'turn/steer', conditional: boolean): boolean {
+  return error instanceof ReasoningPolicyNotSubmittedError || error instanceof BoundaryTransportNotSubmittedError ||
+    (error instanceof JsonRpcResponseError && error.jsonRpcMethod === method && error.jsonRpcCode === -32600 &&
+      (method === 'turn/steer' || (conditional && ['managed continuation was not submitted', 'managed participant admission is held',
+        'managed continuation requires exact root custody'].includes(error.message))))
+}
+
 function nativeTurnFailedForQuota(turn: { status?: unknown; error?: { codexErrorInfo?: unknown } | null } | null | undefined): boolean {
   return turn?.status === 'failed' && turn.error?.codexErrorInfo === 'usageLimitExceeded'
 }
 
 function nativeTurnFailedForIncompleteOutput(
   turn: { status?: unknown; error?: { codexErrorInfo?: unknown; message?: unknown } | null } | null | undefined,
+  exactNativeFailure = false,
 ): boolean {
-  return turn?.status === 'failed'
-    && (turn.error?.codexErrorInfo === 'other' || turn.error?.codexErrorInfo === undefined || turn.error?.codexErrorInfo === null)
-    && typeof turn.error?.message === 'string' && turn.error.message.includes('max_output_tokens')
+  if (turn?.status !== 'failed' || typeof turn.error?.message !== 'string') return false
+  const { codexErrorInfo, message } = turn.error
+  if (exactNativeFailure) return codexErrorInfo === 'other' && message === 'Incomplete response returned, reason: max_output_tokens'
+  // Legacy bounded assignments can predate the typed native diagnostic.
+  return (codexErrorInfo === 'other' || codexErrorInfo == null) && message.includes('max_output_tokens')
+}
+
+function validSamplingCause(kind: unknown, status: unknown): boolean {
+  return (kind === 'gateway' && (status === 502 || status === 503 || status === 504)) ||
+    (kind === 'overload' && status === null) || (kind === 'rateLimited' && status === 429)
+}
+
+function validateManagedSamplingFailure(value: unknown): void {
+  const failure = requireClosedObject(value, ['turnId', 'kind', 'httpStatus', 'retryAfterMs'], 'managed sampling failure')
+  requireExactIdentifier(failure.turnId, 'managed sampling turn')
+  const advice = failure.retryAfterMs
+  const validAdvice = typeof advice === 'number' && Number.isSafeInteger(advice) && advice >= 0
+  if (validSamplingCause(failure.kind, failure.httpStatus) && (validAdvice || (failure.kind === 'gateway' && advice === null))) return
+  throw new Error('native managed control returned an invalid sampling failure')
+}
+
+/** The public error can contradict a trusted sampling receipt. It can never
+ * supply that receipt, distinguish compaction or authorize a retry by itself. */
+function matchesSamplingError(turn: { status: string; error?: { codexErrorInfo?: unknown; message?: unknown } | null },
+  receipt: Pick<ManagedSamplingFailure, 'kind' | 'httpStatus'>): boolean {
+  if (turn.status !== 'failed' || nativeTurnFailedForIncompleteOutput(turn)) return false
+  const info = turn.error?.codexErrorInfo
+  if (info === 'serverOverloaded') return receipt.kind === 'overload'
+  if (info === 'other') return receipt.kind === 'gateway'
+  if (!info || typeof info !== 'object' || Array.isArray(info) || Object.keys(info).length !== 1) return false
+  const [kind, detail] = Object.entries(info)[0]!
+  const status = detail?.httpStatusCode
+  if (receipt.httpStatus !== status) return false
+  if (status === 429) return kind === 'responseTooManyFailedAttempts'
+  return [502, 503, 504].includes(status) &&
+    ['httpConnectionFailed', 'responseStreamConnectionFailed', 'responseTooManyFailedAttempts'].includes(kind)
 }
 
 function safeCodexErrorInfo(value: unknown): Readonly<{
@@ -2349,6 +2460,12 @@ export class CodexAppServerBoundary
     const invocation = codexCliInvocation(this.cliPath)
     const args = goalConfigArgs(this.options.goalPolicy, this.workspaceRoot)
     const childEnvironment = { ...process.env }
+    // Discovery sockets belong to trusted Core. Participants use the
+    // authorized research tools, never the Host's reader bindings.
+    delete childEnvironment.RH_RESEARCH_DISCOVERY_SOCKET
+    delete childEnvironment.RESEARCH_SHARED_LIBRARY_SOCKET
+    delete childEnvironment.RESEARCH_ARCHIVE_SOCKET
+    delete childEnvironment.RESEARCH_ARCHIVE_TARGET_PROJECT_ID
     // This policy belongs to this launch, not an unrelated parent process.
     delete childEnvironment.CODEX_RH_ROOT_REASONING_EFFORT
     delete childEnvironment.CODEX_RH_HELPER_REASONING_EFFORT
@@ -2919,7 +3036,7 @@ export class CodexAppServerBoundary
       }
       const stdin = this.child?.stdin
       if (!stdin || this.childClosed || this.stopped || this.intentionalTerminationReason !== null) {
-        reject(new Error('boundary stdin is unavailable'))
+        reject(new BoundaryTransportNotSubmittedError('boundary stdin is unavailable'))
         return
       }
       const id = 'req-' + this.nextId++
@@ -3999,6 +4116,7 @@ export class CodexAppServerBoundary
         this.notifyManagedHelperInputOpportunity(binding, turnId)
       } else {
         binding.runtime.activeTurnId = turnId
+        if (binding.runtime.managed?.continuation) binding.runtime.managed.lastStartedTurnId = turnId
         if (!binding.runtime.stopping && (!binding.runtime.managed ||
             (binding.runtime.managed.lifecycle === 'active' &&
               (binding.runtime.managed.identity.mode === 'turn' ||
@@ -4051,6 +4169,13 @@ export class CodexAppServerBoundary
       this.observeWorkerState(binding, 'status', status === 'failed' ? 'failed' : status === 'interrupted' ? 'interrupted' : 'complete')
       return
     }
+    if (method === 'thread/goal/cleared') {
+      const runtime = this.activeGoals.get(message?.params?.threadId)
+      if (runtime?.managed?.continuation?.retainedGoal) {
+        throw new GoalEpochMissionConsistencyError('managed continuation lost its retained native Goal')
+      }
+      return
+    }
     if (method === 'thread/goal/updated') {
       const threadId = message?.params?.threadId
       const runtime = typeof threadId === 'string' ? this.activeGoals.get(threadId) : null
@@ -4059,6 +4184,11 @@ export class CodexAppServerBoundary
       }
       const goal = coerceThreadGoal(message?.params?.goal)
       if (runtime.managed?.identity.mode === 'turn') {
+        if (matchesManagedGoal(goal, runtime.threadId, runtime.expectedObjective, 'turn', runtime.managed.continuation)) {
+          // The historical Goal has no authority to close tools or drive this turn.
+          runtime.goal = goal
+          return
+        }
         throw new GoalEpochMissionConsistencyError('bounded managed turn unexpectedly acquired a native Goal')
       }
       if (goal.threadId !== runtime.threadId || goal.objective !== runtime.expectedObjective) {
@@ -4759,6 +4889,7 @@ export class CodexAppServerBoundary
       }
       managed = retained ?? {
         policyDigest: this.managedPolicyDigest(request),
+        ...(request.managed.continuation ? { continuation: { ...request.managed.continuation } } : {}),
         custodyId: null, initialBindingPending: false, helperRecoveryPending: false,
         identity: { threadId, executionId: request.managed.executionId, mode: request.managed.mode },
         objective: request.objective, lifecycle: 'active', commandCoverage: 'connection_lifetime',
@@ -4883,6 +5014,7 @@ export class CodexAppServerBoundary
   private validateManagedRequest(request: ManagedParticipantRequest): void {
     requireNonEmpty(request.executionId, 'executionId')
     if (request.mode !== 'goal' && request.mode !== 'turn') throw new Error('invalid managed participant mode')
+    validateContinuation(request)
     if (request.allowInternalHelpers !== undefined && typeof request.allowInternalHelpers !== 'boolean') throw new Error('managed internal helper selection must be boolean')
     if (!this.options.onManagedParticipantIdentityMaterialized && !this.options.onGoalEpochIdentityMaterialized) {
       throw new Error('managed participant requires a Host identity-binding callback before activation')
@@ -4906,11 +5038,13 @@ export class CodexAppServerBoundary
   private managedPolicyDigest(request: ValidatedBoundedGoalEpochRequest): string {
     const { managed: _managed, objective: _objective, initialContextText: _initialContextText, ...policy } = request
     return createHash('sha256').update(JSON.stringify({ ...policy,
+      continuation: request.managed?.continuation?.retainedGoal ? 'retained_goal' : request.managed?.continuation?.owner,
       allowInternalHelpers: request.managed?.allowInternalHelpers !== false })).digest('hex')
   }
 
   async startManagedParticipant(request: ManagedParticipantRequest, signal?: AbortSignal): Promise<ManagedParticipantIdentity> {
     this.validateManagedRequest(request)
+    if (request.continuation?.retainedGoal) throw new Error('retained Goal conversion requires the exact original thread')
     const { threadId } = await this.startParticipant(request, signal, request)
     return { threadId, executionId: request.executionId, mode: request.mode }
   }
@@ -4956,8 +5090,8 @@ export class CodexAppServerBoundary
     }
     if (managed.lifecycle !== 'parking' && managed.lifecycle !== 'suspended') throw new Error('only a retained parked execution can resume in place')
     throwIfCancelled(signal, 'retained managed continuation')
-    const current = await this.getThreadGoal(threadId)
-    if (current && (input.mode !== 'goal' || current.objective !== managed.objective)) throw new Error('retained managed Goal identity changed')
+    const current = managedGoalFromReply(await this.request('thread/goal/get', { threadId }, signal))
+    if (!matchesManagedGoal(current, threadId, managed.objective, input.mode, input.continuation)) throw new Error('retained managed Goal identity changed')
     if (activate && current?.status === 'complete') throw new Error('completed managed Goal cannot be implicitly reactivated')
     const inactive = deferred<void>()
     managed.inactive = inactive.promise
@@ -4985,12 +5119,9 @@ export class CodexAppServerBoundary
     // pretend a subsequently written name can resolve an uncertain creation.
     const found = await this.findMaterializedGoalEpoch(signal)
     if (!found) return null
-    const raw = extractThreadResult(await this.request('thread/goal/get', { threadId: found.threadId }, signal))
-    if (raw.goal != null) {
-      const goal = coerceThreadGoal(raw.goal)
-      if (request.mode !== 'goal' || goal.objective !== request.objective || goal.threadId !== found.threadId) {
-        throw new Error('materialized native root differs from the dispatched managed execution')
-      }
+    const goal = managedGoalFromReply(await this.request('thread/goal/get', { threadId: found.threadId }, signal))
+    if (!matchesManagedGoal(goal, found.threadId, request.objective, request.mode, request.continuation)) {
+      throw new Error('materialized native root differs from the dispatched managed execution')
     }
     return { ...found, executionId: request.executionId, mode: request.mode }
   }
@@ -4998,19 +5129,34 @@ export class CodexAppServerBoundary
   private async activateManagedTurn(runtime: GoalRuntime, input: ManagedParticipantInput): Promise<void> {
     const record = runtime.managed!
     if (record.inputs.has(input.deliveryId)) throw new Error('initial managed input already has a retained outcome; reconcile rather than replay')
+    if (record.continuation && (!record.custodyId || record.continuation.retainedGoal)) throw new Error('initial continuation needs original empty thread custody')
     this.assertInferenceAllowed('turn/start', {})
     const pending: ManagedParticipantInputResult = {
       state: 'uncertain', deliveryId: input.deliveryId, nativeTurnId: null, nativeInputId: null,
       reason: 'native turn/start acknowledgement pending',
     }
+    const original = record.unsubmittedInitialTurnSha256
     delete record.unsubmittedInitialTurnSha256
     record.inputs.set(input.deliveryId, { text: input.text, result: pending })
-    const reply = extractThreadResult(await this.request('turn/start', {
-      threadId: runtime.threadId, clientUserMessageId: input.deliveryId,
-      input: [{ type: 'text', text: input.text, text_elements: [] }],
-    }))
+    let reply: unknown
+    try {
+      reply = extractThreadResult(await this.request('turn/start', {
+        threadId: runtime.threadId, clientUserMessageId: input.deliveryId,
+        input: [{ type: 'text', text: input.text, text_elements: [] }],
+        ...(record.continuation ? { managedContinuation: {
+          executionId: record.identity.executionId, custodyId: record.custodyId, afterTurnId: null,
+        } } : {}),
+      }))
+    } catch (error) {
+      if (record.continuation && original && managedInputNotSubmitted(error, 'turn/start', true)) {
+        record.unsubmittedInitialTurnSha256 = original
+        record.inputs.delete(input.deliveryId)
+      }
+      throw error
+    }
     const turnId = extractTurnId(reply)
     if (!turnId) throw new Error('managed turn/start returned no turn identity')
+    if (record.continuation) record.lastStartedTurnId ??= turnId
     record.inputs.set(input.deliveryId, { text: input.text, result: {
       ...pending, state: 'accepted', nativeTurnId: turnId, reason: null,
     } })
@@ -5044,17 +5190,13 @@ export class CodexAppServerBoundary
     // Host to repair that not-yet-created Goal's execution carrier. An existing
     // Goal keeps its exact objective, even during release recovery.
     let nativeGoalState: 'absent' | 'present' | undefined
-    if (activation === 'recover' && original.mode === 'goal') {
-      const response = extractThreadResult(await this.request('thread/goal/get', { threadId: runtime.threadId }))
-      if (!Object.prototype.hasOwnProperty.call(response, 'goal') || response.goal === undefined) {
-        throw new Error('managed recovery could not establish native Goal presence')
-      }
-      const goal = response.goal === null ? null : coerceThreadGoal(response.goal)
-      if (goal !== null && (goal.threadId !== runtime.threadId || goal.objective !== request.objective)) {
+    if ((activation === 'recover' && original.mode === 'goal') || original.continuation) {
+      const goal = managedGoalFromReply(await this.request('thread/goal/get', { threadId: runtime.threadId }))
+      if (!matchesManagedGoal(goal, runtime.threadId, request.objective, original.mode, original.continuation)) {
         throw new Error('managed recovery found a different existing Goal')
       }
       runtime.goal = goal
-      nativeGoalState = goal === null ? 'absent' : 'present'
+      if (activation === 'recover') nativeGoalState = goal === null ? 'absent' : 'present'
     }
     // Only this freshly created, held Session has never admitted initial input.
     // Resume/recovery cannot infer an empty history from an unavailable page.
@@ -5079,7 +5221,7 @@ export class CodexAppServerBoundary
     const objective = content.objective ?? request.objective
     requireNonEmpty(objective, 'managed activation objective')
     if (activation !== 'initial' && objective !== request.objective) {
-      if (activation !== 'recover' || nativeGoalState !== 'absent') {
+      if (original.mode !== 'goal' || activation !== 'recover' || nativeGoalState !== 'absent') {
         throw new Error('existing native execution objective cannot be replaced during resume')
       }
       if ((content.initialContextText !== undefined && content.initialContextText !== request.initialContextText)
@@ -5246,7 +5388,7 @@ export class CodexAppServerBoundary
           !(proof.finalCommandSequence === null || (Number.isSafeInteger(proof.finalCommandSequence) && proof.finalCommandSequence >= 0))) {
         throw new Error('closed command custody has an invalid original execution or Session binding')
       }
-      if (proof.unsubmittedInitialTurnSha256 !== undefined && (managed.identity.mode !== 'turn' || managed.internalHelperParentThreadId ||
+      if (proof.unsubmittedInitialTurnSha256 !== undefined && (managed.identity.mode !== 'turn' || managed.internalHelperParentThreadId || managed.continuation?.retainedGoal ||
           !/^[a-f0-9]{64}$/.test(proof.unsubmittedInitialTurnSha256) || proof.finalCommandSequence !== 0 || proof.commands.length !== 0)) {
         throw new Error('Invalid closed custody for a never-submitted initial turn')
       }
@@ -5284,7 +5426,12 @@ export class CodexAppServerBoundary
       }
     }
     const acknowledged = managed.acknowledgedClosedCustodies ??= new Set<string>()
-    for (const proof of proofs) acknowledged.add(proof.custodyId)
+    for (const proof of proofs) {
+      acknowledged.add(proof.custodyId)
+      if (managed.continuation && proof.finalCommandSequence !== null) {
+        (managed.closedSamplingCustodies ??= new Set()).add(proof.custodyId)
+      }
+    }
     if (losses.size) {
       for (const [id, digest] of losses) (managed.lostSessions ??= new Map()).set(id, digest)
       for (const member of this.managedParticipants.values()) {
@@ -5374,6 +5521,7 @@ export class CodexAppServerBoundary
     requireNonEmpty(threadId, 'threadId')
     requireNonEmpty(request.executionId, 'executionId')
     if (request.mode !== 'goal' && request.mode !== 'turn') throw new Error('invalid retained participant mode')
+    validateContinuation(request)
     await this.ensureReady(signal)
     const thread = extractThreadResult(await this.request('thread/read', { threadId, includeTurns: false }, signal, 'retained participant identity')).thread
     if (thread?.id !== threadId || thread.parentThreadId !== null || thread.ephemeral !== false ||
@@ -5385,12 +5533,9 @@ export class CodexAppServerBoundary
 
   private async assertRetainedParticipantIdentity(threadId: string, request: ManagedParticipantRequest, signal?: AbortSignal): Promise<void> {
     await this.readRetainedParticipantThread(threadId, request, signal)
-    const rawGoal = extractThreadResult(await this.request('thread/goal/get', { threadId }, signal, 'retained participant identity')).goal
-    if (rawGoal != null) {
-      const goal = coerceThreadGoal(rawGoal)
-      if (request.mode !== 'goal' || goal.threadId !== threadId || goal.objective !== request.objective) {
-        throw new Error('retained participant Goal differs from its execution binding')
-      }
+    const goal = managedGoalFromReply(await this.request('thread/goal/get', { threadId }, signal, 'retained participant identity'))
+    if (!matchesManagedGoal(goal, threadId, request.objective, request.mode, request.continuation)) {
+      throw new Error('retained participant Goal differs from its execution binding')
     }
   }
 
@@ -5499,6 +5644,10 @@ export class CodexAppServerBoundary
 
   private acceptManagedControl(managed: ManagedParticipantRecord, action: 'bind' | 'hold' | 'release' | 'read' | 'recover_helpers', reply: unknown): ManagedParticipantControl {
     const result = extractResult(reply)
+    if (result?.samplingFailure !== undefined) validateManagedSamplingFailure(result.samplingFailure)
+    if (result?.managedContinuation !== undefined && result.managedContinuation !== 'compare_and_start_v1') {
+      throw new Error('unknown native managed continuation capability')
+    }
     if (result?.executionId !== managed.identity.executionId || typeof result.custodyId !== 'string' || result.custodyId === '' || typeof result.held !== 'boolean' ||
         !(result.unsupportedReason == null || typeof result.unsupportedReason === 'string') ||
         !(result.helperRetirementEligible === undefined || typeof result.helperRetirementEligible === 'boolean') ||
@@ -5610,18 +5759,42 @@ export class CodexAppServerBoundary
 
   holdManagedParticipant(threadId: string): Promise<ManagedParticipantControl> {
     const managed = this.managedParticipant(threadId)
-    return this.serializeManagedControl(managed, () => this.nativeManagedControl(managed, 'hold'))
+    managed.pendingHolds = (managed.pendingHolds ?? 0) + 1
+    return this.serializeManagedControl(managed, async () => {
+      try { return await this.nativeManagedControl(managed, 'hold') }
+      finally { managed.pendingHolds = managed.pendingHolds! - 1 }
+    })
+  }
+
+  private async checkContinuationGoal(managed: ManagedParticipantRecord): Promise<void> {
+    const { threadId, mode } = managed.identity
+    const goal = managedGoalFromReply(await this.request('thread/goal/get', { threadId }))
+    if (!matchesManagedGoal(goal, threadId, managed.objective, mode, managed.continuation)) {
+      throw new Error('Apeiros continuation differs from the original native Goal state')
+    }
   }
 
   /** Called inside the native control queue. A pause crossing a sent release
    * reholds that same Session before a new Goal or bounded turn can start. */
   private async releaseManagedControl(managed: ManagedParticipantRecord): Promise<ManagedParticipantControl> {
-    if (this.options.mayReleaseManagedParticipant?.() !== false) {
-      const released = await this.nativeManagedControl(managed, 'release')
-      if (this.options.mayReleaseManagedParticipant?.() !== false) return released
+    if (managed.continuation) {
+      // The Host may have delivered policy, reviewed custody or waited for
+      // another owner since binding. Verify before authorizing any cognition.
+      const [control] = await Promise.all([this.nativeManagedControl(managed, 'read'), this.checkContinuationGoal(managed)])
+      if (control.managedContinuation !== 'compare_and_start_v1' || control.unsupportedReason) {
+        throw new Error('native Session cannot admit Apeiros continuation')
+      }
     }
-    managed.lifecycle = 'parking'
-    managed.signalInactive()
+    const mayRelease = () => managed.lifecycle === 'active' && !managed.pendingHolds &&
+      this.options.mayReleaseManagedParticipant?.() !== false
+    if (mayRelease()) {
+      const released = await this.nativeManagedControl(managed, 'release')
+      if (mayRelease()) return released
+    }
+    if (managed.lifecycle === 'active' && this.options.mayReleaseManagedParticipant?.() === false) {
+      managed.lifecycle = 'parking'
+      managed.signalInactive()
+    }
     return this.nativeManagedControl(managed, 'hold')
   }
 
@@ -5972,7 +6145,8 @@ export class CodexAppServerBoundary
     let successes = 0
     let latestTurn: ManagedParticipantState['latestTurn'] = null
     let internalHelperAgentPath: string | undefined
-    const controlReadback: { current: ManagedParticipantControl | null } = { current: null }
+    const controlReadback: { current: ManagedParticipantControl | null; last?: { id: string; status: string;
+      error?: { codexErrorInfo?: unknown; message?: unknown } | null } } = { current: null }
     const initialBindingAtRead = managed.initialBindingPending
     const unmaterializedInitialHistory: { value: { status: unknown; error: JsonRpcResponseError } | null } = { value: null }
     const read = async (source: 'thread' | 'goal' | 'control' | 'commands', work: () => Promise<void | boolean>): Promise<void> => {
@@ -5986,7 +6160,7 @@ export class CodexAppServerBoundary
         await this.ensureReady(signal)
         const [reply, page] = await Promise.allSettled([
           this.request('thread/read', { threadId, includeTurns: false }, signal, 'managed state'),
-          this.request('thread/turns/list', { threadId, limit: 1, sortDirection: 'desc' }, signal, 'managed state'),
+          this.request('thread/turns/list', { threadId, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded' }, signal, 'managed state'),
         ])
         if (reply.status === 'rejected') throw reply.reason
         const thread = extractThreadResult(reply.value)?.thread
@@ -6017,7 +6191,7 @@ export class CodexAppServerBoundary
           throw error
         }
         const turns = extractResult(page.value)?.data
-        if (!Array.isArray(turns)) throw new Error('managed thread read returned an invalid identity or turn page')
+        if (!Array.isArray(turns) || turns.length > 1) throw new Error('managed thread read returned an invalid identity or turn page')
         const activeTurnId = latestActiveTurnId({ turns })
         if ((thread.status === 'active' || thread.status?.type === 'active') && activeTurnId === null) {
           throw new Error('active managed thread and latest turn read do not establish one current turn')
@@ -6025,18 +6199,20 @@ export class CodexAppServerBoundary
         state.threadStatus = thread.status
         state.activeTurnId = activeTurnId
         if (turns[0]) {
-          if (typeof turns[0].id !== 'string' || typeof turns[0].status !== 'string') throw new Error('invalid latest managed turn metadata')
+          if (typeof turns[0].id !== 'string' || !turns[0].id || typeof turns[0].status !== 'string') throw new Error('invalid latest managed turn metadata')
+          if (managed.continuation && ['completed', 'interrupted'].includes(turns[0].status) && turns[0].error != null) {
+            throw new Error('native turn outcome conflicts with its terminal error')
+          }
+          controlReadback.last = turns[0]
           latestTurn = { id: turns[0].id, status: turns[0].status,
             ...(nativeTurnFailedForQuota(turns[0]) ? { quotaFailure: true as const } : {}),
-            ...(nativeTurnFailedForIncompleteOutput(turns[0]) ? { incompleteOutputFailure: true as const } : {}) }
+            ...(nativeTurnFailedForIncompleteOutput(turns[0], !!managed.continuation) ? { incompleteOutputFailure: true as const } : {}) }
         }
       }),
       read('goal', async () => {
         await this.ensureReady(signal)
-        const response = extractThreadResult(await this.request('thread/goal/get', { threadId }, signal, 'managed state'))
-        const goal = response.goal == null ? null : coerceThreadGoal(response.goal)
-        if ((goal && (goal.threadId !== threadId || goal.objective !== managed.objective)) ||
-          (managed.identity.mode === 'turn' && goal !== null)) throw new Error('managed Goal identity changed')
+        const goal = managedGoalFromReply(await this.request('thread/goal/get', { threadId }, signal, 'managed state'))
+        if (!matchesManagedGoal(goal, threadId, managed.objective, managed.identity.mode, managed.continuation)) throw new Error('managed Goal identity changed')
         state.goal = goal
       }),
       read('control', async () => { controlReadback.current = await this.nativeManagedControl(managed, 'read', signal) }),
@@ -6093,6 +6269,14 @@ export class CodexAppServerBoundary
         }
         control = after
       } catch (error) { readErrors.push({ source: 'control', reason: error instanceof Error ? error.message : String(error) }) }
+    }
+    if (control?.samplingFailure && managed.continuation &&
+        (!controlReadback.last || controlReadback.last.id !== control.samplingFailure.turnId || !matchesSamplingError(controlReadback.last, control.samplingFailure))) {
+      // A census can straddle a turn change. The next observation must establish
+      // a consistent pair before a live or transferred recovery can use it.
+      readErrors.push({ source: 'control', reason: 'native sampling receipt differs from the latest failed turn' })
+      const { samplingFailure: _unmatched, ...withoutReceipt } = control
+      control = withoutReceipt
     }
     return {
       ...state, ...managed.identity,
@@ -6172,25 +6356,86 @@ export class CodexAppServerBoundary
     return { result, nextCursor }
   }
 
+  /** Direct root mail and hold/release requests use the same queue. Native
+   * helper mail can still start a turn independently, so the native owner
+   * must compare the predecessor under its turn lock at submission. */
+  private continuationStillAllowed(runtime: GoalRuntime, managed: ManagedParticipantRecord, after: ContinuationPredecessor,
+    inputRevision: number | undefined): boolean {
+    if (this.activeGoals.get(runtime.threadId) !== runtime || runtime.managed !== managed || runtime.stopping ||
+        runtime.activeTurnId !== null || managed.lifecycle !== 'active' || managed.custodyId !== after.custodyId ||
+        managed.pendingHolds || managed.inputRevision !== inputRevision || managed.unsubmittedInitialTurnSha256 || runtime.pendingMaterials.size ||
+        (managed.lastStartedTurnId !== undefined && managed.lastStartedTurnId !== after.turnId) ||
+        this.options.mayReleaseManagedParticipant?.() === false) return false
+    for (const entry of managed.inputs.values()) if (entry.result.state === 'uncertain') return false
+    for (const call of managed.pendingOwnerCalls) if (typeof call === 'string' || call.threadId === runtime.threadId) return false
+    return true
+  }
+
+  private async readContinuationPredecessor(runtime: GoalRuntime, managed: ManagedParticipantRecord, control: ManagedParticipantControl,
+    after: ContinuationClaim | undefined, interrupted: ManagedParticipantInputOptions['afterInterruptedTurn']): Promise<ContinuationPredecessor | undefined> {
+    if (control.held || control.unsupportedReason || (after && control.custodyId !== after.custodyId) || control.activeOwnerOperations ||
+        control.activeInference || control.admittedTools || control.waitingInference || control.blockedTools ||
+        (managed.continuation && control.managedContinuation !== 'compare_and_start_v1')) return
+    const { threadId } = runtime
+    const [metadata, history] = await Promise.all([
+      this.request('thread/read', { threadId, includeTurns: false }),
+      this.request('thread/turns/list', { threadId, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded' }),
+      this.checkContinuationGoal(managed),
+    ])
+    const thread = extractThreadResult(metadata)?.thread
+    const status = typeof thread?.status === 'string' ? thread.status : thread?.status?.type
+    const page = extractResult(history)
+    if (thread?.id !== threadId || thread.parentThreadId !== null || thread.ephemeral !== false ||
+        typeof thread.cwd !== 'string' || path.resolve(thread.cwd) !== runtime.workspaceRoot ||
+        !Array.isArray(page?.data) || page.data.length > 1) return
+    if (after?.turnId === null) {
+      return managed.continuation?.retainedGoal === true && status === 'idle' && !control.samplingFailure &&
+        page.data.length === 0 && page.nextCursor === null && control.commandSequence === 0 &&
+        !control.helperMembers?.length && managed.commands.size === 0 ? after : undefined
+    }
+    const latest = page.data[0]
+    if (!latest || (after && latest.id !== after.turnId) || (status !== 'idle' && !(status === 'systemError' && latest.status === 'failed'))) return
+    const sampling = control.samplingFailure
+    // Ordinary correspondence may start a new turn only after clean completion.
+    // All other terminal states need their own explicit Host decision.
+    if (!interrupted) {
+      if (sampling || latest.status !== 'completed' || latest.error != null) return
+      return { custodyId: control.custodyId, turnId: requireExactIdentifier(latest.id, 'completed predecessor') }
+    }
+    if (interrupted.samplingFailure) {
+      const receipt = interrupted.priorSamplingFailure ?? sampling
+      if (!receipt || !matchesSamplingError(latest, receipt)) return
+      const prior = interrupted.priorSamplingCustodyId
+      if (prior !== undefined) {
+        return !sampling && prior !== managed.custodyId && managed.closedSamplingCustodies?.has(prior) ? interrupted : undefined
+      }
+      return sampling?.turnId === interrupted.turnId && (sampling.retryAfterMs === null || sampling.retryAfterMs === 0) ? interrupted : undefined
+    }
+    if (sampling) return
+    if (interrupted.quotaFailure) return nativeTurnFailedForQuota(latest) ? interrupted : undefined
+    if (interrupted.incompleteOutputFailure) return nativeTurnFailedForIncompleteOutput(latest, !!managed.continuation) ? interrupted : undefined
+    return latest.status === 'interrupted' && latest.error == null ? interrupted : undefined
+  }
+
   async presentParticipantInput(threadId: string, input: ManagedParticipantInput, options: ManagedParticipantInputOptions = {}): Promise<ManagedParticipantInputResult> {
     const managed = this.managedParticipant(threadId)
     requireNonEmpty(input.deliveryId, 'deliveryId')
     requireNonEmpty(input.text, 'text')
     if (input.inputKind !== undefined && input.inputKind !== 'runtime_policy') throw new Error('unknown managed input kind')
     const active = options.activeHelperTurn
-    const after = options.afterInterruptedTurn
-    if (after && (managed.identity.mode !== 'turn' || managed.internalHelperParentThreadId || active
-        || options.requireHeld || options.prepared || options.onPrepared || input.inputKind
-        || !after.turnId || !after.custodyId || (after.quotaFailure === true && after.incompleteOutputFailure === true))) throw new Error('interrupted turn continuation requires its original bounded root')
+    const after = validateContinuationClaim(managed, input, options)
     if (active && (!managed.internalHelperParentThreadId || input.inputKind !== undefined || options.requireHeld
         || options.prepared || !options.onPrepared || !active.turnId || !active.custodyId)) {
       throw new Error('active helper notices require the original child turn and its canonical receipt owner')
     }
+    if (!after && managed.continuation) managed.inputRevision = (managed.inputRevision ?? 0) + 1
+    const inputRevision = managed.inputRevision
     const execute = async (): Promise<ManagedParticipantInputResult> => {
       const retained = managed.inputs.get(input.deliveryId)
       if (retained) {
+        if (retained.afterTurnId !== undefined && retained.afterTurnId !== after?.turnId) throw new Error('managed delivery ID changed its predecessor')
         if (retained.inputKind !== input.inputKind) throw new Error('managed delivery ID changed its input kind')
-        if (retained.text !== null && retained.text !== input.text) throw new Error('managed delivery ID changed its text')
+        if (!retained.result.notSubmitted && retained.text !== null && retained.text !== input.text) throw new Error('managed delivery ID changed its text')
         if (retained.result.state !== 'unavailable') return retained.result
       }
       const result: ManagedParticipantInputResult = {
@@ -6201,20 +6446,7 @@ export class CodexAppServerBoundary
       const runtime = binding?.runtime
       if (!runtime || runtime.stopping || ['retired', 'retiring'].includes(managed.lifecycle)) return result
       const control = await this.nativeManagedControl(managed, 'read')
-      if (after) {
-        // All root input and hold/release requests use this same queue. Never
-        // steer an intervening turn or append a continuation to held history.
-        if (runtime.activeTurnId !== null || managed.lifecycle !== 'active' || control.held || control.unsupportedReason
-            || control.custodyId !== after.custodyId) return result
-        const page = extractResult(await this.request('thread/turns/list', { threadId, limit: 1, sortDirection: 'desc' }))
-        const latest = page?.data?.[0]
-        const matchesTurn = after.quotaFailure === true
-          ? nativeTurnFailedForQuota(latest)
-          : after.incompleteOutputFailure === true
-            ? nativeTurnFailedForIncompleteOutput(latest)
-            : latest?.status === 'interrupted'
-        if (latest?.id !== after.turnId || !matchesTurn) return result
-      }
+      if (after && !this.continuationStillAllowed(runtime, managed, after, inputRevision)) return result
       if (active && (control.held || managed.internalHelperClosed || managed.custodyId !== active.custodyId
           || control.custodyId !== active.custodyId || binding?.descendant?.parentThreadId !== managed.internalHelperParentThreadId
           || binding?.descendant?.status !== 'active' || binding.descendant.activeTurnId !== active.turnId)) return result
@@ -6268,46 +6500,80 @@ export class CodexAppServerBoundary
       }
       if (managed.lifecycle !== 'active' || (managed.identity.mode === 'goal' && !['active', 'blocked'].includes(runtime.goal?.status ?? ''))) return result
       const turnId = runtime.activeTurnId
+      let predecessor: ContinuationPredecessor | undefined
+      if (after || (managed.continuation && !turnId)) {
+        predecessor = await this.readContinuationPredecessor(runtime, managed, control, after, options.afterInterruptedTurn)
+        if (!predecessor || !this.continuationStillAllowed(runtime, managed, predecessor, after ? inputRevision : managed.inputRevision)) return result
+      } else if (managed.continuation) {
+        if (control.managedContinuation !== 'compare_and_start_v1' || control.unsupportedReason) return result
+        await this.checkContinuationGoal(managed)
+        if (runtime.activeTurnId !== turnId || runtime.stopping || managed.lifecycle !== 'active' ||
+            managed.pendingHolds || this.options.mayReleaseManagedParticipant?.() === false) return result
+      }
       const method = turnId ? 'turn/steer' : 'turn/start'
       // Capability rejection is known before dispatch, not uncertain delivery.
       this.assertInferenceAllowed(method, {})
-      if (after && (method !== 'turn/start' || !await after.admit())) return result
+      const managedContinuation = predecessor && control.managedContinuation === 'compare_and_start_v1'
+        ? { executionId: managed.identity.executionId, custodyId: predecessor.custodyId, afterTurnId: predecessor.turnId } : undefined
+      const original = { text: input.text, ...(after ? { afterTurnId: after.turnId } : {}) }
+      if (after) {
+        if (method !== 'turn/start' || await after.admit() !== true) return result
+        // A positive Host claim precedes native submission. Preserve affirmative
+        // non-submission only for this claim, never for a prior pending operation.
+        if (!this.continuationStillAllowed(runtime, managed, after, inputRevision)) {
+          const declined = { ...result, notSubmitted: true as const, reason: 'continuation admission changed before native dispatch' }
+          managed.inputs.set(input.deliveryId, { ...original, result: declined })
+          return declined
+        }
+      }
       // Identity is recorded before dispatch. clientUserMessageId is a correlation
       // identity, not a native deduplication guarantee.
       const pending = { ...result, state: 'uncertain' as const, reason: 'native input acknowledgement pending' }
-      managed.inputs.set(input.deliveryId, { text: input.text, ...(input.inputKind ? { inputKind: input.inputKind } : {}), result: pending })
+      managed.inputs.set(input.deliveryId, { ...original, result: pending })
       try {
         const response = extractThreadResult(await this.request(method, {
           threadId, clientUserMessageId: input.deliveryId,
           input: [{ type: 'text', text: input.text, text_elements: [] }],
           ...(turnId ? { expectedTurnId: turnId } : {}),
+          ...(managedContinuation ? { managedContinuation } : {}),
         }))
         const nativeTurnId = extractTurnId(response)
         if (!nativeTurnId) throw new Error('native input acknowledgement has no turn ID')
+        if (nativeTurnId === predecessor?.turnId || (turnId && nativeTurnId !== turnId)) throw new Error('native input acknowledgement changed its requested turn')
+        if (managed.continuation && predecessor && (managed.lastStartedTurnId === undefined || managed.lastStartedTurnId === predecessor.turnId)) {
+          managed.lastStartedTurnId = nativeTurnId
+        }
         const accepted: ManagedParticipantInputResult = { ...pending, state: 'accepted', nativeTurnId, reason: null }
-        managed.inputs.set(input.deliveryId, { text: input.text, ...(input.inputKind ? { inputKind: input.inputKind } : {}), result: accepted })
+        managed.inputs.set(input.deliveryId, { ...original, result: accepted })
         return accepted
       } catch (error) {
-        // Pinned turn/steer returns -32600 for NotSubmitted, including turn
-        // mismatch and non-steerable compaction. Other errors can follow effect.
-        const rejected = error instanceof ReasoningPolicyNotSubmittedError ||
-          (method === 'turn/steer' && error instanceof JsonRpcResponseError && error.jsonRpcCode === -32600)
+        const rejected = managedInputNotSubmitted(error, method, managedContinuation !== undefined)
         const outcome: ManagedParticipantInputResult = {
           ...pending, state: rejected ? 'unavailable' : 'uncertain',
-          reason: error instanceof Error ? error.message : String(error),
+          ...(after && rejected ? { notSubmitted: true as const } : {}),
+          reason: after ? (rejected ? 'native continuation was not submitted' : 'native continuation acknowledgement is uncertain')
+            : error instanceof Error ? error.message : String(error),
         }
-        managed.inputs.set(input.deliveryId, { text: input.text, ...(input.inputKind ? { inputKind: input.inputKind } : {}), result: outcome })
+        managed.inputs.set(input.deliveryId, { ...original, result: outcome })
         return outcome
       }
     }
     return this.serializeManagedControl(managed, execute)
   }
 
-  async reconcileParticipantInput(threadId: string, deliveryId: string, cursor?: string | null, prepared?: ManagedParticipantPreparedInput): Promise<ManagedParticipantInputReconciliation> {
+  async reconcileParticipantInput(threadId: string, deliveryId: string, cursor?: string | null, prepared?: ManagedParticipantPreparedInput,
+    expectedInput?: ManagedParticipantInput): Promise<ManagedParticipantInputReconciliation> {
     requireNonEmpty(deliveryId, 'deliveryId')
     const managed = this.managedParticipant(threadId)
     const retained = managed.inputs.get(deliveryId)
-    if (!prepared && retained?.preparationNotSubmitted) return { result: retained.result, nextCursor: null }
+    if (expectedInput) {
+      requireNonEmpty(expectedInput.text, 'expected input text')
+      if (prepared || expectedInput.inputKind || expectedInput.deliveryId !== deliveryId ||
+          (retained?.text != null && expectedInput.text !== retained.text)) {
+        throw new Error('managed input reconciliation differs from its original request')
+      }
+    }
+    if (!prepared && (retained?.preparationNotSubmitted || retained?.result.notSubmitted)) return { result: retained.result, nextCursor: null }
     if (prepared) {
       requireNonEmpty(prepared.text, 'prepared text')
       if (prepared.inputKind !== undefined && prepared.inputKind !== 'runtime_policy') throw new Error('unknown prepared input kind')
@@ -6328,26 +6594,53 @@ export class CodexAppServerBoundary
           reason: error instanceof Error ? error.message : String(error) }, nextCursor: cursor ?? null } }
       })
     }
-    if (retained?.inputKind === 'runtime_policy') throw new Error('runtime policy reconciliation requires its original canonical locator')
-    const page = await this.listManagedParticipantItems(threadId, { cursor, sortDirection: 'asc' })
+    return this.serializeManagedControl(managed, async () => {
+      const current = managed.inputs.get(deliveryId)
+      if (current?.inputKind === 'runtime_policy') throw new Error('runtime policy reconciliation requires its original canonical locator')
+      if (current?.result.notSubmitted || current?.preparationNotSubmitted) return { result: current.result, nextCursor: null }
+      if (expectedInput && current?.text != null && current.text !== expectedInput.text) throw new Error('managed delivery ID changed its text')
+      return this.reconcileOrdinaryInput(managed, deliveryId, cursor, expectedInput)
+    })
+  }
+
+  private async reconcileOrdinaryInput(managed: ManagedParticipantRecord, deliveryId: string, cursor?: string | null,
+    expectedInput?: ManagedParticipantInput): Promise<ManagedParticipantInputReconciliation> {
+    const retained = managed.inputs.get(deliveryId)
+    const text = retained?.text ?? expectedInput?.text ?? null
+    // A previous ID-only lookup does not establish the content of a new
+    // exact-text claim. Keep its identities for comparison across pages.
+    const verify = !retained || (expectedInput && retained.text === null)
+    let result = verify ? {
+      state: 'uncertain' as const, deliveryId, nativeTurnId: retained?.result.nativeTurnId ?? null,
+      nativeInputId: retained?.result.nativeInputId ?? null,
+      reason: 'delivery is not established by this history page',
+    } : retained.result
+    if (verify) managed.inputs.set(deliveryId, { ...retained, text, result })
+    // Recovery of a recent continuation usually needs only the newest page.
+    // Preserve the established cursor direction for the general history reader.
+    const page = await this.listManagedParticipantItems(managed.identity.threadId, { cursor, sortDirection: expectedInput ? 'desc' : 'asc' })
     // Native 0.153.4 ThreadItem::UserMessage exposes clientId independently of id.
     const matches = page.data.filter(({ item }) => item.type === 'userMessage' && item.clientId === deliveryId)
     if (matches.length > 1) throw new Error('more than one native user message has the same managed delivery identity')
-    let result = retained?.result ?? {
-      state: 'uncertain' as const, deliveryId, nativeTurnId: null, nativeInputId: null,
-      reason: 'delivery is not established by this history page',
-    }
     if (matches[0]) {
       const { turnId, item } = matches[0]
       const content = Array.isArray(item.content) ? item.content as { type?: string; text?: string }[] : []
-      if (retained?.text != null && (content.length !== 1 || content[0]?.type !== 'text' || content[0]?.text !== retained.text)) {
+      if (text !== null && (content.length !== 1 || content[0]?.type !== 'text' || content[0]?.text !== text)) {
         throw new Error('native managed delivery content differs from its exact request')
+      }
+      if (!turnId || turnId === retained?.afterTurnId || (result.nativeTurnId && result.nativeTurnId !== turnId) ||
+          (result.nativeInputId && result.nativeInputId !== item.id) ||
+          (expectedInput && (typeof item.id !== 'string' || !item.id))) {
+        throw new Error('native managed delivery has conflicting input or turn identity')
       }
       result = { state: 'accepted', deliveryId, nativeTurnId: turnId,
         nativeInputId: typeof item.id === 'string' ? item.id : null, reason: null }
-      managed.inputs.set(deliveryId, { text: retained?.text ?? null, result })
+      if (managed.continuation && retained?.afterTurnId !== undefined &&
+          (managed.lastStartedTurnId === undefined || managed.lastStartedTurnId === retained.afterTurnId)) {
+        managed.lastStartedTurnId = turnId
+      }
+      managed.inputs.set(deliveryId, { ...retained, text, result })
     }
-    if (!managed.inputs.has(deliveryId)) managed.inputs.set(deliveryId, { text: null, result })
     return { result, nextCursor: page.nextCursor }
   }
 
@@ -6846,13 +7139,12 @@ export class CodexAppServerBoundary
         }
         // Native resume restores Goal scheduling. Hold the exact persisted Goal
         // before loading its context so the Host callback always precedes cognition.
-        const before = extractThreadResult(await this.request('thread/goal/get', { threadId }, signal, 'managed resume preflight'))
-        const previous = before.goal == null ? null : coerceThreadGoal(before.goal)
-        if (previous && (managed.mode !== 'goal' || previous.threadId !== threadId || previous.objective !== request.objective)) {
+        const previous = managedGoalFromReply(await this.request('thread/goal/get', { threadId }, signal, 'managed resume preflight'))
+        if (!matchesManagedGoal(previous, threadId, request.objective, managed.mode, managed.continuation)) {
           throw new Error('managed resume preflight found a different Goal')
         }
         if (activate && previous?.status === 'complete') throw new Error('completed managed Goal needs a new execution, not implicit reactivation')
-        if (previous && ['active', 'blocked'].includes(previous.status)) {
+        if (managed.mode === 'goal' && previous && ['active', 'blocked'].includes(previous.status)) {
           const held = coerceThreadGoal(extractThreadResult(await this.request('thread/goal/set', { threadId, status: 'paused' })).goal)
           if (held.threadId !== threadId || held.objective !== request.objective || held.status !== 'paused') throw new Error('managed resume could not hold exact Goal scheduling')
         }
@@ -6947,14 +7239,10 @@ export class CodexAppServerBoundary
       'thread/goal/get',
       { threadId },
     )
-    const rawGoal = extractThreadResult(goalResponse).goal
-    const goal = rawGoal == null ? null : coerceThreadGoal(rawGoal)
-    if (managed?.mode === 'turn' ? goal !== null : (managed && goal === null ? false : (
-      !goal ||
-      goal.threadId !== threadId ||
-      goal.objective !== request.objective ||
-      !(managed && !activate ? ['usageLimited', 'paused', 'complete'] : ['usageLimited', 'paused']).includes(goal.status)
-    ))) {
+    const goal = managedGoalFromReply(goalResponse)
+    if (!matchesManagedGoal(goal, threadId, request.objective, managed?.mode ?? 'goal', managed?.continuation)
+        || (!managed && goal === null)
+        || (goal && !(managed && !activate ? ['usageLimited', 'paused', 'complete'] : ['usageLimited', 'paused']).includes(goal.status))) {
       throw new Error('thread/resume did not recover the exact suspended Goal')
     }
     if (signal?.aborted && (activate || !managed)) {
@@ -6994,7 +7282,9 @@ export class CodexAppServerBoundary
         throwIfCancelled(signal, 'managed recovery binding')
         return { threadId }
       }
-      await this.injectInitialGoalContext(threadId, request.initialContextText, signal)
+      // A continuing root already has its original opening, including after
+      // conversion. Only newly attributed Host input may extend that history.
+      if (!managed?.continuation) await this.injectInitialGoalContext(threadId, request.initialContextText, signal)
       // Resuming a bounded turn restores custody, not another copy of its initial
       // assignment. The Host reconciles its actual last turn and, when warranted,
       // submits a separately identified continuation through presentParticipantInput.
@@ -7575,7 +7865,7 @@ export class CodexAppServerBoundary
         return runtime!.goal
       })
       const reason: GoalEpochSuspensionReason =
-        goal?.status === 'usageLimited' ? 'usage_limited' : requestedReason
+        !runtime!.managed?.continuation && goal?.status === 'usageLimited' ? 'usage_limited' : requestedReason
       const targetStatus: ThreadGoalStatus =
         reason === 'usage_limited' ? 'usageLimited' : 'paused'
       let callbackError: unknown = null
@@ -7586,7 +7876,9 @@ export class CodexAppServerBoundary
       } catch (error) {
         callbackError = error
       }
-      if (goal && goal.objective !== runtime!.expectedObjective) {
+      if (runtime!.managed?.continuation && !matchesManagedGoal(goal, threadId, runtime!.expectedObjective, 'turn', runtime!.managed.continuation)) {
+        goalError = new Error('managed suspension found a different native Goal')
+      } else if (goal && goal.objective !== runtime!.expectedObjective) {
         goalError = new Error('suspended Goal differs from its bounded objective')
       } else if (runtime!.managed?.identity.mode !== 'turn' && goal?.status !== targetStatus) {
         try {
@@ -7613,9 +7905,7 @@ export class CodexAppServerBoundary
           goalError = error
         }
       }
-      if (goal) {
-        runtime!.goal = { ...goal, status: targetStatus }
-      }
+      if (goal) runtime!.goal = runtime!.managed?.continuation ? goal : { ...goal, status: targetStatus }
       const containment = await this.containThreads(runtime!)
       await this.drainRuntimeMessagesAndMaterials(runtime!)
       if (goalError) {
@@ -7676,7 +7966,18 @@ export class CodexAppServerBoundary
   ): Promise<GoalEpochStopResult> {
     const suspended = this.suspendedStates.get(threadId)
     if (suspended) {
-      if (reason === 'usage_limited' || reason === 'boundary_shutdown') {
+      if (reason === 'usage_limited' || reason === 'boundary_shutdown' ||
+          (this.managedParticipants.get(threadId)?.continuation && reason !== 'explicit_force_stop')) {
+        // The original turn has already been contained. Never reload an
+        // Apeiros thread through Goal-epoch reconstruction on terminal cleanup.
+        if (reason !== 'usage_limited' && reason !== 'boundary_shutdown') {
+          const error = this.suspensionErrors.get(threadId)
+          if (error) throw error
+          await this.invokeScopedStopCallback(this.stopContext(threadId, null, reason))
+          this.terminalStates.set(threadId, structuredClone(suspended))
+          this.suspendedStates.delete(threadId)
+          this.suspendedObjectives.delete(threadId)
+        }
         return {
           threadId,
           goal: suspended.goal,
@@ -7735,7 +8036,7 @@ export class CodexAppServerBoundary
         threadId,
         goal: terminal.goal,
         interruptedTurnId: null,
-        goalCleared: terminal.goal === null,
+        goalCleared: !this.managedParticipants.get(threadId)?.continuation && terminal.goal === null,
         descendantsContained: terminal.descendants.length,
         appServerTerminated: false,
       }
@@ -7874,9 +8175,12 @@ export class CodexAppServerBoundary
       let goal = explicitForceStop
         ? runtime!.goal
         : await this.getThreadGoal(threadId).catch(() => runtime!.goal)
-      if (goal && ownerCheckpoint) {
+      // The retained Goal keeps its original state and accounting even on a
+      // terminal stop or consistency fence.
+      const continuing = runtime!.managed?.continuation
+      if (!continuing && goal && ownerCheckpoint) {
         goal = { ...goal, status: 'complete' }
-      } else if (!explicitForceStop && goal?.status === 'active') {
+      } else if (!continuing && !explicitForceStop && goal?.status === 'active') {
         const paused = await this.request('thread/goal/set', { threadId, status: 'paused' }).catch(
           () => null,
         )
@@ -7891,12 +8195,12 @@ export class CodexAppServerBoundary
           )
         }
       }
-      if (goal && reason === 'usage_limited') {
+      if (!continuing && goal && reason === 'usage_limited') {
         goal = { ...goal, status: 'usageLimited' }
       }
       runtime!.goal = goal
       let goalCleared = false
-      if (!explicitForceStop) {
+      if (!explicitForceStop && !continuing) {
         try {
           goalCleared = await this.clearThreadGoal(threadId)
         } catch {
@@ -7935,6 +8239,7 @@ export class CodexAppServerBoundary
   }
 
   async finalizeCompletedGoalEpoch(threadId: string): Promise<GoalEpochState> {
+    if (this.managedParticipants.get(threadId)?.continuation) throw new Error('Apeiros owns participant retirement')
     const terminal = this.terminalStates.get(threadId)
     if (terminal) {
       return structuredClone(terminal)
@@ -8051,6 +8356,7 @@ export class CodexAppServerBoundary
   }
 
   async clearThreadGoal(threadId: string): Promise<boolean> {
+    if (this.managedParticipants.get(threadId)?.continuation) throw new Error('Apeiros continuation cannot clear native Goals')
     await this.ensureReady()
     const response = await this.request('thread/goal/clear', { threadId })
     const cleared = extractThreadResult(response).cleared

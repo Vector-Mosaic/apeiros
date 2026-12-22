@@ -207,6 +207,28 @@ def _orientation_with_source_qualification(
 
 
 class MissionOperationContractTests(unittest.TestCase):
+    def test_branch_judgments_require_ground_but_open_inquiry_does_not(self):
+        inquiry = {
+            "branch_id": "branch:residue-structure",
+            "question": "Could a new representation expose an invariant?",
+            "leverage_fingerprint": "The representation is still exploratory.",
+            "target_hook": "Look for a common obstruction.",
+            "revival_conditions": [{"condition": "A more useful notion of distance emerges."}],
+            "composition_interfaces": [{"interface": "Try composing the new transformations."}],
+        }
+        validate_semantic_request(_request(RECORD_BRANCH, inquiry))
+        for field, row in (
+            ("scoped_failures", {"scope": "Finite case", "finding": "The estimate fails."}),
+            ("non_exclusions", {"scope": "General case", "statement": "Still possible."}),
+            ("retained_residue", {"residue": "An identity survives."}),
+        ):
+            with self.subTest(field=field):
+                for unsupported in (row, {**row, "owner_refs": []}):
+                    with self.assertRaises(MissionOperationContractError):
+                        validate_semantic_request(_request(RECORD_BRANCH, {**inquiry, field: [unsupported]}))
+                supported = {**row, "owner_refs": [{"id": "candidate:reduction", "revision": 1}]}
+                validate_semantic_request(_request(RECORD_BRANCH, {**inquiry, field: [supported]}))
+
     def test_scientific_context_create_and_patch_preserve_exact_source_selectors(self) -> None:
         create = _request(RECORD_CONTEXT, _scientific_context_input())
         self.assertEqual(deep_thaw(validate_semantic_request(create)), create)
@@ -1229,6 +1251,8 @@ class MissionOperationContractTests(unittest.TestCase):
                 "history_read",
                 "history_traverse",
                 "selected_context",
+                "compare",
+                "contributions",
             },
         )
         root_search = _request(
@@ -1966,6 +1990,17 @@ class MissionOperationContractTests(unittest.TestCase):
         del missing_fact["result"]["open_candidate_a1"]
         with self.assertRaises(MissionOperationContractError):
             validate_semantic_result(RECORD_CANDIDATE, missing_fact)
+
+    def test_synthesis_guide_shows_how_to_preserve_an_incompatibility(self) -> None:
+        guide = deep_thaw(project_model_usage(for_operation=SYNTHESIZE))
+        self.assertIn("Without consequences", guide["purpose"])
+        example = guide["examples"][0]["call"]["input"]
+        request = _request(SYNTHESIZE, example)
+        self.assertEqual(deep_thaw(validate_semantic_request(request)), request)
+        comparison, = example["consequences"]
+        self.assertEqual(deep_thaw(validate_evidence_consequence_input(comparison)), comparison)
+        self.assertTrue(example["limitations"])
+        self.assertTrue(comparison["non_inferences"])
 
     def test_synthesis_can_record_zero_or_partially_accepted_consequences(self) -> None:
         semantic_input = {

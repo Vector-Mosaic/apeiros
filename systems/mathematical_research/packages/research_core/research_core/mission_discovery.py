@@ -11,7 +11,7 @@ import json
 import os
 import re
 import socket
-from collections.abc import Mapping
+from collections.abc import Generator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +20,13 @@ from .research_model import deep_thaw
 from .workspace_store import RawCaptureArtifactUnavailableError, StaleCommandError, WorkspaceIntegrityError
 
 MODES = frozenset({"discover", "discover_batch", "source_read", "discovery_status"})
+_EXTERNAL_COLLECTIONS = {
+    "shared-library": "RESEARCH_SHARED_LIBRARY_SOCKET",
+    "mission-archive": "RESEARCH_ARCHIVE_SOCKET",
+}
 LEGACY_RANKING_PROFILE = "legacy_cosine_v1"
+MAX_RESPONSE_BYTES = 64 * 1024 * 1024
+READ_TIMEOUT = 600
 
 
 def _error(code: str, message: str) -> None:
@@ -29,12 +35,16 @@ def _error(code: str, message: str) -> None:
 
 
 def normalize(selection: Mapping[str, Any]) -> dict[str, Any]:
-    result = {k: deep_thaw(v) for k, v in selection.items() if k != "cursor"}
+    # Only a single reader can be signed. Delivery timing changes neither
+    # the selected sources nor the identity of an older project cursor.
+    if "collections" in selection:
+        _error("research_discovery_request_invalid", "Use each group's single collection selection for continuation.")
+    result = {k: deep_thaw(v) for k, v in selection.items() if k not in ("cursor", "delivery")}
     collection = result.get("collection", "project")
     if collection == "project":
         # Explicit default and older selections have the same signed cursor scope.
         result.pop("collection", None)
-    elif collection != "shared-library":
+    elif collection not in _EXTERNAL_COLLECTIONS:
         _error("research_discovery_request_invalid", "Unknown mathematical Discovery collection.")
     if result["mode"] == "discover":
         result.setdefault("matching", "text")
@@ -45,39 +55,48 @@ def normalize(selection: Mapping[str, Any]) -> dict[str, Any]:
         elif any(key in result for key in ("text_mode", "exclude", "bibliography")):
             _error("research_discovery_request_invalid", "text_mode, exclude and bibliography require matching=text.")
         result.setdefault("revision_scope", "retained")
-        default_corpora = ["external"] if collection == "shared-library" else ["internal", "external"]
+        default_corpora = ["external"] if collection in _EXTERNAL_COLLECTIONS else ["internal", "external"]
         result["corpora"] = sorted(set(result.get("corpora", default_corpora)))
-        if collection == "shared-library" and result["corpora"] != ["external"]:
-            _error("research_discovery_request_invalid", "The shared literature library accepts only external sources.")
+        if collection in _EXTERNAL_COLLECTIONS and result["corpora"] != ["external"]:
+            _error("research_discovery_request_invalid", "A separately enrolled collection accepts only external sources.")
         result.setdefault("page_size", 25)
         if "source_ids" in result:
             result["source_ids"] = sorted(set(result["source_ids"]))
     return result
 
 
-def _request(payload: Mapping[str, Any], *, source_read: bool = False,
-             shared_library: bool = False) -> dict[str, Any]:
-    binding = "RESEARCH_SHARED_LIBRARY_SOCKET" if shared_library else "RH_RESEARCH_DISCOVERY_SOCKET"
+def reader_path(external_collection: str | None) -> str:
+    binding = _EXTERNAL_COLLECTIONS[external_collection] if external_collection else "RH_RESEARCH_DISCOVERY_SOCKET"
     value = os.environ.get(binding)
     if not value or not Path(value).is_absolute():
         _error("research_discovery_unavailable", "The local mathematical discovery reader is not configured.")
+    return value
+
+
+def _request(payload: Mapping[str, Any], *, source_read: bool = False,
+             external_collection: str | None = None) -> dict[str, Any]:
+    value = reader_path(external_collection)
     # The transport bounds malformed responses, not indexing work or useful CPU.
     # A page contains at most one rendered image. Large originals remain sources,
     # not an accidental all-library transfer in a model tool result.
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-            connection.settimeout(600)
+            connection.settimeout(READ_TIMEOUT)
             connection.connect(value)
             connection.sendall(json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8") + b"\n")
             with connection.makefile("rb") as stream:
-                raw = stream.readline(64 * 1024 * 1024 + 1)
-        if len(raw) > 64 * 1024 * 1024 or not raw.endswith(b"\n"):
+                raw = stream.readline(MAX_RESPONSE_BYTES + 1)
+        if len(raw) > MAX_RESPONSE_BYTES or not raw.endswith(b"\n"):
             raise ValueError("invalid response extent")
         result = json.loads(raw)
         if not isinstance(result, dict):
             raise ValueError("invalid response object")
     except (OSError, ValueError, UnicodeError) as exc:
         _error("research_discovery_unavailable", "The configured local discovery reader did not return a complete valid response.")
+    return checked_reply(result, source_read=source_read)
+
+
+def checked_reply(result: dict[str, Any], *, source_read: bool = False) -> dict[str, Any]:
     if result.get("status") != "ok":
         error = result.get("error", {})
         code = error.get("code", "reader_unavailable") if isinstance(error, dict) else "reader_unavailable"
@@ -95,14 +114,59 @@ def _request(payload: Mapping[str, Any], *, source_read: bool = False,
     return result
 
 
-def _external_library_request(payload: Mapping[str, Any], *, source_read: bool = False) -> dict[str, Any]:
-    """Use the separately enrolled library. Its database may also serve other Missions."""
+def _completed_editions(declarations: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """A publication is a reader boundary, never a grant on its originating Store."""
+    editions = {}
+    for entry in declarations:
+        name = entry.get("edition")
+        count = entry.get("total_sources")
+        if (entry.get("corpus") != "external" or entry.get("archive_schema") != "apeiros.scientific_edition.v1"
+            or not isinstance(name, str) or not name or ":" in name or name in editions
+            or entry.get("scope") != "mission-archive:" + name
+            or not all(isinstance(entry.get(k), str) and entry[k] for k in
+                       ("project", "mission", "citation", "projection", "root"))
+            or not re.fullmatch("[0-9a-f]{64}", entry["root"])
+            or type(entry.get("cut")) is not int or entry["cut"] < 0
+            or entry.get("scientific_authority") is not False
+            or entry.get("status") != "complete" or type(count) is not int or count < 1
+            or entry.get("completed_sources") != count or not isinstance(entry.get("input_sha256"), dict)):
+            raise WorkspaceIntegrityError("Discovery archive coverage is incomplete or identifies a different collection")
+        editions[name] = entry
+    if not editions:
+        _error("research_discovery_unavailable", "The archive reader has no completed scientific edition.")
+    return editions
+
+
+def _validate_edition_source(source: Mapping[str, Any], editions: Mapping[str, Any]) -> None:
+    metadata = source.get("metadata", {})
+    original = source.get("original", {})
+    name = metadata.get("edition")
+    declaration = editions.get(name) if isinstance(name, str) else None
+    if (not declaration or not source.get("source_id", "").startswith("archive:" + name + ":")
+        or metadata.get("untrusted") is not True or metadata.get("scientific_authority") is not False
+        or any(metadata.get(k) != declaration[k] for k in
+               ("archive_schema", "project", "mission", "cut", "root", "citation", "projection"))
+        or type(metadata.get("passage_count")) is not int or metadata["passage_count"] < 1
+        or original.get("kind") != "dataset" or not isinstance(original.get("dataset_revision"), str)
+        or not re.fullmatch("[0-9a-f]{64}", original["dataset_revision"])
+        or declaration["input_sha256"].get(original.get("archive")) != original["dataset_revision"]):
+        raise WorkspaceIntegrityError("Discovery archive source differs from its published edition")
+
+
+def _external_library_request(payload: Mapping[str, Any], *, external_collection: str,
+                              source_read: bool = False, cache: dict | None = None) -> dict[str, Any]:
+    """Use only the selected external collection, with no fallback to another reader."""
     operation = payload["operation"]
     if operation not in {"status", "search", "read", "render_page"}:
         raise ValueError("unsupported external library read")
     if operation in {"search", "status"}:
         payload = {**payload, "corpora": ["external"]}
-    result = _request(payload, source_read=source_read, shared_library=True)
+    result = _request(payload, source_read=source_read, external_collection=external_collection)
+    return _external_reply(result, operation, external_collection, cache)
+
+
+def _external_reply(result: dict[str, Any], operation: str, external_collection: str,
+                    cache: dict | None) -> dict[str, Any]:
     denied = {"status": "unavailable", "reason": "source_not_available_to_this_reader"}
     if result.get("status") == "unavailable":
         # A supplied handle must not distinguish an absent item from a private one.
@@ -114,6 +178,24 @@ def _external_library_request(payload: Mapping[str, Any], *, source_read: bool =
     declarations = coverage.get("declared_inputs", []) if isinstance(coverage, dict) else coverage
     if any(entry.get("corpus") != "external" for entry in declarations):
         raise WorkspaceIntegrityError("shared library returned coverage outside its external selection")
+    editions = None
+    if external_collection == "mission-archive":
+        index, snapshot = result["index_id"], result["snapshot"]
+        key = ("published_editions", index, snapshot)
+        if operation == "read":
+            # Exact passage responses lack coverage. Fetch it for this same snapshot
+            # once, including when a directly supplied handle bypasses search.
+            editions = cache.get(key) if cache is not None else None
+            if editions is None:
+                status = _request({"operation": "status", "index_id": index, "snapshot": snapshot,
+                                   "corpora": ["external"]}, external_collection=external_collection)
+                if (status.get("index_id"), status.get("snapshot")) != (index, snapshot):
+                    raise WorkspaceIntegrityError("Discovery archive changed during exact read")
+                declarations = status.get("coverage", [])
+        if editions is None:
+            editions = _completed_editions(declarations)
+            if cache is not None:
+                cache[key] = editions
     if operation == "status":
         return result
     records = result["items"] if operation == "search" else [result]
@@ -121,6 +203,8 @@ def _external_library_request(payload: Mapping[str, Any], *, source_read: bool =
         for entry in (lead, *lead.get("work_matches", [])):
             if entry.get("source", {}).get("corpus") != "external" or "occurrences" in entry:
                 raise WorkspaceIntegrityError("shared library returned a hit outside its external selection")
+            if editions is not None:
+                _validate_edition_source(entry["source"], editions)
     return result
 
 
@@ -160,6 +244,61 @@ def _strategy_before_metrics(service: Any, source: Mapping[str, Any], item: Mapp
         return False
     del document["portfolio_metrics"]
     return hashlib.sha256(canonical_json_bytes(document)).hexdigest() == digest
+
+
+def _transport_authorized(service: Any, source: Mapping[str, Any], cut: int) -> bool:
+    """The first artifact anchors the view. It cannot authorize the other inputs."""
+    from .discovery_feed import source_identity
+    from .json_support import canonical_json_bytes
+
+    metadata = source["metadata"]
+    transport = metadata.get("capture_transport")
+    if (not isinstance(transport, Mapping) or transport.get("recipe") != "capture-transport-structure-v1"
+            or transport.get("profile") not in ("manifest_only", "structured_json")
+            or metadata.get("source_family") != "capture_transport" or metadata.get("canonical_record") is not None):
+        raise WorkspaceIntegrityError("unrecognized derived capture representation")
+    members = transport.get("members")
+    manifest = transport["profile"] == "manifest_only"
+    if not isinstance(members, (list, tuple)) or not 1 <= len(members) - int(manifest) <= 128:
+        raise WorkspaceIntegrityError("derived capture member extent is invalid")
+    digest = hashlib.sha256(canonical_json_bytes([transport["recipe"], members])).hexdigest()
+    if source.get("source_id") != "internal-capture-transport-" + digest:
+        raise WorkspaceIntegrityError("derived capture membership differs from its identity")
+    binding = {"project_id": service.project_id, "mission_id": service._mission_id,
+               "root_identity": metadata["root_identity"]}
+    capture = None
+    seen = set()
+    for index, member in enumerate(members):
+        role = "manifest" if manifest and index == len(members) - 1 else "encoded_part"
+        if (not isinstance(member, Mapping) or member.get("role") != role
+                or not isinstance(member.get("handle"), str)
+                or not member["handle"].startswith("capture-artifact:")):
+            raise WorkspaceIntegrityError("invalid derived capture contributor")
+        handle = member["handle"]
+        identity = handle.removeprefix("capture-artifact:")
+        capture_id, _, ordinal = identity.rpartition("#")
+        if (not capture_id or not re.fullmatch(r"0|[1-9][0-9]{0,18}", ordinal)
+                or handle in seen or member.get("source_id") != source_identity(binding, handle)):
+            raise WorkspaceIntegrityError("invalid or repeated derived capture identity")
+        seen.add(handle)
+        if index == 0:
+            capture = capture_id
+            if (handle != metadata["source_handle"] or handle != metadata.get("capture_handle")
+                    or handle != source["original"].get("locator")
+                    or member.get("sha256") != source["original"]["sha256"]):
+                raise WorkspaceIntegrityError("derived capture anchor changed")
+        elif capture_id != capture:
+            raise WorkspaceIntegrityError("derived capture crosses a capture boundary")
+        retained = service._store.read_retained_history_record(
+            source_family="capture_artifacts", identity=identity, revision=None, cut_project_commit=cut)
+        if retained is None:
+            return False
+        bound = service._store.read_raw_capture_artifact_binding(
+            cas=service._cas, mission_id=service._mission_id, capture_id=capture_id, artifact_ordinal=int(ordinal))
+        if (retained["project_commit"] != source["source_commit"]
+                or bound["blob_sha256"] != member.get("sha256")):
+            raise WorkspaceIntegrityError("derived capture differs from its committed inputs")
+    return True
 
 
 def _source_authorized(service: Any, source: Mapping[str, Any], cut: int, *, current: bool = False,
@@ -204,6 +343,9 @@ def _source_authorized(service: Any, source: Mapping[str, Any], cut: int, *, cur
         raise WorkspaceIntegrityError("internal discovery source lacks its original digest")
     from .mission_retrieval import _exact_read, _owner
     try:
+        if ("capture_transport" in metadata or metadata.get("source_family") == "capture_transport"
+                or str(source.get("source_id", "")).startswith("internal-capture-transport-")):
+            return _transport_authorized(service, source, cut)
         if handle.startswith("canonical:") or metadata.get("canonical_record") is not None:
             from .discovery_semantic import canonical_source_document, published_item
             if canonical_source_document(service, source, cut=cut, cache=canonical_cache) is None:
@@ -259,15 +401,29 @@ def _source_authorized(service: Any, source: Mapping[str, Any], cut: int, *, cur
         return False
 
 
-def _reader_links(item: dict[str, Any], purpose: str, *, shared_library: bool = False) -> None:
+def _reader_links(item: dict[str, Any], purpose: str, *, external_collection: str | None = None) -> None:
     """Expose callable Core selections, not the private engine's wire commands."""
     def selection(handle: str) -> dict[str, str]:
         return {"mode": "source_read", "purpose": purpose, "handle": handle,
-                **({"collection": "shared-library"} if shared_library else {})}
+                **({"collection": external_collection} if external_collection else {})}
 
     if isinstance(item.get("handle"), str):
         item["read"] = selection(item["handle"])
         metadata = item.get("source", {}).get("metadata", {})
+        if external_collection == "mission-archive":
+            # A search can land in the middle of a long working document. Expose
+            # direct navigation around the whole delivered window, not just its hit.
+            prefix, _, suffix = item["handle"].rpartition(":")
+            count = metadata["passage_count"]
+            if not suffix.isdecimal() or int(suffix) >= count:
+                raise WorkspaceIntegrityError("Discovery archive passage is outside the selected document")
+            ordinal = int(suffix)
+            window = [ordinal, *(p["ordinal"] for p in item.get("passages", []))]
+            if not all(type(n) is int and 0 <= n < count for n in window):
+                raise WorkspaceIntegrityError("Discovery archive neighbors differ from the document extent")
+            item["passage_navigation"] = {key: selection(f"{prefix}:{n}") for key, n in (
+                ("first", 0), ("previous", min(window) - 1), ("next", max(window) + 1), ("last", count - 1)
+            ) if 0 <= n < count and n not in window}
         if item.get("source", {}).get("corpus") == "internal" and metadata.get("canonical_record"):
             item["complete_record_read"] = {**selection(item["handle"]), "representation": "original_info"}
         elif item.get("source", {}).get("corpus") == "internal" and metadata.get("owner_handle"):
@@ -302,13 +458,45 @@ def _trust_class(source: Mapping[str, Any]) -> str:
     return "semantic_owner_projection" if metadata.get("owner_handle") else "untrusted_source_material"
 
 
+def _archive_link_headers(cache: dict, pending: dict[tuple[str, int], dict[str, None]]) -> None:
+    """Check the selected passage and edition of each destination without opening its own link graph."""
+    for (index_id, snapshot), unique in pending.items():
+        handles = list(unique)
+        binding = {"index_id": index_id, "snapshot": snapshot}
+        editions_key = ("published_editions", index_id, snapshot)
+        if editions_key not in cache:
+            # A notice may have been observed later than the retrieved revision.
+            status = _external_library_request({"operation": "status", **binding},
+                                               external_collection="mission-archive", cache=cache)
+            if any(status.get(k) != v for k, v in binding.items()):
+                raise WorkspaceIntegrityError("Discovery archive changed during link validation")
+        response = _request({"operation": "external_source_headers", **binding, "handles": handles},
+                            external_collection="mission-archive")
+        items = response.get("items")
+        if (any(response.get(k) != v for k, v in binding.items())
+            or not isinstance(items, list) or len(items) != len(handles)):
+            raise WorkspaceIntegrityError("Discovery archive link coverage differs from the requested records")
+        for handle, header in zip(handles, items, strict=True):
+            if not isinstance(header, dict) or header.get("handle") != handle or "source" not in header:
+                raise WorkspaceIntegrityError("Discovery archive returned a different link destination")
+            source = header["source"]
+            if source is not None:
+                if not isinstance(source, dict) or source.get("corpus") != "external":
+                    raise WorkspaceIntegrityError("Discovery archive link exceeds its external selection")
+                _validate_edition_source(source, cache[editions_key])
+            cache[("notice_target", "mission-archive", index_id, snapshot, handle)] = (
+                None if source is None else source["source_id"])
+
+
 def _authorize_notice_targets(service: Any, item: dict[str, Any], *, cut: int, cache: dict,
-                              shared_library: bool) -> None:
+                              external_collection: str | None) -> None:
     """A relation on a visible source does not itself authorize the linked source."""
+    pending: dict[tuple[str, int], dict[str, None]] = {}
+    checked = []
     for notice in item.get("known_notices", []):
         resolution = notice.get("target_resolution")
         if not isinstance(resolution, dict) or resolution.get("state") != "indexed":
-            if shared_library:
+            if external_collection:
                 notice.pop("target_resolution", None)
             continue
         handle = resolution.get("read", {}).get("handle")
@@ -317,25 +505,33 @@ def _authorize_notice_targets(service: Any, item: dict[str, Any], *, cut: int, c
         if not isinstance(handle, str) or not isinstance(index_id, str) or type(snapshot) is not int:
             notice.pop("target_resolution")
             continue
-        key = ("notice_target", shared_library, index_id, snapshot, handle)
-        if key not in cache:
-            target = _request({"operation": "read", "handle": handle, "index_id": index_id,
-                               "snapshot": snapshot}, source_read=True, shared_library=shared_library)
+        key = ("notice_target", external_collection, index_id, snapshot, handle)
+        checked.append((notice, key))
+        if key in cache:
+            continue
+        if external_collection == "mission-archive":
+            pending.setdefault((index_id, snapshot), {})[handle] = None
+        else:
+            request = {"operation": "read", "handle": handle, "index_id": index_id, "snapshot": snapshot}
+            target = (_external_library_request(request, source_read=True, external_collection=external_collection, cache=cache)
+                      if external_collection else _request(request, source_read=True, external_collection=None))
             source = target.get("source", {})
-            visible = (target.get("status") == "ok" and (not shared_library or source.get("corpus") == "external")
+            visible = (target.get("status") == "ok" and (not external_collection or source.get("corpus") == "external")
                        and _source_authorized(service, source, cut, canonical_cache=cache))
             cache[key] = source.get("source_id") if visible else None
+    _archive_link_headers(cache, pending)
+    for notice, key in checked:
         if not cache[key] or cache[key] != notice.get("target_source_id"):
             notice.pop("target_resolution")
 
 
 def _qualify_source(service: Any, item: dict[str, Any], *, cut: int, purpose: str, cache: dict,
-                    shared_library: bool = False, known_current: bool = False) -> None:
+                    external_collection: str | None = None, known_current: bool = False) -> None:
     """Keep exact scientific bytes distinct from the standing of that revision at the selected cut."""
     source = item["source"]
     item["trust_class"] = _trust_class(source)
-    _authorize_notice_targets(service, item, cut=cut, cache=cache, shared_library=shared_library)
-    _reader_links(item, purpose, shared_library=shared_library)
+    _authorize_notice_targets(service, item, cut=cut, cache=cache, external_collection=external_collection)
+    _reader_links(item, purpose, external_collection=external_collection)
     item.pop("canonical_standing", None)
     item.pop("qualified_item_read", None)
     item.pop("admission_qualifications", None)
@@ -412,7 +608,7 @@ def _qualify_source(service: Any, item: dict[str, Any], *, cut: int, purpose: st
 
 
 def _authorized_hit(service: Any, item: dict[str, Any], *, cut: int, current: bool,
-                    purpose: str, canonical_cache: dict[str, Any], shared_library: bool = False) -> dict[str, Any] | None:
+                    purpose: str, canonical_cache: dict[str, Any], external_collection: str | None = None) -> dict[str, Any] | None:
     """Authorize every exact occurrence before exposing a grouped lead.
 
     Children omit the shared text only when its verified digest agrees. A denied
@@ -421,13 +617,13 @@ def _authorized_hit(service: Any, item: dict[str, Any], *, cut: int, current: bo
     """
     if "work_matches" in item or "source_work_group" in item:
         return _authorized_work_hit(service, item, cut=cut, current=current,
-                                    purpose=purpose, canonical_cache=canonical_cache, shared_library=shared_library)
+                                    purpose=purpose, canonical_cache=canonical_cache, external_collection=external_collection)
     occurrences = item.get("occurrences")
     if occurrences is None:
         if not _source_authorized(service, item["source"], cut, current=current, canonical_cache=canonical_cache):
             return None
         _qualify_source(service, item, cut=cut, purpose=purpose, cache=canonical_cache,
-                        shared_library=shared_library, known_current=current)
+                        external_collection=external_collection, known_current=current)
         return item
     if not isinstance(occurrences, list) or not occurrences:
         raise WorkspaceIntegrityError("discovery occurrence group is empty or malformed")
@@ -476,7 +672,7 @@ def _authorized_hit(service: Any, item: dict[str, Any], *, cut: int, current: bo
 
 
 def _authorized_work_hit(service: Any, item: dict[str, Any], *, cut: int, current: bool,
-                         purpose: str, canonical_cache: dict[str, Any], shared_library: bool = False) -> dict[str, Any] | None:
+                         purpose: str, canonical_cache: dict[str, Any], external_collection: str | None = None) -> dict[str, Any] | None:
     """Keep distinct results of one recorded external work independently bound.
 
     These members do not share mathematical text. Never copy a denied leader's
@@ -504,7 +700,7 @@ def _authorized_work_hit(service: Any, item: dict[str, Any], *, cut: int, curren
             and passage.get("text_omitted") != "read_exact_passage")):
             raise WorkspaceIntegrityError("discovery recorded-work member lacks text or exact-read dependency")
         allowed = _authorized_hit(service, deep_thaw(candidate), cut=cut, current=current,
-                                  purpose=purpose, canonical_cache=canonical_cache, shared_library=shared_library)
+                                  purpose=purpose, canonical_cache=canonical_cache, external_collection=external_collection)
         if allowed is not None and allowed["handle"] not in seen:
             authorized.append(allowed)
             seen.add(allowed["handle"])
@@ -555,9 +751,28 @@ def _compact_source_context(item: dict[str, Any]) -> None:
 
 def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
              position: Mapping[str, Any] | None,
-             index_binding: Mapping[str, Any] | None = None,
-             shared_library: bool = False) -> tuple[dict[str, Any], dict[str, Any] | None]:
+             index_binding: Mapping[str, Any] | None = None) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Return a qualified page and a private position for Core's signed cursor."""
+    reader = reader_steps(service, selection, cut=cut, position=position, index_binding=index_binding)
+    external = selection.get("collection")
+    answer = None
+    while True:
+        try:
+            payload = reader.send(answer)
+        except StopIteration as done:
+            return done.value
+        answer = (_request(payload, external_collection=external, source_read=False) if external in _EXTERNAL_COLLECTIONS
+                  else _request(payload))
+
+
+def reader_steps(service: Any, selection: Mapping[str, Any], *, cut: int,
+                 position: Mapping[str, Any] | None, index_binding: Mapping[str, Any] | None = None
+                 ) -> Generator[dict[str, Any], dict[str, Any] | None, tuple[dict[str, Any], dict[str, Any] | None]]:
+    """Yield only the transport work. All authorization stays on the held Store thread.
+
+    The single reader and the concurrent collection reader resume these same
+    checks for every page, including a refill after a custody rejection.
+    """
     mode = selection["mode"]
     # This cache lives only within this authenticated held read operation. It
     # avoids reloading one canonical file for every occurrence, not custody checks.
@@ -567,30 +782,40 @@ def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
         "state": "none", "snapshot": None, "recipe_id": None,
         "coverage": {}, "candidate_scope": {}, "items": [], "next_cursor": None,
     }
-    if shared_library:
-        if selection.get("collection", "shared-library") != "shared-library":
-            _error("research_discovery_request_invalid", "Discovery collection differs from the selected reader.")
-        selection = {**selection, "collection": "shared-library"}
     selection = normalize(selection)
-    shared_library = selection.get("collection") == "shared-library"
-    request_reader = _external_library_request if shared_library else _request
+    external_collection = selection.get("collection")
     binding = {}
-    if not shared_library:
+    expected = None
+    if not external_collection:
         physical = service._store.read_observation_cut()
         binding = {"mission_id": service._mission_id, "project_id": service.project_id,
                    "root_identity": index_scope(service, physical)["root_identity"], "project_commit_cut": cut}
         lineage = enrolled_lineage(service, physical["root_identity"])
         if lineage is not None:
-            def request_reader(payload, *, source_read=False):
-                expected = lineage["index"]
-                if payload.get("index_id", expected) != expected:
-                    _error("research_read_cursor_invalid", "Discovery selection differs from the transferred index.")
-                answer = _request({**payload, "index_id": expected}, source_read=source_read)
-                if answer.get("status") == "ok" and answer.get("index_id") != expected:
-                    raise WorkspaceIntegrityError("discovery reader answered from a different transferred index")
-                return answer
+            expected = lineage["index"]
+
+    def request_reader(payload, *, source_read=False):
+        if expected is not None:
+            if payload.get("index_id", expected) != expected:
+                _error("research_read_cursor_invalid", "Discovery selection differs from the transferred index.")
+            payload = {**payload, "index_id": expected}
+        if source_read:
+            if external_collection:
+                return _external_library_request(payload, external_collection=external_collection,
+                                                 cache=canonical_cache, source_read=True)
+            answer = _request(payload, source_read=True)
+        else:
+            if external_collection:
+                payload = {**payload, "corpora": ["external"]}
+            answer = yield payload
+            if external_collection:
+                return _external_reply(answer, payload["operation"], external_collection, canonical_cache)
+        if expected is not None and answer.get("status") == "ok" and answer.get("index_id") != expected:
+            raise WorkspaceIntegrityError("discovery reader answered from a different transferred index")
+        return answer
+
     if mode == "discovery_status":
-        observed = request_reader({"operation": "status", **binding})
+        observed = yield from request_reader({"operation": "status", **binding})
         result.update(state="present", snapshot=observed.get("snapshot"), recipe_id=observed.get("recipe_id"),
                       coverage={"index_id": observed.get("index_id"), "configured": True,
                                 "declared_inputs": observed.get("coverage", []),
@@ -598,9 +823,11 @@ def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
                                 "meaning": "Derived reader availability does not certify complete indexing or mathematical coverage."})
         return result, None
     if mode == "source_read":
+        if external_collection == "mission-archive" and selection.get("representation") == "page_image":
+            _error("research_discovery_request_invalid", "Scientific editions contain text and file locators. Request text or original_info.")
         request = {"operation": "read", "handle": selection["handle"],
                    "before": selection.get("before", 0), "after": selection.get("after", 0)}
-        observed = request_reader(request, source_read=True)
+        observed = yield from request_reader(request, source_read=True)
         # Before Core has authorized a source, the result cannot disclose
         # whether that handle exists in another Mission or physical Store.
         if (observed.get("status") == "unavailable"
@@ -623,7 +850,7 @@ def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
         elif representation == "page_image":
             if type(selection.get("page_number")) is not int or selection["page_number"] < 1:
                 _error("research_discovery_request_invalid", "A page-image read requires an exact positive page number.")
-            image_result = request_reader({"operation": "render_page", "handle": selection["handle"],
+            image_result = yield from request_reader({"operation": "render_page", "handle": selection["handle"],
                                      "page_number": selection["page_number"],
                                      "index_id": observed["index_id"]}, source_read=True)
             if image_result.get("status") == "unavailable":
@@ -635,7 +862,7 @@ def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
             observed = {k: v for k, v in observed.items() if k not in {"passage", "passages"}}
             observed["page_number"] = selection["page_number"]
         _qualify_source(service, observed, cut=cut, purpose=selection["purpose"], cache=canonical_cache,
-                        shared_library=shared_library)
+                        external_collection=external_collection)
         _compact_source_context(observed)
         result["items"] = [observed]
         return result, None
@@ -652,6 +879,7 @@ def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
     recipe_id = None if position is None else position["recipe_id"]
     semantic = query["matching"] in {"description", "combined"}
     ranking_profile = None if position is None else position.get("ranking_profile")
+    pinned_method = position is not None
     if position is not None:
         if semantic and ranking_profile is None:
             # The old cursor predates selectable reranking. Continue its actual
@@ -685,7 +913,7 @@ def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
                 request[name] = value
         if semantic and ranking_profile is not None:
             request["ranking_profile"] = ranking_profile
-        observed = request_reader(request)
+        observed = yield from request_reader(request)
         observed_profile = observed.get("ranking_profile")
         if semantic and observed_profile is None:
             # Reader releases before the ranking extension implement only the
@@ -696,14 +924,19 @@ def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
             raise WorkspaceIntegrityError("discovery reader returned an invalid ranking profile")
         current_binding = (observed.get("index_id"), observed.get("snapshot"),
                            observed.get("recipe_id"), observed_profile)
-        if index_id is not None and current_binding != (index_id, snapshot, recipe_id, ranking_profile):
+        if ((index_id is not None and current_binding[:2] != (index_id, snapshot))
+            or (pinned_method and current_binding[2:] != (recipe_id, ranking_profile))):
             _error("research_read_cursor_invalid", "The discovery index, matching recipe or ranking profile changed during continuation.")
         index_id, snapshot, recipe_id, ranking_profile = current_binding
+        pinned_method = True
         if not isinstance(index_id, str) or type(snapshot) is not int:
             raise WorkspaceIntegrityError("discovery reader omitted its exact index snapshot")
         for item in observed["items"]:
+            if any(member.get("source", {}).get("corpus") not in query["corpora"]
+                   for member in (item, *item.get("work_matches", []), *item.get("occurrences", []))):
+                raise WorkspaceIntegrityError("discovery reader returned data outside the requested corpus")
             authorized = _authorized_hit(service, item, cut=cut, current=query["revision_scope"] == "current",
-                purpose=query["purpose"], canonical_cache=canonical_cache, shared_library=shared_library)
+                purpose=query["purpose"], canonical_cache=canonical_cache, external_collection=external_collection)
             if authorized is not None:
                 items.append(authorized)
         next_offset = observed.get("next_offset")
@@ -713,6 +946,10 @@ def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
             raise WorkspaceIntegrityError("discovery continuation did not advance")
         offset = next_offset
     candidate_scope = dict(observed.get("candidate_scope", {}))
+    if external_collection == "mission-archive":
+        candidate_scope["edition_scope"] = (
+            "Retained published revisions, including superseded and corrected work. "
+            "Current extraction does not mean current scientific standing. Check linked revisions and qualifications.")
     if semantic:
         if ("ranking_profile" in candidate_scope
             and candidate_scope["ranking_profile"] != ranking_profile):

@@ -257,9 +257,10 @@ capacity, including zero. Diversity is semantic, not cosmetic. Bets should
 differ in the assumption attacked, representation used, source leverage,
 construction mechanism, falsifier, composition route, or independence purpose.
 
-Role1 assesses opportunities and establishes independent researcher or
-investigation executive assignments for all individual proof attempts,
-calculations and research projects. Independent, worthwhile work can proceed
+Role1 may try a brief mathematical argument or calculation directly when it
+would inform a strategic choice. Preserve the reasoning and the remaining
+question when assigning sustained work to a researcher or investigation
+executive. Keep the overall agenda moving. Independent, worthwhile work can proceed
 concurrently as soon as its inputs permit. Investigation executives can work
 directly on their inquiries and establish continuing researcher assignments
 through the organization owner. For a serious branch,

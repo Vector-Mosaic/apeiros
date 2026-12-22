@@ -447,6 +447,8 @@ def run_case(binary, directory, case, expected_version):
             require(response.get("executionId") == participant["execution_id"] and
                     isinstance(response.get("custodyId"), str) and response["custodyId"],
                     "managed control omitted exact execution/custody identity")
+            require(response.get("managedContinuation") == "compare_and_start_v1",
+                    "native runtime cannot conditionally start an ordinary managed turn")
             if "custody_id" in participant:
                 require(response["custodyId"] == participant["custody_id"],
                         "original native custody identity changed")
@@ -483,6 +485,33 @@ def run_case(binary, directory, case, expected_version):
         def start_turn(actor, text):
             return rpc.request("turn/start", {"threadId": participants[actor]["thread_id"],
                 "input": [{"type": "text", "text": text, "text_elements": []}]})
+
+        def continuation(actor, predecessor, text):
+            participant = participants[actor]
+            return {"threadId": participant["thread_id"], "clientUserMessageId": case + ":" + text,
+                    "input": [{"type": "text", "text": text, "text_elements": []}],
+                    "managedContinuation": {"executionId": participant["execution_id"],
+                                            "custodyId": participant["custody_id"],
+                                            "afterTurnId": predecessor}}
+
+        def refused_continuation(params, message="managed continuation was not submitted"):
+            error = rpc.rejected("turn/start", params)
+            require(error.get("code") == -32600 and error.get("message") == message,
+                    "conditional turn lacked an exact pre-submission refusal: " + str(error))
+
+        def start_continuation(params):
+            turn = rpc.request("turn/start", params)["turn"]
+            require(turn["id"] and turn["id"] != params["managedContinuation"]["afterTurnId"],
+                    "managed continuation did not start a new turn")
+            event = rpc.receive(lambda item: item.get("method") == "item/started" and
+                                item.get("params", {}).get("threadId") == params["threadId"] and
+                                item["params"].get("turnId") == turn["id"] and
+                                item["params"].get("item", {}).get("type") == "userMessage")
+            message = event["params"]["item"]
+            require(message.get("clientId") == params["clientUserMessageId"] and
+                    [part.get("text") for part in message["content"]] == [params["input"][0]["text"]],
+                    "managed turn lost the original client ID or changed the user text")
+            return turn["id"]
 
         def complete_turn(actor):
             completed = rpc.receive(lambda item: item.get("method") == "turn/completed" and
@@ -702,8 +731,20 @@ def run_case(binary, directory, case, expected_version):
             require(bound["commandSequence"] == 0, "new native binding already contains command registrations")
             append_held_context(actor, "HELD_ASSISTANT_CONTEXT_" + actor.upper() + "_exact\nsecond line", fresh=True)
             append_held_runtime_policy(actor)
+            opening = continuation(actor, None, "MANAGED_FIXTURE_" + actor.upper())
+            refused_continuation(opening, "managed participant admission is held")
             require(control(actor, "release")["held"] is False, "binding did not release")
-            start_turn(actor, "MANAGED_FIXTURE_" + actor.upper())
+            if actor == "other":
+                condition = opening["managedContinuation"]
+                for key in ("executionId", "custodyId"):
+                    refused_continuation({**opening, "managedContinuation": {**condition, key: "wrong"}},
+                                         "managed continuation requires exact root custody")
+                for malformed in ({**opening, "input": []}, {**opening, "clientUserMessageId": ""}):
+                    require(rpc.rejected("turn/start", malformed).get("code") == -32600,
+                            "conditional turn accepted missing input or client identity")
+                start_continuation(opening)
+            else:
+                start_turn(actor, "MANAGED_FIXTURE_TARGET")
             ready = rpc.receive(lambda item: item.get("fixture_ready") == actor)
             started = rpc.receive(lambda item: item.get("method") == "item/started" and
                                   item.get("params", {}).get("threadId") == thread_id and
@@ -724,6 +765,9 @@ def run_case(binary, directory, case, expected_version):
         result["participants"] = participants
         require(participants["target"]["thread_id"] != participants["other"]["thread_id"],
                 "fixture participants share an identity")
+        # The target provider is still blocked at the gate. Even matching its
+        # exact ID must refuse, never steer more user input into the live turn.
+        refused_continuation(continuation("target", participants["target"]["turn_id"], "NO_STEER"))
         held = control("target", "hold")
         require(held["held"] is True and held["activeInference"] == 1 and held["admittedTools"] == 0
                 and held["activeOwnerOperations"] == 0,
@@ -974,8 +1018,16 @@ def run_case(binary, directory, case, expected_version):
 
         # A separate native participant must still admit and finish fresh work.
         original_alive(participants["other"]["command"], "other command lost during owner control")
-        start_turn("other", "MANAGED_FIXTURE_OTHER_PROBE")
+        predecessor = participants["other"]["turn_id"]
+        refused_continuation(continuation("other", None, "NULL_IS_NOT_A_WILDCARD"))
+        probe = continuation("other", predecessor, "MANAGED_FIXTURE_OTHER_PROBE")
+        successor = start_continuation(probe)
         complete_turn("other")
+        # A concurrent successor that already finished still fences stale work.
+        refused_continuation(probe)
+        result["observations"]["managed_continuation"] = {
+            "predecessor": predecessor, "successor": successor, "client_id": probe["clientUserMessageId"],
+            "rejected_held": True, "rejected_active": True, "rejected_stale_after_completion": True}
         require(control("other", "read")["held"] is False, "target hold leaked to other participant")
         original_alive(participants["other"]["command"], "other command lost while its participant continued")
         result["other_participant_unaffected"] = True

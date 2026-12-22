@@ -26,11 +26,11 @@ type StageTotals = { calls: number; failed_calls: number; wall_inclusive_seconds
 const actions = new Map<string, readonly string[]>([
   ['rh_mission', ['usage', 'orient', 'retrieve', 'record_context', 'interpret_material', 'record_candidate',
     'record_branch', 'synthesize', 'record_strategy', 'checkpoint']],
-  ['rh_mission_research_read', ['usage', 'retrieve', 'discover', 'discover_batch']],
+  ['rh_mission_research_read', ['usage', 'retrieve']],
   ['rh_mission_calculation', ['usage', 'launch', 'register', 'read', 'list', 'continuation', 'poll', 'write',
     'interrupt', 'terminate', 'readOperation', 'code_mode_list', 'code_mode_collect', 'code_mode_receipt',
     'delivery_prepare', 'delivery_read', 'delivery_advance', 'delivery_run']],
-  ['rh_mission_organization', ['usage', 'read', 'list', 'original_operation', 'peer_discuss', 'commission_intermediate_review', 'commission_a1_review',
+  ['rh_mission_organization', ['usage', 'read', 'list', 'original_operation', 'preview_opening', 'peer_discuss', 'commission_intermediate_review', 'commission_a1_review',
     'open_intermediate_admission_case', 'submit_intermediate_review',
     'establish_investigation', 'revise_investigation', 'assign_work', 'revise_assignment', 'set_work_state',
     'prepare_successor', 'transfer_responsibility', 'grant_maintenance', 'revoke_maintenance']],
@@ -41,10 +41,32 @@ const actions = new Map<string, readonly string[]>([
 
 export function timedParticipantTool(tool: string): boolean { return actions.has(tool) }
 
+// Project just the search selector and whether this is a logical continuation.
+// Byte paging uses other tools. A batch is one invocation regardless of its contents.
+function searchAction(selection: unknown, reader = false): string | undefined {
+  if (!selection || typeof selection !== 'object' || Array.isArray(selection)) return undefined
+  const { mode, cursor, operation, action } = selection as Record<string, unknown>
+  if (operation !== undefined || action !== undefined) return undefined
+  if (mode === 'discover_batch') return cursor === undefined ? 'discover_batch' : undefined
+  if (mode !== 'discover' && mode !== 'search' && mode !== 'history_search'
+      && !(reader && (mode === 'compare' || mode === 'contributions'))) return undefined
+  if (cursor === undefined) return mode
+  return typeof cursor === 'string' && cursor.length > 0 ? `${mode}_continuation` : undefined
+}
+
 /** Only a recognized selector is a diagnostic. Never copy free text or nested input. */
 function knownAction(call: DynamicToolCall): string | undefined {
   if (!call.arguments || typeof call.arguments !== 'object' || Array.isArray(call.arguments)) return undefined
-  const { operation, mode, action } = call.arguments as Record<string, unknown>
+  const { operation, mode, action, input, selection } = call.arguments as Record<string, unknown>
+  if (call.tool === 'rh_mission_research_read') {
+    if (operation !== undefined || action !== undefined) return undefined
+    if (mode === 'retrieve') return searchAction(selection, true) ?? 'retrieve'
+    if (mode === 'discover' || mode === 'discover_batch') return searchAction(call.arguments)
+  }
+  if (call.tool === 'rh_mission') {
+    if (mode !== undefined || action !== undefined) return undefined
+    if (operation === 'retrieve') return searchAction(input) ?? 'retrieve'
+  }
   if (call.tool === 'rh_mission_calculation') {
     return operation === undefined && mode === undefined && typeof action === 'string'
       && actions.get(call.tool)?.includes(action) ? action : undefined

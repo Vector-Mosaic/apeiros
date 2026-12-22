@@ -237,6 +237,13 @@ def _validate_scientific_treatment(value: Any, location: str) -> None:
         _require_text(dependency["dependent_judgment"], "dependency.dependent_judgment")
 
 
+def _treatment_removal_key(value: Mapping[str, Any]) -> str:
+    if not isinstance(value, Mapping) or set(value) != {"treatment_id", "reason"}:
+        raise ValueError("treatment removal has the wrong closed shape")
+    _require_text(value["reason"], "treatment removal reason")
+    return _require_text(value["treatment_id"], "treatment_id")
+
+
 def _exposure_key(value: Mapping[str, Any], *, removal: bool = False) -> tuple[str, str]:
     keys = {"context_id", "treatment_id", "reason"} if removal else {"context_id", "treatment_id"}
     if not isinstance(value, Mapping) or set(value) != keys:
@@ -912,6 +919,9 @@ class PreparedScientificContextUpdate:
     changed_treatment_ids: tuple[str, ...]
     dependency_heads: Mapping[str, tuple[int, str]]
     changed: bool
+    # Authored explanations qualify this edit, not the surviving treatments.
+    # Keep them on the publication without changing the Context v3 payload.
+    removals: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if type(self.record) is not ContextRevisionRecord:
@@ -936,6 +946,10 @@ class PreparedScientificContextUpdate:
         object.__setattr__(self, "dependency_heads", deep_freeze(self.dependency_heads))
         if not isinstance(self.changed, bool):
             raise TypeError("scientific update changed state must be boolean")
+        if self.removals is not None:
+            if not self.changed or self.expected_head is None:
+                raise ValueError("removal explanations require a changed existing Context")
+            object.__setattr__(self, "removals", deep_freeze(self.removals))
 
 
 def _scientific_context_dependency_heads(
@@ -1000,6 +1014,7 @@ def prepare_scientific_context_update_for_scope(
         raise ValueError("scientific Context update has a repeated prefix")
     expected_head = update["expected_head"]
     creating = update["create"] is not None
+    removal_reasons = None
     if creating == (update["patch"] is not None):
         raise ValueError("scientific update requires exactly one of create or patch")
     if creating:
@@ -1033,10 +1048,7 @@ def prepare_scientific_context_update_for_scope(
         replacements = _normalized_scientific_treatments(patch["replace"], this_evidence_reference=this_evidence_reference)
         removals: set[str] = set()
         for item in _require_mapping_sequence(patch["remove"], "remove"):
-            if set(item) != {"treatment_id", "reason"}:
-                raise ValueError("treatment removal has the wrong closed shape")
-            treatment_id = _require_text(item["treatment_id"], "treatment_id")
-            _require_text(item["reason"], "treatment removal reason")
+            treatment_id = _treatment_removal_key(item)
             if treatment_id in removals:
                 raise ValueError("treatment removal repeats a key")
             removals.add(treatment_id)
@@ -1074,6 +1086,8 @@ def prepare_scientific_context_update_for_scope(
         # Preserve order/values of unmentioned authored memberships; inserting
         # or removing a different pair must not rewrite their semantic value.
         document["exposed_treatments"] = list(memberships.values())
+        if removals or patch["exposure_remove"]:
+            removal_reasons = {key: patch[key] for key in ("remove", "exposure_remove")}
         metadata = patch["metadata_replace"]
         if not isinstance(metadata, Mapping) or not set(metadata) <= _SCIENTIFIC_METADATA_KEYS:
             raise ValueError("scientific metadata replacement has the wrong closed shape")
@@ -1094,6 +1108,7 @@ def prepare_scientific_context_update_for_scope(
         changed_treatment_ids=changed_ids,
         dependency_heads=_scientific_context_dependency_heads(record.document, changed_ids),
         changed=changed,
+        removals=removal_reasons,
     )
 
 

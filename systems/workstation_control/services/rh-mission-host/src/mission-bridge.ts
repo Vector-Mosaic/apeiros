@@ -26,12 +26,21 @@ function nativeIndexEnvironment(): NodeJS.ProcessEnv {
   return { RH_NATIVE_INDEX_LIBRARY: library, RH_NATIVE_INDEX_SHA256: digest }
 }
 
-function discoveryEnvironment(): NodeJS.ProcessEnv {
+function discoveryEnvironment(projectId: string): NodeJS.ProcessEnv {
   const project = process.env.RH_RESEARCH_DISCOVERY_SOCKET
   const shared = process.env.RESEARCH_SHARED_LIBRARY_SOCKET
+  // An explicitly enrolled archive belongs only to its receiving project.
+  // A missing or invalid route leaves this collection unavailable, without
+  // redirecting a read to either existing reader or disabling unrelated work.
+  const archive = process.env.RESEARCH_ARCHIVE_SOCKET
+  const enrolled = archive && projectId === process.env.RESEARCH_ARCHIVE_TARGET_PROJECT_ID &&
+    path.posix.isAbsolute(archive) && archive !== '/' && path.posix.resolve(archive) === archive &&
+    Buffer.byteLength(archive) < 108 &&
+    ![project, shared].some(reader => reader && path.posix.resolve(reader) === archive)
   return {
     ...(project ? { RH_RESEARCH_DISCOVERY_SOCKET: project } : {}),
     ...(shared ? { RESEARCH_SHARED_LIBRARY_SOCKET: shared } : {}),
+    ...(enrolled ? { RESEARCH_ARCHIVE_SOCKET: archive } : {}),
   }
 }
 const BRIDGE_WORKER_FRAME_BYTES = 256 * 1024
@@ -864,7 +873,7 @@ export class ForkedMissionBridgeWorker {
     ], {
       cwd: config.repoRoot,
       env: { PATH: MISSION_BRIDGE_PATH, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1', ...nativeIndexEnvironment(),
-        ...discoveryEnvironment() },
+        ...discoveryEnvironment(config.projectId) },
       shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
     })
     this.child.stdout.on('data', (chunk: Buffer) => this.readFrames(chunk))
@@ -1675,7 +1684,7 @@ export class PythonMissionBridge implements ParticipantMissionOwnerBridge {
             PYTHONUTF8: '1',
             PYTHONDONTWRITEBYTECODE: '1',
             ...nativeIndexEnvironment(),
-            ...discoveryEnvironment(),
+            ...discoveryEnvironment(this.config.projectId),
           },
           shell: false,
           windowsHide: true,

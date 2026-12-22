@@ -3,6 +3,7 @@ import type { JsonObject } from './mission-bridge.js'
 import type { ParticipantExecutionRecord } from './participant-state.js'
 import { verifyOriginalCommandScope } from './participant-stopped-physical-closure.js'
 import { isStoppedAuxiliaryReaderRow } from './participant-stopped-readers.js'
+import { finishedResearchTurn, hasContinuation, stoppedModeMatches } from './participant-stopped-mode.js'
 
 type Ref = {path:string;sha256:string}
 type Binding = {mission_id:string;release_sha:string;workspace_root:string;runtime_dir:string;original_pause:{operation_id:string}}
@@ -93,9 +94,9 @@ export function checkedPriorCompletedRow(ref:Ref|undefined,e:ParticipantExecutio
     && same(withoutReadTimes(original),withoutReadTimes(row)) && at(original.updatedAt)<=at(row.updatedAt)
     && at(held.observedAt)<=at(proof.observed_at) && nativeReadOrder(original,row,tm)
     && !held.participant && !held.calculations && held.executionId===e.executionId && held.threadId===e.nativeThreadId
-    && held.mode===e.request.mode && held.freshness==='fresh' && held.lifecycle==='suspended'
+    && stoppedModeMatches(e,held,['complete']) && held.freshness==='fresh' && held.lifecycle==='suspended'
     && held.activeTurnId===null && object(held.threadStatus).type==='idle' && turn.status==='completed' && typeof turn.id==='string' && turn.id.length>0
-    && (held.mode==='goal' ? held.goalStatus==='complete' : held.mode==='turn' && !!e.assignmentId && held.goalStatus===null)
+    && (hasContinuation(e) ? finishedResearchTurn(e,held,original) : held.mode==='goal' || !!e.assignmentId)
     && control.executionId===e.executionId && control.custodyId===e.nativeCustodyId && control.held===true
     && [control.familyActiveInference,control.familyWaitingInference,control.familyActiveOwnerOperations,control.familyAdmittedTools,
       control.activeInference,control.waitingInference,control.activeOwnerOperations,control.admittedTools,held.pendingOwnerOperations].every(v=>v===0),

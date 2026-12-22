@@ -433,6 +433,74 @@ A partly formed intuition about related structures can develop through
 examination or prove misleading. Its initial incompleteness does not make it an
 illegitimate lead; it also does not establish the proposed connection.
 
+### Comparing what remains out of reach
+
+An unresolved step can be a useful way into another investigation. Begin
+from what each argument would actually need, allowing either requirement
+to change under examination. Two results can share every preliminary lemma
+yet leave unrelated problems. Two constructions with no common citation
+can need the same operation. Express that possibility in the terms of the
+arguments. Derive what would transfer in each direction or exhibit the case
+that separates them. It can be valuable just to isolate which relationship
+remains unknown. A comparison does not merge assignments or create a proof
+dependency.
+
+For example, two investigations may each find suitable parameters for
+every finite set of constraints while needing one choice that satisfies
+them all. If the constraints define closed sets in a compact parameter
+space, finite intersection gives a simultaneous choice. What if one
+investigation needs a rational parameter? Nested closed intervals in
+`[0,1]` with rational endpoints can shrink to one irrational point.
+Every finite intersection contains a rational and the full intersection
+contains none. One investigation might use the compactness argument
+directly. The other needs more information or a change in what the
+receiving argument can use.
+
+A limitation helps when its scope survives transfer. A counterexample to
+an inference rules out that inference at the stated scope. A sharp bound
+can exclude every attempt using a particular estimate even though a change
+of representation evades it. An unfinished search can leave even the
+estimate undecided. Preserve which premise or missing information matters,
+what can still work and what change might warrant another attempt. When a
+restriction recurs, developing the missing capability can warrant its own
+investigation. An analogy or a similar failure message alone justifies no
+automatic stop.
+
+Follow both the argument's sources and later work referring to them. A
+researcher who never submitted a Candidate may have supplied the key
+construction in Evidence. A citation can mark a refutation, refinement,
+failed transfer or an application of only one step. Read the actual passage
+before attributing use. Preserve known contributors, including helpers,
+separately from the recorded submitter. Gaps in reporting or in an index
+limit what can be inferred about use or authorship. A stopped holder can
+leave useful mathematics without a current assignment.
+
+### Learning across Missions
+
+Mathematics can outlive the purpose for which it was developed. A researcher
+can discover a useful construction in a suspended investigation, a sharp
+limitation in a rejected argument, or a change of variables in work that
+never produced a claim. The same opportunity extends to the available
+scientific record of earlier Missions, even on different problems. Seek
+the operation or relationship that matters in the terms of either inquiry.
+Old names can conceal new uses and the same name can have changed meaning.
+
+Follow the source to the argument, the objects it actually concerns, and
+any qualifications or corrections. Keep its Mission, exact source identity,
+authors and scientific standing distinguishable from the receiving work.
+A restriction on access, a missing attachment or an incomplete index limits
+what can be assessed. Respect source handling and report material gaps.
+Retrieve what is permitted and use the current Mission's own owners to
+develop the new work. The earlier record stays in its original custody.
+Neither its assignments nor its decisions govern the new inquiry.
+
+Suppose the linear identity below survives inside an unsuccessful proof
+from another Mission. The old defect may lie entirely in an application
+of the identity. The receiving researcher can prove the identity directly,
+credit the source, and give an independent comparison argument for the
+new setting. Conversely, even if the old application was admitted, a
+comparison requiring an unavailable bound here remains conditional.
+
 ### Recognition is not the mathematical bridge
 
 Noticing resemblance can justify inquiry without supplying applicability. The

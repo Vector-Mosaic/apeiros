@@ -7,6 +7,7 @@ pub mod population;
 mod prewarm;
 mod search;
 pub(crate) mod source_fidelity;
+mod transport;
 pub use search::cache::SearchCache;
 pub mod sqlite;
 
@@ -106,6 +107,29 @@ fn optional_integer(value: &Value, key: &str) -> Cell {
 fn source_available(value: &str) -> bool {
     matches!(value, "available" | "partial")
 }
+fn passage_key(handle: &str) -> Result<(&str, &str)> {
+    let mut fields = handle.split(':');
+    match (fields.next(), fields.next(), fields.next(), fields.next()) {
+        (Some("rd1"), Some(record), Some(passage), None) => Ok((record, passage)),
+        _ => Err(Error::new(
+            "invalid_handle",
+            "Expected exact discovery passage handle",
+        )),
+    }
+}
+
+fn header_fields(value: &Value, names: &[&str]) -> Value {
+    // A publisher-defined object under a familiar key must not expand this
+    // projection to include arbitrary content.
+    let mut fields = json!({});
+    for &name in names {
+        if let Some(field) = value.get(name).filter(|v| !v.is_object() && !v.is_array()) {
+            fields[name] = field.clone();
+        }
+    }
+    fields
+}
+
 pub fn request_error(id: Option<&Value>, error: &Error) -> Value {
     let mut value =
         json!({"status":"error","id":id,"error":{"code":error.code,"message":error.message}});
@@ -365,6 +389,16 @@ impl Engine {
         }
     }
     pub fn execute(&mut self, request: Value) -> Result<Value> {
+        self.execute_with_search_binding(request, None)
+    }
+    /// Give a requesting reader the actual selection before doing expensive
+    /// matching. The notification neither executes a second selection nor
+    /// supplies an authorization, a page or a successful terminal result.
+    pub fn execute_with_search_binding(
+        &mut self,
+        request: Value,
+        on_binding: Option<&mut dyn FnMut(Value) -> Result<()>>,
+    ) -> Result<Value> {
         let operation = text(&request, "operation")?;
         let mut result = match operation {
             "usage" => usage(),
@@ -414,8 +448,9 @@ impl Engine {
                 self.mutation()?;
                 self.set_coverage(&request)?
             }
-            "search" => self.search(&request)?,
+            "search" => self.search(&request, on_binding)?,
             "read" => self.read(&request)?,
+            "external_source_headers" => self.external_source_headers(&request)?,
             "render_page" => self.render_page(&request)?,
             "prepare_original" => {
                 self.mutation()?;
@@ -463,6 +498,22 @@ impl Engine {
         )
     }
     fn ingest_source(&self, source: &Value) -> Result<Value> {
+        if source["metadata"].get("capture_transport").is_some()
+            || text(source, "source_id")?.starts_with(transport::SOURCE_PREFIX)
+        {
+            return Err(Error::new(
+                "invalid_source",
+                "Only validated captures can supply transport projections",
+            ));
+        }
+        self.insert_source(source, None)
+    }
+
+    fn insert_source(
+        &self,
+        source: &Value,
+        projection: Option<&transport::Projection>,
+    ) -> Result<Value> {
         let source_id = text(source, "source_id")?;
         let corpus = text(source, "corpus")?;
         if !matches!(corpus, "internal" | "external") {
@@ -588,6 +639,9 @@ impl Engine {
                 )?;
             }
             self.db.run("INSERT INTO source_current(source_id,project_commit,generation,current) VALUES(?,?,?,1)",&[source_id.into(),source.get("source_commit").and_then(Value::as_i64).unwrap_or(0).into(),generation.into()])?;
+            if let Some(projection) = projection {
+                projection.bind(&self.db, source_id, &record_id, generation)?;
+            }
             self.db.exec("COMMIT")?;
             Ok(
                 json!({"record_id":record_id,"generation":generation,"passages":passages.len(),"unchanged":false}),
@@ -623,7 +677,7 @@ impl Engine {
                     "notices must explicitly identify known relations",
                 )
             })?;
-        let previous = self.state(id)?;
+        let previous = transport::own_state(self, id)?;
         source_fidelity::validate_notices(&self.db, id, notices)?;
         if previous.0 == availability && previous.1 == *notices {
             return Ok(json!({"generation":self.generation()?,"unchanged":true}));
@@ -631,16 +685,7 @@ impl Engine {
         self.db.exec("BEGIN IMMEDIATE")?;
         let result = (|| {
             let generation = self.next_generation()?;
-            self.db.run(
-                "INSERT INTO source_state VALUES(?,?,?,?)",
-                &[
-                    id.into(),
-                    generation.into(),
-                    availability.into(),
-                    json_cell(notices)?,
-                ],
-            )?;
-            source_fidelity::project(&self.db, id, generation, notices)?;
+            transport::publish_state(self, id, generation, availability, notices)?;
             self.db.exec("COMMIT")?;
             Ok(json!({"generation":generation,"source_id":id}))
         })();
@@ -711,20 +756,19 @@ impl Engine {
             .filter(|v| v.is_object())
             .ok_or_else(|| Error::new("invalid_request", "coverage object is required"))?;
         let previous = self.db.rows(
-            "SELECT document FROM coverage WHERE scope=? ORDER BY generation DESC LIMIT 1",
+            "SELECT document,generation FROM coverage WHERE scope=? ORDER BY generation DESC LIMIT 1",
             &[scope.into()],
         )?;
-        if let Some(row) = previous.first() {
-            if serde_json::from_str::<Value>(row[0].text()?)? == *value {
-                return Ok(json!({"generation":self.generation()?,"unchanged":true}));
-            }
+        let mut declaration = value.clone();
+        if !transport::prepare(self, &mut declaration, previous.first().map(Vec::as_slice))? {
+            return Ok(json!({"generation":self.generation()?,"unchanged":true}));
         }
         self.db.exec("BEGIN IMMEDIATE")?;
         let result = (|| {
             let generation = self.next_generation()?;
             self.db.run(
                 "INSERT INTO coverage VALUES(?,?,?)",
-                &[scope.into(), generation.into(), json_cell(value)?],
+                &[scope.into(), generation.into(), json_cell(&declaration)?],
             )?;
             self.db.exec("COMMIT")?;
             Ok(json!({"generation":generation}))
@@ -809,16 +853,77 @@ impl Engine {
         self.attach_owner_context_navigation(&mut hit)?;
         Ok(hit)
     }
-    fn read(&self, request: &Value) -> Result<Value> {
-        let snapshot = self.snapshot(request)?;
-        let parts: Vec<&str> = text(request, "handle")?.split(':').collect();
-        if parts.len() != 3 || parts[0] != "rd1" {
+    /// Give Core the headers it needs to authorize many links in one read.
+    /// Never expand a target's own notices, neighbors, or original bytes.
+    fn external_source_headers(&self, request: &Value) -> Result<Value> {
+        text(request, "index_id")?;
+        if request.get("snapshot").is_none() {
             return Err(Error::new(
-                "invalid_handle",
-                "Expected exact discovery passage handle",
+                "invalid_request",
+                "External source headers require an exact snapshot",
             ));
         }
-        let rows=self.db.rows("SELECT p.id,p.ordinal,s.generation FROM passages p JOIN sources s ON s.record_id=p.record_id WHERE s.record_id=? AND p.passage_id=?",&[parts[1].into(),parts[2].into()])?;
+        let snapshot = self.snapshot(request)?;
+        let handles = request["handles"]
+            .as_array()
+            .ok_or_else(|| Error::new("invalid_request", "Expected an array of handles"))?;
+        let mut keys = Vec::with_capacity(handles.len());
+        let mut items = Vec::with_capacity(handles.len());
+        for handle in handles {
+            let value = handle
+                .as_str()
+                .ok_or_else(|| Error::new("invalid_handle", "Expected a passage handle"))?;
+            keys.push(passage_key(value)?);
+            items.push(json!({"handle":value,"source":null}));
+        }
+        // Drive the two unique indexes from the requested keys. One array
+        // binding avoids parameter limits. As in read(), pin the record at
+        // the selected generation but enforce the latest availability.
+        let mut rows = self.db.prepare(
+            "SELECT k.key, s.record_id, p.passage_id, s.source_id,
+                    (SELECT availability FROM source_state WHERE source_id=s.source_id
+                     ORDER BY generation DESC LIMIT 1), s.manifest
+             FROM json_each(?) k
+             CROSS JOIN sources s ON s.record_id=json_extract(k.value,'$[0]')
+             CROSS JOIN passages p ON p.record_id=s.record_id AND p.passage_id=json_extract(k.value,'$[1]')
+             WHERE s.corpus='external' AND s.generation<=?",
+            &[serde_json::to_string(&keys)?.into(), snapshot.into()],
+        )?;
+        const METADATA: &[&str] = &[
+            "edition",
+            "untrusted",
+            "scientific_authority",
+            "archive_schema",
+            "project",
+            "mission",
+            "cut",
+            "root",
+            "citation",
+            "projection",
+            "passage_count",
+        ];
+        while let Some(row) = rows.next()? {
+            let i = row[0].integer()? as usize;
+            if keys[i] != (row[1].text()?, row[2].text()?) || !source_available(row[4].text()?) {
+                continue;
+            }
+            let source: Value = serde_json::from_str(row[5].text()?)?;
+            if source["corpus"] != "external" || source["source_id"] != row[3].text()? {
+                return Err(Error::new("index_corrupt", "Source identity mismatch"));
+            }
+            items[i]["source"] = json!({
+                "corpus":"external", "source_id":source["source_id"],
+                "metadata":header_fields(&source["metadata"], METADATA),
+                "original":header_fields(&source["original"], &["kind","dataset_revision","archive"]),
+            });
+        }
+        Ok(json!({"snapshot":snapshot,"items":items}))
+    }
+
+    fn read(&self, request: &Value) -> Result<Value> {
+        let snapshot = self.snapshot(request)?;
+        let (record, passage) = passage_key(text(request, "handle")?)?;
+        let rows=self.db.rows("SELECT p.id,p.ordinal,s.generation FROM passages p JOIN sources s ON s.record_id=p.record_id WHERE s.record_id=? AND p.passage_id=?",&[record.into(),passage.into()])?;
         let row = rows
             .first()
             .ok_or_else(|| Error::new("source_not_found", "Exact selected passage is absent"))?;
@@ -840,7 +945,7 @@ impl Engine {
             .and_then(Value::as_u64)
             .unwrap_or(0)
             .min(i64::MAX as u64) as i64;
-        let passages=self.db.rows("SELECT descriptor FROM passages WHERE record_id=? AND ordinal>=? AND ordinal<=? ORDER BY ordinal",&[parts[1].into(),ordinal.saturating_sub(before).into(),ordinal.saturating_add(after).into()])?
+        let passages=self.db.rows("SELECT descriptor FROM passages WHERE record_id=? AND ordinal>=? AND ordinal<=? ORDER BY ordinal",&[record.into(),ordinal.saturating_sub(before).into(),ordinal.saturating_add(after).into()])?
             .iter().map(|r|serde_json::from_str::<Value>(r[0].text()? ).map_err(Error::from)).collect::<Result<Vec<_>>>()?;
         result["passages"] = json!(passages);
         result["snapshot"] = json!(snapshot);
@@ -948,7 +1053,7 @@ pub fn usage() -> Value {
         "selectors":["--database <absolute private SQLite path>","--socket <absolute private Unix socket> (read-only operations)","--reader-group <numeric GID> (optional; explicit owned setgid2750 reader directory,0660 socket; admin remains private)","--writable (administrative operations only)","--admin-socket <private Unix socket separate from --socket, required in writable daemon mode>","--source-config <trusted local JSON source roots>","--embedding-config <trusted local JSON argv/config>","--prewarm (explicit daemon startup preparation; text remains available while warming)"],
         "fork_index":{"required":["--source <exact absolute index>","--destination <absent absolute index>","--progress-log <absent private JSONL file>","--expected-index-id <observed source incarnation>","--expected-generation <observed source generation>"],"optional":["--pages-per-step <positive SQLite page batch; default4096>","--format text|json"],"progress":"Durable total/copied/remaining pages, elapsed time and terminal publication state; output includes the same fields in both formats","signals":"SIGTERM/SIGINT stop between copy steps; a completed file is published only after standalone finalization and a new index identity","recovery":"Unpublished .fork-partial is not resumable or usable. Existing output/partial/log refuses overwrite. Reconcile exact owned partials before an explicit fresh full copy; at most the selected source page extent repeats. A post-publication failure has published=true and requires readback, not a blind retry.","duration":"Establish actual sub-hour end-to-end feasibility before a substantial copy; this operation does not provide durable mid-copy resume and must not be used for an operation expected to exceed one hour","preservation":"All derived records, vectors, notices and historical completion records copied exactly except fresh incarnation/provenance. Original file custody, Core feed state, scientific roots and deployment selection remain separate."},
         "output_formats":["text","json"],"side_effects":{"network_access":"none; Unix sockets only","scientific_writes":false},
-        "operations":{"status":{},"prewarm":{"authority":"administrative endpoint or explicit startup flag","effects":"Prepare disposable signatures and request opportunistic exact-model residency; no scientific/index write","outcome":"warm or explicitly deferred; pressure owner retains release/resume"},"ingest_source":{"source":"immutable source manifest with source-linked passages"},
+        "operations":{"status":{},"prewarm":{"authority":"administrative endpoint or explicit startup flag","effects":"Prepare disposable signatures and retained external eligibility where present and request opportunistic exact-model residency without writing to the scientific Store or index","outcome":"warm or explicitly deferred. The pressure owner retains release and resume."},"ingest_source":{"source":"immutable source manifest with source-linked passages"},
             "put_embeddings":{"recipe_id":"exact local recipe","items":"[{text_sha256,vector}]"},
             "embed_pending":{"recipe_id":"exact configured recipe","batch_size":"actual fitting inference batch; legacy all-retained scope","population_continues":"optional true on a finite private admin socket sequence; after actual inference this preserves productive residency across commits until its final batch, error, or connection close"},
             "population_prepare":{"population_id":"explicit finite computation identity","index_id":"exact index","snapshot":"fixed generation","scope":"external_latest_representations|internal_latest_complete_representations|internal_mission_retained; the latter requires project_id, mission_id, root_identity, project_commit_cut and exact declaration generation, and includes raw and structured mathematics","recipe_id":"exact recipe","dimensions":"exact dimensions","scan_batch_size":"bounded resumable enumeration chunk"},
@@ -956,7 +1061,8 @@ pub fn usage() -> Value {
             "population_embed":{"population_id":"prepared population","batch_size":"measured useful same-recipe batch"},
             "set_source_state":{"source_id":"identity","availability":"available|partial|unavailable|quarantined|disposed","notices":"identified relation array"},
             "set_coverage":{"scope":"covered acquisition/mission scope","coverage":"truthful coverage object"},
-            "search":{"query":"nonempty mathematical text; text mode uses whitespace terms and double-quoted literal phrases","matching":"text|literal|description|combined (default text)","text_mode":"text only: all (default) or any distinct casefolded literal clauses","exclude":"text only: array of literal phrases excluded from passage text","bibliography":"text only: title/author/identifier substrings and inclusive year_from/year_to from explicit recorded years; unknown year does not match","corpora":"internal|external array (default both)","revision_scope":"retained|current (default retained)","mission_id":"required for internal","project_commit_cut":"required for internal","snapshot":"pinned generation; initial omission selects current","index_id":"exact index identity on continuation","offset":"rank/ordered position","limit":"positive page size default25","candidate_limit":"description/combined candidate procedure default4096; text has no candidate cutoff","recipe_id":"exact model recipe for description/combined","query_vector":"trusted precomputed query, otherwise configured local runtime"},
+            "search":{"announce_selection":"Private Unix reader only. True sends a search_bound line with index_id, snapshot, recipe_id and ranking_profile before matching. The ordinary terminal reply follows. Clients may close after binding and resume with the same selection.","query":"nonempty mathematical text; text mode uses whitespace terms and double-quoted literal phrases","matching":"text|literal|description|combined (default text)","text_mode":"text only: all (default) or any distinct casefolded literal clauses","exclude":"text only: array of literal phrases excluded from passage text","bibliography":"text only: title/author/identifier substrings and inclusive year_from/year_to from explicit recorded years; unknown year does not match","corpora":"internal|external array (default both)","revision_scope":"retained|current (default retained)","mission_id":"required for internal","project_commit_cut":"required for internal","snapshot":"pinned generation; initial omission selects current","index_id":"exact index identity on continuation","offset":"rank/ordered position","limit":"positive page size default25","candidate_limit":"description/combined candidate procedure default4096; text has no candidate cutoff","recipe_id":"exact model recipe for description/combined","query_vector":"trusted precomputed query, otherwise configured local runtime"},
+            "external_source_headers":{"index_id":"exact reader identity","snapshot":"required generation for exact record selection","handles":"ordered array of rd1:<record SHA256>:<passage ID>","result":"Same order including repeats. Each source is null for missing, newer, unavailable or nonexternal targets, otherwise only edition identity fields. Current availability applies. Core must validate the edition before exposing navigation."},
             "read":{"handle":"rd1:<record SHA256>:<passage ID>","snapshot":"optional exact generation","before":"neighboring ordinal count default0","after":"neighboring ordinal count default0"}},
         "examples":["rh-research-discovery serve --database /private/discovery.sqlite --socket /private/reader.sock"],
         "docs":["systems/mathematical_research/services/research-discovery/README.md"],

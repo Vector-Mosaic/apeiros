@@ -1,5 +1,6 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
+import { projectGuidePath, scientificProject, scientificProjectIds } from '../dist/scientific-project.js'
 
 // Install at services/rh-mission-host/scripts/generate-agent-roles.mjs.
 // Fixed inputs belong to the admitted source tree, never the active Mission,
@@ -8,11 +9,12 @@ const repositoryRoot = new URL('../../../../../', import.meta.url)
 const outputRoot = new URL('../dist/agent-roles/', import.meta.url)
 const instructionRoot = 'docs/systems/mathematical_research/Instructions/'
 const commonSource = `${instructionRoot}AGENTS.md`
-const bsdBrief = 'systems/mathematical_research/projects/birch_swinnerton_dyer/AGENTS.md'
-const editions = [
-  { output: outputRoot, subject: 'Riemann Hypothesis', brief: [] },
-  { output: new URL('birch_swinnerton_dyer/', outputRoot), subject: 'Birch and Swinnerton-Dyer conjecture', brief: [bsdBrief] },
-]
+const editions = scientificProjectIds.map(id => {
+  const { title, completeTarget } = scientificProject(id)
+  const guide = projectGuidePath(id)
+  return { output: guide ? new URL(`${completeTarget}/`, outputRoot) : outputRoot,
+    subject: title, brief: guide ? [guide] : [] }
+})
 
 // Keep these paths in the built-product generated asset hash inventory.
 // default, worker and explorer share fallback.toml.
@@ -38,7 +40,7 @@ if (process.argv.length !== 2) {
 }
 
 const decoder = new TextDecoder('utf-8', { fatal: true })
-const sourcePaths = [...new Set([...roles.flatMap(([, paths]) => paths), bsdBrief])]
+const sourcePaths = [...new Set([...roles.flatMap(([, paths]) => paths), ...editions.flatMap(edition => edition.brief)])]
 const sources = new Map(await Promise.all(sourcePaths.map(async (relativePath) => {
   const bytes = await readFile(new URL(relativePath, repositoryRoot))
   const content = decoder.decode(bytes).replace(/\r\n?/g, '\n')

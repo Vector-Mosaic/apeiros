@@ -1,5 +1,6 @@
 import { isDeepStrictEqual as same } from 'node:util'
 import type { JsonObject } from './mission-bridge.js'
+import { finishedResearchTurn, hasContinuation, stoppedModeMatches } from './participant-stopped-mode.js'
 import { isCollectionSettled, type ParticipantExecutionRecord, type ParticipantClosedNativeCustody } from './participant-state.js'
 
 function check(value: unknown, cause: string): asserts value {
@@ -179,9 +180,9 @@ export function lostSessionFamily(execution: ParticipantExecutionRecord, physica
         : last.pause_operation_id === undefined
           && (failure.phase === 'completed' || ['suspended', 'completed'].includes(String(native.lifecycle))))
       : last.state === 'retained_execution' && activePauseIds.includes(text(last.pause_operation_id)))
-    && native.threadId === root && native.mode === execution.request.mode
-    && (native.mode === 'goal' ? ['paused', 'usageLimited', 'complete'].includes(String(native.goalStatus))
-      : native.mode === 'turn' && native.goalStatus === null), 'original_binding_changed')
+    && native.threadId === root && stoppedModeMatches(execution, native, ['paused', 'usageLimited', 'complete'])
+    && (failure.phase !== 'completed' || !hasContinuation(execution) || finishedResearchTurn(execution, native)),
+  'original_binding_changed')
   const source = rows(failure.source_locations)
   check(same(source.map(s=>s.module),['codex-thread-core/boundary','participant-host','participant-host'])
     && source.every(s=>Number.isSafeInteger(s.line) && Number(s.line)>0 && Number.isSafeInteger(s.column) && Number(s.column)>0),

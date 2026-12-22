@@ -26,8 +26,11 @@ ROLES = ("fallback", "rh_helper", "rh_historical", "rh_investigation",
          "rh_researcher", "rh_restricted_review", "rh_role1")
 EXECUTABLES = {HOST / "runtime" / name for name in ("codex", "codex-code-mode-host")}
 CORE_INPUTS = {
-    Path(".vector-mosaic-rh-mission-release.json"), Path(".vector-mosaic-bsd-mission-model-projection.json"),
-    Path(".vector-mosaic-rh-native-runtime.json"), Path("native/librh_index_engine_prototype.so"),
+    Path(".vector-mosaic-rh-mission-release.json"),
+    Path(".vector-mosaic-bsd-mission-model-projection.json"),
+    Path(".vector-mosaic-collatz-mission-model-projection.json"),
+    Path(".vector-mosaic-rh-native-runtime.json"),
+    Path("native/librh_index_engine_prototype.so"),
     Path("native/index-check.json"),
 }
 
@@ -63,7 +66,7 @@ def inventory(commit: str) -> dict[Path, tuple[str | None, bool]]:
         HOST / "assets/model-runtime-profile.v2.json", *EXECUTABLES,
         *(HOST / "runtime" / name for name in ("LICENSE", "NOTICE", "runtime-identity.json")),
         *(HOST / "dist/agent-roles" / prefix / (role + ".toml")
-          for prefix in ("", "birch_swinnerton_dyer") for role in ROLES),
+          for prefix in ("", "birch_swinnerton_dyer", "collatz") for role in ROLES),
     }
     for path in files:
         if (path.parent.name == "src" and path.parent.parent in TYPESCRIPT and path.suffix == ".ts"

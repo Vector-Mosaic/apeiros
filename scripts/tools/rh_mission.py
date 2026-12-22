@@ -30,7 +30,7 @@ from research_core.mission_bridge_worker import (  # noqa: E402
     checkpoint_progress_notifier, checkpoint_response_notifier, pack_admission_gate, run_worker,
 )
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
-from research_core.scientific_target import for_project  # noqa: E402
+from research_core.scientific_target import COLLATZ, for_project  # noqa: E402
 from research_core.mission_preparation import (  # noqa: E402
     CHARTER_MISSIONS,
     MISSION_ID as BSD_MISSION_ID,
@@ -125,9 +125,13 @@ MISSION_SEED_RELATIVE_PATH = Path(
 BSD_MISSION_SEED_RELATIVE_PATH = Path(
     "systems/mathematical_research/contracts/bsd_autonomous_mission_seed.v1.json"
 )
+COLLATZ_MISSION_SEED_RELATIVE_PATH = Path(
+    "systems/mathematical_research/contracts/collatz_autonomous_mission_seed.v1.json"
+)
 _ENROLLED_MISSIONS = {
     (DOT6_PROJECT_ID, DOT6_MISSION_ID): MISSION_SEED_RELATIVE_PATH,
     (BSD_PROJECT_ID, BSD_MISSION_ID): BSD_MISSION_SEED_RELATIVE_PATH,
+    (COLLATZ.project_id, CHARTER_MISSIONS[COLLATZ.project_id]): COLLATZ_MISSION_SEED_RELATIVE_PATH,
 }
 _FULL_GIT_COMMIT = re.compile(r"^[0-9a-f]{40}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -445,7 +449,7 @@ def _usage_contract(project_id: str = DOT6_PROJECT_ID) -> dict[str, Any]:
             },
             {
                 "name": "owner-initialize-scientific-context",
-                "side_effects": "install or verify the opening Context of a fresh BSD Mission",
+                "side_effects": "install or verify the opening Context of a fresh BSD or Collatz Mission",
             },
             {
                 "name": "host-bridge-worker",
@@ -1174,7 +1178,7 @@ def _run_owner_scientific_context_initialization(
             raise ValueError("fresh scientific initialization differs from the selected Mission, Store or installed release")
         return initialize_fresh_opening_science(repo_root=REPO_ROOT, workspace_root=root, source_commit=request["source_commit"],
                                               project_id=project_id, selection=request.get("execution_policy_selection"))
-    raise ValueError("The portable fresh scientific opening requires the BSD charter.")
+    raise ValueError("The portable fresh scientific opening requires a supported project charter (BSD or Collatz).")
 
 
 def _require_host_text(value: Any, *, location: str) -> str:

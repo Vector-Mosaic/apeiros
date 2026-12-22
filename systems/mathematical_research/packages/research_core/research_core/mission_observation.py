@@ -64,8 +64,20 @@ def validate_observation_request(value: Mapping[str, Any]) -> dict[str, Any]:
         allowed.add("selection")
         # The scientific owner supplies the complete allowed read selections.
         # An operator query does not acquire a worker's lineage or write powers.
-        parsed = validate_research_read_request({"mode": "retrieve", "selection": request.get("selection")})
-        request["selection"] = deep_thaw(parsed["selection"])
+        parsed = validate_research_read_request(
+            {"mode": "retrieve", "selection": request.get("selection")}, observation=True,
+        )
+        selection = deep_thaw(parsed["selection"])
+        # The v1 observer reads one index at a time. Bind its implicit project
+        # scope before the Mission reader interprets omission as exploration
+        # across collections. Both forms sign the same project cursor.
+        if selection["mode"] in {"discover", "source_read", "discovery_status"}:
+            selection.setdefault("collection", "project")
+        elif selection["mode"] == "discover_batch":
+            scopes = {entry.setdefault("collection", "project") for entry in selection["queries"]}
+            if len(scopes) != 1:
+                raise ValueError("An observation batch reads one collection at a single snapshot.")
+        request["selection"] = selection
     elif operation == "exact_record":
         allowed |= {"handle", "source_evidence", "source_ordinal", "offset_bytes", "max_bytes"}
         if not isinstance(request.get("handle"), str) or not 1 <= len(request["handle"]) <= 2048:

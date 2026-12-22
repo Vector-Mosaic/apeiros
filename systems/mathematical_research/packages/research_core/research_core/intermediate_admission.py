@@ -27,7 +27,7 @@ from .json_support import canonical_json_bytes
 from .participant_authority import validated_participant_binding
 from .proof_criteria import validate_criterion_scope
 from .research_model import deep_freeze, deep_thaw
-from .scientific_target import BSD, RH, for_project, for_selector
+from .scientific_target import RH, for_project, for_selector
 
 
 INTERMEDIATE_CASE_PREFIX = "evidence:intermediate-admission-case:"
@@ -336,8 +336,8 @@ class IntermediateCase(_IntermediateRecord):
     def __post_init__(self) -> None:
         _check_claim_change(self)
         if self.second_judgment_reason is not None:
-            if for_project(self.project_id) != BSD:
-                raise ValueError("Optional second judgment is a BSD intermediate admission policy")
+            if not for_project(self.project_id).single_review_intermediates:
+                raise ValueError("This project already requires a separate intermediate judgment")
             _text(self.second_judgment_reason, "second_judgment_reason")
         object.__setattr__(self, "opened_by", validated_participant_binding(self.opened_by))
         object.__setattr__(self, "source_closure", _typed_rows(self.source_closure, AdmissionOwnerRevisionRef, "source_closure"))
@@ -381,8 +381,9 @@ class IntermediateSecondJudgmentRequest(_IntermediateRecord):
     target_selector: str
 
     def __post_init__(self) -> None:
-        if for_selector(self.target_selector) != BSD or type(self.candidate_ref) is not CandidateA1Ref:
-            raise ValueError("A second judgment request requires a BSD intermediate Candidate")
+        if (not for_selector(self.target_selector).single_review_intermediates
+                or type(self.candidate_ref) is not CandidateA1Ref):
+            raise ValueError("A second judgment request requires an eligible intermediate Candidate")
         _check_evidence_ref(self.case_ref, INTERMEDIATE_CASE_PREFIX)
         _text(self.second_judgment_reason, "second_judgment_reason")
         object.__setattr__(self, "requested_by", validated_participant_binding(self.requested_by))
@@ -412,11 +413,11 @@ class IntermediateReview(_IntermediateRecord):
 
     def __post_init__(self) -> None:
         target = for_selector(self.target_selector)
-        if self.review_policy is not None and (target != BSD or self.review_policy != "single_review"):
+        if self.review_policy is not None and (not target.single_review_intermediates or self.review_policy != "single_review"):
             raise ValueError("Unknown intermediate Review policy for this project")
         if self.second_judgment_reason is not None:
             if self.review_policy != "single_review":
-                raise ValueError("Only a BSD single-review policy can request a second judgment")
+                raise ValueError("Only a single-review policy can request a second judgment")
             _text(self.second_judgment_reason, "second_judgment_reason")
         if type(self.candidate_ref) is not CandidateA1Ref:
             raise ValueError("Review requires its exact Candidate")
@@ -465,7 +466,7 @@ def second_judgment_reason(case: IntermediateCase, reviews, request=None) -> str
 def requires_separate_decision(case: IntermediateCase, reviews, request=None) -> bool:
     # Older Reviews were commissioned under the two-officer process. This
     # preserves that commitment even if a successor resolves an objection.
-    return (for_project(case.project_id) != BSD
+    return (not for_project(case.project_id).single_review_intermediates
             or any(review.review_policy is None for review in reviews)
             or second_judgment_reason(case, reviews, request) is not None)
 
@@ -534,8 +535,9 @@ class PublishedClaim(_IntermediateRecord):
         _check_evidence_ref(self.case_ref, INTERMEDIATE_CASE_PREFIX)
         _check_evidence_ref(self.review_ref, INTERMEDIATE_REVIEW_PREFIX)
         if self.decision_ref is None:
-            if for_project(self.project_id) != BSD or self.decision_limitations or self.decision_non_inferences:
-                raise ValueError("a direct reviewed publication can contain only the BSD reviewer's qualifications")
+            if (not for_project(self.project_id).single_review_intermediates
+                    or self.decision_limitations or self.decision_non_inferences):
+                raise ValueError("a direct publication requires a single-review policy and only the reviewer's qualifications")
         else:
             _check_evidence_ref(self.decision_ref, INTERMEDIATE_DECISION_PREFIX)
             if self.decision_ref.evidence_id != intermediate_decision_id(self.case_ref):

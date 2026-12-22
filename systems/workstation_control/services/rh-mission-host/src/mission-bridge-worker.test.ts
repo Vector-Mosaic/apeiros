@@ -152,6 +152,44 @@ function complete(id: string, overrides: Frame = {}): Frame {
   return { type: 'complete', id, ordinal: ordinalFor(id), code: 0, signal: null, stdout: '', stderr: '', stderrTruncated: false, ...overrides }
 }
 
+test('Forked bridge forwards only a distinct archive explicitly enrolled for this project', async t => {
+  const keys = ['RH_RESEARCH_DISCOVERY_SOCKET', 'RESEARCH_SHARED_LIBRARY_SOCKET',
+    'RESEARCH_ARCHIVE_SOCKET', 'RESEARCH_ARCHIVE_TARGET_PROJECT_ID']
+  for (const key of keys) {
+    const previous = process.env[key]
+    t.after(() => {
+      if (previous === undefined) delete process.env[key]
+      else process.env[key] = previous
+    })
+  }
+  process.env.RH_RESEARCH_DISCOVERY_SOCKET = '/run/project.sock'
+  process.env.RESEARCH_SHARED_LIBRARY_SOCKET = '/run/library.sock'
+  const archive = '/run/mission-archive.sock'
+  for (const [socket, target, enabled] of [
+    [archive, 'project.rh', true], [undefined, 'project.rh', false],
+    [archive, 'project.other', false], [archive, undefined, false],
+    ['relative.sock', 'project.rh', false], ['/run/../other.sock', 'project.rh', false],
+    ['/run/project.sock', 'project.rh', false], ['/run/library.sock', 'project.rh', false],
+    ['/' + 'x'.repeat(107), 'project.rh', false],
+  ] as const) {
+    if (socket === undefined) delete process.env.RESEARCH_ARCHIVE_SOCKET
+    else process.env.RESEARCH_ARCHIVE_SOCKET = socket
+    if (target === undefined) delete process.env.RESEARCH_ARCHIVE_TARGET_PROJECT_ID
+    else process.env.RESEARCH_ARCHIVE_TARGET_PROJECT_ID = target
+    const f = fixture()
+    await f.ready()
+    try {
+      const { env } = f.spawns[0]!.options as Parameters<WorkerSpawn>[2]
+      assert.equal(env.RH_RESEARCH_DISCOVERY_SOCKET, '/run/project.sock')
+      assert.equal(env.RESEARCH_SHARED_LIBRARY_SOCKET, '/run/library.sock')
+      assert.equal(env.RESEARCH_ARCHIVE_SOCKET, enabled ? archive : undefined)
+      assert.equal('RESEARCH_ARCHIVE_TARGET_PROJECT_ID' in env, false)
+    } finally {
+      await f.close()
+    }
+  }
+})
+
 test('File pack readiness transfers a single admission decision while the worker retains the child', async () => {
   const f = fixture()
   await f.ready()

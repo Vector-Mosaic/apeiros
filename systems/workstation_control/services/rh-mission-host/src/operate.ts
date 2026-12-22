@@ -7,7 +7,12 @@ import { fileURLToPath } from 'node:url'
 import { readMissionHostConfigFromEnvironment, type MissionHostConfig } from './config.js'
 import { errorClassForLog, runMissionHostProcess, serializeErrorForLog } from './main.js'
 import { resolveParticipantInstructions } from './participant-instructions.js'
-import { BSD_PROJECT_ID } from './scientific-project.js'
+import { BSD_PROJECT_ID, COLLATZ_PROJECT_ID, scientificProject } from './scientific-project.js'
+
+const SUPPORTED_MISSIONS: Readonly<Record<string, string>> = {
+  [BSD_PROJECT_ID]: 'mission.bsd.autonomous.1',
+  [COLLATZ_PROJECT_ID]: 'mission.collatz.autonomous.1',
+}
 
 export const usage = [
   'node dist/operate.js --dry-run | start --allow-provider-requests | status | pause | resume <pause-id> | operation <id>',
@@ -38,9 +43,10 @@ export function parseOperatorCommand(args: string[]): Command | 'help' | 'check'
 function controlBinding(env: NodeJS.ProcessEnv): { directory: string; binding: Binding } {
   const directory = env.RH_MISSION_HOST_RUNTIME_DIR, workspace = env.RH_MISSION_HOST_WORKSPACE_ROOT
   const release = env.RH_MISSION_HOST_RELEASE_COMMIT, mission = env.RH_MISSION_HOST_MISSION_ID
-  if (env.RH_MISSION_HOST_PROJECT_ID !== BSD_PROJECT_ID || mission !== 'mission.bsd.autonomous.1' ||
+  const projectId = env.RH_MISSION_HOST_PROJECT_ID
+  if (!projectId || SUPPORTED_MISSIONS[projectId] !== mission ||
       !release || !/^[a-f0-9]{40}$/.test(release) || !workspace || !path.isAbsolute(workspace) ||
-      !directory || !path.isAbsolute(directory)) throw new Error('Configure the installed BSD Mission binding in README.md')
+      !directory || !path.isAbsolute(directory)) throw new Error('Configure the installed BSD or Collatz Mission binding in README.md')
   return { directory, binding: { mission_id: mission, release_sha: release, workspace_root: workspace } }
 }
 
@@ -103,10 +109,11 @@ export function summarizeControl(command: Command, result: Record<string, unknow
 }
 
 function localInputs(config: MissionHostConfig) {
+  const subject = scientificProject(config.projectId)
   for (const role of ['role1', 'executive', 'researcher', 'helper', 'advisory', 'candidate_a1_reviewer',
     'admission_reviewer', 'admitter', 'closeout'] as const) resolveParticipantInstructions(config.repoRoot, role, config.projectId)
   for (const name of ['rh_role1', 'rh_investigation', 'rh_researcher', 'rh_helper', 'rh_historical', 'rh_restricted_review', 'fallback']) {
-    const file = path.join(path.dirname(config.serviceEntrypointPath), 'agent-roles', 'birch_swinnerton_dyer', name + '.toml')
+    const file = path.join(path.dirname(config.serviceEntrypointPath), 'agent-roles', subject.completeTarget, name + '.toml')
     const stat = fs.lstatSync(file)
     if (!stat.isFile() || stat.uid !== 0 || (stat.mode & 0o222) || stat.size === 0) throw new Error('Build and seal each role carrier')
   }
@@ -142,7 +149,8 @@ async function main(args: string[]) {
   if (!local.private_login_file_present) throw new Error('Use Codex login with your dedicated file-backed home first')
   // No unrelated credentials, discovery paths or account settings enter native children.
   const keep = new Set(['HOME', 'CODEX_HOME', 'USER', 'LANG', 'LC_ALL', 'TZ',
-    'RH_RESEARCH_DISCOVERY_SOCKET', 'RESEARCH_SHARED_LIBRARY_SOCKET'])
+    'RH_RESEARCH_DISCOVERY_SOCKET', 'RESEARCH_SHARED_LIBRARY_SOCKET',
+    'RESEARCH_ARCHIVE_SOCKET', 'RESEARCH_ARCHIVE_TARGET_PROJECT_ID'])
   for (const key of Object.keys(process.env)) if (!keep.has(key)) delete process.env[key]
   process.env.PATH = '/usr/bin:/bin'
   process.umask(0o077)

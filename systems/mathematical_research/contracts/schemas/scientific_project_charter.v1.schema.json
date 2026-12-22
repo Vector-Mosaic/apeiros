@@ -1,9 +1,49 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Birch and Swinnerton-Dyer canonical scientific state",
+  "title": "Canonical scientific state for a charter-based project",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "kind", "project", "target", "sources"],
+  "oneOf": [
+    {
+      "properties": {
+        "project": {
+          "properties": {
+            "id": {"const": "project.birch_swinnerton_dyer"},
+            "active_target": {"const": "claim.BSD-RANK"},
+            "admitted_result": {"properties": {"target": {"const": "birch_swinnerton_dyer"}}}
+          }
+        },
+        "target": {
+          "properties": {
+            "id": {"const": "claim.BSD-RANK"},
+            "quantifier": {"const": "for_every_elliptic_curve_over_Q"},
+            "left_hand_side": {"const": "order_of_vanishing_of_L(E,s)_at_s=1"},
+            "right_hand_side": {"const": "rank_over_Z_of_E(Q)_modulo_torsion"}
+          }
+        }
+      }
+    },
+    {
+      "properties": {
+        "project": {
+          "properties": {
+            "id": {"const": "project.collatz"},
+            "active_target": {"const": "claim.COLLATZ"},
+            "admitted_result": {"properties": {"target": {"const": "collatz"}}}
+          }
+        },
+        "target": {
+          "properties": {
+            "id": {"const": "claim.COLLATZ"},
+            "quantifier": {"const": "for_every_positive_integer"},
+            "left_hand_side": {"const": "T^k(n)_for_some_integer_k_at_least_zero"},
+            "right_hand_side": {"const": "1"}
+          }
+        }
+      }
+    }
+  ],
   "properties": {
     "schema_version": {"type": "integer", "const": 1},
     "kind": {"const": "mathematical_research_project_preparation"},
@@ -24,10 +64,10 @@
         }
       ],
       "properties": {
-        "id": {"const": "project.birch_swinnerton_dyer"},
+        "id": {"type": "string"},
         "title": {"$ref": "#/$defs/text"},
         "proof_status": {"enum": ["incomplete", "proved", "disproved"]},
-        "active_target": {"const": "claim.BSD-RANK"},
+        "active_target": {"type": "string"},
         "admitted_result": {"$ref": "#/$defs/admittedResult"}
       }
     },
@@ -39,11 +79,11 @@
         "proof_criterion", "counterexample_criterion", "related_refinement", "source_ref"
       ],
       "properties": {
-        "id": {"const": "claim.BSD-RANK"},
+        "id": {"type": "string"},
         "objective": {"$ref": "#/$defs/text"},
-        "quantifier": {"const": "for_every_elliptic_curve_over_Q"},
-        "left_hand_side": {"const": "order_of_vanishing_of_L(E,s)_at_s=1"},
-        "right_hand_side": {"const": "rank_over_Z_of_E(Q)_modulo_torsion"},
+        "quantifier": {"type": "string"},
+        "left_hand_side": {"type": "string"},
+        "right_hand_side": {"type": "string"},
         "proof_criterion": {"$ref": "#/$defs/text"},
         "counterexample_criterion": {"$ref": "#/$defs/text"},
         "related_refinement": {"$ref": "#/$defs/text"},
@@ -73,7 +113,7 @@
       "additionalProperties": false,
       "required": ["target", "disposition", "theorem_or_counterexample_claim", "candidate_ref", "admission_decision_ref"],
       "properties": {
-        "target": {"const": "birch_swinnerton_dyer"},
+        "target": {"type": "string"},
         "disposition": {"enum": ["proved", "disproved"]},
         "theorem_or_counterexample_claim": {"$ref": "#/$defs/text"},
         "candidate_ref": {

@@ -217,7 +217,8 @@ export async function unloadedNativeFamily(execution:ParticipantExecutionRecord,
   check(execution.executionId===selector.execution_id && execution.nativeThreadId===selector.native_thread_id && execution.nativeCustodyId===selector.custody_id
     && failure.execution_id===execution.executionId && failure.site==='hold_native' && failure.phase==='suspending'
     && failure.outcome==='unresolved' && failure.error_class==='JsonRpcResponseError' && execution.phase==='suspending'
-    && execution.request.mode==='goal' && row.phase===execution.phase && execution.nativeHelpers && !execution.closedNativeCustodies[selector.custody_id]
+    && execution.request.mode==='goal' && execution.continuation===undefined && row.continuation===undefined
+    && row.phase===execution.phase && execution.nativeHelpers && !execution.closedNativeCustodies[selector.custody_id]
     && same(row.failure,execution.failure) && same(row.lastNativeState,execution.lastNativeState)
     && same(row.requestBindingMetadata,participantRequestBindingMetadata(execution.request)), 'participant_changed')
   for(const k of ['executionId','participantId','nativeThreadId','nativeCustodyId','workspaceRoot','assignmentId','responsibilityId','launchId','dispatchId','role'] as const) {

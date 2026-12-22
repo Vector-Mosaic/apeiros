@@ -672,9 +672,9 @@ The permission model, contribution/maintenance distinction, developed
 treatment of disputed corrections, effective-time authority, continuing scoped
 delegation and independent/atomic recovery boundaries are selected. Assignment,
 custody, control and retirement have their fuller applying owners. Exact native
-realization, schemas, qualification, deployment and resource choices remain
-distinct work; the current single-executive mechanisms do not prove this
-multi-participant target operational.
+realization, schemas, qualification, deployment and resource choices have
+distinct owners. [Status](../../../operators.md)
+records the scope of implementation and qualification.
 
 The design preserves distributed scientific judgment, maintained shared
 understanding and clear effective responsibility together. Contributions need

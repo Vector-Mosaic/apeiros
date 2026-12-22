@@ -11,6 +11,7 @@ class ScientificTarget:
     title: str
     a1_classification: str
     short_name: str
+    single_review_intermediates: bool = False
 
     @property
     def truth_non_inference(self) -> str:
@@ -27,8 +28,16 @@ BSD = ScientificTarget(
     "project.birch_swinnerton_dyer", "birch_swinnerton_dyer", "claim.BSD-RANK",
     "For every elliptic curve E over Q, the rank of E(Q) equals the order of vanishing of its Hasse–Weil L-function at s = 1.",
     "Birch and Swinnerton-Dyer conjecture", "purported_complete_target_proof_or_disproof", "BSD",
+    single_review_intermediates=True,
 )
-TARGETS = (RH, BSD)
+COLLATZ = ScientificTarget(
+    "project.collatz", "collatz", "claim.COLLATZ",
+    "For every positive integer n, some nonnegative integer k satisfies T^k(n) = 1, "
+    "where T(n) = n/2 for even n and T(n) = 3n + 1 for odd n.",
+    "Collatz conjecture", "purported_complete_target_proof_or_disproof", "Collatz",
+    single_review_intermediates=True,
+)
+TARGETS = (RH, BSD, COLLATZ)
 
 
 def for_project(project_id: str) -> ScientificTarget:

@@ -1,10 +1,14 @@
 //! Actual owned JSONL transport with a deterministic numerical fixture.
 //! The installed CUDA model has separate staging/host qualification.
-use rh_research_discovery::embeddings::{EmbeddingConfig, EmbeddingProcess, VectorEncoding};
+use rh_research_discovery::embeddings::{
+    EmbeddingConfig, EmbeddingProcess, ProductiveOperation, VectorEncoding,
+};
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 struct Fixture(PathBuf);
@@ -28,10 +32,18 @@ for line in sys.stdin:
  v={'status':'ok','id':r['id'],'recipe_id':'embedding','dimensions':2,'reranker_recipe_id':pin}
  if op=='describe':
   if mode=='wrong-handshake':v['reranker_recipe_id']='3'*64
+  if mode in ('lifetime','lost-finish'):
+   v['worker']=dict(productive_work_lifetime=True,max_request_bytes=65536,max_response_bytes=65536)
+ elif op=='finish_productive_work':
+  assert mode in ('lifetime','lost-finish')
+  if mode=='lost-finish':break
+  v['productive_work']=False
  elif op=='prewarm':
   assert r['reranker_recipe_id']==pin
   v.update(model_loaded=True,prewarm_state='warm',reranker_model_loaded=mode!='cold-reranker')
  elif op=='rerank':
+  if mode in ('lifetime','lost-finish') and r.get('productive_operation'):
+   with Path('starts').open('a') as f:f.write('start\n')
   assert r['reranker_recipe_id']==pin
   assert r['query']=='positive measure'
   assert r['texts']==['f(x)=∫ exp(-xt) μ(dt)','signed measure']
@@ -70,6 +82,67 @@ impl Drop for Fixture {
 
 fn documents() -> Vec<String> {
     vec!["f(x)=∫ exp(-xt) μ(dt)".into(), "signed measure".into()]
+}
+
+#[test]
+fn overlapping_operations_return_before_another_inference_releases_the_process() {
+    let f = Fixture::new();
+    let p = Arc::new(Mutex::new(f.process("lifetime")));
+    let start = || {
+        ProductiveOperation::begin(Some(p.clone()))
+            .unwrap()
+            .unwrap()
+    };
+    let first = start();
+    let last = start();
+    let mut runtime = p.lock().unwrap();
+    runtime.rerank("positive measure", &documents()).unwrap();
+    // Hold the actual process lock as the second query would during scoring.
+    // A nonfinal release must not wait for a response to that query.
+    let (tx, rx) = mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        drop(first);
+        tx.send(()).unwrap();
+    });
+    let finished = rx.recv_timeout(Duration::from_secs(3));
+    runtime.rerank("positive measure", &documents()).unwrap();
+    drop(runtime);
+    thread.join().unwrap();
+    finished.expect("a completed query blocked behind another query");
+    assert_eq!(fs::read_to_string(f.0.join("starts")).unwrap(), "start\n");
+    assert_eq!(
+        fs::read_to_string(f.0.join("calls")).unwrap(),
+        "describe\nrerank\nrerank\n"
+    );
+    drop(last);
+    drop(start()); // No numerical request, so no extra worker notification.
+    assert_eq!(
+        fs::read_to_string(f.0.join("calls")).unwrap(),
+        "describe\nrerank\nrerank\nfinish_productive_work\n"
+    );
+}
+
+#[test]
+fn lost_final_acknowledgement_closes_the_connection_before_next_work() {
+    let f = Fixture::new();
+    let p = Arc::new(Mutex::new(f.process("lost-finish")));
+    for _ in 0..2 {
+        let _work = ProductiveOperation::begin(Some(p.clone()))
+            .unwrap()
+            .unwrap();
+        p.lock()
+            .unwrap()
+            .rerank("positive measure", &documents())
+            .unwrap();
+    }
+    assert_eq!(
+        fs::read_to_string(f.0.join("calls")).unwrap(),
+        "describe\nrerank\nfinish_productive_work\n".repeat(2)
+    );
+    assert_eq!(
+        fs::read_to_string(f.0.join("starts")).unwrap(),
+        "start\nstart\n"
+    );
 }
 
 #[test]

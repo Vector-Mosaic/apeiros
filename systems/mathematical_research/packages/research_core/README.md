@@ -29,7 +29,9 @@ foundation=(python3 -IB tools/apeiros.py run -- python3 -IB scripts/tools/prepar
 ```
 
 Check for `prepared_inactive`, `operating_mode` equal to
-`inactive_foundation`, project commit 0 and a null writer epoch. Preparing
+`inactive_foundation`, project commit 0 and a null writer epoch. Pass
+`--project-id project.collatz` to prepare the Collatz foundation instead of the
+default BSD charter. Preparing
 the same foundation again checks the existing binding. A different source
 or another project cannot silently adopt it. The command leaves the
 workspace in the directory named by `$state`. Choose persistent storage
@@ -48,7 +50,8 @@ opens a different fresh workspace. Give it an absent path.
 | What is the target and how is it pinned? | [Target](research_core/scientific_target.py) · [Snapshot](research_core/canonical_snapshot.py) · [Opening](research_core/opening_science.py) |
 | How does one participant's operation enter the system? | [Interface](research_core/mission_interface.py) · [Operation contract](research_core/mission_operation_contract.py) |
 | What protects a writer and a transition? | [Operation lease](research_core/workspace_operation_lease.py) · [Store](research_core/workspace_store.py) · [Organization](research_core/mission_organization.py) |
-| How do scientific records and derived indexes relate? | [Evidence](research_core/evidence_store.py) · [Native dispatch](research_core/native_store.py) · [Index implementation](native_index_engine/src/lib.rs) · [Discovery feed](research_core/discovery_feed.py) |
+| How do scientific records and derived indexes relate? | [Evidence](research_core/evidence_store.py) · [Native dispatch](research_core/native_store.py) · [Index implementation](native_index_engine/src/lib.rs) · [Discovery feed](research_core/discovery_feed.py) · [Collections](research_core/discovery_collections.py) |
+| How do researchers compare revisions or trace contributions? | [Scientific comparison](research_core/scientific_comparison.py) · [Contribution retrieval](research_core/contribution_retrieval.py) · [Research decisions](research_core/research_decisions.py) |
 | What can a reviewer actually do? | [Formal assignment](research_core/formal_assignment.py) · [Intermediate authority](research_core/intermediate_admission_authority.py) · [Complete claim](research_core/complete_claim_admission.py) |
 
 Core implementations also contain readers and recovery helpers for earlier

@@ -102,6 +102,8 @@ def _default_repo_root() -> Path:
 
 # Every retained Candidate payload binds the exact schema bytes it used.
 _HISTORICAL_SCHEMAS = {
+    (4, "b3cea2e3cf36c66e555b4a800317ffd8f1a1106891a47292e2186be0132e8943"): "candidate_revision.v4.rh-bsd.schema.json",
+    (5, "679d553afa50934f376cce5e04bf4aea7ae38410828c3f5bd82926facf24a1f8"): "candidate_revision.v5.rh-bsd.schema.json",
     (4, "039e44afc684cbe76122372a5b6bd1523fc2847b9671e60603a88574ac8c8ffd"): "candidate_revision.v4.three-target.schema.json",
     (4, "2d72d6a71d2a61d60f2423fac6788f413d4b05e04eb199760a9f9d1dc82f6126"): "candidate_revision.v4.rh-only.schema.json",
     (4, "9dd71a036efb00ebe7919d79943364304af67fed773be69f7cdba941dbb90309"): "candidate_revision.v4.letter-initial-candidate.schema.json",

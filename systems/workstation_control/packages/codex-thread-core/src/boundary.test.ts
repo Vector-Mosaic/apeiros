@@ -201,7 +201,11 @@ function createVersionCanaryCodexCli(
     "import readline from 'node:readline'",
     ...(toolExclusionsReadback ? [
       "import { writeFileSync } from 'node:fs'",
-      `writeFileSync(${JSON.stringify(toolExclusionsReadback)}, JSON.stringify(process.env.VM_RH_MANAGED_DYNAMIC_TOOL_EXCLUSIONS ?? null))`,
+      `writeFileSync(${JSON.stringify(toolExclusionsReadback)}, JSON.stringify({`,
+      '  exclusions: process.env.VM_RH_MANAGED_DYNAMIC_TOOL_EXCLUSIONS ?? null,',
+      "  readers: ['RH_RESEARCH_DISCOVERY_SOCKET', 'RESEARCH_SHARED_LIBRARY_SOCKET',",
+      "    'RESEARCH_ARCHIVE_SOCKET', 'RESEARCH_ARCHIVE_TARGET_PROJECT_ID'].filter(key => key in process.env),",
+      '}))',
     ] : []),
     `const userAgent = ${JSON.stringify(userAgent)}`,
     `const ultraPolicy = ${JSON.stringify(ultraPolicy)}`,
@@ -1299,7 +1303,16 @@ test('root/helper reasoning is normalized per launch and unrelated boundaries do
   }
 })
 
-test('the spawned App Server receives only the selected execution tool exclusions', async t => {
+test('the spawned App Server receives only selected tool exclusions and no private Discovery routes', async t => {
+  for (const name of ['RH_RESEARCH_DISCOVERY_SOCKET', 'RESEARCH_SHARED_LIBRARY_SOCKET',
+    'RESEARCH_ARCHIVE_SOCKET', 'RESEARCH_ARCHIVE_TARGET_PROJECT_ID']) {
+    const value = process.env[name]
+    process.env[name] = 'host-only'
+    t.after(() => {
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    })
+  }
   const key = 'VM_RH_MANAGED_DYNAMIC_TOOL_EXCLUSIONS'
   const inherited = process.env[key]
   process.env[key] = JSON.stringify({ executionId: 'unrelated', tools: ['rh_mission'] })
@@ -1322,7 +1335,8 @@ test('the spawned App Server receives only the selected execution tool exclusion
     })
     try {
       await boundary.start()
-      const observed = JSON.parse(fs.readFileSync(readback, 'utf8'))
+      const { exclusions: observed, readers } = JSON.parse(fs.readFileSync(readback, 'utf8'))
+      assert.deepEqual(readers, [])
       if (selection?.tools.length) {
         assert.equal(typeof observed, 'string')
         assert.deepEqual(JSON.parse(observed), selection)

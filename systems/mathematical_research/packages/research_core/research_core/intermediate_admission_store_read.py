@@ -18,6 +18,7 @@ from .intermediate_admission import (
 )
 from .owner_content_access import _index
 from .owner_content_index import inventory_directory_key
+from .scientific_target import for_project
 
 
 def _metadata(connection):
@@ -67,6 +68,9 @@ def _typed_record(connection, ref, record_type, *, metadata, origin, cas):
         raise ws.WorkspaceIntegrityError("Intermediate admission Evidence differs from its typed record") from exc
     if record.ref != ref or getattr(record, "project_id", metadata["project_id"]) != metadata["project_id"]:
         raise ws.WorkspaceIntegrityError("Intermediate admission Evidence differs from its scoped reference")
+    if (isinstance(record, (IntermediateReview, IntermediateDecision, IntermediateSecondJudgmentRequest))
+            and record.target_selector != for_project(metadata["project_id"]).selector):
+        raise ws.WorkspaceIntegrityError("Intermediate judgment differs from the Store's scientific target")
     journal = ws._validated_commit_envelope(connection, project_id=metadata["project_id"], commit_no=origin)
     if journal is None:
         raise ws.WorkspaceIntegrityError("Intermediate record lacks its creating commit")

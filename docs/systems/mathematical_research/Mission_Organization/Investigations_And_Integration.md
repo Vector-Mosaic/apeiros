@@ -86,6 +86,32 @@ leaders do not make that contradiction harmless. Role1 may select a conjectural
 possibility for investigation without declaring it true; organizational authority
 does not supply mathematical warrant.
 
+### Deciding between different accounts of the problem
+
+Role1 can invite an investigation executive to decide how the target should
+be understood, including whether a difficulty central to current Strategy
+needs to be overcome at all. An executive can propose a different allocation
+and direct independent work within its own mandate. When useful, let that
+judgment develop before inviting comparison with Role1's view. Give each
+proposal enough room to state the problem in the author's own terms.
+
+At a real allocation decision, compare the relevant alternatives, including
+ideas outside the selected questions. What has changed in the mathematics?
+Would a line expose a limitation, supply an ingredient shared by several
+investigations or enable a different attack? Follow the actual work to see
+which proposals are compatible, which genuinely compete for resources and
+what losing a line would cost. A common citation cannot settle the question.
+An omitted link cannot settle it either.
+
+Keep useful dissent and earlier reasoning attributable in the scientific
+account, with qualifications and exact support where they matter. Role1
+can select a different direction while leaving that alternative available
+for reconsideration. No vote, routine consultation round or wait for every
+proposal is required. The effective Strategy governs the whole Mission.
+The responsible holder separately makes any needed changes to actual work.
+Each executive retains its own authority and must correct affected reliance
+even while disagreement about future work remains.
+
 ### Integration is more than collecting correct outputs
 
 Consider a schematic route requiring **one admissible construction satisfying

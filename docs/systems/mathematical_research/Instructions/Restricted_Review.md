@@ -81,12 +81,15 @@ An invalidating disposition requires a concrete mathematical defect with the rel
 
 For an intermediate claim, put the mathematical derivation in `review_finding`,
 identify its sources in `cited_basis`, and record the qualifications future
-researchers need. In ordinary BSD cases, submitting `no_material_objection`
-publishes the exact claim and its qualifications after the Store checks the
-current premises. Check the returned publication before relying on it. If a
-pivotal issue warrants a separate judgment, state that specific issue in
+researchers need. Check the effect of your assigned Review. Where one favorable
+Review can authorize publication, submitting `no_material_objection` ordinarily
+publishes the exact claim and its qualifications within the Mission after the
+Store checks the current premises. Check the returned publication before
+relying on it. If a pivotal issue warrants a separate judgment, state it in
 `second_judgment_reason` with your submission and tell Role1 the case reference.
 A request by either you or Role1 reserves the decision for a separate admitter.
+When a project or prior Review already requires a separate admitter, the
+Review preserves that requirement without a new request.
 Where the reviewed claim has a material objection, record that objection and
 the mathematics behind it. Publication is blocked until the objection is resolved.
 If your retained native Admission tool lacks the reason field, use

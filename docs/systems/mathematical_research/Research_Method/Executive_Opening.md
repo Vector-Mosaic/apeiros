@@ -65,6 +65,32 @@ concerns where depth contributes to the research, including discoveries whose
 relevance emerges only during examination. The current question does not have
 exclusive authority to determine what deserves attention.
 
+## Forming a view before encountering the current account
+
+Role1 can entrust a genuinely new investigation with developing its own
+understanding of the objective, even when a mature program already exists.
+The new executive can begin from the governing purpose, mandate, indispensable
+definitions and corrections, scientific standards and operational facts.
+It may work out what it finds difficult and why, question the need for an
+intermediate result or try an idea before seeing the prevailing account.
+It can draw on mathematics outside the Mission or consult the accumulated
+work immediately. The scientific purpose of this choice is to give another
+judgment room to develop.
+
+Only unsolicited mathematical framing is deferred. The executive can recover
+the full current orientation at any time. When comparing approaches, and in
+time for consequential research commitments, engage the complete Strategy,
+independently maintained scientific Context and wider mathematics as below.
+If a decision depends on existing work, recover its real constraints before
+making that decision. A surprising correction may matter immediately. Preserve
+that correction even if it reveals part of another approach.
+
+Role1 and successors assume actual continuing obligations. They receive
+the developed position from the outset. A resumed investigator continues
+from what it has already encountered. Changing a mandate, pausing execution
+or renewing a conversation cannot undo that exposure. A participant may
+reconsider everything about an approach even after reading it.
+
 ## Inheriting a research position
 
 The executive inherits a research position, not merely instructions for the next

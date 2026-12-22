@@ -9,6 +9,7 @@ export function verifyClosedRetiredPreflight(execution: ParticipantExecutionReco
   const failure = execution.failure, last = execution.lastNativeState
   if (!failure || execution.pendingStoppedRecovery || execution.role !== 'executive' || execution.assignmentId !== null
       || execution.phase !== 'unknown' || execution.disposition !== 'stop' || execution.request.mode !== 'goal'
+      || execution.continuation !== undefined || row.continuation !== undefined
       || failure.stage !== 'request_binding' || failure.site !== 'request_binding' || failure.execution_id !== execution.executionId
       || failure.recovery_code !== 'instruction_source_invalid' || failure.native_submission_started !== false
       || failure.recovery_required !== true || failure.native_boundary_closed !== true || failure.outcome !== 'unresolved'

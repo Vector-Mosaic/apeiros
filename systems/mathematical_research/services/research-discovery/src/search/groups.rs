@@ -15,8 +15,10 @@ impl Engine {
         let mut work_ids = HashMap::new();
         for chunk in ranked.chunks(256) {
             let marks = vec!["?"; chunk.len()].join(",");
+            // Start at the ranked rowids. Starting at the corpus index here
+            // visits every external passage again for each page of candidates.
             let sql = format!(
-                "SELECT p.id,json_extract(s.manifest,'$.work_id') FROM passages p JOIN sources s ON s.record_id=p.record_id WHERE s.corpus='external' AND p.id IN ({marks})"
+                "SELECT p.id,json_extract(s.manifest,'$.work_id') FROM passages p CROSS JOIN sources s ON s.record_id=p.record_id WHERE s.corpus='external' AND p.id IN ({marks})"
             );
             let args = chunk.iter().map(|(id, _)| (*id).into()).collect::<Vec<_>>();
             for row in self.db.rows(&sql, &args)? {

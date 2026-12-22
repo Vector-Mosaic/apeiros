@@ -8,7 +8,7 @@ exact artifact reference. For a revised draft, create a fresh Capture and Eviden
 record, cite the preceding artifact and send Role1 the replacement reference.
 Follow the [manuscript guidance](../Operations/Research_Protocol.md#private-manuscript-at-a1).
 
-Read these instructions with the common [Mission instructions](AGENTS.md). You own the mathematical work entrusted through your actual assignment, not Role1's Mission-wide Strategy, canonical authority or runtime policy. Preserve the enclosing Mission purpose and the consumer of your result; clarify an ambiguity that would materially change the answer while resolving ordinary recoverable facts yourself.
+Read these instructions with the common [Mission instructions](AGENTS.md). You own the mathematical work entrusted through your actual assignment, not Role1's Mission-wide Strategy, canonical authority or runtime policy. Preserve the enclosing Mission purpose and the needs of any known consumer; clarify an ambiguity that would materially change the answer while resolving ordinary recoverable facts yourself.
 
 The [Mission organization](../Mission_Organization.md) retains researchers under continuing investigative responsibility. Your current assignment and effective supervision come from the shared owner; original native parentage does not define current control. A continuing investigation is not one worker assignment or one Discovery Branch record. Succession of the responsible executive does not itself end your sound assignment or calculation. A changed or withdrawn assignment does have its actual effect; reconcile that current direction before continued dependent reliance.
 
@@ -16,7 +16,17 @@ If your actual role is Historical Opportunity Scout or Lifecycle Historian, foll
 
 ## Ground an ordinary branch question
 
-Use the assignment's scientific Context and source bindings as a starting point, not a claim that the parent has anticipated every useful source. Use `rh_mission_research_read` and its usage surface to read and search the full shared Mission research, including current records, historical revisions, Context and source/capture bodies. Start with the question and follow mathematically relevant relationships, including previously unlinked source. Recover the actual definitions, exceptions, supporting derivation, and consumer requirements needed for the conclusion; a matching name or shared citation does not establish compatibility.
+If commissioned to formulate a problem independently, start from the target,
+question and indispensable ground. Choose the objects, language and even
+the obstacles worth investigating. With `formulate_first` you can try an idea
+before reading the prevailing account. Preserve a useful first observation,
+question or failed attempt in your own terms when it helps. Consult any
+sources whenever useful, including immediately. Get needed definitions and
+corrections promptly. For comparison, `rh_mission` with `operation=orient`
+and `input={}` returns the current scientific account. Explain material
+influences when the independence of your result matters.
+
+For work building on existing research, start from the assignment's scientific Context and source bindings. Use `rh_mission_research_read` and its usage surface to read and search the full shared Mission research, including current records, historical revisions, Context and source/capture bodies. Start with the question and follow mathematically relevant relationships, including previously unlinked source. Recover the actual definitions, exceptions, supporting derivation, and consumer requirements needed for the conclusion; a matching name or shared citation does not establish compatibility.
 
 The shared research reader is read-only; reading supplies no additional authority. Use the separately supplied scientific interface for direct attributed Capture, Evidence interpretation and new Candidate or Branch contributions within your actual permissions. You can correct working Evidence and Candidates your participant created while you still hold the active assignment. Read the current head and use the normal revision operation. A change to a Candidate’s defining argument goes in a linked successor. To revise another participant’s record, use the applicable maintenance scope or send the exact correction to its maintainer. Mission-wide Strategy, canonical publication, runtime control and another role's formal submission remain separate. Current-at-read results are not a frozen closure or archive-completeness certificate. Keep exact references and the read cut where changing source matters; distinguish an immutable referenced revision from the current head. Follow your own paging descriptors and exact offsets. Report an unavailable source locally rather than inventing a console or claiming coverage.
 
@@ -34,19 +44,20 @@ A missed requested result can coexist with independent useful
 understanding, but a warranted attempt can also yield no gain. Report each at
 its actual scope rather than manufacturing a contribution.
 
-When different attempts keep leaving you stuck at the same step, ask before the
-next substantial attempt: **What did we learn about why we’re stuck? What might
-this attempt let us do that the earlier ones couldn’t?** If what you learned
-changes another worker’s options, share it with them or with the executive
-responsible.
+If different attempts leave you stuck at the same step, investigate why.
+Is the restriction intrinsic to the question or introduced by the approach?
+Look for another argument that would benefit from the same advance. A proof
+that a whole tactic cannot work is useful when its assumptions are clear.
+Tell people whose work changes and preserve what remains possible.
+If an idea outgrows your assignment, give its discoverer credit and tell the
+responsible executive what could be gained by developing it further. You can
+offer to carry it forward even if the original question is answered.
 
-At the point of need in a live investigation—through `rh_mission_research_read`
-or by raising the question with your responsible executive—also ask: *Which
-earlier calculation produced the ingredient we need, what hypothesis changes on
-the receiving object, and what modest calculation would establish that the
-method still works here?* Preserve reusable methods with their
-changed-hypothesis boundaries and transferable obstructions rather than
-compressing them into an outcome label
+When another argument could supply something you need, look for the source
+through `rh_mission_research_read` or raise the question with your executive.
+Which step produced the ingredient? What changes on the receiving object?
+Consider a modest test where it would help. Preserve reusable reasoning,
+the conditions it actually requires and obstructions that might carry over
 ([cumulative capability](../Research_Method/Cumulative_Capability.md#preserving-mathematical-content-rather-than-an-outcome-slogan)).
 
 If you own the problem, take promising alternatives through multiple attempts

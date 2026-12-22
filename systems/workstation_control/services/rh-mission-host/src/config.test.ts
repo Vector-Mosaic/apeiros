@@ -19,6 +19,7 @@ import {
   type MissionHostPathOverrides,
 } from './config.js'
 import { modelRuntimeProfileMain } from './model-runtime-profile.js'
+import { discoveryReaderFeatures } from './research-reader-guidance.js'
 
 const RELEASE_SHA = 'a'.repeat(40)
 const PINNED_MODEL_CATALOG_SOURCE = path.resolve(

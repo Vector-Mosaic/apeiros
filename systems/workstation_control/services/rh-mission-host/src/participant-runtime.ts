@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 
-import { BSD_PROJECT_ID } from './scientific-project.js'
+import { scientificProject } from './scientific-project.js'
 import type { A1VisibleActor } from './participant-a1-archive.js'
 import type { DynamicToolSpec, ManagedCapacityObservation, ManagedCapacityWindow, ManagedParticipantCommandOperation, ManagedParticipantCommandOutcome, ManagedParticipantContinuingCommand, ManagedParticipantInputLocator,
   ManagedParticipantItemPage, ManagedParticipantItemPageRequest, ManagedParticipantState } from '../../../packages/codex-thread-core/dist/index.js'
@@ -859,6 +859,8 @@ export async function createParticipantRuntime(
       }))
       executions.push({ participantId: retained.participantId, executionId: retained.executionId,
         nativeThreadId: document.native_thread_id, responsibilityId: retained.responsibilityId, assignmentId: retained.assignmentId,
+        ...(retained.turnProgress ? { continuation: { state: retained.turnProgress.state,
+          phase: retained.phase, updatedAt: retained.updatedAt } } : {}),
         ...(observations.length ? { observation: observations[observations.length - 1], observations } : {}),
       })
     }
@@ -899,6 +901,11 @@ export async function createParticipantRuntime(
       acceptsInput: !closing && !closed && !control.isShuttingDown() && restrictions?.pauses.length === 0 && ['preparing', 'active'].includes(String(document.status))
         && ['materialized', 'running', 'suspending', 'suspended'].includes(execution.phase) && host.boundaryForExecution(execution.executionId) !== null }
   }
+  function reportDelivery(target: ParticipantDeliveryTarget, id: string, outcome: ParticipantInputOutcome, reconciled: boolean) {
+    try {
+      observer?.observeCorrespondence?.(host.lookupExecution(target.executionId), target, id, outcome, reconciled)
+    } catch { /* A lookup failure after native acceptance must not trigger a redelivery. */ }
+  }
   const communications = new ParticipantCommunications(path.join(config.runtimeDir, 'participant-communications'), {
     authorize: async (caller, target, effect, includeFormalCorrespondence) => {
       const authorization = await bridge.readOrganization({ mode: 'authorize_communication', ...target, effect,
@@ -917,11 +924,18 @@ export async function createParticipantRuntime(
       if (input.activeHelperTurn && !host.activeHelperNoticeAllowed(target, input.activeHelperTurn.custodyId)) {
         return { state: 'unavailable', reason: 'original_helper_is_not_accepting_a_notice' }
       }
-      return boundary.presentParticipantInput(target.nativeThreadId, input, {
+      // A direction can still enter held history when an ordinary model
+      // request would be unsafe, including a provider cooldown.
+      const progress = !input.activeHelperTurn ? host.lookupExecution(target.executionId)?.turnProgress : undefined
+      const heldOnly = progress && (progress.pending || ['cooldown', 'uncertain', 'blocked'].includes(progress.state))
+      const outcome = await boundary.presentParticipantInput(target.nativeThreadId, input, {
         onPrepared: locator => retainPrepared({ ...locator }),
-        requireHeld: input.requireHeld,
+        requireHeld: heldOnly ? true : input.requireHeld,
         activeHelperTurn: input.activeHelperTurn,
       })
+      reportDelivery(target, input.deliveryId, outcome, false)
+      if (!input.activeHelperTurn && outcome.state === 'accepted') await host.confirmParticipantInput(target.executionId, outcome.nativeTurnId)
+      return outcome
     },
     reconcile: async (target, deliveryId, prepared, originalActiveHelperTurn): Promise<ParticipantInputOutcome> => {
       // These serialized helper-only attempts cannot dispatch APPEND before the
@@ -939,7 +953,11 @@ export async function createParticipantRuntime(
       while (true) {
         const read = await boundary.reconcileParticipantInput(target.nativeThreadId, deliveryId, cursor,
           prepared === undefined ? undefined : { text: prepared.text, locator: prepared.locator as unknown as ManagedParticipantInputLocator })
-        if (read.result.state === 'accepted' || read.nextCursor === null) return read.result
+        if (read.result.state === 'accepted' || read.nextCursor === null) {
+          reportDelivery(target, deliveryId, read.result, true)
+          if (!originalActiveHelperTurn && read.result.state === 'accepted') await host.confirmParticipantInput(target.executionId, read.result.nativeTurnId)
+          return read.result
+        }
         if (seen.has(read.nextCursor)) throw new Error('participant_runtime_native_cursor_repeated')
         seen.add(read.nextCursor)
         cursor = read.nextCursor
@@ -1268,12 +1286,12 @@ export async function createParticipantRuntime(
   // This shape is authenticated by config.validateAdmissionRequestSchema and comes
   // from Core's admission_child_request_schema. Reuse its exact role-owned branches.
   const submissionBranches = config.admissionRequestSchema.oneOf as JsonObject[]
-  const bsdAdmission = config.projectId === BSD_PROJECT_ID
+  const { reviewPublishesIntermediate } = scientificProject(config.projectId)
   const admissionTool = (role: 'admission_reviewer' | 'admitter'): DynamicToolSpec => ({
     type: 'function', name: 'rh_mission_admission',
     description: role === 'admission_reviewer'
       ? 'Begin with mode=retrieve,page_size=1 from your root thread to open the assigned Case with its guidance. A corrected review must answer every indexed objection to the unchanged Case with exact sources.'
-        + (bsdAdmission ? ' For an ordinary intermediate Case a favorable Review publishes the exact claim with your qualifications. To request a separate admitter before publication, include the specific mathematical issue in second_judgment_reason. A1 retains its separate admitter.' : '')
+        + (reviewPublishesIntermediate ? ' For an ordinary intermediate Case a favorable Review publishes the exact claim with your qualifications. To request a separate admitter before publication, include the specific mathematical issue in second_judgment_reason. A1 retains its separate admitter.' : '')
       : 'Begin with mode=retrieve,page_size=1 from your root thread to open the assigned Case with guidance for the separate decision on the independent Review.',
     inputSchema: { oneOf: submissionBranches.filter(branch => {
       const properties = branch.properties as JsonObject
@@ -1294,7 +1312,7 @@ export async function createParticipantRuntime(
       type: 'object', properties: { participant_id: { type: 'string' }, assignment_revision: { type: 'integer', minimum: 1 } }, required: ['participant_id', 'assignment_revision'], additionalProperties: false } }
   const a1Review: DynamicToolSpec = { type: 'function', name: 'rh_mission_a1_review', description: 'Begin with mode=retrieve,page_size=1 from your root thread to open your assigned A1 with its guidance. Independent review and its evidence retain their actual Core owners.', inputSchema: config.candidateA1ReviewRequestSchema }
   const openCase: DynamicToolSpec = { type: 'function', name: 'rh_mission_admission_open', description: 'Role1 opens a Case over an exact Candidate revision. Intermediate review accepts a lemma or mathematical_statement. For a proposition derived from a construction, preserve the proposition as a linked Candidate first. Include the claim identity, expected head (null for a new claim), exact dependencies and mathematical reason. A complete claim about this Mission’s target requires its own admission-ready A1.'
-    + (bsdAdmission ? ' An ordinary favorable intermediate Review publishes the claim. For a pivotal issue, request a separate admitter by including second_judgment_reason in intermediate when opening, or by sending case_ref and second_judgment_reason before publication.' : ''),
+    + (reviewPublishesIntermediate ? ' An ordinary favorable intermediate Review publishes the claim. For a pivotal issue, request a separate admitter by including second_judgment_reason in intermediate when opening, or by sending case_ref and second_judgment_reason before publication.' : ''),
     inputSchema: config.participantAdmissionCaseInputSchema }
   const attempt: DynamicToolSpec = { type: 'function', name: 'rh_formal_attempt', description: 'Request the existing formal attempt preparation from the exact selected scientific bet; it does not certify a proof.', inputSchema: {
       type: 'object', properties: { selected_bet_sha256: { type: 'string', pattern: '^[a-f0-9]{64}$' }, correction_basis: { type: ['string', 'null'] } }, required: ['selected_bet_sha256', 'correction_basis'], additionalProperties: false } }
@@ -1669,6 +1687,7 @@ export async function createParticipantRuntime(
     },
   }, {
     admit: (admission, order, timings, waiting) => control.admit(admission, order, timings, waiting),
+    admitTurn: reserve => control.admitTurn(reserve),
     settle: (settlement, order, timings) => control.settle(settlement, order, timings),
     blocked: () => control.activationBlocked(),
     isShuttingDown: () => control.isShuttingDown() || closing || closed,

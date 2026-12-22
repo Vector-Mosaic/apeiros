@@ -1,5 +1,5 @@
 use rh_research_discovery::embeddings::EmbeddingConfig;
-use rh_research_discovery::population::INTERNAL_SCOPE;
+use rh_research_discovery::population::{INTERNAL_SCOPE, PopulationPlan};
 use rh_research_discovery::sqlite::Db;
 use rh_research_discovery::{Engine, sha256};
 use serde_json::{Value, json};
@@ -360,6 +360,165 @@ fn mission_population_withdraws_newly_restricted_text_without_blocking_other_wor
         )
         .unwrap(),
         0
+    );
+}
+
+fn planning_fixture() -> (Fixture, Value) {
+    let mut f = Fixture::new();
+    for (i, length) in [950, 102, 901, 100, 800, 103].iter().enumerate() {
+        f.ingest(internal(
+            i as i64 + 1,
+            &format!("{length} independent source"),
+            true,
+        ));
+    }
+    let script = f.root.join("pinned.py");
+    fs::write(&script, r#"import json,pathlib,sys
+for line in sys.stdin:
+ r=json.loads(line)
+ op=r['operation']
+ c=[int(t[:3]) for t in r.get('texts',[])]
+ out={'status':'ok','id':r['id'],'recipe_id':'mission-recipe','dimensions':2}
+ if op=='describe':
+  out['recipe']={'schema':'rh-mathematical-embedding-v1','device':'cuda'}
+ else:
+  with open('requests','a') as log: print(op,sorted(c),file=log)
+  out.update(token_counts=c,truncated=[False]*len(c))
+  if op=='embed':
+   mode=pathlib.Path('fail').read_text() if pathlib.Path('fail').exists() else ''
+   if mode=='different': c[0]+=1
+   if mode.startswith('oom'):
+    bad=c[:1] if mode=='oom-short' else [n+1 for n in c] if mode=='oom-changed' else c
+    out.update(status='error',error={'code':'cuda_out_of_memory','phase':'inference','retryable':True,'token_counts':bad,'padded_tokens':len(bad)*max(bad)})
+   else:
+    out.update(vectors=[[1.,0.] if n<500 else [0.,1.] for n in c],
+      metrics={'input_tokens':sum(c),'padded_tokens':len(c)*max(c)})
+ print(json.dumps(out),flush=True)
+"#).unwrap();
+    f.engine
+        .set_embedding_process(EmbeddingConfig {
+            argv: vec!["/usr/bin/python3".into(), script.to_str().unwrap().into()],
+            cwd: f.root.to_str().unwrap().into(),
+            recipe_id: "mission-recipe".into(),
+            dimensions: 2,
+            vector_encoding: Default::default(),
+            reranker_recipe_id: None,
+            rerank_candidates_per_pool: None,
+        })
+        .unwrap();
+    let selected = declare(&mut f, 10);
+    let mut prepare = mission_request(&selected, "population_prepare");
+    prepare["scan_batch_size"] = json!(100);
+    assert_eq!(f.engine.execute(prepare).unwrap()["remaining_texts"], 6);
+    let mut embed = mission_request(&selected, "population_embed");
+    embed["batch_size"] = json!(3);
+    (f, embed)
+}
+
+#[test]
+fn ordered_window_reuses_one_preflight_preserves_digests_and_rechecks_current_custody() {
+    let (mut f, request) = planning_fixture();
+    let PopulationPlan::Ordered(mut w) = f.engine.plan_population(&request, 6, 20).unwrap() else {
+        panic!()
+    };
+    assert_eq!(w.counts(), &[100, 102, 103, 800, 901, 950]);
+    let mut foreign = request.clone();
+    foreign["population_id"] = json!("wrong");
+    assert_eq!(
+        f.engine
+            .embed_population_window(&foreign, &mut w)
+            .unwrap_err()
+            .code,
+        "population_binding_mismatch"
+    );
+    let first = f.engine.embed_population_window(&request, &mut w).unwrap();
+    assert_eq!(first["token_counts"], json!([100, 102, 103]));
+    assert_eq!(first["metrics"]["padded_tokens"], 309);
+    assert_eq!(w.counts(), &[800, 901, 950]);
+    f.engine
+        .execute(
+            json!({"operation":"set_source_state","source_id":"internal-revision-1",
+        "availability":"quarantined","notices":[]}),
+        )
+        .unwrap();
+    let status = f.engine.embed_population_window(&request, &mut w).unwrap();
+    assert_eq!(status["scope_reconciled"]["withdrawn"], 1);
+    assert!(w.counts().is_empty());
+    let log = fs::read_to_string(f.root.join("requests")).unwrap();
+    assert_eq!(log.lines().count(), 2);
+    assert!(log.ends_with("embed [100, 102, 103]\n"));
+    let PopulationPlan::Ordered(mut tail) = f.engine.plan_population(&request, 6, 20).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(tail.counts(), &[800, 901]);
+    let mut final_request = request;
+    final_request["batch_size"] = json!(2);
+    let status = f
+        .engine
+        .embed_population_window(&final_request, &mut tail)
+        .unwrap();
+    assert_eq!(status["phase"], "complete");
+    let db = Db::open(&f.root.join("index.sqlite"), false).unwrap();
+    for length in [100, 102, 103, 800, 901, 950] {
+        let digest = sha256(format!("{length} independent source").as_bytes());
+        let rows = db
+            .rows(
+                "SELECT vector FROM vectors WHERE text_sha256=?",
+                &[digest.into()],
+            )
+            .unwrap();
+        if length == 950 {
+            assert!(rows.is_empty());
+        } else {
+            let vector =
+                rh_research_discovery::embeddings::decode(rows[0][0].blob().unwrap()).unwrap();
+            assert_eq!(
+                vector,
+                if length < 500 {
+                    vec![1., 0.]
+                } else {
+                    vec![0., 1.]
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn ordered_window_retries_only_valid_failures_and_never_advances_before_commit() {
+    let (f, request) = planning_fixture();
+    let PopulationPlan::Ordered(mut w) = f.engine.plan_population(&request, 6, 20).unwrap() else {
+        panic!()
+    };
+    for (mode, code) in [
+        ("oom-short", "embedding_protocol_error"),
+        ("oom-changed", "embedding_protocol_error"),
+        ("different", "embedding_protocol_error"),
+        ("oom", "cuda_out_of_memory"),
+    ] {
+        fs::write(f.root.join("fail"), mode).unwrap();
+        assert_eq!(
+            f.engine
+                .embed_population_window(&request, &mut w)
+                .unwrap_err()
+                .code,
+            code
+        );
+        assert_eq!(w.counts().len(), 6);
+    }
+    fs::remove_file(f.root.join("fail")).unwrap();
+    let first = f.engine.embed_population_window(&request, &mut w).unwrap();
+    assert_eq!(first["completed_texts"], 3);
+    let last = f.engine.embed_population_window(&request, &mut w).unwrap();
+    assert_eq!(last["phase"], "complete");
+    assert!(w.counts().is_empty());
+    assert_eq!(
+        fs::read_to_string(f.root.join("requests"))
+            .unwrap()
+            .matches("tokenize")
+            .count(),
+        1
     );
 }
 

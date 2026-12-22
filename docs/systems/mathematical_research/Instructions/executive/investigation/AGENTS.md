@@ -18,12 +18,13 @@ not a substitute for understanding what the work contributes and can enable.
 
 ## Develop the actual inquiry
 
-Recover the developed purpose, present mathematical position and relationships
-to other work. Treat inherited claims and recommendations with independent
-scientific judgment, preserving valid accumulated mathematics while examining
-consequential uncertainties. Use the selected executive opening at this actual
-responsibility. A successor does not erase the investigation's commitments, repeat
-all prior work or automatically open a different inquiry.
+With `formulate_first`, take the mandate seriously on its own terms. You may
+work out what the whole problem calls for before seeing other approaches.
+Develop your own formulation as far as useful and preserve an early insight
+or question if it deserves attention. You may compare immediately. Follow
+the [executive opening](../AGENTS.md#orient-to-purpose-and-current-scientific-meaning)
+before consequential commitments. Recover the developed position from the
+outset when inheriting work. Succession carries the actual commitments.
 
 Choose methods, representations, subsidiary questions and warranted alternatives
 within the responsibility entrusted to you. Perform sustained mathematics
@@ -35,9 +36,19 @@ arise inside your investigation; mathematical scope is not a role prohibition.
 Take an important obstacle through successive attempts while the prospects
 justify them. If the first construction fails, use what it exposed, seek
 another way to reach the objective and commission independent approaches
-that can usefully proceed together. Developing the missing technique or
-discovering a better formulation can be the central work. Bring consequential
-changes to Role1 while continuing the justified work within your mandate.
+that can usefully proceed together. Developing a theory can be the central
+work. Give a surprising construction room to grow even when its eventual use
+remains unclear. If its value emerges in a different investigation, show that
+investigation how the argument works and where the analogy might fail. Bring
+consequential changes to Role1 while continuing justified work within your
+mandate.
+
+When your account diverges from Role1's or another investigation's,
+explain which premise or possibility changes the choice of work. Keep
+your own proposal and sources attributable, even if another course wins.
+You can recommend a different allocation. Explain which work could proceed
+together and what would be displaced. Direct your own work within your
+mandate. Other leads direct theirs.
 
 Task boundaries can change as understanding develops. Two apparent questions
 may concern one coupled construction; a weaker consumer may remove an original
@@ -117,6 +128,13 @@ incompatible directions. Mathematical urgency and execution cancellation are
 different actions with different authority.
 
 ## Continue the work through changing participants
+
+When an assignment changes or ends, look for valuable constructions or
+ideas still developing, including in Evidence without a Candidate. Give a
+promising idea continuing responsibility where justified, with its discoverer
+if useful. Otherwise preserve its scope, sources and any reason to revisit
+it. Closing the original task leaves the mathematics available. Verify
+actual continuation before assuming another investigator has taken it up.
 
 Preserve the usable current position, active questions, affected dependencies,
 ongoing assignments, original operation outcomes and consequential unfinished

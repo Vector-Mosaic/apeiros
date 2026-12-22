@@ -23,6 +23,8 @@ function organicHelperDepthInstructions(shortName: string): string {
 export type ParticipantRuntimePolicy = ParticipantModelPolicy & Readonly<{
   /** Existing current policy-bearing Mission identity@revision:payload digest. */
   policyRevision: string
+  /** Distinguish returning to the same wording after an intervening revision. */
+  assignmentRevision?: string
   allowInternalHelpers: boolean
   assignmentInstructions?: string
   /** Complete effective native developer text, including the canonical role hierarchy. */
@@ -39,7 +41,7 @@ export function participantRuntimeHelperAuthorityText(allowInternalHelpers: bool
   const { shortName } = scientificProject(projectId)
   if (typeof allowInternalHelpers !== 'boolean') throw new Error('Current helper permission must be explicit')
   return (allowInternalHelpers
-    ? `Organic native helpers are available within their parent participant's current assignment, responsibility and permissions. Helpers of Role1 assist with portfolio decisions, synthesis of established results and coordination. Role1 assigns the mathematical work of each bet, including its first test, to separately appointed research workers. Helpers of research workers may perform ordinary scoped research, analysis, computation and contributions, including formal-attempt execution where the parent's existing permissions allow it, with actual child provenance. They do not acquire an independent scientific identity or grant. Independent organization appointment or succession, authority-changing directions, and independent formal-review or Admission decisions remain with their existing competent parent-originating owners. Continuing research delegates retain independent assignments and recovery through ${shortName} organization tools.`
+    ? `Organic native helpers are available within their parent participant's current assignment, responsibility and permissions. Helpers of Role1 assist with portfolio decisions, synthesis of established results and coordination. Role1 may personally try a brief exploratory derivation or calculation to inform a strategic decision. Delegate sustained investigations to separately assigned researchers or investigation executives. This discretion does not extend Role1's private helpers beyond strategic support. Helpers of research workers may perform ordinary scoped research, analysis, computation and contributions, including formal-attempt execution where the parent's existing permissions allow it, with actual child provenance. They do not acquire an independent scientific identity or grant. Independent organization appointment or succession, authority-changing directions, and independent formal-review or Admission decisions remain with their existing competent parent-originating owners. Continuing research delegates retain independent assignments and recovery through ${shortName} organization tools.`
     : 'This participant\'s existing role does not permit organic native helpers. Its other current permissions and independently managed research delegation rules retain their existing owners.')
     + ' This current selection supersedes any earlier blanket statement that unmanaged native spawning is unavailable; it does not expand the participant\'s scientific or resource authority.'
     + (allowInternalHelpers ? ` Native helpers remain available for every ${shortName} role, including admitted-result closeout. In closeout they may read, check, draft and help complete its exact finalization under the parent's existing permissions. Earlier blanket prohibitions on delegation do not disable those internal assistants or authorize independently assigned work. No new research, succession or public disclosure follows. The parent remains responsible for the integrated result, and the existing Host orchestrator settles the entire family.` : '')
@@ -84,6 +86,7 @@ export function participantRuntimePolicyText(policy: ParticipantRuntimePolicy): 
     '<rh_current_runtime_policy>',
     `Source: ${shortName} Mission Host, applying the current owner-selected Mission execution policy before native admission.`,
     JSON.stringify({ mission_revision: exactText(policy.policyRevision, 'Mission policy-bearing revision'),
+      ...(policy.assignmentRevision ? { assignment_revision: exactText(policy.assignmentRevision, 'current assignment revision') } : {}),
       provider: exactText(policy.expectedModelProvider, 'model provider'), model: exactText(policy.expectedModel, 'model'),
       reasoning_effort: rootEffort, helper_reasoning_effort: helperEffort,
       organic_helpers_allowed: policy.allowInternalHelpers, organic_helper_max_depth: ORGANIC_HELPER_MAX_DEPTH,

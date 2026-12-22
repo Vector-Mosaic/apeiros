@@ -34,6 +34,55 @@ fn hamming(left: &[u8], right: &[u8]) -> u32 {
         .sum::<u32>()
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vpopcntdq")]
+unsafe fn hamming_avx512(left: &[u8], right: &[u8]) -> u32 {
+    use std::arch::x86_64::*;
+    let (a, a_tail) = left.as_chunks::<64>();
+    let (b, b_tail) = right.as_chunks::<64>();
+    let mut count = _mm512_setzero_si512();
+    for (x, y) in a.iter().zip(b) {
+        // SAFETY: each array contains exactly one full, possibly unaligned,
+        // 64-byte register. The two remainders use the portable path.
+        let (x, y) = unsafe {
+            (
+                _mm512_loadu_si512(x.as_ptr().cast()),
+                _mm512_loadu_si512(y.as_ptr().cast()),
+            )
+        };
+        count = _mm512_add_epi64(count, _mm512_popcnt_epi64(_mm512_xor_si512(x, y)));
+    }
+    _mm512_reduce_add_epi64(count) as u32 + hamming(a_tail, b_tail)
+}
+
+// Choose once per query. Only the implementation of the exact XOR bit count
+// changes. Candidate coverage, ties and subsequent scores use the same logic.
+fn signature_distance(bytes: usize) -> fn(&[u8], &[u8]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if bytes >= 64
+        && std::is_x86_feature_detected!("avx512f")
+        && std::is_x86_feature_detected!("avx512vpopcntdq")
+    {
+        // SAFETY: both required CPU features have been detected above.
+        return |left, right| unsafe { hamming_avx512(left, right) };
+    }
+    hamming
+}
+
+#[test]
+fn signature_distance_matches_every_bit_including_unaligned_blocks_and_tails() {
+    let left: Vec<u8> = (0..1030).map(|i| (37 * i + 13) as u8).collect();
+    let right: Vec<u8> = (0..1030).map(|i| (19 * i + 61) as u8).collect();
+    for bytes in 0..=1024 {
+        let x = &left[1..1 + bytes];
+        let y = &right[3..3 + bytes];
+        let expected: u32 = x.iter().zip(y).map(|(a, b)| (a ^ b).count_ones()).sum();
+        let distance = signature_distance(bytes);
+        assert_eq!(distance(x, y), expected);
+        assert_eq!(distance(x, x), 0);
+    }
+}
+
 struct Selection {
     predicate: String,
     args: Vec<Cell>,
@@ -43,6 +92,7 @@ struct Selection {
     candidates: usize,
     matching: String,
     source_narrowed: bool,
+    includes_internal: bool,
 }
 impl Selection {
     fn new(engine: &Engine, request: &Value) -> Result<Self> {
@@ -140,9 +190,11 @@ impl Selection {
         // scientific revisions have their own source IDs. Exact old handles and
         // queries pinned before the successor remain readable. Partial/missing
         // extraction and external supplements cannot erase retained content.
-        predicate.push_str(" AND ");
-        predicate.push_str(LATEST_INTERNAL_EXTRACTION);
-        args.push(snapshot.into());
+        if internal {
+            predicate.push_str(" AND ");
+            predicate.push_str(LATEST_INTERNAL_EXTRACTION);
+            args.push(snapshot.into());
+        }
         if scope == "current" {
             // Internal currentness belongs to the immutable scientific source,
             // not whichever extraction was appended last. A later partial
@@ -214,6 +266,7 @@ impl Selection {
             candidates: number("candidate_limit", 4096, false)?,
             matching,
             source_narrowed: request.get("source_ids").is_some(),
+            includes_internal: internal,
         })
     }
 }
@@ -238,6 +291,28 @@ pub(crate) fn retained_passage_predicate(
 }
 
 impl Engine {
+    pub(crate) fn prewarm_external_selection(&self) -> Result<Value> {
+        // An indexed existence check avoids enumerating internal archives.
+        // Build the exact normal predicate, including snapshot availability
+        // and representation fidelity, without issuing a search or inference.
+        if self.db.scalar(
+            "SELECT EXISTS(SELECT 1 FROM sources WHERE corpus='external')",
+            &[],
+        )? == 0
+        {
+            return Ok(json!({"state":"no_external_records"}));
+        }
+        let scope = Selection::new(
+            self,
+            &json!({"corpora":["external"],"revision_scope":"retained","matching":"description"}),
+        )?;
+        let (selection, reused) = self.search_cache.prewarm_external(self, &scope)?;
+        Ok(
+            json!({"state":"ready","snapshot":scope.snapshot,"reused":reused,
+            "eligible_source_records":selection.pools.len(),"indexed_passages":selection.indexed}),
+        )
+    }
+
     pub(crate) fn prewarm_signature_cache(&self, recipe: &str, dimensions: usize) -> Result<Value> {
         let high_water = cache::SearchCache::high_water(self)?;
         let (corpus, hit) = self
@@ -245,7 +320,8 @@ impl Engine {
             .signatures(self, recipe, dimensions, high_water)?;
         Ok(
             json!({"state":"ready","reused":hit,"payload_bytes":corpus.payload_bytes,
-            "represented_passages":corpus.rows.len(),"recipe_id":recipe,"dimensions":dimensions,
+            "represented_passages":corpus.row_count,"recipe_id":recipe,"dimensions":dimensions,
+            "reused_rows":if hit{corpus.row_count}else{corpus.retained_rows},
             "meaning":"Physical recipe cache; query-specific visibility and coverage still apply"}),
         )
     }
@@ -318,6 +394,7 @@ impl Engine {
     ) -> Result<(Vec<(i64, f64)>, usize, i64, Value)> {
         let started = Instant::now();
         let signature = signature(vector);
+        let distance_between = signature_distance(signature.len());
         let source_started = Instant::now();
         let (selected_sources, source_selection_cache_hit) =
             self.search_cache.sources(self, selection)?;
@@ -336,6 +413,8 @@ impl Engine {
         let strategy_estimate_seconds = strategy_started.elapsed().as_secs_f64();
         let mut signature_cache_hit = false;
         let mut signature_cache_payload_bytes = 0;
+        let mut signature_cache_reused_rows = 0;
+        let mut signature_cache_loaded_rows = 0;
         let cache_started = Instant::now();
         let corpus = if point_probe {
             None
@@ -345,6 +424,12 @@ impl Engine {
                     .signatures(self, recipe, vector.len(), high_water)?;
             signature_cache_hit = hit;
             signature_cache_payload_bytes = corpus.payload_bytes;
+            signature_cache_reused_rows = if hit {
+                corpus.row_count
+            } else {
+                corpus.retained_rows
+            };
+            signature_cache_loaded_rows = corpus.row_count - signature_cache_reused_rows;
             Some(corpus)
         };
         let signature_cache_preparation_seconds = cache_started.elapsed().as_secs_f64();
@@ -385,7 +470,7 @@ impl Engine {
                     "Stored vector signature dimensions differ",
                 ));
             }
-            let distance = hamming(bits, &signature);
+            let distance = distance_between(bits, &signature);
             represented += 1;
             pool_represented[pool] += 1;
             let id = if let Some(representative) = occurrences
@@ -426,13 +511,13 @@ impl Engine {
             Ok(())
         };
         if point_probe {
-            for record in &selected_sources.records {
+            for (record, &pool) in &selected_sources.pools {
                 let mut statement = self.db.prepare("SELECT p.id,v.signature,v.text_sha256,v.dimensions FROM passages p CROSS JOIN vectors v ON v.text_sha256=p.text_sha256 WHERE p.record_id=? AND v.recipe_id=? AND v.generation<=?", &[record.clone().into(),recipe.into(),selection.snapshot.into()])?;
                 while let Some(row) = statement.next()? {
                     scanned_rows += 1;
                     consider(
                         row[0].integer()?,
-                        selected_sources.pools[record],
+                        pool,
                         row[3].integer()?,
                         row[1].blob()?,
                         &|| Ok(row[2].text()?.to_owned()),
@@ -441,24 +526,28 @@ impl Engine {
             }
         } else {
             let corpus = corpus.as_ref().unwrap();
-            let membership: Vec<bool> = corpus
-                .sources
-                .iter()
-                .map(|record| selected_sources.records.contains(record))
-                .collect();
-            for row in &corpus.rows {
-                if row.generation > selection.snapshot {
-                    continue;
-                }
-                scanned_rows += 1;
-                if membership[row.source] {
-                    consider(
-                        row.id,
-                        selected_sources.pools[&corpus.sources[row.source]],
-                        row.dimensions,
-                        &corpus.signatures[row.offset..row.offset + row.length],
-                        &|| Ok(crate::hex_digest(&row.digest)),
-                    )?;
+            for block in &corpus.blocks {
+                // Resolve scope and provenance once per source instead of
+                // hashing the same record ID separately for every passage.
+                let membership: Vec<_> = block
+                    .sources
+                    .iter()
+                    .map(|record| selected_sources.pools.get(record).copied())
+                    .collect();
+                for row in &block.rows {
+                    if row.generation > selection.snapshot {
+                        continue;
+                    }
+                    scanned_rows += 1;
+                    if let Some(pool) = membership[row.source] {
+                        consider(
+                            row.id,
+                            pool,
+                            row.dimensions,
+                            &block.signatures[row.offset..row.offset + row.length],
+                            &|| Ok(crate::hex_digest(&row.digest)),
+                        )?;
+                    }
                 }
             }
         }
@@ -485,11 +574,15 @@ impl Engine {
         }
         let pool_shortlisted: Vec<usize> = heaps.iter().map(BinaryHeap::len).collect();
         let mut reranked = Vec::with_capacity(pool_shortlisted.iter().sum());
-        let mut cache: HashMap<String, Vec<f32>> = HashMap::new();
+        // The query is fixed. Equal text digests share the exact score, so
+        // each decoded vector can be released after its first calculation.
+        let mut scores: HashMap<String, f64> = HashMap::new();
         let mut exact_vector_fetch_decode_seconds = 0.0;
         let mut exact_cosine_scoring_seconds = 0.0;
         for (_, id, digest) in heaps.into_iter().flatten() {
-            if !cache.contains_key(&digest) {
+            let score = if let Some(score) = scores.get(&digest) {
+                *score
+            } else {
                 let fetch_started = Instant::now();
                 let rows=self.db.rows("SELECT vector FROM vectors WHERE recipe_id=? AND text_sha256=? AND generation<=?",&[recipe.into(),digest.clone().into(),selection.snapshot.into()])?;
                 let bytes = rows
@@ -497,18 +590,19 @@ impl Engine {
                     .and_then(|r| r.first())
                     .ok_or_else(|| Error::new("index_corrupt", "Selected vector disappeared"))?
                     .blob()?;
-                cache.insert(digest.clone(), decode(bytes)?);
+                let stored = decode(bytes)?;
                 exact_vector_fetch_decode_seconds += fetch_started.elapsed().as_secs_f64();
-            }
-            let scoring_started = Instant::now();
-            let stored = &cache[&digest];
-            let score = stored
-                .iter()
-                .zip(vector)
-                .map(|(a, b)| *a as f64 * *b as f64)
-                .sum::<f64>();
+                let scoring_started = Instant::now();
+                let score = stored
+                    .iter()
+                    .zip(vector)
+                    .map(|(a, b)| *a as f64 * *b as f64)
+                    .sum::<f64>();
+                scores.insert(digest, score);
+                exact_cosine_scoring_seconds += scoring_started.elapsed().as_secs_f64();
+                score
+            };
             reranked.push((id, score));
-            exact_cosine_scoring_seconds += scoring_started.elapsed().as_secs_f64();
         }
         let order_started = Instant::now();
         reranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -518,6 +612,8 @@ impl Engine {
             "scan_strategy_estimate_seconds":strategy_estimate_seconds,
             "signature_cache_preparation_seconds":signature_cache_preparation_seconds,
             "signature_cache_hit":signature_cache_hit,
+            "signature_cache_reused_rows":signature_cache_reused_rows,
+            "signature_cache_loaded_rows":signature_cache_loaded_rows,
             "source_selection_cache_hit":source_selection_cache_hit,
             "signature_cache_payload_bytes":signature_cache_payload_bytes,
             "signature_scan_and_selection_seconds":signature_scan_and_selection_seconds,
@@ -526,12 +622,12 @@ impl Engine {
             "exact_order_seconds":exact_order_seconds,
             "semantic_candidates_seconds":started.elapsed().as_secs_f64(),
             "strategy":if point_probe{"selected_source_point_probe"}else{"packed_signature_scan"},
-            "selected_source_records":selected_sources.records.len(),
+            "selected_source_records":selected_sources.pools.len(),
             "scanned_rows":scanned_rows,
             "represented_passages":represented,
             "grouped_semantic_units":grouped_semantic_units,
             "reranked_passages":reranked.len(),
-            "fetched_unique_vectors":cache.len()
+            "fetched_unique_vectors":scores.len()
         });
         let mut timings = timings;
         if separate_pools {
@@ -553,7 +649,7 @@ impl Engine {
         let mut timings = json!({"embedding":null,"semantic_candidates":null,"joint_ranking":null,
             "literal_candidates_seconds":null,"query_vector_preparation_seconds":null,"fusion_and_page_seconds":null});
         let occurrence_started = Instant::now();
-        let occurrences = if ranking.is_some() {
+        let occurrences = if ranking.is_some() && selection.includes_internal {
             Some(self.search_cache.occurrences(self, selection)?)
         } else {
             None
@@ -619,7 +715,12 @@ impl Engine {
         } else {
             semantic.iter().enumerate().map(|(rank,(id,score))|(*id,*score,vec![json!({"channel":"description","rank":rank+1,"cosine_similarity":score,"meaning":"candidate mathematical relevance, not equivalence or applicability"})])).collect()
         };
-        drop(work);
+        if let Some(work) = work {
+            let release_started = Instant::now();
+            drop(work);
+            timings["productive_work_release_seconds"] =
+                json!(release_started.elapsed().as_secs_f64());
+        }
         let fusion_started = Instant::now();
         let mut combined_literal_seconds = 0.0;
         let item = |id| occurrences.as_ref().map_or(id, |groups| groups.item(id));
@@ -652,7 +753,9 @@ impl Engine {
             for (rank, id) in literal.iter().enumerate() {
                 let entry = merged.entry(item(*id)).or_insert((*id, 0.0, Vec::new()));
                 entry.1 += 1.0 / (60.0 + (rank + 1) as f64);
-                if occurrences.is_some() {
+                // External-only queries have no internal occurrence map, but
+                // the joint profile still records each matched fragment.
+                if ranking.is_some() {
                     let handle = self.db.rows(
                         "SELECT record_id,passage_id FROM passages WHERE id=?",
                         &[(*id).into()],
@@ -672,11 +775,13 @@ impl Engine {
             .collect();
         timings["fusion_and_page_seconds"] =
             json!((fusion_started.elapsed().as_secs_f64() - combined_literal_seconds).max(0.0));
+        let grouping_started = Instant::now();
         let (ranked, work_groups) = if ranking.is_some() {
             self.group_external_works(ranked)?
         } else {
             (ranked, HashMap::new())
         };
+        timings["work_grouping_seconds"] = json!(grouping_started.elapsed().as_secs_f64());
         Ok(cache::SemanticResult {
             occurrences: ranked
                 .iter()
@@ -701,7 +806,11 @@ impl Engine {
         })
     }
 
-    pub(crate) fn search(&mut self, request: &Value) -> Result<Value> {
+    pub(crate) fn search(
+        &mut self,
+        request: &Value,
+        on_binding: Option<&mut dyn FnMut(Value) -> Result<()>>,
+    ) -> Result<Value> {
         let started = Instant::now();
         let selection_started = Instant::now();
         let selection = Selection::new(self, request)?;
@@ -717,6 +826,18 @@ impl Engine {
             )
         } else {
             None
+        };
+        // These exact values also drive candidate selection and the terminal
+        // reply. A concurrent writer can advance the index after this point.
+        let announce = |recipe: Option<&str>| -> Result<()> {
+            if let Some(send) = on_binding {
+                send(json!({
+                    "status":"search_bound", "index_id": self.index_id,
+                    "snapshot":selection.snapshot, "recipe_id":recipe,
+                    "ranking_profile":ranking_profile,
+                }))?;
+            }
+            Ok(())
         };
         // Private operator diagnostics. These wall durations overlap only where
         // an explicitly named total includes its component phases. They exclude
@@ -735,12 +856,13 @@ impl Engine {
         let mut page_work_groups = HashMap::new();
         let (ranked, more, candidate_scope) = if selection.matching == "text" {
             let phase = Instant::now();
-            let result = self.text_candidates(&selection, request, query)?;
+            let result = self.text_candidates(&selection, request, query, || announce(None))?;
             timings["text_candidates_seconds"] = json!(phase.elapsed().as_secs_f64());
             matched_scope_count = Some(result.matched);
             (result.ranked, result.more, result.scope)
         } else if selection.matching == "literal" {
             let phase = Instant::now();
+            announce(None)?;
             let mut ids = self.literal_candidates(
                 &selection,
                 query,
@@ -789,6 +911,7 @@ impl Engine {
                     parse_vector(vector, dimensions)
                 })
                 .transpose()?;
+            announce(Some(&selected_recipe))?;
             let build = || {
                 self.compute_semantic(
                     &selection,

@@ -1,7 +1,7 @@
 {
   "name": "apeiros",
   "private": true,
-  "license": "SEE LICENSE IN LICENSE",
+  "license": "MIT",
   "packageManager": "pnpm@10.14.0",
   "type": "module",
   "scripts": {

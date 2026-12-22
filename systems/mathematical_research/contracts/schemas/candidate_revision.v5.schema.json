@@ -164,7 +164,7 @@
       ],
       "properties": {
         "target": {
-          "enum": ["riemann_hypothesis", "birch_swinnerton_dyer"]
+          "enum": ["riemann_hypothesis", "birch_swinnerton_dyer", "collatz"]
         },
         "disposition": {
           "enum": [

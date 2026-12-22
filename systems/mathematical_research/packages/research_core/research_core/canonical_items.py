@@ -246,7 +246,7 @@ def canonical_item_read(service: Any, requested: str, *, cut: int) -> dict[str, 
                 "mission_revision": owner["reference"],
                 "proof_standard": owner["document"]["purpose"]["proof_standard"],
                 "scope": "This Mission revision governs what qualifies as a proof or disproof at the selected cut. "
-                         "The frozen charter describes an individually certified witness as one sufficient route.",
+                         "The frozen charter states the target and sufficient routes to resolve it.",
             }
     criterion = proof_criterion_for_subject(service, family=family, identity=identity, cut=cut, cache=cache)
     if criterion is not None:

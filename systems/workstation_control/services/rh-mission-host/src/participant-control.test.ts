@@ -203,6 +203,7 @@ test('pause persists and refuses waiting admissions before the active writer com
   const context = await fixture(t, { restrictionsChanged: state => { if (state.pauses.length) fenced.resolve() } })
   const first = context.control.admit(async () => { entered.resolve(); await finish.promise; return 'complete' }, 'scientific_material')
   await entered.promise
+  assert.equal(await context.control.admitTurn(async () => true), true, 'an existing scientific save cannot serialize a new model turn')
   const timings = new ParticipantTimings()
   const waiting = context.control.admit(async () => assert.fail('queued work reached the owner'), 'scientific_material', timings)
   const refused = assert.rejects(waiting, { code: 'participant_execution_paused', plannedPauseId: 'pause-now' })
@@ -213,6 +214,7 @@ test('pause persists and refuses waiting admissions before the active writer com
   const pause = context.control.execute(context.request('pause', { reason: 'operator', detail: 'stop the family' }, 'pause-now'))
   try {
     await fenced.promise
+    assert.equal(await context.control.admitTurn(async () => assert.fail('paused turn reached native admission')), false)
     await Promise.all([refused, cut, publication])
     const stopped = registration.snapshot()
     assert.equal(stopped.calculation_publication_queue?.failed_calls, 1)

@@ -26,7 +26,10 @@ CRATE = CORE / "native_index_engine"
 BUILD = ROOT / ".apeiros-build"
 CHECK = ROOT / "native/index-check.json"
 PROJECT = "project.birch_swinnerton_dyer"
-PROJECTION = ROOT / ".vector-mosaic-bsd-mission-model-projection.json"
+SUPPORTED_PROJECTS = {
+    "project.birch_swinnerton_dyer": ".vector-mosaic-bsd-mission-model-projection.json",
+    "project.collatz": ".vector-mosaic-collatz-mission-model-projection.json",
+}
 RELEASE = ROOT / ".vector-mosaic-rh-mission-release.json"
 DISCOVERY = ROOT / "systems/mathematical_research/services/research-discovery/target/debug/rh-research-discovery"
 sys.dont_write_bytecode = True
@@ -138,7 +141,6 @@ def prepare_host():
     prepared = BUILD / "host"
     library = prepared / runtime.LIBRARY_NAME
     check_path = prepared / CHECK.relative_to(ROOT)
-    projection_path = prepared / PROJECTION.name
     release_path = prepared / RELEASE.name
     binding_path = prepared / runtime.BINDING_NAME
     write(library, source.read_bytes())
@@ -147,26 +149,32 @@ def prepare_host():
     binding = {"schema": runtime.SCHEMA, "release_sha": commit, "library": runtime.LIBRARY_NAME,
                "library_sha256": digest, "qualification_sha256": sha256(check_path)}
     write(binding_path, canonical_json_bytes(binding))
-    write(projection_path, canonical_json_bytes(deep_thaw(project_mission_host_model_projection(project_id=PROJECT))))
+    projections = []
+    for project_id, filename in SUPPORTED_PROJECTS.items():
+        projection_path = prepared / filename
+        write(projection_path, canonical_json_bytes(deep_thaw(project_mission_host_model_projection(project_id=project_id))))
+        projections.append(projection_path)
     write(release_path, canonical_json_bytes({
         "schema_version": rh_mission.MISSION_RELEASE_RECORD_SCHEMA_VERSION, "release_sha": commit,
     }))
     return {"status": "prepared", "source_commit": commit, "native_sha256": digest,
-            "files": [str(p.relative_to(ROOT)) for p in (library, check_path, binding_path, projection_path, release_path)],
+            "files": [str(p.relative_to(ROOT)) for p in (library, check_path, binding_path, *projections, release_path)],
             "scope": "Local Core check and runtime records. Follow the Host guide to install and preflight."}
 
 
-def installed_selection():
+def installed_selection(project_id=PROJECT):
     """Reuse both owners' checks before any Store effect or provider action."""
     from research_core.mission_operation_contract import project_mission_host_model_projection
     from research_core.mission_owner import successor_mission_contract
     from research_core.research_model import deep_thaw
     import rh_mission
 
+    require(project_id in SUPPORTED_PROJECTS, f"Unsupported project {project_id!r}")
+    projection = ROOT / SUPPORTED_PROJECTS[project_id]
     require(not (ROOT / ".git").exists() and re.fullmatch("[0-9a-f]{40}", ROOT.name),
             "init requires a sealed installed release. See the Host guide.")
     require(rh_mission._read_owner_release_commit() == ROOT.name, "Installed release identity differs.")
-    for path in (RELEASE, PROJECTION, CHECK, ROOT / runtime.BINDING_NAME):
+    for path in (RELEASE, projection, CHECK, ROOT / runtime.BINDING_NAME):
         require(path.is_file(), f"Missing {path.name}. Follow the Host guide.")
         native_store._admission_custody(path, kind="installed release")
         stat = path.stat()
@@ -177,26 +185,30 @@ def installed_selection():
         require(sha256(CHECK) == binding["qualification_sha256"] and check["status"] == "passed"
                 and check["schema"] == "apeiros.local-index-check.v1" and check["source_commit"] == ROOT.name
                 and check["native_sha256"] == binding["library_sha256"], "Native check record does not match.")
-        expected = deep_thaw(project_mission_host_model_projection(project_id=PROJECT))
-        require(canonical_json_bytes(expected) == PROJECTION.read_bytes(), "Mission tools differ from Core.")
+        expected = deep_thaw(project_mission_host_model_projection(project_id=project_id))
+        require(canonical_json_bytes(expected) == projection.read_bytes(), "Mission tools differ from Core.")
         profile = rh_mission._read_owner_model_profile()["profile"]
         require(profile.get("provider", "openai") == "openai" and "peer_runtime" not in profile,
                 "This operator guide covers a single locally authorized Codex runtime.")
+        require(profile.get("reasoning_effort") == "persistent"
+                and profile.get("helper_reasoning_effort", profile.get("reasoning_effort")) == "persistent",
+                "Apeiros v1.0.0 requires Persistent reasoning for participants and helpers.")
         selection = {"provider": "openai", "model": profile["model"],
                      "reasoning_effort": profile["reasoning_effort"],
                      "helper_reasoning_effort": profile.get("helper_reasoning_effort", profile["reasoning_effort"]),
                      "role1_collaboration": {"mode": "solo"}}
-        successor_mission_contract(project_id=PROJECT, execution_policy_selection=selection)
+        successor_mission_contract(project_id=project_id, execution_policy_selection=selection)
     return selection
 
 
-def init(workspace, dry_run, resume):
+def init(workspace, dry_run, resume, project_id=PROJECT):
     import rh_mission
-    from research_core.mission_preparation import MISSION_ID
+    from research_core.mission_preparation import CHARTER_MISSIONS
     from research_core.workspace_paths import WorkspacePaths
     from research_core.workspace_store import WorkspaceStore
 
-    selection = installed_selection()
+    selection = installed_selection(project_id)
+    mission_id = CHARTER_MISSIONS[project_id]
     paths = WorkspacePaths.from_root(workspace)
     require(workspace.is_absolute() and paths.root == workspace and workspace.resolve() == workspace,
             "Select a canonical absolute path without symlinks.")
@@ -211,7 +223,7 @@ def init(workspace, dry_run, resume):
         require(workspace.stat().st_uid == os.getuid() and not workspace.stat().st_mode & 0o077,
                 "Existing workspace ownership or mode differs.")
         with runtime.release_native_environment(ROOT):
-            metadata = WorkspaceStore.open(paths, expected_project_id=PROJECT).read_metadata()
+            metadata = WorkspaceStore.open(paths, expected_project_id=project_id).read_metadata()
         opening_commit = metadata["current_project_commit"]
         allowed = {(1, "active", 1), (1, "quiesced", None), (2, "quiesced", None)}
         require((opening_commit, metadata["lifecycle"], metadata["current_writer_epoch"]) in allowed,
@@ -219,18 +231,18 @@ def init(workspace, dry_run, resume):
     elif resume:
         raise ValueError("No interrupted opening found. Choose the original workspace.")
     result = {"workspace": str(workspace), "source_commit": ROOT.name,
-              "mission_id": MISSION_ID, "selection": selection}
+              "project_id": project_id, "mission_id": mission_id, "selection": selection}
     if dry_run:
         return {"status": "ready_for_initialization", "observed_project_commit": opening_commit, **result}
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix=".opening-", dir=workspace.parent) as folder:
-        common = {"workspace_root": str(workspace), "mission_id": MISSION_ID,
+        common = {"workspace_root": str(workspace), "mission_id": mission_id,
                   "source_commit": ROOT.name, "execution_policy_selection": selection}
         request = Path(folder) / "request.json"
         for verb, data in (
             ("owner-genesis", {"schema_version": rh_mission.MISSION_OWNER_GENESIS_REQUEST_SCHEMA_VERSION, **common}),
             ("owner-initialize-scientific-context", {
-                "schema_version": "mathematical_research.fresh_opening_science_request.v1", "project_id": PROJECT, **common,
+                "schema_version": "mathematical_research.fresh_opening_science_request.v1", "project_id": project_id, **common,
             }),
         ):
             if verb == "owner-genesis" and opening_commit:
@@ -240,7 +252,7 @@ def init(workspace, dry_run, resume):
                 continue
             write(request, canonical_json_bytes(data))
             command = [sys.executable, "-IB", str(ROOT / "scripts/tools/rh_mission.py"), verb,
-                       "--project-id", PROJECT, "--mission-id", MISSION_ID,
+                       "--project-id", project_id, "--mission-id", mission_id,
                        "--workspace-root", str(workspace), "--request", str(request), "--format", "json"]
             operation = subprocess.run(command, capture_output=True)
             if operation.returncode:
@@ -253,7 +265,7 @@ def init(workspace, dry_run, resume):
                 paths = WorkspacePaths.from_root(workspace)
             paths.revalidate_physical(require_root=True, require_database=True)
     with runtime.release_native_environment(ROOT):
-        metadata = WorkspaceStore.open(paths, expected_project_id=PROJECT).read_metadata()
+        metadata = WorkspaceStore.open(paths, expected_project_id=project_id).read_metadata()
         require((metadata["current_project_commit"], metadata["lifecycle"], metadata["current_writer_epoch"])
                 == (2, "quiesced", None), "The initial Store did not reach the stopped opening.")
     return {"status": "initialized", **result, "project_commit": 2, "lifecycle": "quiesced"}
@@ -270,8 +282,10 @@ def main():
     run = sub.add_parser("run", help="run your own command with the explicit native library binding")
     run.add_argument("command", nargs=argparse.REMAINDER)
     sub.add_parser("prepare-host", help="run the offline demo and create local release inputs")
-    installation = sub.add_parser("init", help="open one independent BSD workspace from the installed release")
+    installation = sub.add_parser("init", help="open one independent BSD or Collatz workspace from the installed release")
     installation.add_argument("--workspace", type=Path, required=True)
+    installation.add_argument("--project", choices=tuple(SUPPORTED_PROJECTS), default=PROJECT,
+                              help="project charter to initialize (default: project.birch_swinnerton_dyer)")
     installation.add_argument("--dry-run", action="store_true", help="preflight installation and paths only")
     installation.add_argument("--resume", action="store_true", help="replay the same interrupted initial opening")
     args = parser.parse_args()
@@ -284,7 +298,7 @@ def main():
         elif args.action == "prepare-host":
             result = prepare_host()
         elif args.action == "init":
-            result = init(args.workspace, args.dry_run, args.resume)
+            result = init(args.workspace, args.dry_run, args.resume, project_id=args.project)
         elif args.action == "run":
             command = args.command[1:] if args.command[:1] == ["--"] else args.command
             if not command or args.json:

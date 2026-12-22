@@ -166,8 +166,8 @@ function makeV4State(collaboration: Role1CollaborationPolicy): JsonObject {
     provider: 'openai',
     runtime: 'codex',
     model: 'gpt-6.2-astra',
-    reasoning_effort: 'ultra',
-    helper_reasoning_effort: 'high',
+    reasoning_effort: 'persistent',
+    helper_reasoning_effort: 'persistent',
     role1_collaboration: collaboration,
     model_fallback: false,
     baseline_capabilities: ['rh_mission', 'shell', 'web_search', 'native_delegation'],
@@ -316,8 +316,8 @@ test('Scenario 1: solo mode returns disabled/solo_selected and adds zero instruc
     const basePolicy = {
       expectedModelProvider: 'openai' as const,
       expectedModel: 'gpt-6.2-astra',
-      reasoningEffort: 'ultra',
-      helperReasoningEffort: 'high',
+      reasoningEffort: 'persistent',
+      helperReasoningEffort: 'persistent',
     }
     assert.equal(participantRole1CollaborationText({ ...basePolicy, role: 'role1', role1Collaboration: SOLO_POLICY }), null)
     assert.equal(participantRole1CollaborationText({ ...basePolicy, role: 'researcher', role1Collaboration: PAIRED_POLICY }), null)
@@ -1058,8 +1058,8 @@ test('Scenario 8 & Host RBAC: incumbent resumed Role1 toggles solo <-> paired vi
       expectedModelProvider: 'openai',
       expectedModelRuntime: 'codex',
       expectedModel: 'gpt-6.2-astra',
-      reasoningEffort: 'ultra',
-      helperReasoningEffort: 'high',
+      reasoningEffort: 'persistent',
+      helperReasoningEffort: 'persistent',
       missionModelProjection: {
         semanticRequestSchemaVersion: 'mathematical_research.mission_semantic_request.v1',
         inputSchema: {
@@ -1608,8 +1608,8 @@ async function createOption2HostHarness(
     expectedModelProvider: 'openai',
     expectedModelRuntime: 'codex',
     expectedModel: 'gpt-6.2-astra',
-    reasoningEffort: 'ultra',
-    helperReasoningEffort: 'high',
+    reasoningEffort: 'persistent',
+    helperReasoningEffort: 'persistent',
     missionModelProjection: {
       semanticRequestSchemaVersion: 'mathematical_research.mission_semantic_request.v1',
       inputSchema: {
@@ -2620,8 +2620,8 @@ test('Formal Review Suite 1: scope classifier and dedicated adversarial review p
   const basePolicy = {
     expectedModelProvider: 'openai' as const,
     expectedModel: 'gpt-6.2-astra',
-    reasoningEffort: 'ultra',
-    helperReasoningEffort: 'high',
+    reasoningEffort: 'persistent',
+    helperReasoningEffort: 'persistent',
   }
   const helperAuth = participantRuntimeHelperAuthorityText(true)
   const gatedText = participantFormalReviewCollaborationText({
@@ -2945,8 +2945,8 @@ async function createFormalReviewHostHarness(
     goalsRoot,
     expectedModelProvider: 'openai',
     expectedModel: 'gpt-6.2-astra',
-    reasoningEffort: 'ultra',
-    helperReasoningEffort: 'high',
+    reasoningEffort: 'persistent',
+    helperReasoningEffort: 'persistent',
     pollIntervalMs: 50,
     researchReadRequestSchema: { type: 'object' },
     admissionRequestSchema: admissionSchema,

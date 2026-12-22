@@ -4,10 +4,10 @@ These cases develop the selected [executive opening](Executive_Opening.md)
 through concrete mathematical decisions. The primary accounts of
 [scientific inheritance and its maintenance](Scientific_Inheritance_And_Maintenance.md)
 and [encounter through commitment](Opening_Encounter_And_Commitment.md) own the
-general responsibilities. Where a case calls for executing a proof attempt
-or calculation, Role1 assigns it to a researcher or investigation executive.
-An investigation executive may execute it within its own inquiry. This
-chapter shows how those responsibilities can
+general responsibilities. Role1 may try a brief derivation or calculation
+to inform a decision and delegates sustained investigation to a researcher
+or investigation executive. An investigation executive can pursue the
+mathematics directly within its inquiry. This chapter shows how these roles
 work together when a fresh executive continues a sound direction, discovers a
 different investigation, or recovers a position whose inherited description
 overstates what is known.

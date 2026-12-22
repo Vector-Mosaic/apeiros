@@ -9,13 +9,16 @@ from typing import Any, Mapping
 
 from .json_support import loads_strict_json_object
 from .project_preparation import CHARTER_PATHS, load_project_preparation_source
-from .scientific_target import BSD, for_project
+from .scientific_target import BSD, COLLATZ, for_project
 from .workspace_paths import WorkspacePaths
 
 
 PROJECT_ID = BSD.project_id
 MISSION_ID = "mission.bsd.autonomous.1"
-CHARTER_MISSIONS = {BSD.project_id: MISSION_ID}
+CHARTER_MISSIONS = {
+    BSD.project_id: MISSION_ID,
+    COLLATZ.project_id: "mission.collatz.autonomous.1",
+}
 PREPARATION_SCHEMA = "mathematical_research.pending_mission.v1"
 
 

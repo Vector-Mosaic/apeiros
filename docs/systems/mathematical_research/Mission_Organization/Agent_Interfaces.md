@@ -884,28 +884,30 @@ Existing shared scientific retrieval, bounded operator activity and exact
 recorded-content readers provide useful foundations for inspection. The
 [visibility account](Visibility_And_Mathematical_Command.md#target-capability-and-implementation-boundary)
 and [Host custody account](../../../operators.md)
-retain their actual scope and limits. Operator selection currently follows
-Mission, Epoch and native root; that is not already an authorized agent-facing
-encounter organized around continuing investigations, assignments and current
-responsibility. Operator sources are not automatically model-visible, private
-page handles do not become successor handles, and recorded command activity
-is not fresh live calculation status. The finite remote-compute owner does
+retain their actual scope and limits. The participant's inspection interface
+follows effective responsibility and assignments. Operator visibility alone
+cannot establish model access. A successor obtains its own page handles.
+Recorded command activity cannot show whether a calculation is still running.
+The finite remote-compute owner does
 not govern every arbitrary researcher shell job. The interface must connect
 the actual applicable owners rather than imply a generic capability they do
 not supply.
 
-The current exact nine-operation root console, root/Epoch-bound mutation
-authority, native depth-two hierarchy, caller-bound pages and existing formal
-grants remain actual implementation. They do not prove the independently
-managed target is live. Exact schemas, native realization and qualification
-must implement the selected meanings, including bounded expansion, exact
-originals, truthful source coverage and continuing authorized inspection.
-This design alone adds no runtime action, schema field, role installation or
-current caller permission. The authorized implementation retains the existing
-model, local account and budget arrangements, with no automatic account
-switching, additional accounts or new arbitrary worker limits. Actual capacity,
-existing constraints and covered resource authority remain applicable; no fixed
-staffing number or scheduling ratio follows from the role structure.
+Participant interfaces separate contributions, maintenance, direction,
+inspection and formal review. Earlier root and Epoch records preserve their
+exact authority at the time. Each independently hosted participant has
+[one organic helper generation](../Instructions/AGENTS.md#one-organic-helper-generation-per-participant).
+Assigning responsibility, previewing a new opening and delegating a helper
+have different effects. The
+[delegation guide](../Instructions/Delegating_And_Continuing.md)
+describes the available choices. The
+[research guide](../Instructions/Grounding_Discovery_And_Capabilities.md#compare-arguments-and-follow-contributions)
+shows how to compare treatments and trace contributions across changes of
+responsibility. These reads leave assignments and scientific standing intact.
+
+Actual capacity, existing constraints and covered resource authority remain
+applicable. Staffing and scheduling follow the work. Operational failover
+has separate authority.
 
 Reliable execution should make authority and effects intelligible enough for
 the agents to reason from them. It cannot certify the mathematics. A saved

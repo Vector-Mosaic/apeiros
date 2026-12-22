@@ -2,7 +2,8 @@
 //! this small sidecar only remembers scheduling measurements between invocations.
 use rh_research_discovery::embeddings::EmbeddingConfig;
 use rh_research_discovery::population::{
-    EXTERNAL_SCOPE, INTERNAL_SCOPE, MISSION_SCOPE, MissionCut, MissionRoot,
+    EXTERNAL_SCOPE, INTERNAL_SCOPE, MISSION_SCOPE, MissionCut, MissionRoot, PopulationPlan,
+    TokenWindow,
 };
 use rh_research_discovery::{Engine, Error, Result, STOP_REQUESTED, request_error, sha256};
 use serde::{Deserialize, Serialize};
@@ -16,8 +17,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-// Whole-batch measurements with compact lossless float32 vector transport.
-const THROUGHPUT_BASIS_VERSION: u32 = 4;
+// Includes amortized tokenizer preflight and token-ordered inference throughput.
+const THROUGHPUT_BASIS_VERSION: u32 = 5;
 extern "C" fn stop(_: i32) {
     STOP_REQUESTED.store(true, Ordering::Relaxed);
 }
@@ -93,6 +94,24 @@ struct FrameLimit {
     max_frame_bytes: u64,
 }
 #[derive(Clone, Deserialize, Serialize, Debug)]
+struct FailedShape {
+    padded_tokens: u64,
+    maximum_tokens: u64,
+    available: u64,
+}
+
+#[derive(Debug, PartialEq)]
+struct BatchChoice {
+    requested: u64,
+    // A shorter last group in a window is not a deliberate throughput probe.
+    target: u64,
+}
+
+fn comparable_lengths(a: f64, b: f64) -> bool {
+    a >= b * 0.8 && a <= b * 1.25
+}
+
+#[derive(Clone, Deserialize, Serialize, Debug)]
 struct Scheduler {
     next_batch: u64,
     length_bucket: u32,
@@ -100,9 +119,17 @@ struct Scheduler {
     best_tokens_per_second: f64,
     best_mean_tokens: f64,
     slower_probes: u32,
+    #[serde(default)]
+    slower_probe_size: u64,
     slower_batch: Option<u64>,
     memory_available: u64,
     oom_batch: Option<u64>,
+    #[serde(default)]
+    token_order: bool,
+    #[serde(default)]
+    fitting_tokens: Option<u64>,
+    #[serde(default)]
+    failed_shape: Option<FailedShape>,
     completed_batches: u64,
     measured_bytes: u64,
     measured_seconds: f64,
@@ -124,9 +151,13 @@ impl Default for Scheduler {
             best_tokens_per_second: 0.0,
             best_mean_tokens: 0.0,
             slower_probes: 0,
+            slower_probe_size: 0,
             slower_batch: None,
             memory_available: 0,
             oom_batch: None,
+            token_order: false,
+            fitting_tokens: None,
+            failed_shape: None,
             completed_batches: 0,
             measured_bytes: 0,
             measured_seconds: 0.0,
@@ -149,7 +180,10 @@ impl Scheduler {
             self.best_mean_tokens = 0.0;
             self.best_batch = 1;
             self.slower_probes = 0;
+            self.slower_probe_size = 0;
             self.slower_batch = None;
+            self.fitting_tokens = None;
+            self.failed_shape = None;
             self.measured_bytes = 0;
             self.measured_seconds = 0.0;
             self.minimum_bytes_per_second = None;
@@ -163,8 +197,55 @@ impl Scheduler {
             self.next_batch = self.next_batch.min(limit.maximum_batch_size);
         }
     }
-    fn batch(&mut self, next_bytes: u64) -> u64 {
-        let bucket = 64 - next_bytes.max(1).leading_zeros();
+    fn lookahead(&self, remaining: u64) -> u64 {
+        // A geometric mean balances the number of neighboring batches that
+        // can exchange outliers against upfront work before the first commit.
+        // The selected queue range and actual transport frame bound this further.
+        let width = self.next_batch.max(self.best_batch).min(remaining);
+        let product = remaining as u128 * width as u128;
+        let root = product.isqrt();
+        (root + u128::from(root * root < product)) as u64
+    }
+    fn choose(&mut self, next_bytes: u64, lengths: &[u64]) -> BatchChoice {
+        if self.token_order != !lengths.is_empty() {
+            // A change of measurement units invalidates the old rate bucket.
+            self.token_order = !lengths.is_empty();
+            self.length_bucket = u32::MAX;
+        }
+        let Some(&first) = lengths.first() else {
+            let target = self.batch(next_bytes);
+            return BatchChoice {
+                requested: target,
+                target,
+            };
+        };
+        let mut target = self.batch(first);
+        let mut requested = 1;
+        for (i, &longest) in lengths.iter().take(target as usize).enumerate().skip(1) {
+            if !comparable_lengths(longest as f64, first as f64) {
+                // Never turn a discontinuity into a low-throughput example for
+                // the short group. The outlier leads the next ordered batch.
+                break;
+            }
+            let padded = longest as u128 * (i + 1) as u128;
+            if self.fitting_tokens.is_some_and(|n| padded > n as u128)
+                || self.failed_shape.as_ref().is_some_and(|s| {
+                    comparable_lengths(longest as f64, s.maximum_tokens as f64)
+                        && padded >= s.padded_tokens as u128
+                })
+            {
+                // This is a deliberate measurement of the largest predicted
+                // fitting prefix. A smaller prefix will be tried only after
+                // an actual failure or a measured throughput regression.
+                target = requested;
+                break;
+            }
+            requested = (i + 1) as u64;
+        }
+        BatchChoice { requested, target }
+    }
+    fn batch(&mut self, next_length: u64) -> u64 {
+        let bucket = 64 - next_length.max(1).leading_zeros();
         if self.length_bucket != 0 && bucket != self.length_bucket {
             // Measure a singleton when the actual length regime changes;
             // long-input completion can favor it even when larger batches fit.
@@ -215,12 +296,11 @@ impl Scheduler {
         let actual = detail["token_counts"]
             .as_array()
             .map(|v| v.len() as u64)
-            .filter(|n| *n > 0)
-            .unwrap_or(requested)
-            .min(requested);
+            .unwrap_or(0);
         if error.code != "cuda_out_of_memory"
             || detail["phase"] != "inference"
             || detail["retryable"] != true
+            || actual > requested
             || actual <= 1
         {
             return Err(Error {
@@ -228,6 +308,13 @@ impl Scheduler {
                 message: error.message.clone(),
                 details: error.details.clone(),
             });
+        }
+        let padded = number(detail, "padded_tokens");
+        if padded == 0 || padded % actual != 0 {
+            return Err(Error::new(
+                "embedding_protocol_error",
+                "Missing GPU failure extent",
+            ));
         }
         self.oom_batch = Some(self.oom_batch.map_or(actual, |old| old.min(actual)));
         self.next_batch = if self.best_tokens_per_second > 0.0 && self.best_batch < actual {
@@ -242,6 +329,11 @@ impl Scheduler {
         if available > 0 {
             self.memory_available = available;
         }
+        self.failed_shape = Some(FailedShape {
+            padded_tokens: padded,
+            maximum_tokens: padded / actual,
+            available,
+        });
         self.slower_probes = 0;
         self.constrain_frame();
         Ok(())
@@ -266,8 +358,11 @@ impl Scheduler {
         let mean = tokens as f64 / completed as f64;
         // The optimization target is durably completed work, including local
         // selection, transport, parsing and commit, not just GPU forward time.
-        let rate = if elapsed.is_finite() && elapsed > 0.0 {
-            tokens as f64 / elapsed
+        let comparison_seconds = response["engine_metrics"]["comparison_seconds"]
+            .as_f64()
+            .unwrap_or(elapsed);
+        let rate = if comparison_seconds.is_finite() && comparison_seconds > 0.0 {
+            tokens as f64 / comparison_seconds
         } else {
             0.0
         };
@@ -278,8 +373,36 @@ impl Scheduler {
         let available =
             number(memory, "free_bytes").saturating_add(reserved.saturating_sub(allocated));
         let transient = peak.saturating_sub(allocated);
-        let comparable = self.best_mean_tokens == 0.0
-            || (mean >= self.best_mean_tokens * 0.8 && mean <= self.best_mean_tokens * 1.25);
+        let padded = number(metrics, "padded_tokens");
+        if transient > 0 && padded > 0 && memory["free_bytes"].as_u64().is_some() {
+            let capacity = (padded as u128 * available as u128 / transient as u128)
+                .min(u64::MAX as u128) as u64;
+            self.fitting_tokens = Some(capacity);
+            if self.failed_shape.as_ref().is_some_and(|failed| {
+                // Extra space for one token or a shorter row is insufficient
+                // evidence to repeat a failed long batch.
+                let one_row =
+                    (transient as u128 * failed.maximum_tokens as u128).div_ceil(padded as u128);
+                (failed.available > 0
+                    && available.saturating_sub(failed.available) as u128 >= one_row
+                    && capacity >= failed.padded_tokens)
+                    || (padded >= failed.padded_tokens
+                        && comparable_lengths(
+                            (padded / completed) as f64,
+                            failed.maximum_tokens as f64,
+                        ))
+            }) {
+                self.failed_shape = None;
+                self.oom_batch = None;
+            }
+        }
+        if completed < requested {
+            // A window or eligibility boundary is useful memory evidence but
+            // not a performance trial at the requested size.
+            return;
+        }
+        let comparable =
+            self.best_mean_tokens == 0.0 || comparable_lengths(mean, self.best_mean_tokens);
         // Extra device-wide headroom can invalidate an OOM observation, but
         // cannot invalidate measured completion throughput or its confirmation.
         // Changed work shape remains the reason to reset both kinds of evidence.
@@ -290,7 +413,7 @@ impl Scheduler {
             self.oom_batch = None;
             self.slower_batch = None;
             self.slower_probes = 0;
-        } else if more_headroom {
+        } else if more_headroom && self.failed_shape.is_none() {
             self.oom_batch = None;
         }
         if self.oom_batch.is_none() && self.slower_batch.is_none() {
@@ -310,6 +433,10 @@ impl Scheduler {
             && completed > self.best_batch
             && rate < self.best_tokens_per_second * 0.9
         {
+            if self.slower_probe_size != completed {
+                self.slower_probes = 0;
+                self.slower_probe_size = completed;
+            }
             self.slower_probes += 1;
             if self.slower_probes >= 2 {
                 self.next_batch = self.best_batch;
@@ -325,21 +452,21 @@ impl Scheduler {
             // as a bottleneck; do not grow through the slower observation.
             self.next_batch = completed;
             return;
-        }
-        if completed < requested {
-            // The engine reached a length-group boundary; this is not a
-            // resource-limit measurement and must not lower future batches.
-            return;
+        } else {
+            self.slower_probes = 0;
         }
         let mut proposed = completed.saturating_mul(2).min(i64::MAX as u64);
         // Use device-wide headroom plus this worker's reusable cache. No
         // invented reserve or fixed per-job VRAM partition is introduced.
-        if transient > 0 && available > 0 {
+        if !self.token_order && transient > 0 && memory["free_bytes"].as_u64().is_some() {
             let memory_fit = (completed as u128 * available as u128 / transient as u128)
                 .min(i64::MAX as u128) as u64;
             proposed = proposed.min(memory_fit.max(1));
         }
-        if let Some(failed) = self.oom_batch.into_iter().chain(self.slower_batch).min() {
+        let count_limit = self
+            .oom_batch
+            .filter(|_| !self.token_order || self.failed_shape.is_none());
+        if let Some(failed) = count_limit.into_iter().chain(self.slower_batch).min() {
             if proposed >= failed {
                 // Search unexplored fitting sizes below the measured bound.
                 // Once adjacent, reuse the successful size until observations
@@ -764,11 +891,11 @@ fn usage() -> Value {
         "upkeep_selection":"rh-discovery-embed --upkeep-selection --database ABS --embedding-config ABS --index-id ID --scope internal_mission_retained --project-id ID --mission-id ID --root-identity ID --format json. Read-only. Resume an existing finite cohort first, otherwise return the latest completed feed declaration and deterministic population ID.",
         "recipe_precondition":"Optional pair for every mode: --expected-recipe-id ID --expected-dimensions N. With a configuration, both must match the loaded numerical configuration before any sidecar, index write or model process. Status also checks the stored population. Omit both for the existing invocation behavior.",
         "default_scope":EXTERNAL_SCOPE,"scopes":{
-            MISSION_SCOPE:"All usable retained mathematical source texts of one completed scientific feed, including captures and published revisions. Only missing vectors require work. Exact project, Mission, physical root, cut and declaration generation are mandatory.",
+            MISSION_SCOPE:"Usable retained mathematical source texts of one completed scientific feed, including captures and published revisions. Confirmed encoded capture occurrences use qualified descriptions. Raw passages remain available under their original access rules. Only missing vectors require work. Exact project, Mission, physical root, cut and declaration generation are mandatory.",
             EXTERNAL_SCOPE:"Latest extraction of each exact acquired external original/version at the pinned index generation.",
             INTERNAL_SCOPE:"All admitted complete internal v2/v3 projections, latest usable extraction per immutable scientific revision at the pinned index generation. Retained revisions remain distinct; not a per-caller read authorization or current-head-only selection."
         },"progress":"Every completed preparation or inference batch is committed by the index, then appended to the protected JSONL log.",
-        "scheduling":"Length-aware adaptive inference batches; grows until actual memory pressure or measured throughput makes larger batches unhelpful, and reprobes changed conditions. No fixed throughput ceiling.",
+        "scheduling":"For the pinned CUDA recipe, order eligible queue windows by exact document token count. Size each group by measured padded-token capacity, observed failures and useful tokens per durable completion second including apportioned preflight. Legacy clients retain length-aware byte grouping. The log reports actual wall time and measured planning cost.",
         "recovery":"SIGTERM/SIGINT stops the owned client; at most the in-flight batch repeats. Restart with identical identity. Exact committed vectors and enumeration progress remain in the index; scheduler sidecar is nonauthoritative.",
         "qualification":"--max-batches explicitly bounds this invocation's inference batches; it is absent for an unrestricted full run. --prepare-only performs no inference. --status opens the index read-only and does not create a runtime, log or scheduler; --embedding-config and --log are optional for status.",
         "limitations":"ETA extrapolates measured work and is conditional, especially before longer-token regimes are measured. Full-run admission must separately establish practical completion and safe interruption.",
@@ -916,6 +1043,8 @@ fn work(options: Options) -> Result<i32> {
             engine.shared_embedding_process(),
         )?;
         let initial_batches = scheduler.completed_batches;
+        let mut window: Option<TokenWindow> = None;
+        let mut planning_cost_per_token = 0.0;
         while population["phase"] != "complete" {
             if STOP_REQUESTED.load(Ordering::Relaxed) {
                 return Ok(130);
@@ -929,13 +1058,49 @@ fn work(options: Options) -> Result<i32> {
                 )?;
                 return Ok(0);
             }
-            let batch = scheduler.batch(number(&population, "next_text_bytes"));
-            let mut request = identity.request("population_embed");
-            request["batch_size"] = json!(batch);
             let started = Instant::now();
+            let next_bytes = number(&population, "next_text_bytes");
+            let mut request = identity.request("population_embed");
+            let mut planning_seconds = 0.0;
+            let mut planned_texts = 0usize;
+            if window.as_ref().is_none_or(|w| w.counts().is_empty()) {
+                let lookahead = scheduler.lookahead(number(&population, "remaining_texts"));
+                window = match engine.plan_population(&request, lookahead, next_bytes)? {
+                    PopulationPlan::Ordered(ordered) => {
+                        planning_seconds = started.elapsed().as_secs_f64();
+                        planned_texts = ordered.counts().len();
+                        let tokens = ordered.counts().iter().map(|&n| n as u128).sum::<u128>();
+                        planning_cost_per_token = planning_seconds / tokens as f64;
+                        Some(ordered)
+                    }
+                    PopulationPlan::Reconciled(status) => {
+                        identity.check(&status)?;
+                        if status.get("scope_reconciled").is_none() && status["phase"] != "complete"
+                        {
+                            return Err(Error::new(
+                                "population_no_progress",
+                                "Pending token window is empty",
+                            ));
+                        }
+                        files
+                            .event(json!({"event":"population_reconciled","population":status}))?;
+                        population = status;
+                        continue;
+                    }
+                    PopulationPlan::Direct => None,
+                };
+            }
+            let lengths = window.as_ref().map_or(&[][..], TokenWindow::counts);
+            let choice = scheduler.choose(next_bytes, lengths);
+            let batch = choice.requested;
+            request["batch_size"] = json!(batch);
             let before_bytes = number(&population, "completed_bytes");
-            match engine.execute(request) {
-                Ok(response) => {
+            let outcome = match window.as_mut() {
+                Some(ordered) => engine.embed_population_window(&request, ordered),
+                None => engine.execute(request),
+            };
+            match outcome {
+                Ok(mut response) => {
                     identity.check(&response)?;
                     if response.get("scope_reconciled").is_some() {
                         files.event(
@@ -958,19 +1123,35 @@ fn work(options: Options) -> Result<i32> {
                         .unwrap_or_else(|| {
                             number(&response, "completed_bytes").saturating_sub(before_bytes)
                         });
-                    scheduler.succeeded(&response, elapsed, batch, bytes);
+                    if window.is_some() && completed > 0 {
+                        // Charge each comparison its share of the real preflight,
+                        // rather than penalizing the first (often singleton)
+                        // batch and giving every subsequent batch a free pass.
+                        // Progress and ETA retain the actual elapsed wall time.
+                        let apportioned = number(&response["metrics"], "input_tokens") as f64
+                            * planning_cost_per_token;
+                        let timings = &mut response["engine_metrics"];
+                        timings["planned_texts"] = json!(planned_texts);
+                        timings["token_planning_seconds"] = json!(planning_seconds);
+                        timings["apportioned_planning_seconds"] = json!(apportioned);
+                        timings["comparison_seconds"] =
+                            json!(elapsed - planning_seconds + apportioned);
+                    }
+                    scheduler.succeeded(&response, elapsed, choice.target, bytes);
                     files.save(&identity, &scheduler)?;
                     let remaining = number(&response, "target_bytes")
                         .saturating_sub(number(&response, "completed_bytes"));
                     files.event(json!({"event":"embedding_progress","population":response,"requested_batch_size":batch,
-                        "wall_seconds":elapsed,"next_batch_size":scheduler.next_batch,"estimate":scheduler.estimate(remaining)}))?;
+                        "wall_seconds":elapsed,"next_batch_size":scheduler.next_batch,"estimated_fitting_padded_tokens":scheduler.fitting_tokens,
+                        "estimate":scheduler.estimate(remaining)}))?;
                     population = response;
                 }
                 Err(error) if error.code == "cuda_out_of_memory" => {
                     scheduler.oom(&error, batch)?;
                     files.save(&identity, &scheduler)?;
                     files.event(json!({"event":"inference_oom_reduced_batch","population":population,
-                        "failed_batch_size":batch,"next_batch_size":scheduler.next_batch,"error":request_error(None,&error)["error"]}))?;
+                        "failed_batch_size":batch,"next_batch_size":scheduler.next_batch,"wall_seconds":started.elapsed().as_secs_f64(),
+                        "token_planning_seconds":planning_seconds,"error":request_error(None,&error)["error"]}))?;
                 }
                 Err(error) if error.code == "embedding_frame_limit" => {
                     scheduler.frame_limit(&error, batch)?;
@@ -1070,14 +1251,92 @@ mod tests {
             mission: None,
         }
     }
+    fn oom(n: usize, longest: u64, free: u64) -> Error {
+        Error::new("cuda_out_of_memory", "bounded").with_details(json!({
+            "phase":"inference","retryable":true,"token_counts":vec![longest;n],
+            "padded_tokens":longest*n as u64,"cuda_memory":{"free_bytes":free}
+        }))
+    }
+    fn completed(n: u64, longest: u64, available: u64) -> Value {
+        json!({"completed":n,"metrics":{"input_tokens":n*longest,"padded_tokens":n*longest,
+            "cuda_memory":{"allocated_bytes":1000,"reserved_bytes":1000,
+                "peak_allocated_bytes":1000+n*longest,"free_bytes":available}}})
+    }
+    #[test]
+    fn ordered_windows_follow_next_maximum_and_do_not_pad_the_short_group_to_a_long_tail() {
+        let mut s = Scheduler::default();
+        assert_eq!(s.lookahead(10000), 100);
+        assert_eq!(s.choose(777, &[100; 8]).requested, 1);
+        s.succeeded(&completed(4, 100, 800), 1.0, 4, 400);
+        assert_eq!(s.fitting_tokens, Some(800));
+        assert_eq!(s.lookahead(8), 8);
+        assert_eq!(s.choose(777, &[100; 8]).requested, 8);
+        assert_eq!(s.choose(777, &[110; 8]).requested, 7);
+        assert_eq!(
+            s.choose(777, &[100, 100, 100, 100, 120, 120, 120, 120])
+                .requested,
+            6
+        );
+        let tail = s.choose(777, &[100, 101, 102, 7000, 7001]);
+        assert_eq!(
+            tail,
+            BatchChoice {
+                requested: 3,
+                target: 8
+            }
+        );
+        s.succeeded(&completed(3, 102, 800), 0.1, tail.target, 300);
+        assert_eq!(s.best_batch, 4);
+        assert_eq!(s.next_batch, 8);
+        assert_eq!(s.choose(777, &[7000, 7001]).requested, 1);
+        s.succeeded(&completed(1, 7000, 14002), 1.0, 1, 7000);
+        assert_eq!(s.choose(777, &[7001, 7001]).requested, 2);
+    }
+    #[test]
+    fn token_failure_is_remembered_for_the_right_shape_across_resume_and_pressure_changes() {
+        let mut s = Scheduler::default();
+        s.choose(500, &[100; 6]);
+        s.oom(&oom(6, 100, 500), 6).unwrap();
+        s.succeeded(&completed(3, 100, 580), 1.0, 3, 300);
+        let mut s: Scheduler = serde_json::from_value(serde_json::to_value(s).unwrap()).unwrap();
+        assert_eq!(s.choose(500, &[100; 6]).requested, 5);
+        // Six smaller, comparable texts can fit below the failed extent.
+        assert_eq!(s.choose(500, &[90; 6]).requested, 6);
+        s.succeeded(&completed(5, 100, 599), 1.0, 5, 500);
+        assert!(s.failed_shape.is_some());
+        s.succeeded(&completed(5, 100, 700), 1.0, 5, 500);
+        assert!(s.failed_shape.is_none());
+        assert_eq!(s.choose(500, &[100; 8]).requested, 7);
+        s.succeeded(&completed(2, 100, 0), 1.0, 2, 200);
+        assert_eq!(s.choose(500, &[100; 4]).requested, 1);
+    }
+    #[test]
+    fn account_for_preflight_and_only_confirm_regression_at_the_same_size() {
+        let mut s = Scheduler::default();
+        let mut first = completed(1, 100, 1000);
+        first["engine_metrics"] = json!({"comparison_seconds":1.5});
+        s.succeeded(&first, 9.0, 1, 100);
+        assert_eq!(s.measured_seconds, 9.0);
+        assert_eq!(s.best_tokens_per_second, 100.0 / 1.5);
+        let mut second = completed(2, 100, 1000);
+        second["engine_metrics"] = json!({"comparison_seconds":5.0});
+        s.succeeded(&second, 1.0, 2, 200);
+        assert_eq!(s.slower_probes, 1);
+        s.succeeded(&completed(3, 100, 1000), 8.0, 3, 300);
+        assert_eq!(s.slower_probes, 1);
+        assert_eq!(s.slower_batch, None);
+        s.succeeded(&completed(3, 100, 1000), 8.0, 3, 300);
+        assert_eq!(s.slower_batch, Some(3));
+    }
     #[test]
     fn oom_requires_same_recipe_inference_retry_and_single_item_failure_stops() {
         let mut scheduler = Scheduler::default();
-        let error = Error::new("cuda_out_of_memory", "bounded")
-            .with_details(json!({"phase":"inference","retryable":true}));
+        let error = oom(16, 100, 500);
         scheduler.oom(&error, 16).unwrap();
         assert_eq!(scheduler.next_batch, 8);
         assert!(scheduler.oom(&error, 1).is_err());
+        assert!(scheduler.oom(&oom(1, 100, 500), 16).is_err());
+        assert!(scheduler.oom(&oom(0, 100, 500), 16).is_err());
         let loading = Error::new("cuda_out_of_memory", "bounded")
             .with_details(json!({"phase":"model_load","retryable":false}));
         assert!(scheduler.oom(&loading, 16).is_err());
@@ -1103,8 +1362,7 @@ mod tests {
     fn known_oom_bound_is_not_retried_without_changed_observations() {
         let mut scheduler = Scheduler::default();
         scheduler.batch(100);
-        let error = Error::new("cuda_out_of_memory", "bounded")
-            .with_details(json!({"phase":"inference","retryable":true}));
+        let error = oom(16, 100, 500);
         scheduler.oom(&error, 16).unwrap();
         for _ in 0..100 {
             let batch = scheduler.batch(100);
@@ -1324,7 +1582,15 @@ mod tests {
             scheduler,
         })
         .unwrap();
-        old["scheduler"]["throughput_basis_version"] = json!(3);
+        old["scheduler"]["throughput_basis_version"] = json!(4);
+        for field in [
+            "token_order",
+            "fitting_tokens",
+            "failed_shape",
+            "slower_probe_size",
+        ] {
+            old["scheduler"].as_object_mut().unwrap().remove(field);
+        }
         let mut file = private_open(&files.state, false, true).unwrap();
         serde_json::to_writer(&mut file, &old).unwrap();
         drop(file);

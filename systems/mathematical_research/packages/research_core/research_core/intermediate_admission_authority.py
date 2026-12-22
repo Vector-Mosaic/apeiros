@@ -13,7 +13,7 @@ from .complete_claim_admission import (
 )
 from .json_support import canonical_json_bytes, loads_strict_json_object
 from .research_model import deep_thaw
-from .scientific_target import BSD, RH, for_project
+from .scientific_target import RH, for_project
 
 
 def _pin(value: Any) -> dict[str, Any]:
@@ -407,8 +407,9 @@ def validate_intermediate_inputs(store, connection, source, prepared_auxiliary, 
     if opening:
         return
     reviews = read_case_reviews(connection, case, cas=cas)
+    target = for_project(case.project_id)
     request = (read_second_judgment_request(connection, case, cas=cas)
-               if for_project(case.project_id) == BSD else None)
+               if target.single_review_intermediates else None)
     if requesting:
         if not replay:
             decided = find_record(connection, intermediate_decision_id(case.ref), IntermediateDecision,
@@ -422,8 +423,8 @@ def validate_intermediate_inputs(store, connection, source, prepared_auxiliary, 
         ws._require_review_cited_owner_from_connection(connection, reference=citation, mission_id=case.mission_id, cas=cas)
     if reviewing:
         if not replay:
-            if for_project(case.project_id) == BSD and record.review_policy != "single_review":
-                raise ws.StaleCommandError("New BSD intermediate Reviews require the current admission policy")
+            if target.single_review_intermediates and record.review_policy != "single_review":
+                raise ws.StaleCommandError(f"New {target.short_name} intermediate Reviews require the current admission policy")
             decided = find_record(connection, intermediate_decision_id(case.ref), IntermediateDecision,
                                   cas=cas, mission_id=case.mission_id)
             expected_prior = reviews[-1].ref if reviews else None

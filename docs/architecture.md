@@ -1,48 +1,58 @@
-# The life of an argument
+# Architecture: the life of an argument
 
 Apeiros is built around a question that survives its author. If a reviewer
-objects to revision 3, a later researcher should be able to recover **revision
-3**, see the objection and tell whether a change of hypothesis addresses it.
-Resuming a chat alone cannot answer that question.
+objects to revision 3, a later researcher must be able to recover **revision
+3**, see the exact objection, and tell whether a change of hypothesis addresses
+it. Resuming a chat alone cannot answer that question.
 
 The [short demonstration](reproducing.md) exercises one path through the
-architecture. The [research edition](https://vmosaic.com/research/bsd)
-shows what accumulated in a much larger experiment. Scientific commit
+architecture offline. The [BSD research edition](https://vmosaic.com/research/bsd)
+(97,152 scientific commits; [DOI 10.5281/zenodo.25436450](https://doi.org/10.5281/zenodo.25436450))
+shows what accumulated across 30 days of autonomous operation. Scientific commit
 numbers in either record belong to that workspace. Git commits identify the
-software and its tracked project charter.
+software and its tracked project charters.
 
 ```mermaid
 flowchart TD
-    Charter["Project charter and role instructions"] --> Host
+    Charter["Project charter (BSD or Collatz) and role instructions"] --> Host
     Operator["Local operator"] --> Host["Mission Host · TypeScript"]
-    Host <-->|"sessions and tools"| Workers["Participants and helpers"]
+    Host <-->|"Persistent turns, openings and tools"| Workers["Participants and helpers"]
     Workers <-->|"local work"| Calc["Programs, receipts and checks"]
     Host <-->|"requests with participant identity"| Bridge["Python bridge"]
-    Bridge --> Core["Research Core · authority and transitions"]
+    Bridge --> Core["Research Core · authority, comparison and transitions"]
     Core --> Store["Store · SQLite writer and evidence files"]
     Store <-->|"inside a write"| Native["Native index · Rust and C"]
-    Store -->|"authorized revisions"| Discovery["Optional Discovery index"]
-    Discovery -->|"hits and source references"| Core
+    Store -->|"authorized revisions"| Discovery["Grouped hybrid Discovery · Rust + optional CUDA"]
+    Discovery -->|"hits, continuations and source reads"| Core
 ```
 
 ## 1. Give work a durable owner
 
-The [charter](../systems/mathematical_research/projects/birch_swinnerton_dyer/README.md)
-fixes the scientific question. A Mission is a continuing attempt to answer
-it. An executive with project-wide responsibility, called
+The [BSD charter](../systems/mathematical_research/projects/birch_swinnerton_dyer/README.md)
+and [Collatz charter](../systems/mathematical_research/projects/collatz/README.md)
+fix their scientific targets. A Mission is a continuing attempt to resolve a
+charter. An executive with project-wide responsibility, called
 [Role1](systems/mathematical_research/Instructions/executive/role1/AGENTS.md),
-can open investigations and assign responsibility. A
+opens investigations and assigns responsibility. An
+[investigation executive](systems/mathematical_research/Instructions/executive/investigation/AGENTS.md)
+directs a sustained line of inquiry. A
 [researcher](systems/mathematical_research/Instructions/Researcher.md)
-can work on a specific argument. A [helper](systems/mathematical_research/Instructions/Helper.md)
+develops a specific argument. A [helper](systems/mathematical_research/Instructions/Helper.md)
 works within its parent's responsibility.
 
-An assignment, a participant, a running execution and a model thread are
+An assignment, a participant, a running execution, and a model thread are
 distinct identities. In the [demonstration](../tools/demonstrate.py), look
 at `Scenario.launch`. A launch becomes an authorized dispatch. Core then
-binds an execution and thread to it. A later operation carries the actual
+binds an execution and thread to it. Every later operation carries the actual
 participant binding. The [organization rules](../systems/mathematical_research/packages/research_core/research_core/mission_organization.py)
 derive permitted changes from the current record at commit time. A past
 response cannot authorize unrelated future changes.
+
+In v1.0.0, Role1 and investigation executives can also open fresh work with
+**independent `formulate_first` openings** ([`participant-opening.ts`](../systems/workstation_control/services/rh-mission-host/src/participant-opening.ts)).
+The Host previews the exact opening context and binds its SHA-256 digest before
+delivery, letting a new participant form its own mathematical view before
+calling `orient` to inspect inherited Strategy and Context.
 
 Read the [research method](systems/mathematical_research/Research_Method.md)
 for how to choose and pursue a question. The [organization design](systems/mathematical_research/Mission_Organization.md)
@@ -52,65 +62,103 @@ identifies the parts enabled in this release.
 ## 2. Separate model execution from scientific authority
 
 The [Host](../systems/workstation_control/services/rh-mission-host/README.md)
-runs participant sessions. It gives a participant role-specific instructions,
-exposes tools, records delivery and observes stops. The
-[native runtime](../systems/workstation_control/ops/native_codex/README.md)
-extends a pinned upstream Codex version for managed participants, helper
-events, authorization of inference starts and recovery.
+supervises participant sessions without deciding mathematical direction. In
+v1.0.0, **Apeiros-owned Persistent-turn continuation**
+([`participant-continuation.ts`](../systems/workstation_control/services/rh-mission-host/src/participant-continuation.ts)
+and [`apeiros-research.ts`](../systems/workstation_control/services/rh-mission-host/src/apeiros-research.ts))
+retires native Codex Goal scheduling. Continuing participants run ordinary
+Persistent turns under Host custody:
 
-The [bridge](../scripts/tools/rh_mission.py) passes an operation and its
+- The Host checks `managedContinuation = "compare_and_start_v1"` on the native
+  runtime and binds every successor turn to the exact root `executionId`,
+  `custodyId`, and predecessor `turnId` so stale or racing triggers fail closed.
+- Ordinary replies continue automatically; root participants can explicitly
+  select `wait` (yield until new input or direction), `continue`, or—for
+  researchers only—`finish` once their assigned work is conveyed.
+- Exhausted provider sampling errors (`429`, `502`/`503`/`504`, overload) emit
+  typed `samplingFailure` receipts whose retry/cooldown deadlines survive Host
+  restarts without drifting.
+
+The [native runtime](../systems/workstation_control/ops/native_codex/README.md)
+extends pinned upstream OpenAI Codex `0.177.4` with seven audited patches for
+dynamic tool inheritance, managed participant control, helper family custody,
+conditional turn fencing, reasoning-policy enforcement, and recovery.
+
+The [bridge](../scripts/tools/rh_mission.py) passes each operation and its
 binding into [Core](../systems/mathematical_research/packages/research_core/README.md).
-The Store checks the request against the current state, journals it and
-performs a serialized scientific write. Many calculations or conversations
-can proceed independently. Their writes must agree on what changed and
-which earlier revisions justified it.
-
-The [native index](../systems/mathematical_research/packages/research_core/native_index_engine/src/lib.rs)
-maintains derived data used inside Store operations. Its local shared
-library is selected by path and digest. The [search service](../systems/mathematical_research/services/research-discovery/README.md)
-is a second, independently built index. It supports finding and rereading
-passages. Search results have no scientific write authority.
+The [Store](../systems/mathematical_research/packages/research_core/research_core/workspace_store.py)
+checks the request against current state, journals it, and executes a
+serialized scientific write. Many calculations or conversations can run in
+parallel; their writes must agree on what changed and which earlier revisions
+justified it.
 
 ## 3. Make an objection specific enough to survive a handoff
 
-A candidate combines an exact statement, mechanism, scope and limitations.
+A candidate combines an exact statement, mechanism, scope, and limitations.
 An admission case names a particular revision by identifier and digest.
 The [reviewer](systems/mathematical_research/Instructions/Restricted_Review.md)
-receives a grant for that assignment. The first review in the demonstration
-tests the author's attempt to use someone else's grant and verifies the
-specific permission failure.
+receives a formal grant for that assignment. The first review in the
+demonstration tests the author's attempt to use someone else's grant and
+verifies the specific permission failure.
 
 For the stronger cube question the first reviewer records a material
-objection. Nothing enters the intermediate claim index. The second candidate
-cites a reproducible arithmetic check. A new reviewer considers that exact
-submission. The [commit-time authority](../systems/mathematical_research/packages/research_core/research_core/intermediate_admission_authority.py)
-allows a bounded claim to become available to later participants. The
-demo verifies that there was no complete-result or public effect.
+objection (`gcd(9,12)=3` and `gcd(10,12)=2`). Nothing enters the intermediate
+claim index. The second candidate cites both exhaustive searches and their
+exact report digest. A new reviewer evaluates that exact submission. The
+[commit-time authority](../systems/mathematical_research/packages/research_core/research_core/intermediate_admission_authority.py)
+admits a bounded claim for later participants while verifying there was no
+complete-result or public effect.
 
 A separate [complete-claim process](../systems/mathematical_research/packages/research_core/research_core/complete_claim_admission.py)
-applies to a purported solution of the project itself. Passing an internal
-review conveys neither mathematical certainty nor permission to publish.
-The [research protocol](systems/mathematical_research/Operations/Research_Protocol.md)
-and [vocabulary](systems/mathematical_research/Vocabulary.md) explain how to
-read those distinctions in the record.
+governs purported solutions of the project target itself, requiring independent
+triage, review, and a separate admitter. Passing internal review conveys
+neither mathematical certainty nor permission to publish. The
+[research protocol](systems/mathematical_research/Operations/Research_Protocol.md)
+and [vocabulary](systems/mathematical_research/Vocabulary.md) define these
+distinctions.
 
-## 4. Recover the work and check its scope
+## 4. Structured memory, comparison, and grouped hybrid Discovery
+
+The [native index](../systems/mathematical_research/packages/research_core/native_index_engine/src/lib.rs)
+maintains derived structures inside Store transactions; its local shared
+library is selected by path and SHA-256 digest.
+
+Beyond exact handle reads, v1.0.0 adds structured scientific comparison and
+contribution tracing inside Core:
+
+- [`scientific_comparison.py`](../systems/mathematical_research/packages/research_core/research_core/scientific_comparison.py)
+  supports `mode: "compare"` to compare hypotheses, premises, and limitations
+  across exact revisions.
+- [`contribution_retrieval.py`](../systems/mathematical_research/packages/research_core/research_core/contribution_retrieval.py)
+  supports `mode: "contributions"` to trace a participant's authored revisions
+  or incoming references to a construction.
+
+The [Discovery service](../systems/mathematical_research/services/research-discovery/README.md)
+([`search.rs`](../systems/mathematical_research/services/research-discovery/src/search.rs),
+[`transport.rs`](../systems/mathematical_research/services/research-discovery/src/transport.rs),
+and Core's [`discovery_collections.py`](../systems/mathematical_research/packages/research_core/research_core/discovery_collections.py))
+provides a separate, read-only derived search layer with no scientific write
+authority. Grouped queries span all enrolled collections—`project`,
+`shared-library`, and optional read-only `mission-archive`—returning per-reader
+rankings, cursors, exact source reads, and optional hybrid vector retrieval
+(AVX-512 `VPOPCNTDQ` binary-quantized CPU scoring and token-shaped CUDA batching
+when embedding inference is configured).
+
+## 5. Recover the work and check its scope
 
 The demo releases its writer and reopens the workspace. A new participant
 requests `canonical:claims/claim.demo-cube-collisions@1`. Core returns the
-same claim reference and digest. With Discovery enabled, the reader also
-locates the equation in the index and rereads the passage, while the
-scientific commit stays unchanged.
-
-Here are three different recovery problems worth following into the code.
+same claim reference and digest. With Discovery enabled, the reader locates
+`4,342,914` in the derived index and rereads the exact source passage while the
+scientific commit remains unchanged.
 
 | Interruption | What survives | Where to inspect |
 | --- | --- | --- |
-| A model session stops | The Host reconciles the participant and its obligations with the recorded execution | [Participant recovery](../systems/workstation_control/services/rh-mission-host/src/participant-helper-recovery.ts) · [Host lifecycle tests](../systems/workstation_control/services/rh-mission-host/README.md#exercise-the-full-lifecycle-offline) |
-| A numerical job stops | The program can verify completed ranges against its inputs and resume unfinished work | [Checkpoints and an exhaustive example](../systems/mathematical_research/packages/research_calculations/README.md) |
-| A proposed result fails | The earlier statement and objection remain available for a successor to evaluate | [Worked research episodes](../examples/README.md) · [Correction and composition](systems/mathematical_research/Research_Method/Composition_And_Correction.md) |
+| A model turn stops or fails | The Host reconciles turn custody, sampling cooldowns, and helper families before starting the next Persistent turn | [`participant-continuation.ts`](../systems/workstation_control/services/rh-mission-host/src/participant-continuation.ts) · [`participant-helper-recovery.ts`](../systems/workstation_control/services/rh-mission-host/src/participant-helper-recovery.ts) · [Host lifecycle tests](../systems/workstation_control/services/rh-mission-host/README.md#exercise-the-full-lifecycle-offline) |
+| A numerical job stops | The program verifies completed ranges against inputs and resumes unfinished work | [Checkpoints and exhaustive example](../systems/mathematical_research/packages/research_calculations/README.md) |
+| A proposed result fails | The earlier statement and objection remain available for successors to compare and repair | [Worked research episodes](../examples/README.md) · [Correction and composition](systems/mathematical_research/Research_Method/Composition_And_Correction.md) |
 
-`rh` in older filenames and commands comes from the Riemann Hypothesis
-project. The current Host launch guide uses the BSD charter. Switching to a
-new problem requires implementing and checking the project's scientific
-target, opening state, role instructions and admission criteria.
+`rh` in older filenames and commands comes from the original Riemann Hypothesis
+project. The current Host launch supports both the BSD and Collatz charters.
+Adding another research target requires defining and testing its scientific
+target, opening state, role instructions, and admission criteria.

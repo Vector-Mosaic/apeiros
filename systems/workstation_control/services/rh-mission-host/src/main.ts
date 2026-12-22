@@ -6,6 +6,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { CodexAppServerBoundary } from '../../../packages/codex-thread-core/dist/index.js'
+import { requireApeirosResearch } from './apeiros-research.js'
 import { AntigravityAcpBoundary } from '../../../packages/antigravity-acp-core/dist/index.js'
 
 import {
@@ -647,6 +648,7 @@ export async function runMissionHostProcess(
   const notificationConfiguration = readAgentCommunicationsNotificationConfig(env)
   const config = overrides.config ?? readMissionHostConfigFromEnvironment(env)
   clearAgentCommunicationsEnvironmentForChildren(process.env)
+  if (recovery === null) requireApeirosResearch(config)
   if (notificationConfiguration.warning !== null) {
     process.stderr.write(`${JSON.stringify({
       status: 'warning',

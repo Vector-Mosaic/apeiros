@@ -36,6 +36,57 @@ fn positive(request: &Value, key: &str) -> Result<i64> {
         .filter(|n| *n > 0)
         .ok_or_else(|| Error::new("invalid_request", &format!("Positive {key} is required")))
 }
+
+/// The CLI can order an eligible queue window by actual token count. Keep
+/// only immutable passage IDs and lengths in memory. SQLite always determines
+/// which texts remain pending and which occurrence can supply each of them.
+pub struct TokenWindow {
+    index_file: (u64, u64),
+    population_id: String,
+    passages: Vec<i64>,
+    counts: Vec<u64>,
+    first: usize,
+}
+impl TokenWindow {
+    pub fn counts(&self) -> &[u64] {
+        &self.counts[self.first..]
+    }
+}
+
+pub enum PopulationPlan {
+    Direct,
+    Reconciled(Value),
+    Ordered(TokenWindow),
+}
+
+enum Selection {
+    Status(Value),
+    Ready {
+        rows: Vec<Vec<Cell>>,
+        mission: bool,
+        recipe: String,
+        dims: i64,
+    },
+}
+
+fn pending_error(mut error: Error, rows: &[Vec<Cell>]) -> Error {
+    if error.code == "input_too_long" {
+        if let Some(details) = error.details.as_mut() {
+            details["pending_items"] = json!(details["indices"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| {
+                    let i = v.as_u64()? as usize;
+                    let r = rows.get(i)?;
+                    Some(json!({"input_index":i,"text_sha256":r[0].text().ok()?,"source_id":r[3].text().ok()?}))
+                })
+                .collect::<Vec<_>>());
+        }
+    }
+    error
+}
+
 impl Engine {
     fn population_row(&self, id: &str) -> Result<Vec<Cell>> {
         self.db.rows("SELECT recipe_id,dimensions,snapshot,scope,upper_passage_id,cursor,phase,eligible_passages,target_texts,completed_texts,target_bytes,completed_bytes FROM embedding_populations WHERE population_id=?", &[id.into()])?.into_iter().next().ok_or_else(||Error::new("population_not_found","Exact embedding population is absent"))
@@ -50,6 +101,14 @@ impl Engine {
         if r[3].text()? == MISSION_SCOPE {
             self.check_mission_request(request, id, &r)?
                 .fields(&mut status);
+            // Read-only status must also work against pre-upgrade indexes.
+            if self.db.scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='capture_projections')", &[])? != 0 {
+                let transport = crate::transport::counts(&self.db, &status, r[2].integer()?, status["project_commit_cut"].as_i64().unwrap())?;
+                if transport["descriptions"] != 0 {
+                    status["coverage_meaning"] = json!("Missing eligible Mission vectors, including captured text. Confirmed encoded transport occurrences use qualified structural descriptions. Original text and existing vectors remain. Coverage is subject to current custody and notices.");
+                    status["capture_transport"]=transport;
+                }
+            }
             status["scan_unit"] = json!(
                 "Stable passage-ID positions. The source-indexed scan selects only missing, eligible passages within this Mission's frozen root and cut."
             );
@@ -269,11 +328,14 @@ impl Engine {
         }
         result
     }
-    pub(crate) fn population_embed(&self, request: &Value) -> Result<Value> {
-        let selection_started = Instant::now();
+    fn select_population(
+        &self,
+        request: &Value,
+        batch: i64,
+        passages: Option<&[i64]>,
+    ) -> Result<Selection> {
         self.snapshot(request)?;
         let id = text(request, "population_id")?;
-        let batch = positive(request, "batch_size")?;
         let pop = self.population_row(id)?;
         let mission = pop[3].text()? == MISSION_SCOPE;
         if mission {
@@ -287,11 +349,40 @@ impl Engine {
         }
         let recipe = pop[0].text()?;
         let dims = pop[1].integer()?;
-        let rows=self.db.rows("SELECT i.text_sha256,p.text,i.text_bytes,s.source_id,p.id FROM embedding_population_items i JOIN passages p ON p.id=i.passage_id JOIN sources s ON s.record_id=p.record_id WHERE i.population_id=? AND i.done=0 AND i.text_bytes<=(SELECT text_bytes*2+256 FROM embedding_population_items WHERE population_id=? AND done=0 ORDER BY text_bytes,text_sha256 LIMIT 1) ORDER BY i.text_bytes,i.text_sha256 LIMIT ?", &[id.into(),id.into(),batch.into()])?;
+        let rows = if let Some(passages) = passages {
+            // Re-read exactly the planned occurrences, in token order. A
+            // concurrent completion or rebind invalidates this ephemeral plan.
+            let rows = self.db.rows(
+                "SELECT i.text_sha256,p.text,i.text_bytes,s.source_id,p.id
+                 FROM json_each(?) selected CROSS JOIN passages p ON p.id=selected.value
+                   CROSS JOIN embedding_population_items i
+                     ON i.population_id=? AND i.text_sha256=p.text_sha256 AND i.passage_id=p.id
+                   CROSS JOIN sources s ON s.record_id=p.record_id
+                 WHERE i.done=0 ORDER BY selected.key",
+                &[serde_json::to_string(passages)?.into(), id.into()],
+            )?;
+            if rows.len() != passages.len() {
+                let mut status = self.population_status(request)?;
+                status["scope_reconciled"] = json!({"planned_occurrences_changed":true});
+                return Ok(Selection::Status(status));
+            }
+            rows
+        } else {
+            self.db.rows(
+                "SELECT i.text_sha256,p.text,i.text_bytes,s.source_id,p.id
+                 FROM embedding_population_items i JOIN passages p ON p.id=i.passage_id
+                    JOIN sources s ON s.record_id=p.record_id
+                 WHERE i.population_id=? AND i.done=0
+                   AND i.text_bytes<=(SELECT text_bytes*2+256 FROM embedding_population_items
+                       WHERE population_id=? AND done=0 ORDER BY text_bytes,text_sha256 LIMIT 1)
+                 ORDER BY i.text_bytes,i.text_sha256 LIMIT ?",
+                &[id.into(), id.into(), batch.into()],
+            )?
+        };
         if rows.is_empty() {
             let mut result = self.population_status(request)?;
             result["completed"] = json!(0);
-            return Ok(result);
+            return Ok(Selection::Status(result));
         }
         if crate::STOP_REQUESTED.load(Ordering::Relaxed) {
             return Err(Error::new(
@@ -301,7 +392,7 @@ impl Engine {
         }
         if mission {
             if let Some(status) = self.reconcile_mission_batch(request, &rows, recipe, false)? {
-                return Ok(status);
+                return Ok(Selection::Status(status));
             }
         }
         let mut source_ids = std::collections::HashSet::new();
@@ -316,33 +407,206 @@ impl Engine {
                 .with_details(json!({"source_id":row[3].text()?})));
             }
         }
-        let texts = rows
-            .iter()
-            .map(|r| Ok(r[1].text()?.to_owned()))
-            .collect::<Result<Vec<_>>>()?;
+        Ok(Selection::Ready {
+            rows,
+            mission,
+            recipe: recipe.to_owned(),
+            dims,
+        })
+    }
+    fn population_runtime(
+        &self,
+        recipe: &str,
+        dims: i64,
+    ) -> Result<std::sync::MutexGuard<'_, crate::embeddings::EmbeddingProcess>> {
         let process = self.embeddings.as_ref().ok_or_else(|| {
             Error::new(
                 "embedding_unavailable",
                 "No pinned embedding runtime is configured",
             )
         })?;
+        let runtime = process
+            .lock()
+            .map_err(|_| Error::new("embedding_unavailable", "Embedding owner unavailable"))?;
+        if runtime.recipe_id() != recipe || runtime.dimensions() as i64 != dims {
+            return Err(Error::new(
+                "embedding_recipe_mismatch",
+                "Population and runtime identity differ",
+            ));
+        }
+        Ok(runtime)
+    }
+
+    fn population_envelope(&self, mut response: Value) -> Value {
+        response["index_id"] = json!(self.index_id);
+        response["operation"] = json!("population_embed");
+        response["status"] = json!("ok");
+        response
+    }
+
+    /// Native finite driver only. No additional administrative request fields
+    /// can specify a row, alter a population or override an access decision.
+    pub fn plan_population(
+        &self,
+        request: &Value,
+        lookahead: u64,
+        next_text_bytes: u64,
+    ) -> Result<PopulationPlan> {
+        self.mutation()?;
+        if lookahead <= 1 {
+            return Ok(PopulationPlan::Direct);
+        }
+        let frame = self
+            .population_runtime(
+                text(request, "recipe_id")?,
+                positive(request, "dimensions")?,
+            )?
+            .population_tokenizer_frame()?;
+        let Some(frame) = frame else {
+            return Ok(PopulationPlan::Direct);
+        };
+        let limit = lookahead
+            .min(frame / next_text_bytes.max(1))
+            .min(i64::MAX as u64);
+        if limit <= 1 {
+            return Ok(PopulationPlan::Direct);
+        }
+        let (rows, recipe, dims) = match self.select_population(request, limit as i64, None)? {
+            Selection::Status(status) => {
+                return Ok(PopulationPlan::Reconciled(self.population_envelope(status)));
+            }
+            Selection::Ready {
+                rows, recipe, dims, ..
+            } => (rows, recipe, dims),
+        };
+        if rows.len() <= 1 {
+            return Ok(PopulationPlan::Direct);
+        }
+        let texts = rows
+            .iter()
+            .map(|r| Ok(r[1].text()?.to_owned()))
+            .collect::<Result<Vec<_>>>()?;
+        let mut runtime = self.population_runtime(&recipe, dims)?;
+        let mut count = texts.len();
+        let tokenized = loop {
+            match runtime.tokenize("document", &texts[..count]) {
+                Ok(output) => break output,
+                Err(e) if e.code == "embedding_frame_limit" => {
+                    // Local exact JSON preflight, before tokenizer execution.
+                    // An embed-sized response limit is a different constraint.
+                    let Some(maximum) = e
+                        .details
+                        .as_ref()
+                        .filter(|d| d["frame"] == "request")
+                        .and_then(|d| d["maximum_batch_size"].as_u64())
+                        .filter(|n| *n > 0 && *n < count as u64)
+                    else {
+                        return Err(e);
+                    };
+                    count = maximum as usize;
+                }
+                Err(e) => return Err(pending_error(e, &rows[..count])),
+            }
+        };
+        let mut ordered = rows[..count]
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let tokens = tokenized["token_counts"][i]
+                    .as_u64()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| {
+                        Error::new("embedding_protocol_error", "Missing document token count")
+                    })?;
+                Ok((tokens, r[4].integer()?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ordered.sort_unstable();
+        let (counts, passages) = ordered.into_iter().unzip();
+        Ok(PopulationPlan::Ordered(TokenWindow {
+            index_file: self.index_file_identity,
+            population_id: text(request, "population_id")?.to_owned(),
+            passages,
+            counts,
+            first: 0,
+        }))
+    }
+
+    pub fn embed_population_window(
+        &self,
+        request: &Value,
+        window: &mut TokenWindow,
+    ) -> Result<Value> {
+        self.mutation()?;
+        if window.index_file != self.index_file_identity
+            || window.population_id != text(request, "population_id")?
+        {
+            return Err(Error::new(
+                "population_binding_mismatch",
+                "Token window belongs to another index or population",
+            ));
+        }
+        let n = positive(request, "batch_size")? as usize;
+        if n > window.counts().len() {
+            return Err(Error::new(
+                "invalid_request",
+                "Planned batch exceeds pending texts",
+            ));
+        }
+        let range = window.first..window.first + n;
+        let status = self.embed_selected(
+            request,
+            Some((&window.passages[range.clone()], &window.counts[range])),
+        )?;
+        if status.get("scope_reconciled").is_some() {
+            window.first = window.counts.len();
+        } else {
+            window.first += n;
+        }
+        Ok(self.population_envelope(status))
+    }
+    pub(crate) fn population_embed(&self, request: &Value) -> Result<Value> {
+        self.embed_selected(request, None)
+    }
+    fn embed_selected(&self, request: &Value, planned: Option<(&[i64], &[u64])>) -> Result<Value> {
+        let selection_started = Instant::now();
+        let id = text(request, "population_id")?;
+        let batch = positive(request, "batch_size")?;
+        let (rows, mission, recipe, dims) =
+            match self.select_population(request, batch, planned.map(|(ids, _)| ids))? {
+                Selection::Status(status) => return Ok(status),
+                Selection::Ready {
+                    rows,
+                    mission,
+                    recipe,
+                    dims,
+                } => (rows, mission, recipe, dims),
+            };
+        let recipe = recipe.as_str();
+        let texts = rows
+            .iter()
+            .map(|r| Ok(r[1].text()?.to_owned()))
+            .collect::<Result<Vec<_>>>()?;
         let selection_seconds = selection_started.elapsed().as_secs_f64();
         let exchange_started = Instant::now();
-        let output = {
-            let mut runtime = process
-                .lock()
-                .map_err(|_| Error::new("embedding_unavailable", "Embedding owner unavailable"))?;
-            if runtime.recipe_id() != recipe || runtime.dimensions() as i64 != dims {
-                return Err(Error::new(
-                    "embedding_recipe_mismatch",
-                    "Population and runtime identity differ",
-                ));
-            }
-            runtime.embed_detailed("document",&texts).map_err(|mut e|{
-                if e.code=="input_too_long" {if let Some(details)=e.details.as_mut(){details["pending_items"]=json!(details["indices"].as_array().into_iter().flatten().filter_map(|v|{let i=v.as_u64()? as usize;let r=rows.get(i)?;Some(json!({"input_index":i,"text_sha256":r[0].text().ok()?,"source_id":r[3].text().ok()?}))}).collect::<Vec<_>>());}}
-                e
-            })?
-        };
+        let output = self
+            .population_runtime(recipe, dims)?
+            .embed_detailed("document", &texts)
+            .map_err(|e| {
+                if e.code == "cuda_out_of_memory"
+                    && let Some((_, expected)) = planned
+                    && let Some(details) = e.details.as_ref()
+                    && details["phase"] == "inference"
+                    && details["token_counts"] != json!(expected)
+                {
+                    Error::new(
+                        "embedding_protocol_error",
+                        "Failed inference lengths differ from the pinned tokenizer preflight",
+                    )
+                } else {
+                    pending_error(e, &rows)
+                }
+            })?;
         let embedding_exchange_seconds = exchange_started.elapsed().as_secs_f64();
         let preparation_started = Instant::now();
         let counts = output.token_counts.as_array().ok_or_else(|| {
@@ -362,6 +626,12 @@ impl Engine {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        if planned.is_some_and(|(_, expected)| values.as_slice() != expected) {
+            return Err(Error::new(
+                "embedding_protocol_error",
+                "Inferred token lengths differ from the pinned tokenizer preflight",
+            ));
+        }
         let input_tokens = values
             .iter()
             .try_fold(0u64, |a, n| a.checked_add(*n))
@@ -386,12 +656,13 @@ impl Engine {
             .zip(output.vectors)
             .map(|(r, v)| Ok(json!({"text_sha256":r[0].text()?,"vector":v})))
             .collect::<Result<Vec<_>>>()?;
-        let batch_bytes = rows
-            .iter()
-            .map(|r| r[2].integer())
-            .collect::<Result<Vec<_>>>()?
-            .iter()
-            .sum::<i64>();
+        let mut batch_bytes = 0i64;
+        let mut max_text_bytes = 0i64;
+        for row in &rows {
+            let bytes = row[2].integer()?;
+            batch_bytes += bytes;
+            max_text_bytes = max_text_bytes.max(bytes);
+        }
         let vector_preparation_seconds = preparation_started.elapsed().as_secs_f64();
         let transaction_started = Instant::now();
         self.db.exec("BEGIN IMMEDIATE")?;
@@ -403,8 +674,10 @@ impl Engine {
                     return Ok(status);
                 }
             }
-            for source in source_ids {
-                if !source_available(&self.state(source)?.0) {
+            let mut source_ids = std::collections::HashSet::new();
+            for row in &rows {
+                let source = row[3].text()?;
+                if source_ids.insert(source) && !source_available(&self.state(source)?.0) {
                     return Err(Error::new(
                         "source_unavailable",
                         "Population source changed while embedding",
@@ -430,7 +703,7 @@ impl Engine {
             let mut status = self.population_status(request)?;
             status["completed"] = json!(committed);
             status["batch_text_bytes"] = json!(batch_bytes);
-            status["max_text_bytes"] = json!(rows.last().unwrap()[2].integer()?);
+            status["max_text_bytes"] = json!(max_text_bytes);
             status["token_counts"] = output.token_counts;
             status["metrics"] = output.metrics;
             status["engine_metrics"] = json!({"batch_selection_seconds":selection_seconds,"embedding_exchange_seconds":embedding_exchange_seconds,"vector_preparation_seconds":vector_preparation_seconds,"transaction_seconds":transaction_seconds});

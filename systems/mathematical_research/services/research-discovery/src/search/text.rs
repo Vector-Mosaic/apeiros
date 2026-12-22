@@ -263,6 +263,16 @@ impl Query {
         if self.exclude.iter().any(|q| body.contains(q)) {
             return None;
         }
+        // All occurrences of one folded clause have the same byte span.
+        // Its first occurrence therefore wins every proximity tie.
+        if let [query] = self.clauses.as_slice() {
+            return Some(Rank {
+                matched: Reverse(1),
+                span: query.len(),
+                start: body.find(query)?,
+                id,
+            });
+        }
         let mut occurrences = Vec::new();
         let mut matched = 0;
         for (clause, query) in self.clauses.iter().enumerate() {
@@ -340,8 +350,10 @@ impl Engine {
         selection: &Selection,
         request: &Value,
         raw: &str,
+        on_ready: impl FnOnce() -> Result<()>,
     ) -> Result<TextResult> {
         let query = Query::new(request, raw)?;
+        on_ready()?;
         let excluded = crate::source_fidelity::excluded_passage_ids(&self.db, selection.snapshot)?;
         let fts = query.fts();
         let (sql, args) = match &fts {
@@ -352,6 +364,22 @@ impl Engine {
             None => ("SELECT id,record_id FROM passages", Vec::new()),
         };
         let mut rows = self.db.prepare(sql, &args)?;
+        // Both statements live only for this scan. The changing lookup key
+        // comes first, followed by the fixed snapshot and selection bindings.
+        let bibliography = query.bibliography.active();
+        let column = if bibliography { "s.manifest" } else { "1" };
+        let mut scope_args = vec![Cell::Null];
+        scope_args.extend(selection.args.iter().cloned());
+        let mut eligible = self.db.prepare(
+            &format!(
+                "SELECT {column} FROM sources s WHERE s.record_id=? AND {}",
+                selection.predicate
+            ),
+            &scope_args,
+        )?;
+        let mut folded = self
+            .db
+            .prepare("SELECT folded FROM passages WHERE id=?", &[])?;
         let mut sources = HashMap::<String, bool>::new();
         let mut heap = BinaryHeap::new();
         let extent = selection
@@ -371,23 +399,9 @@ impl Engine {
             } else {
                 // Eligibility and metadata are source facts: inspect once per
                 // actually matched source, not for every passage or all sources.
-                let mut args = vec![Cell::Text(record.to_owned())];
-                args.extend(selection.args.iter().cloned());
-                let column = if query.bibliography.active() {
-                    "s.manifest"
-                } else {
-                    "1"
-                };
-                let selected = self.db.rows(
-                    &format!(
-                        "SELECT {column} FROM sources s WHERE s.record_id=? AND {}",
-                        selection.predicate
-                    ),
-                    &args,
-                )?;
-                let allowed = match selected.first() {
+                let allowed = match eligible.lookup(&row[1])? {
                     None => false,
-                    Some(_) if !query.bibliography.active() => true,
+                    Some(_) if !bibliography => true,
                     Some(row) => query
                         .bibliography
                         .matches(&serde_json::from_str::<Value>(row[0].text()?)?),
@@ -398,15 +412,10 @@ impl Engine {
             if !allowed {
                 continue;
             }
-            let body = self
-                .db
-                .rows("SELECT folded FROM passages WHERE id=?", &[id.into()])?;
-            let body = body
-                .first()
-                .and_then(|r| r.first())
-                .ok_or_else(|| Error::new("index_corrupt", "Selected text passage disappeared"))?
-                .text()?;
-            let Some(rank) = query.score(body, id) else {
+            let body = folded
+                .lookup(&row[0])?
+                .ok_or_else(|| Error::new("index_corrupt", "Selected text passage disappeared"))?;
+            let Some(rank) = query.score(body[0].text()?, id) else {
                 continue;
             };
             matched += 1;

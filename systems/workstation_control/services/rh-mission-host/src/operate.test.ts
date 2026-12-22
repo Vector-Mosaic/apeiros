@@ -19,7 +19,7 @@ test('only explicit activation with the cost acknowledgement can start a Host', 
       { env: {}, encoding: 'utf8' })
     assert.ok(result.status !== 0 && result.status !== null)
     assert.equal(result.stdout, '')
-    assert.match(result.stderr, /operate\.js|Configure the installed BSD Mission/)
+    assert.match(result.stderr, /operate\.js|Configure the installed BSD or Collatz Mission/)
   }
 })
 

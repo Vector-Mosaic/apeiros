@@ -19,10 +19,10 @@ import sqlite3
 from .json_support import canonical_json_bytes
 from .research_model import deep_freeze
 from .owner_content_projection import (
-    PROFILE_DIGEST, PROJECTION_FIELDS,
+    PROFILE_DIGEST, PROJECTION_FIELDS, SHARED_HISTORY_KINDS,
     current_checkpoint_fields, project_delegated_artifact_fields,
     project_delegated_capture_fields, project_delegated_owner_fields,
-    project_root_capture_fields, project_root_owner_fields,
+    project_root_capture_fields, project_root_owner_fields, shared_history_content_matches,
     validate_capture_custody_metadata, validate_root_capture_descriptor,
 )
 
@@ -310,7 +310,12 @@ def query_index_candidates(
     requires exact head-at-cut selection; current postings never substitute for
     that earlier state. Every cursor resumes from the last *returned* owner key.
     """
-    variant = _variant(projection_variant)
+    # Shared history is a read composition, never a third stored variant.
+    # Both existing posting sets cover retained revisions and temporal heads.
+    shared_history = projection_variant == "shared_history"
+    variant = _variant("delegated" if shared_history else projection_variant)
+    if shared_history and selected_projection is not None:
+        raise ValueError("shared history returns navigation only")
     if not isinstance(descriptor, Mapping):
         _integrity("owner-content indexed query is unavailable without its authenticated descriptor")
     selected_kinds = tuple(sorted(set(kinds)))
@@ -322,6 +327,7 @@ def query_index_candidates(
         raise ValueError("search must select supported, nonempty source fields")
     if not isinstance(query, str) or (not query and not inventory) or type(page_size) is not int or not 1 <= page_size <= 1000:
         raise ValueError("search requires a nonempty query and page size 1..1000")
+    folded_query = query.casefold()
     if type(source_project_commit) is not int or source_project_commit < 0:
         raise ValueError("search source cut must be nonnegative")
     if revision_scope not in {"retained_history", "current_at_cut"}:
@@ -355,11 +361,14 @@ def query_index_candidates(
                 with ExitStack() as streams_scope:
                     heap: list[Any] = []
                     streams: list[Iterator[Any]] = []
-                    for field in ("",) if inventory else selected_fields:
+                    selectors = [(variant, field) for field in (("",) if inventory else selected_fields)]
+                    if shared_history and "content" in selected_fields and kind in SHARED_HISTORY_KINDS:
+                        selectors.append(("root", "content"))
+                    for stream_variant, field in selectors:
                         stream = iter(index.postings(inventory_directory_key(
-                            project_id, mission_id, scope, variant, kind), after=after_key
+                            project_id, mission_id, scope, stream_variant, kind), after=after_key
                         ) if inventory else index.search_field(
-                            directory_prefix=("lexical", project_id, mission_id, scope, variant, kind, field),
+                            directory_prefix=("lexical", project_id, mission_id, scope, stream_variant, kind, field),
                             query=query, after=after_key, origin_commit_at_most=source_project_commit,
                             fetch_limit=lambda: page_size - len(result) + 1,
                         ))
@@ -368,14 +377,14 @@ def query_index_candidates(
                         streams_scope.callback(stream.close)
                         posting = next(stream, None)
                         if posting is not None:
-                            heappush(heap, (tuple(posting.key), ordinal, field, posting))
+                            heappush(heap, (tuple(posting.key), ordinal, posting))
                     while heap:
                         key = heap[0][0]
-                        matches: list[str] = []
-                        consumed: list[tuple[int, str]] = []
+                        matches: set[tuple[str, str]] = set()
+                        consumed: list[int] = []
                         reference_posting = None
                         while heap and heap[0][0] == key:
-                            _, ordinal, field, posting = heappop(heap)
+                            _, ordinal, posting = heappop(heap)
                             if reference_posting is not None and (
                                 posting.reference != reference_posting.reference or
                                 posting.payload_digest != reference_posting.payload_digest or
@@ -385,17 +394,17 @@ def query_index_candidates(
                             ):
                                 _integrity("owner-content field streams disagree about their exact source")
                             reference_posting = posting
-                            matches.append(field)
-                            consumed.append((ordinal, field))
+                            matches.add(selectors[ordinal])
+                            consumed.append(ordinal)
                         assert reference_posting is not None
                         yield key, matches, reference_posting
                         # Advance only if the caller needs another candidate.
                         # An authenticated public lookahead ends the page here,
                         # without fetching the next native batch or later kind.
-                        for ordinal, field in consumed:
+                        for ordinal in consumed:
                             next_posting = next(streams[ordinal], None)
                             if next_posting is not None:
-                                heappush(heap, (tuple(next_posting.key), ordinal, field, next_posting))
+                                heappush(heap, (tuple(next_posting.key), ordinal, next_posting))
 
         candidate_stream = candidates()
         operations.callback(candidate_stream.close)
@@ -428,7 +437,7 @@ def query_index_candidates(
                     "origin_project_commit": posting.origin_commit,
                     "source_origin_project_commit": posting.source_origin_commit if posting.source_origin_commit is not None else posting.origin_commit,
                     "projection_commit": posting.origin_commit,
-                    "matched_fields": [field for field in selected_fields if field in matches]}
+                    "matched_fields": [field for field in selected_fields if (variant, field) in matches]}
             if inventory:
                 # The serving descriptor authenticates this derived identity and
                 # origin. Bodies remain behind separately authorized exact reads.
@@ -437,8 +446,19 @@ def query_index_candidates(
                 result.append(item)
                 returned_key = key
                 continue
+            # A direct match already proves the public field. Authenticate
+            # additional science only where that projection lost the term.
+            supplemental = (shared_history and ("root", "content") in matches
+                            and ("delegated", "content") not in matches)
             if authenticated_source is None:
-                if variant == "root" and reference["kind"] == "capture":
+                if supplemental and item["matched_fields"]:
+                    # A mixed hit needs both exact projections. Read the source
+                    # once and verify the distinct field claims independently.
+                    source = read_authenticated_source(
+                        connection, project_id=project_id, reference=reference,
+                        indexed_origin_commit=item["source_origin_project_commit"],
+                    )
+                elif variant == "root" and reference["kind"] == "capture":
                     capture, origin = read_authenticated_capture_custody(
                         connection, project_id=project_id, reference=reference,
                     )
@@ -473,7 +493,8 @@ def query_index_candidates(
                     source = read_authenticated_search_projection(
                         connection, project_id=project_id, reference=reference,
                         indexed_origin_commit=item["source_origin_project_commit"],
-                        projection_variant=variant, fields=selected_fields,
+                        projection_variant="root" if supplemental else variant,
+                        fields=("content",) if supplemental else selected_fields,
                     )
             else:
                 source = authenticated_source(item)
@@ -483,9 +504,19 @@ def query_index_candidates(
                 _integrity("owner-content candidate source origin changed")
             if source.origin_commit != posting.origin_commit:
                 _integrity("owner-content candidate projection occurrence changed")
-            values = source.fields.get(variant)
-            if values is None or any(query.casefold() not in values[field].casefold() for field in item["matched_fields"]):
+            values = source.fields.get(variant, {})
+            if any(folded_query not in values.get(field, "").casefold() for field in item["matched_fields"]):
                 _integrity("owner-content positional match differs from its authorized source projection")
+            if supplemental:
+                semantic_content = source.fields.get("root", {}).get("content", "")
+                if folded_query not in semantic_content.casefold():
+                    _integrity("owner-content positional match differs from its semantic source projection")
+                if shared_history_content_matches(reference["kind"], semantic_content, folded_query):
+                    item["matched_fields"] = [field for field in selected_fields
+                                              if field == "content" or (variant, field) in matches]
+                elif not item["matched_fields"]:
+                    # Private-only matches do not count as a public lookahead.
+                    continue
             if len(result) == page_size:
                 return {"items": result, "next_after": list(returned_key), "has_more": True}
             if selected_projection is not None:

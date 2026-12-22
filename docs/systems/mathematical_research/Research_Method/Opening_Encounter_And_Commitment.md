@@ -1,11 +1,13 @@
 # Opening encounter and warranted commitment
 
-The fresh ordinary Executive Epoch develops its own view of the scientific
-position through substantive examination of inherited understanding and retained
-mathematics beyond its selected uses. It forms possible investigations during
-that examination, lets the mathematics change those possibilities, and makes
-consequential commitments when the position it has actually developed warrants
-them. This chapter applies the [cumulative research method](../Research_Method.md)
+An executive can form a first view in a
+[new independent investigation](Executive_Opening.md#forming-a-view-before-encountering-the-current-account)
+before examining the accumulated account. In every case the executive
+develops its own command through substantive examination of inherited
+understanding and retained mathematics beyond its selected uses. It can form
+new questions and change earlier proposals during that examination. It makes
+consequential commitments when its actual understanding warrants them.
+This chapter applies the [cumulative research method](../Research_Method.md)
 and [executive-opening foundation](Executive_Opening.md) to that encounter.
 [Scientific inheritance and maintenance](Scientific_Inheritance_And_Maintenance.md)
 owns what is inherited and how continuing research preserves it;

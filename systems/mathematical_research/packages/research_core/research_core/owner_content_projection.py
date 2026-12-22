@@ -14,7 +14,7 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .json_support import canonical_json_bytes
+from .json_support import canonical_json_bytes, loads_strict_json_object
 from .research_model import deep_freeze, deep_thaw
 
 
@@ -31,6 +31,12 @@ DELEGATED_FAMILY_KINDS = deep_freeze({
 })
 ROOT_DEFAULT_FIELDS = ("content", "id", "title")
 DELEGATED_LEGACY_DEFAULT_FIELDS = ("title", "content")
+# Query composition over the existing sealed postings. These are the scientific
+# owners whose exact historical reads use semantic_owner_document. Capture and
+# artifact custody have a different, exclusively metadata-only search contract.
+SHARED_HISTORY_KINDS = frozenset({
+    "branch", "candidate", "context", "evidence", "strategy", "capture-annotation",
+})
 PROJECTION_FIELDS = deep_freeze({
     "root": {kind: list(SEARCH_FIELDS) for kind in ROOT_KINDS},
     "delegated": {
@@ -129,6 +135,50 @@ def projection_profile_digest() -> str:
 
 def _json(value: Any) -> str:
     return canonical_json_bytes(value).decode("utf-8")
+
+
+def shared_history_content_matches(kind: str, semantic_content: str, folded_query: str) -> bool:
+    """Authorize a supplemental match on an authenticated semantic owner.
+
+    The sealed delegated projection recursively drops keys such as "closure".
+    The separately sealed semantic projection already selects fields by owner
+    and preserves literal authored objects and strings. Keep custody out of
+    delegated discovery without treating a researcher's vocabulary as policy.
+    """
+    from .mission_interface import _RAW_CONTEXT_HANDLE_RE
+
+    if kind not in SHARED_HISTORY_KINDS:
+        raise ValueError("shared history requires an exact scientific owner")
+    document = loads_strict_json_object(semantic_content)
+    if kind in {"candidate", "capture-annotation"}:
+        document.pop("lifecycle", None)
+    if kind == "evidence":
+        if document.get("subtype") == "purported_complete_route":
+            return False
+        if document.get("subtype") == "complete_claim_admission_case":
+            document["subject"].pop("source_closure", None)
+
+    def withhold_digests(value: Any) -> None:
+        if isinstance(value, dict):
+            # This includes exact v3 treatment sources, watched heads and
+            # references in open JSON. A treatment *named* payload_sha256
+            # has a treatment object here and must remain searchable.
+            for key, item in tuple(value.items()):
+                if (isinstance(item, str) and
+                        (key in {"digest", "sha256"} or key.endswith(("_sha256", "_digest")))
+                        and re.fullmatch("[0-9a-fA-F]{64}", item)):
+                    del value[key]
+                else:
+                    withhold_digests(item)
+        elif isinstance(value, list):
+            for item in value:
+                withhold_digests(item)
+
+    withhold_digests(document)
+    # Do not join text across a withheld locator, or parse authored JSON-like
+    # prose into a new object. This text never leaves the authorized query.
+    return any(folded_query in part.casefold()
+               for part in _RAW_CONTEXT_HANDLE_RE.split(_json(document)))
 
 
 def _text(value: Any, label: str) -> str:

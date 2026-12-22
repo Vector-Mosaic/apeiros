@@ -4,7 +4,7 @@ use rh_research_discovery::{
 };
 use serde_json::{Value, json};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufWriter, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -19,7 +19,14 @@ extern "C" fn stop(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
     rh_research_discovery::STOP_REQUESTED.store(true, Ordering::Relaxed);
 }
-const READ_OPERATIONS: &[&str] = &["usage", "status", "search", "read", "render_page"];
+const READ_OPERATIONS: &[&str] = &[
+    "usage",
+    "status",
+    "search",
+    "read",
+    "external_source_headers",
+    "render_page",
+];
 const ADMIN_OPERATIONS: &[&str] = &[
     "usage",
     "status",
@@ -118,7 +125,12 @@ fn bind(path: &Path, reader_group: Option<u32>) -> Result<(UnixListener, SocketG
     listener.set_nonblocking(true)?;
     Ok((listener, guard))
 }
-fn execute(engine: &mut Engine, request: Value, admin: bool) -> Value {
+fn execute(
+    engine: &mut Engine,
+    request: Value,
+    admin: bool,
+    on_binding: Option<&mut dyn FnMut(Value) -> Result<()>>,
+) -> Value {
     let allowed = if admin {
         ADMIN_OPERATIONS
     } else {
@@ -137,23 +149,39 @@ fn execute(engine: &mut Engine, request: Value, admin: bool) -> Value {
             ),
         );
     }
-    match engine.execute(request.clone()) {
+    let id = request.get("id").cloned();
+    match engine.execute_with_search_binding(request, on_binding) {
         Ok(value) => value,
-        Err(error) => request_error(request.get("id"), &error),
+        Err(error) => request_error(id.as_ref(), &error),
     }
 }
+
+fn send_line(stream: &mut UnixStream, response: &Value) -> std::io::Result<()> {
+    // Coalesce JSON tokens into socket writes without copying the entire
+    // result. Flush each line, including the advance notification, separately.
+    let mut out = BufWriter::new(stream);
+    serde_json::to_writer(&mut out, response)?;
+    out.write_all(b"\n")?;
+    out.flush()
+}
+
 fn connection(mut stream: UnixStream, binding: Binding, admin: bool) -> Result<()> {
     let mut engine = binding.engine(admin)?;
     let mut population_work = None;
     stream.set_read_timeout(Some(Duration::from_millis(200)))?;
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 65536];
+    let mut announced = false;
     while !STOP.load(Ordering::Relaxed) {
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
                 buffer.extend_from_slice(&chunk[..n]);
                 while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
+                    if STOP.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    announced = false;
                     let line: Vec<u8> = buffer.drain(..=end).collect();
                     let response = match serde_json::from_slice::<Value>(&line) {
                         Ok(request) => {
@@ -167,7 +195,20 @@ fn connection(mut stream: UnixStream, binding: Binding, admin: bool) -> Result<(
                                 population_work =
                                     ProductiveOperation::begin(engine.shared_embedding_process())?;
                             }
-                            let reply = execute(&mut engine, request, admin);
+                            let reply = if !admin && request["announce_selection"] == true {
+                                execute(
+                                    &mut engine,
+                                    request,
+                                    false,
+                                    Some(&mut |value| {
+                                        send_line(&mut stream, &value)?;
+                                        announced = true;
+                                        Ok(())
+                                    }),
+                                )
+                            } else {
+                                execute(&mut engine, request, admin, None)
+                            };
                             if !continued || reply["status"] != "ok" || reply["remaining"] == 0 {
                                 population_work.take();
                             }
@@ -184,11 +225,22 @@ fn connection(mut stream: UnixStream, binding: Binding, admin: bool) -> Result<(
                             )
                         }
                     };
-                    serde_json::to_writer(&mut stream, &response)?;
-                    stream.write_all(b"\n")?;
-                    stream.flush()?;
+                    if let Err(error) = send_line(&mut stream, &response) {
+                        // Core can detach after obtaining a binding. Finished
+                        // rankings still serve pinned follow-up requests.
+                        if announced
+                            && matches!(
+                                error.kind(),
+                                ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
+                            )
+                        {
+                            return Ok(());
+                        }
+                        return Err(error.into());
+                    }
                 }
             }
+            Err(e) if announced && e.kind() == ErrorKind::ConnectionReset => break,
             Err(e)
                 if matches!(
                     e.kind(),
@@ -230,7 +282,7 @@ fn stdio(mut engine: Engine, admin: bool) -> Result<()> {
         while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
             let line: Vec<u8> = buffer.drain(..=end).collect();
             let response = match serde_json::from_slice::<Value>(&line) {
-                Ok(request) => execute(&mut engine, request, admin),
+                Ok(request) => execute(&mut engine, request, admin, None),
                 Err(_) => request_error(
                     None,
                     &Error::new("invalid_json", "Request must be one JSON object per line"),
@@ -436,6 +488,21 @@ fn run() -> Result<()> {
             .as_ref()
             .map(|path| bind(Path::new(path), None))
             .transpose()?;
+        let listeners: Vec<_> = std::iter::once((&reader, false))
+            .chain(
+                administrative
+                    .as_ref()
+                    .map(|(listener, _)| (listener, true)),
+            )
+            .collect();
+        let mut descriptors: Vec<_> = listeners
+            .iter()
+            .map(|(listener, _)| libc::pollfd {
+                fd: listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect();
         let mut workers = Vec::new();
         if prewarm {
             let selected = binding.clone();
@@ -447,24 +514,44 @@ fn run() -> Result<()> {
             }));
         }
         while !STOP.load(Ordering::Relaxed) {
-            for (listener, admin) in std::iter::once((&reader, false)).chain(
-                administrative
-                    .as_ref()
-                    .map(|(listener, _)| (listener, true)),
-            ) {
-                loop {
-                    match listener.accept() {
-                        Ok((stream, _)) => {
-                            let binding = binding.clone();
-                            workers.push(thread::spawn(move || {
-                                if let Err(e) = connection(stream, binding, admin) {
-                                    eprintln!("discovery_connection: {}", e.code);
-                                }
-                            }));
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                        Err(e) => return Err(e.into()),
+            // Wake immediately for either endpoint. The idle timeout bounds
+            // reaping and shutdown even if SIGTERM reaches a different thread.
+            // SAFETY: the array and both listeners remain live for this call.
+            let ready = unsafe {
+                libc::poll(
+                    descriptors.as_mut_ptr(),
+                    descriptors.len() as libc::nfds_t,
+                    20,
+                )
+            };
+            if ready < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error.into());
+            }
+            // Service both ready queues before polling again. A backlogged
+            // listener stays readable and cannot starve the other endpoint.
+            for (&(listener, admin), descriptor) in listeners.iter().zip(&descriptors) {
+                if descriptor.revents == 0 || STOP.load(Ordering::Relaxed) {
+                    continue;
+                }
+                if descriptor.revents & libc::POLLIN == 0 {
+                    return Err(Error::new("io_error", "Discovery listener failed"));
+                }
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let binding = binding.clone();
+                        workers.push(thread::spawn(move || {
+                            if let Err(e) = connection(stream, binding, admin) {
+                                eprintln!("discovery_connection: {}", e.code);
+                            }
+                        }));
                     }
+                    Err(e)
+                        if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {}
+                    Err(e) => return Err(e.into()),
                 }
             }
             let mut i = 0;
@@ -476,7 +563,6 @@ fn run() -> Result<()> {
                     i += 1;
                 }
             }
-            thread::sleep(Duration::from_millis(20));
         }
         // Existing bounded indexing transactions finish; no new requests enter.
         drop(reader_guard);

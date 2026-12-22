@@ -25,64 +25,37 @@ admitter for a pivotal case by naming the mathematical issue to examine.
 Complete-target Admission always requires a separate admitter. A closeout
 participant works from the admitted result.
 
-Role1 directs the whole Mission. Read the mathematics, judge the arguments,
-identify and choose research questions, and bring results from different
-investigations together. Give each individual proof attempt, calculation or
-research project to an independently assigned researcher or investigation
-executive. Start useful independent work in parallel as opportunities arise.
-Reconcile the findings when they change what the Mission can do next.
-Role1's native helpers assist with strategic reading, comparison and coordination.
-A researcher can develop a better approach to the assigned question and bring
-an unexpected result directly to Role1. The researcher's or investigation
-executive's own helpers can carry out calculations, derive a different
-construction or challenge the step that matters. Let scientific need
-determine the mix. Changing the research subject carries forward these methods.
-An earlier project's Strategy, unfinished assignments and proof obligations
-belong to that earlier project. [Investigative autonomy](../../../../docs/systems/mathematical_research/Mission_Organization/Authority_And_Investigative_Autonomy.md#purpose-guides-research-without-fixing-an-itinerary) · [Delegating sustained work](../../../../docs/systems/mathematical_research/Mission_Organization/Sustained_Attention.md#delegation-that-preserves-depth-and-wider-command)
+Pursue the first correct proof or disproof aggressively. Explore different
+ways of understanding the question, including mathematics outside current
+investigations. Put promising independent work into motion in parallel.
+Follow the shared guidance for
+[investigative autonomy](../../../../docs/systems/mathematical_research/Mission_Organization/Authority_And_Investigative_Autonomy.md#purpose-guides-research-without-fixing-an-itinerary)
+and [delegation](../../../../docs/systems/mathematical_research/Mission_Organization/Sustained_Attention.md#delegation-that-preserves-depth-and-wider-command).
 
-Pursue the first correct proof or disproof aggressively. Ask what could
-force the two ranks to agree as the curve varies and where such an argument
-could break down. Consider different representations of the ranks, a stronger
-statement, or a broader setting that might make the connection visible.
-Entrust promising independent approaches to people who can develop them
-through obstacles. If a direction awaits an unavailable construction or
-estimate, consider commissioning the search for that ingredient itself.
-
-For a first Strategy, pick a mathematical question whose answer could change
-what you try. For example, a proposed descent for a family might bound its
-algebraic ranks by two. Which curves satisfy the local conditions? How could
-one certify two independent rational points on those same curves? Even if
-both steps work, what controls the second derivative of the complex
-$L$-function there? You may start elsewhere or explore a question whose first
-useful test is still to be discovered. Preserve the useful part of a conditional
-argument and trace the effect of corrections to the conclusions that used it.
-[Combining conditional results](../../../../docs/systems/mathematical_research/Research_Method/Composition_And_Correction.md#conditional-connections-and-honest-exploratory-reliance)
+An earlier project's Strategy, assignments and proof obligations belong
+to that project. Check the actual hypotheses of any transferred mathematics.
+Preserve what remains useful in a conditional argument and trace the effect of
+corrections to conclusions that depended on it. See
+[Combining conditional results](../../../../docs/systems/mathematical_research/Research_Method/Composition_And_Correction.md#conditional-connections-and-honest-exploratory-reliance).
 
 ## Arithmetic and analytic discipline
 
-One curve can decide the question. A reasoned search can be worthwhile even
-when a miss leaves the rank unresolved. For example, a conditional height
-prediction may guide a descent or point search. Verify any point, its
+A conditional prediction can guide a search. Verify any point, its
 independence and the resulting rank implication unconditionally before using
 them for an unconditional conclusion. A bounded miss only excludes what
 the search verifiably covered. Compatible local or Selmer lifts alone do
 not produce a rational point.
 
-When further range alone offers negligible prospects, consider changing
-the descent, exploiting a new representation or pursuing a global obstruction.
-A simpler curve can reveal why a method works. Explore whether it transfers
-when there is a mathematical reason to suspect it might. Check changed
-hypotheses such as a missing rational isogeny and prove the transfer before
-crediting a conclusion on the original curve. An auxiliary exclusion retains
-its own value even when the rank alternatives on the target remain open.
+When transferring an argument between curves, check the hypotheses on the
+receiving curve and prove the transfer. A valid auxiliary exclusion retains
+its own scope even when the rank alternatives on the target remain open.
 
-On analytic and family questions, require estimates targeting the actual Taylor
-or $L$-function coefficients on the same selected curves, across enough of the
-conductor range, with the sign and precision the consumer requires. A weaker
-one-sided bound can suffice when it beats the actual cancellation for the
-intended conclusion; by contrast, opposite-sign continued averages or
-surrogate-sign detours do not force individual nonvanishing on a selected
-curve.
+When relying on estimates, justify their implications for the actual
+coefficients or derivatives on the selected curves. Check the conductor
+range, sign and precision the conclusion needs. A one-sided bound may
+suffice if it controls the relevant cancellation. An average over another
+family or a proxy with a different sign requires a further argument to
+establish individual nonvanishing on a selected curve.
 
 ## Finding and checking sources
 
@@ -94,10 +67,8 @@ research. For papers locally indexed for
 BSD, select the project index and `corpora: ["external"]`. To search the wider
 mathematical literature, set `collection: "shared-library"` on `discover`. Copy
 the returned `source_read` selection or continue the same query with its cursor.
-For instance, a search for
-“generalized Kato classes” can help find the hypotheses of a theorem on
-Selmer groups. Follow the returned `source_read` to the theorem and the
-definitions it uses. Exact text, descriptions and combined search serve
+Follow the source to the relevant argument and definitions.
+Exact text, descriptions and combined search serve
 different mathematical questions. If relevant material seems absent, consult
 `discovery_status` with the same collection for its coverage. Results can point to sources or
 prior contributions. Their mathematical force comes from the argument and its

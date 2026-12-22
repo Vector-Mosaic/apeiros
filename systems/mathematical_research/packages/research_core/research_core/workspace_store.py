@@ -6,7 +6,7 @@ this module intentionally exposes no public raw-SQL mutation hook.
 
 from __future__ import annotations
 
-from .scientific_target import BSD, for_project
+from .scientific_target import for_project
 
 import base64
 import ctypes
@@ -27,7 +27,7 @@ from enum import Enum
 from pathlib import Path
 from time import perf_counter
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 from .candidate_a1_triage import (
     CANDIDATE_A1_TRIAGE_ADMISSION_READY,
@@ -5155,6 +5155,35 @@ def _scientific_exact_source(
     )
 
 
+def _require_scientific_removal_binding(
+    member: Mapping[str, Any], before: Mapping[str, Any] | None,
+    after: Mapping[str, Any], removed_ids: Iterable[str],
+) -> None:
+    """Match each explanation to one actual removal from this exact preimage."""
+    from .context_revision import _exposure_key, _require_mapping_sequence, _treatment_removal_key
+
+    removed = set(removed_ids)
+    dropped = set()
+    if before is not None and before["exposed_treatments"] != after["exposed_treatments"]:
+        dropped = {_exposure_key(item) for item in before["exposed_treatments"]}
+        dropped.difference_update(_exposure_key(item) for item in after["exposed_treatments"])
+    if not removed and not dropped and "removals" not in member:
+        return
+    reasons = member.get("removals")
+    if (not isinstance(reasons, Mapping) or set(reasons) != {"remove", "exposure_remove"}
+            or not (removed or dropped)):
+        raise WorkspaceIntegrityError("scientific removal reasons differ from the Context edit")
+    try:
+        for item in _require_mapping_sequence(reasons["remove"], "remove"):
+            removed.remove(_treatment_removal_key(item))
+        for item in _require_mapping_sequence(reasons["exposure_remove"], "exposure_remove"):
+            dropped.remove(_exposure_key(item, removal=True))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise WorkspaceIntegrityError("scientific removal reasons differ from the Context edit") from exc
+    if removed or dropped:
+        raise WorkspaceIntegrityError("scientific removal reasons omit part of the Context edit")
+
+
 def _scientific_receipt_from_semantic(
     semantic: Mapping[str, Any], *, request_sha256: str,
 ) -> Mapping[str, Any]:
@@ -5171,7 +5200,8 @@ def _scientific_receipt_from_semantic(
         revision = (1 if expected is None else int(expected["revision"]) + 1) if member["changed"] else int(expected["revision"])
         reference = {"kind": "context", "identity": str(member["context_id"]), "revision": revision,
                      "payload_sha256": canonical_payload(member["payload"]).sha256}
-        members.append({"reference": reference, "expected_head": deep_thaw(expected), "changed": bool(member["changed"])})
+        members.append({"reference": reference, "expected_head": deep_thaw(expected), "changed": bool(member["changed"]),
+                        **({"removals": deep_thaw(member["removals"])} if "removals" in member else {})})
         changes.extend({"context_reference": reference, "treatment_id": key}
                        for key in (*member["changed_treatment_ids"], *member["removed_treatment_ids"]))
     evidence = semantic["evidence"]
@@ -5207,14 +5237,19 @@ def _scientific_publication_result_from_receipt(
     if canonical_json_bytes(receipt["context_references"]) != canonical_json_bytes([member["reference"] for member in context_members]):
         raise WorkspaceIntegrityError("scientific publication references differ from its frozen member bindings")
     changed_contexts: set[str] = set()
+    removals = []
+    member_fields = {"reference", "expected_head", "changed"}
     for member in context_members:
-        if set(member) != {"reference", "expected_head", "changed"} or not isinstance(member["changed"], bool):
+        if (set(member) not in (member_fields, member_fields | {"removals"})
+                or not isinstance(member["changed"], bool)):
             raise WorkspaceIntegrityError("scientific Context effect binding has the wrong shape")
         reference = member["reference"]
         if reference["kind"] != "context":
             raise WorkspaceIntegrityError("scientific publication contains a non-Context member")
         document, origin = _scientific_exact_source(connection, store=store, mission_id=mission_id, reference=reference)
         expected = member["expected_head"]
+        if "removals" in member and (not member["changed"] or expected is None):
+            raise WorkspaceIntegrityError("scientific removal reasons require an edited Context")
         if member["changed"]:
             previous_revision = 0 if expected is None else int(expected["revision"])
             if origin != project_commit or reference["revision"] != previous_revision + 1:
@@ -5223,9 +5258,17 @@ def _scientific_publication_result_from_receipt(
             if expected is not None:
                 if expected["kind"] != "context" or expected["identity"] != reference["identity"]:
                     raise WorkspaceIntegrityError("scientific Context preimage names another owner")
-                _, expected_origin = _scientific_exact_source(connection, store=store, mission_id=mission_id, reference=expected)
+                before, expected_origin = _scientific_exact_source(connection, store=store, mission_id=mission_id, reference=expected)
                 if expected_origin >= project_commit:
                     raise WorkspaceIntegrityError("scientific Context expected preimage is not prior to publication")
+                # Older receipts did not retain reasons. Never infer them from
+                # disappearance or consult a later head to explain an edit.
+                if "removals" in member:
+                    _require_scientific_removal_binding(
+                        member, before, document, before["treatments"].keys() - document["treatments"].keys(),
+                    )
+                    removals.append({"previous_context_reference": expected, "context_reference": reference,
+                                     **deep_thaw(member["removals"])})
         elif reference != expected or origin >= project_commit:
             raise WorkspaceIntegrityError("unchanged scientific Context differs from its frozen preimage")
         documents[canonical_json_bytes(reference)] = document
@@ -5268,6 +5311,7 @@ def _scientific_publication_result_from_receipt(
         "evidence_reference": deep_thaw(evidence_reference),
         "context_references": deep_thaw(receipt["context_references"]),
         "changed_treatments": changes, "exposure_required": deep_thaw(receipt["exposure_required"]),
+        **({"removals": removals} if removals else {}),
     })
 
 
@@ -5358,6 +5402,8 @@ def _validate_scientific_publication_sources(
         removed_ids = sorted(set(before_treatments) - set(document["treatments"]))
         if changed_ids != list(member["changed_treatment_ids"]) or removed_ids != list(member["removed_treatment_ids"]):
             raise WorkspaceIntegrityError("scientific changed-treatment projection differs from exact preimages")
+        if source.command_kind == "commit_scientific_context_publication":
+            _require_scientific_removal_binding(member, before, document, removed_ids)
         changed = before is None or canonical_json_bytes(before) != canonical_json_bytes(document)
         if changed != member["changed"]:
             raise WorkspaceIntegrityError("scientific changed-member state differs from exact payloads")
@@ -6802,14 +6848,16 @@ def _derive_organization_change(connection, *, project_id, mission_id, request, 
 
 
 def _intermediate_admitter_assignment_target(project_id, request):
-    """Select a validated new or retargeted BSD intermediate admitter assignment."""
-    if project_id != BSD.project_id or request["operation"] not in ("assign_work", "revise_assignment"):
+    """Select an intermediate admitter assignment subject to a second-judgment request."""
+    if request["operation"] not in ("assign_work", "revise_assignment"):
         return None
     scope = request["input"].get("formal_scope")
     if scope is None or scope["role"] != "admitter":
         return None
     target = scope["target"]
-    return target if target["identity"].startswith("evidence:intermediate-") else None
+    if target["identity"].startswith("evidence:intermediate-") and for_project(project_id).single_review_intermediates:
+        return target
+    return None
 
 
 def _check_formal_directions(connection, project_id, mission_id, request, change, *, cas):
@@ -32511,6 +32559,137 @@ class WorkspaceStore:
                 }
             )
 
+    def read_captured_evidence_page(
+        self, *, mission_id: str, capture_id: str, artifact_ordinal: int, source_project_commit: int,
+        after: tuple[str, int] | None, page_size: int,
+    ) -> tuple[int | None, list[tuple[str, int]], tuple[str, int] | None]:
+        """Discover candidate Evidence uses through the existing Capture-scope index.
+
+        The sealed lexical postings exclude revision-side Capture relations.
+        Keep artifact bytes out of this operation and require the caller's
+        exact Evidence read to authenticate each returned source navigation.
+        """
+        connection = self._direct_recovery_read_connection.get()
+        if connection is None or not connection.in_transaction:
+            raise WorkspaceIntegrityError("captured Evidence requires a held read snapshot")
+        if not 1 <= page_size <= 100:
+            raise ValueError("invalid captured Evidence page size")
+        artifact = self.read_retained_history_record(
+            source_family="capture_artifacts", identity=f"{capture_id}#{artifact_ordinal}",
+            revision=None, cut_project_commit=source_project_commit,
+        )
+        if artifact is None or self.read_raw_capture(capture_id)["record"]["mission_id"] != mission_id:
+            return None, [], None
+        rows = connection.execute(
+            "SELECT DISTINCT evidence_id, evidence_revision FROM evidence_capture_source "
+            "WHERE capture_id=? AND artifact_ordinal=? AND (evidence_id, evidence_revision) > (?, ?) "
+            "ORDER BY evidence_id, evidence_revision",
+            (capture_id, artifact_ordinal, *(after or ("", 0))),
+        )
+        hits = []
+        last = None
+        for row in rows:
+            identity, revision = row["evidence_id"], int(row["evidence_revision"])
+            selected = self.read_indexed_observation_reference(
+                mission_id=mission_id, kind="evidence", identity=identity,
+                revision=revision, source_project_commit=source_project_commit,
+            )
+            if selected is None:
+                continue
+            # A later citation can interleave with the original page. It
+            # must neither displace a retained use nor enter a signed cursor.
+            if len(hits) == page_size:
+                return int(artifact["project_commit"]), hits, last
+            hits.append((f"evidence:{identity}@{revision}", selected[1]))
+            last = (identity, revision)
+        return int(artifact["project_commit"]), hits, None
+
+    def read_scientific_submission(
+        self, *, mission_id: str, project_commit: int,
+    ) -> tuple[str | None, tuple[str, ...]]:
+        """Attribute one exact owner write without disclosing private execution receipts.
+
+        The participant who published a revision can differ from the original
+        author, the current holder and any contributing helpers. Neither an
+        actor string alone nor a mention in mathematical prose is a binding.
+        The caller must also resolve each locator against the Mission index.
+        """
+        connection = self._direct_recovery_read_connection.get()
+        if connection is None or not connection.in_transaction:
+            raise WorkspaceIntegrityError("scientific submission requires a held read snapshot")
+        journal = _validated_commit_envelope(
+            connection, project_id=self.project_id, commit_no=project_commit,
+        )
+        if journal is None or not str(journal.row["actor"]).startswith("mission-participant:"):
+            return None, ()
+        publisher = _participant_publisher_at_commit(
+            connection, project_id=self.project_id, mission_id=mission_id,
+            commit_no=project_commit, command_kind=journal.row["command_kind"],
+        )
+        if publisher is None:
+            return None, ()
+        handles = set()
+        for value in journal.changed_heads:
+            ref = _parse_journal_revision_reference(value)
+            if ref.object_id.kind.value in {"branch", "candidate", "strategy", "context"}:
+                handles.add(ref.key)
+        # A head can advance to a previously persisted Evidence revision.
+        # Credit its original write, never the later selection of that head.
+        for write in journal.auxiliary_writes:
+            if write["table"] == "evidence_item_revision":
+                key = write["primary_key"]
+                handles.add(f"evidence:{key['evidence_id']}@{key['revision']}")
+        return str(publisher["participant_id"]), tuple(sorted(handles))
+
+    def read_scientific_submission_page(
+        self, *, mission_id: str, contributor: str, source_project_commit: int,
+        after: tuple[int, str] | None, kinds: Sequence[str], page_size: int,
+    ) -> tuple[list[tuple[str, int]], tuple[int, str] | None]:
+        """Bounded journal keyset for authors absent from lexical projections.
+
+        Scan only small commit metadata in the chosen range. Probe indexed
+        journal rows for this actor, then authenticate each actual publisher
+        and the exact locators. A single transaction can write several owners.
+        """
+        connection = self._direct_recovery_read_connection.get()
+        if connection is None or not connection.in_transaction:
+            raise WorkspaceIntegrityError("scientific contributions require a held read snapshot")
+        start, last = after or (1, "")
+        if not (1 <= page_size <= 100 and 1 <= start <= source_project_commit + 1):
+            raise ValueError("invalid contribution page size or starting commit")
+        # Sparse contributors should not force an unbounded traversal on an
+        # arbitrarily long Mission. Exhaustion of a window yields a cursor.
+        end = min(source_project_commit, start + 32767)
+        prefix = "mission-participant:" + _require_text(contributor, "participant id") + ":"
+        rows = connection.execute(
+            "SELECT c.commit_no FROM project_commit c CROSS JOIN transition_journal j CROSS JOIN command_result r "
+            "WHERE c.commit_no BETWEEN ? AND ? AND c.project_id=? "
+            "AND substr(c.created_by,1,length(?))=? AND j.sequence_no=c.commit_no "
+            "AND (j.changed_heads_json!='[]' OR j.evidence_head_advances_json!='[]' "
+            "     OR instr(j.auxiliary_writes_json, '\"table\":\"evidence_item_revision\"')>0) "
+            "AND r.command_id=c.command_id AND json_extract(r.result_json,'$.result.participant_operation.mission_id')=? "
+            "ORDER BY c.commit_no LIMIT 129",
+            (start, end, self.project_id, prefix, prefix, mission_id),
+        )
+        items: list[tuple[str, int]] = []
+        for index, row in enumerate(rows):
+            commit = int(row["commit_no"])
+            if index == 128:
+                return items, (commit, "")
+            publisher, handles = self.read_scientific_submission(
+                mission_id=mission_id, project_commit=commit,
+            )
+            if publisher != contributor:
+                continue
+            for handle in handles:
+                if (commit == start and handle <= last) or handle.partition(":")[0] not in kinds:
+                    continue
+                if len(items) == page_size:
+                    prior, previous_commit = items[-1]
+                    return items, (previous_commit, prior)
+                items.append((handle, commit))
+        return items, ((end + 1, "") if end < source_project_commit else None)
+
     def read_discovery_change_page(
         self, *, mission_id: str, after_project_commit: int,
         cut_project_commit: int, limit: int = 128,
@@ -39373,7 +39552,8 @@ class WorkspaceStore:
                 removed = sorted(set(before["payload"].get("treatments", {})) - set(document["treatments"]))
             contexts.append({"context_id": context_id, "expected_head": deep_thaw(previous),
                              "payload": document, "changed_treatment_ids": list(item.changed_treatment_ids),
-                             "removed_treatment_ids": removed, "changed": item.changed})
+                             "removed_treatment_ids": removed, "changed": item.changed,
+                             **({"removals": deep_thaw(item.removals)} if item.removals is not None else {})})
             references.append(reference)
             for key in (*item.changed_treatment_ids, *removed):
                 changed_treatments.append({"context_reference": reference, "treatment_id": key})

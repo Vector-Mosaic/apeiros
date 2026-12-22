@@ -14,7 +14,7 @@ import type { ManagedParticipantRequest, ManagedParticipantState, ManagedPartici
   ManagedParticipantAdmittedToolCall, ManagedParticipantCommand, GoalEpochOperationContext } from '../../../packages/codex-thread-core/dist/index.js'
 import { CodexAppServerBoundary } from '../../../packages/codex-thread-core/dist/index.js'
 import { projectNativeObservation } from '../../../packages/codex-thread-core/dist/native-observation.js'
-import { PINNED_MODEL, PINNED_MODEL_PROVIDER, PINNED_REASONING_EFFORT, PINNED_CODEX_CLI_VERSION, PINNED_MODEL_CATALOG_RELATIVE_PATH,
+import { PINNED_MODEL, PINNED_MODEL_PROVIDER, PINNED_CODEX_CLI_VERSION, PINNED_MODEL_CATALOG_RELATIVE_PATH,
   acquireRuntimeLock, type MissionHostConfig, type MissionModelProjection } from './config.js'
 import { probeMissionSandbox, runMissionHostProcess } from './main.js'
 import { BSD_PROJECT_ID, scientificProject } from './scientific-project.js'
@@ -44,7 +44,9 @@ const deferred = () => {
 /** Only native/model execution is controlled. Core, the Python worker, Runtime,
  * participant state, observation writer, control socket and process lease are real. */
 class ControlledParticipants implements ParticipantBoundaryFactory {
-  readonly records = new Map<string, { request: ManagedParticipantRequest; threadId: string; custodyId: string; held: boolean }>()
+  readonly records = new Map<string, { request: ManagedParticipantRequest; threadId: string; custodyId: string; held: boolean
+    historicalGoal: string | null; turnId: string | null; interrupted: boolean }>()
+  readonly continuations: Array<{ executionId: string; predecessor: string | null; turnId: string }> = []
   readonly activations: Array<{ executionId: string; kind: 'initial' | 'resume' }> = []
   readonly recoveries: string[] = []
   readonly parked: string[] = []
@@ -60,7 +62,7 @@ class ControlledParticipants implements ParticipantBoundaryFactory {
   calculationCommand?: string
   leaderExited = false
   descendantsSettled = false
-  goalComplete = false
+  turnComplete = false
   heldUnfinishedTurn = false
   uncollectedCell = false
   cellFinished = false
@@ -85,7 +87,7 @@ class ControlledParticipants implements ParticipantBoundaryFactory {
     this.callbacks.get(executionId)!.onParticipantInputOpportunity({ executionId, threadId: entry.threadId, mode: entry.request.mode })
   }
 
-  async invokeTool(executionId: string, tool: 'rh_mission' | 'rh_mission_calculation' | 'rh_mission_organization' | 'rh_mission_message', input: JsonObject,
+  async invokeTool(executionId: string, tool: 'rh_mission' | 'rh_mission_calculation' | 'rh_mission_organization' | 'rh_mission_message' | 'rh_mission_research_read', input: JsonObject,
     callId: string = randomUUID()) {
     const entry = this.records.get(executionId)
     assert.ok(entry)
@@ -123,17 +125,20 @@ class ControlledParticipants implements ParticipantBoundaryFactory {
       descendantStatus: this.descendantsSettled ? 'settled' : 'unestablished' }] : []
     if (this.heldUnfinishedTurn) commands.push({ itemId: 'declined-command', turnId: 'held-unfinished-turn', processId: null,
       status: 'declined', exitCode: null, descendantStatus: 'unestablished' })
+    const turnId = entry.held && this.heldUnfinishedTurn ? 'held-unfinished-turn' : entry.turnId
+    const activeTurnId = this.turnComplete || entry.interrupted ? null : turnId
     return {
       executionId, threadId: entry.threadId, mode: entry.request.mode,
-      goal: { threadId: entry.threadId, objective: entry.request.objective, status: this.goalComplete ? 'complete' : parked ? 'paused' : 'active',
-        tokensUsed: 0, timeUsedSeconds: 0, createdAt: 1, updatedAt: 1 },
-      threadStatus: 'idle', activeTurnId: entry.held && this.heldUnfinishedTurn ? 'held-unfinished-turn' : null, descendants: [], nativeMaterialObservations: [],
+      goal: entry.historicalGoal === null ? null : { threadId: entry.threadId, objective: entry.historicalGoal,
+        status: entry.request.mode === 'turn' || parked ? 'paused' : 'active', tokensUsed: 0, timeUsedSeconds: 0, createdAt: 1, updatedAt: 1 },
+      threadStatus: activeTurnId ? 'active' : 'idle', activeTurnId, descendants: [], nativeMaterialObservations: [],
       freshness: 'fresh', observedAt: new Date().toISOString(), readErrors: [],
       lifecycle: parked ? unresolved || this.uncollectedCell ? 'parking' : 'suspended' : 'active', pendingOwnerOperations: 0, uncertainInputs: [],
-      commandCoverage: 'connection_lifetime', latestTurn: null,
+      commandCoverage: 'connection_lifetime', latestTurn: turnId === null ? null :
+        { id: turnId, status: this.turnComplete ? 'completed' : entry.interrupted ? 'interrupted' : 'inProgress' },
       commands,
       control: { executionId, custodyId: entry.custodyId, commandSequence: this.commandAdmitted ? 1 : 0,
-        held: entry.held, admittedTools: admittedToolCalls.length, activeInference: 0, admittedToolCalls,
+        held: entry.held, managedContinuation: 'compare_and_start_v1', admittedTools: admittedToolCalls.length, activeInference: 0, admittedToolCalls,
         unresolvedCodeModeExecutions: this.uncollectedCell ? [{ turnId: 'original-turn', callId: 'original-cell-call', cellId: 'original-cell' }] : [],
         activeOwnerOperations: 0, blockedTools: 0, waitingInference: 0 },
     }
@@ -148,16 +153,23 @@ class ControlledParticipants implements ParticipantBoundaryFactory {
       executionId = request.executionId
       this.callbacks.set(executionId, callbacks)
       let entry = this.records.get(executionId)
+      // Only the installed predecessor may create a Goal. Its objective
+      // remains parked on that same thread through the successor's turns.
+      const predecessor = this.observeBeforeRelease && activation === 'initial'
+      assert.equal(request.mode, predecessor ? 'goal' : 'turn')
+      if (!predecessor) assert.equal(request.continuation?.owner, 'apeiros')
       if (!entry) {
         assert.equal(activation, 'initial', 'recovery cannot invent another native participant')
         const threadId = `01900000-0000-7000-8000-${String(++this.threadSequence).padStart(12, '0')}`
-        entry = { request, threadId, custodyId, held: true }
+        entry = { request, threadId, custodyId, held: true, interrupted: false,
+          historicalGoal: predecessor ? request.objective : null, turnId: null }
         this.records.set(executionId, entry)
       }
       if (expectedThread) assert.equal(entry.threadId, expectedThread)
       entry.custodyId = custodyId
       const identity = { executionId, threadId: entry.threadId, mode: request.mode }
-      const refreshed = await callbacks.onManagedParticipantIdentityMaterialized({ ...identity, workspaceRoot, activation, custodyId, objective: request.objective })
+      const refreshed = await callbacks.onManagedParticipantIdentityMaterialized({ ...identity, workspaceRoot, activation, custodyId, objective: request.objective,
+        ...(activation === 'recover' ? { nativeGoalState: entry.historicalGoal === null ? 'absent' : 'present' } : {}) })
       entry.request = { ...request, ...(refreshed?.objective ? { objective: refreshed.objective } : {}),
         ...(refreshed?.initialContextText === undefined ? {} : { initialContextText: refreshed.initialContextText ?? undefined }) }
       if (activation === 'recover') this.recoveries.push(executionId)
@@ -166,6 +178,8 @@ class ControlledParticipants implements ParticipantBoundaryFactory {
           assert.equal(entry.held, true)
           await callbacks.onManagedParticipantBeforeRelease({ ...identity, custodyId })
         }
+        if (predecessor) entry.historicalGoal = entry.request.objective
+        else if (activation === 'initial') entry.turnId = 'original-turn'
         entry.held = false
         this.activations.push({ executionId, kind: activation })
         for (const row of projectNativeObservation({ method: 'item/completed', params: {
@@ -240,7 +254,9 @@ class ControlledParticipants implements ParticipantBoundaryFactory {
       parkManagedParticipant: async threadId => {
         const actual = current()
         assert.equal(actual.threadId, threadId)
-        this.records.get(actual.executionId)!.held = true
+        const entry = this.records.get(actual.executionId)!
+        entry.held = true
+        if (actual.activeTurnId && !this.heldUnfinishedTurn) entry.interrupted = true
         this.parked.push(actual.executionId)
         const participant = current()
         return { state: participant.control!.admittedTools === 0 && participant.control!.unresolvedCodeModeExecutions.length === 0 ? 'parked' : 'retained_execution', participant }
@@ -289,6 +305,22 @@ class ControlledParticipants implements ParticipantBoundaryFactory {
           return { state: 'accepted', deliveryId: input.deliveryId, nativeTurnId: null, nativeInputId: nativeItemId, reason: null }
         }
         assert.equal(actual.control!.held, false)
+        const prior = options?.afterInterruptedTurn ?? options?.afterCompletedTurn
+        if (prior) {
+          assert.equal(actual.mode, 'turn')
+          assert.equal(actual.activeTurnId, null)
+          assert.equal(actual.latestTurn?.id ?? null, prior.turnId)
+          assert.equal(actual.latestTurn?.status === 'interrupted', !!options?.afterInterruptedTurn)
+          assert.equal(prior.custodyId, custodyId)
+          const result = { deliveryId: input.deliveryId, nativeTurnId: null, nativeInputId: null, reason: null }
+          if (!await prior.admit()) return { ...result, state: 'unavailable' }
+          const entry = this.records.get(actual.executionId)!
+          entry.turnId = randomUUID()
+          entry.interrupted = false
+          this.turnComplete = false
+          this.continuations.push({ executionId: actual.executionId, predecessor: prior.turnId, turnId: entry.turnId })
+          return { ...result, state: 'accepted', nativeTurnId: entry.turnId }
+        }
         const message = object(JSON.parse(input.text)), author = object(message.author)
         if (message.kind === 'participant_communication' && author.participantId === 'p.replay-sender') {
           const nativeItemId = randomUUID()
@@ -331,6 +363,32 @@ function projection(value: unknown): MissionModelProjection {
     usageIndex: object(usage.index), operationGuides: object(usage.operation_guides) as Record<string, JsonObject> }
 }
 
+function readerSelections(schema: JsonObject): JsonObject[] {
+  assert.ok(Array.isArray(schema.oneOf))
+  const retrieve = schema.oneOf.map(object).find(form => object(object(form.properties).mode).const === 'retrieve')
+  const alternatives = object(object(object(retrieve).properties).selection).oneOf
+  assert.ok(Array.isArray(alternatives))
+  return alternatives
+}
+
+function selectionName(form: JsonObject) {
+  return String(object(object(form.properties).mode).const)
+}
+
+function assertRetainedReader(previous: JsonObject, current: JsonObject) {
+  // Each release owns its projection. Keep every pre-existing selection
+  // unchanged in the same order and allow only the two additive reads.
+  const copy = structuredClone(current)
+  const old = readerSelections(object(object(previous.research_read_tool).request_schema)).map(selectionName)
+  const modes = readerSelections(object(object(copy.research_read_tool).request_schema))
+  for (const name of ['compare', 'contributions']) {
+    const matches = modes.filter(form => selectionName(form) === name)
+    assert.equal(matches.length, 1)
+    if (!old.includes(name)) modes.splice(modes.indexOf(matches[0]!), 1)
+  }
+  assert.deepEqual(copy, previous)
+}
+
 async function missing(filename: string): Promise<void> { await assert.rejects(fs.promises.lstat(filename), { code: 'ENOENT' }) }
 
 async function waitFor(check: () => boolean | Promise<boolean>, description: string, failure?: () => unknown): Promise<void> {
@@ -355,8 +413,9 @@ async function fixture(context: test.TestContext, blockInitialization = false) {
   const projectId = BSD_PROJECT_ID
   const missionId = 'mission.bsd.autonomous.1'
   const projectionPath = path.join(root, 'model-projection.json')
+  const selectedPath = projectionPath
   const ownerProjection = initializeParticipantWorkspace(python, missionWorkspaceRoot, projectId, missionId,
-    releaseSha, projectionPath, SOURCE_ROOT)
+    releaseSha, projectionPath, SOURCE_ROOT, 'persistent')
   const probe = path.join(root, 'native-probe')
   await fs.promises.writeFile(probe, '#!/bin/sh\nexit 0\n', { mode: 0o700 })
   const entered = path.join(root, 'initialization-entered'), release = path.join(root, 'release-initialization')
@@ -366,7 +425,7 @@ async function fixture(context: test.TestContext, blockInitialization = false) {
     missionWorkspaceRoot, goalsRoot, runtimeDir, codexHome, statePath: path.join(runtimeDir, 'old-singleton-state.json'),
     lockPath: path.join(runtimeDir, 'runtime.lock'), pythonPath, codexCliPath: probe,
     modelCatalogPath: fileURLToPath(new URL('../test-fixtures/codex-model-catalog.0.177.4.json', import.meta.url)),
-    missionScriptPath: path.join(SOURCE_ROOT, 'scripts', 'tools', 'rh_mission.py'), missionModelProjectionPath: projectionPath,
+    missionScriptPath: path.join(SOURCE_ROOT, 'scripts', 'tools', 'rh_mission.py'), missionModelProjectionPath: selectedPath,
     missionModelProjection: projection(object(ownerProjection.root_tool).model_projection),
     closeoutMissionModelProjection: projection(object(ownerProjection.closeout_root_tool).model_projection),
     researchReadRequestSchema: object(object(ownerProjection.research_read_tool).request_schema),
@@ -378,7 +437,7 @@ async function fixture(context: test.TestContext, blockInitialization = false) {
     admissionRequestSchema: object(object(ownerProjection.admission_tool).request_schema),
     projectId, missionId, pollIntervalMs: 50, permissionProfileId: 'isolated-process-fixture', trustedMcpServerIds: [], trustedAppIds: [],
     expectedCliVersion: PINNED_CODEX_CLI_VERSION, expectedModelProvider: PINNED_MODEL_PROVIDER, expectedModel: PINNED_MODEL,
-    reasoningEffort: PINNED_REASONING_EFFORT, observationLimits: { diskReserveBytes: 0, flushMilliseconds: 20 },
+    reasoningEffort: 'persistent', helperReasoningEffort: 'persistent', observationLimits: { diskReserveBytes: 0, flushMilliseconds: 20 },
   }
   const native = new ControlledParticipants()
   const socketPath = path.join(runtimeDir, 'mission-control.sock'), proofPath = path.join(runtimeDir, 'participant-quiescence.json')
@@ -565,7 +624,7 @@ test('actual process bootstrap and stop retain the socket and lease through comm
   }, 'a declined command with no process is retained without inventing descendant settlement')
   const stoppedNative = object(object(closedState.executions[String(role1.executionId)]!.lastNativeState).participant)
   assert.equal(stoppedNative.activeTurnId, 'held-unfinished-turn', 'a drained admission-held turn is retained as unfinished')
-  assert.equal(stoppedNative.goalStatus, 'paused', 'safe owner closure must not invent a completed scientific turn')
+  assert.equal(stoppedNative.goalStatus, null, 'an unfinished Apeiros turn must not acquire a Goal')
   const rows = await coreOrganization(h.config)
   const responsibility = rows.find(row => row.record_kind === 'responsibility' && row.record_id === `${h.config.missionId}.role1`)!
   assert.equal(object(responsibility.document).current_holder_participant_id, role1.participantId)
@@ -588,13 +647,13 @@ test('actual process bootstrap and stop retain the socket and lease through comm
   assert.match(contents.map(content => content.text).join(''), /Controlled initial participant/)
 })
 
-test('a complete Goal with an uncollected Code Mode result cannot become completed or quiescent', processOptions, async context => {
+test('a completed research turn with an uncollected Code Mode result cannot close the participant or become quiescent', processOptions, async context => {
   const h = await fixture(context)
   const run = h.start()
   const live = await h.awaitStatus(run, value => executions(value).some(item => item.phase === 'running'))
   const executionId = String(executions(live)[0]!.executionId)
   const before = h.native.nativeStateReads
-  h.native.goalComplete = true
+  h.native.turnComplete = true
   h.native.uncollectedCell = true
   h.native.notifyChanged(executionId)
   await waitFor(() => h.native.nativeStateReads > before, 'the actual Host terminal-state examination', () => run.error)
@@ -854,6 +913,8 @@ test('clean SIGTERM and restart leaves zero pauses and resumes immediately witho
   assert.equal(executions(resumed)[0]!.executionId, original.executionId)
   assert.equal(executions(resumed)[0]!.nativeThreadId, original.nativeThreadId)
   assert.equal(h.native.activations.filter(item => item.kind === 'resume').length, 1)
+  await waitFor(() => h.native.continuations.length > 0, 'the Host to continue the interrupted turn', () => second.error)
+  assert.deepEqual(h.native.continuations.map(item => [item.executionId, item.predecessor]), [[original.executionId, 'original-turn']])
   h.signalStop()
   await h.finish(second)
 })

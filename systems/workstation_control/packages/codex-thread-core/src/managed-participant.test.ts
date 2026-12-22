@@ -83,6 +83,8 @@ class ManagedWireBoundary extends CodexAppServerBoundary {
   freshThreadStatus: unknown = null
   nativeExecutionId: string | null = null
   nativeHeld = true
+  compareAndStart = false
+  samplingFailure?: unknown
   unresolvedCodeModeExecutions: ManagedParticipantControl['unresolvedCodeModeExecutions'] = []
   get custodyId(): string { return 'native-custody-' + this.threadId }
 
@@ -181,6 +183,8 @@ class ManagedWireBoundary extends CodexAppServerBoundary {
       if (params.action === 'hold') this.nativeHeld = true
       if (params.action === 'release') this.nativeHeld = false
       return { result: { executionId: this.nativeExecutionId, custodyId: this.custodyId, held: this.nativeHeld,
+        ...(this.compareAndStart ? { managedContinuation: 'compare_and_start_v1' } : {}),
+        ...(this.samplingFailure === undefined ? {} : { samplingFailure: this.samplingFailure }),
         commandSequence: this.nativeCommands.length,
         admittedTools: 0, admittedToolCalls: [], unresolvedCodeModeExecutions: this.unresolvedCodeModeExecutions,
         activeInference: 0, activeOwnerOperations: 0, blockedTools: 0, waitingInference: 0 } }
@@ -662,6 +666,423 @@ test('bounded helpers use one ordinary turn and do not create a continuing Goal'
   assert.equal(boundary.calls.filter((call) => call.method === 'turn/start').length, 1)
 })
 
+const apeirosRequest = (retainedGoal = false) => managedRequest('continuing-execution', {
+  mode: 'turn', continuation: { owner: 'apeiros', ...(retainedGoal ? { retainedGoal: true as const } : {}) },
+  initialInput: { deliveryId: 'opening', text: 'Develop the assigned question.' },
+  initialContextText: 'Original scientific opening.',
+})
+
+const nextInput = { deliveryId: 'continued', text: 'Continue the current work.' }
+
+async function completedApeirosRoot(threadId: string, options?: CodexAppServerBoundaryOptions) {
+  const boundary = new ManagedWireBoundary(threadId, options)
+  boundary.compareAndStart = true
+  const request = apeirosRequest()
+  const { executionId } = await boundary.startManagedParticipant(request)
+  const turnId = boundary.activeTurnId!
+  await boundary.completeTurn()
+  boundary.handlers.set('thread/turns/list', async params => {
+    assert.equal(params.itemsView, 'notLoaded')
+    return { result: { data: [boundary.activeTurnId ? { id: boundary.activeTurnId, status: 'inProgress' }
+      : { id: turnId, status: 'completed', error: null }], nextCursor: null } }
+  })
+  const afterCompletedTurn = { turnId, custodyId: boundary.custodyId, admit: async () => true }
+  return { boundary, request, afterCompletedTurn, executionId, turnId }
+}
+
+test('Apeiros starts an ordinary turn and authorizes a single exact successor despite concurrent opportunities', async () => {
+  const threadId = 'apeiros-exact'
+  const { boundary, afterCompletedTurn, executionId, turnId } = await completedApeirosRoot(threadId)
+  const { custodyId } = boundary
+  const start = boundary.calls.find(c => c.method === 'thread/start')!
+  assert.equal(record(start.params.config)['features.goals'], false)
+  assert.equal(boundary.calls.some(c => c.method === 'thread/goal/set'), false)
+  assert.equal(boundary.calls.filter(c => c.method === 'turn/start').length, 1)
+  let admissions = 0
+  const claim = { afterCompletedTurn: { ...afterCompletedTurn, admit: async () => { admissions++; return true } } }
+  // Delayed notification and a stale terminal page must not let a second claim
+  // pass while the first successful reply is already available.
+  boundary.handlers.set('turn/start', async () => ({ result: { turn: { id: 'successor', status: 'inProgress' } } }))
+  const [first, duplicate, collision] = await Promise.all([
+    boundary.presentParticipantInput(threadId, nextInput, claim),
+    boundary.presentParticipantInput(threadId, nextInput, claim),
+    boundary.presentParticipantInput(threadId, { ...nextInput, deliveryId: 'racing-owner' }, claim),
+  ])
+  assert.equal(first.state, 'accepted')
+  assert.equal(first.nativeTurnId, 'successor')
+  assert.deepEqual(duplicate, first)
+  assert.equal(collision.state, 'unavailable')
+  assert.equal(admissions, 1)
+  const starts = boundary.calls.filter(c => c.method === 'turn/start')
+  assert.equal(starts.length, 2)
+  assert.deepEqual(starts[0]?.params.managedContinuation, { executionId, custodyId, afterTurnId: null })
+  assert.deepEqual(starts[1]?.params, { threadId, clientUserMessageId: nextInput.deliveryId,
+    input: [{ type: 'text', text: nextInput.text, text_elements: [] }],
+    managedContinuation: { executionId, custodyId, afterTurnId: turnId } })
+  assert.equal(boundary.calls.some(c => c.method === 'turn/steer'), false)
+})
+
+test('only a definite opening refusal retains the never-submitted proof for the same empty Apeiros thread', async () => {
+  for (const refused of [true, false]) {
+    const boundary = new ManagedWireBoundary('opening-' + (refused ? 'refused' : 'unknown'))
+    const { threadId, custodyId } = boundary
+    boundary.compareAndStart = true
+    const request = apeirosRequest()
+    const executionId = request.executionId
+    boundary.handlers.set('turn/start', async params => {
+      assert.deepEqual(params.managedContinuation, { executionId, custodyId, afterTurnId: null })
+      if (refused) return boundary.nativeError('turn/start', 'managed continuation was not submitted')
+      throw new Error('lost opening reply')
+    })
+    await assert.rejects(boundary.startManagedParticipant(request), refused ? /not submitted/ : /lost opening reply/)
+    const parked = await boundary.readManagedParticipantState(threadId)
+    assert.equal(parked.control?.held, true)
+    assert.equal(!!parked.unsubmittedInitialTurnSha256, refused)
+    assert.deepEqual(parked.uncertainInputs, refused ? [] : ['opening'])
+    boundary.handlers.delete('turn/start')
+    await boundary.resumeManagedParticipant(threadId, request)
+    const starts = boundary.calls.filter(c => c.method === 'turn/start')
+    assert.equal(starts.length, refused ? 2 : 1)
+    assert.deepEqual(starts.at(-1)?.params.managedContinuation, { executionId, custodyId, afterTurnId: null })
+    assert.equal(boundary.calls.filter(c => c.method === 'thread/inject_items').length, 1)
+  }
+})
+
+test('completion needs an idle released Apeiros root, the exact latest turn, custody and native support', async () => {
+  const unsupported = new ManagedWireBoundary('old-binary')
+  await assert.rejects(unsupported.startManagedParticipant(apeirosRequest()), /cannot admit Apeiros/)
+  assert.ok(unsupported.nativeHeld)
+  assert.equal(unsupported.calls.some(c => c.method === 'turn/start' || c.params.action === 'release'), false)
+  const bounded = new ManagedWireBoundary('ordinary-review')
+  await bounded.startManagedParticipant({ ...apeirosRequest(), continuation: undefined })
+  const { boundary, afterCompletedTurn, turnId } = await completedApeirosRoot('apeiros-stale')
+  const claim = { ...afterCompletedTurn, admit: async () => assert.fail('stale continuation reached Host admission') }
+  await assert.rejects(bounded.presentParticipantInput(bounded.threadId, nextInput, { afterCompletedTurn: claim }), /original bounded root/)
+  await assert.rejects(boundary.presentParticipantInput(boundary.threadId, nextInput,
+    { afterCompletedTurn: claim, afterInterruptedTurn: claim }), /original bounded root/)
+  await assert.rejects(boundary.presentParticipantInput(boundary.threadId, nextInput,
+    { afterCompletedTurn: { ...claim, turnId: null } }), /exact predecessor/)
+  const attempt = (override = {}) => boundary.presentParticipantInput(boundary.threadId, nextInput,
+    { afterCompletedTurn: { ...claim, ...override } })
+  assert.equal((await attempt({ custodyId: 'other' })).state, 'unavailable')
+  assert.equal((await attempt({ turnId: 'other' })).state, 'unavailable')
+  await boundary.holdManagedParticipant(boundary.threadId)
+  assert.equal((await attempt()).state, 'unavailable')
+  await boundary.releaseManagedParticipant(boundary.threadId)
+  boundary.freshThreadStatus = { type: 'active' }
+  assert.equal((await attempt()).state, 'unavailable')
+  boundary.freshThreadStatus = null
+  boundary.compareAndStart = false
+  assert.equal((await attempt()).state, 'unavailable')
+  boundary.compareAndStart = true
+  for (const latest of [{ id: 'other', status: 'completed' }, { id: turnId, status: 'failed' },
+    { id: turnId, status: 'interrupted' }, { id: turnId, status: 'completed', error: { codexErrorInfo: 'other' } }]) {
+    boundary.handlers.set('thread/turns/list', async () => ({ result: { data: [latest], nextCursor: null } }))
+    assert.equal((await attempt()).state, 'unavailable')
+  }
+  const contradictory = await boundary.readManagedParticipantState(boundary.threadId)
+  assert.equal(contradictory.freshness, 'partial')
+  assert.equal(contradictory.latestTurn, null)
+  assert.equal(boundary.calls.filter(c => c.method === 'turn/start').length, 1)
+})
+
+test('idle correspondence cannot bypass a failed, interrupted or cooling down predecessor and uses the same native comparison', async () => {
+  const threadId = 'idle-mail'
+  const { boundary, turnId, executionId } = await completedApeirosRoot(threadId)
+  const message = { deliveryId: 'mail', text: 'Relevant correspondence.' }
+  const clean = { id: turnId, status: 'completed', error: null }
+  const quota = { id: turnId, status: 'failed', error: { codexErrorInfo: 'usageLimitExceeded' } }
+  const failure = { id: turnId, status: 'failed', error: { codexErrorInfo: 'serverOverloaded' } }
+  const cooling = { turnId, kind: 'overload', httpStatus: null, retryAfterMs: 86_400 }
+  for (const [latest, receipt] of [
+    [undefined], [{ id: turnId, status: 'interrupted' }], [quota], [failure], [failure, cooling],
+    [clean, cooling], [clean, { ...cooling, turnId: 'other' }], [{ ...clean, error: quota.error }],
+  ]) {
+    boundary.handlers.set('thread/turns/list', async () => ({ result: { data: latest ? [latest] : [], nextCursor: null } }))
+    boundary.samplingFailure = receipt
+    assert.equal((await boundary.presentParticipantInput(threadId, message)).state, 'unavailable')
+  }
+  assert.equal(boundary.calls.filter(c => c.method === 'turn/start').length, 1)
+  boundary.handlers.set('thread/turns/list', async () => ({ result: { data: [clean], nextCursor: null } }))
+  boundary.handlers.set('turn/start', async () => boundary.nativeError('turn/start', 'managed continuation was not submitted'))
+  assert.equal((await boundary.presentParticipantInput(threadId, message)).state, 'unavailable')
+  boundary.handlers.delete('turn/start')
+  const delivered = await boundary.presentParticipantInput(threadId, message)
+  assert.equal(delivered.state, 'accepted')
+  const starts = boundary.calls.filter(c => c.method === 'turn/start').slice(1)
+  assert.equal(starts.length, 2)
+  for (const { params } of starts) assert.deepEqual(params.managedContinuation,
+    { executionId, custodyId: boundary.custodyId, afterTurnId: turnId })
+  const steered = await boundary.presentParticipantInput(threadId, { ...message, deliveryId: 'more' })
+  assert.equal(steered.nativeTurnId, delivered.nativeTurnId)
+  const steer = boundary.calls.find(c => c.method === 'turn/steer')!
+  assert.equal(steer.params.expectedTurnId, delivered.nativeTurnId)
+  assert.equal(steer.params.managedContinuation, undefined)
+})
+
+test('queued mail, hold, stop and restrictions arriving during durable admission all precede an unsent continuation', async () => {
+  for (const edge of ['mail', 'hold', 'park', 'restricted', 'native-start', 'denied']) {
+    let allowed = true
+    const threadId = 'race-' + edge
+    const { boundary, afterCompletedTurn } = await completedApeirosRoot(threadId, { mayReleaseManagedParticipant: () => allowed })
+    let action: Promise<unknown> | undefined
+    const result = await boundary.presentParticipantInput(threadId, nextInput, {
+      afterCompletedTurn: { ...afterCompletedTurn, admit: async () => {
+        if (edge === 'mail') action = boundary.presentParticipantInput(threadId, { deliveryId: 'mail', text: 'New information.' })
+        if (edge === 'hold') action = boundary.holdManagedParticipant(threadId)
+        if (edge === 'park') action = boundary.parkManagedParticipant(threadId, 'operator_stop')
+        if (edge === 'restricted') allowed = false
+        if (edge === 'native-start') await boundary.deliver({ method: 'turn/started', params: { threadId, turn: { id: 'mail-turn' } } })
+        return edge !== 'denied'
+      } },
+    })
+    await action
+    assert.equal(result.state, 'unavailable', edge)
+    assert.equal(result.notSubmitted, edge === 'denied' ? undefined : true, edge)
+    const inputs = boundary.calls.filter(c => c.method === 'turn/start' || c.method === 'turn/steer')
+    assert.deepEqual(inputs.map(c => c.params.clientUserMessageId), edge === 'mail' ? ['opening', 'mail'] : ['opening'], edge)
+    if (edge === 'mail') {
+      assert.equal((await boundary.presentParticipantInput(threadId, nextInput, { afterCompletedTurn })).state, 'unavailable')
+      assert.equal(boundary.calls.some(c => c.method === 'turn/steer'), false)
+    }
+  }
+})
+
+test('continuation distinguishes exact native non-submission from lost or ambiguous replies and reconciles the original text', async () => {
+  for (const response of ['superseded', 'held', 'lookalike', 'wrong-code', 'lost', 'same-id']) {
+    const threadId = 'reply-' + response
+    const { boundary, afterCompletedTurn } = await completedApeirosRoot(threadId)
+    const claim = { afterCompletedTurn }
+    const refusal = 'managed continuation was not submitted'
+    boundary.handlers.set('turn/start', async params => {
+      if (response === 'superseded') return boundary.nativeError('turn/start', refusal)
+      if (response === 'held') return boundary.nativeError('turn/start', 'managed participant admission is held')
+      if (response === 'lookalike') return boundary.nativeError('turn/start', refusal + ' (unconfirmed)')
+      if (response === 'wrong-code') return boundary.nativeError('turn/start', refusal, -32603)
+      if (response === 'same-id') return { result: { turn: { id: afterCompletedTurn.turnId } } }
+      boundary.items.push({ turnId: 'successor', item: { type: 'userMessage', id: 'stored', clientId: params.clientUserMessageId, content: params.input } })
+      throw new Error('synthetic private provider detail')
+    })
+    const outcome = await boundary.presentParticipantInput(threadId, nextInput, claim)
+    const notSubmitted = response === 'superseded' || response === 'held'
+    assert.equal(outcome.state, notSubmitted ? 'unavailable' : 'uncertain', response)
+    assert.equal(outcome.notSubmitted, notSubmitted ? true : undefined)
+    assert.doesNotMatch(outcome.reason!, /private provider/)
+    if (!notSubmitted) {
+      assert.deepEqual(await boundary.presentParticipantInput(threadId, nextInput, claim), outcome)
+      assert.equal((await boundary.presentParticipantInput(threadId, { ...nextInput, deliveryId: 'other' }, claim)).state, 'unavailable')
+    }
+    const reconciled = await boundary.reconcileParticipantInput(threadId, nextInput.deliveryId, null, undefined, nextInput)
+    assert.equal(reconciled.result.state, response === 'lost' ? 'accepted' : outcome.state)
+    if (notSubmitted) {
+      boundary.handlers.delete('turn/start')
+      const changed = { ...nextInput, text: 'Use the current revised direction.' }
+      assert.equal((await boundary.presentParticipantInput(threadId, changed, claim)).state, 'accepted')
+      await assert.rejects(boundary.presentParticipantInput(threadId, nextInput, claim), /changed its text/)
+    }
+    if (response === 'lost') {
+      assert.equal(reconciled.result.nativeTurnId, 'successor')
+      assert.equal(reconciled.result.nativeInputId, 'stored')
+      const cold = new ManagedWireBoundary(threadId)
+      cold.compareAndStart = true
+      await cold.recoverManagedParticipant(threadId, apeirosRequest())
+      cold.items.push(...structuredClone(boundary.items))
+      const page = await cold.reconcileParticipantInput(threadId, nextInput.deliveryId, null, undefined, nextInput)
+      assert.deepEqual(page.result, reconciled.result)
+      assert.equal(cold.calls.find(c => c.method === 'thread/items/list')?.params.sortDirection, 'desc')
+      const wrong = { ...nextInput, deliveryId: 'other' }
+      cold.items.push({ turnId: 'original', item: { type: 'userMessage', id: 'old', clientId: wrong.deliveryId, content: [{ type: 'text', text: 'Other.' }] } })
+      assert.equal((await cold.reconcileParticipantInput(threadId, wrong.deliveryId)).result.state, 'accepted')
+      cold.pages.set('empty', { data: [], nextCursor: null, backwardsCursor: null })
+      assert.equal((await cold.reconcileParticipantInput(threadId, wrong.deliveryId, 'empty', undefined, wrong)).result.state, 'uncertain')
+      await assert.rejects(cold.reconcileParticipantInput(threadId, wrong.deliveryId, null, undefined, wrong), /content differs/)
+      assert.equal(cold.calls.some(c => c.method === 'turn/start'), false)
+    }
+    assert.equal(boundary.calls.filter(c => c.method === 'turn/start').length, notSubmitted ? 3 : 2)
+  }
+})
+
+function legacyGoal(threadId: string, status: ThreadGoal['status'] = 'paused'): ThreadGoal {
+  return { threadId, objective: apeirosRequest(true).objective, status, tokensUsed: 23,
+    timeUsedSeconds: 17, tokenBudget: 100, createdAt: 1, updatedAt: 2 }
+}
+
+test('conversion preserves an inert Goal and native history through held recovery, release, continuation and stop', async () => {
+  for (const status of ['paused', 'usageLimited'] as const) {
+    const threadId = 'legacy-' + status
+    const request = apeirosRequest(true)
+    const boundary = new ManagedWireBoundary(threadId)
+    boundary.compareAndStart = true
+    boundary.goal = legacyGoal(threadId, status)
+    const original = structuredClone(boundary.goal)
+    const { custodyId } = boundary
+    const turnId = status === 'paused' ? 'prior' : null
+    boundary.handlers.set('thread/turns/list', async () => ({ result: { data: turnId ? [{ id: turnId, status: 'completed' }] : [], nextCursor: null } }))
+    await boundary.listRetainedParticipantItems(threadId, request)
+    const held = await boundary.recoverManagedParticipant(threadId, request)
+    assert.equal(held.control?.held, true)
+    assert.deepEqual(held.goal, original)
+    await boundary.resumeManagedParticipant(threadId, request)
+    assert.equal(boundary.nativeHeld, false)
+    assert.equal(boundary.calls.some(c => c.method === 'turn/start' || c.method === 'thread/inject_items'), false)
+    const resume = boundary.calls.find(c => c.method === 'thread/resume')!
+    assert.equal(record(resume.params.config)['features.goals'], false)
+    const continued = await boundary.presentParticipantInput(threadId, nextInput, {
+      afterCompletedTurn: { turnId, custodyId, admit: async () => true },
+    })
+    assert.equal(continued.state, 'accepted')
+    assert.deepEqual(boundary.calls.find(c => c.method === 'turn/start')?.params.managedContinuation,
+      { executionId: request.executionId, custodyId, afterTurnId: turnId })
+    await boundary.deliver({ method: 'thread/goal/updated', params: { threadId, goal: original } })
+    const stop = await boundary.suspendManagedParticipant(threadId, status === 'paused' ? 'usage_limited' : 'operator_stop')
+    assert.deepEqual(stop.goal, original)
+    await boundary.stopBoundedGoalEpoch(threadId, 'operator_stop')
+    await assert.rejects(boundary.clearThreadGoal(threadId), /cannot clear/)
+    assert.deepEqual(boundary.goal, original)
+    assert.equal(boundary.calls.filter(c => c.method === 'thread/resume').length, 1)
+    assert.equal(boundary.calls.some(c => ['thread/goal/set', 'thread/goal/clear', 'thread/archive', 'thread/start'].includes(c.method)), false)
+  }
+})
+
+test('Apeiros cannot silently adopt, create, change or reactivate a native Goal', async () => {
+  for (const status of ['active', 'blocked', 'complete', 'absent', 'unknown', 'wrong-thread', 'changed', 'unselected'] as const) {
+    const threadId = 'bad-legacy-' + status
+    const boundary = new ManagedWireBoundary(threadId)
+    const request = apeirosRequest(status !== 'unselected')
+    boundary.goal = status === 'absent' ? null : legacyGoal(threadId,
+      status === 'active' || status === 'blocked' || status === 'complete' ? status : 'paused')
+    if (status === 'changed') boundary.goal = { ...boundary.goal!, objective: 'Other purpose.' }
+    if (status === 'wrong-thread') boundary.goal = { ...boundary.goal!, threadId: 'other' }
+    if (status === 'unknown') boundary.handlers.set('thread/goal/get', async () => ({ result: {} }))
+    await assert.rejects(boundary.recoverManagedParticipant(threadId, request), ManagedParticipantRecoveryPreflightError)
+    assert.ok(boundary.calls.every(c => ['thread/read', 'thread/goal/get'].includes(c.method)))
+  }
+  const first = new ManagedWireBoundary()
+  await assert.rejects(first.startManagedParticipant(apeirosRequest(true)), /original thread/)
+  await assert.rejects(first.startManagedParticipant({ ...apeirosRequest(), mode: 'goal' }), /Apeiros turn root/)
+  assert.equal(first.calls.length, 0)
+  const { boundary, request } = await completedApeirosRoot('new-root')
+  await boundary.parkManagedParticipant(boundary.threadId, 'operator_stop')
+  await assert.rejects(boundary.resumeManagedParticipant(boundary.threadId, { ...request, continuation: undefined }), /original binding/)
+  boundary.goal = legacyGoal(boundary.threadId)
+  await assert.rejects(boundary.resumeManagedParticipant(boundary.threadId, request), /Goal identity changed/)
+  const current = await boundary.readManagedParticipantState(boundary.threadId)
+  assert.equal(current.freshness, 'partial')
+  assert.equal(current.readErrors[0]?.source, 'goal')
+  assert.equal(boundary.nativeHeld, true)
+})
+
+test('cold Apeiros recovery rechecks exact interruption, quota and output-limit causes before claiming each turn', async () => {
+  const message = 'Incomplete response returned, reason: max_output_tokens'
+  for (const cause of ['interrupted', 'quota', 'incomplete', 'untyped', 'lookalike']) {
+    const threadId = 'recovery-' + cause
+    const boundary = new ManagedWireBoundary(threadId)
+    boundary.compareAndStart = true
+    const request = apeirosRequest()
+    const turnId = 'original-turn'
+    const error = cause === 'quota' ? { codexErrorInfo: 'usageLimitExceeded' }
+      : cause === 'untyped' ? { message } : { codexErrorInfo: 'other', message: cause === 'lookalike' ? 'prefix ' + message : message }
+    const latest = cause === 'interrupted' ? { id: turnId, status: 'interrupted', error: null } : { id: turnId, status: 'failed', error }
+    boundary.handlers.set('thread/turns/list', async () => ({ result: { data: [latest], nextCursor: null } }))
+    const actual = await boundary.recoverManagedParticipant(threadId, request)
+    assert.equal(!!actual.latestTurn?.quotaFailure, cause === 'quota')
+    assert.equal(!!actual.latestTurn?.incompleteOutputFailure, cause === 'incomplete')
+    await boundary.resumeManagedParticipant(threadId, request)
+    let admitted = 0
+    const claim = { turnId, custodyId: boundary.custodyId, admit: async () => { admitted++; return true } }
+    const result = await boundary.presentParticipantInput(threadId, nextInput, {
+      afterInterruptedTurn: { ...claim, ...(cause === 'interrupted' ? {} : cause === 'quota'
+        ? { quotaFailure: true as const } : { incompleteOutputFailure: true as const }) },
+    })
+    const valid = cause !== 'untyped' && cause !== 'lookalike'
+    assert.equal(result.state, valid ? 'accepted' : 'unavailable', cause)
+    assert.equal(admitted, valid ? 1 : 0)
+    const starts = boundary.calls.filter(c => c.method === 'turn/start')
+    assert.equal(starts.length, admitted)
+    if (valid) assert.deepEqual(starts[0]!.params.managedContinuation,
+      { executionId: request.executionId, custodyId: boundary.custodyId, afterTurnId: turnId })
+  }
+})
+
+test('sampling recovery requires a matching typed failed turn, trusted native classification and elapsed advice', async () => {
+  const gateway = { kind: 'gateway', httpStatus: 502, retryAfterMs: null }
+  const overload = { kind: 'overload', httpStatus: null, retryAfterMs: 0 }
+  const rateLimited = { kind: 'rateLimited', httpStatus: 429, retryAfterMs: 0 }
+  const attempts = (httpStatusCode: number) => ({ responseTooManyFailedAttempts: { httpStatusCode } })
+  const cases: [string, object | undefined, unknown, boolean][] = [
+    ['gateway', gateway, attempts(502), true],
+    ['network', gateway, 'other', true],
+    ['overload', overload, 'serverOverloaded', true],
+    ['rate', rateLimited, attempts(429), true],
+    ['early', { ...rateLimited, retryAfterMs: 1 }, attempts(429), false],
+    ['missing', undefined, attempts(429), false],
+    ['older', { ...rateLimited, turnId: 'old' }, attempts(429), false],
+    ['different', gateway, attempts(503), false],
+    ['quota', gateway, 'usageLimitExceeded', false],
+    ['ambiguous', { ...rateLimited, retryAfterMs: null }, attempts(429), false],
+    ['malformed', { ...overload, retryAfterMs: -1 }, 'serverOverloaded', false],
+    ['untrusted', { ...gateway, httpStatus: 401 }, attempts(401), false],
+  ]
+  for (const [name, receipt, codexErrorInfo, accept] of cases) {
+    const threadId = 'sampling-' + name
+    const { boundary, turnId, afterCompletedTurn } = await completedApeirosRoot(threadId)
+    const latest = { id: turnId, status: 'failed', error: { codexErrorInfo, message: 'synthetic provider detail' } }
+    boundary.freshThreadStatus = { type: 'systemError' }
+    boundary.handlers.set('thread/turns/list', async () => ({ result: { data: [latest], nextCursor: null } }))
+    boundary.samplingFailure = receipt && { turnId, ...receipt }
+    const actual = await boundary.readManagedParticipantState(threadId)
+    assert.doesNotMatch(JSON.stringify(actual), /synthetic provider detail/)
+    if (accept || name === 'early') {
+      assert.equal(actual.freshness, 'fresh', name)
+      assert.deepEqual(actual.control?.samplingFailure, boundary.samplingFailure, name)
+    } else if (name !== 'missing') {
+      assert.equal(actual.freshness, 'partial', name)
+      assert.equal(actual.control?.samplingFailure, undefined, name)
+    }
+    let claims = 0
+    const attempt = boundary.presentParticipantInput(threadId, nextInput, {
+      afterInterruptedTurn: { ...afterCompletedTurn, samplingFailure: true, admit: async () => { claims++; return true } },
+    })
+    if (!actual.control) await assert.rejects(attempt, /sampling failure/)
+    else assert.equal((await attempt).state, accept ? 'accepted' : 'unavailable', name)
+    assert.equal(claims, accept ? 1 : 0, name)
+    assert.equal(boundary.calls.filter(c => c.method === 'turn/start').length, accept ? 2 : 1, name)
+  }
+})
+
+test('transferred sampling authority requires actual closed native custody and rejects conflicting failure evidence', async () => {
+  const threadId = 'cold-sampling'
+  const boundary = new ManagedWireBoundary(threadId)
+  boundary.compareAndStart = true
+  const request = apeirosRequest()
+  const turnId = 'previous-failure'
+  let codexErrorInfo = 'serverOverloaded'
+  boundary.handlers.set('thread/turns/list', async () => ({ result: {
+    data: [{ id: turnId, status: 'failed', error: { codexErrorInfo } }], nextCursor: null,
+  } }))
+  await boundary.recoverManagedParticipant(threadId, request)
+  const proof = { executionId: request.executionId, nativeThreadId: threadId, custodyId: 'closed',
+    finalCommandSequence: 0, commands: [], closedAt: new Date().toISOString() }
+  boundary.restoreClosedManagedCustody(threadId, [proof], proof.custodyId)
+  await boundary.resumeManagedParticipant(threadId, request)
+  const attempt = (priorSamplingCustodyId: string) => boundary.presentParticipantInput(threadId, nextInput, {
+    afterInterruptedTurn: { turnId, custodyId: boundary.custodyId, samplingFailure: true, priorSamplingCustodyId,
+      priorSamplingFailure: { kind: 'overload', httpStatus: null }, admit: async () => true },
+  })
+  assert.equal((await attempt('unproven')).state, 'unavailable')
+  await assert.rejects(boundary.presentParticipantInput(threadId, nextInput, {
+    afterInterruptedTurn: { turnId, custodyId: boundary.custodyId, samplingFailure: true, priorSamplingCustodyId: 'closed', admit: async () => true },
+  }), /exact predecessor/)
+  codexErrorInfo = 'other'
+  assert.equal((await attempt('closed')).state, 'unavailable')
+  codexErrorInfo = 'usageLimitExceeded'
+  assert.equal((await attempt('closed')).state, 'unavailable')
+  codexErrorInfo = 'serverOverloaded'
+  assert.equal((await attempt('closed')).state, 'accepted')
+  assert.equal(boundary.calls.some(c => c.method === 'thread/inject_items' || c.method === 'thread/goal/set'), false)
+  assert.equal(boundary.calls.filter(c => c.method === 'turn/start').length, 1)
+})
+
 test('managed identity is durably bound before activation, and an unbound helper is never started', async () => {
   let boundary!: ManagedWireBoundary
   boundary = new ManagedWireBoundary('identity-root', {
@@ -751,6 +1172,77 @@ test('recovery pauses a persisted active Goal before thread resume and binds ide
   assert.equal((await boundary.readManagedParticipantState(boundary.threadId)).commandCoverage, 'recovered_partial')
   await boundary.listManagedParticipantItems(boundary.threadId, { sortDirection: 'asc' })
   assert.equal((await boundary.readManagedParticipantState(boundary.threadId)).commandCoverage, 'recovered_partial')
+})
+
+test('cold recovery of a blocked Goal after a message preserves accepted input and waits for original execution release', async t => {
+  for (const ended of [true, false]) await t.test(ended ? 'message ended' : 'message still open at park', async () => {
+    const threadId = 'blocked-root'
+    const request = managedRequest('continuing-worker', { initialContextText: 'Original scientific opening.' })
+    const original = new ManagedWireBoundary(threadId)
+    const identity = await original.startManagedParticipant(request)
+    const failed = original.activeTurnId
+    assert.ok(failed && original.goal)
+    original.goal = { ...original.goal, status: 'blocked' }
+    await original.deliver({ method: 'thread/goal/updated', params: { threadId, turnId: failed, goal: original.goal } })
+    await original.deliver({ method: 'turn/completed', params: { threadId, turn: { id: failed, status: 'failed',
+      error: { message: 'Too Many Requests', codexErrorInfo: { responseTooManyFailedAttempts: { httpStatusCode: 429 } } } } } })
+    const message = { deliveryId: 'operator-message', text: 'Report the status of the original investigation.' }
+    const accepted = await original.presentParticipantInput(threadId, message)
+    assert.equal(accepted.state, 'accepted')
+    assert.ok(accepted.nativeTurnId && accepted.nativeTurnId !== failed)
+    if (ended) await original.completeTurn()
+    assert.equal((await original.readManagedParticipantState(threadId)).goal?.status, 'blocked')
+    const parked = await original.parkManagedParticipant(threadId, 'operator_stop')
+    assert.equal(parked.state, 'parked')
+    assert.equal(parked.participant.control?.held, true)
+    assert.equal(parked.participant.activeTurnId, ended ? null : accepted.nativeTurnId)
+    assert.equal(parked.participant.goal?.status, 'paused')
+
+    // Cross the Session boundary with only the retained Goal, input history and closed custody.
+    const proof = { executionId: identity.executionId, nativeThreadId: threadId, custodyId: original.custodyId,
+      finalCommandSequence: 0, commands: [], closedAt: new Date().toISOString() }
+    let approved = false
+    const cold: ManagedWireBoundary = new class extends ManagedWireBoundary {
+      override get custodyId(): string { return 'successor-custody' }
+    }(threadId, {
+      onManagedParticipantIdentityMaterialized: async binding => {
+        assert.equal(binding.executionId, identity.executionId)
+        assert.equal(binding.threadId, threadId)
+        assert.equal(binding.objective, request.objective)
+        assert.equal(binding.custodyId, cold.custodyId)
+        if (binding.activation === 'recover') cold.restoreClosedManagedCustody(threadId, [proof], original.custodyId)
+      },
+      onManagedParticipantBeforeRelease: async binding => {
+        assert.deepEqual(binding, { ...identity, custodyId: cold.custodyId })
+        assert.equal(cold.nativeHeld, true)
+        assert.equal(cold.goal?.status, 'paused')
+        assert.equal(cold.activeTurnId, null)
+        approved = true
+      },
+      mayReleaseManagedParticipant: () => approved,
+    })
+    cold.goal = structuredClone(parked.participant.goal)
+    cold.items.push(...structuredClone(original.items))
+    cold.nextTurnNumber = original.nextTurnNumber
+    const held = await cold.recoverManagedParticipant(threadId, request)
+    assert.equal(held.control?.held, true)
+    assert.equal(held.activeTurnId, null)
+    assert.equal(held.goal?.status, 'paused')
+    assert.equal(approved, false)
+    const restored = await cold.reconcileParticipantInput(threadId, message.deliveryId)
+    assert.equal(restored.result.state, 'accepted')
+    assert.equal(restored.result.nativeTurnId, accepted.nativeTurnId)
+    assert.deepEqual(await cold.resumeManagedParticipant(threadId, request), identity)
+    const running = await cold.readManagedParticipantState(threadId)
+    assert.equal(running.control?.held, false)
+    assert.equal(running.goal?.objective, request.objective)
+    assert.equal(running.goal?.status, 'active')
+    assert.ok(running.activeTurnId && running.activeTurnId !== accepted.nativeTurnId && running.activeTurnId !== failed)
+    assert.deepEqual(cold.calls.filter(call => call.method === 'thread/resume').map(call => call.params.threadId), [threadId])
+    assert.deepEqual(cold.calls.filter(call => call.method === 'thread/goal/set').map(call => call.params),
+      [{ threadId, status: 'active' }])
+    assert.equal(cold.calls.some(call => ['thread/start', 'thread/inject_items', 'turn/start', 'turn/steer'].includes(call.method)), false)
+  })
 })
 
 test('managed resume and recovery do not mutate a different original execution workspace', async () => {

@@ -24,6 +24,7 @@ unsafe extern "C" {
         tail: *mut *const c_char,
     ) -> c_int;
     fn sqlite3_finalize(stmt: *mut c_void) -> c_int;
+    fn sqlite3_reset(stmt: *mut c_void) -> c_int;
     fn sqlite3_step(stmt: *mut c_void) -> c_int;
     fn sqlite3_bind_text(
         stmt: *mut c_void,
@@ -277,37 +278,9 @@ impl Db {
         if code != 0 {
             return Err(self.failure());
         }
-        let stmt = Statement { raw, db: self };
+        let mut stmt = Statement { raw, db: self };
         for (i, value) in args.iter().enumerate() {
-            let i = (i + 1) as c_int;
-            let transient = (-1isize) as *const c_void;
-            let code = unsafe {
-                match value {
-                    Cell::Text(v) => sqlite3_bind_text(
-                        raw,
-                        i,
-                        v.as_ptr().cast(),
-                        i32::try_from(v.len()).map_err(|_| {
-                            Error::new("input_too_large", "Text exceeds SQLite length domain")
-                        })?,
-                        transient,
-                    ),
-                    Cell::Blob(v) => sqlite3_bind_blob(
-                        raw,
-                        i,
-                        v.as_ptr().cast(),
-                        i32::try_from(v.len()).map_err(|_| {
-                            Error::new("input_too_large", "Bytes exceed SQLite length domain")
-                        })?,
-                        transient,
-                    ),
-                    Cell::Integer(v) => sqlite3_bind_int64(raw, i, *v),
-                    Cell::Null => sqlite3_bind_null(raw, i),
-                }
-            };
-            if code != 0 {
-                return Err(self.failure());
-            }
+            stmt.bind((i + 1) as c_int, value)?;
         }
         Ok(stmt)
     }
@@ -336,6 +309,53 @@ impl Db {
     }
 }
 impl Statement<'_> {
+    fn bind(&mut self, i: c_int, value: &Cell) -> Result<()> {
+        // SQLITE_TRANSIENT makes each binding independent of the caller's value.
+        let transient = (-1isize) as *const c_void;
+        let code = unsafe {
+            match value {
+                Cell::Text(v) => sqlite3_bind_text(
+                    self.raw,
+                    i,
+                    v.as_ptr().cast(),
+                    i32::try_from(v.len()).map_err(|_| {
+                        Error::new("input_too_large", "Text exceeds SQLite length domain")
+                    })?,
+                    transient,
+                ),
+                Cell::Blob(v) => sqlite3_bind_blob(
+                    self.raw,
+                    i,
+                    v.as_ptr().cast(),
+                    i32::try_from(v.len()).map_err(|_| {
+                        Error::new("input_too_large", "Bytes exceed SQLite length domain")
+                    })?,
+                    transient,
+                ),
+                Cell::Integer(v) => sqlite3_bind_int64(self.raw, i, *v),
+                Cell::Null => sqlite3_bind_null(self.raw, i),
+            }
+        };
+        if code != 0 {
+            return Err(self.db.failure());
+        }
+        Ok(())
+    }
+
+    /// Run a unique-key read to completion. SQLite reset retains all bindings,
+    /// so parameter one is replaced and the remaining query scope stays fixed.
+    pub fn lookup(&mut self, key: &Cell) -> Result<Option<Vec<Cell>>> {
+        if unsafe { sqlite3_reset(self.raw) } != 0 {
+            return Err(self.db.failure());
+        }
+        self.bind(1, key)?;
+        let row = self.next()?;
+        if row.is_some() && self.next()?.is_some() {
+            return Err(Error::new("index_corrupt", "Nonunique indexed lookup"));
+        }
+        Ok(row)
+    }
+
     pub fn next(&mut self) -> Result<Option<Vec<Cell>>> {
         let code = unsafe { sqlite3_step(self.raw) };
         if code == 101 {

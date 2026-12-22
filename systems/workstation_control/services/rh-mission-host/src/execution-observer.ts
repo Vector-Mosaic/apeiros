@@ -11,6 +11,7 @@ import {
 import type { RhObservationPosition, RhObservationSource } from '../../../packages/codex-remote-core/dist/rh-observation.js'
 import type { MissionHostConfig } from './config.js'
 import { GoalBlockedContext } from './goal-blocked-context.js'
+import { openingObservation, correspondenceObservation, type OpeningParticipant } from './participant-exposure.js'
 import type {
   CheckpointSourceFailureWarning,
   SemanticOperationBinding,
@@ -200,6 +201,20 @@ export class MissionExecutionObserver {
       this.coverage(event, epochId, position, 'observation_projection_failed', 1)
     }
     return requireArguments && !argumentsAccepted ? undefined : position
+  }
+
+  observeOpening(owner: OpeningParticipant, resumed: boolean, override?: string | null): void {
+    try {
+      const event = openingObservation(owner, resumed, override)
+      if (event) this.observe(event, owner.executionId)
+    } catch { /* no observation failure may prevent a participant starting */ }
+  }
+
+  observeCorrespondence(...input: Parameters<typeof correspondenceObservation>): void {
+    try {
+      const event = correspondenceObservation(...input)
+      if (event) this.observe(event, input[1].executionId)
+    } catch { /* the delivery owner alone settles its input */ }
   }
 
   observeGoalDiagnostic(event: GoalEpochDiagnosticEvent, epochId: string): void {

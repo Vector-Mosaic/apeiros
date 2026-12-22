@@ -457,6 +457,10 @@ def _scientific_treatment_schema(*, paired: bool = False) -> dict[str, Any]:
 
 
 _SCIENTIFIC_TREATMENT = _scientific_treatment_schema()
+_SCIENTIFIC_REMOVAL_FIELDS = {
+    "remove": _array(_closed({"treatment_id": _TEXT, "reason": _TEXT})),
+    "exposure_remove": _array(_closed({**_SCIENTIFIC_EXPOSURE["properties"], "reason": _TEXT})),
+}
 _SCIENTIFIC_METADATA = {
     "purpose": _TEXT, "question": _TEXT, "known_omissions": _TEXTS,
     "restricted_uses": _TEXTS, "restrictions": _TEXTS,
@@ -478,12 +482,9 @@ def _scientific_updates_schema(*, paired: bool = False) -> dict[str, Any]:
     })
     patch = _closed({
         "insert": treatments, "replace": treatments,
-        "remove": _array(_closed({"treatment_id": _TEXT, "reason": _TEXT})),
+        **_SCIENTIFIC_REMOVAL_FIELDS,
         "exposure_add": {**_array(_SCIENTIFIC_EXPOSURE),
                          "description": "Expose a treatment from another Context. To add a root-local treatment, use insert alone."},
-        "exposure_remove": _array(_closed({
-            **_SCIENTIFIC_EXPOSURE["properties"], "reason": _TEXT,
-        })),
         "metadata_replace": _closed(_SCIENTIFIC_METADATA, required=()),
     })
     return _array({"oneOf": [
@@ -684,17 +685,21 @@ _BRANCH_RELATION = _closed(
         "branch": _BRANCH_SELECTOR,
     }
 )
+_BRANCH_GROUNDS = {
+    **_array(_OWNER_SELECTOR, nonempty=True),
+    "description": (
+        "Cite the retained sources supporting this specific judgment. You can develop "
+        "an ungrounded idea in a scientific Context treatment without citing a source."
+    ),
+}
 _BRANCH_FAILURE = _closed(
-    {"scope": _TEXT, "finding": _TEXT, "owner_refs": _array(_OWNER_SELECTOR)},
-    required=("scope", "finding"),
+    {"scope": _TEXT, "finding": _TEXT, "owner_refs": _BRANCH_GROUNDS},
 )
 _BRANCH_NON_EXCLUSION = _closed(
-    {"scope": _TEXT, "statement": _TEXT, "owner_refs": _array(_OWNER_SELECTOR)},
-    required=("scope", "statement"),
+    {"scope": _TEXT, "statement": _TEXT, "owner_refs": _BRANCH_GROUNDS},
 )
 _BRANCH_RESIDUE = _closed(
-    {"residue": _TEXT, "owner_refs": _array(_OWNER_SELECTOR)},
-    required=("residue",),
+    {"residue": _TEXT, "owner_refs": _BRANCH_GROUNDS},
 )
 _BRANCH_INTERFACE = _closed(
     {"interface": _TEXT, "owner_refs": _array(_OWNER_SELECTOR)},
@@ -950,10 +955,14 @@ def _root_query_schema(mode: str, properties: Mapping[str, Any], *, required: Se
     )
 
 
-_DISCOVERY_COLLECTION = {**_enum("project", "shared-library"),
-    "description": "The project index is the default. A separately enrolled shared-library serves external literature. Keep the returned collection on exact reads and continuations."}
+_DISCOVERY_COLLECTION = {**_enum("project", "shared-library", "mission-archive"),
+    "description": "Select one reader. Project contains local work and acquired literature, shared-library contains published sources, mission-archive contains enrolled earlier research including working and corrected material. Keep the collection on reads and continuations. No claim or authority transfers."}
+_DISCOVERY_DELIVERY = {**_enum("early", "complete"),
+    "description": "Early by default. In a multi-collection search, continue a slow reader using its deferred group's selection and next_cursor. Choose complete to wait for all responses."}
 _DISCOVERY_QUERY_PROPERTIES = {
     "collection": _DISCOVERY_COLLECTION,
+    "collections": {**_array(_DISCOVERY_COLLECTION, nonempty=True),
+        "description": "Select a distinct list instead of collection. With neither, explore all applicable enrolled collections. Use coverage.collections for per-collection item_offset, item_count, state, selection and next_cursor. Use usage to see current coverage."},
     "query": {**_TEXT, "description": "Text matching defaults to whitespace-separated literal terms; double quotes group an exact phrase. No synonym inference. Inspect original mathematics before reliance."},
     "matching": {**_enum("text", "literal", "description", "combined"), "description": "Defaults to text: indexed lexical matching without embedding inference. Literal preserves whole-query substring semantics. Choose text, vector (description) or both (combined or separate queries) according to the mathematical need, in any useful order. Vector may be the first or only search; neither route is mandatory."},
     "text_mode": {**_enum("all", "any"), "description": "Text only. Require all clauses (default) or any clause; ranking exposes matched clauses and proximity, not mathematical applicability."},
@@ -963,30 +972,55 @@ _DISCOVERY_QUERY_PROPERTIES = {
         "year_from": {"type": "integer", "minimum": 1, "maximum": 9999},
         "year_to": {"type": "integer", "minimum": 1, "maximum": 9999},
     }, required=()), "description": "Text only. Narrow known source metadata: casefolded title/author/identifier substrings and inclusive publication-year bounds (1–9999). Years use explicitly recorded metadata, including exact four-digit strings; unknown years do not match a year filter and dates are never inferred."},
-    "corpora": _array(_enum("internal", "external"), nonempty=True),
-    "source_ids": _array(_TEXT, nonempty=True),
+    "corpora": {**_array(_enum("internal", "external"), nonempty=True),
+        "description": "With no collection selected, internal alone searches only project work. External alone searches project and shared literature without prior Mission work. An explicitly named archive uses external."},
+    "source_ids": {**_array(_TEXT, nonempty=True), "description": "Exact IDs select one collection, project unless explicitly specified."},
     "revision_scope": _enum("retained", "current"),
 }
-_DISCOVERY_SELECTIONS = [
-    _root_query_schema("discover", _DISCOVERY_QUERY_PROPERTIES, required=("query",)),
-    _closed({"mode": {"const": "discover_batch"}, "purpose": _TEXT,
-             "queries": {**_array(_closed({
-                 **_DISCOVERY_QUERY_PROPERTIES,
-                 "matching": _enum("text", "literal"),
-                 "page_size": _HISTORICAL_PAGE_SIZE,
-             }, required=("query",)), nonempty=True),
-                 "description": "Independent text/literal first pages in one tool call and one scientific/library cut. Each result returns its ordinary discover selection and independently signed continuation. Continue through discover; batches never invoke embeddings."}},
-            required=("mode", "purpose", "queries")),
-    _closed({"mode": {"const": "source_read"}, "purpose": _TEXT, "collection": _DISCOVERY_COLLECTION,
-             "handle": {"type": "string", "pattern": r"^rd1:[0-9a-f]{64}:.+(?![\s\S])"},
-             "representation": _enum("text", "page_image", "original_info"),
-             "page_number": {"type": "integer", "minimum": 1},
-             "before": {"type": "integer", "minimum": 0, "maximum": 20},
-             "after": {"type": "integer", "minimum": 0, "maximum": 20}},
-            required=("mode", "purpose", "handle")),
-    _closed({"mode": {"const": "discovery_status"}, "purpose": _TEXT, "collection": _DISCOVERY_COLLECTION},
-            required=("mode", "purpose")),
-]
+
+
+def _discovery_selections(*, observation: bool) -> list[dict[str, Any]]:
+    """One scientific vocabulary, with the installed v1 observer's single-reader scope."""
+    if observation:
+        collection = {**_DISCOVERY_COLLECTION,
+            "description": "Default project index, shared-library for external literature, or mission-archive for separately published research from earlier Missions, including working and corrected material. Use discovery_status for actual coverage. Keep the collection on reads and continuations. No claim or authority transfers."}
+        query = {name: _DISCOVERY_QUERY_PROPERTIES[name] for name in (
+            "query", "matching", "text_mode", "exclude", "bibliography", "revision_scope",
+        )}
+        query["collection"] = collection
+        for name in ("corpora", "source_ids"):
+            query[name] = {k: v for k, v in _DISCOVERY_QUERY_PROPERTIES[name].items() if k != "description"}
+        status_collection = collection
+        delivery = {}
+        batch_query = {**query, "matching": _enum("text", "literal")}
+        batch_description = "Independent text/literal first pages in one tool call and one scientific/library cut. Each result returns its ordinary discover selection and independently signed continuation. Continue through discover; batches never invoke embeddings."
+    else:
+        collection = _DISCOVERY_COLLECTION
+        status_collection = {**collection, "description": "Omit for all configured readers and their individual coverage."}
+        query = batch_query = _DISCOVERY_QUERY_PROPERTIES
+        delivery = {"delivery": _DISCOVERY_DELIVERY}
+        batch_description = "Independent first pages at one scientific cut and one snapshot per reader. Each query can select its own collections and matching. Only explicit description or combined matching uses embeddings. Continue individual groups with discover."
+    return [
+        _root_query_schema("discover", {**query, **delivery}, required=("query",)),
+        _closed({"mode": {"const": "discover_batch"}, "purpose": _TEXT, **delivery,
+                 "queries": {**_array(_closed({
+                     **batch_query, "page_size": _HISTORICAL_PAGE_SIZE,
+                 }, required=("query",)), nonempty=True), "description": batch_description}},
+                required=("mode", "purpose", "queries")),
+        _closed({"mode": {"const": "source_read"}, "purpose": _TEXT, "collection": collection,
+                 "handle": {"type": "string", "pattern": r"^rd1:[0-9a-f]{64}:.+(?![\s\S])"},
+                 "representation": _enum("text", "page_image", "original_info"),
+                 "page_number": {"type": "integer", "minimum": 1},
+                 "before": {"type": "integer", "minimum": 0, "maximum": 20},
+                 "after": {"type": "integer", "minimum": 0, "maximum": 20}},
+                required=("mode", "purpose", "handle")),
+        _closed({"mode": {"const": "discovery_status"}, "purpose": _TEXT,
+                 "collection": status_collection}, required=("mode", "purpose")),
+    ]
+
+
+_DISCOVERY_SELECTIONS = _discovery_selections(observation=False)
+_OBSERVATION_DISCOVERY_SELECTIONS = _discovery_selections(observation=True)
 _PAGE_IMAGES = _closed({
     "schema_version": {"const": "mathematical_research.page_images.v1"},
     "items": _array(_closed({
@@ -1187,16 +1221,25 @@ _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
     SYNTHESIZE: _closed(
         {
             "relation_question": _TEXT,
-            "inputs": _array(_SYNTHESIS_INPUT, minimum=2),
+            "inputs": {**_array(_SYNTHESIS_INPUT, minimum=2), "description": (
+                "Select at least two distinct Evidence or Candidate revisions. A revision can "
+                "play more than one role. Give each role its own row."
+            )},
             "compatibility_analysis": _TEXT,
             "derivation_or_incompatibility": _TEXT,
             "scope": _TEXT,
             "strength": _TEXT,
             "dependencies": _array(_INTERPRETED_OWNER_SELECTOR),
-            "limitations": _TEXTS,
+            "limitations": {**_TEXTS, "description": (
+                "Limits of the comparison. Give each consequence its own applicable qualifications."
+            )},
             "non_inferences": _TEXTS,
             "edge_survival": _TEXT,
-            "consequences": _array(_SYNTHESIS_CONSEQUENCE),
+            "consequences": {**_array(_SYNTHESIS_CONSEQUENCE), "description": (
+                "Only accepted consequences create scientific records. An Evidence consequence retains "
+                "the comparison, including the input roles and limits. A Candidate keeps its own "
+                "reasoning and the exact input and dependency references."
+            )},
         },
         required=(
             "relation_question",
@@ -1425,18 +1468,30 @@ _MODEL_INPUT_EXAMPLES: Mapping[str, Sequence[Mapping[str, Any]]] = {
     ),
     SYNTHESIZE: (
         {
-            "label": "Relate two exact interpreted owner meanings",
+            "label": "Preserve why two estimates do not apply together",
             "input": {
-                "relation_question": "Do the two exact obstructions compose?",
+                "relation_question": "Can the two estimates apply at the same real x?",
                 "inputs": [
-                    {"id": "evidence:first-obstruction", "role": "premise"},
-                    {"id": "evidence:second-obstruction", "role": "comparison"},
+                    {"id": "evidence:first-estimate", "revision": 1, "role": "lower bound"},
+                    {"id": "evidence:second-estimate", "revision": 2, "role": "upper bound"},
                 ],
-                "compatibility_analysis": "They use the same normalization.",
-                "derivation_or_incompatibility": "No stronger consequence is justified yet.",
-                "scope": "The two selected Evidence revisions only.",
-                "strength": "rigorous scoped comparison",
-                "edge_survival": "The shared-normalization composition edge survives.",
+                "compatibility_analysis": "The first requires x > 0 and the second requires x < 0.",
+                "derivation_or_incompatibility": "No real x satisfies both strict inequalities.",
+                "scope": "The two stated domains for the same parameter.",
+                "strength": "objection",
+                "limitations": ["No change of variables was tested."],
+                "edge_survival": "Each estimate retains its own domain.",
+                "consequences": [
+                    {
+                        "kind": "evidence",
+                        "evidence_id": "evidence:disjoint-estimate-domains",
+                        "statement": "The estimates cannot bound the same value at the same x.",
+                        "scope": "Direct combination on the given domains.",
+                        "strength": "objection",
+                        "semantic_role": "incompatibility",
+                        "non_inferences": ["Neither estimate is refuted."],
+                    }
+                ],
             },
         },
     ),
@@ -2129,7 +2184,13 @@ _SCIENTIFIC_PUBLICATION_RESULT = _closed({
         "content": _nullable(_SCIENTIFIC_TREATMENT),
     })),
     "exposure_required": _array(_SCIENTIFIC_EXPOSURE),
-})
+    "removals": _array(_closed({
+        "previous_context_reference": _EXACT_CONTEXT_REFERENCE,
+        "context_reference": _EXACT_CONTEXT_REFERENCE,
+        **_SCIENTIFIC_REMOVAL_FIELDS,
+    }), nonempty=True),
+}, required=("schema_version", "command_id", "project_commit", "replayed", "semantic_noop",
+             "evidence_reference", "context_references", "changed_treatments", "exposure_required"))
 _ORGANIZATION_ACTIVE_BY_HOLDER_STATE = _closed({
     "running": {"type": "integer", "minimum": 0},
     "suspended": {"type": "integer", "minimum": 0},
@@ -2181,6 +2242,8 @@ _RESEARCH_COVERAGE = _closed({
                        "bet_staffing": {"const": "unknown"}, "interpretation": _TEXT}),
     "details_call": _closed({"operation": {"const": "list"},
                              "input": _closed({"kind": {"const": "research_coverage"}})}),
+    "decisions_call": _closed({"operation": {"const": "list"},
+                               "input": _closed({"kind": {"const": "research_decisions"}})}),
 })
 _ORGANIZATION_SUMMARY = _closed({
     "scope": _enum("mission", "responsibility"),
@@ -2548,8 +2611,8 @@ _OPERATIONS = (
             "selecting several capture descriptors. Read consumes only exact selected handles. "
             "For acquired literature and retained bodies, discover defaults to fast indexed text "
             "matching: whitespace terms or double-quoted phrases, text_mode all/any, optional "
-            "literal exclusions and bibliography filters. discover_batch returns independent "
-            "text/literal first pages at one cut with ordinary per-query continuations. "
+            "literal exclusions and bibliography filters. Explore all applicable installed collections by default. "
+            "discover_batch returns independent first pages at one cut with per-collection continuations. "
             "Choose text, description/vector or combined matching according to the mathematical need, "
             "in any useful order. Use vector search for promising cross-wording mathematical descriptions "
             "or connections; no prior text query is required, and neither route is mandatory. "
@@ -2597,6 +2660,9 @@ _OPERATIONS = (
             "A treatment inserted into the root is immediately visible. Use exposure_add on the "
             "root to expose a treatment held in a different Context. Use exposure_required to "
             "assert which root or deeper treatments must be visible after the edit. "
+            "Use retrieve with mode publication_result and the returned command_id to recover "
+            "the reasons for a removal. Older receipts can lack reasons. Ending exposure "
+            "alone leaves the treatment in its source Context. "
             "Exact source roles, selected Context treatments and qualifications "
             "remain distinct from Strategy selection and mathematical proof."
         ),
@@ -2698,12 +2764,13 @@ _OPERATIONS = (
         SYNTHESIZE,
         "synthesize",
         (
-            "Relate exact interpreted meanings and write only explicit ordinary "
-            "consequences. Consequences are independent: inspect both records and "
-            "indexed rejections, keep accepted records, and never retry the whole "
-            "call to correct one rejected consequence. One Evidence consequence may "
-            "explicitly pair scientific_continuation with exact expected heads; a failure "
-            "is local to that group and never delays complete-target Candidate/A1 preservation."
+            "Relate interpreted meanings. Without consequences the call neither resolves inputs "
+            "nor saves research. Use an Evidence consequence to preserve the comparison, even "
+            "when the finding is an incompatibility. For a Candidate, include the reasoning "
+            "and qualifications in the proposal itself. Inspect records and indexed rejections "
+            "and retry only rejected consequences. An Evidence consequence can pair "
+            "scientific_continuation with exact expected heads. Failure stays local to that "
+            "group and never delays complete-target Candidate/A1 preservation."
         ),
         "noncanonical_research_state",
         False,
@@ -2842,9 +2909,17 @@ def _subset(allowed_operations: Iterable[str] | None) -> tuple[str, ...]:
 
 
 
-def research_read_selection_schema() -> Mapping[str, Any]:
+def research_read_selection_schema(*, observation: bool = False) -> Mapping[str, Any]:
+    # The fixed operator transport has a separate, published v1 mode list.
+    # Keep its allowed surface stable when adding Mission research tools.
+    working = []
+    if not observation:
+        from .contribution_retrieval import contribution_selection_schema
+        from .scientific_comparison import comparison_selection_schema
+        working = [comparison_selection_schema(), contribution_selection_schema()]
     return deep_freeze({"oneOf": [
-        *deep_thaw(_DISCOVERY_SELECTIONS),
+        *deep_thaw(_OBSERVATION_DISCOVERY_SELECTIONS if observation else _DISCOVERY_SELECTIONS),
+        *working,
         *[deep_thaw(item) for item in _ROOT_RETRIEVE_INPUT_SCHEMA["oneOf"]
           if item["properties"]["mode"]["const"] in {"read", "search", "canonical_items"}],
         *[deep_thaw(item) for item in _HISTORICAL_RETRIEVE_INPUT_SCHEMA["oneOf"]
@@ -2855,13 +2930,13 @@ def research_read_selection_schema() -> Mapping[str, Any]:
     ]})
 
 
-def research_read_request_schema() -> Mapping[str, Any]:
+def research_read_request_schema(*, observation: bool = False) -> Mapping[str, Any]:
     return deep_freeze({"oneOf": [
         _closed({"mode": {"const": "usage"},
                  "topics": _array(_enum(*RESEARCH_READ_USAGE_TOPICS), nonempty=True)},
                 required=("mode",)),
         _closed({"mode": {"const": "retrieve"},
-                 "selection": research_read_selection_schema()}),
+                 "selection": research_read_selection_schema(observation=observation)}),
     ]})
 
 
@@ -2880,17 +2955,36 @@ def _validate_research_read_value(
 
 
 
-def validate_research_read_request(value: Mapping[str, Any]) -> Mapping[str, Any]:
-    return _validate_research_read_value(value, research_read_request_schema(),
+def validate_research_read_request(value: Mapping[str, Any], *, observation: bool = False) -> Mapping[str, Any]:
+    return _validate_research_read_value(value, research_read_request_schema(observation=observation),
                                          code="research_read_request_invalid")
 
 
-def research_retrieval_result_schema() -> Mapping[str, Any]:
+def research_retrieval_result_schema(*, observation: bool = False) -> Mapping[str, Any]:
     """Shared scientific read payload, independent of caller authority envelopes."""
+    working = []
+    scoped = [deep_thaw(item) for item in _ROOT_RETRIEVAL_RESULT["oneOf"]
+              if item["properties"]["mode"]["const"] in {"read", "search", "canonical_items"}]
+    if observation:
+        # The v1 wire format also repeats the full selector in the scope
+        # echoed by each ordinary result. Keep that echo on the same vocabulary.
+        selections = {entry["properties"]["mode"]["const"]: entry
+                      for entry in _OBSERVATION_DISCOVERY_SELECTIONS}
+        for branch in scoped:
+            scope = branch["properties"]["scope"]["properties"]["selection"]
+            scope["oneOf"] = [selections.get(item["properties"]["mode"]["const"], item)
+                              for item in scope["oneOf"]]
+    if not observation:
+        from .contribution_retrieval import contribution_result_schema
+        from .scientific_comparison import comparison_result_schema, source_checks_schema
+        for branch in scoped:
+            if branch["properties"]["mode"]["const"] == "read":
+                branch["properties"]["source_checks"] = source_checks_schema()
+        working = [comparison_result_schema(), contribution_result_schema()]
     return deep_freeze({"oneOf": [
         _DISCOVERY_RESULT,
-        *[deep_thaw(item) for item in _ROOT_RETRIEVAL_RESULT["oneOf"]
-          if item["properties"]["mode"]["const"] in {"read", "search", "canonical_items"}],
+        *working,
+        *scoped,
         _HISTORICAL_READ_RESULT,
         _closed({"mode": {"const": "selected_context"}, "purpose": _TEXT,
                  "items": _array(_ROOT_READ_OUTCOME), "next_cursor": {"type": "null"}}),
@@ -2905,6 +2999,7 @@ def research_read_result_schema() -> Mapping[str, Any]:
     return deep_freeze({"oneOf": [
         _closed({**envelope, "mode": {"const": "usage"}, "result": _closed({
             "topics": _closed({topic: _TEXT for topic in RESEARCH_READ_USAGE_TOPICS}, required=()),
+            "collections": _array({"type": "object"}),
             "selection_schema": {"type": "object"},
             "source_families": _array(_enum(*RESEARCH_SOURCE_FAMILIES), nonempty=True),
         })}),
@@ -2927,14 +3022,16 @@ def validate_participant_research_read_result(value: Mapping[str, Any]) -> Mappi
     retained_result = deep_thaw(research_read_result_schema())["oneOf"][1]["properties"]["result"]
     schema = {"oneOf": [
         _closed({**envelope, "mode": {"const": "usage"}, "result": _closed({
+            "collections": _array({"type": "object"}),
             "selection_schema": {"type": "object"},
             "source_families": _array(_enum(*RESEARCH_SOURCE_FAMILIES), nonempty=True),
             "authority": _TEXT,
             "exact_read_guide": _closed({
                 "usage_call": _closed({"mode": {"const": "usage"}, "topics": {"const": ["reads"]}}),
                 "code_mode": _TEXT,
+                "published_research": _TEXT,
             }, required=("usage_call",)),
-        }, required=("selection_schema", "source_families", "authority"))}),
+        }, required=("selection_schema", "source_families", "authority", "collections"))}),
         _closed({**envelope, "mode": {"const": "retrieve"}, "result": retained_result,
                  "page_images": _PAGE_IMAGES}, required=(*envelope, "mode", "result")),
     ]}
@@ -3232,7 +3329,7 @@ INTERMEDIATE_REVIEW_GUIDANCE = (
 )
 _SECOND_JUDGMENT_REASON = {
     "type": "string", "minLength": 1, "pattern": r"\S",
-    "description": "For a BSD intermediate case, name the pivotal mathematical issue that warrants a separate admitter.",
+    "description": "Where one intermediate Review ordinarily suffices, name the pivotal mathematical issue that warrants a separate admitter.",
 }
 INTERMEDIATE_DECISION_GUIDANCE = (
     "For an intermediate claim, explain the decisive inference in decision_basis. "

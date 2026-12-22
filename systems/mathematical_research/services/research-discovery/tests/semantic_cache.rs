@@ -218,6 +218,74 @@ fn appended_passages_reusing_committed_vectors_become_candidates_without_new_emb
 }
 
 #[test]
+fn mixed_append_extends_only_the_new_join_rows_and_matches_a_cold_reader() {
+    let mut f = Fixture::new();
+    f.ingest(source("old", "old text"));
+    f.ingest(source("pending", "previously unavailable"));
+    f.vectors(RECIPE, &[("old text", [0.8, 0.6])]);
+    let initial = f.reader().execute(query()).unwrap();
+    let mut pinned = query();
+    pinned["snapshot"] = initial["snapshot"].clone();
+    pinned["index_id"] = initial["index_id"].clone();
+    assert_eq!(ids(&initial), vec!["old"]);
+
+    // Old passage × new vector, new passage × old vector and new passage
+    // × new vector must all occur exactly once, including shared digests.
+    f.ingest(source("reuse", "old text"));
+    f.ingest(source("new", "new text"));
+    f.ingest(source("duplicate", "previously unavailable"));
+    f.vectors(
+        RECIPE,
+        &[
+            ("new text", [0.6, 0.8]),
+            ("previously unavailable", [1.0, 0.0]),
+        ],
+    );
+    let appended = f.reader().execute(query()).unwrap();
+    assert_eq!(
+        ids(&appended),
+        vec!["pending", "duplicate", "old", "reuse", "new"]
+    );
+    let metrics = &appended["timings"]["semantic_candidates"];
+    assert_eq!(metrics["signature_cache_reused_rows"], 1);
+    assert_eq!(metrics["signature_cache_loaded_rows"], 4);
+    assert_eq!(metrics["scanned_rows"], 5);
+    assert_eq!(metrics["fetched_unique_vectors"], 3);
+    let mut independent = Engine::open(&f.root.join("index.sqlite"), false).unwrap();
+    let cold = independent.execute(query()).unwrap();
+    assert_eq!(
+        cold["timings"]["semantic_candidates"]["signature_cache_loaded_rows"],
+        5
+    );
+    assert_eq!(without_timings(appended), without_timings(cold));
+    assert_eq!(
+        without_timings(f.reader().execute(pinned).unwrap()),
+        without_timings(initial)
+    );
+
+    // A global watermark advance for a different recipe leaves no missing
+    // rows here. The next unchanged query should reuse the whole cache.
+    f.vectors("unrelated", &[("old text", [0.0, 1.0])]);
+    let unchanged = f.reader().execute(query()).unwrap();
+    let metrics = &unchanged["timings"]["semantic_candidates"];
+    assert_eq!(metrics["signature_cache_reused_rows"], 5);
+    assert_eq!(metrics["signature_cache_loaded_rows"], 0);
+    assert!(cache_hit(&f.reader().execute(query()).unwrap()));
+
+    // The incremental block order differs from a full index scan. All signs
+    // tie, so an exact shortlist of two still chooses the first two rowids.
+    let mut tight = query();
+    tight["candidate_limit"] = json!(2);
+    tight["limit"] = json!(2);
+    let filtered = f.reader().execute(tight.clone()).unwrap();
+    assert_eq!(ids(&filtered), vec!["pending", "old"]);
+    assert_eq!(
+        without_timings(filtered),
+        without_timings(independent.execute(tight).unwrap())
+    );
+}
+
+#[test]
 fn cached_pinned_ranking_keeps_quarantined_slots_and_delivers_current_notices() {
     let mut f = Fixture::new();
     for (id, body) in [

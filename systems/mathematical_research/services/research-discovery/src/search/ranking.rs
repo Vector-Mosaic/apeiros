@@ -315,31 +315,11 @@ impl Engine {
             let retrieved = group.matches.iter().map(|c| json!({"handle":format!("rd1:{}:{}",c.record,c.passage),"rank":c.rank,"cosine_similarity":c.cosine})).collect::<Vec<_>>();
             prepared.push((representative,json!({"channel":"description","rank":seed.rank,"cosine_similarity":seed.cosine,"pool":POOL_NAMES[seed.pool],"retrieved_passages":retrieved,"meaning":"Candidate mathematical relevance; exact recorded grouping does not establish equivalence or applicability"}),representations,fragmented));
         }
-        let preparation_seconds = started.elapsed().as_secs_f64();
         if documents.is_empty() {
             return Ok(Ranked {
                 items: Vec::new(),
-                diagnostics: json!({"preparation_seconds":preparation_seconds,"documents":0,"items":0}),
+                diagnostics: json!({"preparation_seconds":started.elapsed().as_secs_f64(),"documents":0,"items":0}),
             });
-        }
-        let runtime = self.embeddings.as_ref().ok_or_else(|| {
-            Error::new(
-                "reranking_unavailable",
-                "Selected semantic ranker is unavailable",
-            )
-        })?;
-        let exchange_started = Instant::now();
-        let mut runtime = runtime.lock().map_err(|_| {
-            Error::new(
-                "reranking_unavailable",
-                "Selected semantic ranker is unavailable",
-            )
-        })?;
-        if runtime.reranker_recipe_id() != Some(profile.recipe.as_str()) {
-            return Err(Error::new(
-                "ranking_profile_mismatch",
-                "Selected semantic ranker changed before scoring",
-            ));
         }
         // Equal model input may share computation without merging independent
         // source results. Titles and representation labels are already in the
@@ -357,6 +337,27 @@ impl Engine {
                 index
             };
             document_inputs.push(index);
+        }
+        let preparation_seconds = started.elapsed().as_secs_f64();
+        let runtime = self.embeddings.as_ref().ok_or_else(|| {
+            Error::new(
+                "reranking_unavailable",
+                "Selected semantic ranker is unavailable",
+            )
+        })?;
+        let exchange_started = Instant::now();
+        let mut runtime = runtime.lock().map_err(|_| {
+            Error::new(
+                "reranking_unavailable",
+                "Selected semantic ranker is unavailable",
+            )
+        })?;
+        let runtime_mutex_wait_seconds = exchange_started.elapsed().as_secs_f64();
+        if runtime.reranker_recipe_id() != Some(profile.recipe.as_str()) {
+            return Err(Error::new(
+                "ranking_profile_mismatch",
+                "Selected semantic ranker changed before scoring",
+            ));
         }
         let scores = runtime.rerank(query, &unique_inputs)?;
         drop(runtime);
@@ -391,6 +392,7 @@ impl Engine {
             items,
             diagnostics: json!({
                 "preparation_seconds":preparation_seconds,"exchange_seconds":exchange_started.elapsed().as_secs_f64(),
+                "runtime_mutex_wait_seconds":runtime_mutex_wait_seconds,
                 "documents":documents.len(),"unique_model_inputs":unique_inputs.len(),
                 "reused_model_inputs":documents.len()-unique_inputs.len(),
                 "items":groups.len(),"token_counts":scores.token_counts,"runtime_metrics":scores.metrics,

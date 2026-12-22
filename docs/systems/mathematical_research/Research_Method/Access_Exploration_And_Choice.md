@@ -443,6 +443,84 @@ fields, reports, per-step explanations or success quotas. A mature explanation
 can be useful without proving the idea sound; incomplete articulation can
 coexist with substance without making intuition self-validating.
 
+### Developing a theory as a commitment
+
+One worthwhile question is what a new kind of mathematical object permits
+us to do. Its definitions can change as examples accumulate. A relation
+that first looked fundamental might turn out to be incidental, or two
+apparently unrelated restrictions might follow from the same operation.
+Discovering a useful language for that operation and finding what it
+preserves can call for sustained work before any application is clear.
+An investigator can pursue that question directly. The reason to invest
+can be a mathematical possibility whose eventual use nobody can yet name.
+
+For instance, suppose two unrelated failures disappear when an object is
+replaced by a pair with extra structure. Why should the same operation be
+possible on both pairs? What else can it act on? Studying the operation
+may suggest an identity that can be checked in a third setting. Even a
+failure there may show precisely which structure was doing the work.
+That can warrant developing the theory further while the route back to
+the original problem remains unknown. Such discoveries illustrate how
+grounds can develop. None is a prerequisite for beginning.
+
+Compare the opportunity at its present maturity with what the same effort
+could accomplish elsewhere. Protect depth when a hard question still has
+a credible basis. Expansion of terminology alone gives little reason to
+continue. If the original promise fades, preserve anything of substance and
+reconsider where the work belongs. A theory can be worth investigating,
+a consequence worth testing and a claim ready for reliance at quite
+different times. Keep provisional reasoning conditional. Require proof at
+the stated scope before treating a mathematical result as established.
+A purported resolution developed in the Mission still calls for immediate
+filing and independent triage, even if it arises during exploration.
+
+An idea can outgrow the assignment that uncovered it. Retain the discoverer's
+account of the construction, the reasons for considering it and any limits on
+its use. A claim can fail while the construction survives. Whoever decides
+where the work belongs can keep it with the discoverer, entrust it to another
+investigator or leave it available for a future question. Establish who will
+actually develop it when investing further. Ending an assignment need not
+end a theory, and preserving a theory creates no obligation to keep staffing it.
+
+An external result or a different Mission's unused observation can supply
+the first interesting question. Its connection to the target may itself take
+research to discover. Judge the cost of pursuing it against the actual work
+that would change, including the loss of depth or independent scrutiny if
+that work stopped. Releasing effort from a finished inquiry or a genuinely
+duplicated attempt can open room for substantial exploration within existing
+resources.
+
+### Independent formulation
+
+When every approach starts from the same account of the obstacle, agreement
+about the obstacle can reflect the opening account. Giving a fresh researcher
+or the executive of a new investigation the target and an open question can
+change what they notice.
+Even asking for a new way around a named obstacle can silently concede that
+it must be overcome. An inquiry can instead be free to decide what the
+difficulty is in the first place.
+
+Other questions benefit immediately from extensive inherited work, an unusual
+argument in an unfamiliar subject or a detailed reconstruction of past
+failures. Choose what to bring together and when. A subsequent comparison
+can reveal that two formulations share a hidden premise, or that one can
+perform an operation the other cannot even express. A common conclusion
+has only the independence supported by actual exposure and reasoning.
+
+The [assignment guidance](../Instructions/Delegating_And_Continuing.md#independent-formulation)
+applies this choice within existing roles. An investigator can formulate a
+question, attempt a construction or consult sources before encountering the
+Mission's preferred explanation. The investigator can also choose comparison
+immediately. A useful early account deserves preservation in its own terms
+even when all it offers is a question or a revealing failure. Recording one
+is never a prerequisite for reading or seeking help.
+
+A [new executive](Executive_Opening.md#forming-a-view-before-encountering-the-current-account)
+remains responsible for informed decisions, including wider encounter before
+consequential direction. Existing duties, corrections and formal reviews take
+effect whenever they apply. There is no required distribution of research
+styles, rotation or permanent separation.
+
 ### Provisional inquiry need not promise a favorable answer
 
 Suppose two arguments appear to encounter similar restrictions. Examining

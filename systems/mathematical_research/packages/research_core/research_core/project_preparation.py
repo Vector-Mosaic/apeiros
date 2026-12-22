@@ -9,13 +9,14 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .json_support import loads_strict_json_object
-from .scientific_target import BSD, ScientificTarget
+from .scientific_target import BSD, COLLATZ, ScientificTarget
 from .validator import STATE_SCHEMA_PATH, _schema_violations
 
 
 BSD_STATE_PATH = "systems/mathematical_research/projects/birch_swinnerton_dyer/research_state.json"
 CHARTER_PATHS = {
     BSD.project_id: BSD_STATE_PATH,
+    COLLATZ.project_id: "systems/mathematical_research/projects/collatz/research_state.json",
 }
 _SCHEMA = STATE_SCHEMA_PATH.with_name("scientific_project_charter.v1.schema.json")
 

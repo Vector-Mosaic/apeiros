@@ -126,6 +126,7 @@ export async function failedHelperFamily(execution:ParticipantExecutionRecord,ro
     && origin.invocation===object(before.unit).InvocationID && exit.original_invocation===origin.invocation,'source_binding_changed')
   check(execution.executionId===id && execution.nativeThreadId===root && execution.nativeCustodyId===selector.custody_id
     && execution.phase==='suspending' && row.phase===execution.phase && execution.nativeHelpers && execution.request.mode==='goal'
+    && execution.continuation===undefined && row.continuation===undefined
     && !execution.closedNativeCustodies[selector.custody_id] && failure.execution_id===id && failure.site==='hold_native'
     && failure.phase==='suspending' && failure.outcome==='unresolved' && failure.error_class==='Error'
     && same(row.requestBindingMetadata,participantRequestBindingMetadata(execution.request)) && same(row.lastNativeState,execution.lastNativeState)

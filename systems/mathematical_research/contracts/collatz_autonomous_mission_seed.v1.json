@@ -1,0 +1,179 @@
+{
+  "schema_version": "mathematical_research.direct_mission_genesis.v1",
+  "kind": "direct_mission_genesis",
+  "project_id": "project.collatz",
+  "authority": {
+    "project_id": "project.collatz",
+    "coordination_epoch": "epoch.collatz.autonomous.1",
+    "authorization_id": "authorization.collatz.runtime.1",
+    "expires_at": null
+  },
+  "mission": {
+    "mission_id": "mission.collatz.autonomous.1",
+    "revision": 1,
+    "project_id": "project.collatz",
+    "coordination_epoch": "epoch.collatz.autonomous.1",
+    "authorization_id": "authorization.collatz.runtime.1",
+    "control_revision": 2,
+    "lifecycle": "active",
+    "fence_reason": null,
+    "fenced_at": null,
+    "autonomous": true,
+    "effective": true,
+    "strategy_ids": [
+      "strategy.collatz.primary.1"
+    ],
+    "purpose": {
+      "objective": "Aim to be the first to produce a correct, independently checkable proof or disproof of the Collatz conjecture. For every positive integer n, some nonnegative integer k satisfies T^k(n) = 1, where T(n) = n/2 for even n and T(n) = 3n + 1 for odd n. Choose the most promising mathematical questions, use independent work when it helps, and revise Strategy when the mathematics warrants it. Preserve results, qualifications and unfinished questions in the scientific records so the work can continue across handoffs.",
+      "proof_standard": "Give an unconditional proof for every positive integer, directly or through a proved reduction, or prove that at least one positive integer never reaches 1. A cycle avoiding 1, an orbit tending to infinity or an indirect existence proof suffices for disproof. State the exact dependencies and provide enough evidence to reconstruct each mathematical inference and computational certificate.",
+      "non_goals": [
+        "Inferring convergence of all positive orbits from a finite search, a statistical model or an almost-everywhere estimate without a rigorous argument covering every exception.",
+        "Inferring a counterexample from a long excursion, a nonintegral trajectory or the failure of a proposed proof method.",
+        "Treating the system as an automated theorem prover.",
+        "Requiring Justin to act as the mathematical strategist or routine proof reviewer, or treating AI agreement as a substitute for checkable mathematics.",
+        "Treating an immortal process, unattended daemon, completed Goal, worker count, artifact count, or infrastructure qualification as research success."
+      ],
+      "closeout_conditions": {
+        "strategy_mission_continuation": "closeout",
+        "semantic_effect": "Closeout is a Strategy-owned coordination decision; it does not establish proof, disproof, Admission, or research success."
+      }
+    },
+    "execution_policy": {
+      "provider": "openai",
+      "model": "gpt-6.3-astra",
+      "reasoning_effort": "persistent",
+      "model_fallback": false,
+      "baseline_capabilities": [
+        "rh_mission",
+        "shell",
+        "web_search",
+        "native_delegation"
+      ],
+      "selected_capabilities": {
+        "local_roots": [],
+        "mcp_servers": [],
+        "apps": [],
+        "browser": null
+      },
+      "network": {
+        "public_egress": true,
+        "secretless": true,
+        "credential_inheritance": false,
+        "denied_destinations": [
+          "loopback",
+          "private_internal",
+          "link_local",
+          "cloud_metadata"
+        ]
+      },
+      "filesystem": {
+        "release_access": "read_only",
+        "goal_workspace": "fresh_private_writable",
+        "protected_credentials_access": "denied"
+      },
+      "automatic_installation": false,
+      "schema_version": 4,
+      "helper_reasoning_effort": "persistent",
+      "runtime": "codex",
+      "role1_collaboration": {
+        "mode": "solo"
+      }
+    }
+  },
+  "opening_branch": {
+    "schema_version": 1,
+    "kind": "discovery_branch",
+    "project_id": "project.collatz",
+    "mission_id": "mission.collatz.autonomous.1",
+    "branch_id": "branch.collatz.primary.1",
+    "question": "What can force a positive integer orbit to reach 1, or make it possible for one to avoid 1 forever?",
+    "leverage_fingerprint": "Determine what the argument establishes about actual positive integer orbits, which exceptional starts it still permits and what could decide whether any such exception exists.",
+    "target_hook": "systems/mathematical_research/projects/collatz/research_state.json#target (claim.COLLATZ)",
+    "genealogy": [],
+    "nonclaims": [
+      "This question presupposes neither convergence of all orbits nor the existence of a counterexample."
+    ],
+    "owner_refs": [],
+    "scoped_failures": [],
+    "non_exclusions": [],
+    "retained_residue": [],
+    "composition_interfaces": [],
+    "recombination_interfaces": [],
+    "revival_conditions": []
+  },
+  "strategy": {
+    "schema_version": 1,
+    "kind": "mission_strategy",
+    "project_id": "project.collatz",
+    "mission_id": "mission.collatz.autonomous.1",
+    "strategy_id": "strategy.collatz.primary.1",
+    "mission_continuation": "continue",
+    "integrated_comparison": "A least counterexample would be odd and never drop below its starting value. Its orbit would either repeat or tend to infinity. Universal descent would preclude both. A different route could use the size of the set of predecessors of a hypothetical exception to contradict a theorem on how many starts reach 1. Compare the mathematical leverage of such approaches and pursue stronger ideas wherever they arise.",
+    "causal_inputs": [],
+    "serious_opportunities": [],
+    "selected_bets": [
+      {
+        "bet": "What can force a positive integer orbit to reach 1, or make it possible for one to avoid 1 forever?",
+        "discriminator": "Determine what the argument establishes about actual positive integer orbits, which exceptional starts it still permits and what could decide whether any such exception exists.",
+        "owner_refs": [
+          {
+            "kind": "branch",
+            "identity": "branch.collatz.primary.1",
+            "revision": 1,
+            "payload_sha256": "31d994591ab60f1116530ae06dd1f773961fa47e4c0dee08302cfee34a00969b"
+          }
+        ]
+      }
+    ],
+    "attention_actions": [
+      {
+        "branch_ref": {
+          "kind": "branch",
+          "identity": "branch.collatz.primary.1",
+          "revision": 1,
+          "payload_sha256": "31d994591ab60f1116530ae06dd1f773961fa47e4c0dee08302cfee34a00969b"
+        },
+        "attention": "active",
+        "consequence": "Develop promising independent approaches in parallel. Use the resulting arguments and obstructions to choose what to deepen, combine, change or set aside."
+      }
+    ],
+    "context_treatment": [],
+    "creativity_treatment": [
+      {
+        "treatment": "Test what a change of representation reveals about the constraints on a single infinite orbit or on an entire family of orbits. Explore the possibility of a proof and the possibility of a counterexample.",
+        "decision_consequence": "Develop promising independent approaches in parallel. Use the resulting arguments and obstructions to choose what to deepen, combine, change or set aside.",
+        "owner_refs": [
+          {
+            "kind": "branch",
+            "identity": "branch.collatz.primary.1",
+            "revision": 1,
+            "payload_sha256": "31d994591ab60f1116530ae06dd1f773961fa47e4c0dee08302cfee34a00969b"
+          }
+        ]
+      }
+    ],
+    "owner_refs": [
+      {
+        "kind": "branch",
+        "identity": "branch.collatz.primary.1",
+        "revision": 1,
+        "payload_sha256": "31d994591ab60f1116530ae06dd1f773961fa47e4c0dee08302cfee34a00969b"
+      }
+    ],
+    "reconsideration_conditions": [
+      {
+        "condition": "Revise the opening when a construction, rigorous estimate, counterexample or obstruction changes which questions are worth pursuing.",
+        "owner_refs": [
+          {
+            "kind": "branch",
+            "identity": "branch.collatz.primary.1",
+            "revision": 1,
+            "payload_sha256": "31d994591ab60f1116530ae06dd1f773961fa47e4c0dee08302cfee34a00969b"
+          }
+        ]
+      }
+    ],
+    "reversal_conditions": [],
+    "revival_conditions": []
+  }
+}

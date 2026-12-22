@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
-import { BSD_PROJECT_ID } from './scientific-project.js'
+import { BSD_PROJECT_ID, COLLATZ_PROJECT_ID } from './scientific-project.js'
+import { participantRuntimePolicyText } from './participant-runtime-policy.js'
+import { DISCOVERY_REQUEST_GUIDANCE, discoveryGuidance } from './research-reader-guidance.js'
 import {
   effectiveParticipantModelRequest,
   participantFormalReviewCollaborationText,
@@ -137,6 +139,149 @@ test('only an earlier BSD reader receives the corrected current target handle on
   assert.deepEqual(effectiveParticipantModelRequest(corrected, policy), corrected)
   assert.doesNotMatch(effectiveParticipantModelRequest(old, POLICY).developerInstructions, /Your original reader/)
   assert.doesNotMatch(effectiveParticipantModelRequest(originalRequest(), policy).developerInstructions, /Your original reader/)
+})
+
+test('continuing families learn the installed archive reader without changing tools or the saved opening', () => {
+  const schema = (collections: string[]) => ({
+    oneOf: [
+      { properties: { mode: { const: 'usage' } } },
+      { properties: { mode: { const: 'retrieve' }, selection: { oneOf: [
+        { properties: { mode: { const: 'discover' }, collection: { type: 'string', enum: collections } } },
+      ] } } },
+    ],
+  })
+  const previous = schema(['project', 'shared-library'])
+  const installed = schema(['project', 'shared-library', 'mission-archive'])
+  const policy = { ...POLICY, projectId: COLLATZ_PROJECT_ID, researchReadRequestSchema: installed }
+  const reader = { type: 'function' as const, name: 'rh_mission_research_read',
+    description: 'Shared scientific discovery and exact-source reading.', inputSchema: previous }
+  const opening = { ...originalRequest(), dynamicTools: [reader] }
+  const saved = JSON.stringify(opening)
+  const current = effectiveParticipantModelRequest(opening, policy)
+  assert.strictEqual(current.dynamicTools, opening.dynamicTools)
+  assert.equal(JSON.stringify(opening), saved)
+  assert.match(current.developerInstructions, /Within your assignment/)
+  const status = current.developerInstructions.match(/text\(await tools\.rh_mission_research_read\((\{.*?\})\)\)/)
+  assert.ok(status)
+  assert.deepEqual(JSON.parse(status[1]), { mode: 'retrieve', selection: {
+    mode: 'discovery_status', purpose: 'Check earlier Mission coverage', collection: 'mission-archive',
+  } })
+  assert.match(current.developerInstructions, /each relevant discover_batch query/)
+  assert.deepEqual(effectiveParticipantModelRequest(current, policy), current)
+
+  const fresh = { ...opening, dynamicTools: [{ ...reader, inputSchema: installed }] }
+  const oldRelease = { ...policy, researchReadRequestSchema: previous }
+  for (const unchanged of [
+    effectiveParticipantModelRequest(fresh, policy),
+    effectiveParticipantModelRequest(originalRequest(), policy),
+    effectiveParticipantModelRequest(current, oldRelease),
+  ]) assert.doesNotMatch(unchanged.developerInstructions, /saved reader schema predates/)
+})
+
+test('held families learn missing research reads once while retaining their actual opening and authorities', () => {
+  const schema = (grouped: boolean, ...modes: string[]) => ({ oneOf: [
+    { properties: { mode: { const: 'retrieve' }, selection: { oneOf: [
+      { properties: { mode: { const: 'discover' }, ...(grouped ? { collections: {}, delivery: {} } : {}) } },
+      ...modes.map(mode => ({ properties: { mode: { const: mode } } })),
+    ] } } },
+  ] })
+  const current = schema(true, 'compare', 'contributions')
+  const policy = { ...POLICY, projectId: COLLATZ_PROJECT_ID, researchReadRequestSchema: current }
+  for (const [grouped, modes] of [[false, []], [true, []], [true, ['compare']], [true, ['compare', 'contributions']]] as const) {
+    const inputSchema = schema(grouped, ...modes)
+    const opening = { ...originalRequest(), dynamicTools: [{ type: 'function' as const, name: 'rh_mission_research_read',
+      inputSchema, description: discoveryGuidance(inputSchema, true) }] }
+    const before = structuredClone(opening)
+    const assignment = 'Keep the original question and correction.'
+    const resumed = effectiveParticipantModelRequest(opening, policy, assignment)
+    const held = participantRuntimePolicyText({ ...policy, developerInstructions: resumed.developerInstructions,
+      assignmentInstructions: assignment, policyRevision: 'revision', allowInternalHelpers: true })
+    assert.deepEqual(opening, before)
+    assert.strictEqual(resumed.dynamicTools, opening.dynamicTools)
+    assert.deepEqual(effectiveParticipantModelRequest(resumed, policy, assignment), resumed)
+    for (const text of [resumed.developerInstructions, held]) {
+      assert.ok(text.includes(assignment))
+      for (const mode of ['compare', 'contributions']) {
+        const example = '"selection":{"mode":"' + mode + '"'
+        assert.equal(text.split(example).length - 1, modes.some(m => m === mode) ? 0 : 1)
+        assert.equal((opening.dynamicTools[0].description + text).split(example).length - 1, 1)
+      }
+    }
+    const previous = effectiveParticipantModelRequest(opening, { ...policy, researchReadRequestSchema: schema(true) })
+    assert.doesNotMatch(previous.developerInstructions, /"mode":"(compare|contributions)"/)
+  }
+})
+
+test('Discovery guidance supplies copyable retrievals with one purpose and batch parameters inside selection', () => {
+  const examples = DISCOVERY_REQUEST_GUIDANCE.match(/\{"mode":"retrieve","selection":\{.*?\}\}(?=\.)/g)
+  assert.ok(examples)
+  assert.deepEqual(examples.map(text => JSON.parse(text)), [
+    { mode: 'retrieve', selection: { mode: 'discover', purpose: 'Find related work', query: 'search terms' } },
+    { mode: 'retrieve', selection: { mode: 'discover_batch', purpose: 'Compare sources',
+      queries: [{ query: 'first term' }, { query: 'second term' }] } },
+  ])
+  assert.match(DISCOVERY_REQUEST_GUIDANCE, /delivery on selection, matching and scope on each query/)
+  assert.match(DISCOVERY_REQUEST_GUIDANCE, /hit\.read unchanged as selection under mode="retrieve"/)
+})
+
+test('continuing workers and their helpers receive current grouped Discovery scope once with no tool or assignment change', () => {
+  const schema = (names: string[], grouped = false) => ({ oneOf: [
+    { properties: { mode: { const: 'retrieve' }, selection: { oneOf: [
+      { properties: { mode: { const: 'discover' }, collection: { enum: names },
+        ...(grouped ? { collections: { type: 'array', items: { enum: names } }, delivery: { enum: ['early', 'complete'] } } : {}) } },
+    ] } } },
+  ] })
+  const choices = ['project', 'shared-library', 'mission-archive']
+  const installed = schema(choices, true)
+  const policy = { ...POLICY, projectId: COLLATZ_PROJECT_ID, researchReadRequestSchema: installed }
+  const reader = { type: 'function' as const, name: 'rh_mission_research_read', description: 'Opening reader.' }
+  const opening = (inputSchema: Record<string, unknown>, description = reader.description) => ({
+    ...originalRequest(), dynamicTools: [{ ...reader, inputSchema, description }],
+  })
+  const assignment = 'Formulate this independently of inherited research.'
+  const heldInstructions = (request: ManagedParticipantRequest) => participantRuntimePolicyText({ ...policy,
+    developerInstructions: request.developerInstructions, assignmentInstructions: assignment,
+    policyRevision: 'revision', allowInternalHelpers: true })
+  for (const saved of [schema(choices.slice(0, 2)), schema(choices)]) {
+    const original = opening(saved)
+    const snapshot = JSON.stringify(original)
+    const current = effectiveParticipantModelRequest(original, policy, assignment)
+    for (const text of [current.developerInstructions, heldInstructions(current)]) {
+      assert.equal(text.split(DISCOVERY_REQUEST_GUIDANCE).length - 1, 1)
+      assert.equal(text.split('predate grouped Discovery').length - 1, 1)
+      assert.doesNotMatch(text, /saved reader schema predates collection=/)
+      assert.match(text, /tools\.rh_mission_research_read\(\{"mode":"usage"\}\)\)\.result\.collections/)
+      assert.match(text, /each discover_batch query search all applicable enrolled collections/)
+      assert.match(text, /shared-library.*mission-archive/)
+      assert.match(text, /corpora=\["external"\].*without inherited research/)
+      assert.match(text, /source_ids.*project/)
+      assert.match(text, /coverage\.collections.*item_offset.*item_count/)
+      assert.match(text, /cursor=next_cursor.*delivery="complete"/)
+      assert.ok(text.includes(assignment))
+    }
+    assert.strictEqual(original.dynamicTools, current.dynamicTools)
+    assert.equal(JSON.stringify(original), snapshot)
+    assert.deepEqual(effectiveParticipantModelRequest(current, policy, assignment), current)
+  }
+  // The first grouped release and fresh tools have exactly the same schema.
+  // Only the original description tells us whether the example is visible.
+  const fresh = discoveryGuidance(installed, true)
+  const earlier = fresh.replace(DISCOVERY_REQUEST_GUIDANCE, '').trim()
+  for (const description of [earlier, fresh]) {
+    const original = opening(installed, description)
+    const snapshot = JSON.stringify(original)
+    const current = effectiveParticipantModelRequest(original, policy, assignment)
+    for (const text of [current.developerInstructions, heldInstructions(current)]) {
+      assert.doesNotMatch(text, /predate grouped Discovery|each discover_batch query search all applicable/)
+      assert.equal(text.split(DISCOVERY_REQUEST_GUIDANCE).length - 1, description === earlier ? 1 : 0)
+      assert.equal((description + text).split(DISCOVERY_REQUEST_GUIDANCE).length - 1, 1)
+      assert.ok(text.includes(assignment))
+    }
+    assert.strictEqual(current.dynamicTools, original.dynamicTools)
+    assert.equal(JSON.stringify(original), snapshot)
+    assert.deepEqual(effectiveParticipantModelRequest(current, policy, assignment), current)
+  }
+  assert.ok(!effectiveParticipantModelRequest(originalRequest(), policy).developerInstructions.includes(DISCOVERY_REQUEST_GUIDANCE))
 })
 
 test('formal-review paired collaboration policy applies only to gated A1 and pivotal formal review roles in paired mode', () => {

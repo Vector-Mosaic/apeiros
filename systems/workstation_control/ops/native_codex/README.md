@@ -166,11 +166,11 @@ scratch data according to your machine's retention policy.
 | File | Main behavior |
 | --- | --- |
 | [inherit_dynamic_tools.patch](inherit_dynamic_tools.patch) | Fresh children inherit dynamic tools. Command cancellation and App Server shutdown clean up owned processes. |
-| [managed_participant_control.patch](managed_participant_control.patch) | Managed control and participant identity fence in-flight tools and model work. |
+| [managed_participant_control.patch](managed_participant_control.patch) | Managed control, participant identity and negotiated conditional `turn/start` (`compare_and_start_v1`) fence in-flight tools and model turns. |
 | [ultra_effort_fail_closed.patch](ultra_effort_fail_closed.patch) | Require the selected reasoning policy and reject unsupported mappings. |
-| [native_helper_lifecycle.patch](native_helper_lifecycle.patch) | Hold, interrupt and recover a parent and its helpers together. |
+| [native_helper_lifecycle.patch](native_helper_lifecycle.patch) | Hold, interrupt and recover a parent and its helpers together, supporting thread-level `features.goals = false` under Apeiros Persistent turns. |
 | [runtime_policy_input.patch](runtime_policy_input.patch) | Bind Host policy input to its intended role and preserve delivery identity. |
-| [overload_recovery.patch](overload_recovery.patch) | Preserve provider retry guidance and recovery behavior for managed goals. |
+| [overload_recovery.patch](overload_recovery.patch) | Expose terminal `samplingFailure` evidence and preserve provider retry guidance and recovery behavior. |
 | [inference_admission.patch](inference_admission.patch) | Admit model and compaction requests through the shared scheduler. |
 
 Two additional scripts test event-driven waiting and provider recovery. Run

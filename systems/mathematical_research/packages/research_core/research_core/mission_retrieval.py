@@ -98,6 +98,7 @@ def _owner(
     *,
     include_evidence_sources: bool = False,
     source_project_commit: int | None = None,
+    indexed_owners: dict[str, Mapping[str, Any]] | None = None,
 ) -> Mapping[str, Any] | None:
     if source_project_commit is not None:
         indexed = service._store.read_indexed_observation_owner(
@@ -115,7 +116,9 @@ def _owner(
                            include_evidence_sources=include_evidence_sources)
             if owner is None or owner["reference"] != selected["reference"]:
                 raise WorkspaceIntegrityError("cut-selected owner differs from its exact domain read")
-            return owner
+            selected = owner
+        if indexed_owners is not None:
+            indexed_owners[_ref_handle(selected["reference"])] = indexed
         return selected
     if kind == "capture-annotation":
         row = service._store.read_capture_scope_annotation(identity, revision=revision)
@@ -292,18 +295,27 @@ def _display_context_ground_citations(
 
 
 @operation_timing_stage("read_records")
-def _ordinary_read_items(service: Any, handles: list[str], *, cut: int) -> list[dict[str, Any]]:
+def _ordinary_read_items(
+    service: Any, handles: list[str], *, cut: int,
+    indexed_owners: dict[str, Mapping[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     indexed_cut = cut if service._store.read_metadata()["schema_version"] in {12, 13} else None
     heads: dict[str, int | None] = {}
     return [_exact_read(service, handle, source_project_commit=indexed_cut, canonical_cut=cut,
-                        context_source_heads=heads) for handle in handles]
+                        context_source_heads=heads, indexed_owners=indexed_owners) for handle in handles]
 
 
 def _exact_read(
     service: Any, requested: str, *, source_project_commit: int | None = None,
     canonical_cut: int | None = None, include_publication_standing: bool = True,
     context_source_heads: dict[str, int | None] | None = None,
+    indexed_owners: dict[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    """Optional output lets a reader derive links from the same authenticated owner.
+
+    Consume that owner only after a readable outcome, within the held read.
+    It is private Core data, never part of the scientific response.
+    """
     from .mission_interface import _RetainedStrategyFormatUnavailable
 
     try:
@@ -349,6 +361,8 @@ def _exact_read(
                     "document": strategy_document,
                 }
                 document = service._historical_strategy_scientific_document(identity, strategy_document, indexed_content)
+                if source_project_commit is not None and indexed_owners is not None:
+                    indexed_owners[_ref_handle(reference)] = indexed
             else:
                 owner = _owner(
                     service,
@@ -357,6 +371,7 @@ def _exact_read(
                     revision,
                     include_evidence_sources=kind == "evidence",
                     source_project_commit=source_project_commit,
+                    indexed_owners=indexed_owners,
                 )
                 document = (
                     None
@@ -1672,7 +1687,6 @@ def research_retrieve(
     service: Any, selection: Mapping[str, Any], *, caller: Mapping[str, Any],
     research_query_context: Mapping[str, Any],
     project_commit_cut: int | None = None,
-    _discovery_index_binding: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Read within the caller's held snapshot; never enter the root console.
 
@@ -1698,53 +1712,40 @@ def research_retrieve(
         service._store.read_root_retrieval_cut(cut_project_commit=cut)
     query = {key: deep_thaw(value) for key, value in selection.items() if key != "cursor"}
     mode = str(query["mode"])
-    if mode == "discover_batch":
-        # First pages share the current held scientific cut and the first
-        # returned library snapshot. Ordinary per-query cursors remain bound to
-        # each exact caller/query and can be continued independently. This keeps
-        # batch exploration out of the model's repeated Host round trips without
-        # adding a second cursor protocol or allowing hidden inference.
-        from .mission_discovery import normalize
-        queries = [normalize({"mode": "discover", "purpose": query["purpose"], **entry})
-                   for entry in query["queries"]]
-        if any(entry["matching"] not in {"text", "literal"} for entry in queries):
-            _error("research_discovery_request_invalid", "Batched discovery permits text and literal matching only.")
-        if len({entry.get("collection", "project") for entry in queries}) > 1:
-            _error("research_discovery_request_invalid", "A Discovery batch shares one snapshot. Use one collection per batch.")
-        binding = None
-        pages = []
-        for index, entry in enumerate(queries):
-            page, observed_cut = research_retrieve(
-                service, entry, caller=caller, research_query_context=research_query_context,
-                project_commit_cut=cut, _discovery_index_binding=binding,
-            )
-            actual = {"index_id": page["coverage"]["index_id"], "snapshot": page["snapshot"]}
-            if observed_cut != cut or (binding is not None and actual != binding):
-                raise WorkspaceIntegrityError("discovery batch changed its scientific or library cut")
-            binding = actual
-            pages.append({"query_index": index, "selection": entry, "result": page})
-        if binding is None:
-            _error("research_discovery_request_invalid", "Discovery batch requires at least one query.")
-        return ({"mode": mode, "purpose": query["purpose"], "project_commit_cut": cut,
-                 "state": "present" if any(page["result"]["items"] for page in pages) else "none",
-                 "snapshot": binding["snapshot"], "recipe_id": None,
-                 "coverage": {**binding, "project_commit_cut": cut,
-                              "current_source_authority": "rechecked_by_core_for_each_query"},
-                 "candidate_scope": {"procedure": "independent_text_first_pages",
-                                     "continuation": "Use each returned selection and result.next_cursor with discover."},
-                 "items": pages, "next_cursor": None}, cut)
+    def cursor_scope(entry):
+        return {"schema_version": "mathematical_research.research_read_cursor_scope.v3",
+                **deep_thaw(caller), "query": _cursor_query(entry)}
+
+    cut_binding = None
+
+    def sign(entry, position):
+        nonlocal cut_binding
+        if cut_binding is None:
+            basis = service._store.read_root_retrieval_cut(cut_project_commit=cut)
+            cut_binding = {key: basis[key] for key in ("root_digest", "transition_head_digest", "canonical_authority_digest")}
+        return service._store.issue_historical_read_cursor(
+            grant_id=signing_id, scope=cursor_scope(entry),
+            position=canonical_json_bytes({"cut": cut, "cut_binding": cut_binding, "position": position}).decode("utf-8"),
+        )
+
+    # Route before normalization erases the distinction between an explicit
+    # project scope and ordinary exploration. A saved cursor always names one
+    # reader, including project continuations issued before grouped Discovery.
+    if mode in ("discover", "discover_batch", "discovery_status") and "cursor" not in selection:
+        from .discovery_collections import explore
+        grouped = explore(service, query, cut=cut, sign=sign)
+        if grouped is not None:
+            return grouped, cut
     from .mission_discovery import MODES as DISCOVERY_MODES
     if mode in {"search", "canonical_items"} or mode in DISCOVERY_MODES:
         query = _normalized(query)
     elif mode in HISTORICAL_RETRIEVE_MODES:
         query = _normalized(query)
-    scope = {"schema_version": "mathematical_research.research_read_cursor_scope.v3",
-             **deep_thaw(caller), "query": _cursor_query(query)}
     continuation = None
     if selection.get("cursor") is not None:
         try:
             decoded = json.loads(service._store.read_historical_read_cursor(
-                str(selection["cursor"]), grant_id=signing_id, scope=scope,
+                str(selection["cursor"]), grant_id=signing_id, scope=cursor_scope(query),
             ))
             if (not isinstance(decoded, dict) or set(decoded) != {"cut", "cut_binding", "position"}
                 or type(decoded["cut"]) is not int or not 0 <= decoded["cut"] <= cut
@@ -1760,8 +1761,16 @@ def research_retrieve(
     if mode in DISCOVERY_MODES:
         from .mission_discovery import retrieve
         with operation_timing_stage("read_discovery"):
-            result, continuation = retrieve(service, query, cut=cut, position=continuation,
-                                            index_binding=_discovery_index_binding)
+            result, continuation = retrieve(service, query, cut=cut, position=continuation)
+    elif mode in {"compare", "contributions"}:
+        if service._store.read_metadata()["schema_version"] not in {12, 13}:
+            _error("research_read_index_unavailable", "These selections require the authenticated owner index.")
+        if mode == "compare":
+            from .scientific_comparison import compare
+            result, continuation = compare(service, query, cut=cut, position=continuation)
+        else:
+            from .contribution_retrieval import contributions
+            result, continuation = contributions(service, query, cut=cut, position=continuation)
     elif mode == "canonical_items":
         from .canonical_items import canonical_item_page
         page = canonical_item_page(service, cut=cut, after=continuation, limit=query["page_size"])
@@ -1772,11 +1781,19 @@ def research_retrieve(
                   "state": "present" if page["items"] else "none",
                   "items": page["items"], "next_cursor": None}
     elif mode == "read":
+        indexed = ("participant_id" in caller and service._store.read_metadata()["schema_version"] in {12, 13})
+        owners = {} if indexed else None
         result = {"mode": mode, "purpose": query["purpose"],
                   "scope": {"basis": "exact_selection", "checkpoint_id": None, "selection": query},
                   "completeness": "exhausted", "state": "present",
-                  "items": _ordinary_read_items(service, query["ids"], cut=cut),
+                  "items": _ordinary_read_items(service, query["ids"], cut=cut, indexed_owners=owners),
                   "next_cursor": None}
+        if owners:
+            from .scientific_comparison import source_checks
+            with operation_timing_stage("read_navigation"):
+                notices = source_checks(service, result["items"], owners, cut=cut)
+            if notices:
+                result["source_checks"] = notices
     elif mode == "selected_context":
         result = _research_selected_context(service, query, cut=cut)
     elif mode == "search":
@@ -1801,13 +1818,7 @@ def research_retrieve(
     if mode in {"read", "search", "history_read", "history_search"}:
         _attach_working_record_navigation(service, result["items"], cut=cut, known_current=mode == "search")
     if continuation is not None:
-        fixed = service._store.read_root_retrieval_cut(cut_project_commit=cut)
-        result["next_cursor"] = service._store.issue_historical_read_cursor(
-            grant_id=signing_id, scope=scope,
-            position=canonical_json_bytes({"cut": cut, "cut_binding": {
-                key: fixed[key] for key in ("root_digest", "transition_head_digest", "canonical_authority_digest")
-            }, "position": continuation}).decode("utf-8"),
-        )
+        result["next_cursor"] = sign(query, continuation)
     return result, cut
 
 

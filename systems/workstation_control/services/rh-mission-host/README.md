@@ -3,8 +3,8 @@
 The Host runs a Mission across separate native model sessions. The scientific
 Store records the work. The Host starts and resumes participants, delivers role
 instructions and tools, records pauses, and reconciles interrupted requests.
-This checkout can open a **new BSD experiment** with one operator's own
-authorized account. It contains no account, live workspace or private service.
+This checkout can open a **new BSD or Collatz experiment** with one operator's
+own authorized account. It contains no account, live workspace or private service.
 
 ## Exercise the full lifecycle offline
 
@@ -45,12 +45,14 @@ the required local sandbox. Running an experiment on an ordinary personal
 desktop can expose unrelated data to model-generated code.
 
 This entrypoint implements solo operation with the pinned Codex 0.177.4
-runtime and the `gpt-6.3-astra` profile at Ultra for parent and helper.
-It does not configure account pooling, VM administration, a second provider
-or external notifications. The transport modules and tests retain other
-profile shapes to interpret historical records. The matching model, policy,
-credentials and availability depend on the operator's own account. If the
-provider cannot supply them, the offline experiment still works.
+runtime and the `gpt-6.3-astra` profile at **Persistent** reasoning effort for
+both participants and helpers, using Apeiros-owned turn continuation (native
+Codex Goal scheduling is retired in v1.0.0). It does not configure account
+pooling, VM administration, a second provider or external notifications. The
+transport modules and tests retain other profile shapes to interpret historical
+records. The matching model, policy, credentials and availability depend on the
+operator's own account. If the provider cannot supply them, the offline
+experiment still works.
 
 ## Prepare the catalog
 
@@ -130,6 +132,9 @@ export RH_MISSION_HOST_RELEASE_COMMIT=FULL_COMMIT
 export RH_MISSION_HOST_REPO_ROOT="/srv/apeiros/releases/$RH_MISSION_HOST_RELEASE_COMMIT"
 export RH_MISSION_HOST_PROJECT_ID=project.birch_swinnerton_dyer
 export RH_MISSION_HOST_MISSION_ID=mission.bsd.autonomous.1
+# Or for the Collatz charter:
+# export RH_MISSION_HOST_PROJECT_ID=project.collatz
+# export RH_MISSION_HOST_MISSION_ID=mission.collatz.autonomous.1
 export RH_MISSION_HOST_PYTHON_PATH=/usr/bin/python3
 state="$HOME/experiment"
 export RH_MISSION_HOST_RUNTIME_DIR="$state/run"
@@ -150,7 +155,7 @@ Use `--resume` only for that interrupted opening.
 ```bash
 mkdir -m 0700 -- "$state"
 mkdir -m 0700 -- "$RH_MISSION_HOST_RUNTIME_DIR" "$RH_MISSION_HOST_GOALS_ROOT" "$CODEX_HOME"
-init=("$RH_MISSION_HOST_PYTHON_PATH" -IB tools/apeiros.py init --workspace "$RH_MISSION_HOST_WORKSPACE_ROOT")
+init=("$RH_MISSION_HOST_PYTHON_PATH" -IB tools/apeiros.py init --project "$RH_MISSION_HOST_PROJECT_ID" --workspace "$RH_MISSION_HOST_WORKSPACE_ROOT")
 "${init[@]}" --dry-run
 "${init[@]}"
 "${operate[@]}" --dry-run

@@ -53,7 +53,9 @@ distinguish access responsibilities and methods, not additional scientific entit
 2. **Non-authoritative research work:** Discovery Branch, Strategy Item,
    Candidate, Context, conditional Research Session, Mission, continuing
    investigation, Role1, investigation executive, current responsibility,
-   effective succession, the current Executive Epoch record, and Mission Host.
+   effective succession, the retained Executive Epoch record, and Mission Host.
+   [Independent formulation](#independent-formulation) describes an opening
+   available to a new investigation executive or researcher.
    Historical Opportunity Scout and Lifecycle Historian are
    named advisory assignment modes, not peer entities. Opportunity, research
    bet, creativity operator, mathematical residue, cross-result synthesis,
@@ -278,11 +280,13 @@ Candidate identity, revision, and digest to only the transitive owner revisions
 on which that claim actually relies. Additional related workspace material does
 not enlarge the case or create a readiness obligation. Review preserves its
 exact findings, objections, non-inferences, cited basis, and reviewer identity.
-An ordinary intermediate BSD claim can be published on the favorable Review
-of a participant independent of its authors. Role1 or that reviewer can
+For an ordinary intermediate claim in the BSD or Collatz project, the
+favorable Review of a participant independent of its authors can authorize
+publication within the Mission. Role1 or that reviewer can
 request a separate judgment on a specific pivotal issue. An **Admission
 Decision** is the distinct admitter's disposition when a second judgment is
-required, including every complete-target Admission. The admitter is
+required, including RH intermediate claims and every complete-target
+Admission. The admitter is
 independent of both the authors and the reviewer. The Store retains the
 exact basis of each publication.
 
@@ -375,14 +379,15 @@ explicitly adopted for interpretation from a labeled channel such as
 mathematical judgment. The pinned V1 boundary preserves readable leaf
 assignments and attributable returned plaintext output. Root adoption is
 selective and does not inventory every tool result.
-Those are current custody mechanics, not a restriction that the selected
-organization must route every contribution through Role1. The selected
-organization permits direct attributed scientific contribution within the
-participant's actual assignment and authority. Contribution remains distinct
+Participants can contribute directly within their assignment and authority.
+The submitter of a revision may be preserving work by someone else. Credit
+the actual contributors where the sources identify them, including helpers.
+A later reference can challenge an argument or reuse only part of it.
+Consult the exact passage before inferring use. Contribution remains distinct
 from custody, maintenance of an existing scientific treatment, integration,
-current direction and Admission. Their scoped authority and effective-operation
-boundaries are selected in [Mission organization](Mission_Organization.md);
-concrete operation schemas and enforcement remain implementation work.
+current direction and Admission. [Mission organization](Mission_Organization.md)
+owns their scoped authority and effective-operation boundaries.
+
 A raw capture is untrusted, uninterpreted material with only mechanically
 established custody and provenance; it is not itself a global mathematical
 verdict. One capture may yield zero, one, or several Evidence Items, each
@@ -578,11 +583,10 @@ Strategy in light of their contributions. A new governing commitment
 requires the competent current holder's authority when the change becomes
 effective; submission or an earlier permission check does not preserve expired
 authority.
-Strategy revisions, not task transcript, model memory,
-controller state, or provider output, remain the durable non-authoritative
-semantic owner of those decisions. A worker proposal does not enact a wider
-commitment merely by being contributed. Current root authoring and selected
-scoped direction retain their actual authority and effect boundaries.
+The Strategy revision preserves the integrated decision. A proposal may
+survive as a competing view in the author's own terms even when Role1
+chooses a different commitment. Neither a proposal nor its acceptance
+in Strategy alone creates an assignment or establishes a mathematical fact.
 
 Ordinary current Strategy continuation is only `continue`. The private exact
 admitted-result reaction alone authors a new `closeout`, with Store binding it
@@ -843,10 +847,10 @@ falsifier is not a finding.
 material. It is not, by its existence, integrated Evidence, synthesis, proof,
 Strategy, a revival, or a decision to pursue work. The advisory role cannot
 certify its own proposal, direct research, checkpoint, close out or acquire
-canonical or public-effect authority. Current Scout permissions do not include
-semantic owner writes. The selected target permits direct attributed preservation
-and interpretation of findings within the authorized advisory assignment. That
-contribution does not enact its proposed use or grant maintenance authority over
+canonical or public-effect authority. Within the authorized advisory assignment
+a Scout may directly preserve and interpret an attributed finding through its
+available scientific operations. That contribution does not enact its
+proposed use or grant maintenance authority over
 another scientific treatment; any such maintenance grant retains its own actual
 scope.
 
@@ -892,10 +896,9 @@ claim.
 
 **Truth and non-claim boundary.** The Historian advises; it does not decide.
 It cannot certify mathematics, enact Mission Strategy, direct researchers,
-checkpoint, stop, suspend or close out the Mission. Current Historian
-permissions also exclude Context and Evidence writes. The selected target
-permits direct attributed preservation and interpretation of findings within
-the authorized advisory assignment. Such contribution remains distinct from
+checkpoint, stop, suspend or close out the Mission. A Historian may directly
+preserve and interpret an attributed finding through the scientific operations
+available within its advisory assignment. Such contribution remains distinct from
 consumer integration, governing direction and authority to revise another
 maintained treatment. A historical relationship is not current applicability
 merely because the Historian recovered it.
@@ -1018,11 +1021,13 @@ conditionally selected assignment; Workstation Control owns Attempts; Admission
 alone owns the canonical-promotion membrane. Historical Campaign v4 is not a
 current coordinator or fallback.
 
-Role1 exercises wider scientific responsibility inside the Mission envelope;
-investigation executives exercise their entrusted continuing responsibilities.
-The current coordinating Codex combines those roles. Neither native hosting
-nor a role label grants a new effect. Current and target operation permissions
-remain explicitly distinguished by their applying contracts.
+Role1 exercises wider scientific responsibility inside the Mission envelope.
+Investigation executives exercise their entrusted continuing responsibilities.
+They can pursue different mathematical accounts of the same problem. Each
+can change how the Mission understands its objective. Role1 retains the
+decision over wider commitments. The direct executive model combined these
+responsibilities. Effective permissions follow the applicable appointment
+and operation contracts.
 `Mission Controller` in applying architecture prose denotes the subordinate
 capability that validates and routes typed owner state
 transitions through the writer; it is not the Mission, the Strategy function,
@@ -1087,8 +1092,9 @@ and maintains command of what accumulated mathematics permits and what remains
 conditional. It receives investigators' interpretations and can examine their
 underlying available work beyond their selection. Role1 originates and
 selects research questions and sustains the parallel work they warrant.
-Researchers and investigation executives with their own assignments execute
-the individual proof attempts, calculations and research projects. Role1's
+Role1 can try a brief derivation or calculation to judge the implications
+of an idea. Researchers and investigation executives with their own
+assignments carry out sustained research. Role1's
 private helpers operate within its strategic remit. It is neither a status
 aggregator nor a mandatory relay for contributions, and continuity does not
 require one immortal context or incessant polling.
@@ -1118,10 +1124,27 @@ end-stage assignment, not another continuing strategic apex.
 
 The [Mission organization](Mission_Organization.md) and its authority,
 visibility, attention and communication chapters own detailed application.
-These are selected role meanings and scoped authority boundaries, not claims
-that current source instantiates Role1 alongside investigation executives or
-that native root placement grants authority. Concrete operation schemas, native
-mechanisms, hosting names, resources and allocation remain applying decisions.
+Concrete permissions follow the current appointment and applying contracts.
+Native root placement alone grants no authority.
+
+### Independent formulation
+
+**Independent formulation** is an opportunity to develop a mathematical
+account before encountering another investigator's preferred account.
+Independence here concerns actual exposure to particular ideas. Shared
+training, the question itself, a correction or the wording of the assignment
+can still suggest an approach. A fresh context cannot by itself establish
+independent discovery, distinct reasoning, originality or formal review
+independence.
+
+A new researcher or investigation executive can receive this opening.
+Existing obligations, governing instructions and applicable corrections
+remain effective. Earlier work stays available for immediate consultation.
+[Executive opening](Research_Method/Executive_Opening.md#forming-a-view-before-encountering-the-current-account)
+explains when inheritance matters for judgment.
+[Assignment guidance](Instructions/Delegating_And_Continuing.md) describes
+the selection and preview. Succession transfers developed responsibility
+and requires its inheritance from the start.
 
 ### Continuing Responsibility and Effective Succession
 
@@ -1185,29 +1208,23 @@ schema, native adoption API, scheduler or universally latest context gate.
 
 ### Executive Epoch
 
-**Purpose and application boundary.** Name the current single-executive
-authority-tenure record accurately. It preserves the implemented coordinating
-Codex role across replaceable task and transcript boundaries. It is not the
-universal unit of mathematical investigation or the complete authority model
-of the selected organization. Continuing responsibility and effective succession
-above supply that target meaning. The selected lifecycle allocates authority,
-execution, exact history and recovery to their competent owners rather than
-preserving the old global epoch bundle. An epoch record may retain a useful
-historical or operational job, but must not duplicate current responsibility
-or determine scientific investigation boundaries merely because it exists.
-Its adaptation or retirement, including needed historical readers, is an
-applying decision; extension is not assumed.
+**Purpose and application boundary.** Read the direct executive's retained
+authority-tenure records and exact references. The participant organization
+uses continuing responsibility and effective succession above. An Epoch
+reference can identify a historical actor or operation but cannot appoint a
+participant, grant present authority or define the boundary of an investigation.
 
-**Current definition and scope.** An Executive Epoch is one period in which one
+**Direct executive definition and scope.** An Executive Epoch is one period in which one
 coordinating Codex holds semantic executive authority for a Mission. It binds
 the executive identity, predecessor checkpoint when any, objective, non-goals,
 filesystem/network/effect boundaries, validation criteria, semantic stopping
 conditions, and either one final Continuation Checkpoint or an explicit factual
-failed-before-checkpoint terminal. This describes the historical single-executive arrangement. The repository does not
+failed-before-checkpoint terminal. The direct executive used Goal-mode Codex
+on a dedicated Linux Mission Host. The repository does not
 assign the epoch a token, elapsed-time, count, compute, content-volume,
 objective-length, tool-count, or request deadline.
 
-Each current epoch begins from an Executive orientation with automatically supplied
+Each such epoch begins from an Executive orientation with automatically supplied
 Mission-wide scientific Context independent of Strategy, complete current
 causal Strategy and Mission purpose, recognition-critical scientific
 qualifications and scoped current-source notices, independent OPEN-A1 attention,
@@ -1221,11 +1238,14 @@ projection, not a new owner, a numerical research quota or a replacement summary
 The [Research Workspace contract](../../architecture.md)
 owns its fields and exact-reference boundaries.
 
-A fresh ordinary executive inherits a mathematical position, not a predecessor's
-personal decision authority. In the selected organization, an appointed
-successor also receives the actual developed commitments of its responsibility;
-independent judgment does not erase them or authorize wider redirection.
-Its **opening** is the development of independent command
+A fresh ordinary executive inherits a mathematical position. Authority
+comes through the effective appointment. Role1 and successors receive the
+developed position from the start. An entirely new investigation executive
+may use [independent formulation](#independent-formulation) before consulting
+the prevailing mathematical account. It still needs the full applicable
+position before consequential direction.
+
+An executive's **opening** is the development of independent command
 of Mission purpose, complete Strategy and independent scientific Context,
 together with substantive encounter beyond the account's selected uses, toward
 scientifically warranted commitments. It may continue, revise or replace the
@@ -1265,14 +1285,15 @@ is not an opening disposition gate, Host trigger, or automatic schedule. An
 absent specialist trigger or valid no-delta return cannot block successor
 operation or unrelated research, and does not waive the executive's own
 substantive wider encounter.
-Same-thread compaction or genuine Goal resume continues existing work after
-recovering missing grounding rather than automatically repeating a fresh-epoch
-review. The separate canonical closeout-only root retains its narrower purpose.
+Same-thread continuation, resumption or compaction carries the inquiry forward
+after recovering missing grounding. It does not require a new opening review.
+The separate canonical closeout-only root retains its narrower purpose.
 
-A Continuation Checkpoint is an immutable proof-neutral handoff cut. The current
-schema-v2 implementation ends the current Executive Epoch; it is not the
-selected rule for every save, context renewal or responsibility transfer.
-The [target lifecycle](Mission_Organization/Continuity_And_Succession.md)
+A Continuation Checkpoint is an immutable proof-neutral handoff cut. In
+the direct executive model, the schema-v2 operation ends the Executive Epoch.
+Ordinary participant saves, context renewals and responsibility transfers
+need no global terminal checkpoint.
+The [participant lifecycle](Mission_Organization/Continuity_And_Succession.md)
 separates useful scientific handoff cuts, operational recovery facts, actual
 computation checkpoints and selected backup sources. One does not establish
 the others. A pause need not create another artifact where existing records
@@ -1313,26 +1334,21 @@ authorized research material remains available through deliberate exact
 retrieval or reconstruction when useful.
 
 **Distinctions and relationships.** Mission owns the durable objective and
-operational envelope; the current Executive Epoch records temporary semantic
-authority in the implemented single-root model; Strategy owns attention; the
-Continuation Checkpoint carries compact
-continuity anchors but owns no semantic meaning; Mission Host owns only
-lifecycle mechanics.
+operational envelope. The Executive Epoch records temporary semantic
+authority in the direct model. Strategy owns attention. The Continuation
+Checkpoint carries compact continuity anchors but owns no semantic meaning.
+The Mission Host owns lifecycle mechanics.
 
 **Applying owners.** [Architecture](../../architecture.md) owns semantic authority
 and continuity. The [Research Workspace blueprint](../../architecture.md)
 owns identity, ledger, checkpoint, and Host application. [Status](../../operators.md)
 owns implementation truth.
 
-**Current implementation and target delta.** The current source implements the direct executive,
-Context/Evidence/Candidate/Branch/Strategy owners, exact nine-operation
-semantic surface, checkpointed successor rollover, and optional formal Session
-bridge. The genuine-smoke findings and current recovery frontier are recorded in
-[Status](../../operators.md). Source integration and runtime health do not themselves
-activate a long Mission or establish mathematical progress. Independent Role1
-and investigation executions, scoped appointments and lifetime-preserving
-succession remain selected target work. That distinction does not change the
-current wire schema, silently broaden live permissions or supply deployment.
+**Application.** Records from the direct executive's nine-operation surface,
+checkpointed rollover and optional formal Session bridge retain their exact
+meanings. Current Role1, investigation and researcher authority follows
+participant appointments and scoped assignments. [Status](../../operators.md)
+distinguishes source, qualification and deployment.
 
 ### Mission Host
 
@@ -1366,8 +1382,6 @@ unresolved effects retain their actual owners and lifecycles. Retirement
 accounts for outstanding dependencies and late outcomes without requiring the
 whole Mission to drain.
 
-Operational pause restricts actual execution at its authorized scope without
-automatically withdrawing the scientific assignment or replacing its holder.
 A deliberate pause remains in force until its authorized release. Restoring capacity alone cannot release it. The Host guide describes local control.
 
 The Host supervises participants and reconciles process effects. It does not choose the mathematics, promote a proof or decide that a line of research has stagnated. A healthy process or a high token count is insufficient evidence of progress.

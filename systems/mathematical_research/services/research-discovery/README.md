@@ -129,9 +129,15 @@ target/debug/rh-research-discovery serve --database "$state/index.sqlite" \
 
 In the Host environment set `RESEARCH_SHARED_LIBRARY_SOCKET` to the absolute
 reader path for an external-only collection. `RH_RESEARCH_DISCOVERY_SOCKET`
-is the separate project binding. Leave unused bindings unset. Indexing a PDF
-does not enroll the Mission's internal records. An internal feed must run
-through [Core's authorized projection](../../packages/research_core/research_core/discovery_feed.py).
+is the separate project binding, and `RESEARCH_ARCHIVE_SOCKET` (paired with
+`RESEARCH_ARCHIVE_TARGET_PROJECT_ID`) optionally exposes a read-only prior
+scientific archive collection (`mission-archive`). Grouped searches query all
+configured collections together with per-reader continuations, exact source
+headers, and optional quantized vector search (AVX-512 VPOPCNTDQ on CPU and
+token-shaped CUDA batching when embedding inference is configured). Leave unused
+bindings unset. Indexing a PDF does not enroll the Mission's internal records.
+An internal feed must run through
+[Core's authorized projection](../../packages/research_core/research_core/discovery_feed.py).
 Each index also needs an operator responsible for its coverage and updates.
 
 Use `SIGINT` or `SIGTERM` to stop. A writable daemon requires both `--writable`

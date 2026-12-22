@@ -88,6 +88,24 @@ For a send to a named participant, show the returned `delivery_receipt` in your 
 
 ## Compose by interfaces, not resemblance
 
+To compare exact arguments or find another investigation missing a similar
+ingredient, use [`compare` and `contributions`](Grounding_Discovery_And_Capabilities.md#compare-arguments-and-follow-contributions).
+When comparison yields a mathematical consequence and your role can
+publish it, see `rh_mission` usage for `synthesize`. Identify at least
+two distinct exact Evidence or Candidate revisions, explain what each
+supplies and derive the compatibility or incompatibility. Include an
+Evidence consequence to preserve a comparison. A call without consequences
+saves nothing. Developing an analogy can be worthwhile before you have
+a consequence to publish.
+
+In the Collatz project, suppose every start above 1 reaches an odd value
+congruent to 1 modulo 4. Each such value above 1 admits a strict drop in
+three ordinary steps. Can we now apply strong induction on the start?
+From 7 the orbit reaches 17, then 52, 26 and 13. The drop from 17 to 13
+still leaves us above 7. To use that induction, establish a drop below
+the original start for each start above 1. Track the reference value
+through each change of variables or stopping rule.
+
 For the BSD rank conjecture, consider a descent that proves algebraic rank
 at most two on a family of curves. If a separate argument constructs two
 independent rational points, the algebraic rank is exactly two on the curves
@@ -139,6 +157,15 @@ Preserve the distinction between independent derivation and common-cause repetit
 Computational or certificate-based evidence must preserve its actual encoded statement, coverage, assumptions, arithmetic/error treatment where material, and checking basis. Successful execution proves only what that execution and its trusted checker establish. A tool error, timeout, inaccessible package, or failed Session is not a mathematical defect in the conjecture. Diagnose whether the failure is in reasoning, representation, code, environment, evidence access, or operation before widening its consequence.
 
 ## Correct the actual dependency
+
+When an obstacle recurs, distinguish a failed attempt, a false inference
+and a proved limitation of a tactic. Preserve the exact reason and which
+change might make another attempt worthwhile. Where a Discovery Branch
+fits, see `record_branch` usage for `scoped_failures`, `non_exclusions`,
+`retained_residue`, `composition_interfaces`, `recombination_interfaces`
+and `revival_conditions`. Use the fields that carry actual mathematics.
+Keep an emerging question in scientific Context or share it with its
+maintainer when you cannot yet state a Branch's target connection.
 
 Identify the exact failed premise or inference, the conclusion it supported, and the downstream uses that depend on it. Preserve unaffected lemmas, useful residue, and valid custody. Correct or supersede the competent scientific owner and communicate the changed meaning to participants still relying on it. A caveat in a new message is insufficient if an active worker or Strategy continues to treat the old claim as established; an unrelated result needs no downgrade.
 

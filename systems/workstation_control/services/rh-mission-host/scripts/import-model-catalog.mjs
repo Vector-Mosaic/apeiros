@@ -4,9 +4,11 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import {
-  PINNED_CODEX_CLI_VERSION, PINNED_MODEL, PINNED_MODEL_PROVIDER, PINNED_REASONING_EFFORT,
+  PINNED_CODEX_CLI_VERSION, PINNED_MODEL, PINNED_MODEL_PROVIDER,
   PINNED_MODEL_CATALOG_RELATIVE_PATH, MODEL_RUNTIME_PROFILE_RELATIVE_PATH,
 } from '../dist/config.js'
+
+const PERSISTENT_REASONING_EFFORT = 'persistent'
 
 const root = fileURLToPath(new URL('../../../../../', import.meta.url))
 const help = 'Usage: node scripts/import-model-catalog.mjs --cache /absolute/path/to/models_cache.json\n' +
@@ -64,8 +66,8 @@ export function selectCatalog(source) {
     schema_version: 'workstation_control.rh_model_runtime_profile.v2',
     provider: PINNED_MODEL_PROVIDER,
     model: PINNED_MODEL,
-    reasoning_effort: PINNED_REASONING_EFFORT,
-    helper_reasoning_effort: PINNED_REASONING_EFFORT,
+    reasoning_effort: PERSISTENT_REASONING_EFFORT,
+    helper_reasoning_effort: PERSISTENT_REASONING_EFFORT,
     native_cli_version: PINNED_CODEX_CLI_VERSION,
     catalog_relative_path: PINNED_MODEL_CATALOG_RELATIVE_PATH,
     catalog_sha256: createHash('sha256').update(catalog).digest('hex'),

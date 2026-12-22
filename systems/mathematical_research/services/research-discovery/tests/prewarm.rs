@@ -33,6 +33,7 @@ for line in sys.stdin:
  r=json.loads(line);op=r['operation']
  with Path('calls').open('a') as f:f.write(op+'\n')
  v={'status':'ok','id':r['id'],'recipe_id':'fixture','dimensions':2}
+ if mode=='joint':v.update(reranker_recipe_id='f'*64,reranker_model_loaded=True)
  if op=='describe':v['model_loaded']=False
  elif op=='prewarm':
   if mode=='slow':
@@ -44,6 +45,8 @@ for line in sys.stdin:
   count+=1
   if count==1:v={'status':'error','id':r['id'],'error':{'code':'embedding_pressure_deferred'}}
   else:v.update(vectors=[[1.,0.]],token_counts=[2],truncated=[False])
+ elif op=='rerank':
+  v.update(scores=[0.5 for _ in r['texts']],token_counts=[2 for _ in r['texts']],truncated=[False for _ in r['texts']])
  print(json.dumps(v),flush=True)
 "#;
         EmbeddingConfig {
@@ -58,7 +61,7 @@ for line in sys.stdin:
             recipe_id: "fixture".into(),
             dimensions: 2,
             vector_encoding: VectorEncoding::Json,
-            reranker_recipe_id: None,
+            reranker_recipe_id: (mode == "joint").then(|| "f".repeat(64)),
             rerank_candidates_per_pool: None,
         }
     }
@@ -145,6 +148,109 @@ fn prewarm_distinguishes_warm_deferred_and_invalid_receipts() {
         let mut p = EmbeddingProcess::new(f.config(mode)).unwrap();
         assert_eq!(p.prewarm().unwrap_err().code, expected);
     }
+}
+
+#[test]
+fn prewarm_matches_only_the_retained_external_scope_and_keeps_live_disclosure() {
+    let f = Fixture::new();
+    let path = f.0.join("index.sqlite");
+    let mut admin = Engine::open(&path, true).unwrap();
+    admin.set_embedding_process(f.config("joint")).unwrap();
+    for (id, corpus) in [
+        ("private", "internal"),
+        ("one", "external"),
+        ("two", "external"),
+    ] {
+        let body = format!("{id} proof");
+        let digest = sha256(body.as_bytes());
+        let mut source = json!({"source_id":id,"corpus":corpus,"work_id":id,
+            "original":{"sha256":digest,"media_type":"text/plain"},"metadata":{},
+            "passages":[{"passage_id":"p","ordinal":0,"text":body,"representation":"source_text","location":{}}]});
+        if corpus == "internal" {
+            source["mission_id"] = json!("m");
+            source["source_commit"] = json!(3);
+            source["metadata"] =
+                json!({"project_id":"p","root_identity":"r","source_handle":"capture:abc@1"});
+        }
+        admin
+            .execute(json!({"operation":"ingest_source","source":source}))
+            .unwrap();
+        admin
+            .execute(
+                json!({"operation":"put_embeddings","recipe_id":"fixture","dimensions":2,
+            "items":[{"text_sha256":digest,"vector":[1.,0.]}]}),
+            )
+            .unwrap();
+        if corpus == "internal" {
+            let warm = admin.execute(json!({"operation":"prewarm"})).unwrap();
+            assert_eq!(warm["external_selection"]["state"], "no_external_records");
+        }
+    }
+    let prep = admin.execute(json!({"operation":"prewarm"})).unwrap();
+    assert_eq!(prep["external_selection"]["indexed_passages"], 2);
+    assert_eq!(
+        prep["external_selection"]["snapshot"],
+        prep["index_generation"]
+    );
+    assert_eq!(prep["external_selection"]["reused"], false);
+    assert!(prep["external_selection_seconds"].is_number());
+    assert!(prep["model_prewarm_seconds"].is_number());
+    let again = admin.execute(json!({"operation":"prewarm"})).unwrap();
+    assert_eq!(again["external_selection"]["reused"], true);
+    let mut reader = Engine::open(&path, false).unwrap();
+    reader.use_shared_search_cache(admin.shared_search_cache());
+    reader
+        .use_shared_embedding_process(admin.shared_embedding_process(), admin.embedding_identity());
+    let broad = json!({"operation":"search","matching":"combined","query":"proof",
+        "corpora":["external"],"query_vector":[1.0,0.0]});
+    let mut narrow = broad.clone();
+    narrow["source_ids"] = json!(["two"]);
+    let narrowed = reader.execute(narrow).unwrap();
+    assert_eq!(narrowed["items"].as_array().unwrap().len(), 1);
+    assert_eq!(narrowed["items"][0]["source_id"], "two");
+    let mut mixed = broad.clone();
+    mixed["corpora"] = json!(["internal", "external"]);
+    mixed["mission_id"] = json!("m");
+    mixed["project_id"] = json!("p");
+    mixed["root_identity"] = json!("r");
+    mixed["project_commit_cut"] = json!(3);
+    let mixed = reader.execute(mixed).unwrap();
+    assert_eq!(mixed["items"].as_array().unwrap().len(), 3);
+    let result = reader.execute(broad.clone()).unwrap();
+    assert_eq!(
+        result["timings"]["semantic_candidates"]["source_selection_cache_hit"],
+        true
+    );
+    let items = result["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    for item in items {
+        assert_eq!(item["source"]["corpus"], "external");
+        let literal = item["match_basis"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["channel"] == "literal")
+            .unwrap();
+        assert_eq!(literal["matched_passage"], item["handle"]);
+    }
+    admin.execute(json!({"operation":"set_source_state","source_id":"two","availability":"quarantined","notices":[]})).unwrap();
+    let mut pinned = broad.clone();
+    pinned["snapshot"] = result["snapshot"].clone();
+    pinned["matching"] = json!("description");
+    let held = reader.execute(pinned).unwrap();
+    assert_eq!(
+        held["timings"]["semantic_candidates"]["source_selection_cache_hit"],
+        true
+    );
+    assert_eq!(held["coverage"]["indexed_passages_in_selected_scope"], 2);
+    assert_eq!(held["items"].as_array().unwrap().len(), 1);
+    assert_eq!(held["items"][0]["source_id"], "one");
+    let fresh = reader.execute(broad).unwrap();
+    assert_eq!(
+        fresh["timings"]["semantic_candidates"]["source_selection_cache_hit"],
+        false
+    );
+    assert_eq!(fresh["coverage"]["indexed_passages_in_selected_scope"], 1);
 }
 
 #[test]

@@ -39,7 +39,7 @@ from .mission_operation_contract import (
 )
 from .participant_authority import authority_actor, validated_participant_binding
 from .research_model import deep_freeze, deep_thaw
-from .scientific_target import BSD, RH, for_project
+from .scientific_target import RH, for_project
 
 
 FORMAL_ROLES = frozenset({"candidate_a1_reviewer", "admission_reviewer", "admitter"})
@@ -286,7 +286,7 @@ def _target_content(service: Any, scope: Mapping[str, Any], *, permit_triaged: b
     _require_undecided_case_or_original_grant(decision, reviews, grant_id)
     review_ref = None
     if scope["role"] == "admitter":
-        if isinstance(case, IntermediateCase) and for_project(case.project_id) == BSD:
+        if isinstance(case, IntermediateCase) and for_project(case.project_id).single_review_intermediates:
             request = service._store.read_intermediate_second_judgment_request(case_ref)
             if not requires_separate_decision(case, reviews, request):
                 from .mission_interface import IntermediateSecondJudgmentUnneeded
@@ -458,6 +458,18 @@ def _actor_values(grant: Mapping[str, Any]) -> dict[str, Any]:
             "grant_id": grant["grant_id"], "grant_digest_sha256": grant["grant_digest_sha256"]}
 
 
+def _intermediate_submission_effect(project_id: str) -> str:
+    target = for_project(project_id)
+    if target.single_review_intermediates:
+        return (f"One favorable independent review ordinarily publishes the exact {target.short_name} "
+                "intermediate claim with its reasoning and qualifications. Role1 or the reviewer can "
+                "request a separate admitter by naming a pivotal issue in second_judgment_reason "
+                "before publication. A material objection blocks publication. A previously recorded "
+                "two-stage Review retains its required Decision.")
+    return ("An author-disjoint approve Decision after a separate favorable review atomically publishes "
+            "only this intermediate claim revision. The complete-target process owns the terminal verdict.")
+
+
 def _formal_usage(service: Any, grant: Mapping[str, Any]) -> Mapping[str, Any]:
     role = grant["role"]
     target = grant["case_ref"]
@@ -468,10 +480,7 @@ def _formal_usage(service: Any, grant: Mapping[str, Any]) -> Mapping[str, Any]:
                         **({"terminal_reconstruction": TERMINAL_RECONSTRUCTION_GUIDANCE}
                            if role != "candidate_a1_reviewer" and not intermediate else {}),
                         **({"submission_fields": INTERMEDIATE_REVIEW_GUIDANCE if role == "admission_reviewer" else INTERMEDIATE_DECISION_GUIDANCE,
-                            "submission_effect": (
-                                "One favorable independent review ordinarily publishes the exact BSD intermediate claim with its reasoning and qualifications. Role1 or the reviewer can request a separate admitter by naming a pivotal issue in second_judgment_reason before publication. A material objection blocks publication. A previously recorded two-stage Review retains its required Decision."
-                                if for_project(service.project_id) == BSD else
-                                "An author-disjoint approve Decision after a separate favorable review atomically publishes only this intermediate claim revision. The complete-target process owns the terminal verdict.")}
+                            "submission_effect": _intermediate_submission_effect(service.project_id)}
                            if intermediate else {}),
                         "target": deep_thaw(grant["candidate_ref"] if role == "candidate_a1_reviewer" else grant["case_ref"]),
                         "target_retrieval_handle": (
@@ -634,8 +643,9 @@ def _submit_admission(service: Any, parsed: Mapping[str, Any], grant: Mapping[st
         baseline = _intermediate_baseline(service)
     else:
         case = service._store.read_complete_claim_admission_case(case_ref)
-    if "second_judgment_reason" in parsed and (not intermediate or for_project(case.project_id) != BSD):
-        _fail("admission_second_judgment_ineligible", "Only a BSD intermediate Review accepts a pivotal issue for a second judgment.")
+    target = for_project(case.project_id)
+    if "second_judgment_reason" in parsed and (not intermediate or not target.single_review_intermediates):
+        _fail("admission_second_judgment_ineligible", "Only an eligible intermediate Review accepts a pivotal issue for a second judgment.")
     actor = AdmissionActorProvenance(role=ADMISSION_REVIEWER_ROLE if reviewing else ADMISSION_ADMITTER_ROLE,
         identity=authority_actor(authority), thread_id=authority.native_thread_id, **_actor_values(grant))
     def resolve_citation(value: Mapping[str, Any]) -> AdmissionOwnerRevisionRef:
@@ -652,7 +662,7 @@ def _submit_admission(service: Any, parsed: Mapping[str, Any], grant: Mapping[st
              "candidate_revision": case.candidate_ref.revision, "candidate_digest": case.candidate_ref.digest_sha256,
              "case_id": case_ref.evidence_id, "case_digest": case_ref.payload_sha256, "grant_id": actor.grant_id}
     if intermediate:
-        common["target_selector"] = for_project(case.project_id).selector
+        common["target_selector"] = target.selector
         scope["grant_project_commit_cut"] = grant["project_commit_cut"]
     if reviewing:
         prior = AdmissionEvidenceRef.from_payload(grant["review_ref"]) if grant["review_ref"] is not None else None
@@ -661,7 +671,7 @@ def _submit_admission(service: Any, parsed: Mapping[str, Any], grant: Mapping[st
                        parsed.get("objection_resolutions", ()), resolve_citation)}
         if intermediate:
             original = next((r for r in previous_reviews if r.reviewer.grant_id == actor.grant_id), None)
-            policy = "single_review" if for_project(case.project_id) == BSD else None
+            policy = "single_review" if target.single_review_intermediates else None
             record = IntermediateReview(**details, review_policy=original.review_policy if original else policy,
                                         second_judgment_reason=parsed.get("second_judgment_reason"))
             if prior is not None:
@@ -751,13 +761,14 @@ def open_participant_admission_case(service: Any, request: Mapping[str, Any], *,
         _fail("participant_formal_permission_denied", "Opening a formal Case requires the current Role1 holder.")
     if "case_ref" in parsed:
         case_ref = service._admission_ref_from_selector(parsed["case_ref"])
-        if for_project(service.project_id) != BSD or not case_ref.evidence_id.startswith(INTERMEDIATE_CASE_PREFIX):
-            _fail("admission_second_judgment_ineligible", "A second judgment request names an exact BSD intermediate Case.")
+        target = for_project(service.project_id)
+        if not target.single_review_intermediates or not case_ref.evidence_id.startswith(INTERMEDIATE_CASE_PREFIX):
+            _fail("admission_second_judgment_ineligible", "Select an exact intermediate Case eligible for a second judgment.")
         case = service._store.read_intermediate_case(case_ref)
         if case.mission_id != service._mission_id or case.project_id != service.project_id:
             _fail("participant_formal_case_mismatch", "The selected Case belongs to another Mission.")
         record = IntermediateSecondJudgmentRequest(candidate_ref=case.candidate_ref, case_ref=case_ref,
-            requested_by=authority.binding, second_judgment_reason=parsed["second_judgment_reason"], target_selector=BSD.selector)
+            requested_by=authority.binding, second_judgment_reason=parsed["second_judgment_reason"], target_selector=target.selector)
         outcome = service._store.request_intermediate_second_judgment(record=record,
             baseline_snapshot=_intermediate_baseline(service), participant_authority=authority.to_mapping(),
             lease=service._writer_lease(), actor=authority_actor(authority),

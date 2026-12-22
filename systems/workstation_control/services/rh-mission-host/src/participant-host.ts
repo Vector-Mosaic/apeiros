@@ -1,4 +1,4 @@
-import { BSD_PROJECT_ID, RH_PROJECT_ID, scientificProject } from './scientific-project.js'
+import { RH_PROJECT_ID, scientificProject } from './scientific-project.js'
 import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -41,7 +41,8 @@ import {
 } from './participant-peer-discuss.js'
 import { commissionReviewGuide, commissionReviewOperation, ParticipantReviewCommission } from './participant-review-commission.js'
 import { exactOwnerRetrievalHandle, intermediateCaseKindRefusal, intermediateSecondJudgmentUnneeded, missionLaunchContract, modelMissionCall, modelMissionUsage, ownerTimingObserver, participantFormalGrantRefusal, participantRequestCorrection, participantResearchReadCorrection, participantShapeRejectedBeforeDispatch, requireMissionHostSnapshot } from './mission-host.js'
-import { openingMissionHandle, planOpeningDelivery } from './opening-delivery.js'
+import { openingMissionHandle } from './opening-delivery.js'
+import { PREVIEW_EXECUTION, prospectiveOpening, renderParticipantOpening, type OpeningRecord, type ProspectiveOpening } from './participant-opening.js'
 import { ParticipantSendRequestError, participantDigest, participantMessageId, type ParticipantCommunications, type ParticipantInputOpportunity } from './participant-communications.js'
 import { ParticipantAdmissionDeniedError } from './participant-control.js'
 import { ParticipantTimings, timedParticipantTool, timeParticipantStage, type WriterTimings } from './participant-timing.js'
@@ -51,6 +52,11 @@ import { ParticipantA1Archive, a1ArchiveIntent, type A1ArchiveInputs, type A1Sci
 import { formalCorrections, formalCorrection, role1ProofNotices, type Role1ProofNotice } from './participant-proof-attention.js'
 import { ParticipantInstructionBindingError, effectiveParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
 import { effectiveParticipantModelRequest, type ParticipantModelPolicy } from './participant-model-policy.js'
+import { requireApeirosResearch, requireApeirosTurn } from './apeiros-research.js'
+import {
+  continuationRequest, continuedTurnTerminal, continuesResearch, continuingRole, controlAction,
+  researchControlGuide, samplingDelay, turnScope, turnSubmission, type TurnEvent, type TurnProgress, type TurnSubmission,
+} from './participant-continuation.js'
 import { deliverCurrentMissionPurpose, deliverParticipantRuntimePolicy, deliverHeldCalculationUpdate, deliverHeldHelperRecovery } from './participant-runtime-policy.js'
 import type { ParticipantNotifications } from './participant-notifications.js'
 import { ParticipantDirectionCustody, type ParticipantDirectionRecord } from './participant-directions.js'
@@ -60,6 +66,7 @@ import { ParticipantHelperRetirement } from './participant-helper-retirement.js'
 import { helperRecoveryText, interruptedDirectHelpers, parkedDirectHelpers } from './participant-helper-recovery.js'
 import { readVerifiedMaterialRetirement, role1GoalCorrection, validateParticipantRecoveryReferences } from './participant-stopped-recovery.js'
 import { researchPageImages } from './research-page-images.js'
+import { discoveryGuidance } from './research-reader-guidance.js'
 import {
   ParticipantStateStore, participantRequestBindingMetadata, isCollectionSettled, role1ResponsibilityId, type ParticipantExecutionRecord, type ParticipantRole, type ParticipantClosedNativeCustody,
 } from './participant-state.js'
@@ -101,6 +108,7 @@ export interface ParticipantBoundaryFactory {
 
 /** Operational restrictions are independent of scientific authority and proof state. */
 export interface ParticipantOperationalControl {
+  admitTurn?(reserve: () => Promise<boolean>): Promise<boolean>
   admit<T>(admission: () => Promise<T>, order?: 'ordered' | 'scientific_material', timings?: WriterTimings,
     waiting?: AbortSignal): Promise<T>
   settle<T>(settlement: () => Promise<T>, order?: 'ordered' | 'scientific_material' | 'materialization', timings?: WriterTimings): Promise<T>
@@ -415,10 +423,25 @@ function nativeCompletionHasWork(actual: ManagedParticipantState): boolean {
   return helpers.some(nativeCompletionHasWork)
 }
 
+function currentResearchBinding(e: ParticipantExecutionRecord, actual: ManagedParticipantState): boolean {
+  return continuesResearch(e) && actual.mode === 'turn' && actual.freshness === 'fresh'
+    && actual.threadId === e.nativeThreadId && actual.executionId === e.executionId && !actual.internalHelperParentThreadId
+    && actual.control?.custodyId === e.nativeCustodyId && actual.control.executionId === e.executionId
+    && actual.control.managedContinuation === 'compare_and_start_v1' && !actual.control.unsupportedReason
+    && (e.continuation.retainedGoal ? actual.goal?.objective === e.request.objective
+      && ['paused', 'usageLimited'].includes(actual.goal.status) : actual.goal === null)
+}
+
 function drainedNativeCompletion(execution: ParticipantExecutionRecord, actual: ManagedParticipantState): boolean {
-  const terminal = actual.mode === 'turn' ? actual.latestTurn?.status === 'completed' : actual.goal?.status === 'complete'
+  const terminal = continuesResearch(execution) ? currentResearchBinding(execution, actual) && continuedTurnTerminal(execution, actual)
+      && !actual.control?.blockedTools
+    : actual.mode === 'turn' ? actual.latestTurn?.status === 'completed' : actual.goal?.status === 'complete'
+  return terminal && drainedResearchWork(execution, actual)
+}
+
+function drainedResearchWork(execution: ParticipantExecutionRecord, actual: ManagedParticipantState): boolean {
   const currentHelpers = new Set(actual.internalHelpers?.map(helper => helper.threadId) ?? [])
-  return terminal && !nativeCompletionHasWork(actual)
+  return !nativeCompletionHasWork(actual)
     && nativeOutputCollections(execution).every(isCollectionSettled)
     && Object.values(execution.nativeHelpers ?? {}).every(helper => currentHelpers.has(helper.nativeThreadId)
       || helper.closedNativeCustodies[helper.nativeCustodyId] !== undefined)
@@ -469,7 +492,7 @@ function settledClosedParkedExecution(execution: ParticipantExecutionRecord): bo
   if (participant === null || participant.goalStatus === 'complete') return false
   const latestTurn = participant.latestTurn !== null && typeof participant.latestTurn === 'object'
     && !Array.isArray(participant.latestTurn) ? participant.latestTurn as JsonObject : null
-  if (execution.request.mode === 'turn' && latestTurn?.status === 'completed') return false
+  if (!continuesResearch(execution) && execution.request.mode === 'turn' && latestTurn?.status === 'completed') return false
   return true
 }
 
@@ -630,7 +653,7 @@ function isIndependentParticipantRead(call: DynamicToolCall, context: GoalEpochO
   // acknowledgement sees a fresh cut, subject to any selected revision/cursor.
   if (call.tool === 'rh_mission') return (request.operation === 'orient' && keys.length === 0)
     || (request.operation === 'retrieve' && typeof request.input.mode === 'string' && request.input.mode.length > 0)
-  if (request.operation === 'read' || request.operation === 'list') return true
+  if (request.operation === 'read' || request.operation === 'list' || request.operation === 'preview_opening') return true
   if (request.operation !== 'original_operation' || keys.length !== 1) return false
   const id = request.input.operation_id
   const execution = context.executionId
@@ -748,6 +771,7 @@ export class ParticipantMissionHost {
     boundaryClosed: boolean; originalCustodyParked: boolean;
   }>()
   private readonly nativeChanged = new Set<string>()
+  private readonly researchReadDue = new Map<string, number>()
   private readonly liveIncompleteOutputContinued = new Map<string, Set<string>>()
   private readonly suspendRecheckBackoff = new Map<string, { dueAt: number; delayMs: number; key: string }>()
   private readonly deferredRunningReports = new Set<string>()
@@ -825,20 +849,20 @@ export class ParticipantMissionHost {
   // A resumed native thread retains the dynamic tool schema it was created with.
   // Its organization envelope can carry missing arguments to the same formal owner.
   private retainedAdmissionGuide(execution: ParticipantExecutionRecord): JsonObject | null {
-    const bsd = this.config.projectId === BSD_PROJECT_ID
+    const { reviewPublishesIntermediate } = scientificProject(this.config.projectId)
     if (execution.role === 'role1') {
       const opener = execution.request.dynamicTools.find(tool => tool.name === 'rh_mission_admission_open')
       const current = this.config.participantAdmissionCaseInputSchema
       if (!opener || isDeepStrictEqual(opener.inputSchema, current)) return null
-      if (!bsd && !isDeepStrictEqual(opener.inputSchema, this.config.admissionCaseInputSchema)) return null
+      if (!reviewPublishesIntermediate && !isDeepStrictEqual(opener.inputSchema, this.config.admissionCaseInputSchema)) return null
       const branches = current.oneOf as JsonObject[]
       const candidate = { ...branches[0], required: ['candidate_ref', 'intermediate'] }
       return { tool: 'rh_mission_organization', operation: 'open_intermediate_admission_case',
-        input_schema: bsd ? { oneOf: [candidate, branches[1]] } : candidate,
+        input_schema: reviewPublishesIntermediate ? { oneOf: [candidate, branches[1]] } : candidate,
         meaning: 'Open intermediate review of an exact lemma or mathematical_statement Candidate with its predecessor claim, dependencies and reason. If a construction yields a proposition worth reviewing, first preserve it as a linked Candidate with its proof, scope, sources and qualifications.'
-          + (bsd ? ' To request a second independent judgment before publication, supply second_judgment_reason at opening, or send the exact open case_ref and second_judgment_reason.' : '') }
+          + (reviewPublishesIntermediate ? ' To request a second independent judgment before publication, supply second_judgment_reason at opening, or send the exact open case_ref and second_judgment_reason.' : '') }
     }
-    if (bsd && execution.role === 'admission_reviewer') {
+    if (reviewPublishesIntermediate && execution.role === 'admission_reviewer') {
       const tool = execution.request.dynamicTools.find(tool => tool.name === 'rh_mission_admission')
       if (!tool) return null
       const reviewBranch = (schema: unknown) => {
@@ -993,6 +1017,11 @@ export class ParticipantMissionHost {
     return meta !== null && isFormalReviewPeerGated(meta.role, meta.targetIdentity, this.currentRole1Collaboration)
   }
 
+  /** This is a property of the role, independent of profiles and persisted requests. */
+  protected managesResearch(role: ParticipantRole): boolean {
+    return continuingRole(role)
+  }
+
   private modelPolicyFor(role: ParticipantRole, formalTargetIdentity?: string | null): ParticipantModelPolicy {
     if (this.currentRole1Collaboration.mode === 'paired') {
       if (role === 'role1') {
@@ -1007,10 +1036,11 @@ export class ParticipantMissionHost {
         }
       }
     }
-    return this.config
+    return { ...this.config, role, role1Collaboration: this.currentRole1Collaboration }
   }
 
-  private async organizationUsage(input: JsonObject, binding: ParticipantBinding, signal: AbortSignal, guide: JsonObject | null, mayCommission: boolean, peerDiscussGuide: JsonObject | null = null): Promise<JsonObject> {
+  private async organizationUsage(input: JsonObject, binding: ParticipantBinding, signal: AbortSignal, guide: JsonObject | null,
+    mayCommission: boolean, peerDiscussGuide: JsonObject | null = null, continuation?: JsonObject): Promise<JsonObject> {
     const target = input.for_operation
     const full = Object.keys(input).length === 0
     const targeted = Object.keys(input).length === 1 && typeof target === 'string'
@@ -1018,7 +1048,7 @@ export class ParticipantMissionHost {
     const selected = guide !== null && target === guide.operation
     const commission = mayCommission && target === commissionReviewOperation
     const peerDiscuss = peerDiscussGuide !== null && target === PEER_DISCUSS_ORGANIZATION_OPERATION
-    if (targeted && !original && !selected && !commission && !peerDiscuss) {
+    if (targeted && !original && !selected && !commission && !peerDiscuss && !(continuation && target === 'continuation')) {
       return this.bridge.readOrganization({ mode: 'usage', for_operation: target }, binding, signal)
     }
     // The Host-only entries and syntax corrections require the same current
@@ -1035,6 +1065,8 @@ export class ParticipantMissionHost {
     if (commission) return commissionReviewGuide
     if (peerDiscuss) return peerDiscussGuide!
     const guides: JsonObject = { ...index, original_operation_read: originalGuide }
+    if (continuation && target === 'continuation') return continuation
+    if (continuation) guides.continuation = continuation
     if (mayCommission) guides[commissionReviewOperation] = commissionReviewGuide
     if (peerDiscussGuide !== null) guides[PEER_DISCUSS_ORGANIZATION_OPERATION] = peerDiscussGuide
     if (guide) {
@@ -1042,6 +1074,61 @@ export class ParticipantMissionHost {
       guides[guide.operation === 'open_intermediate_admission_case' ? 'intermediate_admission_case' : 'intermediate_review_submission'] = guide
     }
     return guides
+  }
+
+  private async decideContinuation(e: ParticipantExecutionRecord, call: DynamicToolCall, input: JsonObject, originalId: string,
+    signal: AbortSignal): Promise<JsonObject> {
+    const refuse = (message: string): JsonObject => ({ status: 'error', error: { code: 'continuation_request_invalid', message } })
+    if (!continuesResearch(e) || call.threadId !== e.nativeThreadId || !call.turnId) return refuse('Only a continuing root can decide its own turn.')
+    const action = controlAction(e.role, input)
+    if (!action) return { ...refuse('Choose an available action. Supply a reason of 1–2000 characters only for wait or finish.'), usage: researchControlGuide(e.role) }
+    if (action === 'status') return { status: 'ok', state: e.turnProgress?.state, decision: e.turnProgress?.decision?.action ?? null }
+    const boundary = this.boundaries.get(e.executionId)
+    const live = await boundary?.readManagedParticipantState(call.threadId)
+    if (!boundary || !live || !currentResearchBinding(e, live) || live.activeTurnId !== call.turnId
+        || live.control?.held !== false || live.lifecycle !== 'active') {
+      return refuse('This turn is no longer the current active root.')
+    }
+    const scope = turnScope(this.currentAssignmentInstructions(e))
+    const changed = await this.requireControl().admit(() => this.state.updateExecution(e.executionId, current => {
+      if (!continuesResearch(current) || signal.aborted || !this.authorNoticeAllowed(current) || this.boundaries.get(e.executionId) !== boundary
+          || current.nativeThreadId !== call.threadId || current.nativeCustodyId !== e.nativeCustodyId
+          || turnScope(this.currentAssignmentInstructions(current)) !== scope || current.phase === 'completed') return false
+      const p = current.turnProgress!
+      // Direction delivery clears choices made before the held revision.
+      // The new turn can act before its wake notification is reconciled.
+      if (p.state === 'waiting') p.state = 'active'
+      delete p.revisionPending
+      if (action === 'continue') delete p.decision
+      else p.decision = { action, turnId: call.turnId, scope, operationId: originalId }
+      current.updatedAt = new Date().toISOString()
+      return true
+    }))
+    return changed ? { status: 'ok', operation_id: originalId, decision: action === 'continue' ? null : action,
+      effect: 'This choice applies after clean completion of this turn and drainage of outstanding work. It sends no message.' }
+      : refuse('Turn, assignment or admission changed. Check current authority.')
+  }
+
+  /** Correspondence admission, unlike a polling opportunity or injected
+   * developer policy, can invalidate a choice even within the same turn. */
+  async confirmParticipantInput(executionId: string, nativeTurnId: string | null): Promise<void> {
+    const before = this.lookupExecution(executionId)
+    if (!before || !continuesResearch(before) || before.phase === 'completed') return
+    const decision = before.turnProgress?.decision
+    if (decision) {
+      await this.state.updateExecution(executionId, current => {
+        const p = current.turnProgress
+        if (!p || current.phase === 'completed' || p.decision?.operationId !== decision.operationId) return
+        // A late receipt for another turn cannot cancel this decision. The
+        // fresh read below supersedes it if a new turn actually started.
+        if (nativeTurnId !== null && nativeTurnId !== decision.turnId) return
+        delete p.decision
+        if (p.state === 'waiting' || p.state === 'draining') p.state = 'starting'
+        current.updatedAt = new Date().toISOString()
+      })
+    }
+    this.nativeChanged.add(executionId)
+    this.wake()
   }
 
   private missionProjection(role?: ParticipantRole): MissionHostConfig['missionModelProjection'] {
@@ -1461,10 +1548,29 @@ export class ParticipantMissionHost {
     this.work.set(key, promise)
   }
 
-  private async constructRequest(launch: RecordRead, executionId: string, workspaceRoot: string): Promise<{
-    request: ManagedParticipantRequest; role: ParticipantRole; responsibilityId: string; assignmentId: string | null; portions: Array<{ handle: string; text: string }>
-  }> {
-    const participant = this.row('participant', text(launch.document.participant_id, 'launch participant')).document
+  private async previewOpening(input: JsonObject, binding: ParticipantBinding, operationId: string, signal: AbortSignal,
+    timings?: ParticipantTimings): Promise<JsonObject> {
+    const operation = input.operation
+    const fields = input.input as JsonObject
+    if (Object.keys(input).length !== 2 || (operation !== 'assign_work' && operation !== 'establish_investigation')
+        || !fields || typeof fields !== 'object' || Array.isArray(fields) || Object.hasOwn(fields, 'opening_preview_sha256')
+        || (operation === 'assign_work' && (fields.role !== 'researcher' || fields.parent_assignment_id !== null))) {
+      return { status: 'read_failed', error: { code: 'opening_preview_request_invalid',
+        message: 'Put the proposed operation and its complete input inside preview_opening input. Preview only a new investigation or top-level researcher. Omit opening_preview_sha256 until actual creation.' },
+        correction: { usage_call: { tool: 'rh_mission_organization', arguments: { operation: 'usage', input: { for_operation: 'preview_opening' } } } } }
+    }
+    const request = { operation_id: operationId, operation, input: fields }
+    const proposed = await timeParticipantStage(timings, 'bridge_call', () =>
+      this.bridge.readOrganization({ mode: 'prepare_operation', request }, binding, signal))
+    const proposal = prospectiveOpening(proposed, this.config.missionId, operationId, operation, fields)
+    const built = await this.constructRequest(proposal.launch, PREVIEW_EXECUTION,
+      path.join(this.config.goalsRoot, `participant-${PREVIEW_EXECUTION}`), undefined, proposal)
+    return { status: 'proposed_only', permission_effect: 'none', preview: built.preview }
+  }
+
+  private async constructRequest(launch: OpeningRecord, executionId: string, workspaceRoot: string,
+    authorizedContext?: unknown, proposal?: ProspectiveOpening) {
+    const participant = proposal?.participant ?? this.row('participant', text(launch.document.participant_id, 'launch participant')).document
     const role = text(participant.role, 'participant role') as ParticipantRole
     if (!['role1', 'executive', 'researcher', 'helper', 'advisory', 'candidate_a1_reviewer', 'admission_reviewer', 'admitter', 'closeout'].includes(role)) throw new Error('Unrecognized participant role')
     const responsibilityId = text(participant.responsibility_id, 'participant responsibility')
@@ -1473,12 +1579,12 @@ export class ParticipantMissionHost {
     if (closeout !== (this.closeoutAssignmentId !== null) || (closeout && assignmentId !== this.closeoutAssignmentId)) {
       throw new Error('Participant launch differs from the admitted research or end-stage runtime')
     }
-    const targetRecord = this.row(text(launch.document.target_kind, 'launch target kind'), text(launch.document.target_id, 'launch target'))
+    const targetRecord = proposal?.target ?? this.row(text(launch.document.target_kind, 'launch target kind'), text(launch.document.target_id, 'launch target'))
     const target = targetRecord.document
     const instruction = text(assignmentId === null ? target.mandate : target.instructions, 'assigned scientific purpose')
     const snapshot = requireMissionHostSnapshot(await this.bridge.hostSnapshot(), this.config)
     const contract = missionLaunchContract(snapshot.current_state as unknown as JsonObject, this.config)
-    this.updateRole1CollaborationFromSnapshot(snapshot)
+    if (!proposal) this.updateRole1CollaborationFromSnapshot(snapshot)
     const continuity = {
       schema_version: 'workstation_control.rh_participant_continuity.v1',
       participant_id: participant.record_id, execution_id: executionId, role,
@@ -1491,27 +1597,32 @@ export class ParticipantMissionHost {
     // Executive inheritance is the selected scientific account. A subordinate
     // receives its actual assignment and exact source handles, not an automatic
     // copy of its supervisor's entire conversation or a reviewer's conclusion.
-    const executive = role === 'role1' || role === 'executive'
     const specialist = ['candidate_a1_reviewer', 'admission_reviewer', 'admitter'].includes(role)
     const formalScope = specialist && target.formal_scope != null ? object(target.formal_scope, 'formal assignment scope') : null
     const formalTargetIdentity = this.extractFormalScopeFields(target).targetIdentity
     const formalPeerGated = isFormalReviewPeerGated(role, formalTargetIdentity, this.currentRole1Collaboration)
-    const opening = executive
-      ? planOpeningDelivery(snapshot.executive_orientation as unknown as JsonObject, continuity, workspaceRoot)
-      : { initialContextText: JSON.stringify({ participant_continuity: continuity, assignment: target,
-          ...(formalScope ? { target_retrieval_handle: exactOwnerRetrievalHandle(object(formalScope.target, 'formal assignment target')) } : {}),
-          ...(specialist ? { first_formal_call: formalPacketOpening(
-            role === 'candidate_a1_reviewer' ? 'rh_mission_a1_review' : 'rh_mission_admission') } : {}),
-          scientific_read: { tool: 'rh_mission_research_read', arguments: { mode: 'usage' } },
-          meaning: 'The assignment is an attributed request, not mathematical authority. Shared scientific records remain available through deliberate exact reads.' }), portions: [] }
+    const assignment = { assignment: target,
+      ...(formalScope ? { target_retrieval_handle: exactOwnerRetrievalHandle(object(formalScope.target, 'formal assignment target')) } : {}),
+      ...(specialist ? { first_formal_call: formalPacketOpening(
+        role === 'candidate_a1_reviewer' ? 'rh_mission_a1_review' : 'rh_mission_admission') } : {}),
+      scientific_read: { tool: 'rh_mission_research_read', arguments: { mode: 'usage' } },
+      meaning: 'The assignment is an attributed request, not mathematical authority. Shared scientific records remain available through deliberate exact reads.' }
     const { instructionHierarchy, roleInstructions } = resolveParticipantInstructions(this.config.repoRoot, role, this.config.projectId)
-    const mode = role === 'helper' || role === 'advisory' || specialist ? 'turn' : 'goal'
+    const research = this.managesResearch(role)
+    if (research) requireApeirosResearch(this.config)
+    const mode = research || role === 'helper' || role === 'advisory' || specialist ? 'turn' : 'goal'
     let tools: DynamicToolSpec[] = [
       ORGANIZATION_TOOL,
       { type: 'function', name: 'rh_mission', description: closeout
         ? 'Exact admitted-result final Strategy. Begin with operation=usage,input={}. Only record_strategy with closeout is permitted; no ordinary research or historical Epoch checkpoint.'
         : 'Role-authorized scientific Mission owner. Begin with operation=usage,input={}. Direct contribution is distinct from revision of maintained shared understanding. The shared owner resolves your current responsibility; original native lineage is not permission. Legacy terminal Executive Epoch checkpoint is unavailable; participant lifecycle uses its own organization and operational owners.', inputSchema: this.missionProjection(role).inputSchema },
-      { type: 'function', name: 'rh_mission_research_read', description: `Shared scientific discovery and exact-source reading. Begin with mode=usage. ${scientificProject(this.config.projectId).proofGuidance} discover defaults to indexed text; discover_batch groups text/literal queries without embeddings. Vector matching is explicitly optional. In Code Mode the ordinary reader assembles this one result before you select fields. Use tools.rh_mission_research_read.firstPage(request) for explicit byte paging. When showing a hit's title, keep hit.complete_record_read ?? hit.read and pass that selection to mode=retrieve for its source. Read full source context before reliance. Reads do not confer scientific writing or directing authority.`, inputSchema: this.config.researchReadRequestSchema },
+      { type: 'function', name: 'rh_mission_research_read', description: [
+        'Shared scientific discovery and exact-source reading.',
+        discoveryGuidance(this.config.researchReadRequestSchema, true),
+        scientificProject(this.config.projectId).proofGuidance,
+        'Code Mode assembles one result before you select fields. Use tools.rh_mission_research_read.firstPage(request) for explicit byte paging.',
+        "When showing a hit's title, keep hit.complete_record_read ?? hit.read and pass that selection to mode=retrieve for its source. Read full source context before reliance. Reads do not confer scientific writing or directing authority.",
+      ].join(' '), inputSchema: this.config.researchReadRequestSchema },
       PAGE_TOOL, { ...PAGE_TOOL, name: 'rh_mission_research_read_page' },
       { type: 'function', name: 'rh_mission_inspect', description: 'Inspect authorized responsibilities, participants, expressed activity and exact retained content. Begin with mode=usage. Projections and messages are evidence with stated coverage; absence is not a conclusion about hidden reasoning or unseen work.', inputSchema: { type: 'object', additionalProperties: true } },
       { type: 'function', name: 'rh_mission_message', description: 'Communicate with an exact participant or a continuing responsibility. Use pack_files and unpack_files to share exact research files. Begin with operation=usage; mode also works. For a personal send, display delivery_receipt (state and any alternative.target). A message ID alone confirms storage. Only the sender chooses a new addressee. Delivery does not establish comprehension or resolution.', inputSchema: { type: 'object', additionalProperties: true } },
@@ -1528,9 +1639,7 @@ export class ParticipantMissionHost {
         properties: { operation_id: { type: 'string' } }, required: ['operation_id'], additionalProperties: false } },
         required: ['operation', 'input'], additionalProperties: false },
     })
-    return {
-      role, responsibilityId, assignmentId, portions: [...opening.portions],
-      request: effectiveParticipantModelRequest({
+    const base: ManagedParticipantRequest = {
         executionId, mode, allowInternalHelpers: true, objective: mode === 'goal'
           ? participantGoalObjective(instruction, this.config.missionId, responsibilityId, assignmentId, this.config.projectId) : instruction,
         developerInstructions: [
@@ -1545,15 +1654,15 @@ export class ParticipantMissionHost {
           'Use exact private pages for selected opening portions and large results. A descriptor, unread portion or partial page is not examined mathematics. Shared scientific reads can deliberately expand beyond inherited selection.',
         ].join('\n'),
         instructionHierarchy,
-        // Executive orientation carries the Mission-wide account. For other
-        // workers the opening already contains the complete assignment record.
-        initialContextText: executive
-          ? `${opening.initialContextText}\nActual assigned purpose:\n${JSON.stringify({ instructions: instruction })}`
-          : opening.initialContextText,
         ...(mode === 'turn' ? { initialInput: { deliveryId: `initial-${executionId}`, text: instruction } } : {}),
         dynamicTools: tools, environments: [{ environmentId: 'local', cwd: workspaceRoot }], selectedCapabilities: contract.selectedCapabilities,
-      }, this.modelPolicyFor(role, formalTargetIdentity), instruction),
-    }
+      }
+    const request = effectiveParticipantModelRequest(research ? continuationRequest(base, role) : base,
+      this.modelPolicyFor(role, formalTargetIdentity), instruction)
+    if (research) requireApeirosTurn(request)
+    const opening = renderParticipantOpening({ role, launch, target: targetRecord, authorizedContext, proposal,
+      snapshot, continuity, assignment, instruction, request, workspaceRoot, repoRoot: this.config.repoRoot })
+    return { role, responsibilityId, assignmentId, ...opening }
   }
 
   private async launch(launch: RecordRead): Promise<void> {
@@ -1563,7 +1672,9 @@ export class ParticipantMissionHost {
     const executionId = randomUUID()
     const dispatchId = randomUUID()
     const workspaceRoot = path.join(this.config.goalsRoot, `participant-${executionId}`)
-    const built = await this.constructRequest(launch, executionId, workspaceRoot)
+    // Stage the elected account without copying an unsolicited full Strategy
+    // into a fresh investigator's dispatch. Core revalidates it before delivery.
+    const built = await this.constructRequest(launch, executionId, workspaceRoot, launch.document.initial_context)
     const dispatchOperationId = operationId(executionId, 'authorize-dispatch')
     const dispatchRequest = { operation_id: dispatchOperationId, operation: 'authorize_dispatch', input: {
       launch_id: launch.record_id, expected_revision: launch.revision, expected_payload_digest: launch.payload_digest, dispatch_id: dispatchId,
@@ -1576,6 +1687,7 @@ export class ParticipantMissionHost {
         participantId: text(launch.document.participant_id, 'launch participant'), executionId, nativeThreadId: null, nativeCustodyId: null, nativeCodeModeCollections: {}, closedNativeCustodies: {},
         launchId: launch.record_id, dispatchId, responsibilityId: built.responsibilityId, assignmentId: built.assignmentId,
         role: built.role, workspaceRoot, phase: 'dispatch_prepared', request: built.request,
+        ...(built.request.continuation ? { continuation: built.request.continuation, turnProgress: { state: 'starting' as const } } : {}),
         originalOperationId: dispatchOperationId, dispatchRequest, formalGrant: null, observationIncarnations: [], openingPortions: built.portions, disposition: 'prepare',
         failure: null, lastNativeState: null, createdAt: now, updatedAt: now,
       }
@@ -1605,7 +1717,8 @@ export class ParticipantMissionHost {
       return
     }
     await this.refreshExecutionAuthority(execution)
-    const built = await this.constructRequest(this.row('launch', execution.launchId), execution.executionId, execution.workspaceRoot)
+    const built = await this.constructRequest(this.row('launch', execution.launchId), execution.executionId, execution.workspaceRoot,
+      result(admitted).initial_context)
     await this.updateExecution(execution.executionId, { phase: 'dispatch_authorized', request: built.request, openingPortions: built.portions })
   }
 
@@ -1652,11 +1765,12 @@ export class ParticipantMissionHost {
       }
       await this.reconcileHelperCustody(executionId, actual)
     }
-    await this.requireControl().settle(async () => {
+    const boundContext = await this.requireControl().settle(async () => {
       const committed = await this.retainedOrganizationOperation({ operation_id: operationId(executionId, 'bind-materialization'), operation: 'bind_materialization', input: {
         launch_id: execution.launchId, dispatch_id: execution.dispatchId, execution_id: executionId, native_thread_id: threadId,
       } })
       this.applyChanges(committed)
+      return result(committed).initial_context
     }, execution.nativeThreadId === null && !this.activeDirections.size && !this.pendingDirections.size ? 'materialization' : 'ordered')
     // An idempotent bind returns the ORIGINAL outcome. Refresh current target
     // authority before activation; a later withdrawal must still reach it.
@@ -1671,8 +1785,11 @@ export class ParticipantMissionHost {
       const currentPurpose = text(execution.assignmentId === null ? target.mandate : target.instructions, 'current activation purpose')
       const currentObjective = execution.request.mode === 'goal'
         ? participantGoalObjective(currentPurpose, this.config.missionId, execution.responsibilityId, execution.assignmentId, this.config.projectId) : currentPurpose
-      if (currentObjective !== execution.request.objective) {
-        const built = await this.constructRequest(launch, executionId, execution.workspaceRoot)
+      // A new maintenance obligation can change the effective opening even
+      // with unchanged Goal text. Only a genuine first activation may re-render.
+      if (currentObjective !== execution.request.objective || launch.document.initial_context !== undefined
+          || launch.document.opening_preview_sha256 !== undefined) {
+        const built = await this.constructRequest(launch, executionId, execution.workspaceRoot, boundContext)
         await this.updateExecution(executionId, { request: built.request, openingPortions: built.portions })
         activation = { objective: built.request.objective, initialContextText: built.request.initialContextText, initialInput: built.request.initialInput }
       }
@@ -1683,7 +1800,7 @@ export class ParticipantMissionHost {
         activation = { ...activation, initialContextText: `${text(opening, 'participant opening')}\nOne-time succession note:\n${launch.document.opening_note}` }
       }
     } else if ('activation' in identity && identity.activation === 'recover' && identity.nativeGoalState === 'absent'
-        && execution.request.mode === 'goal' && Array.from(execution.request.objective).length > 4000) {
+        && !continuesResearch(execution) && execution.request.mode === 'goal' && Array.from(execution.request.objective).length > 4000) {
       const originalPurpose = execution.request.objective
       const retainedPurpose = `\nActual assigned purpose:\n${JSON.stringify({ instructions: originalPurpose })}`
       if (!execution.request.initialContextText?.endsWith(retainedPurpose)) {
@@ -1817,11 +1934,11 @@ export class ParticipantMissionHost {
     // Derive current role and assignment instructions even when the native
     // request was already retained in this process. Explicit held input reaches
     // context deltas that can omit an ordinary developer-configuration change.
-    const current = effectiveParticipantModelRequest({
-      ...effectiveParticipantInstructions(execution.request, execution.role, this.config.repoRoot, this.config.projectId), allowInternalHelpers: true,
-    }, modelPolicy, assignmentInstructions)
+    const current = effectiveParticipantModelRequest(this.derivedRequest(execution), modelPolicy, assignmentInstructions)
     const { developerInstructions } = resolveGoalEpochInstructions(current, [this.config.repoRoot])
+    const target = this.row(execution.assignmentId === null ? 'responsibility' : 'assignment', execution.assignmentId ?? execution.responsibilityId)
     const policy = { ...modelPolicy, policyRevision: `${text(reference.identity, 'Mission identity')}@${String(reference.revision)}:${text(reference.payload_sha256, 'Mission payload digest')}`,
+      ...(continuesResearch(execution) ? { assignmentRevision: target.record_id + '@' + target.revision + ':' + target.payload_digest } : {}),
       allowInternalHelpers: true, assignmentInstructions, developerInstructions }
     const actual = await boundary.readManagedParticipantState(identity.threadId)
     if (actual.freshness !== 'fresh' || actual.control?.custodyId !== identity.custodyId || !actual.control.held) {
@@ -1914,10 +2031,12 @@ export class ParticipantMissionHost {
       await this.updateExecution(execution.executionId, { observationIncarnations: [...execution.observationIncarnations, this.observer.incarnation] })
     }
     const callbacks = this.callbacks(execution)
+    let openingOverride: string | null | undefined
     const exclusions = this.requireTools().excludedFormalToolNames(execution.role)
     const boundary = this.boundaryFactory.create(execution.workspaceRoot, { ...callbacks,
       onManagedParticipantIdentityMaterialized: async identity => {
         const content = await callbacks.onManagedParticipantIdentityMaterialized(identity)
+        if (identity.activation === 'initial') openingOverride = content?.initialContextText
         if (this.boundaries.get(execution.executionId) !== boundary) throw new Error('Participant materialized under a different current boundary')
         signalMaterialized()
         return content
@@ -1954,7 +2073,22 @@ export class ParticipantMissionHost {
         this.boundAssignmentInstructions.set(execution.executionId, this.currentAssignmentInstructions(current))
         if (current.nativeThreadId !== null) {
           preparationStage = 'reconcile_stopped_role1_goal'
-          current = await this.reconcileStoppedRole1Goal(current, boundary)
+          if (!continuesResearch(current) && this.managesResearch(current.role)
+              && current.request.mode === 'goal' && current.phase !== 'completed') {
+            requireApeirosResearch(this.config)
+            // A marker changes the next native binding, never the old dispatch
+            // or scientific authority. The boundary verifies the exact inactive
+            // Goal again before admitting the retained thread.
+            const parked = current.lastNativeState?.participant as JsonObject | undefined
+            if (!retainedClosedParkedCustody(current) || current.pendingStoppedRecovery
+                || !['paused', 'usageLimited'].includes(String(parked?.goalStatus))) {
+              throw new Error('Transition to Apeiros requires a closed original family and an inert Goal')
+            }
+            await this.updateExecution(current.executionId, { continuation: { owner: 'apeiros', retainedGoal: true },
+              turnProgress: { state: 'starting' } })
+            current = this.lookupExecution(current.executionId)!
+          }
+          if (!this.managesResearch(current.role)) current = await this.reconcileStoppedRole1Goal(current, boundary)
           preparationStage = 'recover_native_participant'
           const recovered = await boundary.recoverManagedParticipant(text(current.nativeThreadId, 'original recovery thread'), this.nativeRequest(current))
           if (await this.recordNativeCompletion(this.lookupExecution(execution.executionId)!, recovered)) return
@@ -1974,6 +2108,21 @@ export class ParticipantMissionHost {
             await this.updateExecution(execution.executionId, { phase: 'dispatch_authorized' })
             return
           }
+          // The native owner established that this dispatch never acquired a
+          // thread. Rebuild its first request under the selected release before
+          // starting it. A crash from here must look for this exact request.
+          if (!continuesResearch(current) && this.managesResearch(current.role) && current.request.mode === 'goal') {
+            const launch = this.row('launch', current.launchId)
+            const built = await this.constructRequest(launch, current.executionId, current.workspaceRoot, launch.document.initial_context)
+            if (!built.request.continuation || built.role !== current.role || built.responsibilityId !== current.responsibilityId
+                || built.assignmentId !== current.assignmentId || launch.document.participant_id !== current.participantId
+                || current.nativeCustodyId !== null || Object.keys(current.closedNativeCustodies).length) {
+              throw new Error('First continuation requires the same authorized dispatch and no previous native custody')
+            }
+            await this.updateExecution(current.executionId, { request: built.request, openingPortions: built.portions,
+              continuation: built.request.continuation, turnProgress: { state: 'starting' } })
+            current = this.lookupExecution(current.executionId)!
+          }
           await this.updateExecution(execution.executionId, { phase: 'starting' })
           preparationStage = 'start_native_participant'
           await boundary.startManagedParticipant(this.nativeRequest(current))
@@ -1984,11 +2133,12 @@ export class ParticipantMissionHost {
         await boundary.startManagedParticipant(this.nativeRequest(execution))
       }
       const current = this.lookupExecution(execution.executionId)!
+      this.observer?.observeOpening?.(current, resumedExisting, openingOverride)
       preparationStage = 'read_started_participant'
       const actual = await boundary.readManagedParticipantState(text(current.nativeThreadId, 'started execution'))
       if (await this.recordNativeCompletion(current, actual)) return
       if (actual.freshness !== 'fresh') {
-        if (current.request.mode === 'turn' && actual.lifecycle === 'active') {
+        if ((current.request.mode === 'turn' || continuesResearch(current)) && actual.lifecycle === 'active') {
           await this.recordTurnActivation(current, boundary, actual, resumedExisting)
           return
         }
@@ -2003,7 +2153,7 @@ export class ParticipantMissionHost {
         await this.parkExecution(current, boundary, reason, pauseId, false, deliberateStop)
         return
       }
-      if (current.request.mode === 'turn') {
+      if (current.request.mode === 'turn' || continuesResearch(current)) {
         await this.recordTurnActivation(current, boundary, actual, resumedExisting)
         return
       }
@@ -2059,13 +2209,30 @@ export class ParticipantMissionHost {
     } finally { this.inertRecoveries.delete(execution.executionId) }
   }
 
+  private derivedRequest(execution: ParticipantExecutionRecord): ManagedParticipantRequest {
+    const base = { ...effectiveParticipantInstructions(execution.request, execution.role, this.config.repoRoot, this.config.projectId),
+      allowInternalHelpers: true }
+    return continuesResearch(execution) && execution.continuation.retainedGoal
+      ? continuationRequest(base, execution.role, true) : base
+  }
+
   private nativeRequest(execution: ParticipantExecutionRecord): ManagedParticipantRequest {
+    const research = this.managesResearch(execution.role)
+    if (research) {
+      requireApeirosResearch(this.config)
+      if (!continuesResearch(execution)) throw new Error('Apeiros research binding is missing or invalid. Native Goal continuation is retired.')
+    }
     const boundAssignment = this.boundAssignmentInstructions.get(execution.executionId)
-    if (boundAssignment === undefined && execution.request.allowInternalHelpers !== false) return execution.request
+    if (boundAssignment === undefined && execution.request.allowInternalHelpers !== false && !execution.continuation?.retainedGoal) {
+      if (research) requireApeirosTurn(execution.request)
+      return execution.request
+    }
     const assignment = boundAssignment ?? this.currentAssignmentInstructions(execution)
     if (boundAssignment === undefined) this.boundAssignmentInstructions.set(execution.executionId, assignment)
-    const current = effectiveParticipantInstructions(execution.request, execution.role, this.config.repoRoot, this.config.projectId)
-    return effectiveParticipantModelRequest({ ...current, allowInternalHelpers: true }, this.modelPolicyFor(execution.role, this.resolveFormalReviewMetadataSync(execution)?.targetIdentity ?? null), assignment)
+    const request = effectiveParticipantModelRequest(this.derivedRequest(execution), this.modelPolicyFor(execution.role,
+      this.resolveFormalReviewMetadataSync(execution)?.targetIdentity ?? null), assignment)
+    if (research) requireApeirosTurn(request)
+    return request
   }
 
   private resumeExistingExecution(execution: ParticipantExecutionRecord, boundary: ParticipantNativeExecution): Promise<void> {
@@ -2078,6 +2245,7 @@ export class ParticipantMissionHost {
       const before = await boundary.readManagedParticipantState(text(execution.nativeThreadId, 'resume identity'))
       if (await this.recordNativeCompletion(execution, before)) return
       await boundary.resumeManagedParticipant(text(execution.nativeThreadId, 'resume identity'), this.nativeRequest(execution))
+      this.observer?.observeOpening?.(execution, true)
       const actual = await boundary.readManagedParticipantState(execution.nativeThreadId!)
       if (await this.recordNativeCompletion(execution, actual)) return
       if (actual.mode === 'turn') return this.recordTurnActivation(execution, boundary, actual, true)
@@ -2091,11 +2259,221 @@ export class ParticipantMissionHost {
     return resuming
   }
 
+  private async acknowledgeResearchTurn(id: string, pending: TurnSubmission, turnId: string): Promise<void> {
+    const { text: _prompt, ...edge } = pending
+    await this.state.updateExecution(id, stored => {
+      const p = stored.turnProgress
+      if (!p || !isDeepStrictEqual(p.pending, pending)) return
+      p.last = { ...edge, turnId }
+      delete p.pending
+      delete p.reason
+      delete p.authorizedResume
+      p.state = 'starting'
+      stored.updatedAt = new Date().toISOString()
+    })
+  }
+
+  private async withdrawUnsentTurn(id: string, pending: TurnSubmission): Promise<void> {
+    await this.state.updateExecution(id, stored => {
+      const p = stored.turnProgress
+      if (!p || !isDeepStrictEqual(p.pending, pending) || stored.nativeCustodyId !== pending.custodyId) return
+      delete p.pending
+      if (pending.event === 'revision') p.revisionPending = true
+      p.state = 'draining'
+      p.reason = 'predecessor_changed_before_submission'
+      stored.updatedAt = new Date().toISOString()
+    })
+  }
+
+  // A lost RPC response is not permission to repeat a turn. Require the
+  // exact stored message ID and text on the original thread, even cold.
+  private async reconcileResearchTurn(id: string, thread: string, boundary: ParticipantNativeExecution, pending: TurnSubmission): Promise<boolean> {
+    let cursor: string | null = null
+    const seen = new Set<string>()
+    do {
+      const page = await boundary.reconcileParticipantInput(thread, pending.deliveryId, cursor, undefined,
+        { deliveryId: pending.deliveryId, text: pending.text })
+      const result = page.result
+      if (result.notSubmitted === true && result.state === 'unavailable' && result.deliveryId === pending.deliveryId
+          && this.lookupExecution(id)?.nativeCustodyId === pending.custodyId) {
+        await this.withdrawUnsentTurn(id, pending)
+        return true
+      }
+      if (result.state === 'accepted' && result.deliveryId === pending.deliveryId && result.nativeTurnId
+          && result.nativeTurnId !== pending.predecessor) {
+        await this.acknowledgeResearchTurn(id, pending, result.nativeTurnId)
+        return true
+      }
+      cursor = page.nextCursor
+      if (cursor && seen.has(cursor)) break
+      if (cursor) seen.add(cursor)
+    } while (cursor && this.boundaries.get(id) === boundary
+      && this.lookupExecution(id)?.turnProgress?.pending?.deliveryId === pending.deliveryId)
+    return false
+  }
+
+  /** A turn is an inference boundary. Only a drained, explicitly finished
+   * assignment ends the continuing research execution. */
+  private async researchTurn(execution: ParticipantExecutionRecord, boundary: ParticipantNativeExecution,
+    actual: ManagedParticipantState, resumed: boolean): Promise<void> {
+    const { executionId: id, nativeThreadId: thread, nativeCustodyId: custodyId } = execution
+    if (!thread || !custodyId) throw new Error('Continuing root lacks physical identity')
+    const current = () => this.lookupExecution(id)!
+    const eligible = (e: ParticipantExecutionRecord) => continuesResearch(e) && this.authorNoticeAllowed(e)
+      && this.boundaries.get(id) === boundary && e.nativeThreadId === thread && e.nativeCustodyId === custodyId
+      && !e.pendingStoppedRecovery && !this.nativeReleases.has(id) && !this.parks.has(id)
+      && !this.inertRecoveries.has(id) && !this.helperRetirementsPending.has(id)
+      && !['completed', 'retiring', 'execution_custody', 'retired', 'failed'].includes(e.phase)
+    let e = current()
+    if (!eligible(e)) return
+    const scope = () => turnScope(this.currentAssignmentInstructions(e))
+    const bindingMatches = (state: ManagedParticipantState) => currentResearchBinding(e, state)
+      && state.lifecycle === 'active' && !state.control?.held
+
+    // Compare again at publication. A decision, direction or pause can
+    // arrive during every await here.
+    const mark = async (progress: TurnProgress) => {
+      const phase = progress.state === 'active' || progress.state === 'waiting' ? 'running' : 'materialized'
+      // A live turn can emit many helper or tool notifications. Its changing
+      // counters belong to observation, not a new durable scheduler decision.
+      // Parking, drain and closure still obtain their own complete readbacks.
+      if (progress.state === 'active' && actual.activeTurnId && e.lastNativeState?.activeTurnId === actual.activeTurnId
+          && e.phase === phase && e.failure === null && e.lastNativeState?.freshness === 'fresh'
+          && (e.lastNativeState.control as JsonObject | undefined)?.custodyId === custodyId
+          && !this.deferredRunningReports.has(id) && isDeepStrictEqual(e.turnProgress, progress)) return
+      const read = operationalNativeReadback(actual)
+      if (e.phase !== phase || !isDeepStrictEqual(e.turnProgress, progress)
+          || !e.lastNativeState || !isDeepStrictEqual(withoutNativeReadTime(e.lastNativeState), withoutNativeReadTime(read))) {
+        await this.updateExecution(id, { phase, turnProgress: progress, lastNativeState: read, failure: null },
+          stored => eligible(stored) && isDeepStrictEqual(stored.turnProgress, e.turnProgress))
+      }
+      if (phase === 'running' && (e.phase !== 'running' || this.deferredRunningReports.has(id))) await this.reportExecution(current(), 'running')
+    }
+    if (!bindingMatches(actual)) {
+      if (actual.freshness !== 'fresh') await mark({ ...e.turnProgress, state: 'draining', reason: 'awaiting_current_native_read' })
+      else if (!actual.control?.held) await mark({ ...e.turnProgress, state: 'blocked', reason: 'native_binding_not_qualified' })
+      return
+    }
+
+    if (e.turnProgress?.pending) {
+      if (!await this.reconcileResearchTurn(id, thread, boundary, e.turnProgress.pending)) {
+        await mark({ ...e.turnProgress, state: 'uncertain', reason: 'native_turn_unconfirmed' })
+        return
+      }
+      actual = await boundary.readManagedParticipantState(thread)
+      e = current()
+      if (!eligible(e) || !bindingMatches(actual)) return
+    }
+    const progress: TurnProgress = { ...e.turnProgress, state: 'starting' }
+    delete progress.reason
+    const previous = actual.latestTurn
+    const turnId = actual.activeTurnId ?? previous?.id
+    if (progress.decision && (progress.decision.turnId !== turnId || progress.decision.scope !== scope()
+        || progress.revisionPending)) delete progress.decision
+    if (actual.uncertainInputs.length) return mark({ ...progress, state: 'uncertain', reason: 'unresolved_owner_input' })
+    if (progress.authorizedResume !== turnId || actual.activeTurnId) delete progress.authorizedResume
+    if (resumed && !actual.activeTurnId && (previous?.status === 'interrupted' || previous?.quotaFailure)) progress.authorizedResume = previous.id
+    if (actual.activeTurnId) return mark({ ...progress, state: 'active' })
+    if (actual.pendingOwnerOperations || actual.control!.activeOwnerOperations || actual.control!.admittedTools
+        || actual.control!.activeInference || actual.control!.waitingInference || actual.control!.blockedTools
+        || previous?.status === 'inProgress') return mark({ ...progress, state: 'draining', reason: 'awaiting_idle_root' })
+
+    let event: TurnEvent
+    if (previous?.status === 'completed') {
+      delete progress.delay
+      if (progress.decision) {
+        if (progress.decision.action === 'finish' && await this.recordNativeCompletion(e, actual)) return
+        if (progress.decision.action === 'wait' && drainedResearchWork(e, actual)) return mark({ ...progress, state: 'waiting' })
+        return mark({ ...progress, state: 'draining', reason: 'decision_awaits_settled_work' })
+      }
+      event = progress.revisionPending ? 'revision' : e.continuation?.retainedGoal && !progress.last ? 'transition' : 'next'
+    } else if (!previous && e.continuation?.retainedGoal && !progress.last && !actual.unsubmittedInitialTurnSha256) {
+      event = 'transition'
+    } else if (previous?.status === 'interrupted' && (resumed || progress.authorizedResume === previous.id)) {
+      event = 'interrupted'
+    } else if (previous?.status === 'failed' && previous.quotaFailure) {
+      if (!resumed && progress.authorizedResume !== previous.id) return mark({ ...progress, state: 'blocked', reason: 'awaiting_quota_resume' })
+      event = 'quota'
+    } else if (previous?.status === 'failed' && previous.incompleteOutputFailure) {
+      event = 'incomplete'
+    } else {
+      const delay = samplingDelay(e, actual, Date.now())
+      if (!delay) return mark({ ...progress, state: 'blocked', reason: 'no_qualified_predecessor' })
+      progress.delay = delay
+      if (Date.now() < delay.retryAt) return mark({ ...progress, state: 'cooldown' })
+      event = 'retry'
+    }
+    const pending = turnSubmission(e, previous?.id ?? null, event, scope())
+    if (pending.deliveryId === progress.last?.deliveryId) {
+      return mark({ ...progress, state: 'blocked', reason: 'previously_continued_predecessor' })
+    }
+    let admitted = false
+    const admit = async () => {
+      if (!eligible(current()) || scope() !== pending.scope) return false
+      try {
+        const control = this.requireControl()
+        const reserve = () => this.state.updateExecution(id, stored => {
+          if (!eligible(stored) || scope() !== pending.scope || stored.turnProgress?.pending
+              || !isDeepStrictEqual(stored.turnProgress, e.turnProgress)) return false
+          const next: TurnProgress = { ...progress, state: 'starting', pending }
+          delete next.decision
+          delete next.revisionPending
+          stored.turnProgress = next
+          stored.updatedAt = new Date().toISOString()
+          return true
+        })
+        admitted = await (control.admitTurn ? control.admitTurn(reserve) : control.admit(reserve))
+        return admitted
+      } catch (error) {
+        if (error instanceof ParticipantAdmissionDeniedError) return false
+        throw error
+      }
+    }
+    const delay = progress.delay
+    const prior = delay && delay.custodyId !== custodyId && event === 'retry'
+      ? { priorSamplingCustodyId: delay.custodyId, priorSamplingFailure: { kind: delay.kind, httpStatus: delay.httpStatus } } : {}
+    const outcome = await boundary.presentParticipantInput(thread, { deliveryId: pending.deliveryId, text: pending.text },
+      !previous || previous.status === 'completed'
+        ? { afterCompletedTurn: { turnId: pending.predecessor, custodyId, admit } }
+        : { afterInterruptedTurn: { turnId: previous.id, custodyId, admit, ...prior,
+          ...(event === 'quota' ? { quotaFailure: true as const } : event === 'incomplete' ? { incompleteOutputFailure: true as const }
+            : event === 'retry' ? { samplingFailure: true as const } : {}) } })
+    if (!admitted) {
+      // A message, hold or native wake may have won the race before admission.
+      if (eligible(current())) await mark({ ...progress, state: 'draining', reason: 'rechecking_native_predecessor' })
+      return
+    }
+    if (outcome.notSubmitted === true && outcome.state === 'unavailable' && outcome.deliveryId === pending.deliveryId) {
+      await this.withdrawUnsentTurn(id, pending)
+      return
+    }
+    if (outcome.state === 'accepted' && outcome.deliveryId === pending.deliveryId
+        && outcome.nativeTurnId && outcome.nativeTurnId !== previous?.id) {
+      await this.acknowledgeResearchTurn(id, pending, outcome.nativeTurnId)
+    } else if (!await this.reconcileResearchTurn(id, thread, boundary, pending)) {
+      e = current()
+      if (e.turnProgress?.pending) await mark({ ...e.turnProgress, state: 'uncertain', reason: 'native_turn_unconfirmed' })
+      return
+    }
+    // One edge per scheduler pass. Even a turn that completed before the
+    // native acknowledgement will be reconsidered on its own observation.
+    e = current()
+    if (!eligible(e)) return
+    actual = await boundary.readManagedParticipantState(thread)
+    if (bindingMatches(actual) && actual.activeTurnId) {
+      await mark({ ...e.turnProgress, state: 'active' })
+    } else {
+      this.nativeChanged.add(id)
+      this.wake()
+    }
+  }
+
   /** A released bounded assignment has no native scheduler to continue a turn
    * interrupted by its owner, terminated by an exhausted account, or ended
    * with an incomplete max_output_tokens response. */
   private async recordTurnActivation(execution: ParticipantExecutionRecord, boundary: ParticipantNativeExecution,
     actual: ManagedParticipantState, resumed: boolean): Promise<void> {
+    if (continuesResearch(execution)) return this.researchTurn(execution, boundary, actual, resumed)
     const binding = this.binding(execution)
     const custodyId = execution.nativeCustodyId
     const current = () => this.lookupExecution(execution.executionId)!
@@ -2379,7 +2757,7 @@ export class ParticipantMissionHost {
     const readOnly = ['rh_mission_page', 'rh_mission_research_read_page', 'rh_mission_research_read', 'rh_mission_inspect'].includes(call.tool)
       || isPeerDiscussCall
       || (call.tool === 'rh_mission' && ['usage', 'orient', 'retrieve'].includes(String(argumentsObject.operation)))
-      || (call.tool === 'rh_mission_organization' && ['usage', 'read', 'list', 'original_operation'].includes(String(argumentsObject.operation)))
+      || (call.tool === 'rh_mission_organization' && ['usage', 'read', 'list', 'preview_opening', 'original_operation'].includes(String(argumentsObject.operation)))
       || (call.tool === 'rh_mission_message' && ['usage', 'read', 'list'].includes(String(messageRequest.operation)))
       || (['rh_mission_a1_review', 'rh_mission_admission'].includes(call.tool) && ['usage', 'retrieve'].includes(String(argumentsObject.mode)))
     // Even an observational calculation reply is a citable snapshot with its
@@ -2549,11 +2927,16 @@ export class ParticipantMissionHost {
                   ? FORMAL_REVIEW_PEER_DISCUSS_ORGANIZATION_GUIDE
                   : null)
             : null
-          output = await this.organizationUsage(input, binding, context.signal, helper ? null : this.retainedAdmissionGuide(execution), !helper && execution.role === 'role1', peerGuide)
+          output = await this.organizationUsage(input, binding, context.signal, helper ? null : this.retainedAdmissionGuide(execution),
+            !helper && execution.role === 'role1', peerGuide, !helper && continuesResearch(execution) ? researchControlGuide(execution.role) : undefined)
+        } else if (operation === 'continuation') {
+          output = await this.decideContinuation(execution, call, input, originalId, context.signal)
         } else if (operation === PEER_DISCUSS_ORGANIZATION_OPERATION) {
           output = await this.executePeerDiscuss(execution, binding, call, input, helper, context.signal, timings)
         } else if (operation === 'read' || operation === 'list') {
           output = await this.bridge.readOrganization({ ...input, mode: operation }, binding, context.signal)
+        } else if (operation === 'preview_opening') {
+          output = await this.previewOpening(input, binding, originalId, context.signal, timings)
         } else if (operation === commissionReviewOperation) {
           if (helper || execution.role !== 'role1') throw new Error('Only Role1 commissions an independent intermediate reviewer')
           output = await this.reviewCommissions.run(input, binding, { missionId: this.config.missionId,
@@ -2569,7 +2952,7 @@ export class ParticipantMissionHost {
         } else if (operation === 'open_intermediate_admission_case' || operation === 'submit_intermediate_review') {
           const open = operation === 'open_intermediate_admission_case'
           const eligibleInput = open
-            ? input.intermediate != null || (this.config.projectId === BSD_PROJECT_ID && input.case_ref != null && typeof input.second_judgment_reason === 'string')
+            ? input.intermediate != null || (scientificProject(this.config.projectId).reviewPublishesIntermediate && input.case_ref != null && typeof input.second_judgment_reason === 'string')
             : input.mode === 'submit' && typeof input.second_judgment_reason === 'string'
           if (eligibleInput && this.retainedAdmissionGuide(execution)?.operation === operation) {
             if (!open) {
@@ -3138,6 +3521,20 @@ export class ParticipantMissionHost {
         // direction is in the native input before any new affected action.
         const native = await boundary.readManagedParticipantState(execution.nativeThreadId)
         if (native.freshness !== 'fresh') return
+        if (continuesResearch(execution) && native.control?.held && native.control.custodyId === execution.nativeCustodyId) {
+          // Rebind the current assignment at the existing held boundary. The
+          // original dispatch is part of the historical record and stays put.
+          await this.deliverCurrentRuntimePolicy(id, { executionId: id, threadId: execution.nativeThreadId, mode: 'turn',
+            custodyId: native.control.custodyId })
+          await this.state.updateExecution(id, stored => {
+            const p = stored.turnProgress!
+            delete p.decision
+            if (p.state === 'waiting') p.state = 'starting'
+            p.revisionPending = true
+            stored.updatedAt = new Date().toISOString()
+          })
+          this.nativeChanged.add(id)
+        }
         if (!this.requireControl().blocked() && !this.stopping
             && !this.directionBlocks(execution, record.operation_id) && !this.calculationRegistrationHolds.has(id)
             && this.helperRetirementsPending.get(id) !== 'owned'
@@ -3317,7 +3714,18 @@ export class ParticipantMissionHost {
     if (!drainedNativeCompletion(execution, actual)) return false
     const terminal = operationalNativeReadback(actual)
     if (execution.phase !== 'completed') {
-      await this.updateExecution(execution.executionId, { phase: 'completed', lastNativeState: terminal })
+      if (continuesResearch(execution)) {
+        const completed = await this.state.updateExecution(execution.executionId, e => {
+          if (!drainedNativeCompletion(e, actual) || !e.turnProgress
+              || e.turnProgress?.decision?.scope !== turnScope(this.currentAssignmentInstructions(e)) || this.directionBlocks(e)) return false
+          e.phase = 'completed'
+          e.lastNativeState = terminal
+          e.turnProgress.state = 'completed'
+          e.updatedAt = new Date().toISOString()
+          return true
+        })
+        if (!completed) return false
+      } else await this.updateExecution(execution.executionId, { phase: 'completed', lastNativeState: terminal })
       await this.closeFormalReviewPeerSession(execution.executionId)
       await this.reportExecution(execution, 'stopped')
     } else if (!execution.lastNativeState || !isDeepStrictEqual(withoutNativeReadTime(execution.lastNativeState), withoutNativeReadTime(terminal))) {
@@ -3509,6 +3917,8 @@ export class ParticipantMissionHost {
       await boundary.holdManagedParticipant(threadId)
       site = 'reconcile_input'
       await this.requireTools().reconcileInput(execution.executionId)
+      const pending = this.lookupExecution(execution.executionId)?.turnProgress?.pending
+      if (pending) await this.reconcileResearchTurn(execution.executionId, threadId, boundary, pending)
       site = 'stop_calculations'
       const quotaOnly = reason === 'usage_limited' && this.automaticParkReason(execution) === 'usage_limited'
       const stopDeliberately = !quotaOnly && deliberateStop
@@ -3519,7 +3929,21 @@ export class ParticipantMissionHost {
         stopDeliberately ? { terminateContinuing: true } : undefined)
       site = 'read_held_participant'
       const held = await boundary.readManagedParticipantState(threadId)
-      const completedBeforePark = held.control?.held === true && drainedNativeCompletion(this.lookupExecution(execution.executionId)!, held)
+      const heldExecution = this.lookupExecution(execution.executionId)!
+      // A pause can win the race with the terminal event. Preserve an
+      // original, typed sampling receipt before the Session is closed.
+      if (held.control?.held && continuesResearch(heldExecution)) {
+        const delay = samplingDelay(heldExecution, held, Date.now())
+        if (delay && !isDeepStrictEqual(heldExecution.turnProgress?.delay, delay)) {
+          await this.state.updateExecution(execution.executionId, row => {
+            if (row.nativeCustodyId !== delay.custodyId || !row.turnProgress) return
+            row.turnProgress.delay = delay
+            if (!row.turnProgress.pending) row.turnProgress.state = 'cooldown'
+            row.updatedAt = new Date().toISOString()
+          })
+        }
+      }
+      const completedBeforePark = held.control?.held === true && drainedNativeCompletion(heldExecution, held)
       site = 'park_native'
       const planned = reason === 'operator_stop' && this.requireControl().isPlannedPause(pauseId)
       const continuing: ManagedParticipantContinuingCommand[] = []
@@ -4575,8 +4999,16 @@ export class ParticipantMissionHost {
     const recheckActive = hasPartialActiveRead(execution)
     // A bounded successor can take its first turn during preparation. Once it
     // becomes the holder, the existing turn need not emit another start event.
-    const recheckMaterializedTurn = execution.phase === 'materialized' && execution.request.mode === 'turn'
+    const continuing = continuesResearch(execution)
+    const recheckMaterializedTurn = !continuing && execution.phase === 'materialized' && execution.request.mode === 'turn'
       && disposition === 'continue' && !this.starts.has(execution.executionId)
+    const progress = execution.turnProgress
+    // Native edges normally notify us. Probe a quiet thread occasionally
+    // if a completion raced the preceding read. A delay has no event.
+    const researchDue = continuing && execution.phase !== 'completed' && disposition === 'continue'
+      && !this.starts.has(execution.executionId) && (progress?.state === 'starting' || progress?.state === 'draining'
+        || (progress?.state === 'cooldown' && Date.now() >= progress.delay!.retryAt)
+        || (this.researchReadDue.get(execution.executionId) ?? 0) <= Date.now())
     const checkActivation = recheckActive || recheckMaterializedTurn
     if (!boundary) {
       if (execution.phase === 'completed') return
@@ -4596,7 +5028,7 @@ export class ParticipantMissionHost {
             || !(current.phase === 'suspended' || this.stopping || this.requireControl().blocked()
               || ['suspend', 'stop'].includes(this.disposition(current)))) throw error
       }
-    } else if (this.nativeChanged.has(execution.executionId) || this.helperRetirementsPending.has(execution.executionId) || checkActivation) {
+    } else if (this.nativeChanged.has(execution.executionId) || this.helperRetirementsPending.has(execution.executionId) || checkActivation || researchDue) {
       const nativeChanged = this.nativeChanged.delete(execution.executionId)
       const before = await boundary.readManagedParticipantState(text(execution.nativeThreadId, 'native state identity'))
       if (checkActivation && (before.threadId !== execution.nativeThreadId || before.executionId !== execution.executionId
@@ -4607,12 +5039,17 @@ export class ParticipantMissionHost {
       const activationStillCurrent = (current: ParticipantExecutionRecord) =>
         (hasPartialActiveRead(current) || (recheckMaterializedTurn && current.phase === 'materialized'))
         && this.boundaries.get(current.executionId) === boundary && actual.threadId === current.nativeThreadId
-        && actual.executionId === current.executionId && actual.mode === current.request.mode
+        && actual.executionId === current.executionId && actual.mode === (continuesResearch(current) ? 'turn' : current.request.mode)
         && actual.control?.custodyId === current.nativeCustodyId && this.disposition(current) === 'continue'
         && !this.stopping && !this.requireControl().blocked() && !this.directionBlocks(current)
         && !this.calculationRegistrationHolds.has(current.executionId)
       if (checkActivation && !activationStillCurrent(this.lookupExecution(execution.executionId)!)) return
       if (await this.recordNativeCompletion(execution, actual)) return
+      if (continuing && execution.phase !== 'completed' && !this.starts.has(execution.executionId)) {
+        this.researchReadDue.set(execution.executionId, Date.now() + 60_000)
+        await this.researchTurn(execution, boundary, actual, false)
+        return
+      }
       const liveIncompleteOutput = nativeChanged && execution.phase === 'running'
         && !this.starts.has(execution.executionId) && actual.mode === 'turn'
         && actual.freshness === 'fresh' && actual.lifecycle === 'active' && actual.activeTurnId === null
@@ -4650,6 +5087,7 @@ export class ParticipantMissionHost {
       restriction_active: this.control?.blocked() ?? true, stopping: this.stopping,
       executions: this.executions().map(({ request: _request, openingPortions: _portions,
         closedNativeCustodies, nativeCodeModeCollections, nativeHelpers, ...record }) => ({ ...record,
+        ...(record.turnProgress?.pending ? { turnProgress: { ...record.turnProgress, pending: { ...record.turnProgress.pending, text: undefined } } } : {}),
         requestBindingMetadata: participantRequestBindingMetadata(_request),
         closed_native_sessions: Object.keys(closedNativeCustodies).length,
         historical_closed_commands: Object.values(closedNativeCustodies).reduce((count, custody) => count + custody.commands.length, 0),

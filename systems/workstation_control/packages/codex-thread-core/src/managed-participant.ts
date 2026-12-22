@@ -45,16 +45,31 @@ export type ManagedParticipantInputOptions = Readonly<{
   requireHeld?: true
   /** The helper's parent has already opened this turn under the named native custody. */
   activeHelperTurn?: Readonly<{ turnId: string; custodyId: string }>
-  /** Claim a continuation of the named interrupted turn, with quotaFailure,
-   * the named native quota denial, or with incompleteOutputFailure, the named
-   * native max_output_tokens failure. The Host admits the start on this idle root. */
-  afterInterruptedTurn?: Readonly<{ turnId: string; custodyId: string; quotaFailure?: true; incompleteOutputFailure?: true; admit: () => Promise<boolean> }>
+  /** At most one failure selector. Omission means an actual interrupted turn.
+   * A recovered sampling failure needs the Host's original receipt, elapsed
+   * deadline and the exact prior closed Session in this root's custody. */
+  afterInterruptedTurn?: Readonly<{
+    turnId: string
+    custodyId: string
+    quotaFailure?: true
+    incompleteOutputFailure?: true
+    samplingFailure?: true
+    priorSamplingCustodyId?: string
+    priorSamplingFailure?: Pick<ManagedSamplingFailure, 'kind' | 'httpStatus'>
+    admit: () => Promise<boolean>
+  }>
+  /** Apeiros authorizes a new turn after this completed one. A null predecessor
+   * is reserved for a converted, inert Goal with an explicitly empty history. */
+  afterCompletedTurn?: Readonly<{ turnId: string | null; custodyId: string; admit: () => Promise<boolean> }>
   /** Must return only after the actual delivery owner durably retains this locator. */
   onPrepared?: (locator: ManagedParticipantInputLocator) => Promise<void>
 }>
 export type ManagedParticipantRequest = BoundedGoalEpochRequest & Readonly<{
   executionId: string
   mode: ManagedParticipantMode
+  /** A continuing turn root has no native Goal scheduler. An existing inert
+   * Goal can remain on a converted native thread with its exact objective. */
+  continuation?: Readonly<{ owner: 'apeiros'; retainedGoal?: true }>
   /** A specifically constrained role may prohibit native helper work. */
   allowInternalHelpers?: boolean
   /** Required for turn mode. Goal mode starts from its objective and initial context. */
@@ -100,6 +115,8 @@ export type ManagedParticipantInputResult = Readonly<{
   nativeTurnId: string | null
   nativeInputId: string | null
   reason: string | null
+  /** A positively admitted continuation did not reach native turn submission. */
+  notSubmitted?: true
 }>
 export type ManagedParticipantInputReconciliation = Readonly<{
   result: ManagedParticipantInputResult
@@ -141,6 +158,9 @@ export const NATIVE_NUL_STARTUP_REFUSAL_PRODUCERS = Object.freeze([
   Object.freeze({ version: '0.177.2', sha256: 'ace747448dde22efa4cebe32c49399f074a2d2ba70c2a3c77d53231ea576277c' }),
   Object.freeze({ version: '0.177.4', sha256: 'f36db3314f3fb01f22dad16e81da11bcb9d5013a022bb0061cdf76ed3f9fc4eb' }),
   Object.freeze({ version: '0.177.4', sha256: '5d4cbb973a737f5fd9e538ed4c80499b0ca36039a07d62cd212eb4cda2a4a50c' }),
+  Object.freeze({ version: '0.177.4', sha256: '06584b83fd7ff3a4e4cb2847331a2cb8e11ad15d7654118b6d9ae84134880594' }),
+  Object.freeze({ version: '0.177.4', sha256: 'f12ba39ddab253fe801df4a6035db9c464a392924ab9e0fb7035e484bfb489d6' }),
+  Object.freeze({ version: '0.177.4', sha256: 'd800233b6722164efddafb81b9fade3563fb8a2c86d2596890c94967efd797f0' }),
 ])
 
 export function isQualifiedNativeNulProducer(version: unknown, sha256: unknown): boolean {
@@ -257,9 +277,20 @@ export type ManagedParticipantClosedCustody = Readonly<{
   finalCommandSequence: number | null
   commands: readonly ManagedParticipantCommand[]
 }>
+/** Only the original native sampling owner can classify a temporary failure.
+ * retryAfterMs is remaining provider advice at the time of this read. */
+export type ManagedSamplingFailure = Readonly<{
+  turnId: string
+  kind: 'gateway' | 'overload' | 'rateLimited'
+  httpStatus: 502 | 503 | 504 | 429 | null
+  retryAfterMs: number | null
+}>
 export type ManagedParticipantControl = Readonly<{
   executionId: string
   custodyId: string
+  /** Supplied by native versions that check a managed predecessor atomically. */
+  managedContinuation?: 'compare_and_start_v1'
+  samplingFailure?: ManagedSamplingFailure
   /** Actual original-command registration counter; fresh Sessions start at zero. */
   commandSequence: number
   held: boolean
@@ -477,7 +508,8 @@ export interface CodexManagedParticipantBoundary {
   listRetainedInternalHelperItems?(rootThreadId: string, threadId: string, request: ManagedParticipantRequest, page?: ManagedParticipantItemPageRequest, signal?: AbortSignal): Promise<ManagedParticipantItemPage>
   readRetainedParticipantTurnStatus?(rootThreadId: string, threadId: string, request: ManagedParticipantRequest, turnId: string, signal?: AbortSignal): Promise<ManagedParticipantTurnStatus | null>
   presentParticipantInput(threadId: string, input: ManagedParticipantInput, options?: ManagedParticipantInputOptions): Promise<ManagedParticipantInputResult>
-  reconcileParticipantInput(threadId: string, deliveryId: string, cursor?: string | null, prepared?: ManagedParticipantPreparedInput): Promise<ManagedParticipantInputReconciliation>
+  reconcileParticipantInput(threadId: string, deliveryId: string, cursor?: string | null, prepared?: ManagedParticipantPreparedInput,
+    expectedInput?: ManagedParticipantInput): Promise<ManagedParticipantInputReconciliation>
   readCapacity(signal?: AbortSignal, options?: { liveAllowance: true }): Promise<ManagedCapacityObservation>
   holdManagedParticipant(threadId: string): Promise<ManagedParticipantControl>
   releaseManagedParticipant(threadId: string): Promise<ManagedParticipantControl>

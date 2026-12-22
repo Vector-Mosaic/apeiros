@@ -181,9 +181,17 @@ class _ResearchCoverage:
             raise ValueError("Copy next_after from the prior research_coverage page.")
         rows = [row for row in self.rows if after is None or self._position(row) < after]
         selected = rows[:page_size]
+        records = [self._details(row) for row in selected]
+        for row in records:
+            if row["holder_participant_id"] and row["role"] in {"researcher", "investigation"}:
+                row["contributions"] = {
+                    "mode": "retrieve",
+                    "selection": {"mode": "contributions", "contributor": row["holder_participant_id"],
+                                  "purpose": "Find this holder's contributions and possible continuations"},
+                }
         return {
             "scope": self.scope, "coverage": "current_snapshot", "limits": self._limits(),
-            "state": "present" if selected else "none", "records": [self._details(row) for row in selected],
+            "state": "present" if selected else "none", "records": records,
             "next_after": self._position(selected[-1]) if len(rows) > page_size else None,
         }
 
@@ -202,6 +210,7 @@ class _ResearchCoverage:
             **self._investigation_context(inheritance, investigations),
             "limits": self._limits(),
             "details_call": {"operation": "list", "input": {"kind": "research_coverage"}},
+            "decisions_call": {"operation": "list", "input": {"kind": "research_decisions"}},
         }
 
     def _investigation_context(self, inheritance, investigations):
@@ -530,14 +539,15 @@ class ParticipantMissionInterfaceMixin:
         kind = request.get("kind")
         coverage = mode == "list" and kind == "research_coverage"
         a1_reviews = mode == "list" and kind == "a1_reviews"
-        if kind is not None and not coverage and not a1_reviews and kind not in ORGANIZATION_KINDS:
+        decisions = mode == "list" and kind == "research_decisions"
+        if kind is not None and not (coverage or decisions or a1_reviews) and kind not in ORGANIZATION_KINDS:
             raise ValueError("organization read kind is invalid")
         if mode == "inspect" and kind not in {"responsibility", "assignment", "participant"}:
             raise ValueError("inspection targets a continuing responsibility, assignment or actual participant")
         selected_participant = request.get("participant_id")
         if "participant_id" in request and (mode != "inspect" or not isinstance(selected_participant, str) or not selected_participant):
             raise ValueError("participant_id selects an exact participant within an inspection target")
-        page_size = request.get("page_size", 12 if coverage else 50)
+        page_size = request.get("page_size", 12 if coverage or decisions else 50)
         if type(page_size) is not int or not 1 <= page_size <= 200:
             raise ValueError("organization page_size must be between 1 and 200")
         after = request.get("after")
@@ -555,14 +565,17 @@ class ParticipantMissionInterfaceMixin:
                 raise PermissionError("a1_reviews requires current effective work")
             reviewer_target = facts["formal_scope"]["target"] if authority.role == "candidate_a1_reviewer" else None
             return a1_review_page(self._store, self._mission_id, after, page_size, reviewer_target=reviewer_target)
-        if coverage:
+        if coverage or decisions:
             if set(request) - {"mode", "kind", "after", "page_size"}:
-                raise ValueError("research_coverage accepts only page_size and after")
+                raise ValueError(f"{kind} accepts only page_size and after")
             if binding is None:
-                raise PermissionError("research_coverage requires an authenticated executive")
+                raise PermissionError(f"{kind} requires an authenticated executive")
             authority = self._participant_authority_in_snapshot(binding)
             if authority.role not in {"role1", "executive"}:
-                raise PermissionError("research_coverage requires Role1 or an investigation executive")
+                raise PermissionError(f"{kind} requires Role1 or an investigation executive")
+            if decisions:
+                from .research_decisions import decision_page_in_snapshot
+                return decision_page_in_snapshot(self, after=after, page_size=page_size)
             view = _ResearchCoverage(self, authority, _work_in_snapshot(self, authority))
             return {"mission_id": self._mission_id, **view.page(after, page_size),
                     "project_commit_cut": self._store.read_metadata()["current_project_commit"]}
@@ -861,13 +874,36 @@ class ParticipantMissionInterfaceMixin:
             with operation_timing_stage("read_authority"):
                 authority = self._participant_authority_in_snapshot(binding)
             if parsed["mode"] == "usage":
-                result = {"selection_schema": deep_thaw(research_read_selection_schema()),
+                from .discovery_collections import usage_collections
+                cut = int(self._store.read_root_retrieval_cut()["project_commit"])
+                result = {"collections": usage_collections(self, cut),
+                          "selection_schema": deep_thaw(research_read_selection_schema()),
                           "source_families": list(RESEARCH_SOURCE_FAMILIES),
                           "exact_read_guide": {"usage_call": {"mode": "usage", "topics": ["reads"]}},
                           "authority": "Shared scientific reading does not grant maintenance, direction, formal review, Admission or execution control."}
                 if "reads" in parsed.get("topics", ()):
                     result["exact_read_guide"]["code_mode"] = _EXACT_SCIENTIFIC_READ_EXAMPLE
-                cut = int(self._store.read_root_retrieval_cut()["project_commit"])
+                    result["exact_read_guide"]["published_research"] = (
+                        'Explore applicable collections with {"mode":"retrieve","selection":{"mode":"discover",'
+                        '"matching":"description","page_size":3,"purpose":"Compare a step with other constructions",'
+                        '"query":"Describe the mathematical step here"}}. Replace the query and purpose. '
+                        'Choose collection for a single reader or collections for a subset. Without either, '
+                        'corpora ["internal"] stays within project work and ["external"] searches project and shared '
+                        'literature without earlier Missions. Select mission-archive explicitly to inspect prior work alone. '
+                        'Each discover_batch query selects its scope and matching. '
+                        'Set one purpose on the outer selection. Use coverage.collections item_offset and item_count '
+                        'to slice items. Continue each selection with its next_cursor as cursor, including deferred '
+                        'first pages, or use delivery="complete" to wait. Use discovery_status for full coverage. '
+                        'Follow hit.read, passage_navigation and known_notices[].target_resolution.read to check '
+                        'exact material and corrections. No scientific standing or authority transfers. '
+                        'For working mathematics use {"mode":"retrieve","selection":{"mode":"compare",'
+                        '"purpose":"Compare assumptions and possible limits","ids":["evidence:example@1",'
+                        '"candidate:example@2"]}}. Replace ids with actual handles. Supply query to look '
+                        'for suggestions with or without named inputs. An overlap or analogy needs an argument. '
+                        'Use {"mode":"retrieve","selection":{"mode":"contributions","purpose":"Trace a '
+                        'construction","id":"evidence:example@1","direction":"incoming"}}. For outgoing '
+                        'links change direction. For a contributor or a question replace id and direction '
+                        'with contributor (exact participant ID) or query. A reference can be a correction.')
             else:
                 result, cut = research_retrieve(
                     self, parsed["selection"], caller={"mission_id": self._mission_id, **deep_thaw(authority.binding)},

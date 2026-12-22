@@ -550,24 +550,29 @@ compliance ritual substitutes for them.
 
 ## Target capability and implementation boundary
 
-The selected requirement is direct examination of recorded work at every
-subordinate level, combined with executives' interpretations and Role1's own
-mathematical engagement. It is not a claim that the hypothetical role or its
-complete inspection interface already exists.
+Role1 combines direct examination of recorded work at every subordinate
+level with executives' interpretations and its own mathematical judgment.
+Different encounters answer different questions.
 
-The current source provides shared scientific retrieval of exact captured
-assignments and outputs from both existing delegation levels, with lineage;
-native delegation status and completed responses; and a separate richer
-operator observation interface. Captures do not include every intermediate
-command or tool result. The operator activity and tool-content route is not
-thereby an executive-visible scientific tool. Private Host read/list methods
-also do not establish model-visible access. An alternative native capability
-for ongoing inspection of every descendant has not been established by this
-source comparison; that is a limit of the evidence, not proof of absolute
-native impossibility.
+* The organization view of `research_coverage` locates entrusted work,
+  holders and execution state. Use `rh_mission_inspect` to examine actual
+  recorded work within the caller's authority.
+* The `research_decisions` view places selected questions alongside accounts
+  in scientific Context. A shared source invites examination. Two claims
+  citing it can disagree about what it supplies. Treat a missing connection
+  as a limit of the records. An account without an explicit link can still
+  change what the Mission should undertake.
+* A [scientific comparison](../Instructions/Grounding_Discovery_And_Capabilities.md#compare-arguments-and-follow-contributions)
+  can trace contributions across holders or expose common assumptions in
+  different attempts. Read the relevant exact work, corrections and surviving
+  uncertainty before acting on that interpretation.
 
-The current caller-, Goal-, grant- and Epoch-bound page handles do not become
-another participant's handles through succession. Current native state reads
+Captures omit some intermediate commands and tool results. Separate operator
+observation, private Host state and the mere existence of a transcript cannot
+establish what a participant was offered or actually examined.
+
+Caller-bound page handles do not become another participant's handles
+through succession. Current native state reads
 can also expose retained state when a fresh read fails. Those are concrete
 implementation limits to respect, not reasons to weaken the target's own
 authorized access or honest observation requirements. Historical custody can

@@ -145,12 +145,15 @@ struct Reader {
     identity: Option<Value>,
 }
 impl Reader {
-    fn execute(&self, request: Value) -> rh_research_discovery::Result<Value> {
+    fn open(&self) -> rh_research_discovery::Result<Engine> {
         // Each thread owns its SQLite connection, as the real daemon does.
         let mut engine = Engine::open(&self.database, false)?;
         engine.use_shared_search_cache(self.cache.clone());
         engine.use_shared_embedding_process(self.runtime.clone(), self.identity.clone());
-        engine.execute(request)
+        Ok(engine)
+    }
+    fn execute(&self, request: Value) -> rh_research_discovery::Result<Value> {
+        self.open()?.execute(request)
     }
 }
 struct RerankHold(PathBuf);
@@ -819,11 +822,19 @@ fn bound_continuation_reuses_embedding_and_ranking_with_changed_page_sizes() {
     for result in [&second, &third] {
         assert_eq!(result["snapshot"], first["snapshot"]);
         assert_eq!(result["ranking_profile"], first["ranking_profile"]);
+        assert!(result["timings"]["productive_work_release_seconds"].is_null());
         let cache = &result["timings"]["semantic_result_cache"];
         assert_eq!(cache["hit"], true);
         assert!(cache["entry_payload_bytes"].as_u64().unwrap() > 0);
         assert!(cache["retained_payload_bytes"].as_u64().unwrap() > 0);
     }
+    let t = &first["timings"];
+    assert!(t["productive_work_release_seconds"].as_f64().unwrap() >= 0.0);
+    let rank = &t["joint_ranking"];
+    assert!(
+        rank["runtime_mutex_wait_seconds"].as_f64().unwrap()
+            <= rank["exchange_seconds"].as_f64().unwrap()
+    );
 }
 
 #[test]
@@ -928,17 +939,39 @@ fn shared_connections_reuse_one_computation_for_identical_searches() {
     let hold = f.hold_reranker();
     let reader = f.reader();
     let first_reader = reader.clone();
-    let first = thread::spawn(move || first_reader.execute(runtime_query()));
+    let (tx, rx) = mpsc::channel();
+    let first = thread::spawn(move || {
+        let mut unbound = runtime_query();
+        unbound.as_object_mut().unwrap().remove("recipe_id");
+        first_reader.open()?.execute_with_search_binding(
+            unbound,
+            Some(&mut |binding| {
+                tx.send(binding).unwrap();
+                Ok(())
+            }),
+        )
+    });
     f.wait_for_reranker();
+    // An adapter must be able to give a caller this binding while ranking
+    // remains paused. Its independent resume must join the same computation.
+    let binding = rx.try_recv().expect("binding must precede ranking");
+    assert_eq!(binding["status"], "search_bound");
+    assert_eq!(binding["recipe_id"], RECIPE);
+    assert!(binding["ranking_profile"].is_string());
+    let resume = pinned(runtime_query(), &binding);
     let (started_tx, started_rx) = mpsc::channel();
     let second = thread::spawn(move || {
         started_tx.send(()).unwrap();
-        reader.execute(runtime_query())
+        reader.execute(resume)
     });
     started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     drop(hold);
     let first = first.join().unwrap().unwrap();
     let second = second.join().unwrap().unwrap();
+    assert!(rx.try_recv().is_err());
+    for key in ["index_id", "snapshot", "recipe_id", "ranking_profile"] {
+        assert_eq!(binding.get(key), first.get(key));
+    }
     assert_eq!(hit_handles(&first), hit_handles(&second));
     assert_eq!(first["snapshot"], second["snapshot"]);
     assert_eq!(f.calls("embed"), 1);
@@ -973,7 +1006,8 @@ fn cached_page_and_uncached_cpu_only_query_do_not_wait_for_unrelated_inference()
     drop(hold);
     let unrelated = other.join().unwrap().unwrap();
     worker.join().unwrap();
-    let (cached_result, cpu_result) = observed.expect("GPU-independent search waited for inference");
+    let (cached_result, cpu_result) =
+        observed.expect("GPU-independent search waited for inference");
     let observed = cached_result.unwrap();
     let cpu_result = cpu_result.unwrap();
     assert!(!hit_handles(&cpu_result).is_empty());

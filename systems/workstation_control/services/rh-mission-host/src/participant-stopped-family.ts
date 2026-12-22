@@ -7,9 +7,10 @@ import { managedInitialTurnDigest, isNativeArgumentListStartupRefusal, isQualifi
   isQualifiedNativeNulStartupRefusal, isQualifiedNativeNulProducer, NATIVE_NUL_COMMAND_DISPLAY,
   type ManagedParticipantCommand } from '../../../packages/codex-thread-core/dist/index.js'
 import type { JsonObject } from './mission-bridge.js'
-import { isCollectionSettled, participantRequestBindingMetadata, type ParticipantClosedNativeCustody,
+import { isCollectionSettled, participantRequestBindingMetadata, type ParticipantClosedNativeCustody, type ParticipantCodeModeRuntimeFailure,
   type ParticipantExecutionRecord } from './participant-state.js'
 import { isStoppedAuxiliaryReaderRow } from './participant-stopped-readers.js'
+import { finishedResearchTurn, hasContinuation, sameContinuation, stoppedModeMatches } from './participant-stopped-mode.js'
 
 function requireFact(value: unknown, cause: string): asserts value {
   if (!value) throw new Error('stopped_recovery_peer_' + cause)
@@ -42,7 +43,7 @@ export interface FailedCommandFamily {
 export interface StoppedOutputHelper {
   nativeThreadId: string
   custodyId: string
-  cells: {turnId:string; callId:string; cellId:string; interruptedMissingCell?:true}[]
+  cells: {turnId:string; callId:string; cellId:string | null; interruptedMissingCell?:true; runtimeFailure?:ParticipantCodeModeRuntimeFailure}[]
 }
 
 export interface ContainedHelperCommand extends FailedCommandFamily {
@@ -325,15 +326,19 @@ function sameCells(value: unknown, cells: StoppedOutputHelper['cells']): boolean
 }
 
 function checkOutputMembers(execution: ParticipantExecutionRecord, row: JsonObject, outputs: StoppedOutputHelper[]) {
-  const pendingOwners = new Map<string,{nativeThreadId:string; interruptedMissingCell:boolean}>()
+  const pendingOwners = new Map<string,{nativeThreadId:string; selected:StoppedOutputHelper['cells'][number]; pollId:string | null}>()
   const members = new Set<string>()
   for (const output of outputs) {
     const root = output.nativeThreadId === execution.nativeThreadId
     const member = root ? execution : execution.nativeHelpers?.[output.nativeThreadId]
+    const assigned = output.cells.flatMap(cell => cell.cellId === null ? [] : [cell.cellId])
     requireFact(member && member.nativeCustodyId === output.custodyId && !members.has(output.nativeThreadId) && output.cells.length > 0
       && new Set(output.cells.map(cell=>cell.callId)).size === output.cells.length
-      && new Set(output.cells.map(cell=>cell.cellId)).size === output.cells.length
-      && output.cells.every(cell=>text(cell.cellId) && text(cell.callId) && text(cell.turnId)
+      && new Set(assigned).size === assigned.length
+      && output.cells.every(cell=>(cell.runtimeFailure === 'start_rejected' ? cell.cellId === null : text(cell.cellId))
+        && text(cell.callId) && text(cell.turnId)
+        && (cell.runtimeFailure === undefined || (!cell.interruptedMissingCell &&
+          (cell.runtimeFailure === 'start_rejected' || cell.runtimeFailure === 'stream_closed')))
         && (cell.interruptedMissingCell === undefined || cell.interruptedMissingCell === true)), 'output_target_invalid')
     members.add(output.nativeThreadId)
     const heads = Object.entries(member.nativeCodeModeCollections).filter(([,head])=>!isCollectionSettled(head))
@@ -347,7 +352,7 @@ function checkOutputMembers(execution: ParticipantExecutionRecord, row: JsonObje
     for (const [key, head] of heads) {
       const selected = output.cells.find(cell => cell.turnId === head.turnId && cell.callId === head.callId && cell.cellId === head.cellId)
       requireFact(selected && !pendingOwners.has(key), 'output_head_binding_changed')
-      pendingOwners.set(key, { nativeThreadId: output.nativeThreadId, interruptedMissingCell: selected.interruptedMissingCell === true })
+      pendingOwners.set(key, { nativeThreadId: output.nativeThreadId, selected, pollId: head.pendingOperationId })
     }
   }
   for (const last of [object(row.lastNativeState),object(execution.lastNativeState)]) {
@@ -356,14 +361,33 @@ function checkOutputMembers(execution: ParticipantExecutionRecord, row: JsonObje
       && same(pending.map(p=>p.collection_key).sort(),[...pendingOwners.keys()].sort())
       && pending.every(p=>{
         const owner = pendingOwners.get(text(p.collection_key))
-        return !!owner && (owner.nativeThreadId === execution.nativeThreadId ? !Object.hasOwn(p,'native_thread_id') : p.native_thread_id === owner.nativeThreadId)
-          && p.reason===(owner.interruptedMissingCell ? 'native_collection_not_resolved' : 'native_cell_continues_after_retained_output') && text(p.operation_id)
+        if (!owner || (owner.nativeThreadId === execution.nativeThreadId ? Object.hasOwn(p,'native_thread_id') : p.native_thread_id !== owner.nativeThreadId)) return false
+        if (owner.selected.runtimeFailure === 'start_rejected') {
+          return p.reason === 'native_cell_identity_unestablished' && !Object.hasOwn(p,'operation_id') && owner.pollId === null
+        }
+        if (owner.selected.runtimeFailure === 'stream_closed') {
+          return p.reason === 'native_collection_not_resolved' && owner.pollId !== null && p.operation_id === owner.pollId
+        }
+        return p.reason===(owner.selected.interruptedMissingCell ? 'native_collection_not_resolved' : 'native_cell_continues_after_retained_output') && text(p.operation_id)
       }), 'output_park_obligation_changed')
   }
 }
 
 function failedOutputTurn(member: JsonObject, output: StoppedOutputHelper, quota: boolean, allowInterruptedMissingCell = false) {
   const turn = object(member.latestTurn), control = object(member.control)
+  // A direct runtime error was already delivered. Later turns can have run on
+  // the replacement runtime. Authenticate the old turn from its original tail,
+  // and the current, drained gate independently from its held native census.
+  if (output.cells.some(cell => cell.runtimeFailure !== undefined)) {
+    if (!quota || !output.cells.every(cell => cell.runtimeFailure !== undefined)
+        || !natural(control.blockedTools) || !text(turn.id)) return false
+    const status = object(member.threadStatus).type
+    if (status === 'active') return turn.status === 'inProgress' && member.activeTurnId === turn.id
+      && control.waitingInference === 1 && empty(object(member.threadStatus).activeFlags)
+    return member.activeTurnId === null && control.waitingInference === 0
+      && ((status === 'idle' && turn.status === 'completed')
+        || (status === 'systemError' && turn.status === 'failed' && turn.quotaFailure === true))
+  }
   if (allowInterruptedMissingCell && output.cells.every(cell => cell.interruptedMissingCell === true)) {
     return member.activeTurnId === null && object(member.threadStatus).type === 'idle' && turn.status === 'interrupted'
       && output.cells.every(cell => cell.turnId === turn.id)
@@ -488,7 +512,9 @@ function inspectFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
     && (persisted.pause_operation_id === serviceStop.operatorStopId ||
       (pauseId === serviceStop.operatorStopId && !!serviceStop.alternatePauseId && persisted.pause_operation_id === serviceStop.alternatePauseId))
   if (repeatedStop) retainedCut.pause_operation_id = originalCut.pause_operation_id
-  requireFact(same(row.requestBindingMetadata,participantRequestBindingMetadata(execution.request)) && (rootOutput || empty(row.pending_native_output_collections))
+  requireFact(same(row.requestBindingMetadata,participantRequestBindingMetadata(execution.request))
+    && sameContinuation(execution, row)
+    && (rootOutput || empty(row.pending_native_output_collections))
     && same(originalCut,retainedCut) && native.threadId === execution.nativeThreadId
     && !execution.closedNativeCustodies[text(execution.nativeCustodyId)] && execution.nativeHelpers !== undefined
     && (rootOutput || Object.values(execution.nativeCodeModeCollections).every(isCollectionSettled)), 'original_binding_changed')
@@ -573,17 +599,23 @@ function inspectFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
         && calculations.status === (hasUnavailable || hasRefusal ? 'pending' : 'ready')
         && pending.length===expected.length && expected.every(w=>pending.filter(p=>same(p,w)).length===1), 'original_pause_incomplete')
     }
+    const legacyGoals = ['paused']
+    if (contained || allowUsageLimited) legacyGoals.push('usageLimited')
+    if (completedGoal) legacyGoals.push('complete')
     requireFact(['suspended','suspending'].includes(execution.phase) && ['suspended','suspending'].includes(String(row.phase))
-      && native.mode === execution.request.mode && (native.mode === 'goal' ? (native.goalStatus === 'paused' || ((contained || allowUsageLimited) && native.goalStatus === 'usageLimited') || (failedScheduler && completedGoal))
-        : roleGeneral && native.mode === 'turn' && native.goalStatus === null && (unsubmitted !== undefined || (native.latestTurn !== null && native.latestTurn !== undefined)))
+      && stoppedModeMatches(execution, native, legacyGoals)
+      && (native.mode === 'goal' || ((roleGeneral || (execution.role === 'role1' && hasContinuation(execution)))
+        && (unsubmitted !== undefined || (native.latestTurn !== null && native.latestTurn !== undefined))))
       && last.pause_operation_id === pauseId
       && empty(calculations.unresolved_native_helpers) && outputs.execution_id === execution.executionId
       && (hasOutput ? outputs.status === 'pending' : outputs.status === 'ready' && empty(outputs.pending)), 'original_pause_incomplete')
   } else {
-    const terminal = execution.request.mode === 'turn' ? execution.assignmentId && native.goalStatus === null && object(native.latestTurn).status === 'completed'
-      : roleGeneral && execution.request.mode === 'goal' && native.goalStatus === 'complete'
+    const terminal = hasContinuation(execution)
+      ? roleGeneral && finishedResearchTurn(execution, native, row)
+      : native.mode === 'turn' ? execution.assignmentId && object(native.latestTurn).status === 'completed' : roleGeneral
     const terminalPhase = (phase: unknown) => phase === 'completed' || ((failedScheduler || serviceStop) && phase === 'suspending')
-    requireFact(terminalPhase(execution.phase) && terminalPhase(row.phase) && native.mode === execution.request.mode && terminal
+    requireFact(terminalPhase(execution.phase) && terminalPhase(row.phase)
+      && stoppedModeMatches(execution, native, ['complete']) && terminal
       && !last.participant && native.activeTurnId === null && object(native.threadStatus).type === 'idle', 'completed_assignment_unestablished')
   }
   // The native producer increments blockedTools only on rejecting a call under
@@ -598,6 +630,11 @@ function inspectFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
   let containedOriginal: JsonObject | undefined
   const stoppedCompletedFamily = serviceStop !== undefined && retainedCompletedFamily(execution,row,serviceStop.verifiedPrior)
   const helpers: HeldCommandInventory[] = [], members = rows(root.helperMembers), snapshots = rows(native.internalHelpers)
+  if (serviceStop?.outputs?.some(group => group.cells.some(cell => cell.runtimeFailure !== undefined))) {
+    const waiting = [native,...snapshots].map(m=>object(m.control).waitingInference)
+    requireFact(serviceStop.quotaOutput && waiting.every(natural)
+      && waiting.reduce((sum,n) => sum+n,0) === root.familyWaitingInference,'family_waiting_changed')
+  }
   const expectedFiles = new Set([closed.nativeThreadId]), retainedIds = new Set<string>(), currentMembers = new Set<string>()
   for (const member of members) {
     const id = text(member.threadId), helper = execution.nativeHelpers[id], matching = snapshots.filter(h => h.threadId === id)

@@ -359,6 +359,18 @@ export class ParticipantControl {
     return this.installingPauses.size > 0 || !this.state || this.state.pauses.length > 0 || !this.canReleaseAdmission()
   }
 
+  /** No scientific publication takes place here. Order the reservation
+   * against restrictions without waiting on a Store writer that may need
+   * the same native command queue. The caller rechecks the live gate at
+   * state publication and native submit. */
+  async admitTurn(reserve: () => Promise<boolean>): Promise<boolean> {
+    const admission = await this.locked(async () => {
+      await this.loadState()
+      return this.activationBlocked() ? null : { running: reserve() }
+    })
+    return admission ? admission.running : false
+  }
+
   /** Applies only while a quota hold fences admission and no stronger stop is taking effect. */
   quotaOnlyBlocked(): boolean {
     return this.canReleaseAdmission() && !!this.state && this.state.pauses.length > 0

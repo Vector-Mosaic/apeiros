@@ -59,6 +59,9 @@ test('runtime policy states both selected efforts and inherited helper authority
   const assignment = participantRuntimeAssignmentText(assignmentInstructions)
   const assigned = participantRuntimePolicyText({ ...policy, assignmentInstructions, developerInstructions: policy.developerInstructions + assignment })
   assert.equal(assigned.split(assignment).length - 1, 1)
+  const revision = (n: number) => participantRuntimePolicyText({ ...policy, assignmentInstructions,
+    developerInstructions: policy.developerInstructions + assignment, assignmentRevision: 'target@' + n })
+  assert.notEqual(revision(1), revision(3), 'a return to the same text after revision still needs a fresh policy delivery')
   assert.equal(assigned.split(participantRuntimeHelperAuthorityText(true)).length - 1, 1)
   assert.throws(() => participantRuntimePolicyText({ ...policy, assignmentInstructions }), /lack the current assignment/)
   const changed = participantRuntimePolicyText({ ...policy, helperReasoningEffort: 'max', policyRevision: 'mission-revision-2' })
@@ -86,7 +89,9 @@ test('the BSD native helper family receives its actual assignment and its own re
   for (const text of [fresh.developerInstructions, held]) {
     assert.match(text, /independently hosted BSD participant/)
     assert.match(text, /Helpers of Role1 assist with portfolio decisions, synthesis of established results and coordination/)
-    assert.match(text, /including its first test, to separately appointed research workers/)
+    assert.match(text, /Role1 may personally try a brief exploratory derivation or calculation/)
+    assert.match(text, /Delegate sustained investigations to separately assigned researchers or investigation executives/)
+    assert.doesNotMatch(text, /including its first test/)
     assert.match(text, /Helpers of research workers may perform ordinary scoped research, analysis, computation and contributions/)
     assert.match(text, /Native helpers remain available for every BSD role/)
     assert.match(text, /current authenticated BSD organizational owner/)

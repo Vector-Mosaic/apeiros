@@ -1,6 +1,7 @@
 import { isDeepStrictEqual as same } from 'node:util'
 import type { JsonObject } from './mission-bridge.js'
 import { heldMemberClosure } from './participant-stopped-family.js'
+import { finishedResearchTurn, hasContinuation, stoppedModeMatches } from './participant-stopped-mode.js'
 import { isCollectionSettled, type ParticipantClosedNativeCustody, type ParticipantExecutionRecord } from './participant-state.js'
 
 function check(value: unknown, cause: string): asserts value {
@@ -42,11 +43,11 @@ export function heldRestartFamily(execution: ParticipantExecutionRecord, before:
     && typeof start === 'number' && Number.isSafeInteger(start) && start > 0 && start <= time(before.observed_at)
     && same(after.processes, []), 'physical_closure_changed')
   const inLifetime = (member: JsonObject) => time(member.observedAt) >= start && time(member.observedAt) <= time(closedAt)
-  check(rootId && custody && native.threadId === rootId && native.mode === execution.request.mode && inLifetime(native)
+  check(rootId && custody && native.threadId === rootId && inLifetime(native)
     && ['suspended', 'suspending', 'completed'].includes(execution.phase)
     && ['parking', 'suspended'].includes(String(native.lifecycle)) && idle(native)
-    && (native.mode === 'turn' ? native.goalStatus === null
-      : native.mode === 'goal' && ['paused', 'usageLimited', 'complete'].includes(String(native.goalStatus)))
+    && stoppedModeMatches(execution, native, ['paused', 'usageLimited', 'complete'])
+    && (execution.phase !== 'completed' || !hasContinuation(execution) || finishedResearchTurn(execution, native))
     && !execution.closedNativeCustodies[custody] && !execution.pendingStoppedRecovery
     && Object.values(execution.nativeCodeModeCollections).every(isCollectionSettled)
     && execution.nativeHelpers !== undefined, 'root_binding_changed')

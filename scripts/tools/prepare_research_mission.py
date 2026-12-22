@@ -29,7 +29,7 @@ def main() -> int:
     parser.add_argument("--canonical-root", type=Path, default=REPO_ROOT,
                         help="checkout holding the committed scientific input (defaults to the current release)")
     parser.add_argument("--selection", help="for read: standard discover, source_read or discovery_status JSON")
-    parser.add_argument("--collection", choices=("project", "shared-library"),
+    parser.add_argument("--collection", choices=("project", "shared-library", "mission-archive"),
                         help="for read: project index (default) or the external-only shared library")
     parser.add_argument("--continuation", help="for read: the previous result's continuation JSON and identical selection")
     args = parser.parse_args()

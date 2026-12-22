@@ -51,6 +51,74 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(result['status'], 'error')
         self.assertEqual(self.backend.calls, [])
 
+    def test_serving_readers_share_one_checked_query_per_wire(self):
+        requests = [{'id': reader, 'operation': 'embed', 'kind': 'query',
+                     'texts': ['  recurrence ∩ residue classes\n'], 'recipe_id': self.runtime.recipe_id,
+                     'dimensions': r.DIMENSIONS, 'vector_encoding': encoding}
+                    for encoding in r.VECTOR_ENCODINGS for reader in ('project', 'shared', 'archive')]
+        source = io.StringIO(''.join(json.dumps(req) + '\n' for req in requests))
+        destination = io.StringIO()
+        self.backend.last_metrics = {'cuda_memory': {'peak_allocated_bytes': 123}, 'inference_seconds': .05}
+        with (patch.object(r, 'LocalModel', return_value=self.backend),
+              patch.object(r.sys, 'stdin', source), patch.object(r.sys, 'stdout', destination),
+              patch.object(r.sys, 'argv', ['runtime.py', 'serve', '--model-dir', '/unused'])):
+            self.assertEqual(r.main(), 0)
+        replies = [json.loads(line) for line in destination.getvalue().splitlines()]
+        self.assertEqual([reply['id'] for reply in replies], [req['id'] for req in requests])
+        self.assertEqual(len(self.backend.calls), len(r.VECTOR_ENCODINGS))
+        for offset in range(0, len(requests), 3):
+            first, second, third = replies[offset:offset + 3]
+            self.assertEqual(first['metrics']['query_embedding_reuse'], 0)
+            for result in (second, third):
+                self.assertEqual(result['metrics']['query_embedding_reuse'], 1)
+                self.assertEqual(result['metrics']['inference_seconds'], 0)
+                self.assertEqual(result['metrics']['input_tokens'], 10)
+                self.assertNotIn('cuda_memory', result['metrics'])
+                self.assertEqual(result, {**first, 'id': result['id'], 'metrics': result['metrics']})
+
+    def test_query_reuse_excludes_failures_and_revalidates_each_request(self):
+        runtime = r.Runtime(Path('/unused'), self.backend, reuse_queries=True)
+        request = {'operation': 'embed', 'kind': 'query', 'texts': ['private query'],
+                   'recipe_id': runtime.recipe_id, 'dimensions': r.DIMENSIONS}
+        self.backend.loaded = True
+        with patch.object(self.backend, 'embed', side_effect=[([[1.0]], [2]), ([[1.0]], [0])]):
+            self.assertEqual(runtime.handle(request)['error']['code'], 'invalid_vectors')
+            self.assertEqual(runtime.handle(request)['error']['code'], 'invalid_token_counts')
+        original = runtime.handle(request)
+        self.assertEqual(original['metrics']['query_embedding_reuse'], 0)
+        for change, code in (({'recipe_id': 'other'}, 'recipe_mismatch'), ({'recipe': {}}, 'recipe_mismatch'),
+                             ({'dimensions': 2}, 'dimensions_mismatch'),
+                             ({'vector_encoding': 'other'}, 'unsupported_vector_encoding')):
+            self.assertEqual(runtime.handle({**request, **change})['error']['code'], code)
+        for response in (original, runtime.handle(request)):
+            response['vectors'][0][0] = 0
+            response['token_counts'][0] = 0
+            cached = runtime.handle(request)
+            self.assertEqual(cached['vectors'][0][0], 1)
+            self.assertEqual(cached['token_counts'], [10])
+        self.assertEqual(len(self.backend.calls), 1)
+        self.assertNotIn('private query', repr(runtime._queries))
+        for extra in ({'kind': 'document'}, {'texts': ['private query', 'other']}, {'recipe_id': None}):
+            for _ in range(2):
+                self.assertNotIn('query_embedding_reuse', runtime.handle({**request, **extra})['metrics'])
+        self.assertEqual(len(self.backend.calls), 7)
+        # Direct qualification and profiling adapters do their own numerical work.
+        self.assertNotIn('query_embedding_reuse', self.runtime.handle(request)['metrics'])
+        self.assertNotIn('query_embedding_reuse', self.runtime.handle(request)['metrics'])
+        self.assertEqual(len(self.backend.calls), 9)
+
+    def test_query_lru_is_exact_and_dies_with_the_runtime(self):
+        runtime = r.Runtime(Path('/unused'), self.backend, reuse_queries=True)
+        request = {'operation': 'embed', 'kind': 'query', 'recipe_id': runtime.recipe_id, 'dimensions': r.DIMENSIONS}
+        with patch.object(r, 'QUERY_REUSE_ENTRIES', 2):
+            for text, hit in [('ab', 0), ('ab ', 0), ('ab', 1), ('AB', 0), ('ab ', 0)]:
+                result = runtime.handle({**request, 'texts': [text]})
+                self.assertEqual(result['metrics']['query_embedding_reuse'], hit)
+            self.assertEqual(len(runtime._queries), 2)
+        replacement = r.Runtime(Path('/unused'), self.backend, reuse_queries=True)
+        result = replacement.handle({**request, 'texts': ['ab ']})
+        self.assertEqual(result['metrics']['query_embedding_reuse'], 0)
+
     def test_cpu_recipe_identity_is_preserved_and_cuda_is_distinct(self):
         cpu, cuda = r.recipe(), r.recipe('cuda')
         self.assertEqual(r.recipe_id(cpu), '77e9a765f68a5eb57305f393e1287b98cbe20a7c6bdc2009a19a67b234aae313')
@@ -249,6 +317,47 @@ class RuntimeTests(unittest.TestCase):
         self.assertTrue(torch.allclose(result, torch.tensor([[.6, .8], [.6, .8]])))
         with self.assertRaises(r.EmbeddingError):
             r.pool_and_normalize(torch.zeros_like(hidden), mask, torch)
+
+
+class CausalPrefixTests(unittest.TestCase):
+    def test_full_decoder_preserves_positions_valid_states_and_last_pool(self):
+        import torch
+        from transformers import Qwen3Config, Qwen3Model
+
+        # Exercise the actual pinned mask dispatch, RoPE, grouped heads and
+        # residuals in an offline, tiny randomly initialized full decoder.
+        config = Qwen3Config(vocab_size=64, hidden_size=32, intermediate_size=48,
+                             num_hidden_layers=3, num_attention_heads=4, num_key_value_heads=2,
+                             head_dim=8, pad_token_id=0, attn_implementation="sdpa")
+        with torch.random.fork_rng(devices=[]), torch.inference_mode():
+            torch.manual_seed(109)
+            model = Qwen3Model(config).eval()
+            self.assertEqual(model.config._attn_implementation, "sdpa")
+            self.assertEqual(model.config.layer_types, ["full_attention"] * 3)
+            # Nonzero placeholders and a real zero token test mask-based layout.
+            ids = torch.tensor([[1, 2, 3, 4, 5], [42, 43, 44, 45, 9],
+                                [58, 59, 6, 0, 8], [26, 27, 28, 3, 4]])
+            lengths = [5, 1, 3, 2]
+            mask = torch.tensor([[0] * (5 - n) + [1] * n for n in lengths])
+            source = {"input_ids": ids, "attention_mask": mask}
+            reference = model(**source, use_cache=False).last_hidden_state
+            layout, visible = r.causal_prefix_layout(source, lengths, torch)
+            actual = model(**layout, use_cache=False).last_hidden_state
+            for row, n in enumerate(lengths):
+                self.assertEqual(layout["position_ids"][row, :n].tolist(), list(range(5 - n, 5)))
+                self.assertEqual(visible[row].tolist(), [1] * n + [0] * (5 - n))
+                torch.testing.assert_close(actual[row, :n], reference[row, -n:], atol=2e-5, rtol=2e-5)
+            torch.testing.assert_close(r.pool_and_normalize(actual, visible, torch),
+                                       r.pool_and_normalize(reference, mask, torch))
+
+    def test_ambiguous_layouts_are_rejected(self):
+        import torch
+        ids = torch.ones((2, 3), dtype=torch.long)
+        for lengths, second in [([3, 2], [1, 0, 1]), ([3, 2], [1, 1, 0]), ([3, 2], [0, 0, 1]),
+                                ([3, 0], [0, 0, 0]), ([2, 1], [0, 0, 1]), ([3], [1, 1, 1])]:
+            with self.subTest(lengths=lengths, second=second), self.assertRaises(r.EmbeddingError):
+                r.causal_prefix_layout({"input_ids": ids, "attention_mask": torch.tensor([[1]*3, second])},
+                                       lengths, torch)
 
 
 class CudaBoundaryTests(unittest.TestCase):

@@ -613,7 +613,7 @@ index ece4b2ff..1a706cbe 100644
      }
  
 diff --git a/codex-rs/core/src/managed_participant.rs b/codex-rs/core/src/managed_participant.rs
-index deecbf7a..d90d9ca5 100644
+index d8c724c0..41bf9246 100644
 --- a/codex-rs/core/src/managed_participant.rs
 +++ b/codex-rs/core/src/managed_participant.rs
 @@ -30,6 +30,8 @@ pub struct ManagedParticipantSnapshot {
@@ -625,7 +625,7 @@ index deecbf7a..d90d9ca5 100644
      pub family_admitted_tools: u64,
      pub family_active_inference: u64,
      pub family_waiting_inference: u64,
-@@ -214,7 +216,7 @@ impl FamilyState {
+@@ -254,7 +256,7 @@ impl FamilyState {
          Ok(Some(receipt.clone()))
      }
  
@@ -634,7 +634,7 @@ index deecbf7a..d90d9ca5 100644
          let member = self
              .members
              .get(thread_id)
-@@ -229,6 +231,11 @@ impl FamilyState {
+@@ -269,6 +271,11 @@ impl FamilyState {
                  "helper retirement requires the exact live managed child custody".to_string(),
              );
          }
@@ -646,7 +646,7 @@ index deecbf7a..d90d9ca5 100644
          if self
              .members
              .values()
-@@ -359,6 +366,27 @@ impl ManagedParticipantFamily {
+@@ -399,6 +406,27 @@ impl ManagedParticipantFamily {
              .retirement(operation_id, thread_id, custody_id)
      }
  
@@ -674,7 +674,7 @@ index deecbf7a..d90d9ca5 100644
      pub fn validate_helper_retirement(
          &self,
          thread_id: &str,
-@@ -888,6 +916,8 @@ impl ManagedParticipantControl {
+@@ -928,6 +956,8 @@ impl ManagedParticipantControl {
              helper_generation: family.generation,
              helpers_coverage: "current_family_incarnation",
              helper_retirement: None,
@@ -683,7 +683,7 @@ index deecbf7a..d90d9ca5 100644
              family_admitted_tools: family.count(|state| state.admitted_tools),
              family_active_inference: family.count(|state| state.active_inference),
              family_waiting_inference: family.count(|state| state.waiting_inference),
-@@ -1925,12 +1955,15 @@ mod family_tests {
+@@ -2185,12 +2215,15 @@ mod family_tests {
              .member("child".to_string(), Some("root".to_string()))
              .unwrap();
          let custody = child.control("execution", "read").unwrap().custody_id;
@@ -750,10 +750,10 @@ index 95299786..e5389322 100644
              initial_history,
              session_source: Some(session_source),
 diff --git a/codex-rs/core/src/tools/code_mode/execute_handler.rs b/codex-rs/core/src/tools/code_mode/execute_handler.rs
-index 2beb237f..ce160124 100644
+index 1d47eb29..8c668974 100644
 --- a/codex-rs/core/src/tools/code_mode/execute_handler.rs
 +++ b/codex-rs/core/src/tools/code_mode/execute_handler.rs
-@@ -78,6 +78,19 @@ impl CodeModeExecuteHandler {
+@@ -78,6 +78,19 @@
              .indirect_namespace_prefixes(model_messages.indirect_description_prefixes())
              .map_err(|error| FunctionCallError::Fatal(error.to_string()))?
              .apply_code_mode(&mut enabled_tools);
@@ -771,9 +771,9 @@ index 2beb237f..ce160124 100644
 +            args.code.clone()
 +        };
          let started_at = std::time::Instant::now();
-         exec.session
-             .managed_participant
-@@ -90,7 +103,7 @@ impl CodeModeExecuteHandler {
+         let mut replaced = None;
+         let started_cell = exec
+@@ -88,7 +101,7 @@
                  codex_code_mode::ExecuteRequest {
                      tool_call_id: call_id.clone(),
                      enabled_tools,

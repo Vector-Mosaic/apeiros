@@ -14,6 +14,7 @@ use std::time::Instant;
 pub struct SearchCache {
     corpus: Mutex<Option<Arc<SignatureCorpus>>>,
     sources: Mutex<Option<Arc<SourceSelection>>>,
+    prepared_external: Mutex<Option<Arc<SourceSelection>>>,
     occurrences: Mutex<Option<(Value, Arc<super::occurrences::OccurrenceIndex>)>>,
     semantic: Mutex<SemanticEntries>,
 }
@@ -104,7 +105,6 @@ impl Drop for SemanticProducer<'_> {
 
 pub(super) struct SourceSelection {
     key: Value,
-    pub records: HashSet<String>,
     pub pools: HashMap<String, usize>,
     pub indexed: i64,
     pub excluded: HashSet<i64>,
@@ -120,11 +120,18 @@ pub(super) struct SignatureRow {
     pub digest: [u8; 32],
 }
 
-pub(super) struct SignatureCorpus {
-    key: Value,
+pub(super) struct SignatureBlock {
     pub rows: Vec<SignatureRow>,
     pub signatures: Vec<u8>,
     pub sources: Vec<String>,
+}
+
+pub(super) struct SignatureCorpus {
+    key: Value,
+    high_water: (i64, i64),
+    pub blocks: Vec<Arc<SignatureBlock>>,
+    pub row_count: usize,
+    pub retained_rows: usize,
     pub payload_bytes: usize,
 }
 
@@ -326,20 +333,66 @@ impl SearchCache {
         selection: &Selection,
     ) -> Result<(Arc<SourceSelection>, bool)> {
         let key = selection_key(engine, selection);
+        // Explicit prewarm can be scanning hundreds of thousands of sources.
+        // Readers use their normal demand path immediately if it is busy.
+        if !selection.includes_internal
+            && !selection.source_narrowed
+            && let Ok(slot) = self.prepared_external.try_lock()
+            && let Some(prepared) = slot.as_ref().filter(|v| v.key == key)
+        {
+            return Ok((prepared.clone(), true));
+        }
         let mut slot = self.sources.lock().map_err(|_| cache_error())?;
         if let Some(current) = slot.as_ref().filter(|v| v.key == key) {
             return Ok((current.clone(), true));
         }
+        let result = Self::load_sources(engine, selection, key)?;
+        *slot = Some(result.clone());
+        Ok((result, false))
+    }
+
+    pub(super) fn prewarm_external(
+        &self,
+        engine: &Engine,
+        selection: &Selection,
+    ) -> Result<(Arc<SourceSelection>, bool)> {
+        let key = selection_key(engine, selection);
+        // Keep a separate exact entry so narrow and mixed scopes neither
+        // displace the prepared library nor lose their own cached selection.
+        let mut slot = self.prepared_external.lock().map_err(|_| cache_error())?;
+        if let Some(current) = slot.as_ref().filter(|v| v.key == key) {
+            return Ok((current.clone(), true));
+        }
+        if let Ok(demand) = self.sources.try_lock()
+            && let Some(current) = demand.as_ref().filter(|v| v.key == key)
+        {
+            *slot = Some(current.clone());
+            return Ok((current.clone(), true));
+        }
+        let result = Self::load_sources(engine, selection, key)?;
+        *slot = Some(result.clone());
+        Ok((result, false))
+    }
+
+    fn load_sources(
+        engine: &Engine,
+        selection: &Selection,
+        key: Value,
+    ) -> Result<Arc<SourceSelection>> {
         let sql = format!(
             "SELECT s.record_id,(SELECT COUNT(*) FROM passages p WHERE p.record_id=s.record_id),s.corpus,json_extract(s.manifest,'$.original.kind'),json_extract(s.manifest,'$.metadata.canonical_record.authority_digest') FROM sources s WHERE {}",
             selection.predicate
         );
         let mut statement = engine.db.prepare(&sql, &selection.args)?;
-        let mut records = HashSet::new();
         let mut pools = HashMap::new();
         let mut indexed = 0;
         while let Some(row) = statement.next()? {
-            records.insert(row[0].text()?.to_owned());
+            if crate::STOP_REQUESTED.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(Error::new(
+                    "operation_interrupted",
+                    "Source selection stopped; committed index is unchanged",
+                ));
+            }
             pools.insert(
                 row[0].text()?.to_owned(),
                 super::ranking::pool(
@@ -360,20 +413,17 @@ impl SearchCache {
                 .rows("SELECT record_id FROM passages WHERE id=?", &[(*id).into()])?;
             if row
                 .first()
-                .is_some_and(|r| r[0].text().is_ok_and(|v| records.contains(v)))
+                .is_some_and(|r| r[0].text().is_ok_and(|v| pools.contains_key(v)))
             {
                 indexed -= 1;
             }
         }
-        let result = Arc::new(SourceSelection {
+        Ok(Arc::new(SourceSelection {
             key,
-            records,
             pools,
             indexed,
             excluded,
-        });
-        *slot = Some(result.clone());
-        Ok((result, false))
+        }))
     }
 
     pub(super) fn signatures(
@@ -383,31 +433,52 @@ impl SearchCache {
         dimensions: usize,
         high_water: (i64, i64),
     ) -> Result<(Arc<SignatureCorpus>, bool)> {
-        // Both maxima use native rowid ordering. They do not count/scan a recipe
-        // or inspect vector payloads. Global vector high-water invalidation is
-        // conservative when another recipe appends, and cannot miss a new vector
-        // for old text. Source state/current/coverage updates leave these intact.
-        // The exact bounds also exclude a concurrent append during construction.
-        let (passage_high, vector_high) = high_water;
         let key = json!([
             engine.index_id,
             engine.index_file_identity,
             recipe,
-            dimensions,
-            passage_high,
-            vector_high
+            dimensions
         ]);
         let mut slot = self.corpus.lock().map_err(|_| cache_error())?;
-        if let Some(current) = slot.as_ref().filter(|v| v.key == key) {
+        let same = slot.as_ref().filter(|v| v.key == key);
+        // A reader may have observed the maxima before another reader published
+        // a newer cache. Recheck under the construction lock before rebuilding.
+        let covers = |high: (i64, i64), low: (i64, i64)| high.0 >= low.0 && high.1 >= low.1;
+        let high_water = if same.is_some_and(|v| !covers(high_water, v.high_water)) {
+            Self::high_water(engine)?
+        } else {
+            high_water
+        };
+        if let Some(current) = same.filter(|v| v.high_water == high_water) {
             return Ok((current.clone(), true));
         }
-        // One replaceable corpus, rather than a cache per query, snapshot or
-        // recipe. In-flight Arc readers retain their exact previous data without
-        // holding this construction lock during scanning.
-        let mut statement = engine.db.prepare(
-            "SELECT p.id,v.signature,v.text_sha256,v.dimensions,p.record_id,v.generation FROM vectors v INDEXED BY vector_signature_lookup CROSS JOIN passages p ON p.text_sha256=v.text_sha256 WHERE v.recipe_id=? AND v.rowid<=? AND p.id<=?",
-            &[recipe.into(), vector_high.into(), passage_high.into()],
-        )?;
+        let previous = same.filter(|v| covers(high_water, v.high_water));
+        let (passage_high, vector_high) = high_water;
+        let mut args = vec![recipe.into(), vector_high.into(), passage_high.into()];
+        // The immutable join grows in two disjoint parts. New vectors can
+        // represent any passage, including ones awaiting their first vector.
+        // New passages can also reuse older vectors. Bound both sides so a
+        // racing append is left intact for the next read. Start each arm at the
+        // new rowid range, then probe the other table's covering index.
+        let sql = if let Some(current) = previous {
+            let (old_passage, old_vector) = current.high_water;
+            args.extend([Cell::Integer(old_vector), Cell::Integer(old_passage)]);
+            "SELECT p.id,v.signature,v.text_sha256,v.dimensions,p.record_id,v.generation
+             FROM vectors v NOT INDEXED CROSS JOIN passages p INDEXED BY passage_vector_lookup
+             ON p.text_sha256=v.text_sha256
+             WHERE v.recipe_id=?1 AND v.rowid>?4 AND v.rowid<=?2 AND p.id<=?3
+             UNION ALL
+             SELECT p.id,v.signature,v.text_sha256,v.dimensions,p.record_id,v.generation
+             FROM passages p NOT INDEXED CROSS JOIN vectors v INDEXED BY vector_signature_lookup
+             ON v.text_sha256=p.text_sha256
+             WHERE v.recipe_id=?1 AND v.rowid<=?4 AND p.id>?5 AND p.id<=?3"
+        } else {
+            "SELECT p.id,v.signature,v.text_sha256,v.dimensions,p.record_id,v.generation
+             FROM vectors v INDEXED BY vector_signature_lookup CROSS JOIN passages p
+             ON p.text_sha256=v.text_sha256
+             WHERE v.recipe_id=?1 AND v.rowid<=?2 AND p.id<=?3"
+        };
+        let mut statement = engine.db.prepare(sql, &args)?;
         let mut rows = Vec::new();
         let mut signatures = Vec::new();
         let mut sources = Vec::new();
@@ -443,15 +514,29 @@ impl SearchCache {
         rows.shrink_to_fit();
         signatures.shrink_to_fit();
         sources.shrink_to_fit();
-        let payload_bytes = rows.capacity() * size_of::<SignatureRow>()
+        // Readers of an older cut keep the same allocations. Never copy the
+        // original signatures on append or publish a partially loaded block.
+        let mut blocks = previous.map(|c| c.blocks.clone()).unwrap_or_default();
+        let retained_rows = previous.map_or(0, |c| c.row_count);
+        let row_count = retained_rows + rows.len();
+        let payload_bytes = previous.map_or(0, |c| c.payload_bytes)
+            + rows.capacity() * size_of::<SignatureRow>()
             + signatures.capacity()
             + sources.capacity() * size_of::<String>()
             + sources.iter().map(String::capacity).sum::<usize>();
+        if !rows.is_empty() {
+            blocks.push(Arc::new(SignatureBlock {
+                rows,
+                signatures,
+                sources,
+            }));
+        }
         let result = Arc::new(SignatureCorpus {
             key,
-            rows,
-            signatures,
-            sources,
+            high_water,
+            blocks,
+            row_count,
+            retained_rows,
             payload_bytes,
         });
         *slot = Some(result.clone());

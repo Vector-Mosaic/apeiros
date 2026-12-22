@@ -53,7 +53,7 @@ class PreparedDiscoveryReader:
             collection = selection.get("collection", "project")
         elif "collection" in selection and selection["collection"] != collection:
             raise ValueError("the prepared Discovery selection and operator collection differ")
-        if collection not in ("project", "shared-library"):
+        if collection not in ("project", "shared-library", "mission-archive"):
             raise ValueError("unknown prepared Discovery collection")
         with self._store.direct_recovery_read_scope():
             cut = self._store.read_observation_cut()
@@ -67,8 +67,8 @@ class PreparedDiscoveryReader:
                     or not isinstance(continuation["position"], dict) or selection["mode"] != "discover"):
                     raise ValueError("prepared Discovery continuation belongs to a different selection or source")
                 position = continuation["position"]
-            result, following = retrieve(self, selection, cut=cut["project_commit"], position=position,
-                                         shared_library=(collection == "shared-library"))
+            result, following = retrieve(self, {**selection, "collection": collection},
+                                         cut=cut["project_commit"], position=position)
             return {"collection": collection, "mission_id": self._mission_id, "project_id": self.project_id,
                     "root_identity": cut["root_identity"], "result": result,
                     "continuation": None if following is None else {"binding": binding, "position": following}}

@@ -1,6 +1,7 @@
 cff-version: 1.2.0
 message: "Please cite the exact software revision used. Cite the research edition and individual manuscripts separately where relevant."
 title: "Apeiros"
+version: "1.0.0"
 type: software
 authors:
   - family-names: Sublette
@@ -8,5 +9,5 @@ authors:
     affiliation: Vector Mosaic
 repository-code: "https://github.com/Vector-Mosaic/apeiros"
 url: "https://vmosaic.com/research/apeiros"
-license-url: "https://github.com/Vector-Mosaic/apeiros/blob/main/LICENSE"
-abstract: "A source-available system for coordinating sustained mathematical investigations across AI sessions, with a versioned scientific record, scoped review, local computation and retrieval. AI agents assisted development, testing, documentation and research."
+license: MIT
+abstract: "An open-source system for coordinating sustained mathematical investigations across AI sessions, with a versioned scientific record, scoped adversarial review, local computation, Apeiros-owned Persistent-turn continuation and hybrid CPU/GPU retrieval. AI agents assisted development, testing, documentation and research."

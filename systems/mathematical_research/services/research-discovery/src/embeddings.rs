@@ -9,7 +9,8 @@ use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -48,7 +49,8 @@ pub struct EmbeddingProcess {
     output: Option<ChildStdout>,
     counter: u64,
     frame_limits: Option<(u64, u64, u64)>,
-    productive_operations: usize,
+    population_tokenizer: bool,
+    productive_operations: Arc<AtomicUsize>,
     worker_supports_operation: bool,
     worker_operation_active: bool,
 }
@@ -102,8 +104,17 @@ fn runtime_error(response: &Value) -> Error {
         let phase = error["phase"].as_str();
         let counts = error["token_counts"].as_array();
         if matches!(phase, Some("inference" | "model_load"))
-            && counts.is_some_and(|v| v.iter().all(|n| n.as_u64().is_some()))
-            && error["padded_tokens"].as_u64().is_some()
+            && counts.is_some_and(|v| {
+                if v.is_empty() {
+                    return phase == Some("model_load") && error["padded_tokens"] == 0;
+                }
+                let maximum = v
+                    .iter()
+                    .try_fold(0u64, |m, n| n.as_u64().filter(|n| *n > 0).map(|n| m.max(n)));
+                maximum
+                    .and_then(|n| n.checked_mul(v.len() as u64))
+                    .is_some_and(|n| error["padded_tokens"].as_u64() == Some(n))
+            })
             && error["retryable"].as_bool() == Some(phase == Some("inference"))
         {
             return Error::new("cuda_out_of_memory", "Selected GPU recipe exceeded available memory; no substitute was used")
@@ -124,6 +135,7 @@ fn numeric_metrics(value: &Value) -> Value {
     for key in [
         "input_tokens",
         "padded_tokens",
+        "query_embedding_reuse",
         "tokenization_seconds",
         "model_load_seconds",
         "inference_seconds",
@@ -162,26 +174,35 @@ pub struct RerankedBatch {
 }
 /// A finite caller's actual work. Cache hits, CPU-only queries and idle
 /// processes never signal the worker: only a real numerical request does.
-pub struct ProductiveOperation(std::sync::Arc<std::sync::Mutex<EmbeddingProcess>>);
+pub struct ProductiveOperation {
+    process: Arc<Mutex<EmbeddingProcess>>,
+    active: Arc<AtomicUsize>,
+}
 impl ProductiveOperation {
-    pub fn begin(
-        process: Option<std::sync::Arc<std::sync::Mutex<EmbeddingProcess>>>,
-    ) -> Result<Option<Self>> {
+    pub fn begin(process: Option<Arc<Mutex<EmbeddingProcess>>>) -> Result<Option<Self>> {
         let Some(process) = process else {
             return Ok(None);
         };
-        process
+        // Start and the final worker acknowledgement are serialized. Finishing
+        // one of several overlapping operations needs no access to the pipe.
+        let runtime = process
             .lock()
-            .map_err(|_| Error::new("embedding_unavailable", "Embedding owner unavailable"))?
-            .productive_operations += 1;
-        Ok(Some(Self(process)))
+            .map_err(|_| Error::new("embedding_unavailable", "Embedding owner unavailable"))?;
+        let active = Arc::clone(&runtime.productive_operations);
+        active.fetch_add(1, Ordering::AcqRel);
+        drop(runtime);
+        Ok(Some(Self { process, active }))
     }
 }
 impl Drop for ProductiveOperation {
     fn drop(&mut self) {
-        let mut runtime = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        runtime.productive_operations -= 1;
-        if runtime.productive_operations == 0 && runtime.worker_operation_active {
+        if self.active.fetch_sub(1, Ordering::AcqRel) != 1 {
+            return;
+        }
+        let mut runtime = self.process.lock().unwrap_or_else(|e| e.into_inner());
+        // Another scope may have started before we acquired the process. Its
+        // last owner is then responsible for ending this productive lifetime.
+        if self.active.load(Ordering::Acquire) == 0 && runtime.worker_operation_active {
             if runtime
                 .exchange_once(json!({"operation":"finish_productive_work"}))
                 .is_ok_and(|v| v["productive_work"] == false)
@@ -230,7 +251,8 @@ impl EmbeddingProcess {
             output: None,
             counter: 0,
             frame_limits: None,
-            productive_operations: 0,
+            population_tokenizer: false,
+            productive_operations: Arc::new(AtomicUsize::new(0)),
             worker_supports_operation: false,
             worker_operation_active: false,
         })
@@ -240,6 +262,14 @@ impl EmbeddingProcess {
     }
     pub fn dimensions(&self) -> usize {
         self.config.dimensions
+    }
+    /// The pinned CUDA runtime implements exact document tokenization. Legacy
+    /// and CPU clients keep their original embed-only population protocol.
+    pub(crate) fn population_tokenizer_frame(&mut self) -> Result<Option<u64>> {
+        self.start()?;
+        Ok(self
+            .population_tokenizer
+            .then(|| self.frame_limits.map_or(u64::MAX, |v| v.0)))
     }
     pub fn reranker_recipe_id(&self) -> Option<&str> {
         self.config.reranker_recipe_id.as_deref()
@@ -291,6 +321,9 @@ impl EmbeddingProcess {
             .exchange(json!({"operation":"describe"}))
             .and_then(|response| {
                 self.check_identity(&response)?;
+                self.population_tokenizer =
+                    response["recipe"]["schema"] == "rh-mathematical-embedding-v1"
+                    && response["recipe"]["device"] == "cuda";
                 if self.config.reranker_recipe_id.as_deref()
                     != response.get("reranker_recipe_id").and_then(Value::as_str)
                 {
@@ -335,6 +368,7 @@ impl EmbeddingProcess {
     }
     fn reset(&mut self) {
         self.frame_limits = None;
+        self.population_tokenizer = false;
         self.worker_supports_operation = false;
         self.worker_operation_active = false;
         self.input = None;
@@ -436,7 +470,7 @@ impl EmbeddingProcess {
         self.counter += 1;
         let id = format!("discovery-{}", self.counter);
         request["id"] = json!(id);
-        let begin_work = self.productive_operations > 0
+        let begin_work = self.productive_operations.load(Ordering::Acquire) > 0
             && self.worker_supports_operation
             && !self.worker_operation_active
             && matches!(request["operation"].as_str(), Some("embed" | "rerank"));
@@ -668,7 +702,23 @@ impl EmbeddingProcess {
         if self.config.vector_encoding == VectorEncoding::F32LeBase64 {
             request["vector_encoding"] = json!(self.config.vector_encoding.label());
         }
-        let response = self.exchange(request)?;
+        let response = self.exchange(request).map_err(|error| {
+            if error.code == "cuda_out_of_memory"
+                && error.details.as_ref().is_some_and(|d| {
+                    d["phase"] == "inference"
+                        && d["token_counts"]
+                            .as_array()
+                            .is_none_or(|v| v.len() != texts.len())
+                })
+            {
+                Error::new(
+                    "embedding_protocol_error",
+                    "GPU memory diagnostic differs from the attempted document count",
+                )
+            } else {
+                error
+            }
+        })?;
         self.check_identity(&response)?;
         if response
             .get("truncated")
@@ -707,12 +757,11 @@ impl EmbeddingProcess {
         self.start()?;
         let response = self.exchange(json!({"operation":"tokenize","kind":kind,"texts":texts,"recipe_id":self.config.recipe_id,"dimensions":self.config.dimensions}))?;
         self.check_identity(&response)?;
-        if response["token_counts"]
+        if response["token_counts"].as_array().is_none_or(|v| {
+            v.len() != texts.len() || v.iter().any(|n| n.as_u64().is_none_or(|n| n == 0))
+        }) || response["truncated"]
             .as_array()
-            .is_none_or(|v| v.len() != texts.len() || v.iter().any(|n| n.as_u64().is_none()))
-            || response["truncated"].as_array().is_none_or(|v| {
-                v.len() != texts.len() || v.iter().any(|b| b.as_bool() != Some(false))
-            })
+            .is_none_or(|v| v.len() != texts.len() || v.iter().any(|b| b.as_bool() != Some(false)))
         {
             return Err(Error::new(
                 "embedding_protocol_error",
@@ -1294,6 +1343,17 @@ for line in sys.stdin:
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn query_reuse_diagnostics_keep_only_numerical_evidence() {
+        let metrics = numeric_metrics(&json!({
+            "query_embedding_reuse": 1, "query": "private", "vectors": [[0.6,0.8]]
+        }));
+        assert_eq!(metrics, json!({"query_embedding_reuse": 1}));
+        assert_eq!(
+            numeric_metrics(&json!({"query_embedding_reuse": "private"})),
+            json!({})
+        );
+    }
+    #[test]
     fn gpu_oom_keeps_only_typed_diagnostics_and_never_retries_itself() {
         let response = json!({"error":{"code":"cuda_out_of_memory","phase":"inference","retryable":true,"token_counts":[4,8],"padded_tokens":16,"cuda_memory":{"free_bytes":123,"secret":"no"},"text":"private"}});
         let error = runtime_error(&response);
@@ -1302,6 +1362,21 @@ for line in sys.stdin:
         assert_eq!(details["cuda_memory"]["free_bytes"], 123);
         assert!(!details.to_string().contains("private"));
         assert!(!details.to_string().contains("secret"));
+        for (counts, padded) in [
+            (json!([]), json!(0)),
+            (json!([0, 8]), json!(16)),
+            (json!([4, 8]), json!(8)),
+            (json!([4, 8]), json!(17)),
+            (json!([u64::MAX, 1]), json!(u64::MAX)),
+        ] {
+            let mut malformed = response.clone();
+            malformed["error"]["token_counts"] = counts;
+            malformed["error"]["padded_tokens"] = padded;
+            assert_eq!(runtime_error(&malformed).code, "embedding_protocol_error");
+        }
+        let loading = json!({"error":{"code":"cuda_out_of_memory","phase":"model_load",
+            "retryable":false,"token_counts":[],"padded_tokens":0}});
+        assert_eq!(runtime_error(&loading).code, "cuda_out_of_memory");
         let mut malformed = response;
         malformed["error"]["retryable"] = json!(false);
         assert_eq!(runtime_error(&malformed).code, "embedding_protocol_error");

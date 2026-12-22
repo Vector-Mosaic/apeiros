@@ -795,6 +795,85 @@ test('terminateContinuing arriving during an in-flight non-terminating collect r
   assert.deepEqual(h.native.calls.map(call => call.action), ['poll', 'acknowledge', 'poll', 'acknowledge', 'terminate', 'acknowledge'])
 })
 
+async function runtimeFailureFixture(context: test.TestContext, helper: boolean, cellId: string | null) {
+  const h = await fixture(context)
+  const nativeThreadId = helper ? 'helper-thread' : binding.nativeThreadId
+  const session = helper ? 'helper-session' : custodyId
+  if (helper) await h.state.reconcileNativeHelpers({ executionId: binding.executionId, rootNativeThreadId: binding.nativeThreadId,
+    rootCustodyId: custodyId, members: [{ threadId: nativeThreadId, parentThreadId: binding.nativeThreadId, custodyId: session }] })
+  const caller = { ...binding, nativeThreadId }
+  const key = hash(JSON.stringify([session, cell.turnId, cell.callId, cellId]))
+  const id = hash(binding.executionId + '\0host-code-mode:' + key + ':0')
+  const head: ParticipantCodeModeCollection = { ...cell, cellId, custodyId: session, ordinal: 0, collected: false,
+    pendingOperationId: cellId === null ? null : id, lastRetainedOperationId: null }
+  const poll = { tool: 'host_code_mode_collection',
+    source: { kind: 'host_native_execution_observation', execution_id: binding.executionId,
+      native_thread_id: nativeThreadId, custody_id: session,
+      ...(helper ? { root_native_thread_id: binding.nativeThreadId, parent_native_thread_id: binding.nativeThreadId } : {}) },
+    operation: { operationId: id, action: 'poll', custodyId: session, ...cell, cellId } }
+  const owner = (execution: ParticipantExecutionRecord) => helper ? execution.nativeHelpers![nativeThreadId]! : execution
+  await h.state.update(state => { owner(state.executions[binding.executionId]!).nativeCodeModeCollections[key] = head })
+  const current = (state = h.state) => state.readExecution(binding.executionId)!
+  return { ...h, caller, key, id, poll, head, owner, current }
+}
+
+test('runtime failure recovery preserves an absent or unresolved first poll for the exact root or helper across restart', async context => {
+  for (const helper of [false, true]) for (const runtimeFailure of ['start_rejected', 'stream_closed'] as const) {
+    const h = await runtimeFailureFixture(context, helper, runtimeFailure === 'start_rejected' ? null : helper ? 'g2:17' : '5')
+    const { caller, key, id, head, poll } = h
+    const read = () => h.output.readInterruptedYields(h.current(), caller.nativeThreadId, key, { runtimeFailure })
+    const before = await fs.promises.readFile(h.filename)
+    if (runtimeFailure === 'stream_closed') {
+      await assert.rejects(read(), /poll_changed/)
+      await h.operations.begin(id, caller, poll)
+    }
+    const original = await h.operations.readIfAdmitted(id, caller)
+    const polls = await read()
+    assert.deepEqual(polls, runtimeFailure === 'start_rejected' ? []
+      : [{ ordinal: 0, id, state: 'pending', request_digest: original!.requestDigest }])
+    await assert.rejects(h.output.readInterruptedYields(h.current(), caller.nativeThreadId, key), /head_changed/)
+    await assert.rejects(h.output.readInterruptedYields(h.current(), 'other-thread', key, { runtimeFailure }), /head_changed/)
+    const request = { executionId: binding.executionId, nativeThreadId: caller.nativeThreadId, collectionKey: key,
+      expectedHead: head, recovery: terminalRecovery(), originalYieldsSha256: participantDigest(polls), runtimeFailure }
+    await assert.rejects(h.output.reconcileInterruptedCollection({ ...request, interruptedMissingCell: true }), /head_changed/)
+    await assert.rejects(h.output.reconcileInterruptedCollection({ ...request, originalYieldsSha256: hash('wrong') }), /yields_changed/)
+    assert.deepEqual(await fs.promises.readFile(h.filename), before)
+
+    await h.output.reconcileInterruptedCollection(request)
+    await assert.rejects(read(), /head_changed/, 'a resolved head cannot be selected again as a fresh interruption')
+    const published = await fs.promises.readFile(h.filename)
+    const restarted = await h.restart()
+    await restarted.output.reconcileInterruptedCollection(request)
+    const stored = h.owner(h.current(restarted.state)).nativeCodeModeCollections[key]
+    assert.deepEqual(stored, { ...head, resolution: { kind: 'interrupted_by_service_closure', runtimeFailure,
+      originalYieldsSha256: request.originalYieldsSha256, recovery: request.recovery } })
+    assert.deepEqual(await restarted.operations.readIfAdmitted(id, caller), original)
+    await assert.rejects(restarted.output.reconcileInterruptedCollection({ ...request,
+      recovery: { ...request.recovery, requestDigest: hash('different') } }), /head_changed/)
+    // A late admission or response invalidates even an otherwise exact replay.
+    if (runtimeFailure === 'start_rejected') await restarted.operations.begin(id, caller, poll)
+    else await restarted.operations.complete(id, caller, poll, { late: true }, false)
+    await assert.rejects(restarted.output.reconcileInterruptedCollection(request), /poll_changed/)
+    assert.deepEqual(await fs.promises.readFile(h.filename), published)
+    assert.deepEqual(h.native.calls, [])
+  }
+})
+
+test('stream closure rejects a different original action, source, cell or poll identity', async context => {
+  for (const drift of ['action', 'source', 'cell', 'poll']) {
+    const h = await runtimeFailureFixture(context, true, 'g2:5')
+    const { caller, key, id, poll } = h
+    if (drift === 'action') poll.operation.action = 'terminate'
+    if (drift === 'source') poll.source.parent_native_thread_id = 'unrelated'
+    if (drift === 'cell') poll.operation.cellId = '5'
+    await h.operations.begin(id, caller, poll)
+    const current = h.current()
+    if (drift === 'poll') h.owner(current).nativeCodeModeCollections[key]!.pendingOperationId = hash('other')
+    await assert.rejects(h.output.readInterruptedYields(current, caller.nativeThreadId, key, { runtimeFailure: 'stream_closed' }), /poll_changed/)
+    assert.deepEqual(h.native.calls, [])
+  }
+})
+
 test('readInterruptedYields and reconcileInterruptedCollection settle an ordinal-0 interruptedMissingCell poll and reject drift', async context => {
   for (const [cellId, expectedBareId] of [['g2:10', '10'], ['5', '5']] as const) {
     const h = await helperFixture(context), caller = { ...binding, nativeThreadId: h.threadId }

@@ -14,7 +14,8 @@ from research_core.mission_organization import (  # noqa: E402
     authorize_participant, authorize_participant_custody,
     authorize_scientific_effect, derive_organization_operation,
     bootstrap_context_scopes, derive_context_entrustment,
-    organization_document_digest, personal_message_disposition, role1_responsibility_id,
+    organization_document_digest, organization_operation_optional_inputs, organization_usage,
+    personal_message_disposition, role1_responsibility_id,
 )
 from research_core.research_model import deep_thaw  # noqa: E402
 
@@ -107,6 +108,19 @@ def effect(kind, identity, *, creation=False, treatments=None):
             "treatment_ids": treatments, "creation": creation}]}
 
 
+def first_investigation(identity):
+    return {"investigation_id": identity, "mandate": "Form your own account of what prevents a solution.",
+            "maintenance_scopes": [], "participant_id": "p." + identity, "launch_id": "l." + identity,
+            "routine_succession": True, "initial_context": "formulate_first"}
+
+
+def first_researcher(identity, responsibility_id="investigation.a"):
+    return {"assignment_id": identity, "responsibility_id": responsibility_id, "parent_assignment_id": None,
+            "role": "researcher", "instructions": "Decide which mathematical question to pursue.",
+            "participant_id": "p." + identity, "launch_id": "l." + identity,
+            "routine_succession": True, "initial_context": "formulate_first"}
+
+
 def context_shape(mission_id, identity, treatments=(), version=3):
     document = {"schema_version": version, "kind": "first_class_context", "mission_id": mission_id, "context_id": identity}
     if version == 3:
@@ -171,8 +185,146 @@ class MissionOrganizationTests(unittest.TestCase):
         self.denied(lambda: authorize_inspection(self.h.state, self.executive, "responsibility", "investigation.b"))
         self.assertEqual("role1", authorize_inspection(self.h.state, self.role1, "responsibility", "investigation.b")["role"])
 
+    def test_initial_context_is_creation_only_and_does_not_change_old_launches(self):
+        h = self.h
+        for operation, fields in organization_operation_optional_inputs().items():
+            if operation in {"assign_work", "establish_investigation"}:
+                self.assertTrue({"initial_context", "opening_preview_sha256"} <= set(fields))
+                guide = organization_usage(participant=True, for_operation=operation)
+                self.assertEqual(guide["initial_context"]["default"], "inherited")
+                self.assertEqual(guide["initial_context"]["choices"], ["formulate_first", "inherited"])
+            else:
+                self.assertFalse({"initial_context", "opening_preview_sha256"}.intersection(fields))
+        self.assertEqual(organization_usage(participant=True, for_operation="preview_opening")["required_inputs"],
+                         ["operation", "input"])
+        self.assertNotIn("preview_opening", organization_usage(participant=True)["operations"])
+        old = h.state.read("launch", "l.investigation.a")
+        self.assertNotIn("initial_context", old["document"])
+        self.assertNotIn("opening_preview_sha256", old["document"])
+        self.assertNotEqual(old["payload_digest"], organization_document_digest({**old["document"], "initial_context": "inherited"}))
+        self.denied(lambda: organization_document_digest({**h.state.read("launch", "l.role1")["document"],
+                                                         "initial_context": "formulate_first"}))
+        worker = first_researcher("fresh")
+        for bad in (None, True, 1, "first", [], {}):
+            with self.subTest(initial_context=bad):
+                self.denied(lambda: h.apply("assign_work", {**worker, "initial_context": bad}, self.executive),
+                            "mission_organization_invalid")
+        for bad in (None, 0, "a" * 63, "A" * 64, "x" * 64):
+            with self.subTest(preview=bad):
+                self.denied(lambda: h.apply("assign_work", {**worker, "opening_preview_sha256": bad}, self.executive),
+                            "mission_organization_invalid")
+        result = h.apply("assign_work", {**worker, "initial_context": "inherited"}, self.executive)
+        self.assertEqual("inherited", result["initial_context"])
+        self.assertEqual("inherited", h.state.read("launch", worker["launch_id"])["document"]["initial_context"])
+        h.materialize(worker["launch_id"])
+        self.denied(lambda: h.apply("revise_assignment", {"assignment_id": "fresh", **h.expected("assignment", "fresh"),
+            "instructions": "Changed", "reason": "Reframe", "initial_context": "formulate_first"}, self.executive))
+        self.denied(lambda: h.apply("prepare_successor", {"target_kind": "assignment", "target_id": "fresh",
+            **h.expected("assignment", "fresh"), "participant_id": "next", "launch_id": "new",
+            "initial_context": "formulate_first"}, self.executive))
+        h.successor(self.executive, "assignment", "fresh")
+        successor = h.state.read("launch", "l.next")["document"]
+        self.assertNotIn("initial_context", successor)
+        self.denied(lambda: organization_document_digest({**successor, "initial_context": "formulate_first"}))
+
+    def test_initial_context_does_not_defer_existing_duties_or_protected_work(self):
+        h = self.h
+        scope = {"owner_kind": "context", "owner_id": "context:prior", "treatment_ids": None}
+        investigation = {**first_investigation("line.new"), "maintenance_scopes": [scope]}
+        self.denied(lambda: h.apply("establish_investigation", investigation, self.role1), "mission_organization_invalid")
+        h.assignment(self.executive, identity="parent")
+        request = first_researcher("unstarted")
+        formal = {"role": "candidate_a1_reviewer",
+                  "target": {"kind": "candidate", "identity": "candidate:a", "revision": 1, "payload_sha256": "a" * 64},
+                  "context": {"id": "context:review", "revision": 1, "payload_sha256": "b" * 64}}
+        for override in ({"role": "helper"}, {"role": "advisory"}, {"parent_assignment_id": "parent"},
+                         {"role": formal["role"], "formal_scope": formal}):
+            with self.subTest(override=override):
+                self.denied(lambda: h.apply("assign_work", {**request, **override}, self.role1),
+                            "mission_organization_invalid")
+        h.apply("grant_maintenance", {"grant_id": "standing", "grantee_kind": "responsibility",
+                "grantee_id": "investigation.a", "scope": scope, "reason": "Carry a correction."}, self.role1)
+        self.denied(lambda: h.apply("assign_work", request, self.executive), "mission_organization_invalid")
+        self.assertIsNone(h.state.read("participant", request["participant_id"], optional=True))
+        h.apply("revoke_maintenance", {"grant_id": "standing", **h.expected("maintenance_grant", "standing"),
+                "reason": "The correction was handled elsewhere."}, self.role1)
+        h.apply("assign_work", request, self.executive)
+        launch = request["launch_id"]
+        dispatch = h.apply("authorize_dispatch", {"launch_id": launch, **h.expected("launch", launch),
+                           "dispatch_id": "dispatch"}, host=True)
+        self.assertEqual(dispatch["initial_context"], "formulate_first")
+        h.apply("grant_maintenance", {"grant_id": "late", "grantee_kind": "participant",
+                "grantee_id": request["participant_id"], "scope": scope, "reason": "Take up existing work."}, self.role1)
+        result = h.apply("bind_materialization", {"launch_id": launch, "dispatch_id": "dispatch",
+                         "execution_id": "execution", "native_thread_id": "thread"}, host=True)
+        self.assertEqual(result["initial_context"], "inherited")
+        self.assertEqual(h.state.read("launch", launch)["document"]["initial_context"], "formulate_first")
+
+    def test_opening_is_bound_to_the_authorized_target_revision_and_original_launch(self):
+        h = self.h
+        request = {**first_researcher("new"), "opening_preview_sha256": "a" * 64}
+        h.apply("assign_work", request, self.executive)
+        launch = request["launch_id"]
+        self.assertNotIn("initial_context", h.state.read("assignment", "new")["document"])
+        self.assertNotIn("initial_context", h.state.read("participant", "p.new")["document"])
+        self.denied(lambda: h.apply("assign_work", {**request, "initial_context": "inherited"},
+                    self.executive), "mission_organization_conflict")
+        h.apply("revise_assignment", {"assignment_id": "new", **h.expected("assignment", "new"),
+                "instructions": "Finish a prior proof.", "reason": "Existing obligations."}, self.executive)
+        dispatch = h.apply("authorize_dispatch", {"launch_id": launch, **h.expected("launch", launch),
+                           "dispatch_id": "dispatch"}, host=True)
+        self.assertEqual((dispatch["initial_context"], dispatch["current_target_revision"]), ("inherited", 2))
+        self.assertEqual(dispatch["opening_preview_sha256"], request["opening_preview_sha256"])
+        result = h.apply("bind_materialization", {"launch_id": launch, "dispatch_id": "dispatch",
+                         "execution_id": "execution", "native_thread_id": "thread"}, host=True)
+        self.assertEqual(result["initial_context"], "inherited")
+        self.assertEqual(h.state.read("launch", launch)["document"]["initial_context"], "formulate_first")
+
+    def test_sibling_leads_can_staff_disagree_and_entrust_without_governing_each_other(self):
+        h = self.h
+        leads = {}
+        for line in ("north", "south"):
+            request = first_investigation(line)
+            h.apply("establish_investigation", request, self.role1)
+            lead = leads[line] = h.materialize(request["launch_id"])
+            worker = first_researcher("worker." + line, line)
+            h.apply("assign_work", worker, lead)
+            h.materialize(worker["launch_id"])
+            context = "context." + line
+            claim = effect("context", context, creation=True)
+            authority = authorize_scientific_effect(h.state, lead, "commit_context_revision", claim)
+            self.assertEqual((authority["responsibility_id"], authority["participant_id"]), (line, lead["participant_id"]))
+            change = derive_context_entrustment(h.state, lead, [{"context_id": context, "before": None,
+                "after": context_shape(h.mission_id, context, ["own-proposal"])}])
+            apply_entrustment(h, change)
+        for line, other in (("north", "south"), ("south", "north")):
+            lead = leads[line]
+            for recipient in (leads[other], self.role1):
+                authorize_communication(h.state, lead, "participant", recipient["participant_id"])
+            self.denied(lambda: h.change_state(lead, "assignment", "worker." + other, "withdrawn"),
+                        "mission_organization_permission_denied")
+            self.denied(lambda: h.apply("commission_a1_review", {"candidate_id": "c", "revisions": [1]}, lead),
+                        "mission_organization_permission_denied")
+            self.denied(lambda: authorize_scientific_effect(h.state, lead, "commit_strategy_revision",
+                        effect("strategy", "current")), "mission_scientific_permission_denied")
+            self.denied(lambda: authorize_scientific_effect(h.state, lead, "commit_scientific_context_publication",
+                        effect("context", "context." + other, treatments=["own-proposal"])),
+                        "mission_scientific_permission_denied")
+        revision = {"investigation_id": "north", **h.expected("responsibility", "north"),
+                    "mandate": "Test a particular objection.", "reason": "Competing accounts differ."}
+        self.denied(lambda: h.apply("revise_investigation", revision, leads["north"]),
+                    "mission_organization_permission_denied")
+        h.apply("revise_investigation", revision, self.role1)
+        self.denied(lambda: h.apply("revise_investigation", revision, self.role1), "mission_organization_conflict")
+        successor = h.successor(self.role1, "responsibility", "north")
+        self.assertNotIn("initial_context", h.state.read("launch", "l.next")["document"])
+        authorize_scientific_effect(h.state, successor, "commit_scientific_context_publication",
+                                    effect("context", "context.north", treatments=["own-proposal"]))
+        self.denied(lambda: authorize_scientific_effect(h.state, leads["north"], "commit_scientific_context_publication",
+                    effect("context", "context.north", treatments=["own-proposal"])), "mission_participant_inactive")
+        self.assertEqual(h.state.read("assignment", "worker.south")["revision"], 1)
+
     def test_successor_opening_note_belongs_only_to_its_authenticated_launch(self):
-        from research_core.mission_organization import organization_usage
         h = self.h
         target = role1_responsibility_id(h.mission_id)
         before = h.expected("responsibility", target)

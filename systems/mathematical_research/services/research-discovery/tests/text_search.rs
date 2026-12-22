@@ -53,6 +53,51 @@ fn ids(value: &Value) -> Vec<&str> {
 }
 
 #[test]
+fn repeated_lookups_keep_project_cut_and_rank_the_first_folded_occurrence() {
+    let mut f = Fixture::new();
+    for (id, root, commit, body) in [
+        ("first", "a", 1, "π Straße Straße"),
+        ("other", "b", 2, "STRASSE"),
+        ("excluded", "a", 3, "Straße skip"),
+        ("last", "a", 4, "Straße"),
+        ("future", "a", 5, "STRASSE"),
+    ] {
+        let mut item = source(id, body);
+        item["corpus"] = json!("internal");
+        item["mission_id"] = json!("m");
+        item["source_commit"] = json!(commit);
+        item["metadata"] = json!({
+            "project_id":"p","root_identity":root,"source_handle":format!("evidence:{id}@1")
+        });
+        f.ingest(item);
+    }
+    for (query, span, start) in [("Straße STRASSE", 7, 3), ("ß ss", 2, 7)] {
+        let request = json!({
+            "operation":"search","query":query,"corpora":["internal"],
+            "project_id":"p","mission_id":"m","root_identity":"a","project_commit_cut":4,
+            "source_ids":["first","other","excluded","last","future"],"exclude":["skip"],
+            "revision_scope":"current","limit":1
+        });
+        let page = f.engine.execute(request.clone()).unwrap();
+        assert_eq!(ids(&page), vec!["last"]);
+        assert_eq!(page["coverage"]["matched_passages_in_selected_scope"], 2);
+        assert_eq!(page["next_offset"], 1);
+        let mut next = request;
+        for field in ["snapshot", "index_id"] {
+            next[field] = page[field].clone();
+        }
+        next["offset"] = page["next_offset"].clone();
+        let page = f.engine.execute(next).unwrap();
+        assert_eq!(ids(&page), vec!["first"]);
+        let basis = &page["items"][0]["match_basis"][0];
+        assert_eq!(basis["matched_clauses"], 1);
+        assert_eq!(basis["minimum_covering_span_folded_utf8_bytes"], span);
+        assert_eq!(basis["first_covering_span_folded_utf8_offset"], start);
+        assert!(page["next_offset"].is_null());
+    }
+}
+
+#[test]
 fn default_text_needs_no_embedding_and_matches_all_terms_in_any_order() {
     let mut f = Fixture::new();
     f.ingest(source("reversed", "a measure is uniquely positive"));
