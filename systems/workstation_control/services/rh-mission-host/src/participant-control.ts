@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import net from 'node:net'
 import path from 'node:path'
+import type { ParticipantParkedHelpers } from './participant-state.js'
 import type { WriterTimings } from './participant-timing.js'
 
 type JsonObject = Record<string, unknown>
@@ -23,6 +24,7 @@ export interface ParticipantControlBinding {
 
 type WriterOrder = 'ordered' | 'scientific_material' | 'materialization'
 interface WaitingWriter {
+  queuedAt: number
   order: WriterOrder
   run(): Promise<void>
   refusePause?(pauses: readonly ParticipantPause[]): boolean
@@ -30,7 +32,7 @@ interface WaitingWriter {
 }
 
 export type ParticipantControlOperation = 'status' | 'allowance' | 'operation' | 'pause' | 'resume' | 'prepare_recovery_source' | 'preempt_recovery_source_for_update'
-  | 'send_role1_request' | 'read_role1_request'
+  | 'send_role1_request' | 'read_role1_request' | 'worker_transfer'
 
 export interface ParticipantControlRequest {
   operation_id: string
@@ -124,11 +126,18 @@ export interface ParticipantControlOwners {
   readCapacity(): Promise<ParticipantCapacityObservation>
   /** Observer read only. Never reconcile quota or change admission. */
   readAllowance(): Promise<JsonObject>
+  /** Private observer read. No retirement, direction, dispatch or effect recovery. */
+  readWorkerTransfer?(executionId: string, parked?: ParticipantParkedHelpers): Promise<{
+    transfer: JsonObject; idle_sample?: JsonObject; helper_recovery?: { locator: JsonObject; text_sha256: string }
+  } | null>
   role1Requests?: {
     send(operationId: string, body: string, references: unknown[]): Promise<JsonObject>
     read(operationId: string): Promise<JsonObject>
   }
   status?(): Promise<JsonObject>
+  /** Signal loaded native families immediately after durable admission closure.
+   * Does not replace stop() or its independent readback of the entire fleet. */
+  closeNativeAdmission?(pauseId: string): void
   /** A wake hint only. All subsequent launches must pass admit and Core's current authority. */
   restrictionsChanged?(snapshot: ParticipantControlSnapshot): void
   /** In-process shutdown barrier wake hint; no durable pause is written. */
@@ -243,6 +252,28 @@ function timestamp(value: unknown): string {
   return text
 }
 
+function parkedWaits(value: unknown): ParticipantParkedHelpers {
+  const waits = object(value)
+  keys(waits, ['root_custody_id', 'turns'])
+  const id = (raw: unknown) => {
+    const result = string(raw)
+    if (result !== result.trim()) throw new Error('participant_control_parked_waits_invalid')
+    return result
+  }
+  const rootCustodyId = id(waits.root_custody_id)
+  if (!Array.isArray(waits.turns) || !waits.turns.length) throw new Error('participant_control_parked_waits_invalid')
+  const turns = waits.turns.map(raw => {
+    const turn = object(raw)
+    keys(turn, ['thread_id', 'custody_id', 'turn_id'])
+    return { threadId: id(turn.thread_id), custodyId: id(turn.custody_id), turnId: id(turn.turn_id) }
+  })
+  if (new Set(turns.map(t => t.threadId)).size !== turns.length || new Set(turns.map(t => t.turnId)).size !== turns.length
+      || new Set([rootCustodyId, ...turns.map(t => t.custodyId)]).size !== turns.length + 1) {
+    throw new Error('participant_control_parked_waits_invalid')
+  }
+  return { rootCustodyId, turns }
+}
+
 function parseRequest(value: unknown, binding: ParticipantControlBinding): ParticipantControlRequest {
   const request = object(value)
   keys(request, ['operation_id', 'operation', 'binding', 'input'])
@@ -251,10 +282,11 @@ function parseRequest(value: unknown, binding: ParticipantControlBinding): Parti
   if (canonical(actualBinding) !== canonical(binding)) throw new Error('participant_control_binding_mismatch')
   const operation = string(request.operation)
   if (!['status', 'allowance', 'operation', 'pause', 'resume', 'prepare_recovery_source', 'preempt_recovery_source_for_update',
-    'send_role1_request', 'read_role1_request'].includes(operation)) throw new Error('participant_control_operation_invalid')
+    'send_role1_request', 'read_role1_request', 'worker_transfer'].includes(operation)) throw new Error('participant_control_operation_invalid')
   const input = object(request.input)
   if (operation === 'status' || operation === 'allowance') keys(input, [])
   if (operation === 'operation') { keys(input, ['operation_id']); string(input.operation_id) }
+  if (operation === 'worker_transfer') { keys(input, ['execution_id'], ['parked_waits']); string(input.execution_id) }
   if (operation === 'send_role1_request') {
     keys(input, ['body'], ['references'])
     string(input.body)
@@ -305,6 +337,19 @@ export class ParticipantControl {
   private pending: Map<string, ParticipantControlOperationRecord> | null = null
   private serial: Promise<void> = Promise.resolve()
   private waiting: WaitingWriter[] = []
+  private writerSince: number | null = null
+  private writerServiced = 0
+  private writerRefused = 0
+
+  /** Independent of completed-tool telemetry. Includes callers still waiting.
+   * These are scheduling counts; a writer can serve multiple operations or fail. */
+  writerActivity() {
+    const now = performance.now()
+    const oldest = this.waiting.reduce((start, item) => Math.min(start, item.queuedAt), now)
+    return { waiting: this.waiting.length, oldest_ms: Math.round(now - oldest),
+      running_ms: this.writerSince === null ? null : Math.round(now - this.writerSince),
+      serviced: this.writerServiced, refused_while_waiting: this.writerRefused }
+  }
   private writer: Promise<void> | null = null
   private readonly installingPauses = new Map<string, { digest: string; reason: ParticipantPause['reason'] }>()
   private readonly executing = new Map<string, Promise<ParticipantControlOperationRecord>>()
@@ -382,7 +427,10 @@ export class ParticipantControl {
     if (this.writer !== null) return
     const next = this.waiting.shift()
     if (!next) return
+    this.writerSince = performance.now()
     this.writer = Promise.resolve().then(next.run).finally(() => {
+      this.writerSince = null
+      this.writerServiced++
       this.writer = null
       this.runNextWriter()
     })
@@ -401,10 +449,11 @@ export class ParticipantControl {
         reject(waiting!.reason)
       }
       const dequeued = (failed = false) => {
+        if (failed) this.writerRefused++
         waiting?.removeEventListener('abort', withdrawn)
         finish?.(failed)
       }
-      const entry: WaitingWriter = { order, run: async () => {
+      const entry: WaitingWriter = { order, queuedAt: performance.now(), run: async () => {
         dequeued()
         try { resolve(await action()) } catch (error) { reject(error) }
       } }
@@ -645,6 +694,14 @@ export class ParticipantControl {
       return inbox.send(request.operation_id, request.input.body as string, (request.input.references as unknown[] | undefined) ?? [])
     }
     if (request.operation === 'allowance') return { binding: clone(this.options.binding), allowance: await this.options.owners.readAllowance() }
+    if (request.operation === 'worker_transfer') {
+      const parked = Object.hasOwn(request.input, 'parked_waits') ? parkedWaits(request.input.parked_waits) : undefined
+      const evidence = await this.options.owners.readWorkerTransfer?.(request.input.execution_id as string, parked)
+      if (parked && !evidence?.helper_recovery) return { binding: clone(this.options.binding), transfer: null }
+      return { binding: clone(this.options.binding), transfer: evidence?.transfer ?? null,
+        ...(parked && evidence?.helper_recovery ? { helper_recovery: evidence.helper_recovery } : {}),
+        ...(evidence?.idle_sample ? { idle_sample: evidence.idle_sample } : {}) }
+    }
     if (request.operation === 'status') return { binding: clone(this.options.binding), state: await this.snapshot(), ...(this.options.owners.status ? { host: await this.options.owners.status() } : {}) }
     if (request.operation === 'operation') {
       let found = await this.locked(() => this.readOperation(request.input.operation_id as string))
@@ -807,6 +864,11 @@ export class ParticipantControl {
     // the live gate shut until this exact restriction is successfully installed.
     this.installingPauses.set(request.operation_id, { digest: requestDigest, reason: pause.reason })
     await this.saveState(old ? state.pauses : [...state.pauses, pause])
+    // The admitted writer, peer settlement and recovery reads can take minutes.
+    // Already bound Sessions can start further requests on their current turn
+    // without entering admitTurn. Fence those families ahead of that drain.
+    try { this.options.owners.closeNativeAdmission?.(request.operation_id) }
+    catch { /* the durable fence and authoritative stop still apply */ }
     this.installingPauses.delete(request.operation_id)
     const pauses = this.state!.pauses
     this.waiting = this.waiting.filter(entry => !entry.refusePause?.(pauses))

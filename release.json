@@ -1,12 +1,12 @@
 {
   "schema": "apeiros.software-edition.v2",
   "name": "Apeiros",
-  "version": "1.0.0",
-  "tag": "v1.0.0",
+  "version": "1.1.0",
+  "tag": "v1.1.0",
   "owner": "Justin Sublette",
   "base_release": {
-    "version": "1.0.0-rc.1",
-    "tag": "v1.0.0-rc.1",
+    "version": "1.0.0",
+    "tag": "v1.0.0",
     "license": "MIT"
   },
   "repository": "https://github.com/Vector-Mosaic/apeiros",
@@ -33,5 +33,14 @@
     "scientific_commit": 97152,
     "tag": "bsd-research-97152",
     "included_in_software_checkout": false
+  },
+  "collatz_snapshot": {
+    "project": "project.collatz",
+    "scientific_commit": 82318,
+    "at_utc": "2026-12-28T14:21:20.219162Z",
+    "tag": "collatz-research-82318",
+    "included_in_software_checkout": false,
+    "release_url": "https://github.com/Vector-Mosaic/apeiros/releases/tag/collatz-research-82318",
+    "scope": "Intermediate statements and complete-claim filings with internal review outcomes. No accepted solution."
   }
 }

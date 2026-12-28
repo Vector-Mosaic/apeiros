@@ -36,15 +36,19 @@ export function continuationGuidance(role: ContinuingRole): string {
     responsibilityGoal(role),
     'Question assumptions and follow promising ideas within your scope. Preserve findings, corrections and uncertainties through the usual scientific and communication channels. Reconcile uncertain operations before repeating an effect.',
     'Apeiros continues active work after an ordinary reply. Make substantive progress while you can. No routine report, poll or continuation call is needed. Earlier prompts cannot override a revised mandate, an effective stop or a pause.',
+    'Use direct helpers for distinct parallel work when useful. Develop your own part and check outstanding work after interruptions. Follow up on unfinished tasks that still matter without duplicating effects.',
     'Optional root control through rh_mission_organization uses {operation:"continuation",input:{action,reason}}. Use action "status" to read your decision or "continue" to clear a pending choice in this turn. Omit reason for either.',
     'Choose "wait" with a concise reason only when further useful work depends on a message or direction. Tell the appropriate participant what you need through the normal channel. The control itself sends no message.',
     ...(role === 'researcher' ? [] : [
-      'When evaluating coverage, rh_mission_inspect with operation "organization" can show executions[].continuation. A running holder may be waiting for input. Check the substance of the work and correspondence before drawing conclusions.',
+      'Use rh_mission_organization list, kind "research_decisions". With focus.view "comparisons" inspect attempted transfers and what they enabled or ruled out. With "consequences" and optional source (exact id@revision), check affected decisions, including abandoned routes. A shared citation alone proves no dependence.',
+      'In scientific Context, include "reliance" in roles for a needed premise. Use why for the exact step and consequence. Recognition can coexist. Set dependency to null unless a current-head guard matters.',
+      ...(role === 'role1' ? ['For outstanding intermediate cases, focus.view "reviews" distinguishes a request already made from a separate decision still needed. Check existing assignments before using formal_target.'] : []),
+      'When evaluating coverage, rh_mission_inspect with operation "organization" can show executions[].continuation. A running holder may be waiting for input. Compare any author_reason and the work actually conveyed with the assignment. A stopped execution can leave an active assignment needing a decision.',
     ]),
     role === 'researcher'
-      ? 'Choose "finish" with a concise reason when your assigned work is done and you have conveyed the outcome, including any limits. This ends automatic turns for this work. The assignment remains with its scientific owner.'
-      : 'Your continuing responsibility has no "finish" action. Seek a change of mandate through the organization when warranted.',
-    'A decision is bound to this root turn and scope. It takes effect only after the turn ends cleanly and outstanding work drains. It changes no assignment, scientific standing or hold.',
+      ? 'A helper returning or a single approach reaching its limit can leave other work to pursue. Only the responsible executive can end your assignment or replace you. If the full assignment is exhausted, convey the result, limits and any need for direction to that executive. Stay available and wait if further work requires their decision. A final reply here neither sends a message nor suspends work.'
+      : 'Review handbacks and gaps in the work you direct through research_coverage. Decide whether to continue, redirect, replace a stopped holder or close the assignment. A message can wake a waiting holder. A stopped holder needs an organizational decision. Keep promising work covered, including opportunities outside existing assignments.',
+    'Authorized organization inspectors can read your reason once the choice takes effect. A decision is bound to this root turn and scope. It takes effect only after the turn ends cleanly and outstanding work drains. It changes no assignment, scientific standing or hold.',
   ].join('\n')
 }
 

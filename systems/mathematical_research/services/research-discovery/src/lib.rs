@@ -1,5 +1,6 @@
 //! Derived mathematical discovery. Scientific custody and authorization remain
 //! with Core; this engine never opens a Mission database or admits a claim.
+mod reader_turns;
 pub mod embeddings;
 pub mod fork;
 pub mod ingest;
@@ -145,6 +146,7 @@ pub struct Engine {
     pub(crate) index_id: String,
     pub(crate) index_file_identity: (u64, u64),
     pub(crate) search_cache: Arc<SearchCache>,
+    reader: Option<Arc<std::os::unix::net::UnixStream>>,
     pub(crate) embeddings: Option<Arc<Mutex<embeddings::EmbeddingProcess>>>,
     embedding_identity: Option<Value>,
     sources: Option<SourceConfig>,
@@ -166,6 +168,12 @@ pub struct InternalRoot {
     pub root: PathBuf,
 }
 impl Engine {
+    /// Used only to order waiting numerical turns. No request bytes are read.
+    pub fn bind_reader(&mut self, peer: &std::os::unix::net::UnixStream) -> std::io::Result<()> {
+        self.reader = Some(Arc::new(peer.try_clone()?));
+        Ok(())
+    }
+
     pub fn open(path: &Path, writable: bool) -> Result<Self> {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
         if !path.is_absolute() {
@@ -255,6 +263,7 @@ impl Engine {
             index_id,
             index_file_identity: (metadata.dev(), metadata.ino()),
             search_cache: Arc::new(SearchCache::default()),
+            reader: None,
             embeddings: None,
             embedding_identity: None,
             sources: None,
@@ -585,8 +594,9 @@ impl Engine {
                 ));
             }
         }
-        let bytes = serde_json::to_vec(source)?;
-        let record_id = sha256(&bytes);
+        // The identity covers the entire submitted source. The much smaller
+        // stored manifest excludes passages, which have their own exact rows.
+        let record_id = sha256(&serde_json::to_vec(source)?);
         if self.db.scalar(
             "SELECT COUNT(*) FROM sources WHERE record_id=?",
             &[record_id.clone().into()],
@@ -596,11 +606,16 @@ impl Engine {
                 json!({"record_id":record_id,"generation":self.generation()?,"passages":passages.len(),"unchanged":true}),
             );
         }
-        let mut manifest = source.clone();
-        manifest
-            .as_object_mut()
-            .ok_or_else(|| Error::new("invalid_source", "Source must be an object"))?
-            .remove("passages");
+        let fields = source
+            .as_object()
+            .ok_or_else(|| Error::new("invalid_source", "Source must be an object"))?;
+        let manifest = Value::Object(
+            fields
+                .iter()
+                .filter(|(key, _)| key.as_str() != "passages")
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        );
         self.db.exec("BEGIN IMMEDIATE")?;
         let outcome = (|| {
             let generation = self.next_generation()?;
@@ -608,9 +623,10 @@ impl Engine {
                 &[record_id.clone().into(),source_id.into(),corpus.into(),optional_text(source,"mission_id"),optional_integer(source,"source_commit"),generation.into(),json_cell(&manifest)?])?;
             for passage in passages {
                 let body = text(passage, "text")?;
+                let digest = sha256(body.as_bytes());
                 self.db.run("INSERT INTO passages(record_id,passage_id,ordinal,text,folded,text_sha256,representation,descriptor) VALUES(?,?,?,?,?,?,?,?)",
-                    &[record_id.clone().into(),text(passage,"passage_id")?.into(),passage["ordinal"].as_i64().unwrap().into(),body.into(),fold(body).into(),sha256(body.as_bytes()).into(),text(passage,"representation")?.into(),json_cell(passage)?])?;
-                self.db.run("INSERT OR IGNORE INTO embedding_pending(recipe_id,text_sha256,passage_id,text_bytes) SELECT r.recipe_id,?,?,? FROM embedding_recipes r WHERE NOT EXISTS(SELECT 1 FROM vectors v WHERE v.recipe_id=r.recipe_id AND v.text_sha256=?)",&[sha256(body.as_bytes()).into(),self.db.last_id().into(),(body.len() as i64).into(),sha256(body.as_bytes()).into()])?;
+                    &[record_id.clone().into(),text(passage,"passage_id")?.into(),passage["ordinal"].as_i64().unwrap().into(),body.into(),fold(body).into(),digest.as_str().into(),text(passage,"representation")?.into(),json_cell(passage)?])?;
+                self.db.run("INSERT OR IGNORE INTO embedding_pending(recipe_id,text_sha256,passage_id,text_bytes) SELECT r.recipe_id,?,?,? FROM embedding_recipes r WHERE NOT EXISTS(SELECT 1 FROM vectors v WHERE v.recipe_id=r.recipe_id AND v.text_sha256=?)",&[digest.as_str().into(),self.db.last_id().into(),(body.len() as i64).into(),digest.as_str().into()])?;
             }
             let availability = source
                 .get("availability")

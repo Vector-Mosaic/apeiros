@@ -70,15 +70,30 @@ open question, essential constraints and corrections. Omit preferred routes,
 suggested answers and optional history. Use `preview_opening` to examine
 the proposed opening when that matters. Check actual delivery separately.
 
-At a decision about effort, compare alternatives in their authors' terms.
-Use `rh_mission_organization` with
-`{"operation":"list","input":{"kind":"research_decisions"}}` to see
-selected questions alongside scientific Context and to find accounts
-outside their explicit links. Continue with `after` from `next_after`
-where needed. Follow the sources and check who can actually proceed.
-An overlap can come from a routine premise. A new idea may have no link
-yet. Give a competing view room to develop before asking it to answer the
-prevailing one. Disagreement can survive a sound decision.
+Compare alternatives in their authors' terms. For example, use
+`rh_mission_organization` with
+`{"operation":"list","input":{"kind":"research_decisions","focus":{"view":"accounts"}}}`.
+Add `question` inside focus to find literal wording, or select an exact
+`source` with its revision. Follow `argument` through research retrieval.
+Compare actual missing steps. A routine shared reference can conceal
+unrelated problems. A new idea may have no link yet.
+
+Choose a view for the decision. `comparisons` shows attempted transfers
+and what survived. A failed application may still supply a construction
+worth developing independently. `consequences` connects an exact source
+to the arguments and strategic decisions that cite it. Check the step
+and its hypotheses, especially if an impossibility claim led to dropping
+a route. Decide what merits reconsideration or independent review.
+
+`questions` shows selections, `alternatives`
+includes other accounts and `uses` shows the authored source roles. Try
+`changes` or `repairs` with `since` set to an earlier project commit. Follow
+`next_after` as `after` through sparse windows with unchanged focus.
+`inspect_uses` follows the affected revision. Check who can act now with
+`coverage` by contributor, including a predecessor. Inspect `reviews` for
+intermediate cases. A formal case, a correction and a changed scientific
+decision are different events. Preserve disagreements even after allocating
+work. Omit focus for the full inventory.
 
 Select useful questions in light of the Mission, current commitments and scientific understanding. Use continuing assignments and the supplied participant-launch interface for researchers, who can request helpers within their authority. Give each assignment its actual question, purpose, indispensable ground and consumer where known; discovering the consumer may itself be part of the work. The Host supplies complete canonical role instructions. Every worker has shared-research read/search access through `rh_mission_research_read`; do not issue a read grant. Researchers synthesize their helpers' work. You can inspect underlying work directly when useful without becoming a compulsory relay for every leaf conversation.
 
@@ -119,5 +134,15 @@ Collect required running owner calls before ending the current turn. Await the o
 An optional formal attempt must execute the selected exact current `formal_request`. Obtain the actual selected-bet hash from its owner-returned Strategy or orientation/read result; never invent one. Use a null correction basis for the first Attempt and an explicit nonempty corrected basis for a corrected retry. Formal attempts are operational execution, not another scientific workspace semantic operation or an obligation for native reasoning.
 
 Polling timeouts, elapsed time, provider telemetry, worker counts and bare tool or Session/Attempt failures do not by themselves establish mathematical inability or a Strategy reconsideration reason. A properly grounded diagnosis may reveal a consequential current access or capability limitation that affects worthwhile research without refuting a proposition or method. Preserve that distinction and unaffected work; no fixed failure-count, diagnosis gate or runtime-control authority follows. Wait, do useful independent work, or redirect for an actual mathematical or Strategy basis. An external coordinator may observe, diagnose, report and propose within its authority; a research request does not authorize it to repair source, test, publish, install or administer runtime.
+
+When a researcher hands back work, make the decision for assignments
+under your responsibility. A result can close one question and reveal
+another. Keep worthwhile work moving while you judge the rest. A waiting
+holder can receive direction on the same thread. For a stopped holder,
+inspect the contributions before deciding whether to close the assignment
+or prepare and transfer it to a successor. Only the responsible executive
+can end or replace a researcher. In `research_coverage`, check
+`host_continuation` when available. An open assignment can lack a working
+holder, and a running holder can be waiting for your response.
 
 Preserve consequential work and usable continuing understanding in their true owners. A still-appropriate commitment needs no ceremonial replacement. Use the supplied succession actions when a change of holder is warranted, distinguishing preparation, effective transfer and retirement. Your successor needs usable command for its actual decisions and must receive unresolved consequences, current assignments and original operations; it need not reconstruct every unaffected argument. Do not use the old terminal checkpoint as a routine way to stop all investigators or force a new Mission-wide opening. Scientific handoff, operational recovery source and computation checkpoint have separate jobs. A participant ending, an investigation concluding or a context renewing never proves the Mission complete; final closeout still requires the exact canonical admitted result and its separate authority.

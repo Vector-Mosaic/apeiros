@@ -71,7 +71,7 @@ from research_core.mission_interface import (  # noqa: E402
     FormalGrantLaunchPending,
     FormalGrantReferenceRejected,
     IntermediateSecondJudgmentUnneeded,
-    IntermediateCaseCandidateKindIneligible,
+    IntermediateCaseCandidateKindIneligible, IntermediateRequestRefused,
     MissionInterface,
     MissionInterfaceError,
 )
@@ -1625,10 +1625,19 @@ def _validate_participant_bridge_payload(
             _require_host_text(correspondence["sent_at"], location="payload.request.correspondence.sent_at")
             return
         if (not isinstance(request, Mapping) or "mode" not in request
-            or set(request) - {"mode", "kind", "id", "revision", "after", "page_size", "participant_id", "request", "action", "materials", "for_operation", "known_proof_progress"}
+            or set(request) - {"mode", "kind", "id", "revision", "after", "page_size", "participant_id", "request", "action", "materials", "for_operation", "known_proof_progress", "focus"}
             or request["mode"] not in {"read", "list", "usage", "inspect", "workspace_binding",
-                                       "original_operation", "a1_visible_source", "prepare_operation", "mission_execution", "authorize_execution_control", "calculation_materials"}):
+                                       "original_operation", "a1_visible_source", "execution_authority", "prepare_operation", "mission_execution", "authorize_execution_control", "calculation_materials"}):
             raise MissionInterfaceError("mission_host_bridge_request_invalid", "Organization read has an invalid closed shape.")
+        if "focus" in request and (
+            request["mode"] != "list" or request.get("kind") != "research_decisions"
+            or "binding" not in payload or not isinstance(request["focus"], Mapping)
+            or set(request) - {"mode", "kind", "focus", "after", "page_size"}
+        ):
+            raise MissionInterfaceError(
+                "mission_host_bridge_request_invalid",
+                "A decision focus requires a bound research_decisions list and an object of filters.",
+            )
         if "known_proof_progress" in request:
             from research_core.proof_stage import valid_proof_progress_key
             if request["mode"] != "mission_execution" or not valid_proof_progress_key(request["known_proof_progress"]):
@@ -1650,9 +1659,9 @@ def _validate_participant_bridge_payload(
         elif request["mode"] in {"workspace_binding", "mission_execution"}:
             if set(request) - {"mode", "known_proof_progress"} or "binding" in payload:
                 raise MissionInterfaceError("mission_host_bridge_request_invalid", "This is a private Host owner read.")
-        elif request["mode"] in {"original_operation", "a1_visible_source"}:
+        elif request["mode"] in {"original_operation", "a1_visible_source", "execution_authority"}:
             if set(request) != {"mode", "id"} or "binding" in payload:
-                raise MissionInterfaceError("mission_host_bridge_request_invalid", "Original operation lookup is an exact private Host read.")
+                raise MissionInterfaceError("mission_host_bridge_request_invalid", "This lookup requires an exact private Host read.")
             _require_host_text(request["id"], location="payload.request.id")
         elif request["mode"] == "prepare_operation":
             if set(request) != {"mode", "request"} or "binding" not in payload:
@@ -2955,6 +2964,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     **({"decision_handle": exc.decision_handle} if isinstance(exc, FormalCaseDecided) else {}),
                     **({"outcome": "grant_not_issued"} if isinstance(exc, (FormalGrantLaunchPending, FormalGrantReferenceRejected, IntermediateSecondJudgmentUnneeded)) else {}),
                     **({"review_handle": exc.review_handle} if isinstance(exc, IntermediateSecondJudgmentUnneeded) and exc.review_handle else {}),
+                    **({"outcome": "request_not_recorded"} if isinstance(exc, IntermediateRequestRefused) else {}),
                     **({"outcome": "case_not_opened", "candidate_kind": exc.candidate_kind,
                         "eligible_candidate_kinds": list(INTERMEDIATE_CLAIM_KINDS)}
                        if isinstance(exc, IntermediateCaseCandidateKindIneligible) else {}),

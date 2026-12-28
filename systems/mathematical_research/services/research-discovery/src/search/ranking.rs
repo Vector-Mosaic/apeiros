@@ -6,6 +6,70 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
+// A few tens of thousands of math tokens take about a second on the
+// selected packed ranker. Expose service boundaries at that scale even
+// when the other readers are still building their first shortlists.
+// This targets a latency, not a document or throughput limit: each
+// complete input is scored once, including oversized singleton sequences.
+const TURN_BYTES: usize = 96 * 1024;
+
+fn rank_turn(query: &str, inputs: &[String]) -> (usize, usize) {
+    let mut bytes = 0usize;
+    for (i, document) in inputs.iter().enumerate() {
+        let next = bytes
+            .saturating_add(query.len())
+            .saturating_add(document.len())
+            .saturating_add(256); // common instruction and formatting
+        if i > 0 && next > TURN_BYTES {
+            return (i, bytes);
+        }
+        bytes = next;
+    }
+    (inputs.len(), bytes)
+}
+
+// Counters measure all the calls in this rank. Memory snapshots are from
+// the last call, except for the peak across all calls.
+fn rank_metrics(parts: &[Value]) -> Value {
+    let mut total = parts.last().cloned().unwrap_or(Value::Null);
+    if parts.len() > 1 {
+        for key in ["input_tokens", "padded_tokens", "batches", "memory_retries"] {
+            if let Some(value) = parts
+                .iter()
+                .try_fold(0u64, |n, m| n.checked_add(m[key].as_u64()?))
+            {
+                total[key] = json!(value);
+            } else if let Some(obj) = total.as_object_mut() {
+                obj.remove(key);
+            }
+        }
+        for key in [
+            "tokenization_seconds",
+            "model_load_seconds",
+            "inference_seconds",
+            "serialization_seconds",
+            "total_seconds",
+        ] {
+            if let Some(value) = parts
+                .iter()
+                .try_fold(0.0, |n, m| Some(n + m[key].as_f64()?))
+            {
+                total[key] = json!(value);
+            } else if let Some(obj) = total.as_object_mut() {
+                obj.remove(key);
+            }
+        }
+        if let Some(peak) = parts
+            .iter()
+            .filter_map(|m| m["cuda_memory"]["peak_allocated_bytes"].as_u64())
+            .max()
+        {
+            total["cuda_memory"]["peak_allocated_bytes"] = json!(peak);
+        }
+    }
+    total
+}
+
 pub(super) const LEGACY: &str = "legacy_cosine_v1";
 pub(super) const POOL_NAMES: [&str; 5] = [
     "internal_research",
@@ -132,6 +196,7 @@ impl Engine {
         profile: &Profile,
         query: &str,
         candidates: &[(i64, f64)],
+        demand: &crate::reader_turns::ReaderDemand,
     ) -> Result<Ranked> {
         let started = Instant::now();
         let (selected_sources, _) = self.search_cache.sources(self, selection)?;
@@ -346,24 +411,59 @@ impl Engine {
             )
         })?;
         let exchange_started = Instant::now();
-        let mut runtime = runtime.lock().map_err(|_| {
-            Error::new(
-                "reranking_unavailable",
-                "Selected semantic ranker is unavailable",
-            )
-        })?;
-        let runtime_mutex_wait_seconds = exchange_started.elapsed().as_secs_f64();
-        if runtime.reranker_recipe_id() != Some(profile.recipe.as_str()) {
-            return Err(Error::new(
-                "ranking_profile_mismatch",
-                "Selected semantic ranker changed before scoring",
-            ));
+        let mut runtime_mutex_wait_seconds = 0.0;
+        let mut reader_queue_seconds = 0.0;
+        let mut longest_exchange_seconds = 0.0f64;
+        let mut metrics = Vec::new();
+        let mut scores = Vec::with_capacity(unique_inputs.len());
+        let mut token_counts = Vec::with_capacity(unique_inputs.len());
+        while scores.len() < unique_inputs.len() {
+            let remaining = &unique_inputs[scores.len()..];
+            let (count, work) = rank_turn(query, remaining);
+            let queued = Instant::now();
+            let turn = self.search_cache.turns.enter_for(work, demand)?;
+            reader_queue_seconds += queued.elapsed().as_secs_f64();
+            let lock_started = Instant::now();
+            let mut adapter = runtime.lock().map_err(|_| {
+                Error::new(
+                    "reranking_unavailable",
+                    "Selected semantic ranker is unavailable",
+                )
+            })?;
+            runtime_mutex_wait_seconds += lock_started.elapsed().as_secs_f64();
+            if adapter.reranker_recipe_id() != Some(profile.recipe.as_str()) {
+                return Err(Error::new(
+                    "ranking_profile_mismatch",
+                    "Selected semantic ranker changed before scoring",
+                ));
+            }
+            let sent = Instant::now();
+            let reply = adapter.rerank(query, &remaining[..count])?;
+            longest_exchange_seconds = longest_exchange_seconds.max(sent.elapsed().as_secs_f64());
+            drop(adapter);
+            drop(turn);
+            // rerank validates identity, cardinality and complete token
+            // coverage for this exact slice. Publish only after all succeed.
+            if reply.scores.len() != count {
+                return Err(Error::new(
+                    "reranking_protocol_error",
+                    "Incomplete scoring turn",
+                ));
+            }
+            scores.extend(reply.scores);
+            token_counts.extend(
+                reply
+                    .token_counts
+                    .as_array()
+                    .ok_or_else(|| {
+                        Error::new("reranking_protocol_error", "Missing scoring token counts")
+                    })?
+                    .iter()
+                    .cloned(),
+            );
+            metrics.push(reply.metrics);
         }
-        let scores = runtime.rerank(query, &unique_inputs)?;
-        drop(runtime);
-        if scores.scores.len() != unique_inputs.len()
-            || scores.scores.iter().any(|v| !v.is_finite())
-        {
+        if scores.len() != unique_inputs.len() || scores.iter().any(|v| !v.is_finite()) {
             return Err(Error::new(
                 "reranking_protocol_error",
                 "Joint ranking returned invalid or incomplete scores",
@@ -371,9 +471,7 @@ impl Engine {
         }
         let mut best = vec![f64::NEG_INFINITY; groups.len()];
         let mut winners = vec![0usize; groups.len()];
-        let document_scores = document_inputs
-            .into_iter()
-            .map(|input| scores.scores[input]);
+        let document_scores = document_inputs.into_iter().map(|input| scores[input]);
         for (document, (group, score)) in
             document_groups.into_iter().zip(document_scores).enumerate()
         {
@@ -392,14 +490,53 @@ impl Engine {
             items,
             diagnostics: json!({
                 "preparation_seconds":preparation_seconds,"exchange_seconds":exchange_started.elapsed().as_secs_f64(),
-                "runtime_mutex_wait_seconds":runtime_mutex_wait_seconds,
+                "runtime_mutex_wait_seconds":runtime_mutex_wait_seconds, "reader_queue_seconds":reader_queue_seconds,
+                "scoring_turns":metrics.len(), "longest_exchange_seconds":longest_exchange_seconds,
                 "documents":documents.len(),"unique_model_inputs":unique_inputs.len(),
                 "reused_model_inputs":documents.len()-unique_inputs.len(),
-                "items":groups.len(),"token_counts":scores.token_counts,"runtime_metrics":scores.metrics,
+                "items":groups.len(),"token_counts":token_counts,"runtime_metrics":rank_metrics(&metrics),
                 "pools":POOL_NAMES.iter().enumerate().map(|(i,name)|json!({"pool":name,"candidate_items":eligible_groups[i],"joint_ranked_items":counts[i],"joint_ranked_item_limit":profile.candidates_per_pool})).collect::<Vec<_>>(),
                 "source_context":"Exact same-record theorem representations; other passages retain their own scope. No inferred cross-publication equivalence or missing definitions supplied.",
                 "input_policy":INPUT_POLICY,"snapshot":selection.snapshot,
             }),
         })
+    }
+}
+
+#[cfg(test)]
+mod turn_tests {
+    use super::*;
+
+    #[test]
+    fn scoring_yields_only_between_whole_query_document_pairs() {
+        let text = vec![
+            "a".repeat(TURN_BYTES - 300),
+            "b".repeat(5),
+            "π".repeat(TURN_BYTES),
+            "last".to_owned(),
+            "another".to_owned(),
+        ];
+        let mut remaining = &text[..];
+        let mut groups = vec![];
+        while !remaining.is_empty() {
+            let (count, cost) = rank_turn("χ", remaining);
+            assert!(count > 0 && (cost <= TURN_BYTES || count == 1));
+            groups.push(count);
+            remaining = &remaining[count..];
+        }
+        assert_eq!(groups, vec![1, 1, 1, 2]);
+        assert_eq!(rank_turn(&"q".repeat(TURN_BYTES), &text).0, 1);
+    }
+
+    #[test]
+    fn combined_rank_counters_and_memory_cover_the_actual_exchanges() {
+        let first = json!({"input_tokens":4,"batches":2,"cuda_memory":{"peak_allocated_bytes":230,"free_bytes":101},"inference_seconds":1.5});
+        let last = json!({"input_tokens":8,"batches":1,"cuda_memory":{"peak_allocated_bytes":10,"free_bytes":301},"inference_seconds":0.5,"memory_retries":1});
+        assert_eq!(rank_metrics(std::slice::from_ref(&first)), first);
+        assert_eq!(
+            rank_metrics(&[first, last]),
+            json!({"input_tokens":12,"batches":3,
+            "cuda_memory":{"peak_allocated_bytes":230,"free_bytes":301},"inference_seconds":2.0})
+        );
     }
 }

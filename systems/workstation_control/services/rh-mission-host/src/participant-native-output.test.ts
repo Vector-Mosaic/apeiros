@@ -818,12 +818,12 @@ async function runtimeFailureFixture(context: test.TestContext, helper: boolean,
 }
 
 test('runtime failure recovery preserves an absent or unresolved first poll for the exact root or helper across restart', async context => {
-  for (const helper of [false, true]) for (const runtimeFailure of ['start_rejected', 'stream_closed'] as const) {
+  for (const helper of [false, true]) for (const runtimeFailure of ['start_rejected', 'stream_closed', 'replaced_after_yield'] as const) {
     const h = await runtimeFailureFixture(context, helper, runtimeFailure === 'start_rejected' ? null : helper ? 'g2:17' : '5')
     const { caller, key, id, head, poll } = h
     const read = () => h.output.readInterruptedYields(h.current(), caller.nativeThreadId, key, { runtimeFailure })
     const before = await fs.promises.readFile(h.filename)
-    if (runtimeFailure === 'stream_closed') {
+    if (runtimeFailure !== 'start_rejected') {
       await assert.rejects(read(), /poll_changed/)
       await h.operations.begin(id, caller, poll)
     }

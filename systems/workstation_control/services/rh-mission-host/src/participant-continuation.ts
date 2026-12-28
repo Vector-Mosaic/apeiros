@@ -5,7 +5,7 @@ import { continuationPrompt, responsibilityGoal, type ContinuingRole } from './p
 
 export type ContinuationBinding = NonNullable<ManagedParticipantRequest['continuation']>
 export type TurnEvent = Parameters<typeof continuationPrompt>[1]
-type TurnDecision = { action: 'finish' | 'wait'; turnId: string; scope: string; operationId: string }
+type TurnDecision = { action: 'finish' | 'wait'; turnId: string; scope: string; operationId: string; authoredReason?: string }
 export type TurnSubmission = {
   deliveryId: string
   predecessor: string | null
@@ -73,26 +73,51 @@ export function turnSubmission(e: Binding & Pick<ParticipantExecutionRecord, 'ex
   return { deliveryId, predecessor, custodyId: e.nativeCustodyId, event, scope, text: continuationPrompt(e.role, event) }
 }
 
-export function researchControlGuide(role: ContinuingRole) {
+/** Keep the operator and stopped-state comparisons on one projection.
+ * The pending instruction and worker's explanation belong to their owner. */
+export function operationalProgress(p: TurnProgress | undefined) {
+  if (!p) return undefined
+  const { pending, decision, ...progress } = p
+  const { text: _text, ...delivery } = pending ?? {} as TurnSubmission
+  const { authoredReason: _reason, ...choice } = decision ?? {} as TurnDecision
+  return { ...progress, ...(pending ? { pending: delivery } : {}), ...(decision ? { decision: choice } : {}) }
+}
+
+export function researchControlGuide(_role: ContinuingRole) {
   return {
     operation: 'continuation',
-    input: { action: role === 'researcher' ? ['status', 'continue', 'wait', 'finish'] : ['status', 'continue', 'wait'],
-      reason: 'Supply a concise reason for wait or finish only.' },
-    effect: 'Ordinary replies continue automatically. Wait yields until input or a new direction. Only a researcher may finish its own work. Continue clears this turn’s choice. These controls send no message and change no assignment, evidence, hold or scientific standing.',
+    input: { action: ['status', 'continue', 'wait'],
+      reason: 'Supply a concise reason for wait only. After it takes effect, authorized organization inspectors can read it.' },
+    effect: 'Ordinary replies continue automatically. Wait yields until input or a new direction. Only the responsible executive can end a researcher assignment. Continue clears this turn’s choice. These controls send no message and change no assignment, evidence, hold or scientific standing.',
   }
 }
-export function controlAction(role: ContinuingRole, input: Record<string, unknown>): 'status' | 'continue' | 'finish' | 'wait' | null {
+export function controlAction(_role: ContinuingRole, input: Record<string, unknown>): 'status' | 'continue' | 'wait' | null {
   const { action, reason } = input
   if ((action === 'status' || action === 'continue') && Object.keys(input).length === 1) return action
-  if ((action === 'wait' || (action === 'finish' && role === 'researcher')) && Object.keys(input).length === 2
+  if (action === 'wait' && Object.keys(input).length === 2
       && typeof reason === 'string' && reason.trim() && reason.length <= 2000) return action
   return null
 }
 
+// Only the readback of a settled historical receipt accepts the retired action.
+export function matchesRecordedChoice(role: ContinuingRole, input: Record<string, unknown>, expected: TurnDecision['action']): boolean {
+  if (expected === 'wait') return controlAction(role, input) === 'wait'
+  return role === 'researcher' && input.action === 'finish' && controlAction(role, { ...input, action: 'wait' }) === 'wait'
+}
+
 export function continuedTurnTerminal(e: ParticipantExecutionRecord,
   actual: { mode: unknown; latestTurn?: { status?: unknown; id?: unknown } | null }): boolean {
+  return e.phase === 'completed' && boundHistoricalFinish(e, actual)
+}
+
+/** Shutdown can relabel the execution as suspending. Stopped recovery checks
+ * the original phase and custody separately. Never infer a finish from a
+ * request that was still in flight at the cut. */
+export function boundHistoricalFinish(e: ParticipantExecutionRecord,
+  actual: { mode: unknown; latestTurn?: { status?: unknown; id?: unknown } | null }): boolean {
   const p = e.turnProgress
-  return continuesResearch(e) && e.role === 'researcher' && actual.mode === 'turn'
+  return p?.state === 'completed'
+    && continuesResearch(e) && e.role === 'researcher' && actual.mode === 'turn'
     && !p?.pending && !p?.revisionPending && p?.decision?.action === 'finish'
     && actual.latestTurn?.status === 'completed' && actual.latestTurn.id === p.decision.turnId
 }
@@ -148,6 +173,7 @@ export function validateContinuation(e: ParticipantExecutionRecord, previous?: P
       || (p.revisionPending !== undefined && p.revisionPending !== true)) throw new Error('Invalid Apeiros continuation binding')
   const d = p.decision
   if ((d !== undefined && (!d || !id(d.turnId) || !scope(d.scope) || !id(d.operationId)
+        || (d.authoredReason !== undefined && (typeof d.authoredReason !== 'string' || !d.authoredReason.trim() || d.authoredReason.length > 2000))
         || (d.action !== 'wait' && (e.role !== 'researcher' || d.action !== 'finish'))))
       || (p.state === 'completed' && d?.action !== 'finish') || (p.state === 'waiting' && d?.action !== 'wait')
       || (p.state === 'cooldown' && !p.delay)

@@ -430,6 +430,39 @@ export function calculationSavedBasis(receipt: CalculationStateReceipt, executio
     files: structuredClone(receipt.files), progress: structuredClone(receipt.progress) }
 }
 
+/** Integer scaling of a measured layer, rounded up. Additional bytes
+ * count simultaneous live layers and scratch, never a prediction of which
+ * pages the OS will reclaim or a guarantee that a computation will fit. */
+export function memoryProjection(plan: unknown, observed: JsonObject) {
+  try {
+    const request = object(plan)
+    keys(request, ['memoryProjection'])
+    const m = object(request.memoryProjection)
+    keys(m, ['measuredEntries', 'measuredBytes', 'nextEntries', 'overlapBytes', 'residentBytes'])
+    const count = (field: string) => {
+      const raw = m[field]
+      if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0) return BigInt(raw)
+      if (typeof raw === 'string' && /^(0|[1-9][0-9]{0,255})$/.test(raw)) return BigInt(raw)
+      throw new Error()
+    }
+    const n = count('measuredEntries'), bytes = count('measuredBytes'), next = count('nextEntries')
+    const overlap = count('overlapBytes'), resident = count('residentBytes')
+    if (!n || !bytes || resident > overlap) throw new Error()
+    const layer = (bytes * next + n - 1n) / n
+    const peak = layer + overlap
+    const additional = peak - resident
+    const available = observed.state === 'observed' ? observed.availableBytes : null
+    return { projectedLayerBytes: String(layer), projectedPeakBytes: String(peak), additionalBytes: String(additional),
+      exceedsObservedAvailable: typeof available === 'number' && Number.isSafeInteger(available) && available >= 0
+        ? additional > BigInt(available) : null,
+      basis: 'Your measured bytes scaled linearly by entries, rounded up, plus overlap. Subtract only overlapping pages already resident when estimating new demand. Reclaimable caches and competing work can make less available. No allocation or fit guarantee.' }
+  } catch {
+    throw new CalculationReadFieldError('plan', 'calculation_trial_invalid',
+      'Provide only memoryProjection with positive measuredEntries and measuredBytes plus nextEntries, overlapBytes and residentBytes. Use nonnegative safe integers or decimal strings up to 256 digits. residentBytes is the part of overlapBytes already resident.',
+      ['action', 'plan'], null)
+  }
+}
+
 /** Format the two exact values a researcher needs *before* qualification.
  * No filesystem, command, registration, or evidence owner is available here.
  * The Host retains this inspection like other calculation usage calls. */
@@ -834,7 +867,7 @@ export class ParticipantCalculations {
   private readonly tails = new Map<string, Promise<void>>()
   private readonly deliveryOperations: ParticipantOperationCustody
   private readonly deployment: CalculationDeployment
-  constructor(readonly options: { directory: string; missionId: string; owners: CalculationOwners; deployment?: CalculationDeployment }) {
+  constructor(readonly options: { directory: string; missionId: string; owners: CalculationOwners; deployment?: CalculationDeployment; writerActivity?: () => JsonObject }) {
     if (!path.isAbsolute(options.directory)) throw new Error('calculation_directory_invalid')
     string(options.missionId)
     this.deliveryOperations = new ParticipantOperationCustody(path.join(options.directory, 'delivery-operations'))
@@ -1419,13 +1452,23 @@ export class ParticipantCalculations {
   }
   /** Read only after the ordinary participant authorization. No package or
    * storage observation grants execution, quota or a reservation. */
+  private async demand(workspaceRoot: string) {
+    const storage = await this.deployment.storage(workspaceRoot)
+    const writer = this.options.writerActivity?.()
+    return { ...storage, ...(writer ? { writer } : {}) } as JsonObject
+  }
+
   async capabilities(caller: ParticipantBinding): Promise<JsonObject> {
     const [calculationTools, storage] = await Promise.all([
-      this.deployment.tools(), this.deployment.storage(this.options.owners.workspaceRoot(caller)),
+      this.deployment.tools(), this.demand(this.options.owners.workspaceRoot(caller)),
     ])
     return { calculationTools, storage }
   }
-  async trial(plan: unknown): Promise<JsonObject> {
+  async trial(plan: unknown, caller?: ParticipantBinding): Promise<JsonObject> {
+    if (caller && typeof plan === 'object' && plan !== null && Object.hasOwn(plan, 'memoryProjection')) {
+      const storage = await this.demand(this.options.owners.workspaceRoot(caller))
+      return { storage, projection: memoryProjection(plan, storage.sharedMemory as JsonObject) }
+    }
     const formatted = formatCalculationTrial(plan)
     // Check a command against this release before a director arranges a
     // demonstration. Historical saved receipts remain independently readable.
@@ -1455,7 +1498,7 @@ export class ParticipantCalculations {
     const calculation = await this.readCurrent(executionId, calculationId)
     if (!calculation) return { calculation: null, diagnostics: null }
     const [execution, progress, storage] = await Promise.all([
-      executionFacts(calculation), this.progress(calculation), this.deployment.storage(calculation.workspaceRoot),
+      executionFacts(calculation), this.progress(calculation), this.demand(calculation.workspaceRoot),
     ])
     return { calculation, diagnostics: { execution, progress, storage } }
   }
@@ -2123,7 +2166,8 @@ export function participantCalculationCustodyUsage(): JsonObject {
   return {
     actions: ['launch', 'register', 'read', 'list', 'continuation', 'delivery_prepare', 'delivery_read', 'delivery_advance', 'delivery_run'],
     calculationTools: 'When present, calculationTools.engineering.guide leads to custom programs, checks, recovery and helper assistance. A non-null nativeSdk there pins the C++ and Rust tools. Follow expressionCpu when available for compiled recurrences. For supplied operations, run /usr/bin/python3 -I -B "$entry" usage with an entrypoint from calculationTools.operations and follow managed.guides.start. Use check to get the exact program and pin for the supplied managed calculations. If unavailable, keep using suitable workspace programs. Copy calculationTools.calculationPackage into plan.parameters.calculationPackage to pin the same package ID and manifest SHA-256 through qualification, launch and resume. For a supplied method retain its exact program. For a custom calculation retain your own program and dependencies. Check mathematical validity and measure useful performance independently.',
-    storage: 'workspaceAvailableBytes is free space on the guest filesystem. physical.physicalAvailableBytes is shared backing space only when physical.state is observed. Neither quantity is a reservation.',
+    memoryProjection: 'Even for a plain command, action=usage plan={memoryProjection:{measuredEntries,measuredBytes,nextEntries,overlapBytes,residentBytes}} scales your pilot. Include every simultaneous copy and scratch allocation outside the next layer in overlapBytes. residentBytes counts only its already resident part. Use decimal strings for large integers. No launch.',
+    storage: 'workspaceAvailableBytes is free space on the guest filesystem. physical.physicalAvailableBytes is shared backing space only when physical.state is observed. sharedMemory observes the shared guest. availableBytes includes reclaimable pages. Using them can evict scientific data and stall others. fullStallPercent10s measures recent memory stalls. contention gives CPU, I/O and memory some-stall percentages over 10s, not utilization. writer.waiting and oldest_ms indicate delayed shared writes. Observe your own peak and growth during the run and project the next expansion alongside other active work. No reading reserves resources.',
     launch: { required: ['action', 'plan'], fields: 'Use the registration plan below. Supply a stable calculationId and the applicable evidence for stopping and resuming. For bound inline source, the Host can fill command, runToken and cwd.',
       meaning: 'Launch the supported calculation in your current workspace with one call. The Host records the plan before the native command starts. finish_local is the default. If a reply is lost, repeat the same launch with the same calculationId and inputs.',
       result: 'Use execution_id and calculation_id to read the original run and its result. A confirmed existing launch returns its native target. An uncertain original stays unresolved until its state can be established.',

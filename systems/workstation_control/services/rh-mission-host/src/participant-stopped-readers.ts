@@ -45,7 +45,8 @@ export function verifyStoppedNativeStdio(proc: JsonObject, mainPid: number, endp
   return transport
 }
 
-function historyOwner(owner: string, executions: ReadonlyMap<string, ParticipantExecutionRecord>): ParticipantExecutionRecord {
+function historyOwner(owner: string, executions: ReadonlyMap<string, ParticipantExecutionRecord>,
+  closedRetirement?: ParticipantExecutionRecord): ParticipantExecutionRecord {
   const [prefix, id, sourceThread, ...extra] = owner.split(':')
   const execution = executions.get(id ?? '')
   if (prefix === 'a1-history') {
@@ -58,7 +59,8 @@ function historyOwner(owner: string, executions: ReadonlyMap<string, Participant
     return execution
   }
   requireReader(prefix === 'history' && id && !extra.length && execution && !execution.pendingStoppedRecovery
-    && (execution.phase === 'completed' || execution.phase === 'retired') && execution.nativeThreadId,
+    && (execution.phase === 'completed' || execution.phase === 'retired'
+      || (execution === closedRetirement && sourceThread === undefined)) && execution.nativeThreadId,
   'history_owner_unestablished')
   // A demonstration may name the original root explicitly. Each source is
   // already under closed native custody; no live research Session can be
@@ -79,7 +81,8 @@ function historyOwner(owner: string, executions: ReadonlyMap<string, Participant
  * workspace. Their stdio links prove separate physical children of this Host.
  * Nothing here ascribes either interchangeable key to a particular child PID. */
 export function identifyStoppedAuxiliaryReaders(before: JsonObject, host: JsonObject,
-  executions: readonly ParticipantExecutionRecord[], binding: ReaderBinding, unloadedNativePid?: number): Set<number> {
+  executions: readonly ParticipantExecutionRecord[], binding: ReaderBinding, unloadedNativePid?: number,
+  closedRetirement?: ParticipantExecutionRecord): Set<number> {
   const mainPid = Number(object(before.unit).MainPID), processes = rows(before.processes)
   requireReader(positive(mainPid) && positive(binding.service_uid) && /^[a-f0-9]{40}$/.test(binding.release_sha)
     && path.isAbsolute(binding.workspace_root) && path.normalize(binding.workspace_root) === binding.workspace_root
@@ -94,11 +97,21 @@ export function identifyStoppedAuxiliaryReaders(before: JsonObject, host: JsonOb
     const key = reader.owner
     requireReader(typeof key === 'string' && reader.failure === null && !ownerKeys.has(key), 'logical_owner_invalid')
     ownerKeys.add(key)
-    const workspace = key==='capacity' ? binding.workspace_root : historyOwner(key,byId).workspaceRoot
+    const workspace = key==='capacity' ? binding.workspace_root : historyOwner(key,byId,closedRetirement).workspaceRoot
     requireReader(key==='capacity' ? !executions.some(e=>e.workspaceRoot===workspace)
       : workspace!==binding.workspace_root && executions.filter(e=>e.workspaceRoot===workspace).length===1,
     'workspace_owner_ambiguous')
     groups.set(workspace, (groups.get(workspace) ?? 0)+1)
+  }
+  if (closedRetirement) {
+    // Only the held-scope owner supplies an authenticated, already-closed former.
+    // Its refused restart left one more idle transport beside its history reader.
+    // Both must pass the same complete stdio and process checks. No PID is
+    // presumed to implement a particular one of the two logical roles.
+    requireReader(!unloadedNativePid && byId.get(closedRetirement.executionId) === closedRetirement
+      && ownerKeys.has('history:'+closedRetirement.executionId) && groups.get(closedRetirement.workspaceRoot) === 1,
+      'closed_retirement_reader_changed')
+    groups.set(closedRetirement.workspaceRoot,2)
   }
   const seen = new Set<number>(), endpoints = new Set<number>(), hostFds = new Set<number>()
   for (const proc of processes) {

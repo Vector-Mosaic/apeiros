@@ -1030,7 +1030,7 @@ def source_qualification_document(
         # recognition, not an Evidence dependency inventory or inferred summary.
         fields = (*_EVIDENCE_QUALIFICATION_SUBJECT_FIELDS["evidence_meaning"],
                   "objects", "hypotheses", "domain", "normalization", "quantifiers",
-                  "parent_bet_outcome", "standing")
+                  "parent_bet_outcome", "standing", "source_comparisons")
         return semantic_owner_document(kind, {
             field: (
                 {key: document["subject"][key] for key in fields

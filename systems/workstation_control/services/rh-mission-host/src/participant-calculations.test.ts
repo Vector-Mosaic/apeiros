@@ -8,8 +8,8 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import type { ManagedParticipantCommandOutcome } from '../../../packages/codex-thread-core/dist/index.js'
-import { CalculationDeployment } from './participant-calculation-deployment.js'
-import { CalculationRegistrationAttempt, ParticipantCalculations, calculationPlanDigest, calculationInlineCommand, calculationSavedBasis, hasUnverifiedLocalExit, isFailedCalculationWithoutReceipt, matchesFailedCalculationExit, parseCalculationPlan, verifyCalculationPlanSupport, verifyRetainedCompletedCalculation,
+import { CalculationDeployment, sharedGuestContention, sharedGuestMemory } from './participant-calculation-deployment.js'
+import { CalculationRegistrationAttempt, memoryProjection, ParticipantCalculations, calculationPlanDigest, calculationInlineCommand, calculationSavedBasis, hasUnverifiedLocalExit, isFailedCalculationWithoutReceipt, matchesFailedCalculationExit, parseCalculationPlan, verifyCalculationPlanSupport, verifyRetainedCompletedCalculation,
   type CalculationOwners, type CalculationPlan, type CalculationOriginal, type CalculationTarget, type CalculationDemonstrationWitness, type CalculationDisposition } from './participant-calculations.js'
 import { ParticipantOperationCustody } from './participant-results.js'
 import type { ParticipantPause } from './participant-control.js'
@@ -2106,4 +2106,41 @@ test('isFailedCalculationWithoutReceipt and inspectFailedRegistration allow miss
     assert.equal(await isFailedCalculationWithoutReceipt(s.record, s.original, s.closed), false)
     await assert.rejects(inspectFailedRegistration(s.record.missionId, s.execution, [s.closed], s.record, s.report), /unconfirmed/)
   }
+})
+
+test('shared guest memory distinguishes absent inputs, real zeroes and pressure from available memory', () => {
+  const sample = 'MemTotal:   2000000 kB\nMemAvailable:  500000 kB\nAnonPages: 12000 kB\nCached: 101 kB\nSwapFree: 0 kB\n'
+  const result = sharedGuestMemory(sample, 'some avg10=9.1 avg60=2.11\nfull avg10=1.17 avg60=1.02\n')
+  assert.equal(result.state, 'observed')
+  assert.equal(result.availableBytes, 512000000)
+  assert.equal(result.fileCacheBytes, 101 * 1024)
+  assert.equal(result.anonymousBytes, 12000 * 1024)
+  assert.equal(result.fullStallPercent10s, 1.17)
+  assert.equal(result.swapFreeBytes, 0)
+  assert.equal(sharedGuestMemory(sample, null).fullStallPercent10s, null)
+  assert.equal(sharedGuestMemory(sample.replace('500000', '0'), null).availableBytes, 0)
+  for (const invalid of ['', sample.replace('500000', '4000000'), sample.replace('500000', '500B')]) {
+    assert.deepEqual(sharedGuestMemory(invalid, null), { state: 'unavailable' })
+  }
+})
+
+test('a projection combines simultaneous live structures and measured guest conditions without silently rounding', () => {
+  const m = { measuredEntries: 3, measuredBytes: 5, nextEntries: 10, overlapBytes: 12, residentBytes: 9 }
+  const sample = (availableBytes: number) => ({ state: 'observed', availableBytes })
+  const project = (changes = {}, observed: JsonObject = sample(20)) => memoryProjection({ memoryProjection: { ...m, ...changes } }, observed)
+  assert.equal(project().projectedLayerBytes, '17')
+  assert.equal(project().projectedPeakBytes, '29')
+  assert.equal(project().additionalBytes, '20')
+  assert.equal(project().exceedsObservedAvailable, false)
+  assert.equal(project({}, sample(0)).exceedsObservedAvailable, true)
+  assert.equal(project({}, { state: 'unavailable' }).exceedsObservedAvailable, null)
+  assert.equal(project({ nextEntries: '3000000000000000000000' }).additionalBytes, '5000000000000000000003')
+  for (const bad of [{ measuredEntries: 0 }, { measuredBytes: -1 }, { nextEntries: 1.2 }, { nextEntries: 1e25 },
+    { nextEntries: '1e20' }, { overlapBytes: '8' }, { residentBytes: null }, { phase: 'execute' }, { nextEntries: '1'.repeat(257) }]) {
+    assert.throws(() => project(bad))
+  }
+  assert.throws(() => memoryProjection({ memoryProjection: m, trialResume: {} }, sample(50)))
+  assert.deepEqual(sharedGuestContention('some avg10=0.00 avg60=7.00\n', 'some avg10=21.53 avg60=27.17', 'full avg10=3.00\n'),
+    { cpuSomePercent10s: 0, ioSomePercent10s: 21.53, memorySomePercent10s: null })
+  assert.equal(sharedGuestContention('some avg10=150.53', null, '').cpuSomePercent10s, null)
 })

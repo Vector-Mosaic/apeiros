@@ -25,6 +25,43 @@ _ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 _LIBC = None
 _CHILD_CONTROL = ContextVar("bridge_child_control", default=None)
 _PACK_GATE = ContextVar("bridge_pack_gate", default=None)
+_DISCOVERY_CONTROL = ContextVar("bridge_discovery_control", default=None)
+
+
+def discovery_pause_probe():
+    """Only an installed child has a Host binding. This hint cannot authorize any effect."""
+    return _DISCOVERY_CONTROL.get()
+
+
+def _discovery_parked(runtime, mission, workspace):
+    # Read the Host's atomic snapshot only while waiting for reader I/O.
+    # A missed hint leaves the original wait intact. Never consult science,
+    # request parameters, user-supplied paths or an operator command here.
+    try:
+        folder = os.open(runtime / "participant-control", os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+        try:
+            owner = os.fstat(folder)
+            if owner.st_uid != os.geteuid() or owner.st_mode & 0o022:
+                return False
+            fd = os.open("state.json", os.O_NOFOLLOW | os.O_RDONLY | os.O_NONBLOCK, dir_fd=folder)
+        finally:
+            os.close(folder)
+        with os.fdopen(fd, "rb") as stream:
+            meta = os.fstat(fd)
+            if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid()
+                    or meta.st_mode & 0o022 or not 0 < meta.st_size <= MAX_FRAME):
+                return False
+            state = json.loads(stream.read(MAX_FRAME + 1))
+        return (isinstance(state, dict) and type(state.get("schema_version")) is int
+                and state["schema_version"] == 1 and state.get("mission_id") == mission
+                and state.get("workspace_root") == workspace and type(state.get("revision")) is int
+                and state["revision"] > 0 and isinstance(state.get("pauses"), list)
+                and bool(state["pauses"]) and all(
+                    isinstance(pause, dict) and pause.get("reason") in ("quota", "operator", "maintenance")
+                    and isinstance(pause.get("operation_id"), str) and bool(pause["operation_id"])
+                    for pause in state["pauses"]))
+    except (OSError, ValueError, RecursionError):
+        return False
 
 
 class _PackInterrupted(BaseException):
@@ -142,7 +179,7 @@ def _request_paths(value, runtime, parent_pid):
     return identity, request, response
 
 
-def _child(dispatch, argv, stderr_write, control_write, parent_pid, pack_read):
+def _child(dispatch, argv, stderr_write, control_write, parent_pid, pack_read, pause_probe):
     # Do not retain a sibling's stderr writer or the Host control channel.
     signal.set_wakeup_fd(-1)
     for signum in (signal.SIGCHLD, signal.SIGTERM, signal.SIGINT, signal.SIGUSR2):
@@ -191,6 +228,7 @@ def _child(dispatch, argv, stderr_write, control_write, parent_pid, pack_read):
                 for signum in (signal.SIGTERM, signal.SIGUSR2):
                     signal.signal(signum, signal.SIG_DFL)
             return decision == b"1"
+        pause_token = _DISCOVERY_CONTROL.set(pause_probe)
         token = _CHILD_CONTROL.set(send)
         gate_token = _PACK_GATE.set(await_admission if pack_read is not None else None)
         try:
@@ -198,6 +236,7 @@ def _child(dispatch, argv, stderr_write, control_write, parent_pid, pack_read):
         finally:
             _PACK_GATE.reset(gate_token)
             _CHILD_CONTROL.reset(token)
+            _DISCOVERY_CONTROL.reset(pause_token)
     try:
         code = Context().run(invoke)
         sys.stderr.flush()
@@ -441,7 +480,8 @@ def run_worker(dispatch, *, workspace_root, project_id, mission_id,
                                     "--request", str(request), "--response", str(response),
                                     "--format", "json"]
                             try:
-                                _child(dispatch, argv, stderr_write, control_write, owner_pid, pack_read)
+                                _child(dispatch, argv, stderr_write, control_write, owner_pid, pack_read,
+                                       lambda: _discovery_parked(runtime, str(mission_id), str(workspace_root)))
                             except BaseException:
                                 # A child setup failure must never unwind through
                                 # the parent's inherited sibling-cancellation code.

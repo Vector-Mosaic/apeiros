@@ -290,7 +290,7 @@ Appointment authority does not follow from reporting it.
 |---|---|
 | Role1 | the operator's selected Mission lifecycle governs routine succession and operational recovery. The incumbent may initiate ordinary succession within that authority; an authorized recovery path can act when the incumbent is genuinely unavailable. |
 | Investigation executive | Role1 retains appointment authority and can grant standing authority for ordinary succession within the investigation's current developed mandate. |
-| Researcher | The investigation executive controls the assignment and its continuing responsibility, including replacement or deliberately granted routine succession. |
+| Researcher | Only the current executive of the assignment's responsibility can complete or withdraw the assignment, prepare a successor or transfer it. Role1 holds that authority for its direct assignments. |
 | Helper | The actual supervising researcher or executive controls the bounded assignment and continuation within established delegation scope. |
 
 Higher-level intervention retains its actual authority and must keep continuing
@@ -306,8 +306,13 @@ replace argument. One concrete objection can matter more than many unsupported
 criticisms.
 
 Routine renewal does not need repeated higher permission. Role1 may grant an
-executive standing authority to arrange same-mandate succession, and an
-executive may grant corresponding authority within a research assignment.
+investigation executive standing authority to arrange same-mandate
+executive succession. A routine succession flag on a researcher assignment
+cannot delegate retirement to its holder or another participant. The same
+rule protects researchers when ending an ancestor assignment. A researcher
+can report an outcome, request reassignment and wait for direction. The
+holder remains available until an effective organizational decision.
+An executive can still delegate ordinary control of bounded helper work.
 Such grants retain scope. They do not permit expanding powers, changing the
 purpose, selecting an unauthorized model, increasing resources, creating a
 rival executive or erasing unresolved criticism. Role1 can constrain or revoke

@@ -751,6 +751,64 @@ class Fixture {
   }
 }
 
+async function interruptedCell(fixture, expectation) {
+  const { first, child } = await ordinaryChild(fixture)
+  await fixture.completed(fixture.root)
+  const yielded = fixture.helperEffort === 'max'
+  const marker = 'interrupted-' + randomUUID()
+  fixture.answer(first, customCall(CELL_CALL, '// @exec: {"yield_time_ms": 30000}\n'
+    + (yielded ? 'await yield_control();' : '')
+    + `text("${marker}"); await new Promise(resolve => setTimeout(resolve, 60000)); text("too_late")`))
+  if (yielded) {
+    const next = await fixture.next('child', 2)
+    assert.ok(outputFor(next.body, CELL_CALL) !== undefined)
+  }
+  const cell = await fixture.until(async () => {
+    const local = await fixture.control(child.threadId)
+    const pending = local.unresolvedCodeModeExecutions.find(c => c.callId === CELL_CALL)
+    return pending?.cellId && (yielded || local.admittedTools > 0) ? pending : null
+  }, 'expected the original active child cell')
+  assert.equal(cell.turnId, await fixture.activeTurn(child.threadId))
+  const held = await fixture.control(fixture.root, 'hold')
+  assert.deepEqual(held.unresolvedCodeModeExecutions, [])
+  await fixture.rpc.request('turn/interrupt', { threadId: child.threadId, turnId: cell.turnId })
+  await fixture.completed(child.threadId, 'interrupted')
+  const local = await fixture.until(async () => {
+    const value = await fixture.control(child.threadId)
+    return value.held && !value.familyActiveInference && !value.familyAdmittedTools ? value : null
+  }, 'helper family did not stop after interruption')
+  assert.equal(local.custodyId, child.local.custodyId)
+  assert.deepEqual(local.unresolvedCodeModeExecutions, [cell])
+  assert.equal(fixture.counts.get('child'), yielded ? 2 : 1)
+  const identity = { threadId: child.threadId, custodyId: child.local.custodyId,
+    operationId: 'interrupted-helper-' + randomUUID() }
+  const selector = { ...identity, turnId: cell.turnId, callId: CELL_CALL, cellId: cell.cellId }
+  const method = 'thread/managed/codeMode'
+  const collected = await fixture.owner(method, { ...selector, action: 'poll' })
+  assert.deepEqual(await fixture.owner(method, { ...identity, action: 'readOperation' }), collected)
+  const result = collected.result
+  assert.equal(result.cellId, cell.cellId)
+  assert.equal(result.turnId, cell.turnId)
+  assert.equal(result.callId, CELL_CALL)
+  assert.equal(result.acknowledged, false)
+  fixture.record('interrupted_original_cell', { yielded, source: result.source, terminal: result.terminal,
+    runtime: Object.keys(result.runtimeResponse), outputRetained: JSON.stringify(result.runtimeResponse).includes(marker) })
+  if (expectation === 'historical-loss') {
+    assert.equal(result.source, 'missing')
+    assert.equal(result.terminal, false)
+    return
+  }
+  assert.equal(result.source, 'live')
+  assert.equal(result.terminal, true)
+  assert.deepEqual(Object.keys(result.runtimeResponse), ['Terminated'])
+  assert.ok(!JSON.stringify(result.runtimeResponse).includes('too_late'))
+  assert.deepEqual((await fixture.control(child.threadId)).unresolvedCodeModeExecutions, [cell])
+  const acknowledged = await fixture.owner(method, { ...selector, action: 'acknowledge' })
+  assert.equal(acknowledged.result.acknowledged, true)
+  assert.deepEqual((await fixture.control(child.threadId)).unresolvedCodeModeExecutions, [])
+  assert.deepEqual((await fixture.control(fixture.root)).unresolvedCodeModeExecutions, [])
+}
+
 async function ordinaryChild(fixture) {
   await fixture.launch()
   const first = await fixture.next('child')
@@ -1215,9 +1273,9 @@ function argumentsFor(argv) {
   const result = {}
   for (let index = 0; index < argv.length; index += 2) {
     const name = argv[index]
-    assert.ok(['--codex', '--work-root', '--result', '--catalog', '--expected-version', '--held-report-expect'].includes(name), `unsupported argument: ${name}`)
+    assert.ok(['--codex', '--work-root', '--result', '--catalog', '--expected-version', '--held-report-expect', '--interrupted-cell-expect'].includes(name), `unsupported argument: ${name}`)
     assert.ok(argv[index + 1] && !Object.hasOwn(result, name), `missing or duplicate argument: ${name}`)
-    result[name] = ['--expected-version', '--held-report-expect'].includes(name) ? argv[index + 1] : path.resolve(argv[index + 1])
+    result[name] = ['--expected-version', '--held-report-expect', '--interrupted-cell-expect'].includes(name) ? argv[index + 1] : path.resolve(argv[index + 1])
   }
   for (const name of ['--codex', '--work-root', '--result', '--catalog', '--expected-version']) assert.ok(result[name], `required argument: ${name}`)
   return result
@@ -1245,7 +1303,10 @@ async function main() {
   const cases = []
   const reportExpectation = args['--held-report-expect']
   if (reportExpectation) assert.ok(['historical-loss', 'delivered'].includes(reportExpectation))
-  const selectedCases = reportExpectation ? ['interrupted_helper_report_to_original_parent'] : CASES
+  const cellExpectation = args['--interrupted-cell-expect']
+  if (cellExpectation) assert.ok(!reportExpectation && ['historical-loss', 'retained'].includes(cellExpectation))
+  const selectedCases = reportExpectation ? ['interrupted_helper_report_to_original_parent']
+    : cellExpectation ? ['interrupted_helper_cell_to_original_owner'] : CASES
   for (const caseName of selectedCases) {
     const result = { case: caseName, status: 'failed', cleanup_complete: true, variants: [],
       external_model: false, account_accessed: false, mission_opened: false }
@@ -1268,6 +1329,7 @@ async function main() {
       try {
         variant.executed = true
         if (reportExpectation) await heldReport(fixture, reportExpectation)
+        else if (cellExpectation) await interruptedCell(fixture, cellExpectation)
         else await runScenario(fixture)
         variant.status = 'passed'
       } catch (error) {
@@ -1299,6 +1361,7 @@ async function main() {
   const passed = cases.filter(item => item.status === 'passed').length
   const result = { schema_version: SCHEMA, name: NAME, status: passed === selectedCases.length ? 'passed' : 'failed',
     ...(reportExpectation ? { held_report_expectation: reportExpectation } : {}),
+    ...(cellExpectation ? { interrupted_cell_expectation: cellExpectation } : {}),
     passed, failed: selectedCases.length - passed, ignored: 0, binary_sha256: hash(fs.readFileSync(binary)),
     catalog_sha256: hash(catalogBytes), rh_native_helper_policy: POLICY, cases,
     reasoning_policies: [{ rootEffort: 'ultra', helperEffort: 'ultra' }, { rootEffort: 'ultra', helperEffort: 'max' }],

@@ -21,7 +21,10 @@ not a substitute for understanding what the work contributes and can enable.
 With `formulate_first`, take the mandate seriously on its own terms. You may
 work out what the whole problem calls for before seeing other approaches.
 Develop your own formulation as far as useful and preserve an early insight
-or question if it deserves attention. You may compare immediately. Follow
+or question if it deserves attention. You may compare immediately. A
+competing account can continue after comparison. Preserve the reasoning,
+qualifications and what would distinguish it in scientific Context or
+Evidence, even if another approach receives the current allocation. Follow
 the [executive opening](../AGENTS.md#orient-to-purpose-and-current-scientific-meaning)
 before consequential commitments. Recover the developed position from the
 outset when inheriting work. Succession carries the actual commitments.
@@ -67,6 +70,15 @@ elapsed effort, recent output or novelty alone. Difficult work can deserve
 substantial attention; repetition without a developing basis does not acquire
 value because the target is hard.
 
+A sustained investigation of unfamiliar literature, a prior Mission or a
+different field is a legitimate way to pursue your mandate. You may give a
+researcher that responsibility while others continue direct attempts.
+Explain the mathematical need without prescribing the terminology or the
+technique. Let the investigator follow an unexpected source far enough to
+discover what it makes possible. Compare the exact conditions before relying
+on a transfer. Preserve why an argument strengthened, an approach changed,
+or an apparent connection failed when this bears on later decisions.
+
 ## Delegate while retaining substantive command
 
 Use the continuing-work interface to establish and revise assignments and launch
@@ -96,6 +108,11 @@ independent contributions. Do not silently broaden an atomic pair into independe
 actions or require independent contributions to fail together.
 
 ## Coordinate consequences without suppressing local judgment
+
+Trace consequential changes beyond your immediate investigation. Within
+your authority, act on the implications you understand while wider questions
+remain open. When the current holder differs from the original contributor,
+bring a material correction to the person responsible for the affected step.
 
 Keep Role1 informed of developments that change wider reliance, possible
 combinations, the reason for continuing the investigation or commitments other

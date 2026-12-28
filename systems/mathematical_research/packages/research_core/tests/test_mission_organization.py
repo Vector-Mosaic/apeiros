@@ -1,4 +1,4 @@
-"""Pure owner cases; persistence/crash replay is exercised by Store tests."""
+"""Owner cases and indexed delegation scope. Persistence and replay have separate Store tests."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -20,9 +20,15 @@ from research_core.mission_organization import (  # noqa: E402
 from research_core.research_model import deep_thaw  # noqa: E402
 
 
+class CompleteOrganizationRecords(dict):
+    def assignment_subtree_candidates(self, *, assignment_id, responsibility_id):
+        # This fixture owns the entire graph. The domain checks actual ancestry.
+        return tuple(identity for kind, identity in self if kind == "assignment")
+
+
 class OrganizationHarness:
     def __init__(self):
-        self.records = {}
+        self.records = CompleteOrganizationRecords()
         self.serial = 0
         self.mission_id = "mission.organization-test"
 
@@ -422,6 +428,85 @@ class MissionOrganizationTests(unittest.TestCase):
         pending = self.h.assignment(self.executive, materialize=False)
         self.h.apply("authorize_dispatch", {"launch_id": pending["launch_id"], **self.h.expected("launch", pending["launch_id"]), "dispatch_id": "d"}, host=True)
         self.denied(lambda: self.h.apply("bind_materialization", {"launch_id": pending["launch_id"], "dispatch_id": "d", "execution_id": "another-execution", "native_thread_id": self.executive["native_thread_id"]}, host=True), "mission_launch_binding_mismatch")
+
+    def test_researcher_succession_requires_the_current_responsible_executive(self):
+        h = self.h
+        worker = h.assignment(self.executive)
+        other = h.investigation(self.role1, "investigation.b")
+        self.assertTrue(h.state.read("assignment", "assignment.a")["document"]["routine_succession"])
+        for caller in (worker, other, self.role1):
+            self.denied(lambda: h.successor(caller, "assignment", "assignment.a", suffix="denied", transfer=False),
+                        "mission_organization_permission_denied")
+        successor = h.successor(self.executive, "assignment", "assignment.a", transfer=False)
+        transfer = {"target_kind": "assignment", "target_id": "assignment.a", **h.expected("assignment", "assignment.a"),
+                    "expected_holder_participant_id": worker["participant_id"],
+                    "successor_participant_id": successor["participant_id"]}
+        for caller in (worker, other, self.role1, successor):
+            self.denied(lambda: h.apply("transfer_responsibility", transfer, caller),
+                        "mission_organization_permission_denied")
+        self.assertTrue(authorize_participant(h.state, worker)["current_holder"])
+        new_lead = h.successor(self.role1, "responsibility", "investigation.a", suffix="new.lead")
+        self.denied(lambda: h.apply("transfer_responsibility", transfer, self.executive), "mission_participant_inactive")
+        h.apply("transfer_responsibility", transfer, new_lead)
+        self.assertEqual("retired", authorize_participant_custody(h.state, worker)["status"])
+        self.assertTrue(authorize_participant(h.state, successor)["current_holder"])
+
+    def test_role1_can_replace_a_stopped_direct_researcher_without_reissuing_work(self):
+        h = self.h
+        worker = h.assignment(self.role1, responsibility_id=role1_responsibility_id(h.mission_id))
+        h.apply("report_execution", {**worker, "execution_state": "stopped"}, host=True)
+        before = h.state.read("assignment", "assignment.a")["document"]
+        successor = h.successor(self.role1, "assignment", "assignment.a")
+        after = h.state.read("assignment", "assignment.a")["document"]
+        self.assertEqual("active", after["lifecycle"])
+        self.assertEqual(before["instructions"], after["instructions"])
+        self.assertEqual(before["holder_generation"] + 1, after["holder_generation"])
+        self.assertEqual(successor["participant_id"], after["current_holder_participant_id"])
+        self.assertEqual("retired", authorize_participant_custody(h.state, worker)["status"])
+        h.change_state(self.role1, "assignment", "assignment.a", "completed")
+        self.assertEqual("stop", authorize_participant(h.state, successor)["work_disposition"])
+
+    def test_only_responsible_executive_can_end_nested_research_but_parent_keeps_helper_control(self):
+        h = self.h
+        parent = h.assignment(self.executive)
+        child = h.assignment(self.executive, identity="nested", parent="assignment.a")
+        helper = h.assignment(parent, identity="support", parent="assignment.a", role="helper")
+        for caller in (child, parent, self.role1):
+            for state in ("withdrawn", "completed"):
+                self.denied(lambda: h.change_state(caller, "assignment", "nested", state),
+                            "mission_organization_permission_denied")
+        self.assertEqual("continue", authorize_participant(h.state, child)["work_disposition"])
+        h.change_state(parent, "assignment", "support", "withdrawn")
+        self.assertEqual("stop", authorize_participant(h.state, helper)["work_disposition"])
+        h.change_state(self.executive, "assignment", "nested", "completed")
+        self.assertEqual("stop", authorize_participant(h.state, child)["work_disposition"])
+        self.assertEqual("continue", authorize_participant(h.state, parent)["work_disposition"])
+
+    def test_researcher_cannot_retire_nested_research_through_helper_ancestor(self):
+        h = self.h
+        parent = h.assignment(self.executive)
+        h.assignment(parent, identity="branch", parent="assignment.a", role="helper")
+        h.assignment(parent, identity="middle", parent="branch", role="helper")
+        nested = h.assignment(self.executive, identity="nested", parent="middle")
+        h.change_state(self.executive, "assignment", "nested", "suspended")
+        for caller in (parent, self.role1):
+            self.denied(lambda: h.change_state(caller, "assignment", "branch", "withdrawn"),
+                        "mission_organization_permission_denied")
+        self.assertEqual("suspend", authorize_participant(h.state, nested)["work_disposition"])
+        h.change_state(self.executive, "assignment", "branch", "withdrawn")
+        self.assertEqual("stop", authorize_participant(h.state, nested)["work_disposition"])
+
+    def test_delegated_retirement_requires_a_complete_subtree_lookup(self):
+        h = self.h
+        parent = h.assignment(self.executive)
+        h.assignment(parent, identity="branch", parent="assignment.a", role="helper")
+        partial = dict(h.records)
+        h.assignment(self.executive, identity="nested", parent="branch")
+        request = {"operation_id": "retire", "operation": "set_work_state", "input": {
+            "target_kind": "assignment", "target_id": "branch", **h.expected("assignment", "branch"),
+            "state": "completed", "reason": "The delegated work is complete."}}
+        state = OrganizationState(h.mission_id, partial)
+        self.denied(lambda: derive_organization_operation(state, request, parent), "mission_organization_integrity")
 
     def test_parent_withdrawal_reaches_helper_dispatch(self):
         worker = self.h.assignment(self.executive)

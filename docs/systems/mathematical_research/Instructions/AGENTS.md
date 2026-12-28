@@ -108,19 +108,33 @@ distinct matching routes. Name the actual route and source scope in comparisons.
 Do not call the whole discovery index “the vector database.” Availability still
 depends on the selected environment's supplied capabilities.
 
-An unscoped `discover` or `discover_batch` query searches all applicable
-collections, including earlier Mission work where enrolled. If your assignment
-calls for a fresh formulation, decide which sources to see before searching.
-For literature alone use `corpora: ["external"]` on a new query without
-collection, source or cursor selectors. Check each batch member. Text
-is the inference-free default. You can start with `matching: "description"`
-when terminology differs, or combine both with `matching: "combined"`.
-Choose searches and their order according to the mathematics.
+Distinguish recovering a known record from finding mathematics you do
+not yet know. Exact reads, Mission search and `corpora: ["internal"]` suit
+local recovery, revisions and duplicate checks. When looking for a method,
+a precedent for an apparent invention or a different representation,
+leave `discover` or the relevant `discover_batch` member unscoped unless a
+narrower search serves the inquiry. Say what operation must work, under
+what hypotheses and where the argument fails. Other fields may use entirely
+different names. A local search cannot settle novelty.
+
+Protect a fresh formulation. Choose when to see inherited work. For
+literature alone use `corpora: ["external"]` without collection, source or
+cursor selectors. Ordinary multi-collection questions pair text and vector
+previews. Explicit matching and scope control each query. Follow promising
+sources through their arguments and corrections. Preserve an exact source
+and what changed if an encounter affects the mathematics or a decision.
+No search, citation or source mix is a condition for doing useful work.
+
 Use [`compare` and `contributions`](Grounding_Discovery_And_Capabilities.md#compare-arguments-and-follow-contributions)
-through `rh_mission_research_read` to compare difficulties or find useful
-work beyond admitted claims. Shared sources can conceal different problems.
-Unconnected arguments may need one new construction. Check the mathematics
-before treating either relationship as established.
+through `rh_mission_research_read` to compare exact steps, including failed
+ones. In `compare`, `parts` selects passages and `queries` can seek methods
+across collections alongside them. Check what transfers and what separates
+the arguments. Use incoming contributions to trace a changed premise into
+other work. When a Context judgment uses a source as a premise, include
+`reliance` in its roles and say which step needs which hypothesis in `why`.
+Recognition can coexist with reliance. A fixed revision can support a
+deduction with `dependency: null`. Use the dependency guard when the
+judgment also requires the observed head to stay current.
 The [grounding guide](Grounding_Discovery_And_Capabilities.md#discover-by-mathematical-contribution)
 explains scopes, deferred results and exact reads. Check the source before
 relying on a hit. A miss cannot establish absence.
@@ -311,7 +325,26 @@ Where offered, use `estimate` for supported inputs and `assess` to project
 measured phases of any program and draft Evidence. Pass very large counts
 and byte estimates as exact decimal strings.
 
-Estimate memory and useful parallelism for the intended run.
+Estimate memory and useful parallelism for the intended run. This includes
+workspace commands and helper experiments. For a growing construction,
+measure the pilot's peak bytes per state and project the largest simultaneous
+layers, including copies, indexes and outputs. During expansion compare actual
+growth and the next projected peak with current shared demand. Calculation
+usage and read diagnostics expose `storage.sharedMemory` when available.
+For ordinary commands too, `rh_mission_calculation` with `action: "usage"`
+and `plan.memoryProjection` scales your measured layer. Give
+`measuredEntries`, `measuredBytes`, `nextEntries`, other simultaneous
+`overlapBytes` and the part of that overlap already resident
+(`residentBytes`). Use decimal strings for large integers. Recheck linear
+scaling when the representation or algorithm changes. Follow trends in
+`sharedMemory.contention` (CPU, memory and I/O stall percentages) alongside
+`storage.writer.waiting` and `oldest_ms`. Independent helpers can be growing
+other layers at the same time. Stream, compress or split live layers where
+that preserves the mathematics and reduces contention.
+Linux `/proc/self/status` gives a process's VmRSS and VmHWM. Include its
+children separately. Available memory includes reclaimable scientific caches.
+If growth threatens other research, preserve useful work and change the
+construction or representation before the next large allocation.
 Compare peak scratch with both guest and physical space in `storage`. A missing
 reading leaves that limit unknown. Neither reading reserves space.
 Preserve consequential decisions in ordinary Evidence with the scale, pilot,

@@ -1712,41 +1712,68 @@ def research_retrieve(
         service._store.read_root_retrieval_cut(cut_project_commit=cut)
     query = {key: deep_thaw(value) for key, value in selection.items() if key != "cursor"}
     mode = str(query["mode"])
-    def cursor_scope(entry):
+    from .discovery_collections import RESUME_PREFIX
+    inquiry = mode == "discover" and selection.get("cursor", "").startswith(RESUME_PREFIX)
+
+    def cursor_scope(entry, *, grouped=False):
+        if grouped:
+            # One-reader normalization would conflate an omitted collection
+            # with an explicit project read and erase the original selection.
+            return {"schema_version": "mathematical_research.discovery_remaining.v1",
+                    **deep_thaw(caller), "query": {k: v for k, v in entry.items()
+                                                  if k not in ("purpose", "delivery", "cursor")}}
         return {"schema_version": "mathematical_research.research_read_cursor_scope.v3",
                 **deep_thaw(caller), "query": _cursor_query(entry)}
 
     cut_binding = None
 
-    def sign(entry, position):
+    def sign(entry, position, *, grouped=False):
         nonlocal cut_binding
         if cut_binding is None:
             basis = service._store.read_root_retrieval_cut(cut_project_commit=cut)
             cut_binding = {key: basis[key] for key in ("root_digest", "transition_head_digest", "canonical_authority_digest")}
         return service._store.issue_historical_read_cursor(
-            grant_id=signing_id, scope=cursor_scope(entry),
+            grant_id=signing_id, scope=cursor_scope(entry, grouped=grouped),
             position=canonical_json_bytes({"cut": cut, "cut_binding": cut_binding, "position": position}).decode("utf-8"),
         )
 
     # Route before normalization erases the distinction between an explicit
-    # project scope and ordinary exploration. A saved cursor always names one
-    # reader, including project continuations issued before grouped Discovery.
+    # project scope and ordinary exploration. Existing method cursors,
+    # including earlier project continuations, still name a single reader.
     if mode in ("discover", "discover_batch", "discovery_status") and "cursor" not in selection:
         from .discovery_collections import explore
         grouped = explore(service, query, cut=cut, sign=sign)
         if grouped is not None:
             return grouped, cut
     from .mission_discovery import MODES as DISCOVERY_MODES
-    if mode in {"search", "canonical_items"} or mode in DISCOVERY_MODES:
+    if not inquiry and (mode in {"search", "canonical_items"} or mode in DISCOVERY_MODES):
         query = _normalized(query)
     elif mode in HISTORICAL_RETRIEVE_MODES:
         query = _normalized(query)
     continuation = None
     if selection.get("cursor") is not None:
         try:
-            decoded = json.loads(service._store.read_historical_read_cursor(
-                str(selection["cursor"]), grant_id=signing_id, scope=cursor_scope(query),
-            ))
+            def authenticate(entry):
+                return service._store.read_historical_read_cursor(
+                    str(selection["cursor"]).removeprefix(RESUME_PREFIX) if inquiry else str(selection["cursor"]),
+                    grant_id=signing_id, scope=cursor_scope(entry, grouped=inquiry),
+                )
+
+            # An automatic question has two signed methods for the same words.
+            # If the caller omitted the method again, the cursor itself can
+            # authenticate the other preview. Never reinterpret explicit scope,
+            # text syntax, deeper ranking, a changed query or a different caller.
+            recovered_preview = False
+            try:
+                raw = authenticate(query)
+            except ValueError:
+                if inquiry or mode != "discover" or selection.keys() & {
+                        "matching", "text_mode", "exclude", "bibliography", "source_ids", "ranking_depth"}:
+                    raise
+                query = _normalized({**selection, "matching": "description"})
+                raw = authenticate(query)
+                recovered_preview = True
+            decoded = json.loads(raw)
             if (not isinstance(decoded, dict) or set(decoded) != {"cut", "cut_binding", "position"}
                 or type(decoded["cut"]) is not int or not 0 <= decoded["cut"] <= cut
                 or (project_commit_cut is not None and decoded["cut"] != project_commit_cut)):
@@ -1756,18 +1783,32 @@ def research_retrieve(
             if decoded["cut_binding"] != {key: fixed[key] for key in ("root_digest", "transition_head_digest", "canonical_authority_digest")}:
                 raise ValueError("research source cut changed")
             continuation = decoded["position"]
-        except (ValueError, TypeError, KeyError, UnicodeError) as exc:
-            _error("research_read_cursor_invalid", "Research continuation no longer matches this exact caller/Epoch/query/cut.")
+            if recovered_preview and (not isinstance(continuation, dict) or "preview_candidates" not in continuation):
+                raise ValueError("only an automatic preview can supply its omitted matching method")
+        except (ValueError, TypeError, KeyError, UnicodeError):
+            _error("research_read_cursor_invalid",
+                   "Research continuation no longer matches this exact caller/Epoch/query/cut. "
+                   "Copy coverage.resume unchanged, or use a method's own selection and next_cursor or details_cursor.")
+    if inquiry:
+        from .discovery_collections import resume
+        return resume(service, query, cut=cut, position=continuation, sign=sign), cut
     if mode in DISCOVERY_MODES:
         from .mission_discovery import retrieve
         with operation_timing_stage("read_discovery"):
+            if mode == "discover":
+                from .discovery_collections import single_page
+                from .mission_bridge_worker import discovery_pause_probe
+                delivery = selection.get("delivery", "complete")
+                if delivery != "complete" or discovery_pause_probe() is not None:
+                    return single_page(service, query, cut=cut, position=continuation,
+                                       delivery=delivery, sign=sign), cut
             result, continuation = retrieve(service, query, cut=cut, position=continuation)
     elif mode in {"compare", "contributions"}:
         if service._store.read_metadata()["schema_version"] not in {12, 13}:
             _error("research_read_index_unavailable", "These selections require the authenticated owner index.")
         if mode == "compare":
             from .scientific_comparison import compare
-            result, continuation = compare(service, query, cut=cut, position=continuation)
+            result, continuation = compare(service, query, cut=cut, position=continuation, sign=sign)
         else:
             from .contribution_retrieval import contributions
             result, continuation = contributions(service, query, cut=cut, position=continuation)

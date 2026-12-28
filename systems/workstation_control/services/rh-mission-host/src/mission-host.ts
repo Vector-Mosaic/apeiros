@@ -1780,6 +1780,16 @@ export function participantFormalGrantRefusal(error: unknown):
     && handle.trim() === handle ? { code: issue.code, decisionHandle: handle } : null
 }
 
+export function intermediateRequestRefusal(error: unknown): JsonObject | null {
+  if (!(error instanceof MissionBridgeError) || error.exitCode !== 1 || error.terminationSignal !== null
+      || error.processDiagnostic.responseError !== null || error.commandDiagnostic?.action !== 'open_participant_admission_case'
+      || error.ownerErrors.length !== 1) return null
+  const [issue] = error.ownerErrors
+  if (!isRecord(issue) || issue.outcome !== 'request_not_recorded' ||
+      (issue.code !== 'intermediate_judgment_invalid_case' && issue.code !== 'intermediate_judgment_closed_case')) return null
+  return { code: issue.code, outcome: issue.outcome }
+}
+
 export function intermediateCaseKindRefusal(error: unknown): JsonObject | null {
   if (!(error instanceof MissionBridgeError) || error.exitCode !== 1 || error.terminationSignal !== null
       || error.processDiagnostic.responseError !== null || error.commandDiagnostic?.action !== 'open_participant_admission_case'

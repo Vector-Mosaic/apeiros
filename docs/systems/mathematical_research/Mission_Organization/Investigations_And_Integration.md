@@ -112,6 +112,14 @@ The responsible holder separately makes any needed changes to actual work.
 Each executive retains its own authority and must correct affected reliance
 even while disagreement about future work remains.
 
+A decision to fund one account leaves room for a different account to mature.
+The author can preserve a competing explanation with its grounds, consequences
+and unresolved questions outside the selected Strategy. Compare those accounts
+again when a premise changes or an unexpected consequence emerges. A new
+formulation may alter a local investigation before Role1 adopts a wider change.
+Check which mathematical work actually changed. Seeing a result, understanding
+it, acting on it and establishing it independently require different evidence.
+
 ### Integration is more than collecting correct outputs
 
 Consider a schematic route requiring **one admissible construction satisfying

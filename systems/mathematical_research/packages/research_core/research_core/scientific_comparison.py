@@ -23,7 +23,9 @@ _SHARED_PREVIEW = 12
 
 
 def comparison_selection_schema() -> dict[str, Any]:
-    from .mission_operation_contract import _array, _closed, _enum, _TEXT, _CANONICAL_CLAIM_HANDLE
+    from .mission_operation_contract import (
+        _array, _closed, _enum, _TEXT, _CANONICAL_CLAIM_HANDLE, _DISCOVERY_SELECTIONS,
+    )
 
     record = {
         "type": "string",
@@ -33,9 +35,25 @@ def comparison_selection_schema() -> dict[str, Any]:
             r"(?:@(?:0|[1-9][0-9]*))?)(?![\s\S])"
         ),
     }
+    # Use the same first-page contract as discover_batch. Per-reader
+    # continuations deliberately belong to discover, never the compare page.
+    batch = next(x["properties"] for x in _DISCOVERY_SELECTIONS
+                 if x["properties"]["mode"]["const"] == "discover_batch")
+    part = _closed({
+        "id": {"type": "string", "pattern": (
+            rf"^(?:{'|'.join(_KINDS)}):[A-Za-z0-9][A-Za-z0-9._:-]{{0,191}}@[1-9][0-9]*(?![\s\S])")},
+        "treatment_id": _TEXT, "field": _TEXT,
+        "index": {"type": "integer", "minimum": 0},
+        "offset": {"type": "integer", "minimum": 0},
+    }, required=("id",))
+    part["oneOf"] = [{"required": ["field"]}, {"required": ["treatment_id"],
+                      "not": {"anyOf": [{"required": ["index"]}, {"required": ["offset"]}]}}]
     return {
         **_closed({
             "mode": {"const": "compare"},
+            "parts": {**_array(part, nonempty=True), "maxItems": _MAX_SELECTED,
+                      "description": "Exact revision with treatment_id or a named excerpt field, optional zero-based list index and text offset. Can select several parts of one owner."},
+            "queries": batch["queries"], "delivery": batch["delivery"],
             "purpose": _TEXT,
             "ids": {**_array(record, nonempty=True), "maxItems": _MAX_SELECTED,
                     "description": "Choose current or @revision handles. Selected records repeat on each query page."},
@@ -46,11 +64,16 @@ def comparison_selection_schema() -> dict[str, Any]:
                           "description": "Query hits before grouping. Defaults to three."},
             "cursor": _TEXT,
         }, required=("mode", "purpose")),
-        "anyOf": [{"required": ["query"]}, {"required": ["ids"], "not": {
-            "anyOf": [{"required": [key]} for key in ("cursor", "matching", "page_size")]
-        }}],
+        "allOf": [
+            {"anyOf": [{"required": [key]} for key in ("ids", "parts", "query", "queries")]},
+            {"if": {"required": ["queries"]}, "then": {"not": {"required": ["query"]}}},
+            {"if": {"required": ["delivery"]}, "then": {"required": ["queries"]}},
+            {"if": {"anyOf": [{"required": [key]} for key in ("cursor", "matching", "page_size")]},
+             "then": {"required": ["query"]}},
+        ],
         "description": (
             "Compare named sources, find possible connections by query, or combine both. "
+            "Use queries as in discover_batch for wider comparisons, including external work. "
             "Inspect full sources with each read selection. Suggestions and common references "
             "establish no shared premise, mathematical implication or authority."
         ),
@@ -64,15 +87,19 @@ def excerpt_schema() -> dict[str, Any]:
 
 
 def source_checks_schema() -> dict[str, Any]:
-    from .mission_operation_contract import _array, _closed, _nullable, _TEXT
+    from .mission_operation_contract import _array, _closed, _nullable, _TEXT, _LINKED_CANDIDATES
+    from .contribution_retrieval import link_schema
 
     count = {"type": "integer", "minimum": 0}
     return _closed({
         "examined": count, "remaining": count, "limits": _TEXT,
+        "inspect_remaining": _array({"type": "object"}),
         "notices": _array(_closed({
             "cited_by": _array(_TEXT, nonempty=True), "cited": _TEXT, "current": _nullable(_TEXT),
             "reason": _TEXT, "excerpts": _array(excerpt_schema()), "inspect": {"type": "object"},
-        })),
+            "repairs": _LINKED_CANDIDATES, "uses": {"type": "object"},
+            "recorded_links": _array(link_schema()), "link_count": count,
+        }, required=("cited_by", "cited", "current", "reason", "excerpts", "inspect", "uses"))),
     })
 
 
@@ -84,9 +111,10 @@ def source_checks(service, reads, owners, *, cut: int):
     that cannot be read through the ordinary reader.
     """
     from .contribution_retrieval import direct_links
-    from .mission_retrieval import _ordinary_read_items, _ref_handle
+    from .mission_retrieval import _ordinary_read_items, _ref_handle, working_record_navigation
 
-    sources: dict[str, dict[str, None]] = {}
+    sources: dict[str, list[dict]] = {}
+    relied = set()
     for record in reads:
         if record["status"] != "readable" or record["kind"] not in _KINDS:
             continue
@@ -95,9 +123,16 @@ def source_checks(service, reads, owners, *, cut: int):
             target = link["target_id"]
             if (link["relationship_kind"] != "revision_predecessor" and
                     target.partition(":")[0] in _KINDS and "@" in target):
-                sources.setdefault(target, {})[author] = None
+                sources.setdefault(target, []).append(link)
+                if link.get("treatment_id") and "reliance" in link["roles"]:
+                    relied.add(target)
     checks = []
-    selected = list(sources)[:8]
+    cache = {}
+    # Preserve the bounded read path. Give declared premises first look
+    # even after a long bibliography. The exact outbound reader remains
+    # available for every unexamined source, including historical mentions.
+    ordered = sorted(sources, key=lambda target: target not in relied)
+    selected = ordered[:8]
     for cited in selected:
         kind, identity, _ = service._parse_retrieval_id(cited)
         head = service._store.read_indexed_observation_reference(
@@ -106,6 +141,7 @@ def source_checks(service, reads, owners, *, cut: int):
         current = _ref_handle(head[0]) if head is not None else None
         reason = None
         parts = []
+        repairs = None
         if current is None:
             reason = "Current source unresolved at this cut."
         elif current != cited:
@@ -122,20 +158,37 @@ def source_checks(service, reads, owners, *, cut: int):
                     reason = "The cited Branch records a scoped failure. Check what survives."
                     fields = ("scoped_failures", "non_exclusions", "retained_residue", "revival_conditions")
                     parts = [x for x in excerpts(kind, document) if x["field"] in fields]
+                if kind == "candidate":
+                    nav = working_record_navigation(service, cited, cut=cut, cache=cache,
+                                                    known_current=current == cited)
+                    repairs = nav.get("linked_repair_candidates")
+                    if repairs and reason is None:
+                        reason = "Check linked repair Candidates and their scope before reusing this step."
                 if kind == "candidate" and isinstance(document.get("standing"), Mapping) and (
                         document["standing"].get("status") == "withdrawn"):
                     reason = "The cited Candidate was withdrawn. Check the reason and any repair."
                     parts = [x for x in excerpts(kind, document) if x["field"] == "standing"]
         if reason:
             handles = [cited] + ([current] if current and current != cited else [])
-            checks.append({"cited_by": list(sources[cited]), "cited": cited, "current": current,
+            links = sorted(sources[cited], key=lambda edge: "reliance" not in edge["roles"])
+            checks.append({"cited_by": list(dict.fromkeys(link["source_id"] for link in links)),
+                           "recorded_links": links[:4], "link_count": len(links),
+                           "cited": cited, "current": current,
                            "reason": reason, "excerpts": parts,
+                           **({"repairs": repairs} if repairs else {}),
+                           "uses": {"mode": "contributions", "id": cited, "direction": "incoming",
+                                    "purpose": "Distinguish affected deductions from other recorded mentions."},
                            "inspect": {"mode": "compare", "ids": handles,
                                        "purpose": "Check the exact source, its scope and subsequent changes"}})
     if not checks and len(selected) == len(sources):
         return None
+    remaining = dict.fromkeys(link["source_id"] for ref in ordered[len(selected):] for link in sources[ref])
     return {"examined": len(selected), "remaining": len(sources) - len(selected), "notices": checks,
-            "limits": "Selected direct scientific references only. Excerpts describe the cited revision. "
+            "inspect_remaining": [{"mode": "contributions", "id": owner, "direction": "outgoing",
+                                   "purpose": "Check recorded roles, newer revisions and repairs beyond the preview."}
+                                  for owner in remaining],
+            "limits": "Direct references only, declared Context reliance first. Roles apply to the recorded step. "
+                      "Inspect remaining links, objections and decisions to leave a route. Excerpts describe the cited revision. "
                       "A change need not invalidate an argument. Trace further links with contributions, "
                       "id and direction outgoing. Absence of a notice establishes no standing."}
 
@@ -154,6 +207,7 @@ def comparison_result_schema() -> dict[str, Any]:
         "links": _array(link_schema()), "link_count": count,
         "match": {"type": "object"}, **_WORKING_RECORD_NAVIGATION,
         "current_excerpts": _array(excerpt_schema()),
+        "part": {"type": "object"},
     }, required=(*origin, "status", "kind", "id", "excerpts", "read", "links", "link_count"))
     unavailable = _closed({**origin, "status": _enum("not_found", "unavailable"),
                            "reason": _TEXT, "correction": _TEXT})
@@ -181,7 +235,7 @@ _FIELDS = {
         "subject.statement", "subject.exact_statement", "subject.review_finding", "subject.disposition",
         "subject.hypotheses", "subject.domain", "subject.quantifiers", "subject.normalization",
         "exact_scope", "rigor", "limitations", "non_inferences", "subject.decision_consequence",
-        "subject.non_exclusions", "subject.finding", "canonical_item",
+        "subject.non_exclusions", "subject.finding", "subject.source_comparisons", "canonical_item",
     ),
     "branch": (
         "question", "leverage_fingerprint", "scoped_failures", "non_exclusions", "retained_residue",
@@ -319,9 +373,62 @@ def _suggestions(
                    "discovery": coverage}, after
 
 
+def _part(service, part, *, cut, kind, document, purpose):
+    """Only select from the ordinary scientific projection, never raw storage.
+
+    A position in a list belongs to this revision only. In particular, do
+    not apply it to the current revision to guess what changed.
+    """
+    from .mission_retrieval import _error, _research_selected_context
+
+    def invalid(reason):
+        _error("research_read_selection_invalid", reason)
+
+    if "treatment_id" in part:
+        if kind != "context":
+            invalid("Select a treatment only on an exact scientific Context.")
+        key = part["treatment_id"]
+        selection = {"mode": "selected_context", "purpose": purpose, "id": part["id"],
+                     "selection": {"mode": "treatments", "treatment_ids": [key]}}
+        item, = _research_selected_context(service, selection, cut=cut)["items"]
+        projection = json.loads(item["readable_content"])
+        account = projection["treatments"][key]
+        values = [(k, account[k]) for k in ("question", "account", "qualifications", "sources") if k in account]
+        values.append(("context_qualifications", projection["context_qualifications"]))
+        prefix = "/treatments/" + key.replace("~", "~0").replace("/", "~1")
+    else:
+        field = part["field"]
+        if field not in _FIELDS.get(kind, ()) or field == "treatments":
+            invalid("Use a labelled scientific excerpt field or a treatment_id for Context.")
+        value = document
+        for label in field.split("."):
+            if not isinstance(value, Mapping) or label not in value:
+                invalid("The selected field is absent from this exact scientific projection.")
+            value = value[label]
+        prefix = "/" + field.replace(".", "/")
+        if "index" in part:
+            ix = part["index"]
+            if not isinstance(value, list) or ix >= len(value):
+                invalid("The index must select an existing element of this exact list.")
+            value = value[ix]
+            prefix += "/" + str(ix)
+        if "offset" in part:
+            if not isinstance(value, str) or part["offset"] >= len(value):
+                invalid("Offset must point inside the selected text.")
+            value = value[part["offset"]:]
+        selection = {"mode": "read", "purpose": purpose, "ids": [part["id"]]}
+        values = [(field, value)]
+    fragments = []
+    for label, value in values:
+        text, more = _snippet(value)
+        fragments.append({"field": label, "text": text,
+                          "truncated": bool(part.get("offset")) or more})
+    return selection, fragments, prefix
+
+
 def _card(
     service: Any, handle: str, *, role: str, query: Mapping[str, Any], cut: int,
-    targets: dict[str, set[str]], cache: dict[Any, Any],
+    targets: dict[str, set[str]], cache: dict[Any, Any], part: Mapping | None = None,
 ) -> dict[str, Any]:
     """Load one record at a time. Never substitute the head for a historical input."""
     from .contribution_retrieval import direct_links
@@ -343,6 +450,12 @@ def _card(
     links = []
     if kind in _KINDS:
         links = direct_links(service, item, cut=cut, owner=owners[exact])
+        if part is not None:
+            result["part"] = part
+            result["read"], result["excerpts"], prefix = _part(
+                service, part, cut=cut, kind=kind, document=document, purpose=query["purpose"])
+            links = [edge for edge in links if edge["source_path"] == prefix
+                     or edge["source_path"].startswith(prefix + "/")]
         for link in links:
             targets.setdefault(link["target_id"], set()).add(exact)
         if kind in ("evidence", "candidate"):
@@ -354,7 +467,7 @@ def _card(
             )
             if current is not None and current[0]["revision"] > revision:
                 result["newer_revision"] = {"as_of_project_commit": cut, "handle": _ref_handle(current[0])}
-        if "newer_revision" in result:
+        if "newer_revision" in result and part is None:
             current_item, = _ordinary_read_items(service, [result["newer_revision"]["handle"]], cut=cut)
             if current_item["status"] == "readable":
                 result["current_excerpts"] = excerpts(kind, json.loads(current_item["readable_content"]))
@@ -363,13 +476,15 @@ def _card(
 
 
 def compare(
-    service: Any, query: Mapping[str, Any], *, cut: int, position: Any,
+    service: Any, query: Mapping[str, Any], *, cut: int, position: Any, sign=None,
 ) -> tuple[dict[str, Any], Any]:
     """Create one page. The shared reader binds the page to the current caller and cut."""
     targets: dict[str, set[str]] = {}
     cache: dict[Any, Any] = {}
     cards = [_card(service, handle, role="selected", query=query, cut=cut, targets=targets, cache=cache)
              for handle in query.get("ids", ())]
+    cards.extend(_card(service, part["id"], role="selected", query=query, cut=cut,
+                       targets=targets, cache=cache, part=part) for part in query.get("parts", ()))
     coverage: dict[str, Any] = {
         "basis": "named_revisions",
         "scope": (
@@ -384,9 +499,19 @@ def compare(
         ),
     }
     after = None
+    if "queries" in query:
+        from .discovery_collections import explore
+        request = {"mode": "discover_batch", "purpose": query["purpose"], "queries": query["queries"]}
+        if "delivery" in query:
+            request["delivery"] = query["delivery"]
+        result = explore(service, request, cut=cut, sign=sign)
+        coverage.update(basis="selected_and_discovery" if cards else "discovery",
+                        discovery=result, comparison_scope=(
+                            "Leads are separate from the selected arguments. Use the returned discover selections "
+                            "for continuations. Check exact editions, hypotheses and failed transfers independently."))
     if "query" in query:
         leads, search, after = _suggestions(service, query, cut=cut, position=position)
-        seen = {card.get("id", card["requested_id"]): card for card in cards}
+        seen = {card.get("id", card["requested_id"]): card for card in cards if "part" not in card}
         for handle, match in leads:
             card = seen.get(handle)
             if card is None:
@@ -401,7 +526,7 @@ def compare(
                 seen[handle] = card
             if card["status"] == "readable":
                 card.setdefault("match", match)
-        coverage.update(basis="selected_and_suggested" if query.get("ids") else "suggestions",
+        coverage.update(basis="selected_and_suggested" if query.get("ids") or query.get("parts") else "suggestions",
                         search=search, query=query["query"], hits=len(leads),
                         grouping="First hit per exact record on this page. Selected anchors repeat on later pages.")
     shared = []

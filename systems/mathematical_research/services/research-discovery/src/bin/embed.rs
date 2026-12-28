@@ -107,6 +107,77 @@ struct BatchChoice {
     target: u64,
 }
 
+// A long population and live readers use the same non-preemptive adapter.
+// Calibrate again on resume: a persisted throughput winner from yesterday
+// says nothing about who is waiting today. Never trim an individual input
+// or convert a partial performance sample to a whole-batch observation.
+#[derive(Default)]
+struct SharedTurns {
+    sample: Option<(u64, f64)>,
+    quiet: u32,
+    last_size: u64,
+}
+
+impl SharedTurns {
+    fn request(&self, choice: &BatchChoice, lengths: &[u64]) -> u64 {
+        if lengths.is_empty() {
+            return choice.requested;
+        }
+        let Some((tokens, seconds)) = self.sample else {
+            // Even a cold singleton carries the real tokenizer, frame, and
+            // population costs. The first observation can grow immediately.
+            return if self.last_size == 0 {
+                1
+            } else {
+                choice.requested
+            };
+        };
+        if self.quiet >= 2 {
+            return choice
+                .requested
+                .min(self.last_size.saturating_mul(2).max(1));
+        }
+        // Use the nearest fitting prefix to one ordinary shared ranker turn
+        // (~1s on this device). A whole long row can take longer. Do not
+        // wait between turns, discard work or change the underlying recipe.
+        let goal = tokens as f64 / seconds;
+        let mut count = 0u64;
+        for &longest in lengths.iter().take(choice.requested as usize) {
+            if count > 0 && (count as f64 + 0.5) * longest as f64 > goal {
+                break;
+            }
+            count += 1;
+        }
+        count.max(1)
+    }
+
+    fn observe(&mut self, response: &Value) -> Option<f64> {
+        self.sample = None;
+        self.last_size = number(response, "completed");
+        let run = &response["metrics"];
+        let exchange = response["engine_metrics"]["embedding_exchange_seconds"].as_f64()?;
+        let service = run["total_seconds"].as_f64()?;
+        let seconds = run["inference_seconds"].as_f64()?;
+        let padded = number(run, "padded_tokens");
+        let completed = self.last_size;
+        if !(seconds > 0.0 && seconds <= service && exchange > 0.0) || padded == 0 || completed == 0
+        {
+            return None;
+        }
+        let excess = (exchange - service).max(0.0);
+        // This residual also includes transport. Ordinary local transfers
+        // cost milliseconds, while queued interactive calls take ~0.9s.
+        // Require two clear exchanges to avoid bouncing on a single gap.
+        self.quiet = if excess < 0.1 {
+            self.quiet.saturating_add(1)
+        } else {
+            0
+        };
+        self.sample = Some((padded, seconds));
+        Some(excess)
+    }
+}
+
 fn comparable_lengths(a: f64, b: f64) -> bool {
     a >= b * 0.8 && a <= b * 1.25
 }
@@ -998,6 +1069,10 @@ fn work(options: Options) -> Result<i32> {
     )?;
     let mut scheduler = files.load(&identity)?;
     let mut engine = Engine::open(&database, true)?;
+    let mut sharing = config
+        .reranker_recipe_id
+        .is_some()
+        .then(SharedTurns::default);
     engine.set_embedding_process(config)?;
     unsafe {
         libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
@@ -1092,7 +1167,10 @@ fn work(options: Options) -> Result<i32> {
             }
             let lengths = window.as_ref().map_or(&[][..], TokenWindow::counts);
             let choice = scheduler.choose(next_bytes, lengths);
-            let batch = choice.requested;
+            let batch = sharing
+                .as_ref()
+                .map_or(choice.requested, |turns| turns.request(&choice, lengths));
+            let ordered_turn = !lengths.is_empty();
             request["batch_size"] = json!(batch);
             let before_bytes = number(&population, "completed_bytes");
             let outcome = match window.as_mut() {
@@ -1136,6 +1214,19 @@ fn work(options: Options) -> Result<i32> {
                         timings["apportioned_planning_seconds"] = json!(apportioned);
                         timings["comparison_seconds"] =
                             json!(elapsed - planning_seconds + apportioned);
+                    }
+                    if let Some(turns) = sharing.as_mut().filter(|_| ordered_turn) {
+                        let transport_and_queue = turns.observe(&response);
+                        if let Some(timing) = response["engine_metrics"].as_object_mut() {
+                            timing.insert(
+                                "exchange_overhead_seconds".into(),
+                                json!(transport_and_queue),
+                            );
+                            timing.insert(
+                                "population_before_interleaving".into(),
+                                json!(choice.requested),
+                            );
+                        }
                     }
                     scheduler.succeeded(&response, elapsed, choice.target, bytes);
                     files.save(&identity, &scheduler)?;
@@ -1261,6 +1352,56 @@ mod tests {
         json!({"completed":n,"metrics":{"input_tokens":n*longest,"padded_tokens":n*longest,
             "cuda_memory":{"allocated_bytes":1000,"reserved_bytes":1000,
                 "peak_allocated_bytes":1000+n*longest,"free_bytes":available}}})
+    }
+    #[test]
+    fn shared_population_responds_to_other_work_without_an_inherited_size_or_rate_limit() {
+        let mut turns = SharedTurns::default();
+        let choice = BatchChoice {
+            requested: 62,
+            target: 62,
+        };
+        let rows = [10575; 62];
+        let report = |n: u64, excess: f64| {
+            let service = n as f64 * 0.8;
+            json!({"completed":n,"metrics":{"total_seconds":service,
+                "inference_seconds":service-0.01,"padded_tokens":10575*n},
+                "engine_metrics":{"embedding_exchange_seconds":service+excess}})
+        };
+        assert_eq!(turns.request(&choice, &[]), 62);
+        assert_eq!(turns.request(&choice, &rows), 1);
+        for &size in &[62, 1, 1] {
+            assert!(turns.observe(&report(size, 0.93)).is_some());
+            assert_eq!(turns.request(&choice, &rows), 1);
+            assert!(turns.request(&choice, &[1024; 62]) > 10);
+        }
+        turns.observe(&report(1, 0.004));
+        assert_eq!(turns.request(&choice, &rows), 1);
+        for n in [1, 2, 4, 8, 16, 32, 62] {
+            turns.observe(&report(n, 0.005));
+            assert_eq!(turns.request(&choice, &rows), (2 * n).min(62));
+        }
+        turns.observe(&report(62, 0.9));
+        assert_eq!(turns.request(&choice, &rows), 1);
+        // Do not disable efficient batching for other adapter generations.
+        assert!(turns.observe(&completed(1, 100, 10000)).is_none());
+        assert_eq!(turns.request(&choice, &rows), 62);
+    }
+
+    #[test]
+    fn interrupted_multirow_probe_preserves_real_performance_and_memory_evidence() {
+        let mut s = Scheduler::default();
+        assert_eq!(s.choose(500, &[100; 8]).requested, 1);
+        s.succeeded(&completed(4, 100, 800), 1.0, 4, 400);
+        let choice = s.choose(500, &[100; 8]);
+        let turns = SharedTurns::default();
+        assert_eq!(turns.request(&choice, &[100; 8]), 1);
+        let best = s.best_tokens_per_second;
+        s.succeeded(&completed(1, 100, 300), 0.1, choice.target, 100);
+        assert_eq!(s.best_tokens_per_second, best);
+        assert_eq!(s.best_batch, 4);
+        assert_eq!(s.fitting_tokens, Some(300));
+        assert_eq!(s.choose(500, &[100; 8]).requested, 3);
+        assert_eq!(s.completed_batches, 2);
     }
     #[test]
     fn ordered_windows_follow_next_maximum_and_do_not_pad_the_short_group_to_a_long_tail() {

@@ -14,6 +14,7 @@ import {
   acquireRuntimeLock,
   assertSelectedAccountAvailable,
   readMissionHostConfigFromEnvironment,
+  researchFamilyRuntime,
   researchGoalProcessConfig,
   type MissionHostConfig,
   type RuntimeLock,
@@ -756,7 +757,7 @@ export async function runMissionHostProcess(
       const logger = createLogger('rh_mission_host')
       await fs.promises.mkdir(config.runtimeDir, { recursive: true, mode: 0o700 })
       inference = await InferenceBroker.open(config.runtimeDir, (event, data) => logger.info(event,
-        { mission_id: config.missionId, ...data }))
+        { mission_id: config.missionId, ...data }), config.missionId)
     }
     const participantBoundaries: ParticipantBoundaryFactory = overrides.participantBoundaries ?? {
       create(workspaceRoot, callbacks, exclusions) {
@@ -794,6 +795,7 @@ export async function runMissionHostProcess(
         }
         return new CodexAppServerBoundary(config.codexCliPath, workspaceRoot, {
           managedInferenceSocket: inference?.address,
+          managedFamilyRuntime: researchFamilyRuntime(config),
           restartOnUnexpectedExit: false,
           ...(exclusions ? { managedDynamicToolExclusions: exclusions } : {}),
           goalPolicy: researchGoalProcessConfig(config),
@@ -828,6 +830,7 @@ export async function runMissionHostProcess(
         if (!abortController.signal.aborted) abortController.abort('operator_stop')
       }
     }, {
+      researchActivity: () => inference?.readActivity() ?? null,
       onBeforeAdmission: async () => {
         try { await fs.promises.unlink(quiescencePath) }
         catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }

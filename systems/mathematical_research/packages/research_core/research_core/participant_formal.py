@@ -760,13 +760,38 @@ def open_participant_admission_case(service: Any, request: Mapping[str, Any], *,
     if authority.role != "role1" or not facts["current_holder"] or facts["preparing"] or facts["work_disposition"] != "continue":
         _fail("participant_formal_permission_denied", "Opening a formal Case requires the current Role1 holder.")
     if "case_ref" in parsed:
-        case_ref = service._admission_ref_from_selector(parsed["case_ref"])
+        from .intermediate_attention import judgment_path
+        from .mission_interface import IntermediateRequestRefused
+
         target = for_project(service.project_id)
-        if not target.single_review_intermediates or not case_ref.evidence_id.startswith(INTERMEDIATE_CASE_PREFIX):
-            _fail("admission_second_judgment_ineligible", "Select an exact intermediate Case eligible for a second judgment.")
-        case = service._store.read_intermediate_case(case_ref)
-        if case.mission_id != service._mission_id or case.project_id != service.project_id:
-            _fail("participant_formal_case_mismatch", "The selected Case belongs to another Mission.")
+        selector = parsed["case_ref"]
+        # Only this reserved Case namespace has two published spellings.
+        # Never try arbitrary identity prefixes or recover a missing digest.
+        stored = selector["id"]
+        if stored.startswith("evidence:" + INTERMEDIATE_CASE_PREFIX):
+            stored = stored.removeprefix("evidence:")
+        if not target.single_review_intermediates or not re.fullmatch(
+                re.escape(INTERMEDIATE_CASE_PREFIX) + r"[0-9a-f]{64}", stored):
+            raise IntermediateRequestRefused("invalid_case")
+        case_ref = AdmissionEvidenceRef(stored, selector["revision"], selector["payload_sha256"])
+        with service._store.direct_recovery_read_scope():
+            try:
+                case, reviews, decision = service._store.read_intermediate_adjudication(case_ref)
+            except StaleCommandError as exc:
+                raise IntermediateRequestRefused("invalid_case") from exc
+            if case.mission_id != service._mission_id or case.project_id != service.project_id:
+                raise IntermediateRequestRefused("invalid_case")
+            previous = service._store.read_intermediate_second_judgment_request(case_ref)
+            path = judgment_path(service, case, reviews, decision, previous)
+            if path["stage"] in ("decided", "single_review_complete"):
+                raise IntermediateRequestRefused("closed_case")
+            if path["separate_decision_required"]:
+                # Readback, never a receipt for a new reason, an assignment,
+                # a replayed write, a grant or a mathematical judgment.
+                return deep_freeze({"schema_version": "mathematical_research.intermediate_judgment_status.v1",
+                    "status": "separate_decision_already_required", **path,
+                    "request_recorded": False, "canonical_effect": "none", "mathematical_effect": "none",
+                    "mission_effect": "none", "strategy_effect": "none", "public_effect": "none"})
         record = IntermediateSecondJudgmentRequest(candidate_ref=case.candidate_ref, case_ref=case_ref,
             requested_by=authority.binding, second_judgment_reason=parsed["second_judgment_reason"], target_selector=target.selector)
         outcome = service._store.request_intermediate_second_judgment(record=record,

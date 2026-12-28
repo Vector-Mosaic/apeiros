@@ -151,7 +151,7 @@ class FakePeerBackend implements Role1PeerBackend {
   }
 }
 
-function makeV4State(collaboration: Role1CollaborationPolicy): JsonObject {
+function makeV4State(collaboration: Role1CollaborationPolicy, continuing = false): JsonObject {
   const purpose = {
     objective: 'Exact fixture mathematical objective',
     proof_standard: 'Preserve proof qualifications.',
@@ -166,8 +166,8 @@ function makeV4State(collaboration: Role1CollaborationPolicy): JsonObject {
     provider: 'openai',
     runtime: 'codex',
     model: 'gpt-6.2-astra',
-    reasoning_effort: 'persistent',
-    helper_reasoning_effort: 'persistent',
+    reasoning_effort: continuing ? 'persistent' : 'ultra',
+    helper_reasoning_effort: continuing ? 'persistent' : 'high',
     role1_collaboration: collaboration,
     model_fallback: false,
     baseline_capabilities: ['rh_mission', 'shell', 'web_search', 'native_delegation'],
@@ -220,8 +220,8 @@ function makeV4State(collaboration: Role1CollaborationPolicy): JsonObject {
   }
 }
 
-function makeHostSnapshot(collaboration: Role1CollaborationPolicy): JsonObject {
-  const currentState = makeV4State(collaboration)
+function makeHostSnapshot(collaboration: Role1CollaborationPolicy, continuing = false): JsonObject {
+  const currentState = makeV4State(collaboration, continuing)
   const purpose = ((currentState.mission as JsonObject).summary as JsonObject).purpose as JsonObject
   return {
     schema_version: 'mathematical_research.mission_host_snapshot.v4',
@@ -316,8 +316,8 @@ test('Scenario 1: solo mode returns disabled/solo_selected and adds zero instruc
     const basePolicy = {
       expectedModelProvider: 'openai' as const,
       expectedModel: 'gpt-6.2-astra',
-      reasoningEffort: 'persistent',
-      helperReasoningEffort: 'persistent',
+      reasoningEffort: 'ultra',
+      helperReasoningEffort: 'high',
     }
     assert.equal(participantRole1CollaborationText({ ...basePolicy, role: 'role1', role1Collaboration: SOLO_POLICY }), null)
     assert.equal(participantRole1CollaborationText({ ...basePolicy, role: 'researcher', role1Collaboration: PAIRED_POLICY }), null)
@@ -1110,7 +1110,7 @@ test('Scenario 8 & Host RBAC: incumbent resumed Role1 toggles solo <-> paired vi
     })
 
     const bridge = {
-      hostSnapshot: async () => makeHostSnapshot(currentCollaboration),
+      hostSnapshot: async () => makeHostSnapshot(currentCollaboration, true),
       admitParticipantRuntime: async () => ({
         status: 'admitted', mission_id: 'mission', writer_epoch: 2, writer_owner: 'mission-runtime:mission',
         writer_creation_basis: 'same-principal-continuation', project_commit: 9,
@@ -1174,6 +1174,7 @@ test('Scenario 8 & Host RBAC: incumbent resumed Role1 toggles solo <-> paired vi
       responsibilityChanged: async () => undefined,
       organizationChanged: async () => [],
       proofAttention: async () => undefined,
+      researchBlock: async () => undefined,
       calculation: async () => ({}),
       stopCalculations: async () => ({ status: 'ready' }),
       calculationMaterials: async () => [],
@@ -1608,8 +1609,8 @@ async function createOption2HostHarness(
     expectedModelProvider: 'openai',
     expectedModelRuntime: 'codex',
     expectedModel: 'gpt-6.2-astra',
-    reasoningEffort: 'persistent',
-    helperReasoningEffort: 'persistent',
+    reasoningEffort: 'ultra',
+    helperReasoningEffort: 'high',
     missionModelProjection: {
       semanticRequestSchemaVersion: 'mathematical_research.mission_semantic_request.v1',
       inputSchema: {
@@ -1776,6 +1777,7 @@ async function createOption2HostHarness(
     responsibilityChanged: async () => undefined,
     organizationChanged: async () => [],
     proofAttention: async () => undefined,
+    researchBlock: async () => undefined,
     calculation: async () => ({}),
     stopCalculations: async () => ({ status: 'ready' }),
     calculationMaterials: async () => [],
@@ -2620,8 +2622,8 @@ test('Formal Review Suite 1: scope classifier and dedicated adversarial review p
   const basePolicy = {
     expectedModelProvider: 'openai' as const,
     expectedModel: 'gpt-6.2-astra',
-    reasoningEffort: 'persistent',
-    helperReasoningEffort: 'persistent',
+    reasoningEffort: 'ultra',
+    helperReasoningEffort: 'high',
   }
   const helperAuth = participantRuntimeHelperAuthorityText(true)
   const gatedText = participantFormalReviewCollaborationText({
@@ -2945,8 +2947,8 @@ async function createFormalReviewHostHarness(
     goalsRoot,
     expectedModelProvider: 'openai',
     expectedModel: 'gpt-6.2-astra',
-    reasoningEffort: 'persistent',
-    helperReasoningEffort: 'persistent',
+    reasoningEffort: 'ultra',
+    helperReasoningEffort: 'high',
     pollIntervalMs: 50,
     researchReadRequestSchema: { type: 'object' },
     admissionRequestSchema: admissionSchema,
@@ -3052,6 +3054,7 @@ async function createFormalReviewHostHarness(
     responsibilityChanged: async () => undefined,
     organizationChanged: async () => [],
     proofAttention: async () => undefined,
+    researchBlock: async () => undefined,
     calculation: async () => ({}),
     stopCalculations: async () => ({ status: 'ready' }),
     calculationMaterials: async () => [],

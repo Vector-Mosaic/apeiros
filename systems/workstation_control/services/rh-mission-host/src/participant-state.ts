@@ -22,7 +22,7 @@ export interface ParticipantRecoveryReference {
   evidence: { handle: string; operationId: string; payloadSha256: string; totalBytes: number }
 }
 
-export type ParticipantCodeModeRuntimeFailure = 'start_rejected' | 'stream_closed'
+export type ParticipantCodeModeRuntimeFailure = 'start_rejected' | 'stream_closed' | 'replaced_after_yield'
 
 export type ParticipantCodeModeResolution = {
   kind: 'not_admitted_terminal_preserved'
@@ -119,6 +119,8 @@ export interface ParticipantExecutionRecord {
   phase: ParticipantExecutionPhase
   continuation?: ContinuationBinding
   turnProgress?: TurnProgress
+  /** Immutable locator of the predecessor's transfer. Only the original owners can prove it applied. */
+  transferOperationId?: string
   request: ManagedParticipantRequest
   originalOperationId: string
   dispatchRequest: JsonObject
@@ -196,13 +198,13 @@ export function validateParticipantRecoveryReference(value: unknown): asserts va
       || value.evidence.operationId === value.operationId) throw new Error('Invalid participant recovery evidence')
 }
 
-/** Both failures precede the first retained output. Only a closed stream has
- * a cell and a pending poll. The output owner verifies its exact admission. */
+/** Runtime loss before any successful owner collection. An assigned cell
+ * needs its original unopened or unanswered poll, verified by the output owner. */
 export function matchesRuntimeFailureHead(head: ParticipantCodeModeCollection, failure: unknown): boolean {
   if (head.ordinal !== 0 || head.collected !== false || head.lastRetainedOperationId !== null
       || Object.hasOwn(head, 'pendingAction')) return false
   if (failure === 'start_rejected') return head.cellId === null && head.pendingOperationId === null
-  return failure === 'stream_closed' && typeof head.cellId === 'string' && /^(?:g\d+:)?\d+$/.test(head.cellId)
+  return (failure === 'stream_closed' || failure === 'replaced_after_yield') && typeof head.cellId === 'string' && /^(?:g\d+:)?\d+$/.test(head.cellId)
     && typeof head.pendingOperationId === 'string' && /^[a-f0-9]{64}$/.test(head.pendingOperationId)
 }
 
@@ -517,6 +519,15 @@ function validateState(value: unknown, missionId: string, previous?: Participant
     // Closure is supplied by the actual Host boundary. Storage checks retained
     // facts; it does not infer closure from a phase, thread ID or current session.
     const prior = previous && Object.hasOwn(previous.executions, id) ? previous.executions[id] : undefined
+    if (execution.transferOperationId !== undefined) {
+      required(execution.transferOperationId, 'participant transfer operation')
+      if (execution.role !== 'researcher' || execution.disposition !== 'stop' || !execution.assignmentId) {
+        throw new Error('Invalid retired researcher transfer reference')
+      }
+    }
+    if (prior?.transferOperationId !== undefined && prior.transferOperationId !== execution.transferOperationId) {
+      throw new Error('Retained researcher transfer reference changed')
+    }
     if (!prior || prior.nativeThreadId !== execution.nativeThreadId || prior.closedNativeCustodies !== execution.closedNativeCustodies) {
       validateClosedNativeCustodies(execution.closedNativeCustodies, id, execution.nativeThreadId)
     }
@@ -803,6 +814,30 @@ export class ParticipantStateStore {
     return Object.hasOwn(executions, executionId) ? this.copyExecution(executions[executionId]!) : null
   }
 
+  /** Attach only operational state to an already authorized coverage row.
+   * Never copy family histories, private prompts, receipts or pending choices. */
+  coverageContinuation(holder: string, responsibility: string, assignment: string) {
+    const execution = Object.values(this.currentState().executions).find(e =>
+      e.participantId === holder && e.responsibilityId === responsibility && e.assignmentId === assignment
+      && e.role === 'researcher' && e.phase !== 'retired')
+    if (!execution?.turnProgress) return
+    const { state, reason } = execution.turnProgress
+    return { state, phase: execution.phase, updated_at: execution.updatedAt,
+      ...(state === 'blocked' && reason ? { reason } : {}) }
+  }
+
+  /** Identities only. Closing a family gate must not copy the accumulated
+   * native snapshots or wait for publication of an unrelated execution. */
+  liveNativeRoots(): Map<string, string> {
+    const roots = new Map<string, string>()
+    for (const [id, row] of Object.entries(this.currentState().executions)) {
+      if (row.nativeThreadId !== null && !['completed', 'retired', 'failed'].includes(row.phase)) {
+        roots.set(id, row.nativeThreadId)
+      }
+    }
+    return roots
+  }
+
   executionPhases(): Map<string, ParticipantExecutionPhase> {
     return new Map(Object.entries(this.currentState().executions).map(([id, execution]) => [id, execution.phase]))
   }
@@ -811,6 +846,14 @@ export class ParticipantStateStore {
   executionRevision(executionId: string): string | null {
     this.currentState()
     return this.controls.get(executionId)?.sha256 ?? null
+  }
+
+  readMaterialCustodyFailures(): JsonObject[] {
+    return structuredClone(this.currentState().materialCustodyFailures)
+  }
+
+  readBootstrapOperationId(): string {
+    return this.currentState().bootstrapOperationId
   }
 
   readQueryCursorKey(): string {
@@ -985,7 +1028,7 @@ export class ParticipantStateStore {
     validateParticipantRecoveryReference(recovery)
     const retained = structuredClone(recovery)
     await this.drain()
-    const current = this.snapshot().executions[executionId]
+    const current = this.readExecution(executionId)
     if (current && isDeepStrictEqual(current.pendingStoppedRecovery, retained)) return
     await this.update(state => {
       const execution = state.executions[executionId]
@@ -1000,7 +1043,7 @@ export class ParticipantStateStore {
     validateParticipantRecoveryReference(recovery)
     const retained = structuredClone(recovery)
     await this.drain()
-    const current = this.snapshot().executions[executionId]
+    const current = this.readExecution(executionId)
     if (current && current.pendingStoppedRecovery === undefined) return
     await this.update(state => {
       const execution = state.executions[executionId]
@@ -1021,11 +1064,11 @@ export class ParticipantStateStore {
     const settled = { ...expected, resolution }
     validateCodeModeCollections({ [key]: settled })
     await this.drain()
-    const current = this.snapshot().executions[input.executionId]
+    const current = this.readExecution(input.executionId)
     const member = (execution: ParticipantExecutionRecord | undefined) =>
       input.nativeThreadId === undefined || input.nativeThreadId === execution?.nativeThreadId
         ? execution : execution?.nativeHelpers?.[input.nativeThreadId]
-    const actual = member(current)
+    const actual = member(current ?? undefined)
     if (actual?.nativeCustodyId === expected.custodyId && isDeepStrictEqual(actual.nativeCodeModeCollections[key], settled)) return
     await this.update(state => {
       const execution = state.executions[input.executionId]
@@ -1054,7 +1097,7 @@ export class ParticipantStateStore {
     }
     for (const helper of helpers) validateClosedNativeCustodies({ [helper.custodyId]: helper }, input.executionId, helper.nativeThreadId)
     await this.drain()
-    const current = this.snapshot().executions[input.executionId]
+    const current = this.readExecution(input.executionId)
     if (current?.nativeThreadId === input.nativeThreadId && current.nativeCustodyId === input.custodyId
         && isDeepStrictEqual(current.closedNativeCustodies[input.custodyId], closed)
         && helpers.every(helper => isDeepStrictEqual(current.nativeHelpers?.[helper.nativeThreadId]?.closedNativeCustodies[helper.custodyId], helper))

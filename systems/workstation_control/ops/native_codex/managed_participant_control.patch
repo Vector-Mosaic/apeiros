@@ -1542,10 +1542,9 @@ index da72ae97..5416834b 100644
  mod mcp_tool_approval_templates;
 diff --git a/codex-rs/core/src/managed_code_mode.rs b/codex-rs/core/src/managed_code_mode.rs
 new file mode 100644
-index 00000000..3f26b0e1
 --- /dev/null
 +++ b/codex-rs/core/src/managed_code_mode.rs
-@@ -0,0 +1,283 @@
+@@ -0,0 +1,290 @@
 +//! Collection of original code-mode cells while managed admission is held.
 +//!
 +//! A collection consumes runtime output. Its operation is therefore reserved
@@ -1743,7 +1742,14 @@ index 00000000..3f26b0e1
 +        // This is the existing original-cell owner, not a new turn or scheduler.
 +        // Keep owner admission through the effect, but never hold the store lock
 +        // while waiting on the runtime. A failed observation stays non-replayable.
-+        let outcome = if terminate {
++        let receipt = session.services.code_mode_service.interrupted_response(
++            &operands.turn_id,
++            &operands.call_id,
++            &operands.cell_id,
++        ).await;
++        let outcome = if let Some(retained) = receipt {
++            retained
++        } else if terminate {
 +            session
 +                .services
 +                .code_mode_service
@@ -1834,7 +1840,7 @@ new file mode 100644
 index 00000000..c2a29385
 --- /dev/null
 +++ b/codex-rs/core/src/managed_participant.rs
-@@ -0,0 +1,2284 @@
+@@ -0,0 +1,2437 @@
 +//! Opt-in, process-local admission control for a Host-managed participant.
 +//!
 +//! Holding admission does not cancel an active response, tool, or process. The
@@ -1964,30 +1970,39 @@ index 00000000..c2a29385
 +    r#"source: hyper::Error(Body, Error { kind: Io(Custom { kind: BrokenPipe, error: "stream closed because of a broken pipe" }) })"#,
 +);
 +
-+fn code_mode_receipts(items: &[codex_history::RolloutItem]) -> impl Iterator<Item = (&str, &str)> {
++fn code_mode_receipts(items: &[codex_history::RolloutItem]) -> impl Iterator<Item = (&str, &str, bool)> {
++    use codex_protocol::models::ResponseItem;
 +    items.iter().filter_map(|item| {
 +        let codex_history::RolloutItem::ResponseItem(envelope) = item else {
 +            return None;
 +        };
-+        let codex_protocol::models::ResponseItem::CustomToolCallOutput {
-+            name: None,
-+            call_id,
-+            output,
-+            ..
-+        } = &envelope.item
-+        else {
-+            return None;
++        let (call_id, output, wait) = match &envelope.item {
++            ResponseItem::CustomToolCallOutput { name: None, call_id, output, .. } => (call_id, output, false),
++            ResponseItem::FunctionCallOutput { call_id: Some(call_id), name: None, output, .. } => (call_id, output, true),
++            _ => return None,
 +        };
-+        let message = output.text_content()?;
-+        (message == REPLACED_EXEC_RUNTIME || message == BROKEN_EXEC_STREAM)
-+            .then_some((call_id.as_str(), message))
++        let message = output.text_content().or_else(|| {
++            // A yield may carry images. Accept only the native leading
++            // status line, never a secondary text item as a failure.
++            match output.content_items()?.first()? {
++                codex_protocol::models::FunctionCallOutputContentItem::InputText { text }
++                    if !wait && text.starts_with(YIELD_HEADER) => Some(text.as_str()),
++                _ => None,
++            }
++        })?;
++        (message == REPLACED_EXEC_RUNTIME
++            || (!wait && (message == BROKEN_EXEC_STREAM || message.starts_with(YIELD_HEADER))))
++            .then_some((call_id.as_str(), message, wait))
 +    })
 +}
 +
-+struct LostInitialResponse {
++const YIELD_HEADER: &str = "Script running with cell ID ";
++
++struct TrackedStart {
 +    cell_id: String,
 +    replaced: CancellationToken,
-+    persisted: bool,
++    yielded: bool,
++    appended: bool,
 +}
 +
 +#[derive(Default)]
@@ -1998,7 +2013,8 @@ index 00000000..c2a29385
 +    admitted_tools: u64,
 +    admitted_tool_calls: BTreeMap<(String, String), ManagedAdmittedToolCall>,
 +    unresolved_code_mode_executions: BTreeMap<(String, String), ManagedCodeModeExecution>,
-+    lost_initial_responses: BTreeMap<(String, String), LostInitialResponse>,
++    tracked_starts: BTreeMap<(String, String), TrackedStart>,
++    replacement_reports: BTreeMap<(String, String), bool>,
 +    code_mode_terminal_received: BTreeSet<String>,
 +    code_mode_collections: BTreeMap<String, (String, String, String)>,
 +    active_inference: u64,
@@ -2955,9 +2971,10 @@ index 00000000..c2a29385
 +        execution.cell_id = Some(cell_id.to_string());
 +    }
 +
-+    /// The driver had already supplied a cell. Failure is not a terminal
-+    /// response. Keep custody until both durable reports and an actual
-+    /// replacement of this exact binding establish that its output is lost.
++    /// The native handler knows that the runtime responded, and which
++    /// generation supplied this exact cell. Keep custody until the original
++    /// reply is in the canonical stream and the same stream durably reports
++    /// a real replacement. A yield on a healthy binding stays open.
 +    pub(crate) fn note_initial_response_loss(
 +        &self,
 +        turn_id: &str,
@@ -2966,9 +2983,19 @@ index 00000000..c2a29385
 +        replaced: CancellationToken,
 +        error: &str,
 +    ) {
-+        if error != BROKEN_EXEC_STREAM {
-+            return;
++        if error == BROKEN_EXEC_STREAM {
++            self.track_code_mode_start(turn_id, call_id, cell_id, replaced, false);
 +        }
++    }
++
++    pub(crate) fn track_code_mode_start(
++        &self,
++        turn_id: &str,
++        call_id: &str,
++        cell_id: &str,
++        replaced: CancellationToken,
++        yielded: bool,
++    ) {
 +        let mut family = self
 +            .inner
 +            .state
@@ -2989,19 +3016,66 @@ index 00000000..c2a29385
 +                .get(&key)
 +                .is_some_and(|entry| entry.cell_id.as_deref() == Some(cell_id))
 +        {
-+            state.lost_initial_responses.insert(
++            state.tracked_starts.insert(
 +                key,
-+                LostInitialResponse {
++                TrackedStart {
 +                    cell_id: cell_id.to_owned(),
 +                    replaced,
-+                    persisted: false,
++                    yielded,
++                    appended: false,
 +                },
 +            );
 +        }
 +    }
 +
-+    pub(crate) fn needs_code_mode_barrier(&self, items: &[codex_history::RolloutItem]) -> bool {
-+        code_mode_receipts(items).next().is_some() && self.is_bound()
++    /// Authenticate a replacement at the handler that received the direct
++    /// error. Tool output containing the same words has no such origin.
++    pub(crate) fn note_code_mode_replacement(
++        &self, turn_id: &str, call_id: &str, error: &str, wait: bool,
++    ) {
++        if error != REPLACED_EXEC_RUNTIME {
++            return;
++        }
++        let mut family = self.inner.state.lock().expect("managed participant lock poisoned");
++        if self.ensure_member_live(&family).is_err() {
++            return;
++        }
++        let state = &mut family.member_mut(&self.thread_id, self.incarnation).state;
++        let key = (turn_id.to_owned(), call_id.to_owned());
++        let handler = if wait { ManagedToolHandler::CodeModeWait } else { ManagedToolHandler::CodeModeExecute };
++        if state.execution_id.is_some() && !state.tracked_starts.is_empty()
++            && state.admitted_tool_calls.get(&key).is_some_and(|call| call.handler == handler)
++        {
++            state.replacement_reports.insert(key, wait);
++        }
++    }
++
++    /// The later reset flush covers every earlier successful append in
++    /// this Session. Do not add a synchronous disk barrier to every yield.
++    pub(crate) fn code_mode_reports_appended(
++        &self, turn_id: &str, items: &[codex_history::RolloutItem],
++    ) -> bool {
++        let mut flush = false;
++        for (call_id, message, _) in code_mode_receipts(items) {
++            if message == REPLACED_EXEC_RUNTIME || message == BROKEN_EXEC_STREAM {
++                flush = true;
++                continue;
++            }
++            let Some((cell, _)) = message.strip_prefix(YIELD_HEADER).and_then(|s| s.split_once("\nWall time ")) else {
++                continue;
++            };
++            let mut family = self.inner.state.lock().expect("managed participant lock poisoned");
++            if self.ensure_member_live(&family).is_err() {
++                return false;
++            }
++            let state = &mut family.member_mut(&self.thread_id, self.incarnation).state;
++            if let Some(start) = state.tracked_starts.get_mut(&(turn_id.to_owned(), call_id.to_owned()))
++                && start.yielded && start.cell_id == cell
++            {
++                start.appended = true;
++            }
++        }
++        flush && self.is_bound()
 +    }
 +
 +    /// Invoked only after the original Session appended and flushed these
@@ -3020,20 +3094,25 @@ index 00000000..c2a29385
 +            return;
 +        }
 +        let state = &mut family.member_mut(&self.thread_id, self.incarnation).state;
-+        for (call_id, message) in code_mode_receipts(items) {
++        for (call_id, message, wait) in code_mode_receipts(items) {
++            let key = (turn_id.to_owned(), call_id.to_owned());
 +            if message != REPLACED_EXEC_RUNTIME {
-+                let key = (turn_id.to_owned(), call_id.to_owned());
-+                if let Some(loss) = state.lost_initial_responses.get_mut(&key) {
-+                    loss.persisted = true;
++                if message == BROKEN_EXEC_STREAM && let Some(loss) = state.tracked_starts.get_mut(&key)
++                    && !loss.yielded
++                {
++                    loss.appended = true;
 +                }
 +                continue;
 +            }
++            if state.replacement_reports.remove(&key) != Some(wait) {
++                continue;
++            }
 +
-+            // The error and later reset remain in the canonical conversation.
-+            // External effects are unknown. Never acknowledge an owner poll,
-+            // another member's cell or a previously yielded response here.
-+            state.lost_initial_responses.retain(|key, loss| {
-+                if !loss.persisted
++            // A reset is generation-wide, including when another cell's
++            // wait observed it. The private retirement token, prior original
++            // response and exact reset must all agree on the same member.
++            state.tracked_starts.retain(|key, loss| {
++                if !loss.appended
 +                    || !loss.replaced.is_cancelled()
 +                    || key.1 == call_id
 +                    || state.code_mode_terminal_received.contains(&loss.cell_id)
@@ -3051,7 +3130,9 @@ index 00000000..c2a29385
 +                    cell_id = %loss.cell_id,
 +                    replacement_turn_id = %turn_id,
 +                    replacement_call_id = %call_id,
-+                    "Code Mode replaced after lost initial response; external effects remain unknown"
++                    yielded = loss.yielded,
++                    via_wait = wait,
++                    "Code Mode replaced after assigned cell; external effects remain unknown"
 +                );
 +                false
 +            });
@@ -3090,7 +3171,7 @@ index 00000000..c2a29385
 +                .unresolved_code_mode_executions
 +                .retain(|_, execution| execution.cell_id.as_deref() != Some(cell_id));
 +            state
-+                .lost_initial_responses
++                .tracked_starts
 +                .retain(|_, loss| loss.cell_id != cell_id);
 +            state.code_mode_terminal_received.remove(cell_id);
 +        }
@@ -3400,6 +3481,79 @@ index 00000000..c2a29385
 +        ))
 +    }
 +
++    fn replacement(member: &ManagedParticipantControl, wait: bool) {
++        let mut entry = tool(if wait { ManagedToolHandler::CodeModeWait } else { ManagedToolHandler::CodeModeExecute });
++        entry.turn_id = "later".to_owned();
++        entry.call_id = "reset".to_owned();
++        let _call = member.try_admit_tool(entry).unwrap();
++        member.note_code_mode_replacement("later", "reset", REPLACED_EXEC_RUNTIME, wait);
++    }
++
++    #[test]
++    fn code_mode_replacement_requires_an_appended_matching_yield_and_flushed_native_reset() {
++        use codex_protocol::models::FunctionCallOutputPayload;
++        use codex_protocol::models::ResponseItem;
++        for wait in [false, true] {
++            let (_family, root) = bound_family();
++            root.control("execution", "release").unwrap();
++            let token = CancellationToken::new();
++            let reset = if wait {
++                codex_history::RolloutItem::ResponseItem(codex_history::ResponseItemEnvelope::new(
++                    ResponseItem::FunctionCallOutput {
++                        id: None,
++                        call_id: Some("reset".to_owned()),
++                        name: None,
++                        namespace: None,
++                        output: FunctionCallOutputPayload::from_text(REPLACED_EXEC_RUNTIME.to_owned()),
++                        internal_chat_message_metadata_passthrough: None,
++                    },
++                ))
++            } else {
++                native_error("reset", REPLACED_EXEC_RUNTIME)
++            };
++            let reset = [reset];
++            let mut protected = Vec::new();
++            for call in ["current", "lost", "wrong", "unwritten", "collected", "unreported"] {
++                let mut entry = tool(ManagedToolHandler::CodeModeExecute);
++                entry.call_id = call.to_owned();
++                let _call = root.try_admit_tool(entry).unwrap();
++                root.begin_code_mode_execution("turn", call);
++                root.record_code_mode_cell("turn", call, call);
++                let binding = if call == "current" { CancellationToken::new() } else { token.clone() };
++                root.track_code_mode_start("turn", call, call, binding, true);
++                let cell = if call == "wrong" { "other" } else { call };
++                let output = format!("Script running with cell ID {cell}\nWall time 0.2 seconds\nOutput:\n");
++                if call != "unwritten" {
++                    let item = [native_error(call, &output)];
++                    assert!(!root.code_mode_reports_appended(if call == "unreported" { "wrong" } else { "turn" }, &item));
++                }
++                if call != "lost" {
++                    protected.push(call);
++                }
++            }
++            let remaining = || root.control("execution", "read").unwrap().unresolved_code_mode_executions;
++            token.cancel();
++            // An ordinary tool can print the exact diagnostic. Require the
++            // native handler and response variant before recognizing a loss.
++            root.code_mode_reports_flushed("later", &reset);
++            assert_eq!(remaining().len(), 6);
++            replacement(&root, !wait);
++            root.code_mode_reports_flushed("later", &reset);
++            assert_eq!(remaining().len(), 6);
++            replacement(&root, wait);
++            root.control("execution", "hold").unwrap();
++            root.begin_code_mode_collection("turn", "collected", "collected", "owner").unwrap();
++            assert!(root.code_mode_reports_appended("later", &reset));
++            assert_eq!(remaining().len(), 6);
++            root.code_mode_reports_flushed("later", &reset);
++            let after = remaining();
++            let mut seen: Vec<_> = after.iter().map(|x| x.call_id.as_str()).collect();
++            seen.sort();
++            protected.sort();
++            assert_eq!(seen, protected);
++        }
++    }
++
 +    #[test]
 +    fn only_original_flushed_stream_loss_and_a_replaced_binding_release_the_unreadable_output() {
 +        let (family, root) = bound_family();
@@ -3432,16 +3586,20 @@ index 00000000..c2a29385
 +        let reset = [native_error("reset", REPLACED_EXEC_RUNTIME)];
 +        let original = [native_error("call", BROKEN_EXEC_STREAM)];
 +        root.code_mode_reports_flushed("turn", &original);
++        replacement(&root, false);
 +        root.code_mode_reports_flushed("later", &reset);
 +        assert_eq!(count(&root), 1); // A string alone is not a generation retirement.
 +        replaced.cancel();
 +        child.code_mode_reports_flushed("different-turn", &original);
++        replacement(&child, false);
 +        child.code_mode_reports_flushed("later", &reset);
 +        assert_eq!(count(&child), 1);
++        replacement(&root, false);
 +        root.code_mode_reports_flushed("later", &reset);
 +        assert_eq!(count(&root), 0);
 +        assert_eq!(count(&child), 1);
 +        child.code_mode_reports_flushed("turn", &original);
++        replacement(&child, false);
 +        child.code_mode_reports_flushed("later", &reset);
 +        assert_eq!(count(&child), 0);
 +    }
@@ -3478,6 +3636,7 @@ index 00000000..c2a29385
 +                root.code_mode_reports_flushed("turn", &[native_error(call, BROKEN_EXEC_STREAM)]);
 +            }
 +        }
++        replacement(&root, false);
 +        root.control("execution", "hold").unwrap();
 +        root.begin_code_mode_collection("turn", "polled", "polled", "original-poll")
 +            .unwrap();
@@ -4477,7 +4636,7 @@ index cb66dd82..ceafa6e2 100644
 -            } else {
 -                self.persist_rollout_items(&rollout_items).await;
 +            } else if self.persist_rollout_items(&rollout_items).await
-+                && self.managed_participant.needs_code_mode_barrier(&rollout_items)
++                && self.managed_participant.code_mode_reports_appended(&turn_context.sub_id, &rollout_items)
 +                && let Some(live) = self.live_thread()
 +            {
 +                match live.flush().await {
@@ -4684,7 +4843,7 @@ index 367af5ee..1d47eb29 100644
          let started_cell = exec
              .session
              .services
-@@ -92,11 +93,22 @@
+@@ -92,11 +93,35 @@
                      max_output_tokens: args.max_output_tokens,
                  },
                  Arc::clone(&step_context),
@@ -4696,7 +4855,13 @@ index 367af5ee..1d47eb29 100644
 +                },
              )
              .await
-             .map_err(FunctionCallError::RespondToModel)?;
+-            .map_err(FunctionCallError::RespondToModel)?;
++            .map_err(|error| {
++                exec.session.managed_participant.note_code_mode_replacement(
++                    &exec.turn.sub_id, &call_id, &error, false,
++                );
++                FunctionCallError::RespondToModel(error)
++            })?;
          let cell_id = started_cell.cell_id.clone();
          tracing::Span::current().record("cell.id", trace_id(cell_id.as_str()));
 +        exec.session.managed_participant.record_code_mode_cell(
@@ -4704,10 +4869,18 @@ index 367af5ee..1d47eb29 100644
 +            &call_id,
 +            &cell_id.to_string(),
 +        );
++        let initial = if exec.session.managed_participant.is_bound() {
++            let observation = exec.session.services.code_mode_service
++                .observe_managed_start(&exec.turn.sub_id, &call_id, started_cell)
++                .map_err(FunctionCallError::RespondToModel)?;
++            futures::future::Either::Left(observation.receive())
++        } else {
++            futures::future::Either::Right(started_cell.initial_response())
++        };
          telemetry.cell_id = Some(cell_id.to_string());
          exec.session
              .services
-@@ -126,10 +138,18 @@
+@@ -126,10 +151,18 @@
              .services
              .code_mode_service
              .mark_cell_ready_for_dispatch(&cell_id, originating_call);
@@ -4715,8 +4888,8 @@ index 367af5ee..1d47eb29 100644
 -            .initial_response()
 -            .await
 -            .map_err(FunctionCallError::RespondToModel)?;
-+        let response = started_cell.initial_response().await.map_err(|error| {
-+            if let Some(replaced) = replaced {
++        let response = initial.await.map_err(|error| {
++            if let Some(replaced) = replaced.take() {
 +                exec.session.managed_participant.note_initial_response_loss(
 +                    &exec.turn.sub_id,
 +                    &call_id,
@@ -4730,7 +4903,19 @@ index 367af5ee..1d47eb29 100644
          if let Some(code_mode_host_duration) = response.code_mode_host_duration() {
              telemetry.record_code_mode_host_duration(code_mode_host_duration);
          }
-@@ -146,6 +166,9 @@
+@@ -140,6 +173,11 @@
+         // Yielded cells keep running, so terminal lifecycle is only emitted
+         // here when the first response also ended the runtime.
+         if matches!(response, codex_code_mode::RuntimeResponse::Yielded { .. }) {
++            if let Some(replaced) = replaced {
++                exec.session.managed_participant.track_code_mode_start(
++                    &exec.turn.sub_id, &call_id, cell_id.as_str(), replaced, true,
++                );
++            }
+             telemetry.record_cell_timing(
+                 &cell_id,
+                 codex_extension_api::CodeModeCellTiming::ExecYielded,
+@@ -146,6 +184,9 @@
              );
          } else {
              code_cell_trace.record_ended(&response);
@@ -4740,7 +4925,7 @@ index 367af5ee..1d47eb29 100644
              exec.session
                  .services
                  .code_mode_service
-@@ -253,6 +276,16 @@
+@@ -253,6 +294,16 @@
  }
 
  impl CoreToolRuntime for CodeModeExecuteHandler {
@@ -4843,7 +5028,7 @@ index af2975ff..ad192d1b 100644
                  let wait_response = if args.terminate {
                      exec.session
                          .services
-@@ -133,18 +177,20 @@ impl CodeModeWaitHandler {
+@@ -133,18 +177,23 @@ impl CodeModeWaitHandler {
                          })
                          .await
                  } else {
@@ -4875,8 +5060,11 @@ index af2975ff..ad192d1b 100644
 +                    }
                  }
                  .map_err(|error| {
++                    exec.session.managed_participant.note_code_mode_replacement(
++                        &exec.turn.sub_id, &call_id, &error, true,
++                    );
                      telemetry.finish(/*success*/ false);
-@@ -184,6 +230,9 @@ impl CodeModeWaitHandler {
+@@ -184,6 +233,9 @@ impl CodeModeWaitHandler {
                              },
                          );
                          cell_trace.record_ended(response);
@@ -4886,7 +5074,7 @@ index af2975ff..ad192d1b 100644
                          exec.session
                              .services
                              .code_mode_service
-@@ -205,9 +254,10 @@ impl CodeModeWaitHandler {
+@@ -205,9 +257,10 @@ impl CodeModeWaitHandler {
                  if let Some(code_mode_host_duration) = wait_response.code_mode_host_duration() {
                      telemetry.record_code_mode_host_duration(code_mode_host_duration);
                  }
@@ -4899,7 +5087,7 @@ index af2975ff..ad192d1b 100644
                      .unwrap_or_else(|| started_at.elapsed());
                  Ok(boxed_tool_output(handle_runtime_response(
                      &step_context.settings.model_info,
-@@ -232,6 +282,21 @@ impl CodeModeWaitHandler {
+@@ -232,6 +285,21 @@ impl CodeModeWaitHandler {
  }
  
  impl CoreToolRuntime for CodeModeWaitHandler {
@@ -7023,11 +7211,204 @@ index 7863c06e..572630c5 100644
          self.stream_tasks.spawn(async move {
              let _watcher = preempt.map(|signal| {
                  inner.watch_yield(
+diff --git a/codex-rs/core/src/tools/code_mode/managed_interrupt.rs b/codex-rs/core/src/tools/code_mode/managed_interrupt.rs
+new file mode 100644
+--- /dev/null
++++ b/codex-rs/core/src/tools/code_mode/managed_interrupt.rs
+@@ -0,0 +1,165 @@
++//! Keep the original runtime reply when cancellation drops a managed exec.
++//! The ordinary held owner still has to collect, retain and acknowledge it.
++use std::collections::HashMap;
++use std::sync::Arc;
++use std::sync::Mutex;
++use std::sync::OnceLock;
++
++use codex_code_mode::CellId;
++use codex_code_mode::CodeModeSession;
++use codex_code_mode::RuntimeResponse;
++use codex_code_mode::StartedCell;
++use codex_code_mode::WaitOutcome;
++use futures::FutureExt;
++use futures::future::BoxFuture;
++use futures::future::Shared;
++use tokio::task::JoinHandle;
++
++use super::CodeModeService;
++
++type Initial = Result<RuntimeResponse, String>;
++type End = Shared<BoxFuture<'static, Result<Arc<WaitOutcome>, String>>>;
++
++#[derive(Default)]
++pub(super) struct ManagedCells(Mutex<HashMap<CellId, Arc<Cell>>>);
++
++struct Cell {
++    turn: String,
++    call: String,
++    id: CellId,
++    abandoned: Mutex<Option<JoinHandle<Initial>>>,
++    termination: OnceLock<End>,
++}
++
++impl Cell {
++    // Turn interruption and dropping the tool can race. Start exactly one
++    // cleanup on the same session. The RPC must survive both callers.
++    fn terminate(&self, session: Arc<dyn CodeModeSession>) -> &End {
++        self.termination.get_or_init(|| {
++            let request = self.id.clone().into();
++            let task = tokio::spawn(async move { session.terminate(request).await.map(Arc::new) });
++            async move {
++                task.await.map_err(|_| "managed cell termination task lost".to_string())?
++            }
++            .boxed()
++            .shared()
++        })
++    }
++}
++
++pub(super) struct InitialObservation {
++    cell: Arc<Cell>,
++    session: Arc<dyn CodeModeSession>,
++    response: Option<BoxFuture<'static, Initial>>,
++}
++
++impl InitialObservation {
++    pub(super) async fn receive(mut self) -> Initial {
++        let result = self.response.as_mut().expect("managed initial response").await;
++        self.response.take();
++        result
++    }
++}
++
++impl Drop for InitialObservation {
++    fn drop(&mut self) {
++        if let Some(response) = self.response.take() {
++            // Preserve the very same future. Dropping StartedCell here would
++            // discard the observer and trigger an unobserved gRPC termination.
++            let mut pending = self.cell.abandoned.lock().expect("managed initial response");
++            *pending = Some(tokio::spawn(response));
++            let _started = self.cell.terminate(Arc::clone(&self.session));
++        }
++    }
++}
++
++impl ManagedCells {
++    fn get(&self, id: &CellId) -> Option<Arc<Cell>> {
++        self.0.lock().expect("managed cells").get(id).cloned()
++    }
++
++    pub(super) fn forget(&self, id: &CellId) {
++        self.0.lock().expect("managed cells").remove(id);
++    }
++
++    pub(super) async fn interrupt(
++        &self,
++        id: &CellId,
++        session: &Arc<dyn CodeModeSession>,
++    ) -> Result<(), String> {
++        if let Some(cell) = self.get(id) {
++            cell.terminate(Arc::clone(session)).clone().await.map(|_| ())
++        } else {
++            session.terminate(id.clone().into()).await.map(|_| ())
++        }
++    }
++}
++
++impl CodeModeService {
++    // Installed before nested dispatch. A per-member service and the full
++    // generation-qualified ID distinguish even identically named helper cells.
++    pub(super) fn observe_managed_start(
++        &self,
++        turn: &str,
++        call: &str,
++        started: StartedCell,
++    ) -> Result<InitialObservation, String> {
++        let session = self.session.get().ok_or("managed code-mode session unavailable")?;
++        let id = started.cell_id.clone();
++        let cell = Arc::new(Cell {
++            turn: turn.to_owned(),
++            call: call.to_owned(),
++            id: id.clone(),
++            abandoned: Mutex::default(),
++            termination: OnceLock::new(),
++        });
++        let mut cells = self.managed_cells.0.lock().expect("managed cells");
++        if cells.contains_key(&id) {
++            return Err("managed code-mode cell identity reused".to_string());
++        }
++        cells.insert(id, Arc::clone(&cell));
++        Ok(InitialObservation {
++            cell,
++            session: Arc::clone(session),
++            response: Some(started.initial_response().boxed()),
++        })
++    }
++
++    // Called only after the family owner has checked custody and reserved
++    // this operation. A buffered yield precedes any termination output.
++    pub(crate) async fn interrupted_response(
++        &self,
++        turn: &str,
++        call: &str,
++        id: &str,
++    ) -> Option<Result<WaitOutcome, String>> {
++        let cell = self.managed_cells.get(&CellId::new(id.to_string()))?;
++        if cell.turn != turn || cell.call != call {
++            return Some(Err("interrupted cell has a different original call".to_string()));
++        }
++        let pending = cell.abandoned.lock().expect("managed initial response").take();
++        let interrupted = cell.termination.get()?.clone().await;
++        if let Some(first) = pending {
++            // On termination the actor can give both observers the same
++            // terminal event. The original response has delivery priority.
++            let response = match first.await {
++                Ok(Ok(value)) => value,
++                Ok(Err(error)) => return Some(Err(error)),
++                Err(_) => return Some(Err("managed initial response task lost".to_string())),
++            };
++            let actual = match &response {
++                RuntimeResponse::Yielded { cell_id, .. }
++                | RuntimeResponse::Terminated { cell_id, .. }
++                | RuntimeResponse::Result { cell_id, .. } => cell_id,
++            };
++            if actual != &cell.id {
++                return Some(Err("interrupted initial response identity changed".to_string()));
++            }
++            return Some(Ok(WaitOutcome::LiveCell(response)));
++        }
++        Some(interrupted.map(|outcome| match outcome.as_ref() {
++            WaitOutcome::LiveCell(response) => WaitOutcome::LiveCell(response.clone()),
++            WaitOutcome::MissingCell(response) => WaitOutcome::MissingCell(response.clone()),
++        }))
++    }
++}
 diff --git a/codex-rs/core/src/tools/code_mode/mod.rs b/codex-rs/core/src/tools/code_mode/mod.rs
-index a0f22f1e..55067152 100644
 --- a/codex-rs/core/src/tools/code_mode/mod.rs
 +++ b/codex-rs/core/src/tools/code_mode/mod.rs
-@@ -145,6 +145,7 @@
+@@ -1,6 +1,7 @@
+ mod delegate;
+ mod execute_handler;
+ pub(crate) mod execute_spec;
++mod managed_interrupt;
+ mod output;
+ mod response_adapter;
+ mod telemetry;
+@@ -79,6 +80,7 @@
+ }
+
+ pub(crate) struct CodeModeService {
++    managed_cells: managed_interrupt::ManagedCells,
+     session: OnceCell<Arc<dyn CodeModeSession>>,
+     session_provider: Arc<dyn CodeModeSessionProvider>,
+     availability: Result<(), String>,
+@@ -99,6 +101,7 @@
+         let dispatch_broker = Arc::new(CodeModeDispatchBroker::new(thread_id, executed_tool_calls));
+         let availability = session_provider.availability();
+         Self {
++            managed_cells: managed_interrupt::ManagedCells::default(),
+             session: OnceCell::new(),
+             session_provider,
+             availability,
+@@ -145,6 +148,7 @@
          &self,
          mut request: codex_code_mode::ExecuteRequest,
          step_context: Arc<StepContext>,
@@ -7035,13 +7416,30 @@ index a0f22f1e..55067152 100644
      ) -> Result<codex_code_mode::StartedCell, String> {
          request
              .yield_time_ms
-@@ -156,7 +157,7 @@
+@@ -156,7 +160,7 @@
          });
          self.session()
              .await?
 -            .execute(request, delegate, preempt)
 +            .execute_with_dispatch_notice(request, delegate, preempt, Box::new(before_dispatch))
              .await
+     }
+
+@@ -184,7 +188,7 @@
+                 .active_cell_ids()
+                 .into_iter()
+                 .map(|cell_id| async move {
+-                    if let Err(error) = session.terminate(cell_id.clone().into()).await {
++                    if let Err(error) = self.managed_cells.interrupt(&cell_id, session).await {
+                         tracing::warn!(%cell_id, %error, "failed to terminate interrupted code-mode cell");
+                     }
+                 }),
+@@ -226,6 +230,7 @@
+     }
+
+     pub(crate) fn finish_cell_dispatch(&self, cell_id: &CellId) {
++        self.managed_cells.forget(cell_id);
+         self.dispatch_broker.close_cell(cell_id);
      }
 
 diff --git a/codex-rs/code-mode-host/tests/grpc.rs b/codex-rs/code-mode-host/tests/grpc.rs

@@ -106,14 +106,18 @@ export function renderParticipantOpening(input: RenderInput) {
     instruction, objective: request.objective, instructions: resolved, tools: request.dynamicTools ?? [],
     ...(request.continuation ? { continuation: request.continuation, initial_input: request.initialInput?.text } : {}),
   })
-  const continuity = explicit || proposal ? { ...input.continuity,
+  // Record the actual delivery, including the ordinary default. This is
+  // only an envelope fact. Never reconstruct an older or retained opening
+  // from today's defaults, or include this bookkeeping in the preview digest.
+  const continuity = { ...input.continuity,
+    initial_context_origin: launch.document.initial_context === undefined ? 'default' : 'explicit',
     requested_initial_context: requested, initial_context: effective, target_revision: target.revision,
     observed_project_commit: commit,
     ...(requested !== effective ? { opening_change: 'Current authorization or inherited duties require the ordinary opening.' } : {}),
     ...(expected === undefined ? {} : { opening_preview_sha256: expected, opening_rendered_sha256: rendered,
       opening_preview_match: expected === rendered,
       ...(expected !== rendered ? { preview_change: 'The opening differs from the supplied preview. The actual current delivery applies.' } : {}) }),
-  } : input.continuity
+  }
   const delivery = orientation
     ? planOpeningDelivery(orientation, continuity, input.workspaceRoot)
     : { initialContextText: JSON.stringify({ participant_continuity: continuity, ...assignment }), portions: [] }

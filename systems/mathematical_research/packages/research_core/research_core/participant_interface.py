@@ -150,7 +150,7 @@ class _ResearchCoverage:
         tier = {"ended": 0, "running": 1, "blocked": 2, "not_running": 2}[row["group"]]
         return [f"{tier}/{row['changed_at']}", f"{row['kind']}:{row['id']}"]
 
-    def _details(self, row):
+    def _details(self, row, *, complete=False):
         from .mission_organization import authorize_inspection
 
         kind, identity = row["kind"], row["id"]
@@ -161,7 +161,8 @@ class _ResearchCoverage:
         def excerpt(value, length):
             return value if len(value) <= length else value[:length - 1] + "…"
 
-        result = {**row, "purpose": excerpt(purpose, 200), "reason": excerpt(target["reason"], 144)}
+        result = {**row, "purpose": purpose if complete else excerpt(purpose, 200),
+                  "reason": target["reason"] if complete else excerpt(target["reason"], 144)}
         if kind == "responsibility":
             result["running_researchers"] = self.running[identity]
         return result
@@ -175,11 +176,35 @@ class _ResearchCoverage:
                               "Inspect recorded work with rh_mission_inspect operation=organization, target={kind,id}.",
         }
 
-    def page(self, after, page_size):
+    def selected(self, *, question=None, contributor=None, group=None):
+        """Match the authorized full instructions, including prior holders of continuing work."""
+        target = None
+        if contributor:
+            # Participant identities remain attached to their original work
+            # across transfers. Only intersect with inspectable rows in scope.
+            participant = self.state.read("participant", contributor, optional=True)
+            if participant is None:
+                return
+            doc = participant["document"]
+            target = (("assignment", doc["assignment_id"]) if doc["assignment_id"] else
+                      ("responsibility", doc["responsibility_id"]))
+        for row in self.rows:
+            if group and row["group"] != group:
+                continue
+            if target is not None and (row["kind"], row["id"]) != target:
+                continue
+            if question:
+                full = self._details(row, complete=True)
+                if not any(question.casefold() in full[k].casefold() for k in ("purpose", "reason")):
+                    continue
+            yield row
+
+    def page(self, after, page_size, *, selected=None):
         if after is not None and (not after[0].startswith(("0/", "1/", "2/"))
                                   or not after[1].startswith(("assignment:", "responsibility:"))):
             raise ValueError("Copy next_after from the prior research_coverage page.")
-        rows = [row for row in self.rows if after is None or self._position(row) < after]
+        rows = [row for row in (self.rows if selected is None else selected)
+                if after is None or self._position(row) < after]
         selected = rows[:page_size]
         records = [self._details(row) for row in selected]
         for row in records:
@@ -403,8 +428,11 @@ class ParticipantMissionInterfaceMixin:
             if binding is not None:
                 self._participant_authority(binding)
             return organization_usage(participant=binding is not None, for_operation=target)
-        if not isinstance(request, Mapping) or set(request) - {"mode", "kind", "id", "revision", "after", "page_size", "effect", "participant_id", "request", "action", "materials", "known_proof_progress", "include_formal_correspondence", "correspondence"}:
+        if not isinstance(request, Mapping) or set(request) - {"mode", "kind", "id", "revision", "after", "page_size", "effect", "participant_id", "request", "action", "materials", "known_proof_progress", "include_formal_correspondence", "correspondence", "focus"}:
             raise ValueError("organization read has an unsupported field")
+        if "focus" in request and (request.get("mode") != "list" or
+                request.get("kind") != "research_decisions" or not isinstance(request["focus"], Mapping)):
+            raise ValueError("focus must be an object on list kind=research_decisions")
         mode = request.get("mode")
         if mode == "formal_correspondence_outcome":
             if binding is not None or set(request) != {"mode", "correspondence"}:
@@ -430,6 +458,28 @@ class ParticipantMissionInterfaceMixin:
                 raise ValueError("A1 source lookup requires the exact Host operation without impersonation")
             from .a1_visible_source import read_a1_visible_source
             return read_a1_visible_source(self._store, self._mission_id, request["id"])
+        if mode == "execution_authority":
+            if (binding is not None or set(request) != {"mode", "id"} or not isinstance(request["id"], str)
+                    or not request["id"].strip()):
+                raise ValueError("execution authority requires the Host and one exact participant")
+            from .mission_organization import _assignment_chain
+            with self._store.direct_recovery_read_scope():
+                state = self._organization_state()
+                participant = state.read("participant", request["id"])
+                document = participant["document"]
+                rows = [participant]
+                if document["assignment_id"] is not None:
+                    rows.extend(_assignment_chain(state, document["assignment_id"]))
+                responsibility = document["responsibility_id"]
+                visited = set()
+                while responsibility is not None:
+                    if responsibility in visited:
+                        raise ValueError("responsibility ancestry is cyclic")
+                    visited.add(responsibility)
+                    parent = state.read("responsibility", responsibility)
+                    rows.append(parent)
+                    responsibility = parent["document"]["parent_responsibility_id"]
+                return {"mission_id": self._mission_id, "records": [deep_thaw(row) for row in rows]}
         if mode == "original_operation":
             if set(request) != {"mode", "id"} or binding is not None:
                 raise ValueError("Host original operation recovery requires its exact ID and no participant impersonation")
@@ -566,8 +616,8 @@ class ParticipantMissionInterfaceMixin:
             reviewer_target = facts["formal_scope"]["target"] if authority.role == "candidate_a1_reviewer" else None
             return a1_review_page(self._store, self._mission_id, after, page_size, reviewer_target=reviewer_target)
         if coverage or decisions:
-            if set(request) - {"mode", "kind", "after", "page_size"}:
-                raise ValueError(f"{kind} accepts only page_size and after")
+            if set(request) - {"mode", "kind", "after", "page_size", "focus"}:
+                raise ValueError(f"unsupported list field for {kind}")
             if binding is None:
                 raise PermissionError(f"{kind} requires an authenticated executive")
             authority = self._participant_authority_in_snapshot(binding)
@@ -575,7 +625,8 @@ class ParticipantMissionInterfaceMixin:
                 raise PermissionError(f"{kind} requires Role1 or an investigation executive")
             if decisions:
                 from .research_decisions import decision_page_in_snapshot
-                return decision_page_in_snapshot(self, after=after, page_size=page_size)
+                return decision_page_in_snapshot(self, after=after, page_size=page_size,
+                                                 focus=request.get("focus"), authority=authority)
             view = _ResearchCoverage(self, authority, _work_in_snapshot(self, authority))
             return {"mission_id": self._mission_id, **view.page(after, page_size),
                     "project_commit_cut": self._store.read_metadata()["current_project_commit"]}
@@ -884,16 +935,21 @@ class ParticipantMissionInterfaceMixin:
                 if "reads" in parsed.get("topics", ()):
                     result["exact_read_guide"]["code_mode"] = _EXACT_SCIENTIFIC_READ_EXAMPLE
                     result["exact_read_guide"]["published_research"] = (
-                        'Explore applicable collections with {"mode":"retrieve","selection":{"mode":"discover",'
-                        '"matching":"description","page_size":3,"purpose":"Compare a step with other constructions",'
-                        '"query":"Describe the mathematical step here"}}. Replace the query and purpose. '
+                        'Use read or internal search to recover known work. For unfamiliar methods, '
+                        'describe the step across fields, for example {"mode":"retrieve","selection":{"mode":"discover",'
+                        '"page_size":3,"purpose":"Find a uniform argument",'
+                        '"query":"A bound holds for each parameter separately. What controls the error uniformly as it grows?"}}. '
+                        'Replace the question and purpose. Multi-collection exploration pairs text and vector previews. '
+                        'For deeper vector ranking choose matching="description". For quick leads with description '
+                        'or combined use ranking_depth="preview" even on a single reader. Check group and other_method separately. '
                         'Choose collection for a single reader or collections for a subset. Without either, '
                         'corpora ["internal"] stays within project work and ["external"] searches project and shared '
                         'literature without earlier Missions. Select mission-archive explicitly to inspect prior work alone. '
                         'Each discover_batch query selects its scope and matching. '
                         'Set one purpose on the outer selection. Use coverage.collections item_offset and item_count '
-                        'to slice items. Continue each selection with its next_cursor as cursor, including deferred '
-                        'first pages, or use delivery="complete" to wait. Use discovery_status for full coverage. '
+                        'to slice items. Pass each result.coverage.resume as selection to retrieve outstanding '
+                        'bound pages together. For one method, use its selection and next_cursor as cursor. '
+                        'Use delivery="complete" to wait and discovery_status for full coverage. '
                         'Follow hit.read, passage_navigation and known_notices[].target_resolution.read to check '
                         'exact material and corrections. No scientific standing or authority transfers. '
                         'For working mathematics use {"mode":"retrieve","selection":{"mode":"compare",'

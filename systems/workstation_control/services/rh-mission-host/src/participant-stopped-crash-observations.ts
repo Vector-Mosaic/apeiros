@@ -5,7 +5,7 @@ import { visitSealedRhObservationCut } from './observation-store.js'
 const uuid = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/
 const invocation = /^[\da-f]{32}$/
 const rpcMethods = new Set(['initialize', 'config/read', 'thread/read', 'thread/goal/get', 'thread/resume',
-  'thread/managed/control', 'thread/goal/set', 'thread/managed/commands', 'thread/turns/list'])
+  'thread/managed/control', 'thread/goal/set', 'thread/managed/commands', 'thread/turns/list', 'thread/items/list', 'thread/managed/commandStates/read'])
 
 function requireEvidence(value: unknown): asserts value {
   if (!value) throw new Error('stopped_recovery_maintenance_observations_unestablished')
@@ -25,6 +25,9 @@ interface Epoch {
   registered: Map<string, string | null>
   threads: Set<string>
   roots: Set<string>
+  itemHistory?: boolean
+  commandStates?: boolean
+  correspondence?: Set<string>
   resume?: Exchange
   goalSet?: Exchange
 }
@@ -47,6 +50,19 @@ function readEvent(row: RhObservation, epoch: Epoch): void {
     requireEvidence(row.kind === 'error' && row.phase === 'received' && row.details.code === 'native_stderr'
       && row.caused_by === null && row.content.every(handle =>
         handle.incarnation === row.incarnation && handle.revision === row.sequence && handle.field === 'error'))
+    return
+  }
+  // Reconciliation of mail from the lost Session can read the original
+  // transcript while the replacement is held. This observation records the
+  // result of that read. Never accept a new delivery or a worker turn here.
+  if (row.source_method === 'rh_mission/participant_exposure') {
+    requireEvidence(row.kind === 'work' && row.phase === 'processed' && row.caused_by === null
+      && row.details.action === 'correspondence' && row.details.status === 'uncertain'
+      && isUuid(id.thread_id) && id.thread_id === id.root_thread_id && id.parent_thread_id === null
+      && typeof id.operation_id === 'string' && /^[a-f0-9]{64}$/.test(id.operation_id)
+      && row.content.length === 1 && row.content.every(handle =>
+        handle.incarnation === row.incarnation && handle.revision === row.sequence && handle.field === 'result'))
+    ;(epoch.correspondence ??= new Set()).add(id.operation_id)
     return
   }
   requireEvidence(row.content.length === 0)
@@ -95,6 +111,11 @@ function readEvent(row: RhObservation, epoch: Epoch): void {
   const req = epoch.requests.get(operation)
   requireEvidence(row.phase === 'processed' && stage === 'request_response' && req && req.method === row.source_method
     && req.thread === id.thread_id && req.sequence === row.caused_by?.sequence)
+  if (req.method === 'thread/items/list' || req.method === 'thread/managed/commandStates/read') {
+    requireEvidence(isUuid(req.thread) && req.thread === id.root_thread_id && id.parent_thread_id === null)
+    if (req.method === 'thread/items/list') epoch.itemHistory = true
+    else epoch.commandStates = true
+  }
   epoch.requests.delete(operation)
   if (createsExchange) {
     const key = row.source_method === 'thread/resume' ? 'resume' : 'goalSet'
@@ -152,6 +173,8 @@ export async function readCrashMaintenanceObservations(runtimeDir: string,
       && epoch.goalSet.response_sequence < resume.request_sequence)
     result.set(key, { epoch_id: key, ...resume, maintenance_incarnation: incarnation, maintenance_manifest_sha256: digest,
       maintenance_invocation: source.invocation_id, original_invocation: physical.original_invocation, boot_id: source.boot_id,
+      ...(epoch.itemHistory && epoch.commandStates ? { inspected_command_history: true } : {}),
+      ...(epoch.correspondence ? { uncertain_correspondence: [...epoch.correspondence].sort() } : {}),
       goal_set: epoch.goalSet ?? null, committed_sequence: manifest.watermark.sequence, clean_shutdown: manifest.clean_shutdown })
   }
   return result

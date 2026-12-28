@@ -613,7 +613,7 @@ export async function createParticipantRuntime(
   observer: MissionExecutionObserver | null = null,
   notifications: ParticipantNotifications | null = null,
   onControlReady?: (control: ParticipantControl) => void | Promise<void>,
-  options?: { onBeforeAdmission?: () => Promise<void>; peerDiscussBackend?: Role1PeerBackend },
+  options?: { researchActivity?: () => unknown; onBeforeAdmission?: () => Promise<void>; peerDiscussBackend?: Role1PeerBackend },
 ): Promise<ParticipantRuntime> {
   const host = new ParticipantMissionHost(config, bridge, boundaryFactory, observer, undefined, notifications)
   const accountHome = await fs.promises.realpath(config.codexHome)
@@ -773,6 +773,7 @@ export async function createParticipantRuntime(
 
   const control: ParticipantControl = new ParticipantControl({ directory: path.join(config.runtimeDir, 'participant-control'), binding, accountBinding,
     owners: {
+      closeNativeAdmission: pauseId => { void host.closeNativeAdmission(pauseId) },
       stop: pause => stop(pause.reason, pause.operation_id),
       canReleaseAdmission: () => initialized && !closing && !closed,
       role1Requests: {
@@ -803,6 +804,8 @@ export async function createParticipantRuntime(
         return { state: 'unknown', result: { status: 'owner_outcome_unknown' } }
       },
       readCapacity,
+      readWorkerTransfer: async (id, parked) => initialized && !closing && !closed && !control.isShuttingDown()
+        ? host.readWorkerTransfer(id, parked) : null,
       // The current deployment's native auth manager retains its ordinary guarded
       // renewal. Observation does not select/copy credentials or consume a reset.
       readAllowance: () => readSelectedParticipantAllowance(config.expectedModel, () =>
@@ -824,7 +827,9 @@ export async function createParticipantRuntime(
       ),
       status: async () => ({ initialized, closing, closed, shutting_down: control.isShuttingDown(), close_failure: closeFailure,
         participants: initialized ? await host.readStatus() : { status: 'initializing' }, recovery: await sourceReadiness(),
-        retained_readers: readers.status(),
+        retained_readers: readers.status(), writer: control.writerActivity(),
+        research_activity: options?.researchActivity?.() ?? null, observation: observer?.store?.health?.() ?? null,
+        tool_activity: host.toolActivity.read(performance.now()),
         capacity: lastCapacity, capacity_next_check_at: capacityDue > 0 ? new Date(capacityDue).toISOString() : null }),
       restrictionsChanged: snapshot => { observeRestrictions(snapshot); host.wake() },
       onShutdown: () => { host.wake() },
@@ -857,10 +862,11 @@ export async function createParticipantRuntime(
           sourceLiveness: { active: true, invocation_id: process.env.INVOCATION_ID },
         } : {}),
       }))
+      const authoredReason = await host.settledContinuationReason(retained)
       executions.push({ participantId: retained.participantId, executionId: retained.executionId,
         nativeThreadId: document.native_thread_id, responsibilityId: retained.responsibilityId, assignmentId: retained.assignmentId,
         ...(retained.turnProgress ? { continuation: { state: retained.turnProgress.state,
-          phase: retained.phase, updatedAt: retained.updatedAt } } : {}),
+          phase: retained.phase, updatedAt: retained.updatedAt, ...(authoredReason ? { authoredReason } : {}) } } : {}),
         ...(observations.length ? { observation: observations[observations.length - 1], observations } : {}),
       })
     }
@@ -917,6 +923,8 @@ export async function createParticipantRuntime(
       read: async correspondence =>
         (await bridge.readOrganization({ mode: 'formal_correspondence_outcome', correspondence })).outcome,
     },
+    ordinaryInputPaused: () => !!restrictions?.pauses.length,
+    researchBlockCurrent: (id, operationId, recipient) => host.researchBlockCurrent(id, operationId, recipient),
     resolve: resolveDelivery,
     present: async (target, input, retainPrepared) => {
       const boundary = host.boundaryForExecution(target.executionId)
@@ -1154,7 +1162,7 @@ export async function createParticipantRuntime(
       ...(transition ? { scopeUpdate: { scope: selected, evidence: transition } } : {}) }
   }
   const calculations: ParticipantCalculations = new ParticipantCalculations({ directory: path.join(config.runtimeDir, 'participant-calculations'),
-    deployment: new CalculationDeployment(),
+    deployment: new CalculationDeployment(), writerActivity: () => control.writerActivity(),
     missionId: config.missionId, owners: {
       readLostCalculationProof: record => host.lostCalculationProof(record),
       readHistoricalMaterial: record => host.historicalCalculationMaterial(record),
@@ -1299,7 +1307,7 @@ export async function createParticipantRuntime(
         || Object.hasOwn(properties, role === 'admitter' ? 'decision_basis' : 'review_finding')
     }) },
   })
-  const calculation: DynamicToolSpec = { type: 'function', name: 'rh_mission_calculation', description: 'Launch a self-contained calculation with automatic registration, inspect or control exact retained native work, collect code-mode output, and deliver selected saved material into your workspace. Begin with action=usage for installed methods, package identity, guest and physical storage, progress and recovery. Inspection does not grant write or cancellation; reconcile an uncertain original action by its original operation ID.', inputSchema: {
+  const calculation: DynamicToolSpec = { type: 'function', name: 'rh_mission_calculation', description: 'Launch a self-contained calculation with automatic registration, inspect or control exact retained native work, collect code-mode output, and deliver selected saved material into your workspace. Begin with action=usage for installed methods, package identity, guest and physical storage, shared pressure and writer delay, memoryProjection for ordinary commands, progress and recovery. Inspection does not grant write or cancellation; reconcile an uncertain original action by its original operation ID.', inputSchema: {
       type: 'object', properties: { action: { enum: ['usage', 'launch', 'register', 'read', 'list', 'continuation', 'poll', 'write', 'interrupt', 'terminate', 'readOperation', 'code_mode_list', 'code_mode_collect', 'code_mode_receipt', 'delivery_prepare', 'delivery_read', 'delivery_advance', 'delivery_run'] },
         plan: { type: 'object', additionalProperties: true }, calculation_id: { type: 'string', description: 'For action=read, supply the registered plan.calculationId together with its execution_id.' },
         execution_id: { type: 'string', description: 'For action=read, supply the execution that owns the registration. Use action=list with this ID to find registered calculations.' }, native_thread_id: { type: 'string', description: 'Select the native member for command list, poll, write, interrupt, terminate or readOperation. code_mode_list takes only execution_id and optional after/page_size, and returns each member’s native_thread_id.' }, item_id: { type: 'string' }, process_id: { type: 'string' },
@@ -1312,7 +1320,7 @@ export async function createParticipantRuntime(
       type: 'object', properties: { participant_id: { type: 'string' }, assignment_revision: { type: 'integer', minimum: 1 } }, required: ['participant_id', 'assignment_revision'], additionalProperties: false } }
   const a1Review: DynamicToolSpec = { type: 'function', name: 'rh_mission_a1_review', description: 'Begin with mode=retrieve,page_size=1 from your root thread to open your assigned A1 with its guidance. Independent review and its evidence retain their actual Core owners.', inputSchema: config.candidateA1ReviewRequestSchema }
   const openCase: DynamicToolSpec = { type: 'function', name: 'rh_mission_admission_open', description: 'Role1 opens a Case over an exact Candidate revision. Intermediate review accepts a lemma or mathematical_statement. For a proposition derived from a construction, preserve the proposition as a linked Candidate first. Include the claim identity, expected head (null for a new claim), exact dependencies and mathematical reason. A complete claim about this Mission’s target requires its own admission-ready A1.'
-    + (reviewPublishesIntermediate ? ' An ordinary favorable intermediate Review publishes the claim. For a pivotal issue, request a separate admitter by including second_judgment_reason in intermediate when opening, or by sending case_ref and second_judgment_reason before publication.' : ''),
+    + (reviewPublishesIntermediate ? ' An ordinary favorable intermediate Review publishes the claim. For a pivotal issue, request a separate admitter by including second_judgment_reason in intermediate when opening, or by sending case_ref and second_judgment_reason before publication. If already requested, check research_decisions with focus.view="reviews". Use formal_target for a needed independent admitter after review.' : ''),
     inputSchema: config.participantAdmissionCaseInputSchema }
   const attempt: DynamicToolSpec = { type: 'function', name: 'rh_formal_attempt', description: 'Request the existing formal attempt preparation from the exact selected scientific bet; it does not certify a proof.', inputSchema: {
       type: 'object', properties: { selected_bet_sha256: { type: 'string', pattern: '^[a-f0-9]{64}$' }, correction_basis: { type: ['string', 'null'] } }, required: ['selected_bet_sha256', 'correction_basis'], additionalProperties: false } }
@@ -1463,6 +1471,7 @@ export async function createParticipantRuntime(
     responsibilityChanged: responsibilityId => communications.onResponsibilityChanged(responsibilityId),
     organizationChanged,
     proofAttention: notices => communications.reconcileProofAttention(config.missionId, notices),
+    researchBlock: block => communications.reportResearchBlock(block),
     stopCalculations,
     calculationMaterials: executionId => calculations.protectedMaterials(executionId),
     calculation: async (request, caller, originalId, timings) => {
@@ -1528,7 +1537,7 @@ export async function createParticipantRuntime(
       if (action === 'usage') {
         if (Object.keys(input).some(key => key !== 'action' && key !== 'plan')) throw new Error('participant_calculation_fields_invalid')
         await bridge.readOrganization({ mode: 'usage' }, principal)
-        if (Object.hasOwn(input, 'plan')) return calculations.trial(input.plan)
+        if (Object.hasOwn(input, 'plan')) return calculations.trial(input.plan, caller)
         return { custody: participantCalculationCustodyUsage(), ...await calculations.capabilities(caller),
           actions: ['poll', 'write', 'interrupt', 'terminate', 'readOperation'],
           required: ['action', 'execution_id', 'item_id', 'process_id'],

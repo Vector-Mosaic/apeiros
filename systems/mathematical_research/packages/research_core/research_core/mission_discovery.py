@@ -27,6 +27,8 @@ _EXTERNAL_COLLECTIONS = {
 LEGACY_RANKING_PROFILE = "legacy_cosine_v1"
 MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 READ_TIMEOUT = 600
+# Joint ranking stays enabled. Each provenance pool contributes independently.
+PREVIEW_CANDIDATES = 8
 
 
 def _error(code: str, message: str) -> None:
@@ -48,6 +50,8 @@ def normalize(selection: Mapping[str, Any]) -> dict[str, Any]:
         _error("research_discovery_request_invalid", "Unknown mathematical Discovery collection.")
     if result["mode"] == "discover":
         result.setdefault("matching", "text")
+        if "ranking_depth" in result and result["matching"] not in ("description", "combined"):
+            _error("research_discovery_request_invalid", "ranking_depth requires matching=description or combined.")
         if result["matching"] == "text":
             result.setdefault("text_mode", "all")
             if "exclude" in result:
@@ -766,7 +770,8 @@ def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
 
 
 def reader_steps(service: Any, selection: Mapping[str, Any], *, cut: int,
-                 position: Mapping[str, Any] | None, index_binding: Mapping[str, Any] | None = None
+                 position: Mapping[str, Any] | None, index_binding: Mapping[str, Any] | None = None,
+                 preview_candidates: int | None = None
                  ) -> Generator[dict[str, Any], dict[str, Any] | None, tuple[dict[str, Any], dict[str, Any] | None]]:
     """Yield only the transport work. All authorization stays on the held Store thread.
 
@@ -870,9 +875,25 @@ def reader_steps(service: Any, selection: Mapping[str, Any], *, cut: int,
     if mode != "discover":
         _error("research_discovery_request_invalid", "Discovery batches are orchestrated by the shared research reader.")
     position_fields = {"index_id", "snapshot", "offset", "recipe_id"}
-    if position is not None and (not isinstance(position, Mapping)
-                                or set(position) not in (position_fields, position_fields | {"ranking_profile"})):
-        _error("research_read_cursor_invalid", "Mathematical discovery continuation has an invalid index binding.")
+    if position is None and query.get("ranking_depth") == "preview":
+        preview_candidates = PREVIEW_CANDIDATES
+    if position is not None:
+        ranked = position_fields | {"ranking_profile"}
+        if not isinstance(position, Mapping) or set(position) not in (
+                position_fields, ranked, ranked | {"preview_candidates"}):
+            _error("research_read_cursor_invalid", "Mathematical discovery continuation has an invalid index binding.")
+        # Never substitute a current default for an authenticated width.
+        preview_candidates = position.get("preview_candidates")
+        if (("preview_candidates" in position and preview_candidates is None)
+                or (query.get("ranking_depth") == "preview" and preview_candidates is None)
+                or (query.get("ranking_depth") == "full" and preview_candidates is not None)):
+            _error("research_read_cursor_invalid", "Invalid Discovery preview binding.")
+    if preview_candidates is not None and (
+            type(preview_candidates) is not int or preview_candidates < 1
+            or (query["matching"] != "description" and not (
+                query["matching"] == "combined" and query.get("ranking_depth") == "preview"))
+            or position is not None and not position.get("ranking_profile")):
+        _error("research_read_cursor_invalid", "Invalid Discovery preview binding.")
     offset = 0 if position is None else position["offset"]
     snapshot = None if position is None else position["snapshot"]
     index_id = None if position is None else position["index_id"]
@@ -913,7 +934,13 @@ def reader_steps(service: Any, selection: Mapping[str, Any], *, cut: int,
                 request[name] = value
         if semantic and ranking_profile is not None:
             request["ranking_profile"] = ranking_profile
+        if preview_candidates is not None:
+            request["candidate_limit"] = preview_candidates
         observed = yield from request_reader(request)
+        if preview_candidates is not None:
+            width = observed.get("candidate_scope", {}).get("candidate_limit_per_channel")
+            if type(width) is not int or width != preview_candidates:
+                raise WorkspaceIntegrityError("Discovery reader changed the semantic preview width")
         observed_profile = observed.get("ranking_profile")
         if semantic and observed_profile is None:
             # Reader releases before the ranking extension implement only the
@@ -946,6 +973,8 @@ def reader_steps(service: Any, selection: Mapping[str, Any], *, cut: int,
             raise WorkspaceIntegrityError("discovery continuation did not advance")
         offset = next_offset
     candidate_scope = dict(observed.get("candidate_scope", {}))
+    if preview_candidates is not None:
+        candidate_scope["preview_candidates"] = preview_candidates
     if external_collection == "mission-archive":
         candidate_scope["edition_scope"] = (
             "Retained published revisions, including superseded and corrected work. "
@@ -962,5 +991,6 @@ def reader_steps(service: Any, selection: Mapping[str, Any], *, cut: int,
     continuation = None if next_offset is None else {
         "index_id": index_id, "snapshot": snapshot, "offset": next_offset, "recipe_id": recipe_id,
         **({"ranking_profile": ranking_profile} if semantic else {}),
+        **({"preview_candidates": preview_candidates} if preview_candidates is not None else {}),
     }
     return result, continuation

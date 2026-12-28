@@ -20,7 +20,8 @@ _KINDS = ("branch", "candidate", "context", "evidence", "strategy")
 _LINK_PREVIEW = 8
 _LIMITS = (
     "A contributor is the participant who submitted that revision. A missing "
-    "attribution is unknown. Helpers, original authors and other contributors "
+    "attribution is unknown. check_holder is a separate executive lookup of present coverage, "
+    "subject to current authority. Helpers, original authors and other contributors "
     "may differ. A case's candidate_contributors names known participants on "
     "the underlying Candidate. Links are direct recorded references. Citation can include "
     "criticism and does not establish use, validity, admission or completeness. "
@@ -46,6 +47,8 @@ def contribution_selection_schema() -> dict[str, Any]:
             "id": {"type": "string", "pattern": (
                 r"^(?:(?:branch|candidate|context|evidence|strategy):[A-Za-z0-9][A-Za-z0-9._:-]{0,191}@[1-9][0-9]*"
                 r"|capture-artifact:raw-capture:[0-9a-f]{48}#(?:0|[1-9][0-9]*))(?![\s\S])")},
+            "since": {"type": "integer", "minimum": 0,
+                      "description": "Exclusive earlier project commit. Follow new scientific revisions newest first."},
             "direction": _enum("incoming", "outgoing"),
             "kinds": _array(_enum(*_KINDS), nonempty=True),
             "revision_scope": _enum("retained_history", "current_at_cut"),
@@ -53,13 +56,13 @@ def contribution_selection_schema() -> dict[str, Any]:
             "cursor": _HISTORICAL_CURSOR,
         }, required=("mode", "purpose")),
         "description": (
-            "Look up a contributor, search for mathematical text, or trace a pinned id in one direction. "
+            "Select a contributor, a since commit, mathematical text or a pinned id in one direction. "
             "Incoming finds references to that exact revision or recorded uses of a capture-artifact handle. "
             "Outgoing follows an owner's references. "
             "Kinds and revision_scope filter the results, never replace the pinned source. "
             "Defaults to retained history. Follow next_cursor even on a sparse page."
         ),
-        "oneOf": [{"required": [k]} for k in ("contributor", "query", "id")],
+        "oneOf": [{"required": [k]} for k in ("contributor", "query", "id", "since")],
         "if": {"anyOf": [{"required": ["id"]}, {"required": ["direction"]}]},
         "then": {"required": ["id", "direction"]},
         "allOf": [{"if": {"required": ["id"], "properties": {"id": {"pattern": r"^capture-artifact:"}}},
@@ -72,7 +75,11 @@ def link_schema() -> dict[str, Any]:
         _CONTEXT_SOURCE_SELECTION, _HISTORICAL_EDGE_PROVENANCE, _TEXT, _array, _closed,
     )
     fields = {**_HISTORICAL_EDGE_PROVENANCE["properties"], "roles": _array(_TEXT)}
-    return _closed({**fields, "selection": _CONTEXT_SOURCE_SELECTION}, required=tuple(fields))
+    return _closed({
+        **fields, "selection": _CONTEXT_SOURCE_SELECTION, "why": _TEXT, "treatment_id": _TEXT,
+        "dependency": _closed({"observed_current": _TEXT, "change_that_matters": _TEXT,
+                               "dependent_judgment": _TEXT}),
+    }, required=tuple(fields))
 
 
 def contribution_result_schema() -> dict[str, Any]:
@@ -89,6 +96,10 @@ def contribution_result_schema() -> dict[str, Any]:
         "standing": _nullable(_TEXT), "current_standing": _nullable(_TEXT),
         "semantic_role": _nullable(_TEXT), "current_excerpts": _array(excerpt_schema()),
         "candidate_contributors": _array(_TEXT),
+        "check_holder": _closed({"operation": {"const": "list"}, "input": _closed({
+            "kind": {"const": "research_decisions"},
+            "focus": _closed({"view": {"const": "coverage"}, "contributor": _TEXT}),
+        })}),
         "canonical_item": _nullable({"type": "object"}),
         "excerpts": _array(excerpt_schema()),
         "links": _array(link_schema()), "links_omitted": {"type": "integer", "minimum": 0},
@@ -121,7 +132,14 @@ def _describe_link(document: Mapping[str, Any], edge: Mapping[str, Any]) -> dict
     if (kind == "context" and document.get("schema_version") == 3 and len(parts) == 5
             and parts[0] == "treatments" and parts[2] == "sources" and parts[4] == "reference"):
         source = document["treatments"][parts[1]]["sources"][int(parts[3])]
-        link = {**edge, "roles": list(source["roles"])}
+        link = {**edge, "roles": list(source["roles"]), "treatment_id": parts[1],
+                "why": source["why"]}
+        if source["dependency"] is not None:
+            from .executive_orientation import retrieval_handle
+            dep = source["dependency"]
+            link["dependency"] = {"observed_current": retrieval_handle(dep["observed_current_reference"]),
+                                  "change_that_matters": dep["change_that_matters"],
+                                  "dependent_judgment": dep["dependent_judgment"]}
         if source["selection"] is not None:
             link["selection"] = deep_thaw(source["selection"])
         return link
@@ -323,6 +341,46 @@ def _semantic_role(kind: str, document: Mapping[str, Any]) -> str | None:
     return value if isinstance(value, str) and value.strip() else None
 
 
+def _delta_hits(service, *, since, cut, kinds, size, position):
+    """Page the authoritative journal, independent of semantic index freshness.
+
+    Resolve immutable members through this Mission's authenticated reader. Never
+    return selectors from another Mission or treat the newest change as the only
+    change to an owner. The caller binds the position and cut to its selection.
+    """
+    from .mission_retrieval import _error
+
+    if type(since) is not int or not 0 <= since <= cut:
+        _error("research_read_selection_invalid", "since must be a project commit between zero and the read cut.")
+    end, last = position if position is not None else (cut, "")
+    if end <= since:
+        return [], None
+    start = max(since, end - 64)
+    page = service._store.read_discovery_change_page(
+        mission_id=service._mission_id, after_project_commit=start,
+        cut_project_commit=end, limit=end - start)
+    hits = []
+    for entry in reversed(page["entries"]):
+        origin = entry["project_commit"]
+        for member in sorted(entry["membership"], key=lambda x: f"{x['kind']}:{x['identity']}@{x['revision']}"):
+            kind, name, revision = member["kind"], member["identity"], member["revision"]
+            if kind not in kinds:
+                continue
+            handle = f"{kind}:{name}@{revision}"
+            if origin == end and last and handle <= last:
+                continue
+            ref = service._store.read_indexed_observation_reference(
+                mission_id=service._mission_id, kind=kind, identity=name, revision=revision,
+                source_project_commit=cut)
+            if ref is None:
+                continue
+            if len(hits) == size:
+                previous, commit = hits[-1]
+                return hits, (commit, previous)
+            hits.append((handle, origin))
+    return hits, ((start, "") if start > since else None)
+
+
 def contributions(
     service: Any, query: Mapping[str, Any], *, cut: int, position: Any,
 ) -> tuple[dict[str, Any], Any]:
@@ -395,6 +453,19 @@ def contributions(
         if kind in {"candidate", "evidence"}:
             navigation = working_record_navigation(service, handle, cut=cut, cache=cache,
                                                    known_current=handle == current_id)
+        # The submission names the authoring participant, not necessarily the
+        # person who can act now. This supplies a selection only. The live
+        # organization reader checks present authority on every lookup.
+        if publisher and (direction == "incoming" or "since" in query):
+            navigation["check_holder"] = {"operation": "list", "input": {
+                "kind": "research_decisions", "focus": {"view": "coverage", "contributor": publisher}}}
+        if direction in ("outgoing", "incoming") and not anchor:
+            # A single source can occur as background and as a premise in
+            # different treatments of the same document. Keep each distinct.
+            links.sort(key=lambda edge: not (edge.get("treatment_id") and "reliance" in edge["roles"]))
+        if "since" in query and kind == "candidate":
+            # Surface typed repairs even after a long list of references.
+            links.sort(key=lambda link: "repair_of" not in link["roles"])
         if kind == "evidence" and document.get("subtype") == INTERMEDIATE_CASE_SUBTYPE:
             navigation["candidate_contributors"] = sorted({
                 c["participant_id"] for c in document["subject"]["contributors"] if c["participant_id"]
@@ -447,6 +518,9 @@ def contributions(
         targets = nsmallest(size + 1, (target for target in outgoing if position is None or target > position))
         hits = [(target, None) for target in targets[:size]]
         next_position = targets[size - 1] if len(targets) > size else None
+    elif "since" in query:
+        hits, next_position = _delta_hits(service, since=query["since"], cut=cut,
+                                          kinds=kinds, size=size, position=position)
     elif "contributor" in query:
         hits, next_position = store.read_scientific_submission_page(
             mission_id=service._mission_id, contributor=query["contributor"],

@@ -6712,6 +6712,12 @@ class _OrganizationRecords(Mapping[tuple[str, str], Mapping[str, Any]]):
         return int(self.connection.execute("SELECT COUNT(*) FROM mission_organization_head WHERE mission_id=?",
                                            (self.mission_id,)).fetchone()[0])
 
+    def assignment_subtree_candidates(self, *, assignment_id: str, responsibility_id: str) -> tuple[str, ...]:
+        """Use the current parent index for the entire affected subtree, including its root."""
+        return _organization_page_keys(self.connection, mission_id=self.mission_id, record_kind="assignment",
+            scope_kind="assignment", scope_id=assignment_id, responsibility_id=responsibility_id,
+            after_id="", limit=-1)
+
     def native_binding_participant_ids(self, *, execution_id: str, native_thread_id: str) -> tuple[str, ...]:
         """Discover exact current binding collisions without loading all participants."""
         result: set[str] = set()

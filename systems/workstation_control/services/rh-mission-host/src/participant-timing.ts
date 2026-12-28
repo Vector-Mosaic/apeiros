@@ -151,3 +151,113 @@ export function timeParticipantStage<T>(timings: ParticipantTimings | undefined,
   try { pending = action() } catch (error) { finish(true); throw error }
   return pending.then(result => { finish(); return result }, error => { finish(true); throw error })
 }
+
+
+// Observe independently of diagnostic publication. Only allowlisted action
+// names and counts leave this window. Includes local errors and cached replies.
+// A successful tool return does not establish a new commit or message receipt.
+function operations(at: number) {
+  return { at, calls: new Map<string, { ok: number; failed: number; max_ms: number }>(),
+    searches: { pages: 0, present: 0, none: 0, unavailable: 0, deferred: 0, other: 0,
+      multiple: 0, partial: 0, resumable: 0, fresh_search_required: 0, unavailable_methods: 0, deferred_methods: 0 } }
+}
+const record = (o: unknown): o is Record<string, unknown> => !!o && typeof o === 'object' && !Array.isArray(o)
+
+export class ToolActivity {
+  private readonly running = new Map<symbol, { action: string; start: number }>()
+  private readonly frames: ReturnType<typeof operations>[] = []
+  private readonly start: number
+  private errors = 0
+  constructor(private readonly time = () => performance.now()) { this.start = time() }
+
+  private frame(now: number) {
+    const at = Math.floor(now / 5000) * 5000
+    while (this.frames.length && this.frames[0]!.at < at - 300000) this.frames.shift()
+    let frame = this.frames.at(-1)
+    if (!frame || frame.at !== at) {
+      frame = operations(at)
+      this.frames.push(frame)
+    }
+    return frame
+  }
+
+  begin(call: DynamicToolCall) {
+    const action = call.tool + '.' + (knownAction(call) ?? 'other')
+    const key = Symbol()
+    const start = this.time()
+    this.running.set(key, { action, start })
+    return (success: boolean) => {
+      if (!this.running.delete(key)) return
+      const now = this.time()
+      const m = this.frame(now).calls
+      const row = m.get(action) ?? { ok: 0, failed: 0, max_ms: 0 }
+      if (success) row.ok++
+      else row.failed++
+      row.max_ms = Math.max(row.max_ms, Math.round(now - start))
+      m.set(action, row)
+    }
+  }
+
+  discovery(output: unknown) {
+    try {
+      if (!record(output) || output.schema_version !== 'mathematical_research.participant_research_read_result.v1'
+        || output.mode !== 'retrieve' || !record(output.result)) return
+      const r = output.result
+      const q = r.mode === 'compare' && record(r.coverage) ? r.coverage.discovery : r
+      if (!record(q)) return
+      const s = this.frame(this.time()).searches
+      const collect = (p: unknown) => {
+        if (!record(p) || p.mode !== 'discover') return
+        s.pages++
+        switch (p.state) {
+          case 'present': case 'none': case 'unavailable': case 'deferred': s[p.state]++; break
+          default: s.other++
+        }
+        const c = p.coverage
+        if (!record(c)) return
+        if (record(c.resume)) s.resumable++
+        if (Array.isArray(c.fresh_search_required) && c.fresh_search_required.length) s.fresh_search_required++
+        if (p.state === 'present' && c.all_responded === false) s.partial++
+        if (!Array.isArray(c.collections)) return
+        if (c.collections.length > 1) s.multiple++
+        for (const group of c.collections) {
+          if (!record(group)) continue
+          for (const item of [group,group.other_method]) if (record(item)) {
+            if (item.state === 'deferred') s.deferred_methods++
+            if (item.state === 'unavailable') s.unavailable_methods++
+          }
+        }
+      }
+      if (q.mode === 'discover_batch' && Array.isArray(q.items)) {
+        for (const item of q.items) if (record(item)) collect(item.result)
+      } else collect(q)
+    } catch { this.errors++ }
+  }
+
+  read(now = this.time()) {
+    this.frame(now)
+    const s = operations(now).searches
+    const m = new Map<string, { ok: number; failed: number; max_ms: number; active: number; oldest_ms: number }>()
+    const find = (action: string) => {
+      let row = m.get(action)
+      if (!row) { row = { ok: 0, failed: 0, max_ms: 0, active: 0, oldest_ms: 0 }; m.set(action, row) }
+      return row
+    }
+    for (const f of this.frames) {
+      for (const k of Object.keys(s) as Array<keyof typeof s>) s[k] += f.searches[k]
+      for (const [action, row] of f.calls) {
+        const out = find(action)
+        out.ok += row.ok
+        out.failed += row.failed
+        out.max_ms = Math.max(row.max_ms, out.max_ms)
+      }
+    }
+    for (const { action, start } of this.running.values()) {
+      const out = find(action)
+      out.active++
+      out.oldest_ms = Math.max(out.oldest_ms, Math.round(now - start))
+    }
+    return { window_ms: Math.round(now - Math.max(this.start, Math.floor(now / 5000) * 5000 - 300000)),
+      discovery: s, tool_returns: Object.fromEntries(m), projection_errors_total: this.errors }
+  }
+}

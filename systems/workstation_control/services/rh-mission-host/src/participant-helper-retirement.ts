@@ -59,7 +59,7 @@ export class ParticipantHelperRetirement {
   }
 
   private execution(executionId: string): ParticipantExecutionRecord {
-    const execution = this.state.snapshot().executions[executionId]
+    const execution = this.state.readExecution(executionId)
     if (!execution) throw new Error('Native helper retirement has no parent execution')
     return execution
   }
@@ -135,6 +135,47 @@ export class ParticipantHelperRetirement {
     native.restoreClosedManagedCustody(helper.nativeThreadId, [closed])
   }
 
+  /** Only the just-read, fully idle, held materialization can avoid another family
+   * traversal. A changed owner, partial helper recovery, an in-flight retirement
+   * or even one possible effect takes the ordinary reconcile and readback path. */
+  heldCensusSettled(id: string, boundary: ParticipantNativeExecution, family: ManagedParticipantState): boolean {
+    const c = family.control
+    if (this.active.has(id) || this.boundary(id) !== boundary || family.executionId !== id
+        || family.freshness !== 'fresh' || !c?.held || c.unsupportedReason
+        || c.helpersCoverage !== 'current_family_incarnation' || c.familyAdmittedTools !== 0
+        || c.familyActiveOwnerOperations !== 0 || c.familyActiveInference !== 0 || c.familyWaitingInference !== 0
+        || family.pendingOwnerOperations || family.uncertainInputs.length || !c.helperMembers
+        || !family.internalHelpers || c.helperMembers.length !== family.internalHelpers.length) return false
+    const execution = this.execution(id)
+    if (execution.nativeCustodyId !== c.custodyId || execution.nativeThreadId !== family.threadId) return false
+    const members = new Map(c.helperMembers.map(member => [member.threadId, member]))
+    if (members.size !== c.helperMembers.length) return false
+    for (const helper of family.internalHelpers) {
+      const member = members.get(helper.threadId)
+      if (!member || helper.executionId !== id || helper.freshness !== 'fresh' || helper.commandCoverage === 'recovered_partial'
+          || helper.internalHelperParentThreadId !== member.parentThreadId || helper.control?.custodyId !== member.custodyId
+          || helper.internalHelperClosed !== member.closed || !helper.control.held) return false
+      members.delete(helper.threadId)
+    }
+    return !this.hasCandidate(execution, family, c.helperMembers)
+  }
+
+  private hasCandidate(execution: ParticipantExecutionRecord, actual: ManagedParticipantState,
+    initialMembers: readonly FamilyMember[]): boolean {
+    const initialClosed = new Set(initialMembers.filter(member => member.closed).map(member => member.threadId))
+    const priorRetirement = execution.lastNativeState?.helper_retirement
+    const priorPending = new Set(object(priorRetirement) && Array.isArray(priorRetirement.pending)
+      ? priorRetirement.pending.filter(object).map(item => item.native_thread_id) : [])
+    return initialMembers.some(member => {
+      const helper = actual.internalHelpers!.find(value => value.threadId === member.threadId)
+      if (member.closed) return !execution.nativeHelpers?.[member.threadId]?.closedNativeCustodies[member.custodyId]
+        || helper?.commandCoverage === 'recovered_partial'
+      return (helper?.control?.helperRetirementEligible !== false || priorPending.has(member.threadId))
+        && !hasOpenDescendant(member.threadId, initialMembers, initialClosed) && helper?.activeTurnId === null && helper.latestTurn !== null
+        && ['completed', 'failed', 'interrupted'].includes(helper.latestTurn.status)
+    })
+  }
+
   private async run(executionId: string): Promise<JsonObject> {
     const closed: string[] = [], pending: JsonObject[] = []
     const result = (): JsonObject => ({ status: pending.length ? 'pending' : 'ready', releaseBlocked: pending.length > 0,
@@ -149,19 +190,7 @@ export class ParticipantHelperRetirement {
         || actual.threadId !== execution.nativeThreadId || actual.executionId !== executionId) {
       pending.push({ reason: 'native_helper_retirement_census_unavailable' }); return result()
     }
-    const initialClosed = new Set(initialMembers.filter(member => member.closed).map(member => member.threadId))
-    const priorRetirement = execution.lastNativeState?.helper_retirement
-    const priorPending = new Set(object(priorRetirement) && Array.isArray(priorRetirement.pending)
-      ? priorRetirement.pending.filter(object).map(item => item.native_thread_id) : [])
-    const candidates = initialMembers.filter(member => {
-      const helper = actual.internalHelpers!.find(value => value.threadId === member.threadId)
-      if (member.closed) return !execution.nativeHelpers?.[member.threadId]?.closedNativeCustodies[member.custodyId]
-        || helper?.commandCoverage === 'recovered_partial'
-      return (helper?.control?.helperRetirementEligible !== false || priorPending.has(member.threadId))
-        && !hasOpenDescendant(member.threadId, initialMembers, initialClosed) && helper?.activeTurnId === null && helper.latestTurn !== null
-        && ['completed', 'failed', 'interrupted'].includes(helper.latestTurn.status)
-    })
-    if (!candidates.length) return result()
+    if (!this.hasCandidate(execution, actual, initialMembers)) return result()
     if (!native.retireManagedHelper || !native.readManagedHelperRetirement) {
       pending.push({ reason: 'native_helper_retirement_capability_unavailable' }); return result()
     }
@@ -198,7 +227,7 @@ export class ParticipantHelperRetirement {
     if (collection.status !== 'ready') { pending.push({ reason: 'native_helper_retirement_output_pending' }); return result() }
     actual = await native.readManagedParticipantState(execution.nativeThreadId!)
     if (actual.pendingOwnerOperations !== 0 || actual.uncertainInputs.length !== 0
-        || this.state.snapshot().materialCustodyFailures.some(failure => failure.execution_id === executionId)) {
+        || this.state.readMaterialCustodyFailures().some(failure => failure.execution_id === executionId)) {
       pending.push({ reason: 'native_helper_retirement_material_or_owner_pending' }); return result()
     }
     if (actual.freshness !== 'fresh' || !actual.control?.held || actual.control.familyAdmittedTools !== 0 || actual.control.familyActiveInference !== 0

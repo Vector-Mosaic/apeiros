@@ -132,6 +132,14 @@ python3 -IB tools/apeiros.py run -- python3 -B -m unittest discover -s systems/m
 `run --` selects the checked local index and executes the exact command
 you give it with your ordinary permissions. It provides no sandbox.
 
+Run the Rust tests from the same checkout. The native index suite leaves
+four opt-in tests ignored by default.
+
+```sh
+cargo test --locked --manifest-path systems/mathematical_research/packages/research_core/native_index_engine/Cargo.toml --lib
+cargo test --locked --manifest-path systems/mathematical_research/services/research-discovery/Cargo.toml
+```
+
 - [Recover an interrupted arithmetic job](../systems/mathematical_research/packages/research_calculations/README.md)
 - [Check finite witnesses with Lean](../systems/mathematical_research/packages/research_lean/README.md)
 - [Inspect release scope and qualification](release.md)

@@ -3,7 +3,7 @@ import test from 'node:test'
 import type { ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
 import { BSD_PROJECT_ID, COLLATZ_PROJECT_ID } from './scientific-project.js'
 import { participantRuntimePolicyText } from './participant-runtime-policy.js'
-import { DISCOVERY_REQUEST_GUIDANCE, discoveryGuidance } from './research-reader-guidance.js'
+import { DISCOVERY_REQUEST_GUIDANCE, EXPLORATION_GUIDANCE, discoveryGuidance } from './research-reader-guidance.js'
 import {
   effectiveParticipantModelRequest,
   participantFormalReviewCollaborationText,
@@ -216,9 +216,10 @@ test('Discovery guidance supplies copyable retrievals with one purpose and batch
   const examples = DISCOVERY_REQUEST_GUIDANCE.match(/\{"mode":"retrieve","selection":\{.*?\}\}(?=\.)/g)
   assert.ok(examples)
   assert.deepEqual(examples.map(text => JSON.parse(text)), [
-    { mode: 'retrieve', selection: { mode: 'discover', purpose: 'Find related work', query: 'search terms' } },
-    { mode: 'retrieve', selection: { mode: 'discover_batch', purpose: 'Compare sources',
-      queries: [{ query: 'first term' }, { query: 'second term' }] } },
+    { mode: 'retrieve', selection: { mode: 'discover', purpose: 'Find a transferable argument',
+      query: 'A bound holds separately for each parameter. What makes the error uniform as the parameter grows?' } },
+    { mode: 'retrieve', selection: { mode: 'discover_batch', purpose: 'Compare approaches',
+      queries: [{ query: 'uniform error bound' }, { query: 'Can one prove cancellation for dependent observations with known marginals?' }] } },
   ])
   assert.match(DISCOVERY_REQUEST_GUIDANCE, /delivery on selection, matching and scope on each query/)
   assert.match(DISCOVERY_REQUEST_GUIDANCE, /hit\.read unchanged as selection under mode="retrieve"/)
@@ -256,7 +257,8 @@ test('continuing workers and their helpers receive current grouped Discovery sco
       assert.match(text, /corpora=\["external"\].*without inherited research/)
       assert.match(text, /source_ids.*project/)
       assert.match(text, /coverage\.collections.*item_offset.*item_count/)
-      assert.match(text, /cursor=next_cursor.*delivery="complete"/)
+      assert.match(text, /coverage\.resume unchanged as selection.*method\.selection, cursor:method\.next_cursor/)
+      assert.match(text, /delivery="early".*delivery="complete".*outer batch/)
       assert.ok(text.includes(assignment))
     }
     assert.strictEqual(original.dynamicTools, current.dynamicTools)
@@ -266,14 +268,21 @@ test('continuing workers and their helpers receive current grouped Discovery sco
   // The first grouped release and fresh tools have exactly the same schema.
   // Only the original description tells us whether the example is visible.
   const fresh = discoveryGuidance(installed, true)
+  assert.match(fresh, /ranking_depth="preview"/)
+  assert.match(fresh, /result\.coverage\.continue_request directly to tools\.rh_mission_research_read.*coverage\.resume unchanged as selection/)
+  assert.match(fresh, /method\.selection, cursor:method\.next_cursor/)
   const earlier = fresh.replace(DISCOVERY_REQUEST_GUIDANCE, '').trim()
-  for (const description of [earlier, fresh]) {
+  const stale = earlier.replace(EXPLORATION_GUIDANCE, 'Indexed text is the default.')
+  for (const description of [stale, earlier, fresh]) {
     const original = opening(installed, description)
     const snapshot = JSON.stringify(original)
     const current = effectiveParticipantModelRequest(original, policy, assignment)
     for (const text of [current.developerInstructions, heldInstructions(current)]) {
       assert.doesNotMatch(text, /predate grouped Discovery|each discover_batch query search all applicable/)
-      assert.equal(text.split(DISCOVERY_REQUEST_GUIDANCE).length - 1, description === earlier ? 1 : 0)
+      assert.equal(text.split(DISCOVERY_REQUEST_GUIDANCE).length - 1, description === fresh ? 0 : 1)
+      assert.equal((description + text).split(EXPLORATION_GUIDANCE).length - 1, 1)
+      assert.match(description + text, /progressive default.*coverage\.resume/)
+      assert.equal(text.includes("supersedes the saved reader defaults"), description === stale)
       assert.equal((description + text).split(DISCOVERY_REQUEST_GUIDANCE).length - 1, 1)
       assert.ok(text.includes(assignment))
     }

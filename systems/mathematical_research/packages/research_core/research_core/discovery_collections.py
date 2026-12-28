@@ -9,18 +9,25 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from itertools import zip_longest
 import json
 import os
 from typing import Any
 
 from . import mission_discovery as reader
+from .mission_bridge_worker import discovery_pause_probe
 from .operation_timing import operation_timing_stage
 from .workspace_store import WorkspaceIntegrityError
 
 
 # This window coalesces near-simultaneous replies after the first result.
-# It never interrupts a single-reader request or a requested complete search.
+# Explicit early/progressive delivery also applies to a single reader.
+# Only a Host hold can shorten complete delivery, including signed followups.
+PAUSE_POLL_SECONDS = 0.25
 EARLY_GRACE_SECONDS = 0.35
+# A page from a different question, or an empty lexical match, cannot
+# decide whether a mathematical question has received anything useful.
+EXPLORATION_GRACE_SECONDS = 10.0
 STATUS_TIMEOUT_SECONDS = 2.0
 PREVIEW_SIZE = 3
 PREVIEW_CHARACTERS = 512
@@ -30,6 +37,10 @@ _DESCRIPTION = {
     "mission-archive": "Published editions of earlier Missions, including working, corrected and superseded material. No authority transfers.",
 }
 _UNAVAILABLE = ("research_discovery_unavailable", "embedding_pressure_deferred")
+# A distinct signed domain from a one-reader cursor, using the same discover
+# request. Keep the caller's actual scope, including *omission* of a selector.
+RESUME_PREFIX = "inquiry."
+
 
 
 def enrolled() -> list[str]:
@@ -70,6 +81,17 @@ def _selected(query: dict, name: str, grouped: bool) -> dict:
     return {**reader.normalize(q), "collection": name}
 
 
+def _automatic(query: dict, names: list[str]) -> bool:
+    """Only unqualified multi-reader exploration changes its matching plan.
+
+    Text syntax, known-source lookup, single-reader selection and legacy
+    cursors retain the pure lexical route. Never guess intent from a purpose,
+    mathematical topic, language, word count or assignment.
+    """
+    return (len(names) > 1 and '"' not in query["query"]
+            and not query.keys() & {"matching", "text_mode", "exclude", "bibliography", "source_ids"})
+
+
 def _index(reply: dict) -> dict:
     index, snapshot = reply.get("index_id"), reply.get("snapshot")
     if not isinstance(index, str) or not index or type(snapshot) is not int or snapshot < 0:
@@ -95,10 +117,13 @@ class _Lane:
 @dataclass
 class _Page:
     selection: dict
+    preview_candidates: int | None = None
+    resume: dict | None = None
     first_binding: dict | None = None
     result: dict | None = None
     position: dict | None = None
     reason: str | None = None
+    standalone: bool = False
 
     def acknowledge(self, message: dict, request: dict) -> dict:
         semantic = request["matching"] in ("description", "combined")
@@ -117,6 +142,10 @@ class _Page:
         return pin
 
     def detach(self) -> None:
+        if self.resume is not None:
+            self.position = self.resume
+            self.reason = "deferred"
+            return
         if self.first_binding is None:
             self.reason = "reader_binding_not_received"
             return
@@ -125,6 +154,8 @@ class _Page:
         self.position = {k: v for k, v in self.first_binding.items()
                          if k != "ranking_profile" or v is not None}
         self.position["offset"] = 0
+        if self.preview_candidates is not None:
+            self.position["preview_candidates"] = self.preview_candidates
         self.reason = "deferred"
 
 
@@ -141,7 +172,10 @@ async def _line(stream: asyncio.StreamReader) -> dict:
 async def _exchange(lane: _Lane, page: _Page, payload: dict, early: bool) -> dict:
     external = None if lane.name == "project" else lane.name
     path = reader.reader_path(external)
-    announce = early and payload["operation"] == "search"
+    # Preserve method identity even when a requested complete ranking
+    # encounters pressure. Only an actual reader acknowledgement can pin it.
+    announce = payload["operation"] == "search" and (
+        early or payload.get("matching") in ("description", "combined"))
     request = {**payload, "announce_selection": True} if announce else payload
     raw = json.dumps(request, ensure_ascii=False, allow_nan=False).encode() + b"\n"
     async with asyncio.timeout(reader.READ_TIMEOUT):
@@ -172,7 +206,8 @@ async def _receive(service: Any, cut: int, page: _Page, lane: _Lane, first: bool
         if lane.binding is None:
             page.reason = "collection_snapshot_unavailable"
             return
-    steps = reader.reader_steps(service, page.selection, cut=cut, position=None, index_binding=lane.binding)
+    steps = reader.reader_steps(service, page.selection, cut=cut, position=page.resume, index_binding=lane.binding,
+                                preview_candidates=page.preview_candidates)
     try:
         reply = None
         while True:
@@ -184,11 +219,23 @@ async def _receive(service: Any, cut: int, page: _Page, lane: _Lane, first: bool
             try:
                 reply = await _exchange(lane, page, payload, early)
             except (OSError, ValueError, UnicodeError):
+                if page.first_binding is not None or page.resume is not None:
+                    page.detach()
                 page.reason = "research_discovery_unavailable"
                 return
     except MissionInterfaceError as exc:
+        if not page.standalone and page.resume is not None and exc.code == "research_read_cursor_invalid":
+            # The group has already passed caller/query/cut authentication.
+            # A reader can retire one of its generations independently. Do
+            # not sign that page again or discard another reader's results.
+            page.reason = "reader_selection_expired"
+            return
         if exc.code not in _UNAVAILABLE:
             raise
+        if page.first_binding is not None or page.resume is not None:
+            # No results from this method have been delivered. Start it at
+            # zero, retaining its exact recipe, depth, snapshot and reader.
+            page.detach()
         page.reason = exc.code
     finally:
         steps.close()
@@ -196,32 +243,63 @@ async def _receive(service: Any, cut: int, page: _Page, lane: _Lane, first: bool
             lane.ready.set()
 
 
-async def _collect(service: Any, cut: int, pages: list[_Page], *, early: bool, catalog: bool = False) -> None:
+async def _collect(service: Any, cut: int, questions: list[list[_Page]], *,
+                   delivery: str, catalog: bool = False) -> None:
+    """Overlap socket work, sharing only the selected generation across questions.
+
+    The first useful reply can shorten the wait for its own question only.
+    While another inquiry still needs time we can keep accepting replies for
+    earlier ones at no extra delay. Do not discard work at an intermediate
+    deadline or cancel a generation announcer with other questions waiting.
+    """
     lanes: dict[str, _Lane] = {}
     pending = {}
     loop = asyncio.get_running_loop()
-    stop = loop.time() + STATUS_TIMEOUT_SECONDS if catalog else None
+    probe = None if catalog else discovery_pause_probe()
+    bounded = delivery != "complete" and not catalog
+    deadline = (loop.time() + STATUS_TIMEOUT_SECONDS if catalog else
+                loop.time() + EXPLORATION_GRACE_SECONDS if bounded else None)
+    stops = [deadline] * len(questions)
+    short = [bounded and (delivery == "early" or not any(
+                 page.selection.get("matching") in ("description", "combined") for page in group))
+             for group in questions]
     try:
-        for page in pages:
-            name = page.selection["collection"]
-            first = name not in lanes
-            if first:
-                lanes[name] = _Lane(name)
-            task = loop.create_task(_receive(service, cut, page, lanes[name], first, early))
-            pending[task] = page
+        for index, pages in enumerate(questions):
+            for page in pages:
+                name = page.selection["collection"]
+                first = name not in lanes
+                if first:
+                    lanes[name] = _Lane(name)
+                lane = lanes[name]
+                if page.resume is not None:
+                    # A signed resumption already knows the generation, even
+                    # when this method's reader cannot answer on this call.
+                    lane.bind(page.resume, page.resume)
+                task = loop.create_task(_receive(service, cut, page, lane, first, bounded or probe is not None))
+                pending[task] = (index, page)
         while pending:
-            timeout = None if stop is None else max(0.0, stop - loop.time())
-            done, _ = await asyncio.wait(pending, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            timeout = None if deadline is None else max(
+                0.0, max(stops[i] for i, _ in pending.values()) - loop.time())
+            interval = timeout
+            if probe is not None and (interval is None or interval > PAUSE_POLL_SECONDS):
+                interval = PAUSE_POLL_SECONDS
+            done, _ = await asyncio.wait(pending, timeout=interval, return_when=asyncio.FIRST_COMPLETED)
             if not done:
-                for task, page in pending.items():
+                parked = probe is not None and probe()
+                if not parked and (timeout is None or timeout > interval):
+                    continue
+                for task, (_, page) in pending.items():
                     task.cancel()
                     page.detach()
-                return
+                    if parked:
+                        page.reason = "mission_parked"
+                break
             for task in done:
                 task.result()
-                page = pending.pop(task)
-                if early and page.result is not None and stop is None:
-                    stop = loop.time() + EARLY_GRACE_SECONDS
+                i, page = pending.pop(task)
+                if short[i] and page.result is not None and page.result["items"]:
+                    short[i] = False
+                    stops[i] = min(deadline, loop.time() + EARLY_GRACE_SECONDS)
     finally:
         for task in pending:
             task.cancel()
@@ -266,7 +344,7 @@ def _summary(declarations: list[dict]) -> dict:
 @operation_timing_stage("read_discovery")
 def _status(service: Any, cut: int, purpose: str, *, compact: bool) -> list[dict]:
     pages = [_Page({"mode": "discovery_status", "purpose": purpose, "collection": name}) for name in enrolled()]
-    asyncio.run(_collect(service, cut, pages, early=False, catalog=True))
+    asyncio.run(_collect(service, cut, [pages], delivery="complete", catalog=True))
     statuses = []
     for page in pages:
         name = page.selection["collection"]
@@ -305,13 +383,22 @@ def _envelope(query: dict, cut: int, *, state: str, items: list, coverage: dict,
 def _page_result(page: _Page, cut: int, sign) -> dict:
     result = page.result
     if result is None:
-        pin = page.first_binding or {}
+        pin = page.first_binding or page.resume or {}
         result = _envelope(page.selection, cut, state="deferred" if page.position else "unavailable",
                            coverage={"reason": page.reason, "index_id": pin.get("index_id")},
                            snapshot=pin.get("snapshot"), recipe=pin.get("recipe_id"),
                            method={"ranking_profile": pin.get("ranking_profile")}, items=[])
     if page.position is not None:
         result["next_cursor"] = sign(page.selection, page.position)
+    elif page.result is None:
+        # There is no authority to issue a cursor before acknowledgement.
+        # Retrying an automatic preview must not silently buy a deep search.
+        retry = dict(page.selection)
+        if page.preview_candidates is not None:
+            retry["ranking_depth"] = "preview"
+        result["coverage"]["fresh_search"] = retry
+    if page.preview_candidates is not None:
+        result["candidate_scope"]["preview_candidates"] = page.preview_candidates
     return result
 
 
@@ -380,43 +467,143 @@ def _preview(hit: dict, name: str, query: str) -> dict:
     return lead
 
 
-def _grouped(query: dict, cut: int, scope: str, pages: list[_Page], sign) -> dict:
-    groups, hits = [], []
+def _route(page: _Page, cut: int, sign) -> tuple[dict, list]:
+    result = _page_result(page, cut, sign)
+    coverage = dict(result["coverage"])
+    declarations = coverage.pop("declared_input_groups", [])
+    coverage.pop("declaration_format", None)
+    coverage.pop("project_commit_cut", None)
+    if declarations:
+        coverage["declared_scope"] = _summary([
+            {**group["shared"], **item} for group in declarations for item in group["declarations"]
+        ])
+    details = None
+    if result["items"]:
+        position = {"index_id": coverage["index_id"], "snapshot": result["snapshot"],
+                    "recipe_id": result["recipe_id"], "offset": 0}
+        if page.selection["matching"] in ("description", "combined"):
+            position["ranking_profile"] = result["candidate_scope"]["ranking_profile"]
+        if page.preview_candidates is not None:
+            position["preview_candidates"] = page.preview_candidates
+        details = sign(page.selection, position)
+    route = {"state": result["state"], "snapshot": result["snapshot"],
+             "recipe_id": result["recipe_id"], "candidate_scope": result["candidate_scope"],
+             "index_id": coverage.pop("index_id", None), "coverage": coverage,
+             "selection": page.selection, "details_cursor": details, "next_cursor": result["next_cursor"]}
+    return route, result["items"]
+
+
+def _interleave(routes: list[tuple[dict, list]], limit: int) -> list[dict]:
+    """Keep a single bounded preview. Match only identical qualified passages.
+
+    One channel may group other occurrences under a lead. Keep the actual
+    representative, its notices and its own match basis intact. Both full
+    pages can be reopened even when only one preview fits.
+    """
+    methods: dict[str, list[str]] = {}
+    for route, items in routes:
+        for hit in items:
+            methods.setdefault(hit["read"]["handle"], []).append(route["selection"]["matching"])
+    leads = {}
+    for row in zip_longest(*(items for _, items in routes)):
+        for hit in row:
+            if hit is not None:
+                key = hit["read"]["handle"]
+                leads.setdefault(key, {**hit, "found_by": methods[key]})
+                if len(leads) == limit:
+                    return list(leads.values())
+    return list(leads.values())
+
+
+def _grouped(query: dict, cut: int, scope: str, pages: list[_Page], sign, *, delivery: str) -> dict:
+    readers = {}
     for page in pages:
-        result = _page_result(page, cut, sign)
-        coverage = dict(result["coverage"])
-        declarations = coverage.pop("declared_input_groups", [])
-        coverage.pop("declaration_format", None)
-        coverage.pop("project_commit_cut", None)
-        if declarations:
-            coverage["declared_scope"] = _summary([
-                {**group["shared"], **item} for group in declarations for item in group["declarations"]
-            ])
-        name = page.selection["collection"]
-        details = None
-        if result["items"]:
-            position = {"index_id": coverage["index_id"], "snapshot": result["snapshot"],
-                        "recipe_id": result["recipe_id"], "offset": 0}
-            if page.selection["matching"] in ("description", "combined"):
-                position["ranking_profile"] = result["candidate_scope"]["ranking_profile"]
-            details = sign(page.selection, position)
-        groups.append({"collection": name, "corpora": page.selection["corpora"],
-                       "item_offset": len(hits), "item_count": len(result["items"]),
-                       "state": result["state"], "snapshot": result["snapshot"],
-                       "recipe_id": result["recipe_id"], "candidate_scope": result["candidate_scope"],
-                       "index_id": coverage.pop("index_id", None), "coverage": coverage,
-                       "selection": page.selection, "details_cursor": details, "next_cursor": result["next_cursor"]})
-        hits.extend(_preview(hit, name, page.selection["query"]) for hit in result["items"])
-    states = [group["state"] for group in groups]
-    return _envelope(query, cut, state=_overall(states), items=hits,
-        coverage={"scope": scope, "collections": groups,
-                  "all_responded": all(s in ("present", "none") for s in states)},
-        method={"procedure": "independent_collection_order",
-                "meaning": "Each group's item_offset and item_count select its leads. Scores are local to that reader. "
-                           "Check discovery_status for full coverage and limitations. An empty page proves no exclusion.",
-                "continuation": "Use the group's selection plus cursor set to details_cursor for full passages, members, "
-                                "notices and ranking detail or next_cursor to advance or collect a deferred first page. "
-                                "Each preview's read opens its exact passage. Excerpts are incomplete."})
+        readers.setdefault(page.selection["collection"], []).append(_route(page, cut, sign))
+    groups, hits, states = [], [], []
+    automatic = len(pages) > len(readers)
+    for name, routes in readers.items():
+        states.extend(r["state"] for r, _ in routes)
+        if automatic:
+            # Surface a useful page first, otherwise a continuation or a
+            # concrete gap before declaring an empty search. Prefer the
+            # description on ties. Never compare scores across methods.
+            order = ("present", "deferred", "unavailable", "none")
+            routes.sort(key=lambda pair: (order.index(pair[0]["state"]),
+                                          pair[0]["selection"]["matching"] == "text"))
+        primary, items = routes[0]
+        selection = primary["selection"]
+        if len(routes) > 1:
+            other, _ = routes[1]
+            primary["other_method"] = other
+            items = _interleave(routes, selection["page_size"])
+        groups.append({"collection": name, "corpora": selection["corpora"],
+                       "item_offset": len(hits), "item_count": len(items), **primary})
+        hits.extend(_preview(hit, name, selection["query"]) for hit in items)
+    method = {"procedure": "independent_collection_order",
+              "meaning": "Each group's item_offset and item_count select its leads. Scores are local to that reader. "
+                         "Check discovery_status for full coverage and limitations. An empty page proves no exclusion.",
+              "continuation": "Use each selection with cursor set to details_cursor for the full page and notices, "
+                              "or next_cursor for a deferred or later page. Without a cursor, coverage.fresh_search "
+                              "retries only the missing method at a new cut. A pressure deferral leaves the inquiry "
+                              "open. Each preview's read opens its exact passage."}
+    if automatic:
+        method.update(procedure="parallel_text_and_description",
+                      matching="Collections with two methods interleave their previews. See found_by. "
+                               "Check both the group and other_method for state, selection and cursors. "
+                               "Each details_cursor opens that method's first page, including omitted hits. "
+                               "Description previews use a smaller candidate pool. For deeper ranking start a "
+                               "fresh search with matching=description.")
+    coverage = {"scope": scope, "collections": groups, "delivery": delivery,
+                "all_responded": all(s in ("present", "none") for s in states)}
+    # Pack only undelivered, acknowledged first pages. A next page after a
+    # successful result belongs to its own method, never to the missing set.
+    remaining = [[p.selection["collection"], p.selection["matching"], p.position]
+                 for p in pages if p.result is None and p.position is not None]
+    if remaining:
+        selector = {**query, "delivery": "complete"}
+        coverage["resume"] = {**selector, "cursor": RESUME_PREFIX + sign(selector, {"remaining": remaining}, grouped=True)}
+        method["continuation"] = ("Pass coverage.resume as the retrieve selection to collect the outstanding "
+                                  "bound pages together. It waits for their replies. " + method["continuation"])
+    if any(p.result is None and p.position is None for p in pages):
+        coverage["fresh_search_required"] = [
+            {"collection": p.selection["collection"], "matching": p.selection["matching"], "reason": p.reason}
+            for p in pages if p.result is None and p.position is None]
+    return _envelope(query, cut, state=_overall(states), items=hits, coverage=coverage, method=method)
+
+
+@operation_timing_stage("read_discovery")
+def resume(service: Any, query: dict, *, cut: int, position: dict, sign) -> dict:
+    """Reopen one authenticated inquiry. Never re-enumerate the default scope."""
+    pages = []
+    for name, matching, start in position["remaining"]:
+        selection = _selected({**query, "matching": matching}, name, True)
+        page = _Page(selection, preview_candidates=start.get("preview_candidates"), resume=start)
+        pages.append(page)
+    delivery = query.get("delivery", "complete")
+    asyncio.run(_collect(service, cut, [pages], delivery=delivery))
+    return _grouped(query, cut, "remaining", pages, sign, delivery=delivery)
+
+
+def single_page(service: Any, query: dict, *, cut: int, position, delivery: str, sign) -> dict:
+    """One exact method. Verify the ordinary cursor before entering this path."""
+    width = (position.get("preview_candidates") if isinstance(position, dict)
+             else reader.PREVIEW_CANDIDATES if query.get("ranking_depth") == "preview" else None)
+    page = _Page({"collection": "project", **query}, preview_candidates=width,
+                 resume=position, standalone=True)
+    asyncio.run(_collect(service, cut, [[page]], delivery=delivery))
+    return _single_result(page, cut, sign)
+
+
+def _single_result(page: _Page, cut: int, sign) -> dict:
+    result = _page_result(page, cut, sign)
+    if result["state"] == "deferred":
+        result["coverage"]["resume"] = {**page.selection, "cursor": result["next_cursor"]}
+        if page.standalone:
+            # Top-level research-read states use "unavailable" for every
+            # unanswered search. Keep method-level deferral in coverage.
+            result["coverage"]["method_state"] = result["state"]
+            result["state"] = "unavailable"
+    return result
 
 
 def explore(service: Any, query: dict, *, cut: int, sign) -> dict | None:
@@ -435,7 +622,16 @@ def explore(service: Any, query: dict, *, cut: int, sign) -> dict | None:
         scope, names = _scope(selection)
         if scope is None and not batch:
             return None
-        plans.append((selection, scope, [_Page(_selected(selection, name, scope is not None)) for name in names]))
+        width = reader.PREVIEW_CANDIDATES if selection.get("ranking_depth") == "preview" else None
+        pages = [_Page(_selected(selection, name, scope is not None), preview_candidates=width)
+                 for name in names]
+        if scope and _automatic(selection, names):
+            # Bind using the inference-free path. The other searches on this
+            # reader use that exact generation, including mixed batches.
+            pages.extend(_Page(_selected({**selection, "matching": "description"}, name, True),
+                               preview_candidates=reader.PREVIEW_CANDIDATES)
+                         for name in names)
+        plans.append((selection, scope, pages))
     return _run_plans(service, query, plans, cut=cut, sign=sign)
 
 
@@ -445,7 +641,9 @@ def _run_plans(service: Any, query: dict, plans: list, *, cut: int, sign) -> dic
     pages = [page for _, _, group in plans for page in group]
     names = {page.selection["collection"] for page in pages}
     one = len(names) == 1
-    if one and all(scope is None for _, scope, _ in plans):
+    delivery = query.get("delivery", "complete" if one else "progressive")
+    if (one and delivery == "complete" and discovery_pause_probe() is None
+            and all(scope is None for _, scope, _ in plans)):
         # Preserve single-index batches, including the scoped operator and
         # deployments with only the project reader. Each query is rechecked.
         binding = None
@@ -454,11 +652,12 @@ def _run_plans(service: Any, query: dict, plans: list, *, cut: int, sign) -> dic
                                                           position=None, index_binding=binding)
             binding = _index({"index_id": page.result["coverage"]["index_id"], "snapshot": page.result["snapshot"]})
     else:
-        asyncio.run(_collect(service, cut, pages, early=not one and query.get("delivery") != "complete"))
+        asyncio.run(_collect(service, cut, [group for _, _, group in plans], delivery=delivery))
 
     answers = []
     for index, (entry, scope, group) in enumerate(plans):
-        result = (_grouped(entry, cut, scope, group, sign) if scope else _page_result(group[0], cut, sign))
+        result = (_grouped(entry, cut, scope, group, sign, delivery=delivery)
+                  if scope else _single_result(group[0], cut, sign))
         if not batch:
             return result
         answers.append({"query_index": index, "selection": entry if scope else group[0].selection,
@@ -475,4 +674,4 @@ def _run_plans(service: Any, query: dict, plans: list, *, cut: int, sign) -> dic
                      items=answers, snapshot=shared.get("snapshot"),
                      coverage={**shared, "snapshots": snapshots, "current_source_authority": "rechecked_by_core_for_each_query"},
                      method={"procedure": "independent_first_pages",
-                             "continuation": "Continue each query or collection using its own selection and next_cursor with discover."})
+                             "continuation": "Use each result.coverage.resume for its missing pages. Each method retains its own later pages."})

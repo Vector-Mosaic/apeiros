@@ -436,12 +436,13 @@ _SCIENTIFIC_EXPOSURE = _closed({"context_id": _SCIENTIFIC_EXPOSURE_CONTEXT_ID, "
 _SCIENTIFIC_SOURCE = _closed({
     "reference": _EXACT_OWNER_REFERENCE,
     "selection": _nullable(_CONTEXT_SOURCE_SELECTION),
-    "roles": _array(_enum("history", "recognition", "reliance"), nonempty=True),
-    "why": _TEXT,
-    "dependency": _nullable(_closed({
+    "roles": {**_array(_enum("history", "recognition", "reliance"), nonempty=True),
+              "description": "Use reliance when a conclusion needs this step, recognition for relevance or comparison, history for provenance. Combine roles when appropriate."},
+    "why": {**_TEXT, "description": "Identify the part used and what would change if it failed. Distinguish inspiration or criticism."},
+    "dependency": {**_nullable(_closed({
         "observed_current_reference": _EXACT_OWNER_REFERENCE,
         "change_that_matters": _TEXT, "dependent_judgment": _TEXT,
-    })),
+    })), "description": "Use null for a fixed source, even with reliance. Supply the separate current-head guard only if the judgment requires it."},
 })
 
 
@@ -957,14 +958,16 @@ def _root_query_schema(mode: str, properties: Mapping[str, Any], *, required: Se
 
 _DISCOVERY_COLLECTION = {**_enum("project", "shared-library", "mission-archive"),
     "description": "Select one reader. Project contains local work and acquired literature, shared-library contains published sources, mission-archive contains enrolled earlier research including working and corrected material. Keep the collection on reads and continuations. No claim or authority transfers."}
-_DISCOVERY_DELIVERY = {**_enum("early", "complete"),
-    "description": "Early by default. In a multi-collection search, continue a slow reader using its deferred group's selection and next_cursor. Choose complete to wait for all responses."}
+_DISCOVERY_DELIVERY = {**_enum("early", "complete", "progressive"),
+    "description": "One collection waits by default. Multiple collections default to progressive delivery. Early shortens the wait after useful leads. A Mission hold can defer pending pages even on complete delivery. Pass result.coverage.resume unchanged as selection for the outstanding bound pages."}
 _DISCOVERY_QUERY_PROPERTIES = {
     "collection": _DISCOVERY_COLLECTION,
     "collections": {**_array(_DISCOVERY_COLLECTION, nonempty=True),
         "description": "Select a distinct list instead of collection. With neither, explore all applicable enrolled collections. Use coverage.collections for per-collection item_offset, item_count, state, selection and next_cursor. Use usage to see current coverage."},
-    "query": {**_TEXT, "description": "Text matching defaults to whitespace-separated literal terms; double quotes group an exact phrase. No synonym inference. Inspect original mathematics before reliance."},
-    "matching": {**_enum("text", "literal", "description", "combined"), "description": "Defaults to text: indexed lexical matching without embedding inference. Literal preserves whole-query substring semantics. Choose text, vector (description) or both (combined or separate queries) according to the mathematical need, in any useful order. Vector may be the first or only search; neither route is mandatory."},
+    "query": {**_TEXT, "description": "For new mathematics describe the operation, constraints and needed conclusion in ordinary language. Leave scope open to find methods in other fields. For known work use terms or double-quoted phrases. Check the original argument."},
+    "matching": {**_enum("text", "literal", "description", "combined"), "description": "Omit for parallel text and vector previews across multiple collections. One reader, double quotes or text filters default to text. Choose text for indexed terms without inference, literal for a whole substring, description for deeper semantic ranking or combined for semantic plus whole substring. Each method has its own continuation."},
+    "ranking_depth": {**_enum("preview", "full"),
+        "description": "Only with explicit description or combined. Choose preview for quick first leads in any scope. Full is the existing deeper default. Delivery controls waiting separately."},
     "text_mode": {**_enum("all", "any"), "description": "Text only. Require all clauses (default) or any clause; ranking exposes matched clauses and proximity, not mathematical applicability."},
     "exclude": {**_array(_TEXT, nonempty=True), "description": "Text only. Exclude passages containing any of these literal phrases."},
     "bibliography": {**_closed({
@@ -988,6 +991,9 @@ def _discovery_selections(*, observation: bool) -> list[dict[str, Any]]:
             "query", "matching", "text_mode", "exclude", "bibliography", "revision_scope",
         )}
         query["collection"] = collection
+        query["matching"] = {**query["matching"], "description":
+            "Single-reader observation defaults to text. Literal selects a whole substring. "
+            "Description selects vector ranking. Combined adds literal matching to vector ranking."}
         for name in ("corpora", "source_ids"):
             query[name] = {k: v for k, v in _DISCOVERY_QUERY_PROPERTIES[name].items() if k != "description"}
         status_collection = collection
@@ -999,7 +1005,7 @@ def _discovery_selections(*, observation: bool) -> list[dict[str, Any]]:
         status_collection = {**collection, "description": "Omit for all configured readers and their individual coverage."}
         query = batch_query = _DISCOVERY_QUERY_PROPERTIES
         delivery = {"delivery": _DISCOVERY_DELIVERY}
-        batch_description = "Independent first pages at one scientific cut and one snapshot per reader. Each query can select its own collections and matching. Only explicit description or combined matching uses embeddings. Continue individual groups with discover."
+        batch_description = "Independent first pages at one scientific cut and one snapshot per reader. Each query can select its own collections and matching. Unqualified multi-reader questions include vector previews. Pass result.coverage.resume as selection to recover that question’s pending bound pages. Each method retains its own details and later pages."
     return [
         _root_query_schema("discover", {**query, **delivery}, required=("query",)),
         _closed({"mode": {"const": "discover_batch"}, "purpose": _TEXT, **delivery,
@@ -1199,6 +1205,13 @@ _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
                     "evidence_id": _EVIDENCE_RECORD_ID,
                     "capture_scopes": _array(_CAPTURE_SCOPE, nonempty=True),
                     "interpretation": _TEXT,
+                    "source_comparisons": {**_array(_closed({
+                        "citation": _TEXT, "edition": _nullable(_TEXT), "locator": _TEXT,
+                        "argument": _TEXT, "application": _TEXT, "consequence": _TEXT,
+                    }), nonempty=True), "description": (
+                        "Optional authored mathematical comparisons. Identify the source, edition (null if "
+                        "unknown) and passage. Explain the step, compatibility or attempted adaptation and "
+                        "what follows or fails. Cite a precise source ID when known. Verification is separate.")},
                     "scope": _TEXT,
                     "strength": _enum(*_DIRECT_EVIDENCE_STRENGTHS),
                     "limitations": _TEXTS,
@@ -1745,7 +1758,7 @@ _SOURCE_EVIDENCE_QUALIFICATION = {"oneOf": [
     _closed({"subtype": {"const": subtype}, "subject": (
         _closed({**subject["properties"], **{field: {} for field in (
             "objects", "hypotheses", "domain", "normalization", "quantifiers",
-            "parent_bet_outcome", "standing",
+            "parent_bet_outcome", "standing", "source_comparisons",
         )}}, required=subject["required"])
         if subtype == "evidence_meaning" else subject),
         "exact_scope": {}, "rigor": {}, "limitations": {}, "non_inferences": {}})
@@ -2609,13 +2622,16 @@ _OPERATIONS = (
             "A subject with a separately reviewed proof criterion includes that criterion and its standing. "
             "Use captures with exact thread_ids filters and page_size/cursor paging when "
             "selecting several capture descriptors. Read consumes only exact selected handles. "
-            "For acquired literature and retained bodies, discover defaults to fast indexed text "
-            "matching: whitespace terms or double-quoted phrases, text_mode all/any, optional "
-            "literal exclusions and bibliography filters. Explore all applicable installed collections by default. "
-            "discover_batch returns independent first pages at one cut with per-collection continuations. "
-            "Choose text, description/vector or combined matching according to the mathematical need, "
-            "in any useful order. Use vector search for promising cross-wording mathematical descriptions "
-            "or connections; no prior text query is required, and neither route is mandatory. "
+            "For a known Mission record use read, search or internal Discovery. For a new method, analogy "
+            "or possible precedent, describe what is known, what must follow and what blocks it. Leave "
+            "discover unscoped to explore all applicable collections with parallel text and vector previews. "
+            "Respect independent openings. Explicit scope is preserved. Each discover_batch query chooses "
+            "its own scope and matching. Check each group and other_method for separate states and cursors. "
+            "Choose text for indexed terms without inference, description for deeper vector ranking, "
+            "literal for a whole substring or combined for literal plus vector. "
+            "With description or combined use ranking_depth=preview for fast leads in any scope. "
+            "Pass result.coverage.resume as the selection for missing bound pages, or copy one returned "
+            "method selection together with its own cursor. "
             "Use source_read for exact context and original pages; search ranking is not "
             "mathematical applicability or proof."
         ),
@@ -2685,6 +2701,7 @@ _OPERATIONS = (
             "Create attributable Evidence by interpreting preserved material within your assignment. "
             f"For strength, choose one of {', '.join(_DIRECT_EVIDENCE_STRENGTHS)}. "
             "State the precise mathematical conclusion in interpretation and its hypotheses and range in scope. "
+            "Use optional source_comparisons for an adapted argument, inspiration or failed transfer. "
             "Revising an existing Evidence identity requires its maintenance scope. Role1 or a holder "
             "of that scope can use rh_mission_organization grant_maintenance. A native helper can ask "
             "its parent to arrange the grant for the parent's participant or pass the revision to the maintainer. A distinct "

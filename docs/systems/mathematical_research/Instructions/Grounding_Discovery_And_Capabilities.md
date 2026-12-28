@@ -65,9 +65,31 @@ These are reads. They cannot change scientific standing or direct work.
 | What did this participant submit, including without a Candidate? | `{"mode":"contributions","purpose":"Find a construction that survived the failed proof","contributor":"<exact participant ID>"}` |
 | Who later referred to this Evidence? | `{"mode":"contributions","purpose":"Investigate subsequent uses and challenges","id":"evidence:second@2","direction":"incoming"}` |
 
-For `compare`, you can combine `ids` with `query` to place suggestions
-beside known arguments. For `contributions`, choose one of a submitter,
-a text `query` or a pinned `id` with a direction. Use `direction: "outgoing"`
+For `compare`, use `query` for internal suggestions or `queries` for a
+Discovery batch. You can place either beside `ids` or selected `parts`.
+For example, to test a possible transfer, replace the example identities
+and wording in this retrieval selection.
+
+```json
+{
+  "mode": "compare",
+  "purpose": "Check whether these steps require the same hypothesis",
+  "parts": [
+    {"id":"context:first@2","treatment_id":"extension"},
+    {"id":"candidate:second@3","field":"limitations","index":0}
+  ],
+  "queries": [{"query":"extend a local estimate with constants independent of the domain"}]
+}
+```
+
+Use the exact revision. A named scientific field can select a zero-based
+list index and a character offset in its text. Read any truncated passage.
+The author supplies the question. Discovery receives only its own queries.
+Follow `coverage.discovery.items` as in a batch. Use each collection's
+`discover` selection and cursor to continue it separately.
+
+For `contributions`, choose a submitter, a text `query`, an exclusive
+project commit `since`, or a pinned `id` with a direction. Use `direction: "outgoing"`
 to follow that revision's references. Earlier revisions are included by
 default. A submitter can be preserving someone else's work. Credit the
 original contributors where known, including helpers. Leave gaps explicit.
@@ -81,9 +103,9 @@ or a stopped assignment alone cannot establish abandonment.
 An ordinary read may include `source_checks` beside its items. Follow a
 notice's `inspect` selection to compare the cited revision with any newer
 one. An excerpt about a failure or withdrawal describes the cited version.
-The preview checks up to eight distinct direct scientific references across
-the reply. If `remaining` is positive, use outgoing contributions for the
-relevant exact records. Even a complete preview can miss an objection in
+The preview checks up to eight distinct direct references, declared
+Context premises first. Check `recorded_links` for the exact role and step,
+`uses` for subsequent work and `inspect_remaining` for longer lists. Even a complete preview can miss an objection in
 another author's work. Check incoming references and the argument itself
 when its validity matters.
 
@@ -104,6 +126,13 @@ use `discovery_status` across all collections or name one with `collection`.
 For recent internal work, compare your `project_commit_cut` with the
 `indexed_project_commit` declared for your Mission and Store root. If the feed lags, Mission search and
 exact Mission Store reads can reach work newer than the Discovery watermark.
+
+A correction, a prior calculation or a possible duplicate in this Mission
+is often best recovered directly. The question of whether a method exists
+or an idea is new reaches beyond those records. For those questions leave
+the collection open when appropriate. If a local label is all you have,
+open the argument and restate the missing step without relying on the label.
+An incomplete index cannot exclude earlier work.
 
 When the useful idea might have a different name elsewhere, describe the
 operation, hypotheses and obstruction in terms another field would recognize.
@@ -140,8 +169,9 @@ independence.
 Give the selection a nonempty `purpose` describing the question. A single
 `discover` takes `query` and optionally `page_size` (the hit count, never
 `limit`). A `discover_batch` shares one purpose. Each query chooses its own
-scope, matching method and page size. For example, compare a broad text search
-with a description search limited to literature.
+scope, matching method and page size. For instance, compare a local check
+with a question that does not assume the name of a solution. Use this
+combination only when exposure to prior work is appropriate.
 
 ```json
 {
@@ -150,17 +180,34 @@ with a description search limited to literature.
     "mode": "discover_batch",
     "purpose": "Check which bounds hold uniformly as the parameter varies",
     "queries": [
-      {"query": "uniform bound", "page_size": 3},
-      {"corpora": ["external"], "matching": "description", "query": "What keeps the error bounded as the parameter grows?", "page_size": 3}
+      {"corpora": ["internal"], "query": "uniform bound", "page_size": 3},
+      {"query": "Each transformation has known marginal behavior. Shared inputs make the steps dependent. When can cancellation be uniform in the number of steps?", "page_size": 3}
     ]
   }
 }
 ```
 
-By default, ready pages can arrive early. Set `delivery: "complete"` on
-`discover` or the outer `discover_batch` selection to wait. For a batch,
-each entry of `result.items` contains `query_index`, `selection` and its
-own `result`. Read each query separately.
+Multiple collections default to progressive delivery. One collection
+defaults to waiting for its page. Explicit early and progressive delivery
+also work with one collection, including a continuation. Set `delivery` on
+`discover` or the outer `discover_batch`. During a Mission pause even a
+complete request may return the available pages and defer the rest.
+An unresolved page says nothing about the presence of matches.
+Each batch entry in
+`result.items` has `query_index`, `selection` and its own `result`.
+When missing pages could change the inquiry, a partial answer can offer
+`coverage.continue_request`. Pass it directly to the reader in this same
+thread. For example, with `answer` the individual question's result,
+
+```js
+const more = JSON.parse(await tools.rh_mission_research_read(answer.coverage.continue_request))
+```
+
+This waits for the outstanding bound pages together. Keep earlier results.
+After restart, expiry or when no shortcut is offered, use that question's
+`coverage.resume` unchanged as `selection` under `mode: "retrieve"` if
+available. Check `fresh_search_required` for methods needing a separate
+new search.
 
 In a grouped result, `coverage.collections` identifies each collection's
 state and slice of `items` by `item_offset` and `item_count`. Rankings and
@@ -169,12 +216,33 @@ snapshots are per collection. `present` means the reader returned hits.
 leave the question open. For a deferred first page or a further page, use
 `{...group.selection, cursor: group.next_cursor}` from that collection
 when supplied. This continues just that search at the same scientific cut.
+Even the first reply can take too long. A deferred bound method can be
+resumed independently. When binding failed, `coverage.fresh_search` supplies
+a new selection that can see a later snapshot. Check both methods before
+drawing conclusions. A pressure refusal leaves the mathematical question open.
 The first view previews up to three leads per collection by default. An
 excerpt can omit decisive conditions. Use the lead's `read` to open its
 passage. Use `{...group.selection, cursor: group.details_cursor}` when
 supplied for the full page with related matches and their own qualifications.
 For a single collection use the ordinary `discover` selection with its
 `result.next_cursor`. Keep the returned scope on exact reads.
+
+An ordinary multi-collection question returns a mix of indexed terms and
+vector leads. Inspect the preview's `found_by`. Inspect the group's
+`other_method` as well as the group itself. Each supplies its own selection,
+state and cursors. A present text hit can coexist with a pending vector
+page. Use the relevant `details_cursor` to see omitted hits or `next_cursor`
+to collect a deferred page. For deeper semantic ranking ask a fresh question
+with `matching: "description"`. Check the selected reader and snapshot again.
+
+For a quick semantic search within one reader or corpus, use
+`matching: "description"` with `ranking_depth: "preview"`. This also works
+with `combined` and on individual batch queries. Full ranking can take
+minutes. Use that depth when it helps. Waiting for complete replies is a
+separate choice. A smaller page alone does not reduce ranking work.
+Continue a specific pending method with
+`{...method.selection, cursor: method.next_cursor}` from that same
+group or its `other_method`. Keep its exact scope and matching options.
 
 The archive can include exploratory records, working documents, failures
 and withdrawn conclusions. Follow a hit's `read`, `passage_navigation` and indexed
@@ -188,14 +256,16 @@ proof authority here. Choose when exposure helps an independent formulation.
 Text and vector coverage advance independently. A vector result's selected
 indexed and embedded passage counts show how much of that scope had vectors.
 Choose text, vector or both in any useful order. Neither is compulsory.
-**Discovery text search** is the fast, inference-free default. Quote exact
+**Discovery text search** (`matching: "text"`) runs without inference.
+It remains the default for a single reader, double quotes or text filters. Quote exact
 phrases. Use `text_mode` (`all` or `any`), `exclude` and `bibliography`
 only with text matching. Explicit `matching: "literal"` searches for the
 whole query as a substring. **Discovery vector search**
 (`matching: "description"`) can be the first or only search when wording
 or representation varies or an unexpected connection could help. **Combined
-discovery search** (`matching: "combined"`) uses both match bases in one
-query. Follow promising results, reformulate when useful and assess the
+discovery search** (`matching: "combined"`) ranks a whole-query substring
+alongside semantic matches. The automatic preview instead uses separate
+indexed term and vector searches. Follow promising results, reformulate when useful and assess the
 mathematics at the source.
 
 Inside Code Mode, `JSON.parse(await tools.rh_mission_research_read(request))`
@@ -214,6 +284,12 @@ the exact source. Formal Evidence titles can contain a bare Evidence identity.
 You determine their mathematical meaning and usefulness. Treat text matches and semantic rankings
 as leads, not mathematical warrant or applicability judgments. Judge this route
 by useful discovery and total time, not an obligation to use the available model.
+
+When an encounter changes what you can do, give the exact source ID,
+versioned reference or archive record and the consequential step together
+in the relevant argument or decision. Describe how the conditions transfer
+or what failed. This can be a useful reason to reconsider work even when
+there is no theorem to file. Routine searches need no report.
 
 `source_read` follows exact passage/context, original identity or page-image
 selections.

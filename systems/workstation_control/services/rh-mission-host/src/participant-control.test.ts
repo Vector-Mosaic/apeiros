@@ -45,6 +45,43 @@ async function fixture(t: test.TestContext, overrides: Partial<ParticipantContro
   return { root, binding, options, owners, control, request, quota, events }
 }
 
+test('the private worker transfer read only accepts the original execution and cannot direct selection', async t => {
+  const proof = { transfer: { operation_id: 'committed' }, idle_sample: { turn_id: 'turn' } }
+  const c = await fixture(t, { readWorkerTransfer: async id => id === 'old' ? proof : null })
+  const read = (v: Record<string, unknown>) => c.control.execute(c.request('worker_transfer', v))
+  assert.deepEqual(await read({ execution_id: 'old' }), { binding: c.binding, ...proof })
+  assert.deepEqual(await read({ execution_id: 'unknown' }), { binding: c.binding, transfer: null })
+  await assert.rejects(read({ execution_id: 'old', current_execution_id: 'new' }), /fields_invalid/)
+  assert.deepEqual(c.events, [])
+})
+
+test('worker transfer preserves parked order, rejects ambiguous selections and requires the requested proof', async t => {
+  const transfer = { transfer: { operation_id: 'committed' }, idle_sample: { turn_id: 'turn' } }
+  const extra = { helper_recovery: { locator: { version: 1, nativeItemId: 'item' }, text_sha256: 'a'.repeat(64) } }
+  const calls: unknown[] = []
+  const c = await fixture(t, { readWorkerTransfer: async (id, parked) => {
+    calls.push(parked)
+    return id === 'old' ? { ...transfer, ...extra } : transfer
+  } })
+  const read = (input: Record<string, unknown>) => c.control.execute(c.request('worker_transfer', input))
+  const first = { thread_id: 'z', turn_id: 'turn-z', custody_id: 'z1' }
+  const last = { thread_id: 'a', turn_id: 'turn-a', custody_id: 'a1' }
+  const waits = { root_custody_id: 'parent', turns: [first, last] }
+  assert.deepEqual(await read({ execution_id: 'old' }), { binding: c.binding, ...transfer })
+  assert.deepEqual(await read({ execution_id: 'old', parked_waits: waits }), { binding: c.binding, ...transfer, ...extra })
+  assert.deepEqual(calls[1], { rootCustodyId: 'parent', turns: [
+    { threadId: 'z', turnId: 'turn-z', custodyId: 'z1' }, { threadId: 'a', turnId: 'turn-a', custodyId: 'a1' }] })
+  assert.deepEqual(await read({ execution_id: 'no-proof', parked_waits: waits }), { binding: c.binding, transfer: null })
+  for (const bad of [null, {}, { ...waits, root_custody_id: ' ' }, { ...waits, delivery_id: 'override' },
+    ...[[], {}, [null], [first, first], [{ ...first, agent_path: 'override' }], [{ ...first, turn_id: '' }],
+      [{ ...first, custody_id: 'parent' }], [{ ...first, thread_id: ' z' }], [first, { ...last, thread_id: 'z' }],
+      [first, { ...last, custody_id: 'z1' }], [first, { ...last, turn_id: 'turn-z' }]].map(turns => ({ ...waits, turns }))]) {
+    await assert.rejects(read({ execution_id: 'old', parked_waits: bad }), /participant_control_/)
+  }
+  assert.equal(calls.length, 3)
+  assert.deepEqual(c.events, [])
+})
+
 test('a bound allowance read preserves quota and operator pauses without reconciliation or recorded operations', async t => {
   const context = await fixture(t)
   await context.control.execute(context.request('pause', { reason: 'operator', detail: 'retain this hold' }, 'explicit'))
@@ -158,9 +195,13 @@ test('a terminated pack leaves the queue immediately but an admitted commit reta
   const timings = new ParticipantTimings()
   const next = control.admit(async () => assert.fail('dead pack reached publication'), 'scientific_material',
     timings, waiting.signal)
+  assert.equal(control.writerActivity().waiting, 1)
+  assert.notEqual(control.writerActivity().running_ms, null)
   const withdrawn = assert.rejects(next, /child terminated/)
   waiting.abort(new Error('child terminated'))
   await withdrawn
+  assert.equal(control.writerActivity().waiting, 0)
+  assert.equal(control.writerActivity().refused_while_waiting, 1)
   await assert.rejects(control.admit(async () => assert.fail('pre-cancelled owner ran'),
     'scientific_material', undefined, waiting.signal), /child terminated/)
   running.abort()
@@ -200,7 +241,11 @@ test('calculation visits split writer wait from each other and from service and 
 
 test('pause persists and refuses waiting admissions before the active writer completes', async t => {
   const entered = deferred<void>(), finish = deferred<void>(), fenced = deferred<void>()
-  const context = await fixture(t, { restrictionsChanged: state => { if (state.pauses.length) fenced.resolve() } })
+  const signals: string[] = []
+  const context = await fixture(t, {
+    restrictionsChanged: state => { if (state.pauses.length) fenced.resolve() },
+    closeNativeAdmission: id => { signals.push(id) },
+  })
   const first = context.control.admit(async () => { entered.resolve(); await finish.promise; return 'complete' }, 'scientific_material')
   await entered.promise
   assert.equal(await context.control.admitTurn(async () => true), true, 'an existing scientific save cannot serialize a new model turn')
@@ -216,6 +261,7 @@ test('pause persists and refuses waiting admissions before the active writer com
     await fenced.promise
     assert.equal(await context.control.admitTurn(async () => assert.fail('paused turn reached native admission')), false)
     await Promise.all([refused, cut, publication])
+    assert.deepEqual(signals, ['pause-now'], 'loaded families fenced without waiting for the admitted writer')
     const stopped = registration.snapshot()
     assert.equal(stopped.calculation_publication_queue?.failed_calls, 1)
     assert.deepEqual(stopped.writer_queue, stopped.calculation_publication_queue)
@@ -260,7 +306,11 @@ test('an exact held materialization passes only trailing ordinary material on th
 })
 
 test('uncertain pause publication keeps admission held until its original restriction is recovered', async t => {
-  const context = await fixture(t, { async reconcileOperation() { return { state: 'not_started', result: {} } } })
+  const signals: string[] = []
+  const context = await fixture(t, {
+    async reconcileOperation() { return { state: 'not_started', result: {} } },
+    closeNativeAdmission: id => { signals.push(id); throw new Error('a native gate needs reconciliation') },
+  })
   const pause = context.request('pause', { reason: 'maintenance', detail: 'preserve active work' }, 'crossing-publication')
   const rename = fs.promises.rename.bind(fs.promises)
   const fault = t.mock.method(fs.promises, 'rename', async (from: fs.PathLike, to: fs.PathLike) => {
@@ -277,6 +327,9 @@ test('uncertain pause publication keeps admission held until its original restri
   await assert.rejects(context.control.admit(async () => assert.fail('uncertain pause admitted work')), /execution_paused/)
   assert.equal((await context.control.execute(pause)).state, 'completed')
   assert.deepEqual(context.events, ['stop:crossing-publication'])
+  assert.deepEqual(signals, ['crossing-publication'])
+  assert.equal((await context.control.execute(pause)).state, 'completed')
+  assert.deepEqual(signals, ['crossing-publication'], 'the same completed pause does not park later work')
   await context.control.execute(context.request('resume', { pause_operation_ids: [pause.operation_id] }))
   assert.equal(context.control.activationBlocked(), false)
 })

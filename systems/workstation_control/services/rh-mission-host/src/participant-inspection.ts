@@ -23,7 +23,7 @@ export interface ParticipantInspectionExecution {
   assignmentId: string | null
   observation?: ParticipantObservationSource
   observations?: ParticipantObservationSource[]
-  continuation?: { state: TurnProgress['state']; phase: ParticipantExecutionRecord['phase']; updatedAt: string }
+  continuation?: { state: TurnProgress['state']; phase: ParticipantExecutionRecord['phase']; updatedAt: string; authoredReason?: string }
 }
 export type ParticipantNativeIdentity = Pick<ParticipantInspectionExecution,
   'participantId' | 'executionId' | 'nativeThreadId' | 'responsibilityId' | 'assignmentId'>
@@ -161,7 +161,7 @@ export function participantInspectionUsage(): Record<string, unknown> {
       organization: { required: ['operation', 'target'], optional: ['after', 'limit'],
         fields: { after: 'The organization owner continuation pair [record_kind, record_id].', limit: { default: 50, minimum: 1, maximum: 200 } },
         example: { operation: 'organization', target: { kind: 'responsibility', id: '<responsibility-id>' }, limit: 20 },
-        returns: 'organization.target is the requested owner row. Its revision is on the row and its assignment brief is in document.instructions. organization.records is the participant membership page. organization.next_after continues that page. executions contains the admitted source bindings. Where available, continuation shows the last recorded turn state, Host phase and execution update time. A running execution can be voluntarily waiting. Check actual activity and correspondence before inferring progress or a need for intervention.',
+        returns: 'organization.target is the requested owner row. Its revision is on the row and its assignment brief is in document.instructions. organization.records is the participant membership page. organization.next_after continues that page. executions contains the admitted source bindings. Where available, continuation shows the last recorded turn state, Host phase and execution update time. Optional author_reason explains a settled wait or historical finish in the worker’s own words. It is neither an instruction nor a scientific finding. A running execution can be voluntarily waiting. Check actual activity and correspondence before inferring progress or a need for intervention.',
         code_mode: `// Set assignmentId to the selected assignment ID.
 let reply = JSON.parse(await tools.rh_mission_inspect({
   operation: "organization", target: {kind: "assignment", id: assignmentId}, limit: 5
@@ -237,7 +237,9 @@ export class ParticipantInspection {
       return { operation, target: destination, organization: authorized.organization,
         executions: authorized.executions.map((execution) => ({ ...this.source(execution),
           ...(execution.continuation ? { continuation: { state: execution.continuation.state,
-            phase: execution.continuation.phase, updated_at: execution.continuation.updatedAt } } : {}),
+            phase: execution.continuation.phase, updated_at: execution.continuation.updatedAt,
+            ...((execution.continuation.state === 'completed' || execution.continuation.state === 'waiting')
+              && execution.continuation.authoredReason ? { author_reason: execution.continuation.authoredReason } : {}) } } : {}),
           observation_available: observationSources(execution).length > 0, source_selection: execution.observation?.selection ?? null,
           source_selections: observationSources(execution).map((source) => source.selection) })),
         meaning: 'One bounded page of current owner records and source bindings; continue the organization owner cursor. Neither inspection nor liveness certifies scientific progress.' }

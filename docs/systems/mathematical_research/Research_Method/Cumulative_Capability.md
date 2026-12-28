@@ -433,6 +433,23 @@ A partly formed intuition about related structures can develop through
 examination or prove misleading. Its initial incompleteness does not make it an
 illegitimate lead; it also does not establish the proposed connection.
 
+Recovery of a known argument and discovery of an unknown one have different
+starting points. A specific revision or local term can locate an earlier
+decision. Reusing that same boundary for a search for new mathematics can
+silently exclude a different way to think about the problem. An obstruction
+can be worth expressing through its operations, the dependencies that must
+survive and the result that would suffice. The right vocabulary can be an
+outcome of investigating it.
+
+Sustained exploration of another field or an earlier Mission can be an
+ordinary research commitment. It can start from a promising source without
+a known destination. Preserve room to formulate independently where useful.
+Judge what the work actually changes. A new representation, a transferable
+argument, a decisive distinction between superficially similar cases or a
+reason to stop an approach can each matter. The researcher can show the
+connection through the existing mathematics, attribution and decisions.
+No inventory of sources, compulsory transfer or new classification is needed.
+
 ### Comparing what remains out of reach
 
 An unresolved step can be a useful way into another investigation. Begin
@@ -474,6 +491,14 @@ before attributing use. Preserve known contributors, including helpers,
 separately from the recorded submitter. Gaps in reporting or in an index
 limit what can be inferred about use or authorship. A stopped holder can
 leave useful mathematics without a current assignment.
+
+A useful object of continuing investigation can be the missing capability
+itself. Its first description can remain tentative. Preserve enough of the
+arguments that someone else can discover a weaker sufficient result or show
+that the conjectured connection fails. A promising theory may become valuable
+under a different question while every original application remains open.
+Evaluate it through the mathematics it makes possible. No choice of terminology,
+formal source role or named branch is required to begin.
 
 ### Learning across Missions
 

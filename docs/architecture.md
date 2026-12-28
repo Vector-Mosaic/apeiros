@@ -48,7 +48,7 @@ participant binding. The [organization rules](../systems/mathematical_research/p
 derive permitted changes from the current record at commit time. A past
 response cannot authorize unrelated future changes.
 
-In v1.0.0, Role1 and investigation executives can also open fresh work with
+Since v1.0.0, Role1 and investigation executives can also open fresh work with
 **independent `formulate_first` openings** ([`participant-opening.ts`](../systems/workstation_control/services/rh-mission-host/src/participant-opening.ts)).
 The Host previews the exact opening context and binds its SHA-256 digest before
 delivery, letting a new participant form its own mathematical view before
@@ -62,22 +62,34 @@ identifies the parts enabled in this release.
 ## 2. Separate model execution from scientific authority
 
 The [Host](../systems/workstation_control/services/rh-mission-host/README.md)
-supervises participant sessions without deciding mathematical direction. In
-v1.0.0, **Apeiros-owned Persistent-turn continuation**
+supervises participant sessions without deciding mathematical direction.
+Since v1.0.0, **Apeiros-owned Persistent-turn continuation**
 ([`participant-continuation.ts`](../systems/workstation_control/services/rh-mission-host/src/participant-continuation.ts)
 and [`apeiros-research.ts`](../systems/workstation_control/services/rh-mission-host/src/apeiros-research.ts))
-retires native Codex Goal scheduling. Continuing participants run ordinary
-Persistent turns under Host custody:
+has replaced native Codex Goal scheduling. The Host controls continuation
+for participants running ordinary Persistent turns.
 
 - The Host checks `managedContinuation = "compare_and_start_v1"` on the native
   runtime and binds every successor turn to the exact root `executionId`,
   `custodyId`, and predecessor `turnId` so stale or racing triggers fail closed.
-- Ordinary replies continue automatically; root participants can explicitly
-  select `wait` (yield until new input or direction), `continue`, or—for
-  researchers only—`finish` once their assigned work is conveyed.
+- After an ordinary reply the Host continues work under the current mandate.
+  A root can read `status`, choose `wait` with a reason when work depends on
+  new input, or clear a pending choice with `continue`. A researcher hands
+  work back to the responsible executive, who can redirect it, replace the
+  holder or close the assignment. The earlier `finish` decision is readable
+  in old receipts only.
+- The Host distinguishes a completed reply from a completed assignment.
+  [Repeated replies](../systems/workstation_control/services/rh-mission-host/src/repeated-reply.ts)
+  give a local signal. [Activity summaries](../systems/workstation_control/services/rh-mission-host/src/research-activity.ts)
+  separate primary and helper activity. Neither signal grades the mathematics.
 - Exhausted provider sampling errors (`429`, `502`/`503`/`504`, overload) emit
   typed `samplingFailure` receipts whose retry/cooldown deadlines survive Host
   restarts without drifting.
+
+The first Collatz charter selects two event threads for each individual
+App Server and receives its instructions through the Host. This affects the
+asynchronous dispatcher only. It leaves concurrent calculations and provider
+policy separate. The selector checks both the project ID and the Mission ID.
 
 The [native runtime](../systems/workstation_control/ops/native_codex/README.md)
 extends pinned upstream OpenAI Codex `0.177.4` with seven audited patches for
@@ -123,7 +135,7 @@ The [native index](../systems/mathematical_research/packages/research_core/nativ
 maintains derived structures inside Store transactions; its local shared
 library is selected by path and SHA-256 digest.
 
-Beyond exact handle reads, v1.0.0 adds structured scientific comparison and
+Beyond exact handle reads, the system supports structured scientific comparison and
 contribution tracing inside Core:
 
 - [`scientific_comparison.py`](../systems/mathematical_research/packages/research_core/research_core/scientific_comparison.py)

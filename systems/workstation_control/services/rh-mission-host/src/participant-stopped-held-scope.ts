@@ -1,14 +1,17 @@
 import { createHash } from 'node:crypto'
 import path from 'node:path'
+import { isDeepStrictEqual as same } from 'node:util'
 import { missionPermissionProfileId, RELEASE_CODEX_CLI_RELATIVE_PATH } from './config.js'
 import type { JsonObject } from './mission-bridge.js'
-import type { ParticipantExecutionRecord } from './participant-state.js'
+import { closedTerminalResearchGoal } from './participant-closed-completion.js'
+import { participantRequestBindingMetadata, type ParticipantExecutionRecord, type ParticipantNativeHelperCustody } from './participant-state.js'
 import { verifyPeerNativeFiles } from './participant-stopped-family.js'
 import { verifyOriginalCommandScope, verifyStoppedCommandScope } from './participant-stopped-physical-closure.js'
 import { identifyStoppedAuxiliaryReaders, verifyStoppedNativeStdio } from './participant-stopped-readers.js'
 
 type Binding = {mission_id: string; release_sha: string; workspace_root: string; runtime_dir: string}
 export type UnloadedNativeSelector = {execution_id:string; native_pid:number; start_ticks:number}
+export type ClosedRetirementSelector = UnloadedNativeSelector & {native_thread_id:string; custody_id:string}
 
 function check(value: unknown, reason: string): asserts value {
   if (!value) throw new Error('stopped_recovery_held_scope_' + reason)
@@ -23,6 +26,39 @@ function rows(value: unknown): JsonObject[] {
 }
 function positive(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+}
+
+export function parseClosedRetirement(value: unknown): ClosedRetirementSelector {
+  const row = obj(value)
+  check(same(Object.keys(row).sort(),['custody_id','execution_id','native_pid','native_thread_id','start_ticks'])
+    && [row.execution_id,row.native_thread_id,row.custody_id].every(id =>
+      typeof id === 'string' && id.length > 0 && id.trim() === id && !/[\/\0]/.test(id))
+    && positive(row.native_pid) && row.native_pid > 1 && positive(row.start_ticks),'closed_retirement_selector_invalid')
+  return row as ClosedRetirementSelector
+}
+
+/** A refused cold recovery can leave the old Host retrying retirement of an
+ * already terminal, closed family. The only mutable fact is the retry time.
+ * Match the original status projection, including all helper and output heads.
+ * No new closure, continuation or evidence of scientific retirement is issued. */
+export function verifyClosedRetirementRecord(execution: ParticipantExecutionRecord, row: JsonObject, selected: ClosedRetirementSelector) {
+  check(execution.executionId === selected.execution_id && execution.nativeThreadId === selected.native_thread_id
+    && execution.nativeCustodyId === selected.custody_id && execution.phase === 'retiring' && execution.disposition === 'stop'
+    && execution.failure?.site === 'recover_native_participant' && execution.failure.phase === 'completed'
+    && execution.failure.execution_id === execution.executionId && execution.failure.outcome === 'unresolved'
+    && closedTerminalResearchGoal(execution) && execution.nativeHelpers && typeof row.updatedAt === 'string'
+    && Date.parse(row.updatedAt) <= Date.parse(execution.updatedAt), 'closed_retirement_changed')
+  const {request,openingPortions: _portions,closedNativeCustodies,nativeCodeModeCollections,nativeHelpers,...record} = execution
+  const counts = (member: ParticipantNativeHelperCustody | ParticipantExecutionRecord) => ({
+    closed_native_sessions:Object.keys(member.closedNativeCustodies).length,
+    historical_closed_commands:Object.values(member.closedNativeCustodies).reduce((total,c)=>total+c.commands.length,0),
+    retained_native_output_collections:Object.keys(member.nativeCodeModeCollections).length,
+    pending_native_output_collections:[],
+  })
+  check(same(row,{...record,updatedAt:row.updatedAt,requestBindingMetadata:participantRequestBindingMetadata(request),
+    ...counts(execution),native_helpers:Object.values(nativeHelpers).map(helper=>({
+      nativeThreadId:helper.nativeThreadId,nativeCustodyId:helper.nativeCustodyId,parentThreadId:helper.parentThreadId,...counts(helper),
+    }))}),'closed_retirement_status_changed')
 }
 function codeModeOwner(proc: JsonObject, parent: JsonObject | undefined, native: string, uid: number,
   mainPid: number, binding: Binding, pipes: Set<number>, seen: Set<number>, unloadedNativePid?: number) {
@@ -159,26 +195,28 @@ function absolute(value: unknown): value is string {
  * service subtree. Historical custody never supplies a current process or FD. */
 export function verifyHeldRestartScope(before: JsonObject, after: JsonObject, scope: JsonObject, host: JsonObject,
   executions: readonly ParticipantExecutionRecord[], currentFamilies: ReadonlyMap<string, readonly string[]>, binding: Binding, withCodeMode = false,
-  unloaded?: UnloadedNativeSelector, companion: 'code_mode' | 'absent' = 'code_mode'): JsonObject {
+  unloaded?: UnloadedNativeSelector, companion: 'code_mode' | 'absent' = 'code_mode', retirement?: ClosedRetirementSelector): JsonObject {
   const closed = verifyStoppedCommandScope(before, after, scope)
   const pre = obj(before.unit), post = obj(after.unit), finalHost = obj(after.physical_host), physical = obj(before.physical_host)
   check(post.Id === pre.Id && finalHost.boot_id === obj(scope.after).boot_id && finalHost.machine_id_sha256 === physical.machine_id_sha256
     && finalHost.nodename === physical.nodename && after.original_invocation_id === pre.InvocationID
     && after.original_control_group === pre.ControlGroup, 'physical_host_changed')
   check(after.original_identities_checked === rows(before.processes).length, 'incomplete_process_census')
-  return {...closed,...heldScopeOwners(before,obj(scope.before),host,executions,currentFamilies,binding,withCodeMode,unloaded,companion)}
+  return {...closed,...heldScopeOwners(before,obj(scope.before),host,executions,currentFamilies,binding,withCodeMode,unloaded,companion,retirement)}
 }
 
 /** Account for every original process, open native family and reader while the service is still held. */
 export function verifyHeldBeforeScope(before: JsonObject, origin: JsonObject, host: JsonObject,
-  executions: readonly ParticipantExecutionRecord[], currentFamilies: ReadonlyMap<string, readonly string[]>, binding: Binding): JsonObject {
+  executions: readonly ParticipantExecutionRecord[], currentFamilies: ReadonlyMap<string, readonly string[]>, binding: Binding,
+  retirement?: ClosedRetirementSelector): JsonObject {
   verifyOriginalCommandScope(before,origin)
-  return heldScopeOwners(before,origin,host,executions,currentFamilies,binding,true)
+  return heldScopeOwners(before,origin,host,executions,currentFamilies,binding,true,undefined,'code_mode',retirement)
 }
 
 function heldScopeOwners(before: JsonObject, origin: JsonObject, host: JsonObject,
   executions: readonly ParticipantExecutionRecord[], currentFamilies: ReadonlyMap<string, readonly string[]>, binding: Binding,
-  withCodeMode: boolean, unloaded?: UnloadedNativeSelector, companion: 'code_mode' | 'absent' = 'code_mode'): JsonObject {
+  withCodeMode: boolean, unloaded?: UnloadedNativeSelector, companion: 'code_mode' | 'absent' = 'code_mode',
+  retirement?: ClosedRetirementSelector): JsonObject {
   const pre = obj(before.unit), physical = obj(before.physical_host)
   check(pre.Id === 'vector-mosaic-rh-mission.service' && obj(origin.unit).Id === pre.Id && typeof origin.machine_id === 'string'
     && physical.machine_id_sha256 === createHash('sha256').update(origin.machine_id).digest('hex')
@@ -198,8 +236,28 @@ function heldScopeOwners(before: JsonObject, origin: JsonObject, host: JsonObjec
   check(!unloaded || (withCodeMode && unloadedExecution && !currentFamilies.has(unloaded.execution_id)
     && executions.filter(record=>record.workspaceRoot === unloadedExecution.workspaceRoot).length === 1), 'unloaded_family_binding_changed')
   const unloadedProcess = unloadedExecution && unloaded && verifyUnloadedNativeProcess(before,unloadedExecution,binding,unloaded,companion)
+  const former = retirement && executionById.get(retirement.execution_id)
+  if (retirement) {
+    const participants = obj(host.participants)
+    check(withCodeMode && !unloaded && former && !currentFamilies.has(former.executionId)
+      && absolute(former.workspaceRoot) && former.workspaceRoot !== binding.workspace_root
+      && host.shutting_down === true && host.initialized === true && host.closed === false
+      && participants.source === 'host_custody_state' && participants.mission_id === binding.mission_id
+      && participants.restriction_active === true && !rows(participants.unresolved_material_custody).length
+      && !rows(participants.pending_direction_operations).length, 'closed_retirement_host_changed')
+    const retained = rows(participants.executions).filter(row=>row.executionId === former.executionId)
+    check(retained.length === 1,'closed_retirement_roster_changed')
+    verifyClosedRetirementRecord(former,retained[0]!,retirement)
+    const owners = processes.filter(proc=>proc.workspace_root === former.workspaceRoot)
+    const threads = [retirement.native_thread_id,...Object.keys(former.nativeHelpers!)]
+    check(owners.length === 2 && owners.some(proc=>proc.pid === retirement.native_pid && proc.start_ticks === retirement.start_ticks)
+      && owners.every(proc=>proc.cwd === binding.runtime_dir && rows(proc.canonical_fds).length === 0
+        && !Object.hasOwn(proc,'capacity_reader_workspace_root') && Object.hasOwn(proc,'native_control_stdio'))
+      && processes.every(proc=>rows(proc.canonical_fds).every(file=>absolute(file.path)
+        && !threads.some(thread=>(file.path as string).endsWith('-'+thread+'.jsonl')))), 'closed_retirement_process_changed')
+  }
   const readerPids = identifyStoppedAuxiliaryReaders(before, host, executions, { workspace_root: binding.workspace_root,
-    release_sha: binding.release_sha, native_executable: native, permission_profile_id: profile, service_uid: uid },unloaded?.native_pid)
+    release_sha: binding.release_sha, native_executable: native, permission_profile_id: profile, service_uid: uid },unloaded?.native_pid,former)
   const workspaceFamilies = new Map<string, { execution: ParticipantExecutionRecord; threads: readonly string[] }>()
   const expectedThreads = new Set<string>()
   check(currentFamilies.size > 0 || unloadedProcess, 'empty_families')
@@ -257,6 +315,7 @@ function heldScopeOwners(before: JsonObject, origin: JsonObject, host: JsonObjec
   }
   check(bridge && workspaceFamilies.size === 0 && participantFiles.length === currentFamilies.size, 'physical_owner_missing')
   return { before_observed_at: before.observed_at, invocation_id: pre.InvocationID,
+    ...(retirement ? {closed_retirement:retirement} : {}),
     ...(unloadedProcess ? {unloaded_process:unloadedProcess} : {}),
     ...(withCodeMode ? {code_mode_children:codeModes.sort((a,b)=>Number(a.pid)-Number(b.pid))} : {}),
     ...(withCodeMode && peerAcpChildren.length ? {peer_acp_children:peerAcpChildren.sort((a,b)=>Number(a.pid)-Number(b.pid))} : {}),

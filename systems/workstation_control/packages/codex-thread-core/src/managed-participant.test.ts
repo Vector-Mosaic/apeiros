@@ -84,6 +84,7 @@ class ManagedWireBoundary extends CodexAppServerBoundary {
   nativeExecutionId: string | null = null
   nativeHeld = true
   compareAndStart = false
+  blockedTools = 0
   samplingFailure?: unknown
   unresolvedCodeModeExecutions: ManagedParticipantControl['unresolvedCodeModeExecutions'] = []
   get custodyId(): string { return 'native-custody-' + this.threadId }
@@ -187,7 +188,7 @@ class ManagedWireBoundary extends CodexAppServerBoundary {
         ...(this.samplingFailure === undefined ? {} : { samplingFailure: this.samplingFailure }),
         commandSequence: this.nativeCommands.length,
         admittedTools: 0, admittedToolCalls: [], unresolvedCodeModeExecutions: this.unresolvedCodeModeExecutions,
-        activeInference: 0, activeOwnerOperations: 0, blockedTools: 0, waitingInference: 0 } }
+        activeInference: 0, activeOwnerOperations: 0, blockedTools: this.blockedTools, waitingInference: 0 } }
     }
     if (method === 'thread/managed/commands') {
       assert.equal(params.custodyId, this.custodyId)
@@ -722,6 +723,23 @@ test('Apeiros starts an ordinary turn and authorizes a single exact successor de
   assert.equal(boundary.calls.some(c => c.method === 'turn/steer'), false)
 })
 
+test('Apeiros can continue or receive mail after a refused tool, only on a released exact predecessor', async () => {
+  for (const mail of [false, true]) {
+    const { boundary, afterCompletedTurn, executionId, turnId } = await completedApeirosRoot('refusal-' + mail)
+    const { threadId, custodyId } = boundary
+    const options = mail ? {} : { afterCompletedTurn }
+    await boundary.holdManagedParticipant(threadId)
+    boundary.blockedTools = 2
+    assert.equal((await boundary.presentParticipantInput(threadId, nextInput, options)).state, 'unavailable')
+    await boundary.releaseManagedParticipant(threadId)
+    assert.equal((await boundary.presentParticipantInput(threadId, nextInput, options)).state, 'accepted')
+    const starts = boundary.calls.filter(c => c.method === 'turn/start')
+    assert.equal(starts.length, 2)
+    assert.deepEqual(starts[1]!.params.managedContinuation, { executionId, custodyId, afterTurnId: turnId })
+    assert.equal(boundary.calls.some(c => ['turn/steer', 'thread/goal/set'].includes(c.method)), false)
+  }
+})
+
 test('only a definite opening refusal retains the never-submitted proof for the same empty Apeiros thread', async () => {
   for (const refused of [true, false]) {
     const boundary = new ManagedWireBoundary('opening-' + (refused ? 'refused' : 'unknown'))
@@ -927,6 +945,14 @@ test('conversion preserves an inert Goal and native history through held recover
     assert.equal(boundary.calls.some(c => c.method === 'turn/start' || c.method === 'thread/inject_items'), false)
     const resume = boundary.calls.find(c => c.method === 'thread/resume')!
     assert.equal(record(resume.params.config)['features.goals'], false)
+    if (turnId === null) {
+      boundary.blockedTools = 1
+      const dirty = await boundary.presentParticipantInput(threadId, nextInput, {
+        afterCompletedTurn: { turnId, custodyId, admit: async () => assert.fail('dirty first turn reached admission') },
+      })
+      assert.equal(dirty.state, 'unavailable')
+      boundary.blockedTools = 0
+    }
     const continued = await boundary.presentParticipantInput(threadId, nextInput, {
       afterCompletedTurn: { turnId, custodyId, admit: async () => true },
     })

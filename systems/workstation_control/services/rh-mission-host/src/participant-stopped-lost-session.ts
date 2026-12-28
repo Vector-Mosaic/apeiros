@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { isDeepStrictEqual as same } from 'node:util'
 import type { JsonObject } from './mission-bridge.js'
 import { finishedResearchTurn, hasContinuation, stoppedModeMatches } from './participant-stopped-mode.js'
@@ -158,7 +159,7 @@ function checkCalculation(record: JsonObject, ownerCheck: JsonObject|undefined, 
  * physical closure can be recorded without ascribing any later maintenance
  * Session's observations or command registrations to the lost Session. */
 export function lostSessionFamily(execution: ParticipantExecutionRecord, physical: JsonObject,
-  activePauseIds: string[], calculationChecks: JsonObject[] = []) {
+  activePauseIds: string[], calculationChecks: JsonObject[] = [], maintenance?: JsonObject) {
   const root = text(execution.nativeThreadId), oldRoot = text(execution.nativeCustodyId)
   const closedAt = text(physical.observed_at), stopTime = timestamp(closedAt)
   check(physical.basis === 'original_service_crash_and_maintenance_scope_closed' && hash(physical.evidence_sha256)
@@ -170,10 +171,22 @@ export function lostSessionFamily(execution: ParticipantExecutionRecord, physica
     && !Array.isArray(last.nativeOutputs) && (last.nativeOutputs as JsonObject).status === 'ready'
   const preCrashReadback = !wrapped || (rc.custodyId === oldRoot && (last.state === 'parked' || preCrashOutputReady))
   const failure = obj(execution.failure), originalHelpers = execution.nativeHelpers
+  // An Apeiros turn can have ended while its original input queue was
+  // draining. Do not turn this observation into an assignment completion.
+  const progress = execution.turnProgress
+  const crossBoot = physical.source_gap_observed_by === 'kernel_boot_change'
+  const sameRoot = crossBoot && !preCrashReadback && hasContinuation(execution)
+    && maintenance?.epoch_id === execution.executionId && maintenance.thread_id === root
+    && maintenance.maintenance_invocation === physical.maintenance_invocation
+    && maintenance.original_invocation === physical.original_invocation
+  const draining = failure.phase === 'materialized' && sameRoot && progress?.state === 'draining'
+    && progress.reason === 'awaiting_idle_root' && !progress.pending && !!progress.last
+    && progress.last.custodyId === oldRoot && progress.last.turnId === obj(native.latestTurn).id
+    && obj(native.latestTurn).status === 'completed'
   check(execution.phase === 'suspending' && !execution.pendingStoppedRecovery && !execution.closedNativeCustodies[oldRoot]
     && originalHelpers && Object.values(execution.nativeCodeModeCollections).every(isCollectionSettled)
     && failure.execution_id === execution.executionId && failure.site === 'recover_native_participant' && failure.outcome === 'unresolved'
-    && failure.error_class === 'Error' && ['suspending', 'suspended', 'running', 'completed'].includes(String(failure.phase))
+    && failure.error_class === 'Error' && (draining || ['suspending', 'suspended', 'running', 'completed'].includes(String(failure.phase)))
     && (preCrashReadback
       ? (wrapped
         ? ['parked', 'retained_execution'].includes(String(last.state)) && activePauseIds.includes(text(last.pause_operation_id))
@@ -265,6 +278,29 @@ export function lostSessionFamily(execution: ParticipantExecutionRecord, physica
     }
   }
 
+  // Paging retained history can project old terminal items into a partial
+  // read. They are never command registrations of the replacement Session.
+  const history = rows(native.commands)
+  const unknown = rows(obj(last.calculations).unregistered_pending_commands)
+  const unresolved = Array.isArray(native.uncertainInputs) ? native.uncertainInputs.map(text) : []
+  const evidence = unresolved.map(id => createHash('sha256').update(id).digest('hex')).sort()
+  check(same(evidence, maintenance?.uncertain_correspondence ?? []) && (!unresolved.length
+    || (sameRoot && unresolved.length === 1 && /^participant-mail:[a-f0-9]{64}:[a-f0-9]{64}$/.test(unresolved[0]!))),
+  'prior_correspondence_changed')
+  if (history.length) {
+    check(sameRoot && maintenance?.inspected_command_history === true
+      && history.length > 0 && new Set(history.map(c=>text(c.itemId))).size === history.length
+      && same(unknown, history.map(c=>({...c,nativeThreadId:root}))), 'history_inventory_changed')
+    const originals = new Map(Object.values(execution.closedNativeCustodies).flatMap(c=>c.commands.map(v=>[v.itemId,v] as const)))
+    for (const command of history) {
+      const old = originals.get(text(command.itemId))
+      check(text(command.turnId) && (command.processId === null ? !!old : text(command.processId)) && command.descendantStatus === 'unestablished'
+        && Number.isSafeInteger(command.exitCode)
+        && (command.status === 'completed' && command.exitCode === 0 || command.status === 'failed' && command.exitCode !== 0 && !!old)
+        && (!old || old.turnId === command.turnId && old.processId === command.processId
+          && old.status === command.status && old.exitCode === command.exitCode), 'nonterminal_or_conflicting_history')
+    }
+  }
   const sourceMembers = rows(rc.helperMembers), snapshots = rows(native.internalHelpers)
   const memberById = new Map(sourceMembers.map(m=>[text(m.threadId),m]))
   check(memberById.size === sourceMembers.length && sameKeys(snapshots.map(m=>text(m.threadId)),memberById.keys())
@@ -276,11 +312,11 @@ export function lostSessionFamily(execution: ParticipantExecutionRecord, physica
       && member.executionId === execution.executionId && member.freshness === 'fresh' && member.lifecycle === 'parking'
       && timestamp(member.observedAt)<=stopTime && obj(member.threadStatus).type === 'idle' && member.activeTurnId===null
       && ['completed','failed','interrupted'].includes(String(obj(member.latestTurn).status))
-      && member.pendingOwnerOperations===0 && same(member.uncertainInputs,[]) && same(member.readErrors,[])
+      && member.pendingOwnerOperations===0 && same(member.uncertainInputs,thread === root ? unresolved : []) && same(member.readErrors,[])
       && c.held===true && !c.unsupportedReason && same(c.admittedToolCalls,[]) && same(c.unresolvedCodeModeExecutions,[])
       && ['admittedTools','activeInference','activeOwnerOperations','waitingInference','blockedTools','familyAdmittedTools',
         'familyActiveInference','familyActiveOwnerOperations','familyWaitingInference'].every(key=>c[key]===0)
-      && same(member.commands,[]) && c.commandSequence===0 && c.helpersCoverage === 'current_family_incarnation'
+      && same(member.commands,thread === root ? history : []) && c.commandSequence===0 && c.helpersCoverage === 'current_family_incarnation'
       && Number.isSafeInteger(rc.helperGeneration) && Number(rc.helperGeneration)>=0 && c.helperGeneration === rc.helperGeneration
       && same(c.helperMembers,sourceMembers), 'maintenance_session_unestablished')
     maintenanceIds.add(custody)
@@ -294,7 +330,7 @@ export function lostSessionFamily(execution: ParticipantExecutionRecord, physica
   }
   const calculations = obj(last.calculations), output = obj(last.nativeOutputs)
   check(calculations.status==='pending' && calculations.command_coverage==='recovered_partial'
-    && timestamp(calculations.observed_at)<=stopTime && same(calculations.unregistered_pending_commands,[])
+    && timestamp(calculations.observed_at)<=stopTime && same(calculations.unregistered_pending_commands,history.length ? unknown : [])
     && Array.isArray(calculations.unresolved_native_helpers)
     && sameKeys(calculations.unresolved_native_helpers.map(text),open.keys()), 'old_calculation_census_changed')
   const pending = rows(output.pending)
@@ -317,6 +353,8 @@ export function lostSessionFamily(execution: ParticipantExecutionRecord, physica
       original_invocation:physical.original_invocation,maintenance_invocation:physical.maintenance_invocation,
       original_pause_id:last.pause_operation_id,previously_closed_helpers:previouslyClosed.sort(),
       maintenance_root_custody_id:rc.custodyId,maintenance_members:sourceMembers,
+      ...(history.length ? {terminal_history_items:history} : {}),
+      ...(unresolved.length ? {uncertain_prior_presentations:unresolved} : {}),
       maintenance_only_threads:[...memberById.keys()].filter(t=>!Object.hasOwn(originalHelpers,t)).sort(),
       old_sessions_without_final_command_count:[root,...open.keys()].sort(),calculation_checks:calculationChecks}}
 }

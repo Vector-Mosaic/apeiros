@@ -135,8 +135,7 @@ export function deliverHeldCalculationUpdate(input: HeldRecipient, text: string)
 /** One historical owner input per closed family. Reuse its exact preparation
  * on retry even if the root has already acquired another Session. */
 export function deliverHeldHelperRecovery(input: HeldRecipient, rootCustodyId: string, text: string): Promise<void> {
-  return deliverHeldInput(input, 'helper_recovery', text,
-    JSON.stringify([input.binding.executionId, input.binding.nativeThreadId, rootCustodyId]))
+  return deliverHeldInput(input, 'helper_recovery', text, helperRecoveryDeliveryId(input.binding, rootCustodyId))
 }
 
 const heldInputs = {
@@ -146,16 +145,23 @@ const heldInputs = {
   helper_recovery: ['rh-helper-recovery', 'helper recovery'],
 } as const
 
+function heldDeliveryId(kind: keyof typeof heldInputs, identity: string): string {
+  return `${heldInputs[kind][0]}.${createHash('sha256').update(identity).digest('hex')}`
+}
+
+export function helperRecoveryDeliveryId(binding: ParticipantBinding, rootCustodyId: string): string {
+  return heldDeliveryId('helper_recovery', JSON.stringify([binding.executionId, binding.nativeThreadId, rootCustodyId]))
+}
+
 /**
  * Reuse the original-operation owner for PREPARE's actual locator response.
  * APPEND occurs only after that response is durable. Canonical history remains
  * the receipt owner for delivery and current-context application; no notice ledger.
  */
-async function deliverHeldInput(input: HeldRecipient, kind: keyof typeof heldInputs, text: string, identity = text): Promise<void> {
+async function deliverHeldInput(input: HeldRecipient, kind: keyof typeof heldInputs, text: string, deliveryId = heldDeliveryId(kind, text)): Promise<void> {
   const policy = kind === 'runtime_policy'
   const inputKind = policy ? { inputKind: 'runtime_policy' as const } : {}
-  const [prefix, label] = heldInputs[kind]
-  const deliveryId = `${prefix}.${createHash('sha256').update(identity).digest('hex')}`
+  const [, label] = heldInputs[kind]
   const request = { operation: `prepare_${kind}_input`, ...inputKind, deliveryId, text }
   const original = await input.operations.begin(deliveryId, input.binding, request)
   let locator: ManagedParticipantInputLocator | undefined

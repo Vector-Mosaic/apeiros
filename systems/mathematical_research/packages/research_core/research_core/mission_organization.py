@@ -489,6 +489,26 @@ def _can_direct(state: OrganizationState, facts: Mapping[str, Any], kind: str, i
     return False
 
 
+def _would_end_researcher(state: OrganizationState, target: Mapping[str, Any]) -> bool:
+    """Closing an assignment also stops its descendants, including suspended researchers."""
+    identity = target["record_id"]
+    # A partial readback cannot establish absence by enumerating loaded keys.
+    lookup = getattr(state.records, "assignment_subtree_candidates", None)
+    if lookup is None:
+        _fail("mission_organization_integrity", "closing delegated work requires current assignment ancestry")
+    identities = lookup(assignment_id=identity, responsibility_id=target["responsibility_id"])
+    if identity not in identities:
+        _fail("mission_organization_integrity", "assignment subtree lacks its current root")
+    for key in identities:
+        child = state.read("assignment", key)["document"]
+        if child["role"] != "researcher" or child["responsibility_id"] != target["responsibility_id"]:
+            continue
+        chain = [item["document"] for item in _assignment_chain(state, key)]
+        if any(item["record_id"] == identity for item in chain) and _work_disposition(chain)[0] != "stop":
+            return True
+    return False
+
+
 def authorize_inspection(state: OrganizationState, binding: Mapping[str, Any], target_kind: str, target_id: str) -> Mapping[str, Any]:
     facts = authorize_participant(state, binding)
     target = state.read(target_kind, target_id)["document"]
@@ -1083,6 +1103,13 @@ def derive_organization_operation(state: OrganizationState, request: Mapping[str
         succession = operation in {"prepare_successor", "transfer_responsibility"}
         if not _can_direct(state, facts, kind, identity, self_succession=succession):
             _fail("mission_organization_permission_denied", "effect requires competent current direction or succession authority")
+        if kind == "assignment" and (facts["role"] not in {"role1", "executive"}
+                                     or facts["responsibility_id"] != document["responsibility_id"]):
+            terminal = operation == "set_work_state" and value["state"] in ("completed", "withdrawn")
+            if (((succession or terminal) and document["role"] == "researcher")
+                    or (terminal and _would_end_researcher(state, document))):
+                _fail("mission_organization_permission_denied",
+                      "Only the current executive holding this responsibility may end or replace its researchers.")
         if operation.startswith("revise_"):
             field = "mandate" if kind == "responsibility" else "instructions"
             document[field] = _text(value[field], field)
@@ -1271,6 +1298,29 @@ def organization_usage(*, participant: bool, for_operation: str | None = None) -
             "scope": "Executives can compare selected questions with accounts in current scientific Context, "
                      "including exact source overlap, Evidence lookup and continuity reads. "
                      "Accounts without an explicit connection appear separately.",
+            "focus": {
+                "example": {"operation": "list", "input": {"kind": "research_decisions",
+                             "focus": {"view": "accounts", "question": "uniformity"}}},
+                "selection": "Without focus, page the complete inventory. Use focus.view questions, accounts, "
+                             "alternatives, uses or all. Filter full text by question (literal), source (exact id@revision), "
+                             "treatment_id, or kind and zero-based index. uses accepts role history, recognition or reliance. "
+                             "Keep focus unchanged with after. Read the selected argument and its limits.",
+                "consequences": "Use view consequences with optional source (exact id@revision). See authored "
+                             "Context roles, changes and explicit Strategy inputs together. Inspect incoming for other "
+                             "uses and check any decisions excluding further work. A shared source does not prove reliance.",
+                "comparisons": "Use view comparisons with optional question (literal) or since (exclusive commit). "
+                             "Inspect authored adaptations and failures in retained Evidence. Check the original, "
+                             "test the transfer and follow incoming uses. These can concern internal material.",
+                "changes": "Use focus {view:changes, since:project_commit} for subsequent scientific revisions. "
+                           "Use view repairs with the same since for authored Candidate repairs. Follow next_after "
+                           "even through empty pages. inspect_uses follows a repaired revision to recorded users. "
+                           "check_holder looks up current responsibility including succession. Review dependency "
+                           "and exact scope before notifying anyone. Contributions also finds unintegrated work.",
+                "coverage": "Use view coverage with optional question, contributor (including prior holders), "
+                            "or group running, not_running, blocked or ended. Scope follows research_coverage.",
+                "reviews": "Use view reviews for intermediate cases, optionally source (exact Candidate, Case or "
+                           "publication) or since (case opening commit, exclusive). Complete targets use a1_reviews.",
+            },
             "meaning": "Shared sources alone establish no agreement or dependence. Inspect the accounts before "
                        "allocating work. This read neither scores nor reassigns anyone. Use page_size and pass next_after as after.",
         }
@@ -1287,7 +1337,7 @@ def organization_usage(*, participant: bool, for_operation: str | None = None) -
     read_inputs = {
         "usage": ([], ["for_operation"]),
         "read": (["id", "kind"], ["revision"]),
-        "list": ([], ["after", "kind", "page_size"]),
+        "list": ([], ["after", "kind", "page_size"] + (["focus"] if participant else [])),
     }
     if participant:
         read_inputs["preview_opening"] = (["operation", "input"], [])
@@ -1304,12 +1354,19 @@ def organization_usage(*, participant: bool, for_operation: str | None = None) -
             "correction": {"operation": "usage", "input": {}},
         }
     guide = {"operation": for_operation, "required_inputs": required, "optional_inputs": optional, **terms}
+    if for_operation in {"assign_work", "prepare_successor", "transfer_responsibility", "set_work_state"}:
+        guide["researcher_authority"] = (
+            "Only the current holder of the researcher's responsibility (Role1 for direct assignments) may "
+            "prepare or transfer its successor, or complete or withdraw its assignment. This also protects "
+            "researchers when ending an ancestor assignment. A stopped holder does not end the assignment. "
+            "For continuing work, prepare a successor, verify its bound preparation and transfer the same assignment."
+        )
     if "routine_succession" in required:
         guide["routine_succession"] = {
             "type": "boolean",
             "guidance": "Use JSON true to let an eligible holder direct its own routine succession, or false "
-                        "to leave that decision to a directing participant. Formal assignments require Role1 "
-                        "for succession with either value. Neither choice launches a successor.",
+                        "to leave that decision to a directing participant. With either value, researcher succession "
+                        "requires its responsible executive and formal succession requires Role1. Neither choice launches a successor.",
         }
     if for_operation in {"assign_work", "establish_investigation"}:
         guide["initial_context"] = {

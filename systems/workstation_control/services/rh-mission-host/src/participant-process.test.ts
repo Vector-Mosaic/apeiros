@@ -54,6 +54,7 @@ class ControlledParticipants implements ParticipantBoundaryFactory {
   readonly replayInputs = new Map<string, string>()
   readonly policies: Array<{ threadId: string; custodyId: string; text: string }> = []
   observeBeforeRelease = false
+  legacyOpening = false
   readonly closed: string[] = []
   readonly closedCustodies = new Map<string, ManagedParticipantClosedCustody>()
   closeStarted = 0
@@ -153,9 +154,9 @@ class ControlledParticipants implements ParticipantBoundaryFactory {
       executionId = request.executionId
       this.callbacks.set(executionId, callbacks)
       let entry = this.records.get(executionId)
-      // Only the installed predecessor may create a Goal. Its objective
-      // remains parked on that same thread through the successor's turns.
-      const predecessor = this.observeBeforeRelease && activation === 'initial'
+      // Only a historical pre-Apeiros fixture may have a native Goal.
+      // A release change alone says nothing about who continues the thread.
+      const predecessor = this.legacyOpening && activation === 'initial'
       assert.equal(request.mode, predecessor ? 'goal' : 'turn')
       if (!predecessor) assert.equal(request.continuation?.owner, 'apeiros')
       if (!entry) {
@@ -375,18 +376,82 @@ function selectionName(form: JsonObject) {
   return String(object(object(form.properties).mode).const)
 }
 
+function readerContract(source: JsonObject, current: boolean) {
+  // Retained threads keep the original tool. Its accepted input shapes must
+  // survive a guidance update. Compare the two copies of each changed guide
+  // before separating its prose from the wire contract.
+  const copy = structuredClone(source)
+  const forms = readerSelections(object(object(copy.research_read_tool).request_schema))
+  const usage = object(object(object(copy.root_tool).model_projection).usage)
+  const guide = object(object(usage.operation_guides).retrieve)
+  const operations = object(usage.index).operations
+  const choices = object(guide.input_schema).oneOf
+  assert.ok(Array.isArray(operations) && Array.isArray(choices))
+  const summary = object(operations.map(object).find(row => row.operation === 'retrieve'))
+  assert.equal(summary.purpose, guide.purpose)
+  const prose = (field: JsonObject, key = 'description') => {
+    const value = field[key]
+    assert.ok(typeof value === 'string' && value.trim().length > 0)
+    delete field[key]
+  }
+  prose(summary, 'purpose')
+  prose(guide, 'purpose')
+  // Only descriptions on the exact typed scientific source object can
+  // change. Neither the allowed roles nor any commitment becomes optional.
+  function sourceHelp(value: unknown): void {
+    if (!value || typeof value !== 'object') return
+    const node = value as JsonObject
+    if (Object.hasOwn(node, 'roles') && Object.hasOwn(node, 'why') && Object.hasOwn(node, 'dependency')) {
+      for (const key of ['roles', 'why', 'dependency']) {
+        const field = object(node[key])
+        if (current || field.description !== undefined) prose(field)
+      }
+    }
+    for (const v of Object.values(node)) sourceHelp(v)
+  }
+  for (const op of ['record_context', 'synthesize', 'interpret_material']) {
+    sourceHelp(object(object(usage.operation_guides)[op]).input_schema)
+  }
+  const delivery = (field: JsonObject) => {
+    prose(field)
+    if (current || (Array.isArray(field.enum) && field.enum.includes('progressive'))) {
+      assert.deepEqual(field.enum, ['early', 'complete', 'progressive'])
+      field.enum = ['early', 'complete']
+    } else assert.deepEqual(field.enum, ['early', 'complete'])
+  }
+  const compare = forms.find(form => selectionName(form) === 'compare')
+  if (compare && object(compare.properties).queries) {
+    delivery(object(object(compare.properties).delivery))
+    prose(object(object(compare.properties).queries))
+  }
+  for (const mode of ['discover', 'discover_batch']) {
+    const reader = object(forms.find(form => selectionName(form) === mode))
+    const help = object(choices.map(object).find(form => selectionName(form) === mode))
+    assert.deepEqual(reader, help)
+    for (const form of [reader, help]) {
+      const fields = object(form.properties)
+      delivery(object(fields.delivery))
+      const query = mode === 'discover' ? fields : object(object(object(fields.queries).items).properties)
+      if (mode === 'discover_batch') prose(object(fields.queries))
+      prose(object(query.query))
+      prose(object(query.matching))
+    }
+  }
+  return copy
+}
+
 function assertRetainedReader(previous: JsonObject, current: JsonObject) {
-  // Each release owns its projection. Keep every pre-existing selection
-  // unchanged in the same order and allow only the two additive reads.
-  const copy = structuredClone(current)
-  const old = readerSelections(object(object(previous.research_read_tool).request_schema)).map(selectionName)
+  // Keep existing selections in the same order and allow only the two additive reads.
+  const prior = readerContract(previous, false)
+  const copy = readerContract(current, true)
+  const old = readerSelections(object(object(prior.research_read_tool).request_schema)).map(selectionName)
   const modes = readerSelections(object(object(copy.research_read_tool).request_schema))
   for (const name of ['compare', 'contributions']) {
     const matches = modes.filter(form => selectionName(form) === name)
     assert.equal(matches.length, 1)
     if (!old.includes(name)) modes.splice(modes.indexOf(matches[0]!), 1)
   }
-  assert.deepEqual(copy, previous)
+  assert.deepEqual(copy, prior)
 }
 
 async function missing(filename: string): Promise<void> { await assert.rejects(fs.promises.lstat(filename), { code: 'ENOENT' }) }

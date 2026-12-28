@@ -42,6 +42,7 @@ for line in sys.stdin:
    while Path('hold-rerank').exists():
     if time.monotonic()>deadline: raise RuntimeError('fixture latch expired')
     time.sleep(.005)
+  if q.get('query')=='Long investigation': time.sleep(.015)
   if Path('fail-rerank').exists():
    r.update(status='error',error={'code':'embedding_pressure_deferred','message':'fixture capacity unavailable'})
    print(json.dumps(r),flush=True)
@@ -1019,6 +1020,87 @@ fn cached_page_and_uncached_cpu_only_query_do_not_wait_for_unrelated_inference()
     assert_eq!(unrelated["timings"]["semantic_result_cache"]["hit"], false);
     assert_eq!(f.calls("embed"), 2);
     assert_eq!(f.calls("rerank"), 2);
+}
+
+#[test]
+fn deep_rank_yields_to_a_preview_and_keeps_every_score_and_exact_continuation() {
+    let mut f = Fixture::new();
+    f.configure(16);
+    let deep_ids: Vec<_> = (0..12).map(|i| format!("long-{i}")).collect();
+    for id in deep_ids.iter().chain(std::iter::once(&"short".to_owned())) {
+        let text = if id == "short" {
+            "decisive short lemma".to_owned()
+        } else {
+            format!("{id} {} end-of-{id}!", "long proof ".repeat(5_000))
+        };
+        f.ingest(
+            source(
+                id,
+                "acquired_publication",
+                vec![passage("p", 0, &text, "source_text", json!({}))],
+            ),
+            [1.0, 0.0],
+        );
+    }
+    let mut deep = query();
+    deep["source_ids"] = json!(deep_ids);
+    deep["candidate_limit"] = json!(16);
+    deep["limit"] = json!(4);
+    deep["query"] = json!("Long investigation");
+    let mut short = query();
+    short["source_ids"] = json!(["short"]);
+    short["query"] = json!("Quick preview");
+    let hold = f.hold_reranker();
+    let reader = f.reader();
+    let request = deep.clone();
+    let long = thread::spawn(move || reader.execute(request));
+    f.wait_for_reranker();
+    let reader = f.reader();
+    let (started, ready) = mpsc::channel();
+    let small = thread::spawn(move || {
+        let mut engine = reader.open().unwrap();
+        started.send(()).unwrap();
+        engine.execute(short)
+    });
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    drop(hold);
+    let preview = small.join().unwrap().unwrap();
+    let result = long.join().unwrap().unwrap();
+    let requests = f.requests();
+    assert_eq!(requests.len(), deep_ids.len() + 1);
+    let at = requests
+        .iter()
+        .position(|r| r["query"] == "Quick preview")
+        .unwrap();
+    assert!(at > 0 && at < deep_ids.len(), "preview served at {at}");
+    assert_eq!(hit_handles(&preview).len(), 1);
+    assert_eq!(
+        result["timings"]["joint_ranking"]["scoring_turns"],
+        deep_ids.len()
+    );
+    for id in &deep_ids {
+        let end = format!("end-of-{id}!");
+        let count = requests
+            .iter()
+            .filter(|r| {
+                r["query"] == "Long investigation"
+                    && r["texts"].as_array().unwrap().len() == 1
+                    && r["texts"][0].as_str().unwrap().contains(&end)
+            })
+            .count();
+        assert_eq!(count, 1, "coverage of {id}");
+    }
+    let mut next = pinned(deep, &result);
+    next["offset"] = result["next_offset"].clone();
+    let page = f.engine.execute(next).unwrap();
+    assert_eq!(hit_handles(&page).len(), 4);
+    assert!(
+        hit_handles(&page)
+            .iter()
+            .all(|h| !hit_handles(&result).contains(h))
+    );
+    assert_eq!(page["timings"]["semantic_result_cache"]["hit"], true);
+    assert_eq!(f.requests().len(), requests.len());
 }
 
 #[test]

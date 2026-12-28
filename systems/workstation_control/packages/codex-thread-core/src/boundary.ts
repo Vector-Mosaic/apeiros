@@ -630,6 +630,9 @@ export type CodexAppServerBoundaryOptions = {
   goalPolicy?: GoalProcessConfig
   /** Active tool advertisement for one managed family, including recovered native threads. */
   managedDynamicToolExclusions?: { executionId: string; tools: readonly string[] }
+  /** For an isolated family whose owner delivers the complete instruction hierarchy.
+   * Only this App Server's async executor is sized. Its commands inherit no environment. */
+  managedFamilyRuntime?: Readonly<{ instructions: 'host'; eventThreads: number }>
   /** Private admission endpoint supplied by the owning Mission Host only. */
   managedInferenceSocket?: string
   dynamicToolHandler?: (
@@ -2460,6 +2463,17 @@ export class CodexAppServerBoundary
     const invocation = codexCliInvocation(this.cliPath)
     const args = goalConfigArgs(this.options.goalPolicy, this.workspaceRoot)
     const childEnvironment = { ...process.env }
+    const family = this.options.managedFamilyRuntime
+    if (family) {
+      if (!normalizedGoalPolicy || family.instructions !== 'host' ||
+          !Number.isSafeInteger(family.eventThreads) || family.eventThreads < 1) {
+        throw new Error('managed family runtime requires an isolated process policy and positive event thread count')
+      }
+      // Canonical role, assignment, project and inherited instructions arrive
+      // through the managed request and runtime policy. Scratch files are data.
+      args.push('-c', 'project_doc_max_bytes=0')
+      childEnvironment.TOKIO_WORKER_THREADS = String(family.eventThreads)
+    }
     // Discovery sockets belong to trusted Core. Participants use the
     // authorized research tools, never the Host's reader bindings.
     delete childEnvironment.RH_RESEARCH_DISCOVERY_SOCKET
@@ -6374,7 +6388,8 @@ export class CodexAppServerBoundary
   private async readContinuationPredecessor(runtime: GoalRuntime, managed: ManagedParticipantRecord, control: ManagedParticipantControl,
     after: ContinuationClaim | undefined, interrupted: ManagedParticipantInputOptions['afterInterruptedTurn']): Promise<ContinuationPredecessor | undefined> {
     if (control.held || control.unsupportedReason || (after && control.custodyId !== after.custodyId) || control.activeOwnerOperations ||
-        control.activeInference || control.admittedTools || control.waitingInference || control.blockedTools ||
+        control.activeInference || control.admittedTools || control.waitingInference ||
+        (control.blockedTools !== 0 && (!managed.continuation || after?.turnId === null)) ||
         (managed.continuation && control.managedContinuation !== 'compare_and_start_v1')) return
     const { threadId } = runtime
     const [metadata, history] = await Promise.all([

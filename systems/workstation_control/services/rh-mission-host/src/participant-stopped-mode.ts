@@ -1,6 +1,6 @@
 import { isDeepStrictEqual as same } from 'node:util'
 import type { JsonObject } from './mission-bridge.js'
-import { continuesResearch, continuedTurnTerminal } from './participant-continuation.js'
+import { continuesResearch, boundHistoricalFinish, operationalProgress } from './participant-continuation.js'
 import type { ParticipantExecutionRecord } from './participant-state.js'
 
 /** A retained dispatch is immutable. Its original mode can be Goal even
@@ -10,13 +10,9 @@ export function hasContinuation(e: ParticipantExecutionRecord): boolean {
   return e.continuation !== undefined || e.request.continuation !== undefined
 }
 
-/** The public Host status omits the private text of a pending submission. */
+/** Compare every public field, including the exact turn and decision binding. */
 export function sameContinuation(e: ParticipantExecutionRecord, row: JsonObject): boolean {
-  const progress = e.turnProgress
-  if (!same(row.continuation, e.continuation)) return false
-  if (!progress?.pending) return same(row.turnProgress, progress)
-  const { text: _text, ...pending } = progress.pending
-  return same(row.turnProgress, { ...progress, pending })
+  return same(row.continuation, e.continuation) && same(row.turnProgress, operationalProgress(e.turnProgress))
 }
 
 export function stoppedModeMatches(e: ParticipantExecutionRecord, native: JsonObject,
@@ -38,6 +34,6 @@ export function finishedResearchTurn(e: ParticipantExecutionRecord, native: Json
   const turn = native.latestTurn as JsonObject | null | undefined
   return stoppedModeMatches(e, native, []) && progress?.state === 'completed'
     && native.activeTurnId === null && typeof turn?.id === 'string' && turn.id.length > 0
-    && continuedTurnTerminal(e, { mode: native.mode, latestTurn: turn })
+    && boundHistoricalFinish(e, { mode: native.mode, latestTurn: turn })
     && (!row || sameContinuation(e, row))
 }

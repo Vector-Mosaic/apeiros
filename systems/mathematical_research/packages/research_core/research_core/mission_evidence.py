@@ -937,6 +937,7 @@ def prepare_evidence_meaning(
     quantifiers: str | None = None,
     dependencies: Sequence[Mapping[str, Any]] = (),
     limitations: Sequence[str] = (),
+    source_comparisons: Sequence[Mapping[str, str | None]] = (),
     parent_bet_outcome: str | None = None,
     decision_consequence: str | None = None,
     standing: str | None = None,
@@ -960,6 +961,15 @@ def prepare_evidence_meaning(
         "semantic_role": _require_text(semantic_role, "semantic_role"),
         "authority_basis": _require_text(authority_basis, "authority_basis"),
     }
+    if source_comparisons:
+        comparisons = []
+        fields = ("citation", "edition", "locator", "argument", "application", "consequence")
+        for row in source_comparisons:
+            if not isinstance(row, Mapping) or set(row) != set(fields):
+                raise ValueError("source comparison requires the citation, edition, locator and mathematical account")
+            comparisons.append({name: None if name == "edition" and row[name] is None
+                                else _require_text(row[name], name) for name in fields})
+        subject["source_comparisons"] = comparisons
     if answers_closed_finding is not None:
         if semantic_role != "objection":
             raise ValueError("An answer to a closed finding requires objection Evidence")

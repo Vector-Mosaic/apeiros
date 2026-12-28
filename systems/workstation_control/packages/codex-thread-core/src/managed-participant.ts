@@ -161,6 +161,8 @@ export const NATIVE_NUL_STARTUP_REFUSAL_PRODUCERS = Object.freeze([
   Object.freeze({ version: '0.177.4', sha256: '06584b83fd7ff3a4e4cb2847331a2cb8e11ad15d7654118b6d9ae84134880594' }),
   Object.freeze({ version: '0.177.4', sha256: 'f12ba39ddab253fe801df4a6035db9c464a392924ab9e0fb7035e484bfb489d6' }),
   Object.freeze({ version: '0.177.4', sha256: 'd800233b6722164efddafb81b9fade3563fb8a2c86d2596890c94967efd797f0' }),
+  Object.freeze({ version: '0.177.4', sha256: 'dc41c31a18add9328960903715f0153e72c747df3e506c97fcf8c2fa2db97d5e' }),
+  Object.freeze({ version: '0.177.4', sha256: '0d6edd2cb67ae743a05ceb5c90363d995c16cea45f7dde127a2ae24208b94196' }),
 ])
 
 export function isQualifiedNativeNulProducer(version: unknown, sha256: unknown): boolean {
@@ -300,6 +302,7 @@ export type ManagedParticipantControl = Readonly<{
   unresolvedCodeModeExecutions: readonly ManagedParticipantCodeModeExecution[]
   activeInference: number
   activeOwnerOperations: number
+  /** Cumulative calls refused under hold before admission in this native incarnation. */
   blockedTools: number
   waitingInference: number
   /** Configured unsupported side effects latch the native hold and forbid release. */

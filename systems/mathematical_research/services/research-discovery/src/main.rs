@@ -3,6 +3,7 @@ use rh_research_discovery::{
     Engine, Error, Result, SearchCache, SourceConfig, request_error, usage,
 };
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::fs;
 use std::io::{BufWriter, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
@@ -165,8 +166,31 @@ fn send_line(stream: &mut UnixStream, response: &Value) -> std::io::Result<()> {
     out.flush()
 }
 
+// Keep only the unfinished suffix between reads. In particular a large
+// capture may span thousands of chunks. Rescanning its prefix for a newline
+// on every read makes receiving that one record quadratic in its size.
+fn frames<'a>(
+    pending: &'a mut Vec<u8>,
+    chunk: &'a [u8],
+) -> impl Iterator<Item = Cow<'a, [u8]>> + 'a {
+    chunk.split_inclusive(|&b| b == b'\n').filter_map(|part| {
+        if !part.ends_with(b"\n") {
+            pending.extend_from_slice(part);
+            None
+        } else if pending.is_empty() {
+            Some(Cow::Borrowed(part))
+        } else {
+            pending.extend_from_slice(part);
+            Some(Cow::Owned(std::mem::take(pending)))
+        }
+    })
+}
+
 fn connection(mut stream: UnixStream, binding: Binding, admin: bool) -> Result<()> {
     let mut engine = binding.engine(admin)?;
+    if !admin {
+        engine.bind_reader(&stream)?;
+    }
     let mut population_work = None;
     stream.set_read_timeout(Some(Duration::from_millis(200)))?;
     let mut buffer = Vec::new();
@@ -176,13 +200,11 @@ fn connection(mut stream: UnixStream, binding: Binding, admin: bool) -> Result<(
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                buffer.extend_from_slice(&chunk[..n]);
-                while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
+                for line in frames(&mut buffer, &chunk[..n]) {
                     if STOP.load(Ordering::Relaxed) {
                         return Ok(());
                     }
                     announced = false;
-                    let line: Vec<u8> = buffer.drain(..=end).collect();
                     let response = match serde_json::from_slice::<Value>(&line) {
                         Ok(request) => {
                             let continued = admin
@@ -278,9 +300,7 @@ fn stdio(mut engine: Engine, admin: bool) -> Result<()> {
         if n == 0 {
             break;
         }
-        buffer.extend_from_slice(&chunk[..n]);
-        while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = buffer.drain(..=end).collect();
+        for line in frames(&mut buffer, &chunk[..n]) {
             let response = match serde_json::from_slice::<Value>(&line) {
                 Ok(request) => execute(&mut engine, request, admin, None),
                 Err(_) => request_error(
@@ -590,6 +610,47 @@ mod socket_tests {
     use super::*;
     use std::sync::atomic::AtomicU64;
     static SERIAL: AtomicU64 = AtomicU64::new(0);
+    #[test]
+    fn fragmented_input_preserves_boundaries_and_unterminated_suffix() {
+        let wire = "{\"id\":\"π😃\"}\r\n\nbad\n{\"k\":1}\ntrailing".as_bytes();
+        for size in 1..=wire.len() {
+            let mut pending = Vec::new();
+            let mut seen = Vec::new();
+            for chunk in wire.chunks(size) {
+                for line in frames(&mut pending, chunk) {
+                    seen.push(line.into_owned());
+                }
+            }
+            assert_eq!(seen.len(), 4);
+            assert_eq!(seen[0], "{\"id\":\"π😃\"}\r\n".as_bytes());
+            assert_eq!(seen[1], b"\n");
+            assert_eq!(seen[2], b"bad\n");
+            assert_eq!(seen[3], b"{\"k\":1}\n");
+            assert_eq!(pending, b"trailing");
+        }
+    }
+
+    #[test]
+    fn large_frame_moves_once_and_releases_its_storage() {
+        let mut pending = Vec::new();
+        let chunk = vec![b'x'; 65536];
+        for _ in 0..64 {
+            assert!(frames(&mut pending, &chunk).next().is_none());
+        }
+        {
+            let mut complete = frames(&mut pending, b"y\nnext\n");
+            let line = complete.next().unwrap();
+            assert!(matches!(line, Cow::Owned(_)));
+            assert_eq!(line.len(), 64 * chunk.len() + 2);
+            assert!(line.ends_with(b"xy\n"));
+            let next = complete.next().unwrap();
+            assert!(matches!(next, Cow::Borrowed(_)));
+            assert_eq!(next.as_ref(), b"next\n");
+            assert!(complete.next().is_none());
+        }
+        assert_eq!(pending.capacity(), 0);
+    }
+
     struct Directory(PathBuf);
     impl Directory {
         fn new() -> Self {

@@ -338,7 +338,7 @@ function checkOutputMembers(execution: ParticipantExecutionRecord, row: JsonObje
       && output.cells.every(cell=>(cell.runtimeFailure === 'start_rejected' ? cell.cellId === null : text(cell.cellId))
         && text(cell.callId) && text(cell.turnId)
         && (cell.runtimeFailure === undefined || (!cell.interruptedMissingCell &&
-          (cell.runtimeFailure === 'start_rejected' || cell.runtimeFailure === 'stream_closed')))
+          (cell.runtimeFailure === 'start_rejected' || cell.runtimeFailure === 'stream_closed' || cell.runtimeFailure === 'replaced_after_yield')))
         && (cell.interruptedMissingCell === undefined || cell.interruptedMissingCell === true)), 'output_target_invalid')
     members.add(output.nativeThreadId)
     const heads = Object.entries(member.nativeCodeModeCollections).filter(([,head])=>!isCollectionSettled(head))
@@ -365,7 +365,7 @@ function checkOutputMembers(execution: ParticipantExecutionRecord, row: JsonObje
         if (owner.selected.runtimeFailure === 'start_rejected') {
           return p.reason === 'native_cell_identity_unestablished' && !Object.hasOwn(p,'operation_id') && owner.pollId === null
         }
-        if (owner.selected.runtimeFailure === 'stream_closed') {
+        if (owner.selected.runtimeFailure === 'stream_closed' || owner.selected.runtimeFailure === 'replaced_after_yield') {
           return p.reason === 'native_collection_not_resolved' && owner.pollId !== null && p.operation_id === owner.pollId
         }
         return p.reason===(owner.selected.interruptedMissingCell ? 'native_collection_not_resolved' : 'native_cell_continues_after_retained_output') && text(p.operation_id)
@@ -375,7 +375,7 @@ function checkOutputMembers(execution: ParticipantExecutionRecord, row: JsonObje
 
 function failedOutputTurn(member: JsonObject, output: StoppedOutputHelper, quota: boolean, allowInterruptedMissingCell = false) {
   const turn = object(member.latestTurn), control = object(member.control)
-  // A direct runtime error was already delivered. Later turns can have run on
+  // A direct runtime error or replacement was delivered. Later turns can have run on
   // the replacement runtime. Authenticate the old turn from its original tail,
   // and the current, drained gate independently from its held native census.
   if (output.cells.some(cell => cell.runtimeFailure !== undefined)) {

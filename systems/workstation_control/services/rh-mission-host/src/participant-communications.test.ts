@@ -42,6 +42,72 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
     setReconcile: (value: ParticipantInputOutcome) => { reconciliation = value }, deny: () => { denied = true }, reconciles: () => reconciles }
 }
 
+const blockedResearcher = { operationId: 'blocked-turn-1', executionId: 'worker-execution', participantId: 'p.worker',
+  assignmentId: 'assignment.checked', responsibilityId: 'investigation.checked', turnId: 'turn1', deliveryId: 'delivery1',
+  status: 'failed' as const }
+
+test('researcher execution block follows the current executive once per holder and stays inert across restart until reconfirmed', async t => {
+  const f = await fixture(t)
+  const block = blockedResearcher
+  let current = true
+  f.owners.researchBlockCurrent = (id, operation) => current && id === block.executionId && operation === block.operationId
+  const send = () => f.instance.reportResearchBlock(block)
+  await Promise.all([send(), send()])
+  assert.equal(f.calls.length, 1)
+  const original = JSON.parse(f.calls[0]!.text)
+  assert.deepEqual(original.target, { kind: 'responsibility', id: block.responsibilityId })
+  assert.deepEqual(original.author, { owner: 'mission_participant_host', operation_id: block.operationId })
+  assert.equal(original.references[0].execution_id, block.executionId)
+  assert.equal(original.references[0].turn_id, block.turnId)
+  assert.match(original.body, /researcher p\.worker on assignment assignment\.checked/)
+  assert.equal(f.calls[0]!.recipient.executionId, beforeOpportunity.executionId)
+
+  const restarted = new ParticipantCommunications(f.directory, f.owners)
+  await restarted.reportResearchBlock(block)
+  assert.equal(f.calls.length, 1)
+  current = false
+  f.setCurrent({ ...afterOpportunity, nativeThreadId: 'after-thread', acceptsInput: true })
+  const cold = new ParticipantCommunications(f.directory, f.owners)
+  await cold.onResponsibilityChanged(block.responsibilityId)
+  assert.equal(f.calls.length, 1)
+  current = true
+  await cold.reportResearchBlock(block)
+  await cold.onResponsibilityChanged(block.responsibilityId)
+  assert.equal(f.calls.length, 2)
+  assert.equal(f.calls[1]!.recipient.executionId, afterOpportunity.executionId)
+  assert.equal(JSON.parse(f.calls[1]!.text).message_id, original.message_id)
+  assert.notEqual(f.calls[1]!.deliveryId, f.calls[0]!.deliveryId)
+  current = false // Worker superseded or assignment ended.
+  f.setCurrent({ ...successorOpportunity, nativeThreadId: 'third-thread', acceptsInput: true })
+  await cold.onResponsibilityChanged(block.responsibilityId)
+  await cold.onParticipantInputOpportunity({ ...successorOpportunity, responsibilityId: block.responsibilityId })
+  assert.equal(f.calls.length, 2)
+})
+
+test('researcher execution block cannot cross a pause, contested delivery or changed assignment', async t => {
+  const f = await fixture(t)
+  const block = blockedResearcher
+  let paused = true, current = true
+  f.owners.ordinaryInputPaused = () => paused
+  f.owners.researchBlockCurrent = () => current
+  await f.instance.reportResearchBlock(block)
+  assert.equal(f.calls.length, 0)
+  paused = false
+  f.setOutcome({ state: 'uncertain' })
+  await f.instance.reportResearchBlock(block)
+  await f.instance.reportResearchBlock(block)
+  assert.equal(f.calls.length, 1)
+  f.setCurrent({ ...afterOpportunity, nativeThreadId: 'after-thread', acceptsInput: true })
+  await f.instance.onResponsibilityChanged(block.responsibilityId)
+  assert.equal(f.calls.length, 1)
+  f.setReconcile({ state: 'accepted' })
+  await f.instance.reconcileExecutionDeliveries(beforeOpportunity.executionId)
+  const resolve = f.owners.resolve
+  f.owners.resolve = async destination => { current = false; return resolve(destination) }
+  await f.instance.reportResearchBlock(block)
+  assert.equal(f.calls.length, 1)
+})
+
 test('personal message receipt reports retirement, verifies the original sender and never redirects a replay', async t => {
   const f = await fixture(t)
   const former = { kind: 'participant', id: 'former' } as const
@@ -447,6 +513,139 @@ test('A1 instructions distinguish exact reviews, correction and canonical rebind
   assert.match(corrected.body, /favorable Review requires a separate admitter/)
   assert.match(build('awaiting_external_canonical_rebind').body, /separate canonical writer/)
   assert.throws(() => role1ProofNotices('another-mission', [{ ...current, stage: 'awaiting_a1_review' }]))
+})
+
+test('different authors can send to a busy responsibility while a sender and its retries stay ordered', async t => {
+  const f = await fixture(t)
+  const peer = { participantId: 'peer', executionId: 'peer-work', nativeThreadId: 'peer-thread' }
+  const direct = { kind: 'participant', id: beforeOpportunity.participantId }
+  let release!: () => void, enter!: () => void
+  const waiting = new Promise<void>(resolve => { enter = resolve })
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const authorized: string[] = []
+  f.owners.authorize = async author => {
+    authorized.push(author.executionId)
+    if (authorized.length === 1) { enter(); await gate }
+  }
+  const request = { operation: 'send', target, body: 'qualified statement', operation_id: 'same-local-id' }
+  const first = f.instance.execute(request, caller)
+  const replay = f.instance.execute(request, caller)
+  const conflict = assert.rejects(f.instance.execute({ ...request, target: direct }, caller), /operation_conflict/)
+  await waiting
+  try {
+    await f.instance.onParticipantInputOpportunity(afterOpportunity)
+    const second = await f.instance.execute({ ...request, body: 'independent caution' }, peer)
+    assert.equal(second.replay, false)
+    assert.deepEqual(authorized, [caller.executionId, peer.executionId])
+    assert.deepEqual(f.calls.map(c => JSON.parse(c.text).body), ['independent caution'])
+  } finally { release() }
+  assert.equal((await first).replay, false)
+  assert.equal((await replay).replay, true)
+  await conflict
+  assert.equal(f.calls.length, 2)
+  const restart = new ParticipantCommunications(f.directory, f.owners)
+  const again = await Promise.all([restart.execute(request, caller),
+    restart.execute({ ...request, body: 'independent caution' }, peer)])
+  assert.ok(again.every(v => v.replay))
+  assert.equal(f.calls.length, 2)
+})
+
+test('a pending presentation and repeated proof checks cannot fence other correspondence', async t => {
+  const f = await fixture(t)
+  const proof = [{ operationId: 'active', body: 'An open claim needs review.', references: [] }]
+  await f.instance.reconcileProofAttention('mission', proof)
+  const peer = { participantId: 'reviewer', executionId: 'reviewer-work', nativeThreadId: 'reviewer-thread' }
+  let release!: () => void, enter!: () => void
+  const waiting = new Promise<void>(resolve => { enter = resolve })
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const present = f.owners.present
+  f.owners.present = async (...args) => {
+    if (JSON.parse(args[1].text).body === 'initial') { enter(); await gate }
+    return present(...args)
+  }
+  const request = { operation: 'send', operation_id: 'first', target, body: 'initial' }
+  const first = f.instance.execute(request, caller)
+  await waiting
+  const opportunities = Array.from({ length: 20 }, () => f.instance.onParticipantInputOpportunity(beforeOpportunity))
+  const replay = f.instance.execute(request, caller)
+  let drained = false
+  const drain = f.instance.drain().then(() => { drained = true })
+  try {
+    // Includes a second, unrelated send to the same holder. Only its actual
+    // presentation is subject to that execution's native ordering boundary.
+    const sends = await Promise.all([
+      f.instance.reconcileProofAttention('mission', proof),
+      f.instance.execute({ ...request, body: 'comparison' }, peer),
+      f.instance.execute({ ...request, body: 'other follow-up', operation_id: 'second',
+        target: { kind: 'participant', id: 'another' } }, peer),
+    ])
+    assert.equal(sends[1].replay, false)
+    assert.equal(sends[2].replay, false)
+    assert.equal(drained, false)
+    assert.equal(f.reconciles(), 0)
+  } finally { release() }
+  await Promise.all([first, drain, ...opportunities])
+  assert.equal((await replay).replay, true)
+  assert.equal(f.reconciles(), 0)
+  assert.equal(f.calls.length, 4)
+  assert.equal(new Set(f.calls.map(call => call.deliveryId)).size, 4)
+})
+
+test('input selection behind a fence sees the holder change and waits for the original receipt', async t => {
+  const f = await fixture(t)
+  let enter!: () => void, release!: () => void
+  const entered = new Promise<void>(resolve => { enter = resolve })
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const original = f.owners.present
+  f.owners.present = async (...args) => {
+    if (!f.calls.length) { enter(); await gate }
+    return original(...args)
+  }
+  const sent = f.instance.execute({ operation: 'send', operation_id: 'slow', target,
+    attention: 'next_input', body: 'timely observation' }, caller)
+  await entered
+  f.setCurrent({ ...afterOpportunity, nativeThreadId: 'thread-after', acceptsInput: false })
+  const moved = f.instance.onResponsibilityChanged(target.id)
+  const oldChance = f.instance.onParticipantInputOpportunity(beforeOpportunity)
+  const newChance = f.instance.onParticipantInputOpportunity(afterOpportunity)
+  const reconcile = f.instance.reconcileExecutionDeliveries(beforeOpportunity.executionId)
+  release()
+  await Promise.all([sent, moved, oldChance, newChance, reconcile])
+  assert.equal(f.calls.length, 1)
+  f.setCurrent({ ...afterOpportunity, nativeThreadId: 'thread-after', acceptsInput: true })
+  await Promise.all(Array.from({ length: 12 }, () => f.instance.onParticipantInputOpportunity(afterOpportunity)))
+  assert.deepEqual(f.calls.map(x => x.recipient.executionId), [beforeOpportunity.executionId, afterOpportunity.executionId])
+  assert.equal(f.reconciles(), 0)
+})
+
+test('a delayed presentation cannot erase a handling decision or cross a holder change and later send', async t => {
+  const f = await fixture(t)
+  const peer = { participantId: 'peer', executionId: 'peer-work', nativeThreadId: 'peer-thread' }
+  let release!: () => void, enter!: () => void
+  const waiting = new Promise<void>(resolve => { enter = resolve })
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const present = f.owners.present
+  f.owners.present = async (...args) => {
+    if (f.calls.length === 0) { enter(); await gate }
+    return present(...args)
+  }
+  const first = f.instance.execute({ operation: 'send', target, body: 'earlier result', operation_id: 'first',
+    attention: 'next_input' }, caller)
+  await waiting
+  const id = participantDigest({ author: caller, operation_id: 'first' })
+  const handled = f.instance.execute({ operation: 'attention_note', message_id: id, text: 'Resolved locally.',
+    carry_forward: false }, peer)
+  f.setCurrent({ ...afterOpportunity, nativeThreadId: 'thread-after', acceptsInput: true })
+  const changed = f.instance.onResponsibilityChanged(target.id)
+  const later = f.instance.execute({ operation: 'send', target, body: 'separate result', operation_id: 'later' }, peer)
+  release()
+  await Promise.all([first, handled, changed, later])
+  const restart = new ParticipantCommunications(f.directory, f.owners)
+  await restart.onResponsibilityChanged(target.id)
+  assert.deepEqual(f.calls.map(c => [c.recipient.executionId, JSON.parse(c.text).body]),
+    [['before-execution', 'earlier result'], ['after-execution', 'separate result']])
+  const retained = await restart.execute({ operation: 'read', message_id: id }, peer)
+  assert.match(JSON.stringify(retained.communication), /Resolved locally/)
 })
 
 test('message timing separates the queued send, current authority, recipient and native preparation', async t => {
@@ -1462,4 +1661,92 @@ test('list uses per-target index after cold rebuild without reading unrelated re
   assert.equal(afterSend.next_cursor, null)
   assert.equal(openedIds.length, expectedA.length)
   assert.equal(openedIds.some(id => unrelatedIds.has(id)), false)
+})
+
+test('a reviewer with no held notices can start during a send but an earlier registration still fences release', async t => {
+  const f = await fixture(t)
+  let release!: () => void
+  const blocked = new Promise<void>(resolve => { release = resolve })
+  let entered!: () => void
+  const sending = new Promise<void>(resolve => { entered = resolve })
+  const owner = new ParticipantCommunications(f.directory, { ...f.owners,
+    authorize: async () => { entered(); await blocked } })
+  const send = owner.execute({ operation: 'send', operation_id: 'load', target, body: 'One' }, caller)
+  await sending
+  let started = false
+  const empty = owner.deliverStoppedScientificCalls(caller).then(() => { started = true })
+  await new Promise<void>(resolve => setImmediate(resolve))
+  const fast = started
+  const notice = owner.queueStoppedScientificCall({ recipient: caller, operationId: 'before-release', body: 'Review.',
+    references: [{ tool: 'rh_mission_page', arguments: { handle: 'author-only', offset: 0 } }] })
+  let passed = false
+  const delivery = owner.deliverStoppedScientificCalls(caller).then(() => { passed = true })
+  await new Promise<void>(resolve => setImmediate(resolve))
+  const premature = passed
+  release()
+  await Promise.all([send, empty, notice, delivery])
+  assert.equal(fast, true)
+  assert.equal(premature, false)
+  assert.equal(f.calls.filter(x => x.requireHeld && x.recipient.executionId === caller.executionId).length, 1)
+  assert.equal(await owner.hasPendingStoppedScientificCalls(caller), false)
+})
+
+test('a pause crossing input opportunities leaves queued correspondence for a fresh lookup on return', async t => {
+  const f = await fixture(t)
+  let paused = false
+  let resolutions = 0
+  const owner = new ParticipantCommunications(f.directory, { ...f.owners, ordinaryInputPaused: () => paused,
+    resolve: async destination => { resolutions++; return f.owners.resolve(destination) } })
+  f.setCurrent({ participantId: beforeOpportunity.participantId, executionId: beforeOpportunity.executionId, nativeThreadId: 'before-thread', acceptsInput: false })
+  const n = 64
+  for (let i = 0; i < n; i++) {
+    await owner.execute({ operation: 'send', target, operation_id: 'message-' + i, body: 'Pending' }, caller)
+  }
+  const first = owner.onParticipantInputOpportunity(beforeOpportunity)
+  paused = true
+  await Promise.all([first, ...Array.from({ length: 15 }, () => owner.onParticipantInputOpportunity(beforeOpportunity))])
+  assert.equal(resolutions, n)
+  assert.equal(f.calls.length, 0)
+  f.setCurrent({ participantId: beforeOpportunity.participantId, executionId: beforeOpportunity.executionId, nativeThreadId: 'before-thread', acceptsInput: true })
+  paused = false
+  await owner.onParticipantInputOpportunity(beforeOpportunity)
+  await owner.onParticipantInputOpportunity(beforeOpportunity)
+  assert.equal(resolutions, n * 2)
+  assert.equal(new Set(f.calls.map(c => c.deliveryId)).size, n)
+})
+
+test('a stalled send cannot delay new proof attention, operational input or an original held author', { timeout: 10_000 }, async t => {
+  const f = await fixture(t)
+  const reviewer = { participantId: 'reviewer', executionId: 'review-work', nativeThreadId: 'review-thread' }
+  const ref = { tool: 'rh_mission_organization', arguments: { operation: 'original_operation', input: { operation_id: 'original' } } }
+  await f.instance.queueStoppedScientificCall({
+    recipient: reviewer, operationId: 'old/reviewer', body: 'Read the original operation.', references: [ref],
+  })
+  let enter!: () => void, release!: () => void
+  const entered = new Promise<void>(resolve => { enter = resolve })
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const original = f.owners.present
+  f.owners.present = async (...args) => {
+    if (JSON.parse(args[1].text).body === 'busy') { enter(); await gate }
+    return original(...args)
+  }
+  const send = f.instance.execute({ operation: 'send', operation_id: 'blocked', target, body: 'busy' }, caller)
+  await entered
+  try {
+    const proof = [{ operationId: 'new', body: 'This claim needs review.', references: [] }]
+    await Promise.all([
+      f.instance.reconcileProofAttention('mission', proof),
+      f.instance.reconcileProofAttention('mission', []),
+      f.instance.sendRole1Request('mission', 'request', 'Check the operational status.', []),
+      ...Array.from({ length: 5 }, () => f.instance.deliverStoppedScientificCalls(reviewer)),
+    ])
+    assert.equal(f.calls.filter(x => x.recipient.nativeThreadId === reviewer.nativeThreadId).length, 1)
+    assert.equal(new Set(f.calls.map(x => x.deliveryId)).size, 3)
+    assert.equal(f.calls.length, 3)
+  } finally { release() }
+  await send
+  f.setCurrent({ ...afterOpportunity, nativeThreadId: 'new-thread', acceptsInput: true })
+  await f.instance.onResponsibilityChanged(target.id)
+  // The withdrawn case must not follow the new holder.
+  assert.equal(f.calls.length, 4)
 })

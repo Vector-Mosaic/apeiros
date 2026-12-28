@@ -73,6 +73,34 @@ class Facade(ParticipantMissionInterfaceMixin):
 
 
 class ParticipantInterfaceTests(unittest.TestCase):
+    def test_execution_authority_selects_exact_ancestry_in_one_private_snapshot(self):
+        mission = Facade()
+        records = {("participant", "p"): {"assignment_id": "w", "responsibility_id": "exec"},
+                   ("assignment", "w"): {"parent_assignment_id": "parent", "responsibility_id": "exec"},
+                   ("assignment", "parent"): {"parent_assignment_id": None, "responsibility_id": "exec"},
+                   ("responsibility", "exec"): {"parent_responsibility_id": "root"},
+                   ("responsibility", "root"): {"parent_responsibility_id": None}}
+        def read(kind, identity):
+            self.assertTrue(mission._read_scope_active)
+            return {"record_kind": kind, "record_id": identity, "document": records[kind, identity]}
+        state = mission._store.read_mission_organization_state.return_value
+        state.read.side_effect = read
+        request = {"mode": "execution_authority", "id": "p"}
+        response = mission.read_organization(request)
+        self.assertEqual(response["mission_id"], "mission")
+        self.assertEqual([(row["record_kind"], row["record_id"]) for row in response["records"]], list(records))
+        self.assertEqual(mission._store.direct_recovery_read_scope.call_count, 1)
+        for malformed in (dict(request, revision=1), dict(request, id="")):
+            with self.assertRaises(ValueError):
+                mission.read_organization(malformed)
+        with self.assertRaises(ValueError):
+            mission.read_organization(request, binding=BINDING)
+        records["participant", "p"]["assignment_id"] = None
+        self.assertEqual([r["record_id"] for r in mission.read_organization(request)["records"]], ["p", "exec", "root"])
+        records["responsibility", "root"]["parent_responsibility_id"] = "exec"
+        with self.assertRaisesRegex(ValueError, "cyclic"):
+            mission.read_organization(request)
+
     def test_orientation_composes_authority_inheritance_and_organization_in_one_snapshot(self):
         facade = Facade()
         facade.executive_orientation = Mock(side_effect=AssertionError("orientation must reuse its held snapshot"))

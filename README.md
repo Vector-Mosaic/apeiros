@@ -4,13 +4,17 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Apeiros coordinates parallel AI researchers, investigation leads, helpers, and independent adversarial reviewers across weeks of sustained work. Every statement, calculation, objection, revision, and handoff is persisted in a versioned SQLite scientific Store with cryptographic revision binding, sandboxed local computation, and hybrid CPU/GPU Discovery—so a promising claim can fail review, a participant can rotate or stop, and the next researcher still recovers the exact mathematical argument, its evidence, and why an earlier attempt broke.
+Apeiros coordinates AI researchers, investigation leads, helpers and reviewers over many sessions. A versioned SQLite Store connects mathematical statements to the exact revisions that used, challenged or corrected them. You can follow a claim through a failed review and a successful repair on your own computer, offline.
 
-[60-Second Quickstart](#60-second-offline-quickstart) · [Architecture Map](#architecture-map) · [BSD Postmortem Report](https://vmosaic.com/research/bsd/report) · [BSD 97,152 Archive](https://vmosaic.com/research/bsd) · [Operator Guide](docs/operators.md)
+[Offline quickstart](#offline-quickstart) · [Architecture Map](#architecture-map) · [Collatz 82,318](https://github.com/Vector-Mosaic/apeiros/releases/tag/collatz-research-82318) · [BSD Postmortem Report](https://vmosaic.com/research/bsd/report) · [BSD 97,152 Archive](https://vmosaic.com/research/bsd) · [Operator Guide](docs/operators.md)
 
 ## Empirical record
 
-Apeiros is not a toy benchmark harness. Its first continuous production run (**Mission 1**, rank Birch and Swinnerton-Dyer, Nov 20 – Dec 20, 2026) ran for **30 days** before stopping **23 minutes** before OpenAI's Dec 19 BSD rank proof announcement. Mission 2 (**Collatz Conjecture**) is now running live on the v2 architecture shipped in this release.
+**Collatz · December 28, 2026.** The [snapshot at scientific commit 82,318](https://github.com/Vector-Mosaic/apeiros/releases/tag/collatz-research-82318) covers all 212 intermediate cases at that point. AI reviewers recorded one material objection and the system admitted 211 statements for internal use. The five filings claiming a full solution all failed review. The archive includes 420 links from admitted cases to earlier admitted claims.
+
+[Download the offline reader](https://github.com/Vector-Mosaic/apeiros/releases/download/collatz-research-82318/apeiros-collatz-2026-12-28-82318.html) and open it in a browser. It starts with a disputed estimate. Follow the other case for that claim to see how the hypotheses changed. You can also trace how an argument depends on previous results, or inspect the specific defects in a proposed disproof. The [ZIP](https://github.com/Vector-Mosaic/apeiros/releases/download/collatz-research-82318/apeiros-collatz-2026-12-28-82318.zip) includes the same reader, structured data, citation information and a local verifier.
+
+**Rank Birch and Swinnerton-Dyer.** The first production investigation ran for 30 days.
 
 | Metric (Mission 1 · Rank BSD) | Observed result |
 | --- | --- |
@@ -19,19 +23,18 @@ Apeiros is not a toy benchmark harness. Its first continuous production run (**M
 | Adversarial catch rate | **26 / 26** complete-claim false alarms caught before promotion—including catching the Dec 17 530-digit congruent-number curve `29,274` bug in **18 minutes** |
 | Cross-team reuse | Across 653 paired revisions citing both windows, cross-team citation share jumped from **6.4%** (work <24h old) to **30.6%** (work ≥24h old; +24.2 pp) |
 
-> Internal admission records the outcome of a particular review; each mathematical claim stands or falls on its proof. This repository claims no solution of BSD, Collatz, or the Riemann Hypothesis.
+> Internal admission records the outcome of a particular review. Each mathematical claim stands or falls on its proof. This repository claims no solution of BSD, Collatz, or the Riemann Hypothesis.
 
-Read the full analysis: [Project Overview](https://vmosaic.com/research/apeiros) · [BSD Postmortem Report](https://vmosaic.com/research/bsd/report) · [BSD Research Archive](https://vmosaic.com/research/bsd) · [Prime Twists Notes](https://vmosaic.com/research/prime-twists) · [Separate Manuscripts](https://github.com/Vector-Mosaic/mathematical-proofs)
+[Project Overview](https://vmosaic.com/research/apeiros) · [BSD Postmortem Report](https://vmosaic.com/research/bsd/report) · [BSD Research Archive](https://vmosaic.com/research/bsd) · [Prime Twists Notes](https://vmosaic.com/research/prime-twists) · [Separate Manuscripts](https://github.com/Vector-Mosaic/mathematical-proofs)
 
-## What's new in v1.0.0
+## What's new in v1.1.0
 
-- **Apeiros-owned Persistent-turn continuation** ([`participant-continuation.ts`](systems/workstation_control/services/rh-mission-host/src/participant-continuation.ts)): Retires native Codex Goal scheduling in favor of Host-managed ordinary **Persistent** turns with negotiated compare-and-start turn fencing (`compare_and_start_v1`), explicit root `wait` / `finish` / `continue` controls, and durable provider retry/cooldown receipts across process restarts.
-- **Independent openings & structured scientific comparison** ([`participant-opening.ts`](systems/workstation_control/services/rh-mission-host/src/participant-opening.ts), [`scientific_comparison.py`](systems/mathematical_research/packages/research_core/research_core/scientific_comparison.py), [`contribution_retrieval.py`](systems/mathematical_research/packages/research_core/research_core/contribution_retrieval.py)): Supports `formulate_first` openings with exact preview-digest verification alongside direct `compare` and `contributions` reads across hypotheses, authors, and prior work.
-- **Grouped hybrid CPU/GPU Discovery** ([`search.rs`](systems/mathematical_research/services/research-discovery/src/search.rs), [`discovery_collections.py`](systems/mathematical_research/packages/research_core/research_core/discovery_collections.py), [`transport.rs`](systems/mathematical_research/services/research-discovery/src/transport.rs)): Unified multi-collection search across `project`, `shared-library`, and read-only `mission-archive` indexes with per-reader continuations, AVX-512 `VPOPCNTDQ` binary-quantized CPU scanning, and token-shaped CUDA batching when local embedding inference is configured.
-- **BSD & Collatz project charters**: Ships both the [Birch and Swinnerton-Dyer charter](systems/mathematical_research/projects/birch_swinnerton_dyer/README.md) and the [Collatz conjecture charter](systems/mathematical_research/projects/collatz/README.md) with mission seeds, generated role carriers, and bibliographic source catalogs.
-- **Plain MIT license**: Open-source under the standard [MIT License](LICENSE) (upstream Apache-2.0 notices preserved for the OpenAI Codex patches).
+- **Who decides when work ends?** Researchers can wait for input or hand work back. The [responsible executive](systems/workstation_control/services/rh-mission-host/src/participant-continuation-guidance.ts) decides what to continue, reassign or close.
+- **Which statement did the reviewer see?** [Research decisions](systems/mathematical_research/packages/research_core/research_core/research_decisions.py) connect a review to a specific candidate revision. The [Collatz edition](https://github.com/Vector-Mosaic/apeiros/releases/tag/collatz-research-82318) lets you follow the original, objection and narrower revision in one example.
+- **Where can a researcher look?** [Discovery](systems/mathematical_research/packages/research_core/research_core/discovery_collections.py) can preview multiple collections, continue individual result sets and request deeper ranking. Readers can work from a fresh formulation or bring in earlier sources.
+- **What happened after an interruption?** The Host tracks pending helper work, signals repeated replies, and checks the evidence for a [worker transfer](systems/workstation_control/services/rh-mission-host/src/participant-worker-transfer.ts). See the [release notes](docs/release.md) for the portable boundary and tests.
 
-## 60-second offline quickstart
+## Offline quickstart
 
 No API keys, accounts, or live models are required. Watch a claim fail independent review, get repaired by an exhaustive search, and survive Store reopen with cryptographic revision verification.
 
@@ -52,7 +55,7 @@ python3 -IB tools/apeiros.py build
 python3 -IB tools/apeiros.py demo
 ```
 
-This compiles the locked Rust/C SQLite native index extension and runs a real 34-commit investigation against the production Store: Core rejects the author's attempt to reuse the reviewer's grant, records the material objection against `1729`, admits `4,342,914 = 23³ + 163³ = 121³ + 137³` after independent review, releases the writer, reopens the Store, and verifies that a fresh participant retrieves the exact reviewed revision digest. See [docs/reproducing.md](docs/reproducing.md) to add local Discovery retrieval and run the full Rust, Python, and TypeScript Host test suites.
+This compiles the locked Rust/C SQLite native index extension and runs a scripted 34-commit investigation in a temporary local Store: Core rejects the author's attempt to reuse the reviewer's grant, records the material objection against `1729`, admits `4,342,914 = 23³ + 163³ = 121³ + 137³` after independent review, releases the writer, reopens the Store, and verifies that a fresh participant retrieves the exact reviewed revision digest. See [docs/reproducing.md](docs/reproducing.md) to add local Discovery retrieval and run the full Rust, Python, and TypeScript Host test suites.
 
 ## Architecture map
 
@@ -66,8 +69,8 @@ This compiles the locked Rust/C SQLite native index extension and runs a real 34
 
 ## Authorship and licensing
 
-Justin Sublette designed and directed Apeiros at Vector Mosaic. AI agents contributed extensively to software development, tests, documentation, and the mathematical investigations. See [docs/release.md](docs/release.md) for v1.0.0 qualification evidence, reconstructed history, and testing boundaries. Running live models requires your own compatible account, isolated Linux infrastructure, and explicit operator authorization; it can incur costs.
+Justin Sublette designed and directed Apeiros at Vector Mosaic. AI agents contributed extensively to software development, tests, documentation, and the mathematical investigations. See [docs/release.md](docs/release.md) for v1.1.0 qualification evidence, reconstructed history, and testing boundaries. Running live models requires your own compatible account, isolated Linux infrastructure, and explicit operator authorization; it can incur costs.
 
-Apeiros `v1.0.0` is released under the [MIT License](LICENSE). Third-party code and upstream OpenAI Codex patches retain their own licenses and attributions (including Apache License 2.0 and `NOTICE`). The separate [BSD-97152 scientific archive](https://doi.org/10.5281/zenodo.25436450) retains the terms in its own archive.
+Apeiros `v1.1.0` is released under the [MIT License](LICENSE). Third-party code and upstream OpenAI Codex patches retain their own licenses and attributions (including Apache License 2.0 and `NOTICE`). The [Collatz archive](https://github.com/Vector-Mosaic/apeiros/releases/tag/collatz-research-82318) includes a separate license and scope statement. The [BSD-97152 scientific archive](https://doi.org/10.5281/zenodo.25436450) retains the terms in its own archive.
 
 [Release notes](docs/release.md) · [Reproducing](docs/reproducing.md) · [Operators](docs/operators.md) · [Third-party notices](THIRD_PARTY.md) · [Contributing](CONTRIBUTING.md)

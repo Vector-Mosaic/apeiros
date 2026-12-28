@@ -48,6 +48,8 @@ function openingFacts(owner: OpeningParticipant, text: string | null | undefined
         continuity.execution_id !== owner.executionId || continuity.participant_id !== owner.participantId ||
         continuity.launch_id !== owner.launchId) return null
     return { carrier, requested: policy(continuity.requested_initial_context),
+      selection_origin: continuity.initial_context_origin === 'explicit' || continuity.initial_context_origin === 'default'
+        ? continuity.initial_context_origin : 'unknown',
       initial: policy(continuity.initial_context), target_revision: revision(continuity.target_revision),
       preview_match: typeof continuity.opening_preview_match === 'boolean' ? continuity.opening_preview_match : null,
       project_commit: revision(continuity.observed_project_commit) }

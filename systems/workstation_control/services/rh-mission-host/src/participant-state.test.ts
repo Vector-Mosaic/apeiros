@@ -199,6 +199,11 @@ test('scoped participant reads detach only the selected mutable control and pres
   assert.equal(selected.nativeHelpers, undefined)
   selected.observationIncarnations.push('private-to-reader')
   assert.deepEqual(store.readExecution('one')!.observationIncarnations, [])
+  assert.equal(store.readBootstrapOperationId(), original.bootstrapOperationId)
+  const failures = store.readMaterialCustodyFailures()
+  assert.deepEqual(failures, original.materialCustodyFailures)
+  failures.push({ execution_id: 'not-published' })
+  assert.deepEqual(store.readMaterialCustodyFailures(), original.materialCustodyFailures)
 })
 
 test('single execution changes isolate mutable aliases and keep unrelated revisions through reload', async context => {

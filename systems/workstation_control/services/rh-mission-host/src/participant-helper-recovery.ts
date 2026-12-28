@@ -77,6 +77,6 @@ export function helperRecoveryText(parentThreadId: string, turns: InterruptedHel
     'Check existing messages, captures and operation or calculation outcomes before repeating work. To find captured assignments and results, use rh_mission_research_read with the relevant thread_id as query. Read the matching capture and check its native_lineage.',
     JSON.stringify({ mode: 'retrieve', selection: { mode: 'search', query: turns[0]!.thread_id, kinds: ['capture'],
       purpose: 'Check the original helper task and any work it returned before deciding what remains.' } }),
-    'If work still matters, you can send a focused followup_task to the original helper or take it over yourself. Leave completed, superseded or unnecessary work closed. This changes no assignment or permission.',
+    'These interrupted turns do not restart themselves. Waiting or reading their status will not continue them. For distinct unfinished work still worth pursuing in parallel, use followup_task with the original agent_path or thread_id and the remaining task. Preserve the depth-1 limit. Take over when appropriate. Leave finished, superseded or unnecessary work closed. This changes no assignment or permission.',
   ].join('\n')
 }

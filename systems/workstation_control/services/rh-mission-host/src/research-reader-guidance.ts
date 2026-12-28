@@ -31,9 +31,20 @@ export function workingResearchGuidance(installed: unknown, retained?: unknown):
 
 // Keep these examples identical on fresh tools, retained threads and input errors.
 export const DISCOVERY_REQUEST_GUIDANCE = [
-  'Call rh_mission_research_read with {"mode":"retrieve","selection":{"mode":"discover","purpose":"Find related work","query":"search terms"}}.',
-  'For a batch use {"mode":"retrieve","selection":{"mode":"discover_batch","purpose":"Compare sources","queries":[{"query":"first term"},{"query":"second term"}]}}.',
+  'Call rh_mission_research_read with {"mode":"retrieve","selection":{"mode":"discover","purpose":"Find a transferable argument","query":"A bound holds separately for each parameter. What makes the error uniform as the parameter grows?"}}.',
+  'For a batch use {"mode":"retrieve","selection":{"mode":"discover_batch","purpose":"Compare approaches","queries":[{"query":"uniform error bound"},{"query":"Can one prove cancellation for dependent observations with known marginals?"}]}}.',
   'Put one purpose and optional delivery on selection, matching and scope on each query. For a source pass hit.read unchanged as selection under mode="retrieve".',
+].join(' ')
+
+export const EXPLORATION_GUIDANCE = [
+  'Recover known work, corrections or duplicates with exact reads, Mission search or corpora=["internal"].',
+  'For unfamiliar methods, analogies or prior art, describe the operation, obstacle and desired implication in query. Omit scope to explore across fields and collections when exposure is appropriate. Respect independent formulations.',
+  'Unqualified multi-collection searches now pair indexed text with vector previews. Check found_by and each coverage.collections group plus other_method for separate states and cursors. A deferred method is unresolved.',
+  'The progressive default gives each question time. Set delivery="early" for first leads or delivery="complete" to wait on discover or the outer batch.',
+  'When missing pages matter, pass result.coverage.continue_request directly to tools.rh_mission_research_read in this thread. It waits for the outstanding bound pages only. Keep the earlier hits. After restart or expiry pass coverage.resume unchanged as selection under mode="retrieve". Methods in fresh_search_required need a new cut.',
+  'For a deferred or later page use {...method.selection, cursor:method.next_cursor} for that exact method, including other_method. Keep all filters and its collection.',
+  'For quick semantic leads even in a single collection use matching="description" with ranking_depth="preview". It also works with "combined". Full ranking can take minutes. Use it for depth where worthwhile. Delivery controls waiting, not depth.',
+  'One reader, double quotes or text filters default to text. Select matching="text" for terms, "literal" for a substring, "description" for deeper semantic ranking or "combined" for semantic plus substring.',
 ].join(' ')
 
 // Also delivered as a single paragraph in the current policy for retained
@@ -48,8 +59,8 @@ export function discoveryGuidance(schema: unknown, codeMode = false): string {
     'Use discovery_status without collection for details.',
     'By default discover and each discover_batch query search all applicable enrolled collections together. Use collection="project" for local research and literature, "shared-library" for external publications or "mission-archive" for prior work with its original qualifications and no transferred authority. Set collections for a subset.',
     'Without either selector, corpora=["external"] searches project and shared literature without inherited research. Use corpora=["internal"] for project work alone. Unscoped source_ids always target project.',
-    'Indexed text is the default. Use matching="literal" for a substring. Only "description" or "combined" requests embeddings.',
-    'Read result.items[i].result for each batch query. Grouped coverage.collections gives item_offset and item_count in items. Deferred or unavailable leaves matches unknown. Continue each returned selection with cursor=next_cursor via discover, including a deferred first page, or set delivery="complete" on discover or the outer batch to wait.',
+    EXPLORATION_GUIDANCE,
+    'Read result.items[i].result for each batch query. Grouped coverage.collections gives item_offset and item_count in items. Deferred or unavailable leaves matches unknown.',
     'Previews can omit context. Use the group’s selection with cursor=details_cursor for the full page including related matches and qualifications.',
     workingResearchGuidance(schema),
   ].filter(Boolean).join(' ')

@@ -1,6 +1,6 @@
 import type { ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
 import { BSD_PROJECT_ID, RH_PROJECT_ID, scientificProject } from './scientific-project.js'
-import { DISCOVERY_REQUEST_GUIDANCE, discoveryGuidance, discoveryReaderFeatures, workingResearchGuidance } from './research-reader-guidance.js'
+import { DISCOVERY_REQUEST_GUIDANCE, EXPLORATION_GUIDANCE, discoveryGuidance, discoveryReaderFeatures, workingResearchGuidance } from './research-reader-guidance.js'
 import type { MissionHostConfig, Role1CollaborationPolicy } from './config.js'
 import type { ParticipantRole } from './participant-state.js'
 import { continuingRole } from './participant-continuation.js'
@@ -97,10 +97,13 @@ function retainedReaderCorrection(request: ManagedParticipantRequest, policy: Pa
     corrections.push('Your saved rh_mission_research_read description and schema predate grouped Discovery. Within your assignment, Code Mode accepts the installed options directly. '
       + discoveryGuidance(policy.researchReadRequestSchema, true)
       + ' Check full sources before reliance. Your existing independence requirements still apply.')
-  } else if (installed.grouped && !reader.description.includes(DISCOVERY_REQUEST_GUIDANCE)) {
-    // The first grouped release already explains scope. Only the request
-    // envelope was missing, so do not repeat all the other guidance.
-    corrections.push(DISCOVERY_REQUEST_GUIDANCE)
+  } else if (installed.grouped) {
+    // A retained tool may advertise the old text default even with a
+    // grouped schema. Keep the opening intact and correct only stale parts.
+    if (!reader.description.includes(EXPLORATION_GUIDANCE)) {
+      corrections.push('Current Discovery behavior supersedes the saved reader defaults. ' + EXPLORATION_GUIDANCE)
+    }
+    if (!reader.description.includes(DISCOVERY_REQUEST_GUIDANCE)) corrections.push(DISCOVERY_REQUEST_GUIDANCE)
   } else if (retained.collections.includes('shared-library') && !retained.collections.includes('mission-archive')
       && installed.collections.includes('mission-archive')) {
     corrections.push('Your saved reader schema predates collection="mission-archive". Within your assignment, Code Mode can check available coverage with text(await tools.rh_mission_research_read({"mode":"retrieve","selection":{"mode":"discovery_status","purpose":"Check earlier Mission coverage","collection":"mission-archive"}})). Set collection on discover or each relevant discover_batch query. Keep the returned selections intact for source reads and continuations. Earlier work carries no current authority.')

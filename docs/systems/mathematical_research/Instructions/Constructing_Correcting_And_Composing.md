@@ -18,6 +18,16 @@ When several constructions fit the evidence, ask what else would reproduce the c
 
 Before extending a numerical pattern, work out where the quantity can first respond to the proposed mechanism. A Mission6 Candidate defines a sum over primes with `j/log(j+2) < log(p) ≤ 3000j/T²`, for positive integer `j` and fixed `T = 3 × 10¹²`. A nonempty interval requires `log(j+2) > T²/3000 = 3 × 10²¹`. Every feasible direct sample is exactly zero whether RH holds or fails because the interval is empty. A symbolic estimate can address the later regime. A scaled example can help discover one if the researcher identifies what has to transfer back at the original parameters. The open Mission6 record `candidate:raw-ordinary-prime-laguerre-annulus-sign-criterion-and-gross-masses-20261119@1` gives the sum and the remaining signed estimate.
 
+When a source affects the work, you may keep the comparison in
+`interpret_material` alongside the supporting capture. In each optional
+`source_comparisons` entry, give the `citation` (include the source ID when
+known), `edition` (null when uncertain) and `locator`. Explain the
+`argument`, its attempted `application` and the `consequence`. Inspiration,
+a failed adaptation and an indispensable premise can all matter. A recorded
+comparison supplies no independent verification. Express actual reliance
+in the applicable proof, evidence or Context source, specifying which
+change would affect which judgment.
+
 ## Preserve proof obligations and useful reach
 
 State the objects and exact result before deciding what supports it. Preserve quantifier order, domains, parameter dependence, constants, exceptional cases, limits, regularity, convergence, normalization, and the hypotheses required by a consumer. Use the strongest warranted conclusion: do not promote a heuristic into a theorem, but do not report an established lemma merely as a possibility because a larger target remains open. A valid result can be useful under narrower conditions than the Mission's final requirement.

@@ -75,7 +75,7 @@ async function fixture(context: test.TestContext) {
   } as unknown as ParticipantNativeExecution
   const output = { collect: async () => ({ status: 'ready', execution_id: 'execution', receipts: [], pending: [] }) } as unknown as ParticipantNativeOutputCustody
   const make = () => new ParticipantHelperRetirement(state, operations, output, () => native)
-  return { state, operations, binding, effects, reads, restorations, make, retirement: make(),
+  return { state, operations, binding, effects, reads, restorations, make, retirement: make(), native, rootState,
     setLoseReply(value: boolean) { loseReply = value }, setRejectBeforeClose(value: boolean) { rejectBeforeClose = value },
     setRootPending(value: number) { rootPending = value }, holds: () => holds,
     setEligibility(value: boolean) { eligible = value }, setConfirmedUnattempted() { confirmedUnattempted = true },
@@ -174,4 +174,24 @@ test('new command activity after a natively deferred old retirement uses its cur
   assert.equal(h.effects.length, 1)
   assert.notEqual(h.effects[0], old)
   assert.equal(h.state.snapshot().executions.execution!.nativeHelpers!.helper!.closedNativeCustodies['helper-custody']!.finalCommandSequence, 1)
+})
+
+test('materialization reuses only a complete idle held family without possible retirement effects', async t => {
+  const f = await fixture(t)
+  const settled = (family: ManagedParticipantState) => f.retirement.heldCensusSettled('execution', f.native, family)
+  f.setEligibility(false)
+  assert.equal(settled(f.rootState()), false)
+  await f.native.holdManagedParticipant('root')
+  const held = f.rootState()
+  assert.equal(settled(held), true)
+  assert.equal(settled({ ...held, freshness: 'partial' }), false)
+  assert.equal(settled({ ...held, internalHelpers: [] }), false)
+  assert.equal(settled({ ...held, control: { ...held.control!, familyActiveInference: 1 } }), false)
+  assert.equal(settled({ ...held, control: { ...held.control!, custodyId: 'other' } }), false)
+  assert.equal(settled({ ...held, internalHelpers: [{ ...held.internalHelpers![0]!, commandCoverage: 'recovered_partial' }] }), false)
+  assert.equal(settled({ ...held, internalHelpers: [], control: { ...held.control!, helperMembers: [] } }), true)
+  f.setEligibility(true)
+  assert.equal(settled(f.rootState()), false)
+  assert.equal((await f.retirement.reconcile('execution')).status, 'ready')
+  assert.equal(f.effects.length, 1)
 })

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { ManagedParticipantRequest, ManagedParticipantState } from '../../../packages/codex-thread-core/dist/index.js'
 import type { ParticipantExecutionRecord } from './participant-state.js'
-import { continuationRequest, continuesResearch, controlAction, samplingDelay, turnScope, turnSubmission,
+import { continuationRequest, continuesResearch, continuedTurnTerminal, controlAction, matchesRecordedChoice, samplingDelay, turnScope, turnSubmission,
   validateContinuation, type TurnProgress } from './participant-continuation.js'
 
 function bound() {
@@ -43,11 +43,33 @@ test('Apeiros continuation is bound to the research root, original thread and ex
   assert.throws(() => check({ state: 'cooldown' }))
   assert.throws(() => validateContinuation({ ...e, request: old, continuation: undefined, turnProgress: undefined }, e))
   for (const role of ['role1', 'executive', 'researcher'] as const) {
-    assert.equal(controlAction(role, { action: 'finish', reason: 'done' }), role === 'researcher' ? 'finish' : null)
+    assert.equal(controlAction(role, { action: 'finish', reason: 'done' }), null)
     assert.equal(controlAction(role, { action: 'wait', reason: 'waiting for evidence' }), 'wait')
     assert.equal(controlAction(role, { action: 'wait', reason: ' ' }), null)
     assert.equal(controlAction(role, { action: 'continue', target: 'other' }), null)
   }
+})
+
+test('only an already closed original research turn is a historical finish', () => {
+  const { e } = bound()
+  const settled = { action: 'finish', reason: 'Limits conveyed.' }
+  assert.ok(matchesRecordedChoice('researcher', settled, 'finish'))
+  assert.ok(!matchesRecordedChoice('researcher', { ...settled, target: 'other' }, 'finish'))
+  assert.ok(!matchesRecordedChoice('executive', settled, 'finish'))
+  assert.ok(!matchesRecordedChoice('researcher', { ...settled, reason: ' ' }, 'finish'))
+  const proof = { mode: 'turn', latestTurn: { id: 'earlier', status: 'completed' } }
+  e.turnProgress = { state: 'draining', decision: { action: 'finish', scope: turnScope('work'),
+    turnId: 'earlier', operationId: 'retained' } }
+  e.phase = 'suspended'
+  assert.equal(continuedTurnTerminal(e, proof), false)
+  e.phase = 'completed'
+  assert.equal(continuedTurnTerminal(e, proof), false)
+  e.turnProgress.state = 'completed'
+  assert.equal(continuedTurnTerminal(e, proof), true)
+  e.phase = 'suspending'
+  assert.equal(continuedTurnTerminal(e, proof), false)
+  e.phase = 'completed'
+  assert.equal(continuedTurnTerminal(e, { ...proof, latestTurn: { id: 'other', status: 'completed' } }), false)
 })
 
 test('Apeiros honors advisory time without drifting and requires matching proof across closure', () => {
@@ -97,4 +119,25 @@ test('Apeiros retries only an identified terminal sampling refusal with valid ad
     predecessor = id
   }
   assert.equal(samplingDelay(e, actual, 5000)?.delayMs, 60_000)
+})
+
+test('settled turn choices retain old decisions and omit their authored text only from operational readback', async () => {
+  const { e } = bound()
+  const { operationalProgress } = await import('./participant-continuation.js')
+  const { sameContinuation } = await import('./participant-stopped-mode.js')
+  const choice = { action: 'wait' as const, scope: turnScope('current'), turnId: 't', operationId: 'original' }
+  e.turnProgress = { state: 'waiting', decision: choice }
+  validateContinuation(e)
+  const original = { continuation: e.continuation, turnProgress: structuredClone(e.turnProgress) }
+  e.turnProgress.decision = { ...choice, authoredReason: 'Awaiting a reply.' }
+  validateContinuation(e)
+  assert.deepEqual(operationalProgress(e.turnProgress), original.turnProgress)
+  assert.equal(sameContinuation(e, original), true)
+  assert.equal(sameContinuation(e, { ...original, turnProgress: e.turnProgress }), false)
+  original.turnProgress.decision!.operationId = 'different'
+  assert.equal(sameContinuation(e, original), false)
+  for (const value of [' ', 'a'.repeat(2001), null, 3]) {
+    e.turnProgress.decision = { ...choice, authoredReason: value as string }
+    assert.throws(() => validateContinuation(e), /decision/)
+  }
 })

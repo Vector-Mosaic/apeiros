@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { GoalProcessConfig } from '../../../packages/codex-thread-core/dist/index.js'
-import { RH_PROJECT_ID, scientificProject, scientificProjectIds } from './scientific-project.js'
+import { COLLATZ_PROJECT_ID, RH_PROJECT_ID, scientificProject, scientificProjectIds } from './scientific-project.js'
 import type { RhObservationStoreLimits } from './observation-store.js'
 
 export type ModelProvider = 'openai' | 'antigravity'
@@ -219,6 +219,15 @@ export interface MissionHostConfig {
 /** All standalone scientific instruction and tool sources live under the read-only release. */
 export function researchLeanMounts(repoRoot: string, _optional = false): { readOnlyRoots: string[] } {
   return { readOnlyRoots: [repoRoot] }
+}
+
+/** The first Collatz charter. Each App Server has its own
+ * async dispatcher. The worker shell, computation, tools and provider keep
+ * their existing concurrency. Other or subsequent Missions do not opt in. */
+export function researchFamilyRuntime({ missionId, projectId }: Pick<MissionHostConfig, 'missionId' | 'projectId'>) {
+  return projectId === COLLATZ_PROJECT_ID && missionId === 'mission.collatz.autonomous.1'
+    ? { instructions: 'host', eventThreads: 2 } as const
+    : undefined
 }
 
 /** The release selects the shared, read-only tools for every native research family. */

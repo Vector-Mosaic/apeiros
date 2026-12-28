@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import net from 'node:net'
 import path from 'node:path'
 import { randomBytes } from 'node:crypto'
+import { ResearchActivity, ActivityTrend, compareActivity } from './research-activity.js'
 import { InferenceSchedule, type ScheduleMode } from './inference-schedule.js'
 
 type Scope = { mission: string; release: string; invocation: string; selection: number; deployment: string }
@@ -40,16 +41,18 @@ export class InferenceBroker {
   private timer?: NodeJS.Timeout
   private active = 0
   private serial = 0
+  private readonly trend = new ActivityTrend()
+  private readonly activity = new ResearchActivity(performance.now())
   private lastStatus = ''
   private lastAt = -Infinity
   readonly address: string
 
-  constructor(directory: string, private readonly log: Log, private readonly select: () => ScheduleMode) {
+  constructor(directory: string, private readonly log: Log, private readonly select: () => ScheduleMode, private readonly mission?: string) {
     this.address = path.join(directory, '.i' + randomBytes(7).toString('hex'))
   }
 
-  static async open(directory: string, log: Log) {
-    const owner = new InferenceBroker(directory, log, () => observe)
+  static async open(directory: string, log: Log, mission?: string) {
+    const owner = new InferenceBroker(directory, log, () => observe, mission)
     await owner.start()
     return owner
   }
@@ -80,6 +83,16 @@ export class InferenceBroker {
     await new Promise<void>(resolve => this.server.close(() => resolve()))
   }
 
+  readActivity() { return this.activityAt(performance.now(), false) }
+
+  private activityAt(now: number, sample: boolean) {
+    const s = this.activity.read(now)
+    const reference = compareActivity(s, this.mission)
+    const aggregate = 'aggregate_decline' in reference && reference.aggregate_decline === true
+    if (sample) this.trend.observe(now, reference.comparison, aggregate)
+    return { ...s, reference, trend: this.trend.read(now, reference.comparison, aggregate) }
+  }
+
   refresh(): void {
     let invalid = false
     try { this.schedule.configure(this.select()) }
@@ -91,6 +104,7 @@ export class InferenceBroker {
       this.lastAt = performance.now()
       this.lastStatus = status
       this.log('rh_mission.inference_schedule', { ...s, in_flight: this.active, invalid_lease: invalid })
+      this.log('rh_mission.research_activity', this.activityAt(this.lastAt, true))
     }
   }
 
@@ -104,6 +118,7 @@ export class InferenceBroker {
     let start: number | undefined
     let created: number | undefined
     let label: Record<string, unknown> = {}
+    let effort: string | undefined
     const usage = { input: 0, cached: 0, output: 0, reasoning: 0, reported: 0 }
     const finish = (outcome: End, retryMs: number | null = null) => {
       if (done) return
@@ -112,6 +127,11 @@ export class InferenceBroker {
       const now = performance.now()
       release(outcome)
       if (start !== undefined) this.active--
+      // Called only for a validated request that reached enqueue.
+      this.activity.record(now, { model: label.model as string, ...(effort ? { effort } : {}), root: label.root as string, thread: label.thread as string, turn: label.turn as string,
+        ...(typeof label.role === 'string' ? { role: label.role } : {}), attempt: label.attempt as number,
+        compaction: label.compaction === true, outcome, output: usage.output, reasoning: usage.reasoning,
+        reported: usage.reported, queuedMs: Math.round((grant ?? now) - queued) })
       this.log('rh_mission.inference_end', { ...label, outcome, retry_ms: retryMs,
         queue_ms: Math.round((grant ?? now) - queued), granted: grant !== undefined,
         created_ms: start !== undefined && created !== undefined ? Math.round(created - start) : null,
@@ -140,6 +160,7 @@ export class InferenceBroker {
       }
       if (grant === undefined) throw new Error()
       if (r.op === 'start' && start === undefined) {
+        effort = id(r.effort) ? r.effort : undefined
         start = performance.now()
         this.active++
         this.log('rh_mission.inference_start', { ...label, in_flight: this.active, queue_ms: Math.round(grant - queued),

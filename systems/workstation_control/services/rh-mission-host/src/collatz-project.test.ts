@@ -5,7 +5,7 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { resolveGoalEpochInstructions } from '../../../packages/codex-thread-core/dist/index.js'
 import type { ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
-import { readMissionHostConfig } from './config.js'
+import { researchFamilyRuntime, readMissionHostConfig } from './config.js'
 import { effectiveParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
 import { effectiveParticipantModelRequest } from './participant-model-policy.js'
 import { participantRuntimePolicyText } from './participant-runtime-policy.js'
@@ -16,6 +16,13 @@ const dist = path.dirname(fileURLToPath(import.meta.url))
 const root = fs.realpathSync(path.resolve(dist, '../../../../..'))
 const mission = 'mission.collatz.autonomous.1'
 const foreignTarget = /claim\.BSD-RANK|Birch and Swinnerton|claim\.T-001|Riemann Hypothesis|obligation\.stieltjes/i
+
+test('the Collatz dispatcher is scoped to the selected Mission and project together', () => {
+  const options = (missionId: string, projectId = COLLATZ_PROJECT_ID) => researchFamilyRuntime({ missionId, projectId })
+  assert.deepEqual(options(mission), { instructions: 'host', eventThreads: 2 })
+  assert.equal(options('mission.collatz.autonomous.2'), undefined)
+  for (const project of [RH_PROJECT_ID, BSD_PROJECT_ID]) assert.equal(options(mission, project), undefined)
+})
 
 test('Collatz selection rejects another Mission or an omitted selector before reading a release', () => {
   assert.throws(() => readMissionHostConfig(mission), /scientific project launch binding/)

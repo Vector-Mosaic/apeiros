@@ -2,6 +2,7 @@
 //! passages and pinned vectors are append-only under the owning writers. Their
 //! generation remains the query boundary; current disclosure is never cached.
 use super::Selection;
+use crate::reader_turns::ReaderDemand;
 use crate::sqlite::Cell;
 use crate::{Engine, Error, Result};
 use serde_json::{Value, json};
@@ -17,6 +18,7 @@ pub struct SearchCache {
     prepared_external: Mutex<Option<Arc<SourceSelection>>>,
     occurrences: Mutex<Option<(Value, Arc<super::occurrences::OccurrenceIndex>)>>,
     semantic: Mutex<SemanticEntries>,
+    pub(super) turns: crate::reader_turns::ReaderTurns,
 }
 
 // Disposable completed-payload retention, not reserved memory or a work,
@@ -52,6 +54,7 @@ enum SemanticState {
 }
 
 struct SemanticSlot {
+    demand: ReaderDemand,
     state: Mutex<SemanticState>,
     changed: Condvar,
 }
@@ -209,7 +212,8 @@ impl SearchCache {
     pub(super) fn semantic(
         &self,
         key: String,
-        build: impl FnOnce() -> Result<SemanticResult>,
+        peer: Option<&Arc<std::os::unix::net::UnixStream>>,
+        build: impl FnOnce(&ReaderDemand) -> Result<SemanticResult>,
     ) -> Result<SemanticReuse> {
         let started = Instant::now();
         let (slot, producer, joined_pending) = {
@@ -217,13 +221,18 @@ impl SearchCache {
             if let Some(entry) = cache.entries.get(&key) {
                 let slot = entry.slot.clone();
                 let pending = entry.retained_bytes.is_none();
-                if entry.retained_bytes.is_some() {
+                if pending {
+                    slot.demand.attach(peer);
+                } else {
                     cache.completed_lru.retain(|entry| entry != &key);
                     cache.completed_lru.push_back(key.clone());
                 }
                 (slot, false, pending)
             } else {
+                let demand = ReaderDemand::default();
+                demand.attach(peer);
                 let slot = Arc::new(SemanticSlot {
+                    demand,
                     state: Mutex::new(SemanticState::Computing),
                     changed: Condvar::new(),
                 });
@@ -246,7 +255,7 @@ impl SearchCache {
                 finished: false,
             };
             let building = Instant::now();
-            match build() {
+            match build(&slot.demand) {
                 Ok(result) => {
                     let result = Arc::new(result);
                     let bytes = result.payload_bytes()?;
@@ -599,7 +608,7 @@ mod tests {
         let (release_tx, release_rx) = mpsc::channel();
         let first_cache = cache.clone();
         let first = thread::spawn(move || {
-            first_cache.semantic("same".into(), || {
+            first_cache.semantic("same".into(), None, |_| {
                 started_tx.send(()).unwrap();
                 release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
                 match mode {
@@ -618,7 +627,7 @@ mod tests {
         // Map + producer local + producer guard + this observer are four refs.
         let second_cache = cache.clone();
         let second = thread::spawn(move || {
-            second_cache.semantic("same".into(), || {
+            second_cache.semantic("same".into(), None, |_| {
                 panic!("identical pending query started duplicate computation")
             })
         });
@@ -651,7 +660,9 @@ mod tests {
         let (cache, first, second) = overlapping("error");
         assert_eq!(first.unwrap().err().unwrap().code, "fixture_unavailable");
         assert_eq!(second.err().unwrap().code, "fixture_unavailable");
-        let later = cache.semantic("same".into(), || Ok(result())).unwrap();
+        let later = cache
+            .semantic("same".into(), None, |_| Ok(result()))
+            .unwrap();
         assert_eq!(later.diagnostics["hit"], false);
     }
 
@@ -663,7 +674,9 @@ mod tests {
             second.err().unwrap().code,
             "semantic_computation_interrupted"
         );
-        let later = cache.semantic("same".into(), || Ok(result())).unwrap();
+        let later = cache
+            .semantic("same".into(), None, |_| Ok(result()))
+            .unwrap();
         assert_eq!(later.diagnostics["hit"], false);
     }
 }

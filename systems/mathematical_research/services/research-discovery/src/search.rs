@@ -645,6 +645,7 @@ impl Engine {
         supplied_vector: Option<&[f32]>,
         ranking: Option<&ranking::Profile>,
         ranking_profile: &Option<String>,
+        demand: &crate::reader_turns::ReaderDemand,
     ) -> Result<cache::SemanticResult> {
         let mut timings = json!({"embedding":null,"semantic_candidates":null,"joint_ranking":null,
             "literal_candidates_seconds":null,"query_vector_preparation_seconds":null,"fusion_and_page_seconds":null});
@@ -657,6 +658,15 @@ impl Engine {
         timings["occurrence_preparation_seconds"] =
             json!(occurrence_started.elapsed().as_secs_f64());
         let vector_started = Instant::now();
+        // Join the reader's order before taking the numerical mutex, even
+        // for begin(). Otherwise a large rank could reacquire it for every
+        // slice while a new query was still trying to register.
+        let turn = if supplied_vector.is_none() || ranking.is_some() {
+            Some(self.search_cache.turns.enter_for(query.len(), demand)?)
+        } else {
+            None
+        };
+        timings["embedding_turn_wait_seconds"] = json!(vector_started.elapsed().as_secs_f64());
         let work = if supplied_vector.is_some() && ranking.is_none() {
             None
         } else {
@@ -699,6 +709,7 @@ impl Engine {
             });
             output.vectors.remove(0)
         };
+        drop(turn);
         timings["query_vector_preparation_seconds"] = json!(vector_started.elapsed().as_secs_f64());
         let (semantic, count, indexed, semantic_timings) = self.description_candidates(
             &selection,
@@ -709,7 +720,7 @@ impl Engine {
         )?;
         timings["semantic_candidates"] = semantic_timings;
         let ranked_semantic = if let Some(profile) = ranking {
-            let ranked = self.joint_rank(&selection, profile, query, &semantic)?;
+            let ranked = self.joint_rank(&selection, profile, query, &semantic, demand)?;
             timings["joint_ranking"] = ranked.diagnostics;
             ranked.items
         } else {
@@ -912,7 +923,7 @@ impl Engine {
                 })
                 .transpose()?;
             announce(Some(&selected_recipe))?;
-            let build = || {
+            let build = |demand: &crate::reader_turns::ReaderDemand| {
                 self.compute_semantic(
                     &selection,
                     query,
@@ -920,6 +931,7 @@ impl Engine {
                     supplied_vector.as_deref(),
                     ranking.as_ref(),
                     &ranking_profile,
+                    demand,
                 )
             };
             let (semantic, reused) = if ranking.is_some() {
@@ -939,14 +951,18 @@ impl Engine {
                     "candidate_limit":selection.candidates,"ranking_profile":ranking_profile});
                 // Offset, page size and request identity do not change this
                 // ordering. Current security/notices are never part of it.
-                let reused = self
-                    .search_cache
-                    .semantic(crate::sha256(key.to_string().as_bytes()), build)?;
+                let reused = self.search_cache.semantic(
+                    crate::sha256(key.to_string().as_bytes()),
+                    self.reader.as_ref(),
+                    build,
+                )?;
                 let hit = reused.diagnostics["hit"] == true;
                 timings["semantic_result_cache"] = reused.diagnostics;
                 (reused.result, hit)
             } else {
-                (std::sync::Arc::new(build()?), false)
+                let demand = crate::reader_turns::ReaderDemand::default();
+                demand.attach(self.reader.as_ref());
+                (std::sync::Arc::new(build(&demand)?), false)
             };
             if !reused {
                 for (key, value) in semantic
