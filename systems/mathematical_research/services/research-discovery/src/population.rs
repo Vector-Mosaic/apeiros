@@ -7,7 +7,9 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 mod mission;
+mod refresh;
 pub use mission::{MissionCut, MissionRoot};
+pub use refresh::MissionRefresh;
 
 pub const MISSION_SCOPE: &str = "internal_mission_retained";
 pub const EXTERNAL_SCOPE: &str = "external_latest_representations";
@@ -57,6 +59,21 @@ pub enum PopulationPlan {
     Direct,
     Reconciled(Value),
     Ordered(TokenWindow),
+}
+
+struct Inference {
+    write: Value,
+    stats: Value,
+}
+
+impl Inference {
+    fn report(self, mut status: Value, transaction_seconds: f64) -> Value {
+        if let Value::Object(stats) = self.stats {
+            status.as_object_mut().unwrap().extend(stats);
+        }
+        status["engine_metrics"]["transaction_seconds"] = json!(transaction_seconds);
+        status
+    }
 }
 
 enum Selection {
@@ -482,11 +499,27 @@ impl Engine {
         if rows.len() <= 1 {
             return Ok(PopulationPlan::Direct);
         }
+        let (counts, passages) = self.order_rows(&rows, &recipe, dims)?;
+        Ok(PopulationPlan::Ordered(TokenWindow {
+            index_file: self.index_file_identity,
+            population_id: text(request, "population_id")?.to_owned(),
+            passages,
+            counts,
+            first: 0,
+        }))
+    }
+
+    fn order_rows(
+        &self,
+        rows: &[Vec<Cell>],
+        recipe: &str,
+        dims: i64,
+    ) -> Result<(Vec<u64>, Vec<i64>)> {
         let texts = rows
             .iter()
             .map(|r| Ok(r[1].text()?.to_owned()))
             .collect::<Result<Vec<_>>>()?;
-        let mut runtime = self.population_runtime(&recipe, dims)?;
+        let mut runtime = self.population_runtime(recipe, dims)?;
         let mut count = texts.len();
         let tokenized = loop {
             match runtime.tokenize("document", &texts[..count]) {
@@ -522,14 +555,7 @@ impl Engine {
             })
             .collect::<Result<Vec<_>>>()?;
         ordered.sort_unstable();
-        let (counts, passages) = ordered.into_iter().unzip();
-        Ok(PopulationPlan::Ordered(TokenWindow {
-            index_file: self.index_file_identity,
-            population_id: text(request, "population_id")?.to_owned(),
-            passages,
-            counts,
-            first: 0,
-        }))
+        Ok(ordered.into_iter().unzip())
     }
 
     pub fn embed_population_window(
@@ -583,6 +609,68 @@ impl Engine {
                 } => (rows, mission, recipe, dims),
             };
         let recipe = recipe.as_str();
+        let inference = self.infer_rows(
+            &rows,
+            recipe,
+            dims,
+            planned.map(|(_, c)| c),
+            selection_started,
+        )?;
+        let transaction_started = Instant::now();
+        self.db.exec("BEGIN IMMEDIATE")?;
+        let result = (|| {
+            // Recheck current access after inference, before persisting derived content.
+            if mission {
+                if let Some(status) = self.reconcile_mission_batch(request, &rows, recipe, true)? {
+                    self.db.exec("COMMIT")?;
+                    return Ok(status);
+                }
+            }
+            let mut source_ids = std::collections::HashSet::new();
+            for row in &rows {
+                let source = row[3].text()?;
+                if source_ids.insert(source) && !source_available(&self.state(source)?.0) {
+                    return Err(Error::new(
+                        "source_unavailable",
+                        "Population source changed while embedding",
+                    ));
+                }
+            }
+            self.put_embeddings_transaction(&inference.write, false)?;
+            let mut committed = 0i64;
+            let mut committed_bytes = 0i64;
+            for r in &rows {
+                self.db.run("UPDATE embedding_population_items SET done=1 WHERE population_id=? AND text_sha256=? AND done=0", &[id.into(),r[0].text()?.into()])?;
+                if self.db.scalar("SELECT changes()", &[])? == 1 {
+                    committed += 1;
+                    committed_bytes += r[2].integer()?;
+                }
+            }
+            self.db.run("UPDATE embedding_populations SET completed_texts=completed_texts+?,completed_bytes=completed_bytes+?,phase=CASE WHEN completed_texts+?=target_texts THEN 'complete' ELSE 'embedding' END WHERE population_id=?", &[committed.into(),committed_bytes.into(),committed.into(),id.into()])?;
+            self.db.exec("COMMIT")?;
+            let transaction_seconds = transaction_started.elapsed().as_secs_f64();
+            let mut status =
+                inference.report(self.population_status(request)?, transaction_seconds);
+            status["completed"] = json!(committed);
+            status["generation"] = json!(self.generation()?);
+            Ok(status)
+        })();
+        if result.is_err() {
+            let _ = self.db.exec("ROLLBACK");
+        }
+        result
+    }
+
+    // Both fixed and opportunistic work use identical runtime, token, and
+    // vector checks. Only the caller owns admission and the commit boundary.
+    fn infer_rows(
+        &self,
+        rows: &[Vec<Cell>],
+        recipe: &str,
+        dims: i64,
+        expected: Option<&[u64]>,
+        selection_started: Instant,
+    ) -> Result<Inference> {
         let texts = rows
             .iter()
             .map(|r| Ok(r[1].text()?.to_owned()))
@@ -594,7 +682,7 @@ impl Engine {
             .embed_detailed("document", &texts)
             .map_err(|e| {
                 if e.code == "cuda_out_of_memory"
-                    && let Some((_, expected)) = planned
+                    && let Some(expected) = expected
                     && let Some(details) = e.details.as_ref()
                     && details["phase"] == "inference"
                     && details["token_counts"] != json!(expected)
@@ -604,7 +692,7 @@ impl Engine {
                         "Failed inference lengths differ from the pinned tokenizer preflight",
                     )
                 } else {
-                    pending_error(e, &rows)
+                    pending_error(e, rows)
                 }
             })?;
         let embedding_exchange_seconds = exchange_started.elapsed().as_secs_f64();
@@ -626,7 +714,7 @@ impl Engine {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        if planned.is_some_and(|(_, expected)| values.as_slice() != expected) {
+        if expected.is_some_and(|expected| values.as_slice() != expected) {
             return Err(Error::new(
                 "embedding_protocol_error",
                 "Inferred token lengths differ from the pinned tokenizer preflight",
@@ -658,61 +746,19 @@ impl Engine {
             .collect::<Result<Vec<_>>>()?;
         let mut batch_bytes = 0i64;
         let mut max_text_bytes = 0i64;
-        for row in &rows {
+        for row in rows {
             let bytes = row[2].integer()?;
             batch_bytes += bytes;
             max_text_bytes = max_text_bytes.max(bytes);
         }
         let vector_preparation_seconds = preparation_started.elapsed().as_secs_f64();
-        let transaction_started = Instant::now();
-        self.db.exec("BEGIN IMMEDIATE")?;
-        let result = (|| {
-            // Recheck current access after inference, before persisting derived content.
-            if mission {
-                if let Some(status) = self.reconcile_mission_batch(request, &rows, recipe, true)? {
-                    self.db.exec("COMMIT")?;
-                    return Ok(status);
-                }
-            }
-            let mut source_ids = std::collections::HashSet::new();
-            for row in &rows {
-                let source = row[3].text()?;
-                if source_ids.insert(source) && !source_available(&self.state(source)?.0) {
-                    return Err(Error::new(
-                        "source_unavailable",
-                        "Population source changed while embedding",
-                    ));
-                }
-            }
-            self.put_embeddings_transaction(
-                &json!({"recipe_id":recipe,"dimensions":dims,"items":items}),
-                false,
-            )?;
-            let mut committed = 0i64;
-            let mut committed_bytes = 0i64;
-            for r in &rows {
-                self.db.run("UPDATE embedding_population_items SET done=1 WHERE population_id=? AND text_sha256=? AND done=0", &[id.into(),r[0].text()?.into()])?;
-                if self.db.scalar("SELECT changes()", &[])? == 1 {
-                    committed += 1;
-                    committed_bytes += r[2].integer()?;
-                }
-            }
-            self.db.run("UPDATE embedding_populations SET completed_texts=completed_texts+?,completed_bytes=completed_bytes+?,phase=CASE WHEN completed_texts+?=target_texts THEN 'complete' ELSE 'embedding' END WHERE population_id=?", &[committed.into(),committed_bytes.into(),committed.into(),id.into()])?;
-            self.db.exec("COMMIT")?;
-            let transaction_seconds = transaction_started.elapsed().as_secs_f64();
-            let mut status = self.population_status(request)?;
-            status["completed"] = json!(committed);
-            status["batch_text_bytes"] = json!(batch_bytes);
-            status["max_text_bytes"] = json!(max_text_bytes);
-            status["token_counts"] = output.token_counts;
-            status["metrics"] = output.metrics;
-            status["engine_metrics"] = json!({"batch_selection_seconds":selection_seconds,"embedding_exchange_seconds":embedding_exchange_seconds,"vector_preparation_seconds":vector_preparation_seconds,"transaction_seconds":transaction_seconds});
-            status["generation"] = json!(self.generation()?);
-            Ok(status)
-        })();
-        if result.is_err() {
-            let _ = self.db.exec("ROLLBACK");
-        }
-        result
+        Ok(Inference {
+            write: json!({"recipe_id":recipe,"dimensions":dims,"items":items}),
+            stats: json!({"batch_text_bytes":batch_bytes, "max_text_bytes":max_text_bytes,
+              "token_counts":output.token_counts,"metrics":output.metrics,
+              "engine_metrics":{"batch_selection_seconds":selection_seconds,
+                "embedding_exchange_seconds":embedding_exchange_seconds,
+                "vector_preparation_seconds":vector_preparation_seconds}}),
+        })
     }
 }

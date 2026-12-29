@@ -47,13 +47,42 @@ function openingFacts(owner: OpeningParticipant, text: string | null | undefined
     if (continuity?.schema_version !== 'workstation_control.rh_participant_continuity.v1' ||
         continuity.execution_id !== owner.executionId || continuity.participant_id !== owner.participantId ||
         continuity.launch_id !== owner.launchId) return null
+    const purpose: unknown = continuity.launch_purpose
+    const origin: unknown = continuity.initial_context_origin
     return { carrier, requested: policy(continuity.requested_initial_context),
-      selection_origin: continuity.initial_context_origin === 'explicit' || continuity.initial_context_origin === 'default'
-        ? continuity.initial_context_origin : 'unknown',
+      launch_purpose: purpose === 'initial' || purpose === 'succession' ? purpose : 'unknown',
+      selection_origin: origin === 'explicit' || origin === 'default' ? origin : 'unknown',
       initial: policy(continuity.initial_context), target_revision: revision(continuity.target_revision),
       preview_match: typeof continuity.opening_preview_match === 'boolean' ? continuity.opening_preview_match : null,
-      project_commit: revision(continuity.observed_project_commit) }
+      project_commit: revision(continuity.observed_project_commit) } as const
   } catch { return null }
+}
+
+type OpeningFacts = NonNullable<ReturnType<typeof openingFacts>>
+export type RetainedOpening = OpeningFacts & { readonly portions: number }
+
+// The Host shares frozen request payloads across control revisions. Parse even
+// a large private header only once. Never cache authority or any authored text.
+const retained = new WeakMap<OpeningParticipant['request'], {
+  participantId: string; executionId: string; launchId: string
+  portions: WeakRef<OpeningParticipant['openingPortions']>; facts: RetainedOpening | null
+}>()
+
+/** Inspect the envelope kept for this exact execution. A retained request can
+ * predate activation. It excludes one-time notes and proves no receipt, read
+ * or fresh exposure on resume. Successful starts have separate observations. */
+export function retainedOpening(owner: OpeningParticipant): RetainedOpening | null {
+  if (!owner.nativeThreadId) return null
+  const { request, participantId, executionId, launchId, openingPortions: portions } = owner
+  const cached = retained.get(request)
+  if (cached && cached.participantId === participantId && cached.executionId === executionId &&
+      cached.launchId === launchId && cached.portions.deref() === portions) return cached.facts
+  const parsed = openingFacts(owner, request.initialContextText)
+  const facts = parsed && Object.freeze({ ...parsed, portions: portions.length })
+  if (Object.isFrozen(request) && Object.isFrozen(portions)) {
+    retained.set(request, { participantId, executionId, launchId, portions: new WeakRef(portions), facts })
+  }
+  return facts
 }
 
 function receipt(owner: BoundParticipant, threadId: string, action: 'opening' | 'correspondence',

@@ -170,6 +170,141 @@ impl<'a, I: OwnerKeyIo + ?Sized> Reader<'a, I> {
     }
 }
 
+// A lexical membership can change only when this exact scoped head
+// changes. Its selected revision has immutable source fields. The temporal
+// relation audit independently reconstructs those memberships from the
+// selected source intervals. Use the full history of head changes, even
+// withdrawals and selections of an old revision, never just the latest hit.
+//
+// Root and delegated projections share the same physical owner. Other
+// kinds and Missions can too. A lexical change of that owner must coincide
+// with some qualified head change. Take the union over the entire incoming
+// group. A missing, ambiguous or incomplete member invalidates its group.
+#[derive(Default)]
+struct HeadGroup {
+    qualified: BTreeSet<Vec<u8>>,
+    lexical: u64,
+}
+
+#[derive(Default)]
+pub(super) struct PlannedHeads {
+    by_owner: BTreeMap<Vec<u8>, Option<HeadGroup>>,
+    bytes: usize,
+    scopes: usize,
+    disabled: bool,
+}
+
+impl PlannedHeads {
+    pub(super) fn observe(&mut self, owner: &[u8], head: Option<Vec<u8>>, lexical: u64) {
+        if self.disabled {
+            return;
+        }
+        self.bytes += owner.len() + head.as_ref().map_or(0, Vec::len);
+        self.scopes += 1;
+        if self.bytes > 1024 * 1024 || self.scopes > posting_segments::LOOKUP_BATCH_KEYS {
+            self.disabled = true;
+            self.by_owner.clear();
+            return;
+        }
+        let group = self
+            .by_owner
+            .entry(owner.to_vec())
+            .or_insert_with(|| Some(HeadGroup::default()));
+        let Some(known) = group.as_mut() else { return };
+        if head.is_some_and(|encoded| known.qualified.insert(encoded)) {
+            known.lexical += lexical;
+        } else {
+            *group = None;
+        }
+    }
+
+    fn resolve<I: ProbeIo + ?Sized>(
+        &self,
+        io: &mut I,
+        changes: &Segments,
+        mut identify: impl FnMut(&mut I, &[u8], &[u8]) -> Result<Option<u64>>,
+    ) -> Result<HeadCuts> {
+        let mut heads = HeadCuts::default();
+        if changes.latest_cut() == changes.base_cut() {
+            return Ok(heads);
+        }
+        let mut total = 0usize;
+        let mut complete = 0usize;
+        let mut incomplete = 0;
+        'owner: for (owner, group) in &self.by_owner {
+            let Some(group) = group else {
+                incomplete += 1;
+                continue;
+            };
+            if group.lexical < 16 {
+                continue;
+            }
+            let capacity = (32_768 - total).min(posting_segments::LOOKUP_BATCH_KEYS);
+            if capacity == 0 {
+                break;
+            }
+            let mut terms = BTreeSet::new();
+            let mut union = BTreeSet::new();
+            for encoded in &group.qualified {
+                let Some(term) = identify(io, owner, encoded)? else {
+                    // A fresh owner already has a stronger absence proof.
+                    continue 'owner;
+                };
+                if !terms.insert(term) {
+                    incomplete += 1;
+                    continue 'owner;
+                }
+                let k = key(term, owner)?;
+                let cuts = changes.history_cuts(io, &k, capacity, |value| {
+                    if let Some(value) = value {
+                        posting_digest(owner, value)?;
+                    }
+                    Ok(())
+                })?;
+                let Some(cuts) = cuts else {
+                    incomplete += 1;
+                    continue 'owner;
+                };
+                // Equal cuts across different heads are normal. Duplicate
+                // coordinates of an individual head fail in history_cuts.
+                for cut in cuts {
+                    if union.insert(cut) && union.len() > capacity {
+                        incomplete += 1;
+                        continue 'owner;
+                    }
+                }
+            }
+            total += union.len();
+            complete += terms.len();
+            heads
+                .by_owner
+                .insert(owner.clone(), (terms, union.into_iter().collect()));
+        }
+        for (name, count) in [
+            ("temporal_head_history_scopes", complete as u64),
+            ("temporal_head_history_cuts", total as u64),
+            ("temporal_head_history_incomplete", incomplete),
+        ] {
+            *io.metrics().entry(name.into()).or_default() += count;
+        }
+        Ok(heads)
+    }
+}
+
+#[derive(Default)]
+struct HeadCuts {
+    by_owner: BTreeMap<Vec<u8>, (BTreeSet<u64>, Vec<u64>)>,
+    shadow: bool,
+}
+impl HeadCuts {
+    fn lexical(&self, key: &[u8]) -> Option<&[u64]> {
+        let (heads, cuts) = self.by_owner.get(&key[8..])?;
+        let term = u64::from_be_bytes(key[..8].try_into().unwrap());
+        // All head preimages stay direct, including head-only projections.
+        (!heads.contains(&term)).then_some(cuts.as_slice())
+    }
+}
+
 pub(super) fn write(
     view: &mut View<'_>,
     state: &mut TemporalState,
@@ -178,6 +313,7 @@ pub(super) fn write(
     mut cursor: plan::DeltaCursor,
     prior_next_term: u64,
     prior_next_owner: u64,
+    planned: &PlannedHeads,
 ) -> Result<()> {
     let previous = state.tree.latest_cut;
     if cut
@@ -200,10 +336,48 @@ pub(super) fn write(
         targets: state.targets.as_ref(),
     };
     let tree = &state.tree;
-    apply_changes(
+    let next_term = state.next_term;
+    let mut heads = HeadCuts::default();
+    measured(&mut io, "temporal_head_history", |io| {
+        use crate::engine::engine_posting_segments::Mode;
+        let mode = Mode::selected();
+        if mode == Mode::Off {
+            return Ok(());
+        }
+        heads = planned.resolve(io, &history.changes, |io, owner, encoded| {
+            let owner_id = io.owner_id(&temporal::owner_key_digest(owner))?;
+            if owner_id.0 >= prior_next_owner {
+                return Ok(None);
+            }
+            if io.owner_key(owner_id)? != owner {
+                return Err("temporal owner catalogue identity differs".into());
+            }
+            let raw = pages::get(io.view, io.terms, encoded)?
+                .ok_or("temporal planned head missing from catalogue")?;
+            let term = u64::from_be_bytes(raw.try_into().map_err(|_| "invalid temporal head ID")?);
+            if term == 0 || term >= next_term
+                || pages::get(io.view, io.compact.terms_by_id.as_ref(), &term.to_be_bytes())?
+                    .as_deref() != Some(encoded)
+            {
+                return Err("temporal head catalogue binding differs".into());
+            }
+            Ok(Some(term))
+        })?;
+        heads.shadow = mode == Mode::Shadow;
+        Ok(())
+    })?;
+    // Attribute only this walk's logical reads, including partial probes on
+    // failure. These are a subset of the callback totals, not extra IO.
+    let ordered = [
+        ("temporal_read_node_cache_hits", "temporal_frozen_node_cache_hits"),
+        ("ordinary_write_ordered_page_reads", "temporal_ordered_page_reads"),
+        ("ordinary_write_ordered_overlay_gap_hits", "temporal_ordered_overlay_gap_hits"),
+    ].map(|(total, part)| (total, part, io.view.metrics.get(total).copied().unwrap_or(0)));
+    let applied = apply_changes(
         &mut io,
         &mut history.changes,
         cut,
+        &heads,
         |io| {
             let Some(c) = cursor.next()? else {
                 return Ok(None);
@@ -222,7 +396,6 @@ pub(super) fn write(
                 // Each predecessor posting needed both of its dictionary IDs.
                 // An ID allocated by this very plan proves predecessor absence
                 // across both the mutable segments and the sealed base.
-                io.view.count("temporal_predecessor_absent_new_identity", 1);
                 Scope::Fresh
             } else if c.term >= history.base_next_term || owner_id.0 >= history.base_next_owner {
                 Scope::Segments
@@ -232,11 +405,19 @@ pub(super) fn write(
             Ok(Some((c, scope)))
         },
         |io, c| {
-            Ok(temporal::get_at(io, tree, base_cut, c.term, &c.owner)?
-                .0
-                .map(|r| r.value))
+            let (row, loads) = temporal::get_at(io, tree, base_cut, c.term, &c.owner)?;
+            io.view.count("temporal_frozen_opens", 1);
+            io.view.count("temporal_frozen_body_loads", loads);
+            Ok(row.map(|r| r.value))
         },
-    )?;
+    );
+    for (total, part, before) in ordered {
+        let delta = io.view.metrics.get(total).copied().unwrap_or(0).saturating_sub(before);
+        if delta != 0 {
+            io.view.count(part, delta);
+        }
+    }
+    applied?;
     state.tree.latest_cut = cut;
     Ok(())
 }
@@ -259,21 +440,58 @@ fn checked(
     Ok((k, c.new.map(|v| v.to_vec())))
 }
 
+// Snapshot numeric totals once per batch. The two spans exclude cursor
+// decoding, dictionary checks, and the interleaved mutable block publication.
+trait ProbeIo: PageIo {
+    fn metrics(&mut self) -> &mut BTreeMap<String, u64>;
+}
+impl ProbeIo for KeyView<'_, '_> {
+    fn metrics(&mut self) -> &mut BTreeMap<String, u64> {
+        self.view.metrics
+    }
+}
+fn measured<I: ProbeIo + ?Sized>(
+    io: &mut I,
+    phase: &'static str,
+    query: impl FnOnce(&mut I) -> Result<()>,
+) -> Result<()> {
+    let keys = ["page_loads", "page_bytes_loaded"];
+    let before = keys.map(|k| io.metrics().get(k).copied().unwrap_or(0));
+    let started = Instant::now();
+    let result = query(io);
+    let metrics = io.metrics();
+    record_elapsed(metrics, phase, started, result.is_err());
+    for (key, start) in keys.into_iter().zip(before) {
+        let delta = metrics.get(key).copied().unwrap_or(0).saturating_sub(start);
+        *metrics.entry(format!("{phase}_{key}")).or_default() += delta;
+    }
+    result
+}
+
 // A staged predecessor check owns no page or merge cursor after returning.
 // The next batch uses the then-current frontier at the same scientific cut.
 // The key budget includes the duplicate owner bytes in the assembled key,
 // plus at most one maximum-width change. The digest buffers are fixed-width.
-fn apply_changes<I: PageIo + ?Sized>(
+fn apply_changes<I: ProbeIo + ?Sized>(
     io: &mut I,
     changes: &mut Segments,
     cut: u64,
+    heads: &HeadCuts,
     mut next: impl FnMut(&mut I) -> Result<Option<(temporal::Change, Scope)>>,
     mut frozen: impl FnMut(&mut I, &temporal::Change) -> Result<Option<[u8; 32]>>,
 ) -> Result<()> {
     let previous = changes.latest_cut();
     let mut ready = std::collections::VecDeque::new();
     let mut done = false;
-    changes.apply_sorted(io, cut, |io, seen| {
+    let mut fresh = 0;
+    let mut segments = 0;
+    let mut both = 0;
+    let mut overlay_values = 0;
+    let mut tombstones = 0;
+    let mut probes_sent = 0;
+    let mut frozen_lookups = 0;
+    let mut work = posting_segments::ProbeWork::default();
+    let result = changes.apply_sorted(io, cut, |io, seen| {
         if !ready.is_empty() || done {
             return Ok(ready.pop_front());
         }
@@ -285,6 +503,11 @@ fn apply_changes<I: PageIo + ?Sized>(
                 break;
             };
             let k = key(c.term, &c.owner)?;
+            match scope {
+                Scope::Fresh => fresh += 1,
+                Scope::Segments => segments += 1,
+                Scope::Both => both += 1,
+            }
             if scope == Scope::Fresh && batch.is_empty() {
                 return checked(k, c, None).map(Some);
             }
@@ -300,37 +523,73 @@ fn apply_changes<I: PageIo + ?Sized>(
             .map(|r| r.0.as_slice())
             .collect::<Vec<_>>();
         let mut found = Vec::with_capacity(probes.len());
-        seen.selections(io, &probes, previous, |k, selected| {
-            if probes.get(found.len()) != Some(&k) {
-                return Err("temporal overlay key mismatch".into());
-            }
-            // Retain only hashes. Some(None) is a deletion, so it suppresses
-            // the base; None alone permits the authenticated frozen lookup.
-            let digest = match selected {
-                None => None,
-                Some(stored) => Some(stored.map(|v| posting_digest(&k[8..], &v)).transpose()?),
+        probes_sent += probes.len() as u64;
+        measured(io, "temporal_overlay", |io| {
+            let cuts = probes.iter().map(|k| heads.lexical(k)).collect::<Vec<_>>();
+            let mut selected_row = |k: &[u8], selected: Option<Option<Vec<u8>>>| {
+                if probes.get(found.len()) != Some(&k) {
+                    return Err("temporal overlay key mismatch".into());
+                }
+                // Retain only hashes. Some(None) is a deletion, so it suppresses
+                // the base; None alone permits the authenticated frozen lookup.
+                let digest = match selected {
+                    None => None,
+                    Some(stored) => Some(stored.map(|v| posting_digest(&k[8..], &v)).transpose()?),
+                };
+                match digest {
+                    Some(Some(_)) => overlay_values += 1,
+                    Some(None) => tombstones += 1,
+                    None => (),
+                }
+                found.push(digest);
+                Ok(())
             };
-            found.push(digest);
-            Ok(())
+            if cuts.iter().all(Option::is_none) {
+                return seen.selections(io, &probes, previous, selected_row);
+            }
+            seen.selections_at_cuts(
+                io, &probes, previous, &mut work, heads.shadow, &cuts, &mut selected_row,
+            )
         })?;
         if found.len() != probes.len() {
             return Err("temporal overlay result count differs".into());
         }
-        let mut found = found.into_iter();
-        for (k, c, scope) in batch {
-            let actual = if scope == Scope::Fresh {
-                None
-            } else {
-                match found.next().ok_or("temporal overlay missing selection")? {
-                    Some(value) => value,
-                    None if scope == Scope::Both => frozen(io, &c)?,
-                    None => None,
-                }
-            };
-            ready.push_back(checked(k, c, actual)?);
-        }
+        measured(io, "temporal_resolution", |io| {
+            let mut found = found.into_iter();
+            for (k, c, scope) in batch {
+                let actual = if scope == Scope::Fresh {
+                    None
+                } else {
+                    match found.next().ok_or("temporal overlay missing selection")? {
+                        Some(value) => value,
+                        None if scope == Scope::Both => {
+                            frozen_lookups += 1;
+                            frozen(io, &c)?
+                        }
+                        None => None,
+                    }
+                };
+                ready.push_back(checked(k, c, actual)?);
+            }
+            Ok(())
+        })?;
         Ok(ready.pop_front())
-    })
+    });
+    for (key, n) in [
+        ("temporal_predecessor_absent_new_identity", fresh),
+        ("temporal_predecessor_segments", segments),
+        ("temporal_predecessor_both", both),
+        ("temporal_overlay_probes", probes_sent),
+        ("temporal_overlay_excluded_cut_windows", work.excluded_cut_windows),
+        ("temporal_overlay_scoped_normal_windows", work.normal_windows),
+        ("temporal_overlay_scoped_scalar_keys", work.scalar_keys),
+        ("temporal_overlay_values", overlay_values),
+        ("temporal_overlay_tombstones", tombstones),
+        ("temporal_frozen_lookups", frozen_lookups),
+    ] {
+        *io.metrics().entry(key.into()).or_default() += n;
+    }
+    result
 }
 
 #[cfg(test)]
@@ -343,6 +602,12 @@ mod tests {
         bodies: BTreeMap<u64, Vec<u8>>,
         next: u64,
         cache: pages::WriteCache,
+        counters: BTreeMap<String, u64>,
+    }
+    impl ProbeIo for Memory {
+        fn metrics(&mut self) -> &mut BTreeMap<String, u64> {
+            &mut self.counters
+        }
     }
     impl PageIo for Memory {
         fn allocate(&mut self) -> Result<u64> {
@@ -350,10 +615,10 @@ mod tests {
             Ok(self.next)
         }
         fn get(&mut self, id: u64) -> Result<Vec<u8>> {
-            self.bodies
-                .get(&id)
-                .cloned()
-                .ok_or_else(|| "missing temporal fixture page".into())
+            let body = self.bodies.get(&id).ok_or("missing temporal fixture page")?;
+            *self.counters.entry("page_loads".into()).or_default() += 1;
+            *self.counters.entry("page_bytes_loaded".into()).or_default() += body.len() as u64;
+            Ok(body.clone())
         }
         fn put(&mut self, id: u64, raw: Vec<u8>) -> Result<()> {
             self.cache.invalidate(id);
@@ -378,6 +643,7 @@ mod tests {
             bodies: io.bodies.clone(),
             next: io.next,
             cache: Default::default(),
+            counters: Default::default(),
         }
     }
     fn history(terms: u64) -> (Segments, Memory) {
@@ -423,6 +689,24 @@ mod tests {
         );
         Ok(Some([9; 32]))
     }
+    #[test]
+    fn temporal_read_counters_distinguish_tombstones_gaps_and_frozen_probes() {
+        let (mut s, mut io) = history(12);
+        let mut inputs = (1..=12).map(edit);
+        apply_changes(&mut io, &mut s, 9, &HeadCuts::default(), |_| Ok(inputs.next()), |_, c| prior(c)).unwrap();
+        for (label, expected) in [
+            ("temporal_predecessor_absent_new_identity", 2),
+            ("temporal_predecessor_segments", 4),
+            ("temporal_predecessor_both", 6),
+            ("temporal_overlay_probes", 10),
+            ("temporal_overlay_values", 4),
+            ("temporal_overlay_tombstones", 2),
+            ("temporal_frozen_lookups", 2),
+        ] {
+            assert_eq!(io.counters[label], expected, "{label}");
+        }
+    }
+
     fn comparison(terms: u64, pairs: usize) {
         use std::time::Instant;
         let (s, original) = history(terms);
@@ -444,6 +728,7 @@ mod tests {
                         &mut io,
                         &mut next,
                         9,
+                        &HeadCuts::default(),
                         |_| {
                             assert!(!exhausted);
                             let item = inputs.next();
@@ -517,6 +802,7 @@ mod tests {
                 &mut staged,
                 &mut next,
                 9,
+                &HeadCuts::default(),
                 |_| Ok(inputs.next()),
                 |_, c| prior(c),
             )
@@ -531,6 +817,7 @@ mod tests {
             &mut snapshot(&io),
             &mut s.clone(),
             9,
+            &HeadCuts::default(),
             |_| Ok(input.next()),
             |_, _| panic!(),
         )
@@ -542,8 +829,311 @@ mod tests {
         s.apply_sorted(&mut bad, 8, |_, _| Ok(rows.next())).unwrap();
         let mut edits = [edit(3), edit(5)].into_iter();
         let err =
-            apply_changes(&mut bad, &mut s, 9, |_| Ok(edits.next()), |_, _| panic!()).unwrap_err();
+            apply_changes(&mut bad, &mut s, 9, &HeadCuts::default(), |_| Ok(edits.next()), |_, _| panic!()).unwrap_err();
         assert!(err.contains("shape differs"));
+    }
+
+    // The two physical names have the same final 32 bytes. A positive
+    // persisted run filter therefore says nothing about either owner.
+    const OTHER: &[u8] = b"sother-synthetic-repeated-identity-with-long-suffix\0\0";
+    const TERMS: u64 = 3074;
+
+    fn head_history() -> (Segments, Memory) {
+        let mut changes = Segments::new(7);
+        let mut io = Memory::default();
+        for cut in 8..=25 {
+            // A full withdrawal at 21, followed by a later re-selection
+            // of the very same source. Cut 25 removes only the odd grams.
+            let target = matches!(cut, 19 | 21 | 23 | 25);
+            let owner = if target { OWNER } else { OTHER };
+            let head = match cut {
+                8 | 10 | 12 | 14 | 16 | 18 | 22 => Some([7; 32]),
+                19 | 23 => Some([8; 32]),
+                25 => Some([9; 32]),
+                _ => None,
+            };
+            let mut rows = std::iter::once((key(1, owner).unwrap(), head.map(|d| d.to_vec())))
+                .chain(
+                    (0..TERMS)
+                        .filter(|i| (!target || i % 3 != 2) && (cut != 25 || i % 2 != 0))
+                        .map(|i| {
+                            (
+                                key(32 + 2 * i, owner).unwrap(),
+                                head.filter(|_| cut != 25).map(|_| PRESENT.to_vec()),
+                            )
+                        }),
+                );
+            changes
+                .apply_sorted(&mut io, cut, |_, _| Ok(rows.next()))
+                .unwrap();
+        }
+        (changes, io)
+    }
+
+    fn planned(owner: &[u8]) -> PlannedHeads {
+        let mut plan = PlannedHeads::default();
+        plan.observe(owner, Some(b"qualified-head".to_vec()), TERMS);
+        plan
+    }
+
+    fn scoped_edits(other_kind: bool) -> impl Iterator<Item = (temporal::Change, Scope)> {
+        let offset = u64::from(other_kind);
+        std::iter::once(temporal::Change {
+            term: 1 + offset,
+            owner: OWNER.to_vec(),
+            expected: (!other_kind).then_some([9; 32]),
+            new: Some([10; 32]),
+        })
+        .chain((0..TERMS).map(move |i| {
+            let existed = !other_kind && i % 2 == 0 && i % 3 != 2;
+            temporal::Change {
+                term: 32 + 2 * i + offset,
+                owner: OWNER.to_vec(),
+                expected: existed.then_some(PRESENT),
+                new: (!existed).then_some(PRESENT),
+            }
+        }))
+        .map(|c| (c, Scope::Segments))
+    }
+
+    #[test]
+    fn temporal_head_cuts_match_physical_baseline_through_merges_and_cross_kind_misses() {
+        let (history, original) = head_history();
+        for other_kind in [false, true] {
+            let mut control = None;
+            let mut baseline = 0;
+            for mode in 0..3 {
+                let mut changes = history.clone();
+                let mut io = snapshot(&original);
+                let mut heads = HeadCuts::default();
+                if mode != 0 {
+                    heads = planned(OWNER)
+                        .resolve(&mut io, &changes, |_, owner, encoded| {
+                            assert_eq!(owner, OWNER);
+                            assert_eq!(encoded, b"qualified-head");
+                            Ok(Some(if other_kind { 2 } else { 1 }))
+                        })
+                        .unwrap();
+                    let expected: &[u64] = if other_kind { &[] } else { &[19, 21, 23, 25] };
+                    assert_eq!(heads.by_owner[OWNER].1.as_slice(), expected);
+                    assert_eq!(
+                        heads.lexical(&key(1 + u64::from(other_kind), OWNER).unwrap()),
+                        None
+                    );
+                    heads.shadow = mode == 1;
+                }
+                let reads = io.counters.get("page_loads").copied().unwrap_or(0);
+                let mut edits = scoped_edits(other_kind);
+                apply_changes(
+                    &mut io,
+                    &mut changes,
+                    26,
+                    &heads,
+                    |_| Ok(edits.next()),
+                    |_, _| panic!(),
+                )
+                .unwrap();
+                changes.check().unwrap();
+                let total = reads + io.counters["temporal_overlay_page_loads"];
+                assert_eq!(io.counters["temporal_overlay_probes"], TERMS + 1);
+                let removed = (0..TERMS).filter(|i| i % 2 != 0 && i % 3 != 2).count() as u64;
+                assert_eq!(
+                    io.counters["temporal_overlay_tombstones"],
+                    if other_kind { 0 } else { removed }
+                );
+                if mode == 0 {
+                    baseline = total;
+                } else {
+                    assert!(io.counters["temporal_overlay_excluded_cut_windows"] > 0);
+                    if mode == 2 {
+                        assert!(total < baseline, "kind={other_kind} {total} vs {baseline}");
+                    }
+                }
+                let signature = (serde_json::to_vec(&changes).unwrap(), io.next, io.bodies);
+                if let Some(control) = &control {
+                    assert!(control == &signature, "different temporal physical result");
+                } else {
+                    control = Some(signature);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn temporal_head_cuts_require_complete_root_and_delegated_coverage() {
+        let mut plan = PlannedHeads::default();
+        let mut names = BTreeMap::new();
+        let mut owner = Vec::new();
+        for (variant, id, count) in [("delegated", 2, 0), ("root", 1, 32)] {
+            let parts = vec![
+                json!("project"),
+                json!("mission"),
+                json!(variant),
+                json!("candidate"),
+                json!("shared"),
+            ];
+            let physical = one_owner(&parts).unwrap();
+            if !owner.is_empty() {
+                assert_eq!(owner, physical);
+            }
+            owner = physical;
+            let head = model::encode_key(&head_term(&parts)).unwrap();
+            names.insert(head.clone(), id);
+            plan.observe(&owner, Some(head), count);
+        }
+        let mut changes = Segments::new(7);
+        let mut io = Memory::default();
+        for (cut, entries) in [
+            (8, vec![(1, Some(3)), (2, Some(5))]),
+            (9, vec![(2, None)]),
+            (10, vec![(1, Some(4))]),
+            (11, vec![(1, None), (2, Some(5))]),
+        ] {
+            let mut rows = entries
+                .into_iter()
+                .map(|(term, digest)| (key(term, &owner).unwrap(), digest.map(|d| vec![d; 32])));
+            changes
+                .apply_sorted(&mut io, cut, |_, _| Ok(rows.next()))
+                .unwrap();
+        }
+        let heads = plan
+            .resolve(&mut io, &changes, |_, physical, encoded| {
+                assert_eq!(physical, owner.as_slice());
+                Ok(Some(names[encoded]))
+            })
+            .unwrap();
+        assert_eq!(io.counters["temporal_head_history_scopes"], 2);
+        assert_eq!(io.counters["temporal_head_history_cuts"], 4);
+        assert_eq!(heads.lexical(&key(1, &owner).unwrap()), None);
+        assert_eq!(heads.lexical(&key(2, &owner).unwrap()), None);
+        assert_eq!(
+            heads.lexical(&key(3, &owner).unwrap()),
+            Some(&[8, 9, 10, 11][..])
+        );
+        // Missing and aliased second members cannot leave a usable prefix.
+        for second in [None, Some(1)] {
+            let mut n = 0;
+            let partial = plan
+                .resolve(&mut io, &changes, |_, _, _| {
+                    n += 1;
+                    Ok(if n == 1 { Some(1) } else { second })
+                })
+                .unwrap();
+            assert_eq!(n, 2);
+            assert!(partial.by_owner.is_empty());
+        }
+    }
+
+    #[test]
+    fn temporal_head_cuts_decline_ambiguous_owners_partial_lists_and_wide_histories() {
+        let (mut changes, mut io) = head_history();
+        for extra in [None, Some(b"qualified-head".to_vec())] {
+            let mut plan = planned(OWNER);
+            plan.observe(OWNER, extra, 0);
+            let heads = plan.resolve(&mut io, &changes, |_, _, _| panic!()).unwrap();
+            assert!(heads.by_owner.is_empty());
+        }
+        let head = key(1, OWNER).unwrap();
+        assert_eq!(
+            changes.history_cuts(&mut io, &head, 3, |_| Ok(())).unwrap(),
+            None
+        );
+        let mut wide = Some((key(1, &vec![2; pages::MAX_KEY_BYTES]).unwrap(), None));
+        changes
+            .apply_sorted(&mut io, 26, |_, _| Ok(wide.take()))
+            .unwrap();
+        assert_eq!(
+            changes
+                .history_cuts(&mut io, &head, 10, |_| Ok(()))
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn temporal_head_cuts_keep_frozen_preimages_and_fail_closed_on_missing_history() {
+        let mut changes = Segments::new(7);
+        let mut io = Memory::default();
+        let mut rows = [
+            (key(1, OTHER).unwrap(), Some(vec![8; 32])),
+            (key(36, OTHER).unwrap(), Some(PRESENT.to_vec())),
+        ]
+        .into_iter();
+        changes
+            .apply_sorted(&mut io, 8, |_, _| Ok(rows.next()))
+            .unwrap();
+        let heads = planned(OWNER)
+            .resolve(&mut io, &changes, |_, _, _| Ok(Some(1)))
+            .unwrap();
+        assert_eq!(heads.lexical(&key(32, OWNER).unwrap()), Some(&[][..]));
+        for conflict in [false, true] {
+            let mut edits = scoped_edits(false).take(3).map(|(c, _)| (c, Scope::Both));
+            let mut count = 0;
+            let result = apply_changes(
+                &mut snapshot(&io),
+                &mut changes.clone(),
+                9,
+                &heads,
+                |_| Ok(edits.next()),
+                |_, c| {
+                    count += 1;
+                    Ok(match c.term {
+                        1 => Some([9; 32]),
+                        32 => Some(PRESENT),
+                        34 => conflict.then_some(PRESENT),
+                        _ => panic!(),
+                    })
+                },
+            );
+            assert_eq!(count, 3);
+            if conflict {
+                assert!(result.unwrap_err().contains("preimage mismatch"));
+            } else {
+                result.unwrap();
+            }
+        }
+        let mut broken = snapshot(&io);
+        broken.bodies.clear();
+        assert!(
+            planned(OTHER)
+                .resolve(&mut broken, &changes, |_, _, _| Ok(Some(1)))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn temporal_head_cuts_shadow_rejects_omitted_tombstones_and_checks_selected_digests() {
+        let mut changes = Segments::new(7);
+        let mut io = Memory::default();
+        let mut rows = [
+            (key(1, OWNER).unwrap(), None),
+            (key(34, OWNER).unwrap(), None),
+        ]
+        .into_iter();
+        changes
+            .apply_sorted(&mut io, 8, |_, _| Ok(rows.next()))
+            .unwrap();
+        let mut heads = HeadCuts::default();
+        heads.shadow = true;
+        heads.by_owner
+            .insert(OWNER.to_vec(), (BTreeSet::from([1]), vec![]));
+        let mut edits = scoped_edits(false);
+        let err = apply_changes(
+            &mut snapshot(&io),
+            &mut changes.clone(),
+            9,
+            &heads,
+            |_| Ok(edits.next()),
+            |_, _| panic!(),
+        )
+        .unwrap_err();
+        assert!(err.contains("shadow cut gap returned a posting"), "{err}");
+        let mut bad = Some((key(1, OWNER).unwrap(), Some(vec![3; 33])));
+        changes
+            .apply_sorted(&mut io, 9, |_, _| Ok(bad.take()))
+            .unwrap();
+        let result = planned(OWNER).resolve(&mut io, &changes, |_, _, _| Ok(Some(1)));
+        assert!(result.err().unwrap().contains("shape differs"));
     }
 
     #[test]

@@ -8,7 +8,7 @@ import { gunzipSync, gzipSync } from 'node:zlib'
 
 import type { ParticipantExecutionRecord } from './participant-state.js'
 import {
-  EXEC_FAILURE_RUNTIME_SHA256, EXEC_START_REJECTED, EXEC_STREAM_CLOSED,
+  EXEC_FAILURE_RUNTIME_SHA256, EXEC_START_REJECTED, EXEC_STREAM_CLOSED, EXEC_SESSION_CLOSED, SESSION_CLOSED_RUNTIME_SHA256,
   parsePendingOutputCells, readPendingOutputTail, verifyPendingOutputTail, type PendingOutputCell,
 } from './participant-stopped-pending-output.js'
 
@@ -18,7 +18,7 @@ const item = (call: string, type: string, payload: object) => JSON.stringify({ty
 const output = (call: string, text: string, extra: object = {}) =>
   item(call,'custom_tool_call_output',{id:'result-'+call,output:text,...extra})
 
-function fixture(options: {dir?:string; origin?:object; stream?:object; start?:object; extra?:string} = {}) {
+function fixture(options: {dir?:string; origin?:object; stream?:object; start?:object; later?:object; extra?:string} = {}) {
   const dir = options.dir ?? '/private/workspace', file = path.join(dir,'rollout-2026-helper.jsonl')
   const prefix = '{}\n'
   const first = item('a','custom_tool_call',{name:'exec',input:'await operation()',...options.origin})
@@ -26,7 +26,7 @@ function fixture(options: {dir?:string; origin?:object; stream?:object; start?:o
   const lower = JSON.stringify({type:'event_msg',payload:{type:'item_completed',
     item:{type:'DynamicToolCall',success:true,content_items:[{type:'inputText',text:'ℤ'}]}}})+'\n'
   const failure = output('a',EXEC_STREAM_CLOSED,options.stream)
-  const later = item('b','custom_tool_call',{name:'exec',input:'await anotherOperation()'})
+  const later = item('b','custom_tool_call',{name:'exec',input:'await anotherOperation()',...options.later})
   const rejected = output('b',EXEC_START_REJECTED,options.start)
   const extra = options.extra ?? ''
   const tail = first+notice+lower+failure+later+rejected+extra
@@ -53,6 +53,61 @@ function fixture(options: {dir?:string; origin?:object; stream?:object; start?:o
   const verify = (cells: readonly PendingOutputCell[] = selected) => verifyPendingOutputTail(stream,execution,before,bytes,cells)
   return {file,prefix,tail,fd,holder,execution,before,stream,start,selected,bytes,verify}
 }
+
+function closedSession(options: {stream?:object; start?:object; later?:object; extra?:string} = {}) {
+  const f = fixture({...options,stream:{output:EXEC_SESSION_CLOSED,...options.stream}})
+  f.holder.native_runtime.sha256 = SESSION_CLOSED_RUNTIME_SHA256
+  const cell = {...f.stream,runtime_failure:'session_closed',canonical_replacement:f.start.canonical_failure} satisfies PendingOutputCell
+  const verify = () => verifyPendingOutputTail(cell,f.execution,f.before,f.bytes)
+  return {...f,cell,verify}
+}
+
+test('a direct session loss and subsequent runtime replacement settle one assigned cell without replay',()=>{
+  assert.equal(sha(EXEC_SESSION_CLOSED),'46fe34504dd24922103cfa5b877a1fe6a9fdc5889b17e8f6465099a27317f8e3')
+  const f = closedSession()
+  assert.deepEqual(parsePendingOutputCells([f.cell],'worker'),[f.cell])
+  const proof = f.verify()
+  assert.equal(proof.runtime_failure,'session_closed')
+  assert.equal(proof.original_failure_sha256,f.cell.canonical_failure.sha256)
+  assert.equal(proof.original_yield_sha256,null)
+  assert.equal(proof.replacement_call_id,'b')
+  assert.equal(proof.replacement_turn_id,'turn-b')
+  assert.equal(proof.replacement_tool,'exec')
+  assert.equal(proof.replacement_failure_sha256,f.cell.canonical_replacement.sha256)
+  assert.equal(proof.native_terminal_result,null)
+  assert.equal(proof.execution_outcome,'unknown_after_runtime_failure')
+  assert.equal(proof.lower_operation_outcomes,'retained_under_original_owners')
+})
+
+test('session closure rejects substituted producers, forged notices, reordered evidence and conflicting cell activity',()=>{
+  const f = closedSession()
+  for (const change of [{cell_id:null},{canonical_yield:f.cell.canonical_failure},{canonical_replacement:null},
+    {canonical_replacement:f.cell.canonical_failure},{canonical_replacement:{...f.cell.canonical_replacement,path:'/other/rollout-helper.jsonl'}},
+    {canonical_replacement:{...f.cell.canonical_replacement,sha256:'0'.repeat(64)}}]) {
+    assert.throws(()=>verifyPendingOutputTail({...f.cell,...change} as PendingOutputCell,f.execution,f.before,f.bytes),/pending_output_/)
+  }
+  f.fd.bytes--
+  assert.throws(()=>f.verify(),/fd_changed/)
+  f.fd.bytes++
+  f.holder.native_runtime.sha256 = EXEC_FAILURE_RUNTIME_SHA256
+  assert.throws(()=>f.verify(),/runtime_unqualified/)
+  for (const field of ['stream','start'] as const) {
+    const value = field === 'stream' ? EXEC_SESSION_CLOSED : EXEC_START_REJECTED
+    for (const change of [{output:value+' '},{output:'Script completed\nWall time 1 seconds\nOutput:\n'+value},
+      {internal_chat_message_metadata_passthrough:{turn_id:'wrong'}},{name:'exec'},{type:'function_call_output'},
+      {output:EXEC_STREAM_CLOSED},{id:'notification'}]) {
+      assert.throws(()=>closedSession({[field]:change}).verify(),/pending_output_/)
+    }
+  }
+  for (const later of [{input:''},{name:'wait'},{call_id:'a'}]) {
+    assert.throws(()=>closedSession({later}).verify(),/pending_output_/)
+  }
+  for (const extra of [output('a',EXEC_SESSION_CLOSED),output('b',EXEC_START_REJECTED),
+    item('other','function_call',{name:'wait',arguments:'{"cell_id":"g2:17"}'}),
+    output('other','Script running with cell ID g2:17\nWall time 0.1 seconds\nOutput:\n')]) {
+    assert.throws(()=>closedSession({extra}).verify(),/pending_output_/)
+  }
+})
 
 test('stopped runtime receipts preserve lower effects as unknown and replay the exact original member suffix',async t=>{
   assert.equal(sha(EXEC_START_REJECTED),'c3302abc76048460efe1a0cd859df4b1fbda93cb409cf2719063230458e629d6')

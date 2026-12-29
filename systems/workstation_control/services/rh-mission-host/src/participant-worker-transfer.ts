@@ -9,7 +9,7 @@ import type { ParticipantClosedNativeCustody, ParticipantExecutionRecord, Partic
 
 type Read = Pick<ParticipantMissionOwnerBridge, 'readOrganization'>
 type Original = Pick<ParticipantExecutionRecord, 'executionId' | 'participantId' | 'role' | 'assignmentId'
-  | 'responsibilityId' | 'nativeThreadId' | 'launchId' | 'transferOperationId'>
+  | 'responsibilityId' | 'nativeThreadId' | 'launchId' | 'transferOperationId' | 'transferResponsibilityId'>
 const record = (value: unknown): value is JsonObject => !!value && typeof value === 'object' && !Array.isArray(value)
 const text = (v: unknown): v is string => typeof v === 'string' && !!v && v === v.trim()
 const positive = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v > 0
@@ -121,13 +121,84 @@ function exactRow(rows: unknown, mission: string, kind: string, id: string) {
   return { revision: row.revision, digest: row.payload_digest, doc: row.document }
 }
 
+type Row = NonNullable<ReturnType<typeof exactRow>>
+
+/** A legitimate regrouping can follow the executive's verified replacement
+ * while the guest still awaits that successor's first ordinary reply. Walk
+ * back only consecutive, authenticated supervision operations. Every other
+ * edit, a missing receipt, a new appointment or a different original
+ * executive invalidates this automatic route just as before. */
+async function supervisionOnly(owner: Read, mission: string, scope: unknown[], transfer: Row, latest: Row,
+  replacementCommit: number, originalExecutive: string): Promise<boolean> {
+  const id = transfer.doc.record_id, original = transfer.doc.responsibility_id
+  if (!text(id) || !text(original) || latest.revision <= transfer.revision) return false
+  const roots = scope.filter(v => record(v) && v.record_kind === 'assignment' && record(v.document)
+    && v.document.parent_assignment_id === null)
+  if (roots.length !== 1 || !record(roots[0]) || !text(roots[0].record_id)) return false
+  const rootId = roots[0].record_id
+  const first = exactRow(roots, mission, 'assignment', rootId)
+  if (!first || !record(first.doc.supervision) || !text(latest.doc.responsibility_id)
+      || !text(first.doc.supervision.destination_participant_id)
+      || exactRow(scope, mission, 'responsibility', latest.doc.responsibility_id)?.doc.current_holder_participant_id
+        !== first.doc.supervision.destination_participant_id) return false
+  async function earlier(key: string, revision: number) {
+    if (key === id && revision === transfer.revision) return transfer
+    const page = await owner.readOrganization({ mode: 'read', kind: 'assignment', id: key, revision })
+    if (page.mission_id !== mission || page.state !== 'present') return
+    const row = exactRow(page.records, mission, 'assignment', key)
+    if (row?.revision === revision) return row
+  }
+  let root = first, child = latest, ceiling = Infinity
+  while (child.revision > transfer.revision) {
+    const handoff = root.doc.supervision
+    if (!record(handoff) || !text(handoff.operation_id) || !text(handoff.source_responsibility_id)
+        || handoff.source_responsibility_id === handoff.destination_responsibility_id
+        || handoff.destination_responsibility_id !== root.doc.responsibility_id
+        || root.doc.responsibility_id !== child.doc.responsibility_id
+        || root.revision < 2 || handoff.assignment_revision !== root.revision - 1) return false
+    const effect = await owner.readOrganization({ mode: 'original_operation', id: handoff.operation_id })
+    const command = effect.original_command_result
+    if (effect.state !== 'organization_operation_recorded' || effect.mission_id !== mission
+        || effect.operation_id !== handoff.operation_id || !positive(effect.project_commit)
+        || effect.project_commit <= replacementCommit || effect.project_commit >= ceiling
+        || !record(effect.original_binding) || !text(effect.original_binding.participant_id)
+        || effect.original_binding.participant_id !== root.doc.last_direction_by
+        || !record(command) || command.project_commit !== effect.project_commit
+        || !record(command.result) || !record(command.result.organization)) return false
+    const receipt = command.result.organization, result = receipt.result
+    if (receipt.mission_id !== mission || !isDeepStrictEqual(receipt.binding, effect.original_binding)
+        || !record(result) || result.holder_changed !== false || result.assignment_id !== rootId
+        || result.previous_responsibility_id !== handoff.source_responsibility_id
+        || result.responsibility_id !== handoff.destination_responsibility_id
+        || !isDeepStrictEqual(result.supervision, handoff)
+        || !isDeepStrictEqual(exactRow(receipt.changes, mission, 'assignment', rootId), root)
+        || !isDeepStrictEqual(exactRow(receipt.changes, mission, 'assignment', id), child)) return false
+    const before = await earlier(rootId, root.revision - 1)
+    const prior = id === rootId ? before : await earlier(id, child.revision - 1)
+    if (!before || !prior || before.digest !== handoff.assignment_payload_digest
+        || before.doc.responsibility_id !== handoff.source_responsibility_id
+        || prior.doc.responsibility_id !== handoff.source_responsibility_id
+        || !isDeepStrictEqual(root.doc, { ...before.doc, responsibility_id: handoff.destination_responsibility_id,
+          last_direction_by: effect.original_binding.participant_id, reason: handoff.reason, supervision: handoff })
+        || (id !== rootId && !isDeepStrictEqual(child.doc, { ...prior.doc, responsibility_id: handoff.destination_responsibility_id }))) return false
+    root = before
+    child = prior
+    ceiling = effect.project_commit
+  }
+  if (!isDeepStrictEqual(child, transfer)) return false
+  const source = await owner.readOrganization({ mode: 'read', kind: 'responsibility', id: original })
+  const executive = exactRow(source.records, mission, 'responsibility', original)?.doc
+  return source.state === 'present' && source.mission_id === mission && executive?.lifecycle === 'active'
+    && executive.current_holder_participant_id === originalExecutive
+}
+
 /** Link authenticated Core history, actual direction settlement and current authority.
  * A preparation, a replacement with a similar name, or an arbitrary later holder
  * cannot close a handoff. Only the guest can establish release and a later reply. */
 export async function readVerifiedWorkerTransfer(mission: string, owner: Read,
   direction: ParticipantDirectionRecord, old: Original) {
   const { operation_id: op, request, binding, original_result: committed, settled_at: applied } = direction
-  const a = old.assignmentId, r = old.responsibilityId, input = request.input
+  const a = old.assignmentId, r = old.transferResponsibilityId ?? old.responsibilityId, input = request.input
   const current = input.successor_participant_id
   if (direction.mission_id !== mission || direction.state !== 'applied' || !applied
       || !Number.isFinite(Date.parse(applied)) || op !== old.transferOperationId || request.operation_id !== op
@@ -192,7 +263,6 @@ export async function readVerifiedWorkerTransfer(mission: string, owner: Read,
       || prior.doc.current_holder_participant_id !== old.participantId
       || !isDeepStrictEqual({ ...prior.doc, current_holder_participant_id: current,
         holder_generation: result.holder_generation }, transfer.doc)
-      || !isDeepStrictEqual(end, { ...exit, execution_state: 'stopped' })
       || start?.purpose !== 'succession' || start.target_kind !== 'assignment' || start.target_id !== a
       || start.state !== 'materialized' || start.participant_id !== current
       || start.execution_id !== enter.execution_id || start.native_thread_id !== enter.native_thread_id) return null
@@ -204,12 +274,13 @@ export async function readVerifiedWorkerTransfer(mission: string, owner: Read,
   const holder = exactRow(scope, mission, 'participant', current)?.doc
   const assigned = exactRow(scope, mission, 'assignment', a)
   const executive = exactRow(scope, mission, 'responsibility', r)?.doc
-  if (!isDeepStrictEqual(holder, { ...enter, execution_state: 'running' })
-      || !assigned || assigned.revision !== transfer.revision || assigned.digest !== transfer.digest
-      || !isDeepStrictEqual(assigned.doc, transfer.doc) || assigned.doc.role !== 'researcher'
-      || assigned.doc.responsibility_id !== r || assigned.doc.current_holder_participant_id !== current
+  if (!assigned || assigned.doc.role !== 'researcher' || assigned.doc.current_holder_participant_id !== current
       || assigned.doc.holder_generation !== result.holder_generation
-      || executive?.current_holder_participant_id !== binding.participantId) return null
+      || !isDeepStrictEqual(holder, { ...enter, execution_state: 'running', responsibility_id: assigned.doc.responsibility_id })
+      || !isDeepStrictEqual(end, { ...exit, execution_state: 'stopped', responsibility_id: assigned.doc.responsibility_id })) return null
+  if (assigned.revision === transfer.revision) {
+    if (!isDeepStrictEqual(assigned, transfer) || executive?.current_holder_participant_id !== binding.participantId) return null
+  } else if (!await supervisionOnly(owner, mission, scope, transfer, assigned, original.project_commit, binding.participantId)) return null
   return { operation_id: op, project_commit: original.project_commit, applied_at: applied,
     executive_participant_id: binding.participantId, assignment_id: a, responsibility_id: r,
     previous_holder_participant_id: old.participantId, current_holder_participant_id: current,

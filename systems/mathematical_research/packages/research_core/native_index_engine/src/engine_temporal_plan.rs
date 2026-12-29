@@ -269,6 +269,7 @@ pub(super) struct Plan {
     terms: u64,
     targets: u64,
     owners: u64,
+    heads: segment::PlannedHeads,
 }
 impl Plan {
     pub(super) fn new(view: &mut View<'_>) -> Result<Self> {
@@ -286,6 +287,7 @@ impl Plan {
             terms: 0,
             targets: 0,
             owners: 0,
+            heads: Default::default(),
         })
     }
     fn row(
@@ -361,6 +363,7 @@ impl Plan {
             return Err("temporal owner exceeds existing codec envelope".into());
         }
         let prior_rows = self.rows;
+        let mut planned_head = None;
         if change.before != change.after {
             let expected = change
                 .before
@@ -372,12 +375,11 @@ impl Plan {
                 .as_ref()
                 .map(|r| self.target(&change.owner, r, false))
                 .transpose()?;
-            self.row(
-                model::encode_key(&head_term(&change.owner))?,
-                &owner,
-                expected,
-                new,
-            )?;
+            let head = model::encode_key(&head_term(&change.owner))?;
+            if state.posting_segments.is_some() {
+                planned_head = Some(head.clone());
+            }
+            self.row(head, &owner, expected, new)?;
         }
         if !Arc::ptr_eq(&change.before_facts, &change.after_facts) {
             for difference in change
@@ -395,6 +397,12 @@ impl Plan {
             }
         }
         if self.rows != prior_rows {
+            if state.posting_segments.is_some() {
+                // Record even a head-only variant. Its own lookup must stay
+                // direct when another variant changes many lexical rows.
+                let lexical = self.rows - prior_rows - u64::from(planned_head.is_some());
+                self.heads.observe(&owner, planned_head, lexical);
+            }
             let must_exist = change.before.is_some() || !change.before_facts.is_empty()?;
             if identity(
                 &self.queries,
@@ -420,7 +428,9 @@ impl Plan {
         view.count("temporal_catalogue_owner_keys_selected", self.owners);
         view.count("temporal_transition_memberships", self.rows);
         view.count("temporal_transition_plan_spilled_bytes", self.bytes);
+        let started = Instant::now();
         let loads = view.metrics.get("page_loads").copied().unwrap_or(0);
+        let bytes = view.metrics.get("page_bytes_loaded").copied().unwrap_or(0);
         let writes = view.metrics.get("page_writes_staged").copied().unwrap_or(0);
         let db = self.queries.db;
         let resident = if let Some(rows) = self.resident {
@@ -446,6 +456,11 @@ impl Plan {
             Some((rows, ids)) => DeltaCursor::Resident(rows.changes(ids)?.into_iter()),
             None => spilled_cursor(&self.queries)?,
         };
+        record_elapsed(view.metrics, "temporal_catalogue", started, false);
+        view.count(
+            "temporal_catalogue_page_bytes_loaded",
+            view.metrics.get("page_bytes_loaded").copied().unwrap_or(0).saturating_sub(bytes),
+        );
         view.count(
             "temporal_catalogue_page_loads",
             view.metrics.get("page_loads").copied().unwrap_or(0) - loads,
@@ -454,7 +469,7 @@ impl Plan {
             "temporal_catalogue_page_writes_staged",
             view.metrics.get("page_writes_staged").copied().unwrap_or(0) - writes,
         );
-        Ok((Prepared { db }, cursor))
+        Ok((Prepared { db, heads: self.heads }, cursor))
     }
 }
 fn spilled_cursor(queries: &PlanQueries) -> Result<DeltaCursor> {
@@ -693,6 +708,7 @@ fn admit_identities(
 }
 pub(super) struct Prepared {
     db: Db,
+    pub(super) heads: segment::PlannedHeads,
 }
 impl Prepared {
     pub(super) fn close(self) -> Result<()> {

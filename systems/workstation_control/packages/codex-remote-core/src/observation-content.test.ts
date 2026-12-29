@@ -77,6 +77,36 @@ test('one scanner protects credential spans at every native delta boundary and p
   }
 })
 
+test('bulk observation text has identical output and lookahead to scalar scanning at every push', () => {
+  const run = '1234567890'.repeat(4096)
+  const chunks = [
+    run + ' To', 'KeN="' + secretValue + '"\n' + run + 'xTOKEN=public',
+    run + '-----', 'BEGIN EC PRIVATE KEY-----' + secretValue + '-----END EC PRIVATE KEY-----',
+    run + ' B', 'earer ' + secretValue + ' Δ\ud800', '\udc00 🧮' + run + '\ud800',
+    '\ud800' + run + '\udfff\udfff ' + 'sk-' + 'T'.repeat(32) + ' done',
+    run + ' api_Key=' + secretValue + '\n"AuThOriZation": "', 'Bearer ' + secretValue + '"',
+    ...fixtures.flatMap(([source]) => [source, '\n']),
+    run + ' sk-' + 'T'.repeat(19),
+  ]
+  const bulk = new ObservationTextSanitizer()
+  const scalar = new ObservationTextSanitizer()
+  for (const chunk of chunks) {
+    const result = bulk.push(chunk)
+    let text = ''
+    let redactionCount = 0
+    const reasons = new Set<ObservationRedactionReason>()
+    for (const point of chunk) {
+      const item = scalar.push(point)
+      text += item.text
+      redactionCount += item.redactionCount
+      for (const reason of item.reasons) reasons.add(reason)
+    }
+    assert.deepEqual(result, { text, redactionCount, reasons: [...reasons], pendingChars: scalar.pendingChars })
+    assert.deepEqual(Buffer.from(result.text), Buffer.from(text))
+  }
+  assert.deepEqual(bulk.finish(), scalar.finish())
+})
+
 test('ordinary project content, count/id fields and short signature-like words remain readable', () => {
   const ordinary = [
     'RH worker: checked zeta(s), 40 iterations; exit 0. Δ=0.25 🧮\n',

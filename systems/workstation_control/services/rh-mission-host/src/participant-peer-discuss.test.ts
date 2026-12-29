@@ -1390,6 +1390,7 @@ test('Option 2 Suite 1: isRole1StrategicWriteLocked matrix and parsePeerExchange
     { tool: 'rh_mission_organization', operation: 'revise_investigation' },
     { tool: 'rh_mission_organization', operation: 'prepare_successor' },
     { tool: 'rh_mission_organization', operation: 'transfer_responsibility' },
+    { tool: 'rh_mission_organization', operation: 'transfer_supervision' },
     { tool: 'rh_mission_organization', operation: 'assign_work', input: { role: 'researcher' } },
     { tool: 'rh_mission_organization', operation: 'assign_work', input: { role: 'executive' } },
     { tool: 'rh_mission_organization', operation: 'assign_work', input: { role: 'helper' } },

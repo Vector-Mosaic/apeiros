@@ -1,8 +1,7 @@
 diff --git a/codex-rs/app-server-protocol/src/protocol/v2/thread.rs b/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
-index a73bc793..41219894 100644
 --- a/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
 +++ b/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
-@@ -1359,6 +1359,12 @@ pub struct ThreadManagedControlResponse {
+@@ -1359,6 +1359,16 @@ pub struct ThreadManagedControlResponse {
      #[serde(skip_serializing_if = "Option::is_none")]
      #[ts(optional = nullable)]
      pub helper_retirement: Option<ThreadManagedHelperRetirement>,
@@ -12,14 +11,18 @@ index a73bc793..41219894 100644
 +    #[serde(skip_serializing_if = "Option::is_none")]
 +    #[ts(optional = nullable)]
 +    pub helper_retirement_eligible: Option<bool>,
++    /// Cumulative native V2 call counts in this root's current custody.
++    #[serde(skip_serializing_if = "Option::is_none")]
++    #[ts(optional = nullable)]
++    pub family_helper_calls: Option<std::collections::BTreeMap<String, u64>>,
      pub helper_generation: u64,
      pub helpers_coverage: String,
      pub family_admitted_tools: u64,
 diff --git a/codex-rs/core/src/agent/control.rs b/codex-rs/core/src/agent/control.rs
-index f2dd8660..701c0c51 100644
+index f2dd866097..4e16840474 100644
 --- a/codex-rs/core/src/agent/control.rs
 +++ b/codex-rs/core/src/agent/control.rs
-@@ -129,6 +129,232 @@ impl LocalAgentControl {
+@@ -129,6 +129,245 @@ impl LocalAgentControl {
              runtime: LocalAgentRuntime::new(manager, thread_id_generator, rollout_budget),
          }
      }
@@ -31,6 +34,19 @@ index f2dd8660..701c0c51 100644
 +            session_id,
 +            runtime: self.clone(),
 +        }
++    }
++
++    /// A nonblocking observation immediately before the tool submits mail.
++    /// Loading a child or waiting for its turn lock would change the observation.
++    pub(crate) fn managed_target_active(&self, id: ThreadId) -> Option<bool> {
++        let state = self.upgrade().ok()?;
++        let registry = state.threads.state.try_read().ok()?;
++        let thread = registry.threads.get(&id)?;
++        if !Arc::ptr_eq(&self.registry, &thread.session.services.local_agent_runtime.registry) {
++            return None;
++        }
++        let turn = thread.session.active_turn.try_lock().ok()?;
++        Some(turn.is_some())
 +    }
 +
 +    pub(crate) fn managed_participant_member(
@@ -613,19 +629,30 @@ index ece4b2ff..1a706cbe 100644
      }
  
 diff --git a/codex-rs/core/src/managed_participant.rs b/codex-rs/core/src/managed_participant.rs
-index d8c724c0..41bf9246 100644
+index 359395193d..82b28e657c 100644
 --- a/codex-rs/core/src/managed_participant.rs
 +++ b/codex-rs/core/src/managed_participant.rs
-@@ -30,6 +30,8 @@ pub struct ManagedParticipantSnapshot {
+@@ -30,6 +30,11 @@
      pub helper_generation: u64,
      pub helpers_coverage: &'static str,
      pub helper_retirement: Option<ManagedHelperRetirement>,
 +    pub helper_retirement_unattempted: Option<bool>,
 +    pub helper_retirement_eligible: Option<bool>,
++    /// Root-custody totals only. Empty means observed zero, absent means unavailable.
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub family_helper_calls: Option<BTreeMap<String, u64>>,
      pub family_admitted_tools: u64,
      pub family_active_inference: u64,
      pub family_waiting_inference: u64,
-@@ -254,7 +256,7 @@ impl FamilyState {
+@@ -203,6 +208,7 @@
+     members: BTreeMap<String, Member>,
+     closed_members: BTreeMap<(String, u64), Member>,
+     helper_retirements: BTreeMap<String, ManagedHelperRetirement>,
++    helper_calls: BTreeMap<String, u64>,
+     generation: u64,
+ }
+
+@@ -265,7 +271,7 @@
          Ok(Some(receipt.clone()))
      }
  
@@ -634,7 +661,7 @@ index d8c724c0..41bf9246 100644
          let member = self
              .members
              .get(thread_id)
-@@ -269,6 +271,11 @@ impl FamilyState {
+@@ -280,6 +286,11 @@
                  "helper retirement requires the exact live managed child custody".to_string(),
              );
          }
@@ -646,10 +673,12 @@ index d8c724c0..41bf9246 100644
          if self
              .members
              .values()
-@@ -399,6 +406,27 @@ impl ManagedParticipantFamily {
+@@ -408,6 +419,27 @@
+             .lock()
+             .expect("managed participant lock poisoned")
              .retirement(operation_id, thread_id, custody_id)
-     }
- 
++    }
++
 +    /// A pre-shutdown refusal drops its reservation; any attempt to shut down
 +    /// retains the reservation or its receipt for this exact operation.
 +    pub fn ensure_helper_retirement_unattempted(
@@ -669,21 +698,47 @@ index d8c724c0..41bf9246 100644
 +            return Err("original helper retirement remains unresolved".to_string());
 +        }
 +        Ok(())
+     }
+
+     pub fn validate_helper_retirement(
+@@ -800,6 +832,25 @@
+             .root_thread_id
+             .clone()
+             .expect("managed family root")
 +    }
 +
-     pub fn validate_helper_retirement(
-         &self,
-         thread_id: &str,
-@@ -928,6 +956,8 @@ impl ManagedParticipantControl {
++    /// Keys come solely from native operation and outcome literals. The counters
++    /// confer no authority and never advance membership generation or wake a turn.
++    pub(crate) fn observe_helper_call(
++        &self,
++        operation: &'static str,
++        outcome: &'static str,
++        recipient: Option<&'static str>,
++    ) {
++        let mut family = self.inner.state.lock().expect("managed participant lock poisoned");
++        let mut increment = |key: String| {
++            let value = family.helper_calls.entry(key).or_default();
++            *value = value.saturating_add(1);
++        };
++        increment(format!("{operation}_{outcome}"));
++        if let Some(state) = recipient {
++            increment(format!("{operation}_{outcome}_{state}"));
++        }
+     }
+
+     pub fn is_root_member(&self) -> bool {
+@@ -939,6 +990,10 @@
              helper_generation: family.generation,
              helpers_coverage: "current_family_incarnation",
              helper_retirement: None,
 +            helper_retirement_unattempted: None,
 +            helper_retirement_eligible: None,
++            family_helper_calls: (family.root_thread_id.as_deref() == Some(self.thread_id.as_str()))
++                .then(|| family.helper_calls.clone()),
              family_admitted_tools: family.count(|state| state.admitted_tools),
              family_active_inference: family.count(|state| state.active_inference),
              family_waiting_inference: family.count(|state| state.waiting_inference),
-@@ -2185,12 +2215,15 @@ mod family_tests {
+@@ -2383,12 +2438,15 @@
              .member("child".to_string(), Some("root".to_string()))
              .unwrap();
          let custody = child.control("execution", "read").unwrap().custody_id;
@@ -750,10 +805,9 @@ index 95299786..e5389322 100644
              initial_history,
              session_source: Some(session_source),
 diff --git a/codex-rs/core/src/tools/code_mode/execute_handler.rs b/codex-rs/core/src/tools/code_mode/execute_handler.rs
-index 1d47eb29..8c668974 100644
 --- a/codex-rs/core/src/tools/code_mode/execute_handler.rs
 +++ b/codex-rs/core/src/tools/code_mode/execute_handler.rs
-@@ -78,6 +78,19 @@
+@@ -78,11 +78,33 @@
              .indirect_namespace_prefixes(model_messages.indirect_description_prefixes())
              .map_err(|error| FunctionCallError::Fatal(error.to_string()))?
              .apply_code_mode(&mut enabled_tools);
@@ -770,18 +824,94 @@ index 1d47eb29..8c668974 100644
 +        } else {
 +            args.code.clone()
 +        };
++        // Install before research_read.js so the assembly helper uses the same
++        // guarded continuation. Each execution has its own V8 isolate.
++        let source = if exec.session.managed_participant.is_bound()
++            && (has_tool("rh_mission_page") || has_tool("rh_mission_research_read_page"))
++        {
++            format!("{}\n{}", include_str!("managed_page.js"), source)
++        } else {
++            source
++        };
          let started_at = std::time::Instant::now();
-         let mut replaced = None;
-         let started_cell = exec
-@@ -88,7 +101,7 @@
-                 codex_code_mode::ExecuteRequest {
-                     tool_call_id: call_id.clone(),
-                     enabled_tools,
--                    source: args.code.clone(),
-+                    source,
-                     yield_time_ms: args.yield_time_ms,
-                     max_output_tokens: args.max_output_tokens,
-                 },
+         let request = codex_code_mode::ExecuteRequest {
+             tool_call_id: call_id.clone(),
+             enabled_tools,
+-            source: args.code.clone(),
++            source,
+             yield_time_ms: args.yield_time_ms,
+             max_output_tokens: args.max_output_tokens,
+         };
+diff --git a/codex-rs/core/src/tools/code_mode/managed_page.js b/codex-rs/core/src/tools/code_mode/managed_page.js
+new file mode 100644
+index 00000000..f100b542
+--- /dev/null
++++ b/codex-rs/core/src/tools/code_mode/managed_page.js
+@@ -0,0 +1,64 @@
++// The typed envelope is produced only from a failed native dynamic-tool
++// response. Successful page strings are never parsed, counted or copied here.
++(function installMissionPageGuard(runtime) {
++    const { tools, text, exit } = runtime;
++    const own = runtime.Object.hasOwn;
++    let outstanding = 0;
++    let previous;
++    let count = 0;
++
++    async function observe(name, result, serial) {
++        try {
++            const value = await result;
++            const page = name === "rh_mission_page" || name === "rh_mission_research_read_page";
++            if (!page || value === null || typeof value !== "object" || !own(value, "managed_page_failure")) {
++                previous = undefined;
++                return value;
++            }
++            const failure = value.managed_page_failure;
++            // A batch is not a retry loop. A sibling operation may still own an
++            // effect or a result. Always allow it to finish through normal delivery.
++            if (serial && outstanding === 1) {
++                count = previous && previous.tool === name && previous.code === failure.code &&
++                    previous.request === failure.request ? count + 1 : 1;
++                previous = failure;
++                if (count === 3) {
++                    text("Stopped this Code Mode cell after three identical rejected " + name +
++                        " reads (" + failure.code + "). Earlier operations were not replayed. " +
++                        "For a raw page, use JSON.parse(await tools." + name + "({handle, offset})). " +
++                        "Stop on read_failed or complete=true. Continue only a host_private_json_pages " +
++                        "reply with complete=false using {handle:page.handle,offset:page.next_offset}. " +
++                        "rh_mission_research_read already assembles pages.");
++                    // V8 terminates this isolate even inside try/catch. Prior emitted
++                    // output and the original exec/wait observation are preserved.
++                    exit();
++                }
++            } else {
++                previous = undefined;
++            }
++            return value.reply;
++        } catch (error) {
++            previous = undefined;
++            throw error;
++        } finally {
++            outstanding--;
++        }
++    }
++
++    // Track all nested calls in this cell so intervening work breaks the
++    // sequence. Keep synchronous argument errors synchronous.
++    for (const [name, native] of runtime.Object.entries(tools)) {
++        if (typeof native !== "function") continue;
++        tools[name] = function (...args) {
++            const serial = ++outstanding === 1;
++            if (!serial) previous = undefined;
++            try {
++                return observe(name, native(...args), serial);
++            } catch (error) {
++                previous = undefined;
++                outstanding--;
++                throw error;
++            }
++        };
++    }
++})(globalThis);
 diff --git a/codex-rs/core/src/tools/code_mode/research_read.js b/codex-rs/core/src/tools/code_mode/research_read.js
 new file mode 100644
 index 00000000..3a9a50e8
@@ -839,10 +969,10 @@ index 00000000..3a9a50e8
 +    nativeTools.rh_mission_research_read = read;
 +})(globalThis);
 diff --git a/codex-rs/core/src/tools/handlers/dynamic.rs b/codex-rs/core/src/tools/handlers/dynamic.rs
-index 9c52a16f..88725d9f 100644
+index 9c52a16f..01dcfd1e 100644
 --- a/codex-rs/core/src/tools/handlers/dynamic.rs
 +++ b/codex-rs/core/src/tools/handlers/dynamic.rs
-@@ -10,12 +10,14 @@ use crate::tools::handlers::parse_arguments;
+@@ -10,12 +10,14 @@
  use crate::tools::registry::CoreToolRuntime;
  use crate::tools::registry::ToolExecutor;
  use crate::tools::registry::ToolExposure;
@@ -857,7 +987,7 @@ index 9c52a16f..88725d9f 100644
  use codex_protocol::items::DynamicToolCallItem;
  use codex_protocol::items::DynamicToolCallStatus;
  use codex_protocol::items::TurnItem;
-@@ -30,7 +32,9 @@ use codex_tools::ToolSearchSourceInfo;
+@@ -30,7 +32,9 @@
  use codex_tools::ToolSpec;
  use codex_tools::default_namespace_description;
  use codex_tools::dynamic_tool_to_responses_api_tool;
@@ -867,7 +997,7 @@ index 9c52a16f..88725d9f 100644
  use std::time::Instant;
  use tokio::sync::oneshot;
  use tokio_util::sync::CancellationToken;
-@@ -126,16 +130,7 @@ impl DynamicToolHandler {
+@@ -126,16 +130,7 @@
          &self,
          invocation: ToolInvocation,
      ) -> Result<Box<dyn crate::tools::context::ToolOutput>, FunctionCallError> {
@@ -885,12 +1015,26 @@ index 9c52a16f..88725d9f 100644
              ToolPayload::Function { arguments } => arguments,
              _ => {
                  return Err(FunctionCallError::RespondToModel(
-@@ -144,14 +139,15 @@ impl DynamicToolHandler {
+@@ -144,14 +139,29 @@
              }
          };
  
 -        let args: Value = parse_arguments(&arguments)?;
 +        let args: Value = parse_arguments(arguments)?;
++        // Only the actual live calculation request can authorize its selected
++        // command. Unrelated dynamic tools and the administrative API cannot
++        // manufacture this identity or turn a read request into a signal.
++        if self.tool_name.name == "rh_mission_calculation"
++            && self.tool_name.is_default_namespace()
++            && args["action"] == "interrupt"
++            && args["plan"]["interruptOwned"] == true
++        {
++            invocation.session.managed_participant.bind_requested_interrupt(
++                &invocation.turn.sub_id,
++                &invocation.call_id.to_string(),
++                &args,
++            );
++        }
          let output = request_dynamic_tool(
 -            &session,
 -            turn.as_ref(),
@@ -906,10 +1050,102 @@ index 9c52a16f..88725d9f 100644
          )
          .await
          .ok_or_else(|| {
-@@ -289,6 +285,16 @@ impl CoreToolRuntime for DynamicToolHandler {
+@@ -165,7 +175,7 @@
+ }
+
+ enum DynamicToolOutput {
+-    ContentItems(FunctionToolOutput),
++    ContentItems(FunctionToolOutput, Option<Value>),
+     /// The MCP-shaped value shared by optional observers and moved into Code Mode.
+     StructuredContent(Value),
+ }
+@@ -176,15 +186,18 @@
+     ) -> (Self, Vec<DynamicToolCallOutputContentItem>) {
+         match response {
+             DynamicToolCallResult::ContentItems(response) => (
+-                Self::ContentItems(FunctionToolOutput::from_content(
+-                    response
+-                        .content_items
+-                        .iter()
+-                        .cloned()
+-                        .map(Into::into)
+-                        .collect(),
+-                    Some(response.success),
+-                )),
++                Self::ContentItems(
++                    FunctionToolOutput::from_content(
++                        response
++                            .content_items
++                            .iter()
++                            .cloned()
++                            .map(Into::into)
++                            .collect(),
++                        Some(response.success),
++                    ),
++                    None,
++                ),
+                 response.content_items,
+             ),
+             DynamicToolCallResult::StructuredContent {
+@@ -234,21 +247,21 @@
+ impl ToolOutput for DynamicToolOutput {
+     fn log_output(&self) -> String {
+         match self {
+-            Self::ContentItems(output) => output.log_output(),
++            Self::ContentItems(output, _) => output.log_output(),
+             Self::StructuredContent(value) => Self::native_text(value),
+         }
+     }
+
+     fn success_for_logging(&self) -> bool {
+         match self {
+-            Self::ContentItems(output) => output.success_for_logging(),
++            Self::ContentItems(output, _) => output.success_for_logging(),
+             Self::StructuredContent(value) => value["isError"] == false,
+         }
+     }
+
+     fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
+         match self {
+-            Self::ContentItems(output) => output.to_response_item(call_id, payload),
++            Self::ContentItems(output, _) => output.to_response_item(call_id, payload),
+             Self::StructuredContent(value) => ResponseInputItem::FunctionCallOutput {
+                 call_id: call_id.to_owned(),
+                 output: FunctionCallOutputPayload {
+@@ -261,21 +274,25 @@
+
+     fn post_tool_use_response(&self, _call_id: &str, _payload: &ToolPayload) -> Option<Value> {
+         match self {
+-            Self::ContentItems(_) => None,
++            Self::ContentItems(..) => None,
+             Self::StructuredContent(value) => Some(value.clone()),
+         }
+     }
+
+     fn code_mode_result(&self, payload: &ToolPayload) -> CodeModeToolResult {
+         match self {
+-            Self::ContentItems(output) => output.code_mode_result(payload),
++            Self::ContentItems(output, Some(failure)) => CodeModeToolResult::Json(json!({
++                "managed_page_failure": failure,
++                "reply": output.code_mode_result(payload).into_json(),
++            })),
++            Self::ContentItems(output, None) => output.code_mode_result(payload),
+             Self::StructuredContent(value) => CodeModeToolResult::McpCallToolResult(value.clone()),
+         }
+     }
+
+     fn into_code_mode_result(self: Box<Self>, payload: &ToolPayload) -> CodeModeToolResult {
+         match *self {
+-            Self::ContentItems(output) => output.code_mode_result(payload),
++            Self::ContentItems(..) => self.code_mode_result(payload),
+             Self::StructuredContent(value) => CodeModeToolResult::McpCallToolResult(value),
+         }
+     }
+@@ -288,6 +305,16 @@
+
      fn is_third_party_tool(&self) -> bool {
          true
-     }
++    }
 +
 +    fn managed_tool_details(
 +        &self,
@@ -919,11 +1155,10 @@ index 9c52a16f..88725d9f 100644
 +            handler: crate::managed_participant::ManagedToolHandler::Dynamic,
 +            ..Default::default()
 +        }
-+    }
+     }
  }
- 
- #[expect(
-@@ -302,6 +308,7 @@ async fn request_dynamic_tool(
+
+@@ -302,6 +329,7 @@
      tool_name: ToolName,
      arguments: Value,
      cancellation_token: CancellationToken,
@@ -931,7 +1166,7 @@ index 9c52a16f..88725d9f 100644
  ) -> Option<DynamicToolOutput> {
      if cancellation_token.is_cancelled() {
          return None;
-@@ -344,12 +351,23 @@ async fn request_dynamic_tool(
+@@ -344,16 +372,33 @@
              }),
          )
          .await;
@@ -941,7 +1176,7 @@ index 9c52a16f..88725d9f 100644
          .await
          .ok()
          .and_then(Result::ok);
- 
+
 +    if let (Some(invocation), Some(DynamicToolCallResult::ContentItems(response))) =
 +        (invocation, response.as_mut())
 +        && tool == "rh_mission_calculation"
@@ -956,10 +1191,56 @@ index 9c52a16f..88725d9f 100644
      let (output, item) = match response {
          Some(response) => {
              let success = response.success();
-@@ -395,6 +413,123 @@ async fn request_dynamic_tool(
+-            let (output, content_items) = DynamicToolOutput::from_response(response);
++            let (mut output, content_items) = DynamicToolOutput::from_response(response);
++            if !success
++                && let Some(invocation) = invocation
++                && let DynamicToolOutput::ContentItems(_, marker) = &mut output
++            {
++                *marker = managed_page_failure(invocation, &arguments, &content_items);
++            }
+             let item = DynamicToolCallItem {
+                 id: call_id,
+                 namespace,
+@@ -395,6 +440,168 @@
      output
  }
- 
+
++// Only the managed Code Mode projection receives a typed indication. Preserve
++// the exact Host reply on the item and in every other projection. In particular,
++// text that resembles a page failure on a successful read is ordinary data.
++fn managed_page_failure(
++    invocation: &ToolInvocation,
++    arguments: &Value,
++    content_items: &[DynamicToolCallOutputContentItem],
++) -> Option<Value> {
++    let tool = &invocation.tool_name;
++    if !matches!(tool.name.as_str(), "rh_mission_page" | "rh_mission_research_read_page")
++        || !tool.is_default_namespace()
++        || !matches!(&invocation.source, crate::tools::context::ToolCallSource::CodeMode { .. })
++        || !invocation.session.managed_participant.is_bound()
++    {
++        return None;
++    }
++    let DynamicToolCallOutputContentItem::InputText { text } = content_items.first()? else {
++        return None;
++    };
++    let body: Value = serde_json::from_str(text).ok()?;
++    if body["status"] != "read_failed" || body["error"]["outcome"] != "not_executed" {
++        return None;
++    }
++    let code = body["error"]["code"].as_str()?;
++    if !matches!(
++        code,
++        "participant_page_request_invalid"
++            | "participant_page_offset_invalid"
++            | "participant_page_already_complete"
++    ) {
++        return None;
++    }
++    Some(json!({"tool": tool.name, "code": code, "request": arguments.to_string()}))
++}
++
 +/// The Mission Host can issue one launch on its first successful admission. This
 +/// private trailer is consumed before publishing the dynamic tool's result. A
 +/// reply to an ordinary tool or an earlier calculation cannot initiate a command.
@@ -1054,7 +1335,7 @@ index 9c52a16f..88725d9f 100644
 +        "status":"unconfirmed", "calculation_id":launch.calculation_id,
 +        "run_token":launch.run_token, "command_item_id":command_id,
 +    });
-+    if let Ok(result) = router
++    let dispatched = router
 +        .dispatch_tool_call_with_code_mode_result(
 +            invocation.session.clone(),
 +            invocation.step_context.clone(),
@@ -1063,8 +1344,18 @@ index 9c52a16f..88725d9f 100644
 +            call,
 +            invocation.source.clone(),
 +        )
-+        .await
++        .await;
++    if let Err(FunctionCallError::FailedBeforeExecution(message)) = &dispatched
++        && let Some(reason) = super::unified_exec::managed_preflight::refusal_reason(message)
 +    {
++        // This typed failure belongs to the exact private redispatch. Never
++        // classify a process result or worker-supplied text as a refusal.
++        // Keep the Host registration and its original reconciliation scope.
++        status["status"] = json!("refused");
++        status["reason"] = json!(reason);
++        status["detail"] = json!(message);
++        response.success = false;
++    } else if let Ok(result) = dispatched {
 +        let result = result.code_mode_result().into_json();
 +        if let Some(process_id) = result.get("session_id").and_then(Value::as_i64) {
 +            status["status"] = json!("running");
@@ -1092,3 +1383,298 @@ index 1802c4df..316beef5 100644
              )
              .await
          }
+diff --git a/codex-rs/core/src/tools/handlers/multi_agents_v2/analytics.rs b/codex-rs/core/src/tools/handlers/multi_agents_v2/analytics.rs
+index 009d221a84..66c0f59d9c 100644
+--- a/codex-rs/core/src/tools/handlers/multi_agents_v2/analytics.rs
++++ b/codex-rs/core/src/tools/handlers/multi_agents_v2/analytics.rs
+@@ -4,11 +4,85 @@
+ use codex_protocol::items::CollabAgentToolCallItem;
+ use codex_protocol::items::CollabAgentToolCallStatus;
+
++use crate::managed_participant::ManagedParticipantControl;
+ use crate::tools::context::ToolInvocation;
+ use crate::turn_timing::now_unix_timestamp_ms;
++use codex_protocol::error::AgentErrorContext;
++use codex_protocol::error::CodexErr;
++use codex_protocol::error::CodexErrorDetails;
++use codex_protocol::protocol::MultiAgentVersion;
++
++/// Content-free observations of admitted managed V2 calls. A submission receipt
++/// is not evidence that the child ran, replied or completed its assignment.
++#[derive(Default)]
++pub(super) struct ManagedCall {
++    control: Option<ManagedParticipantControl>,
++    operation: &'static str,
++}
++
++impl ManagedCall {
++    pub(super) fn begin(invocation: &ToolInvocation, operation: &'static str) -> Self {
++        let control = &invocation.session.managed_participant;
++        if invocation.turn.multi_agent_version != MultiAgentVersion::V2 || !control.is_bound() {
++            return Self::default();
++        }
++        control.observe_helper_call(operation, "attempted", None);
++        Self {
++            control: Some(control.clone()),
++            operation,
++        }
++    }
++
++    pub(super) fn observed(&self) -> bool {
++        self.control.is_some()
++    }
++
++    pub(super) fn is_root(&self) -> bool {
++        self.control
++            .as_ref()
++            .is_some_and(ManagedParticipantControl::is_root_member)
++    }
++
++    pub(super) fn record(&mut self, outcome: &'static str, recipient: Option<&'static str>) {
++        if let Some(control) = self.control.take() {
++            control.observe_helper_call(self.operation, outcome, recipient);
++        }
++    }
++
++    /// Keep native refusal categories. Never classify by parsing provider or worker text.
++    pub(super) fn backend_failure(&mut self, error: &CodexErr) -> Option<&'static str> {
++        let root = self.is_root();
++        let outcome = match (error.agent_context(), error.details()) {
++            (Some(AgentErrorContext::DuplicatePath), _) => "duplicate_path",
++            (Some(AgentErrorContext::ExecutionCapacity), _) => "execution_capacity",
++            (_, CodexErrorDetails::AgentLimitReached { .. }) => "other_capacity",
++            (_, CodexErrorDetails::InternalAgentDied) => "closed",
++            (_, CodexErrorDetails::ThreadNotFound(_)) => "not_found",
++            _ => "failed",
++        };
++        self.record(outcome, None);
++        match (root, self.operation, outcome) {
++            (true, "spawn", "duplicate_path") => Some(
++                "The task name is already reserved. Check list_agents. Use followup_task for useful unfinished work on the original helper, or a distinct name for independent work.",
++            ),
++            (true, "queue" | "followup", "closed" | "not_found") => Some(
++                "The target is closed or unavailable. Check list_agents and any retained results before assigning unfinished work under a distinct name. Do not replay actions with uncertain effects.",
++            ),
++            _ => None,
++        }
++    }
++}
++
++impl Drop for ManagedCall {
++    fn drop(&mut self) {
++        self.record("interrupted", None);
++    }
++}
+
+ /// Records private collaborator analytics without emitting another public tool item.
+ pub(super) struct ToolCallAnalytics {
++    pub(super) managed: ManagedCall,
++    pub(super) resolving_target: bool,
+     client: AnalyticsEventsClient,
+     turn_id: String,
+     item: CollabAgentToolCallItem,
+@@ -18,6 +92,12 @@
+ impl ToolCallAnalytics {
+     pub(super) fn new(invocation: &ToolInvocation, tool: CollabAgentTool) -> Self {
+         Self {
++            resolving_target: false,
++            managed: match &tool {
++                CollabAgentTool::FollowupTask => ManagedCall::begin(invocation, "followup"),
++                CollabAgentTool::SendMessage => ManagedCall::begin(invocation, "queue"),
++                _ => ManagedCall::default(),
++            },
+             client: invocation.session.services.analytics_events_client.clone(),
+             turn_id: invocation.turn.sub_id.clone(),
+             item: CollabAgentToolCallItem {
+@@ -38,10 +118,34 @@
+     }
+
+     pub(super) fn set_receiver(&mut self, thread_id: ThreadId) {
++        self.resolving_target = false;
+         self.item.receiver_thread_ids = vec![thread_id];
+     }
+
++    pub(super) fn message_error(
++        &mut self,
++        error: super::FunctionCallError,
++    ) -> super::FunctionCallError {
++        if self.resolving_target
++            && self.managed.is_root()
++            && let super::FunctionCallError::RespondToModel(detail) = &error
++        {
++            self.managed.record("target_error", None);
++            return super::FunctionCallError::RespondToModel(format!(
++                "{detail}. Check list_agents for the current path and inspect retained results before assigning unfinished work again."
++            ));
++        }
++        error
++    }
++
+     pub(super) fn finish<T, E>(mut self, result: &Result<T, E>) {
++        // The send path records acceptance before activity publication. Early
++        // success without a receiver is reconciliation of an already-held report.
++        if result.is_ok() {
++            self.managed.record("report_retained", None);
++        } else {
++            self.managed.record("failed", None);
++        }
+         self.item.status = if result.is_ok() {
+             CollabAgentToolCallStatus::Completed
+         } else {
+diff --git a/codex-rs/core/src/tools/handlers/multi_agents_v2/spawn.rs b/codex-rs/core/src/tools/handlers/multi_agents_v2/spawn.rs
+index fa16bba4f3..0f99455a2a 100644
+--- a/codex-rs/core/src/tools/handlers/multi_agents_v2/spawn.rs
++++ b/codex-rs/core/src/tools/handlers/multi_agents_v2/spawn.rs
+@@ -47,7 +47,11 @@
+             let turn_id = invocation.step_context.turn.sub_id.clone();
+             let call_id = invocation.call_id.to_string();
+             let started_at_ms = now_unix_timestamp_ms();
+-            let result = handle_spawn_agent(invocation).await;
++            let mut managed = super::analytics::ManagedCall::begin(&invocation, "spawn");
++            let result = handle_spawn_agent(invocation, &mut managed).await;
++            if result.is_err() {
++                managed.record("failed", None);
++            }
+             let completed_at_ms = now_unix_timestamp_ms();
+             let (status, receiver_thread_ids, agents_states) = match &result {
+                 Ok((_, thread_id, agent_status, _)) => (
+@@ -89,6 +93,7 @@
+
+ async fn handle_spawn_agent(
+     invocation: ToolInvocation,
++    managed: &mut super::analytics::ManagedCall,
+ ) -> Result<
+     (
+         SpawnAgentResult,
+@@ -155,9 +160,14 @@
+                 fork_mode.as_ref(),
+                 turn.multi_agent_version,
+             );
+-            collab_spawn_error(err)
++            if let Some(hint) = managed.backend_failure(&err) {
++                FunctionCallError::RespondToModel(hint.to_owned())
++            } else {
++                collab_spawn_error(err)
++            }
+         }
+     })?;
++    managed.record("accepted", None);
+     let spawned_agent = spawned.agent;
+     let agent_snapshot = spawned.config;
+     let new_agent_path = spawned.task_name;
+diff --git a/codex-rs/core/src/tools/handlers/multi_agents_v2/message_tool.rs b/codex-rs/core/src/tools/handlers/multi_agents_v2/message_tool.rs
+index 84ebb42146..ac2a0b4af6 100644
+--- a/codex-rs/core/src/tools/handlers/multi_agents_v2/message_tool.rs
++++ b/codex-rs/core/src/tools/handlers/multi_agents_v2/message_tool.rs
+@@ -44,6 +44,7 @@
+     analytics: &mut ToolCallAnalytics,
+ ) -> Result<FunctionToolOutput, FunctionCallError> {
+     let message = message_content(message)?;
++    analytics.resolving_target = true;
+     let ToolInvocation {
+         session,
+         turn,
+@@ -55,6 +56,14 @@
+     analytics.set_receiver(receiver_thread_id);
+     let resume_config =
+         build_agent_resume_config(&turn).map_err(FunctionCallError::RespondToModel)?;
++    let active = if analytics.managed.observed() {
++        session
++            .services
++            .local_agent_runtime
++            .managed_target_active(receiver_thread_id)
++    } else {
++        None
++    };
+     let receipt = session
+         .services
+         .agent_control
+@@ -81,7 +90,31 @@
+             },
+         })
+         .await
+-        .map_err(|err| collab_v2_agent_error(receiver_thread_id, err))?;
++        .map_err(|err| {
++            if let Some(hint) = analytics.managed.backend_failure(&err) {
++                FunctionCallError::RespondToModel(hint.to_owned())
++            } else {
++                collab_v2_agent_error(receiver_thread_id, err)
++            }
++        })?;
++    let recipient = if receipt
++        .metadata
++        .agent_path
++        .as_ref()
++        .is_some_and(|path| path.is_root())
++    {
++        "parent"
++    } else {
++        match active {
++            Some(true) => "active",
++            Some(false) => "idle",
++            None => "unknown",
++        }
++    };
++    let queue_to_helper = analytics.managed.is_root()
++        && mode == MessageDeliveryMode::QueueOnly
++        && recipient != "parent";
++    analytics.managed.record("accepted", Some(recipient));
+     let receiver_agent_path = receipt.metadata.agent_path.ok_or_else(|| {
+         FunctionCallError::RespondToModel("target agent is missing an agent_path".to_string())
+     })?;
+@@ -99,5 +132,22 @@
+     )
+     .await;
+
+-    Ok(FunctionToolOutput::from_text(String::new(), Some(true)))
++    // V2 mail requests no turn. Independent wake policies and concurrent activity
++    // can still change the recipient's state after the observation.
++    let text = if queue_to_helper {
++        match active {
++            Some(true) => {
++                "Message queued. The helper had an active turn when checked. This send requested no new turn."
++            }
++            Some(false) => {
++                "Message queued. The helper was idle when checked. This send requested no turn. Use followup_task if useful unfinished work needs a turn."
++            }
++            None => {
++                "Message queued. Helper activity was unknown. This send requested no turn. Check list_agents and use followup_task if useful unfinished work needs a turn."
++            }
++        }
++    } else {
++        ""
++    };
++    Ok(FunctionToolOutput::from_text(text.to_owned(), Some(true)))
+ }
+diff --git a/codex-rs/core/src/tools/handlers/multi_agents_v2/followup_task.rs b/codex-rs/core/src/tools/handlers/multi_agents_v2/followup_task.rs
+index 5761e54674..cabc386632 100644
+--- a/codex-rs/core/src/tools/handlers/multi_agents_v2/followup_task.rs
++++ b/codex-rs/core/src/tools/handlers/multi_agents_v2/followup_task.rs
+@@ -20,7 +20,10 @@
+     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
+         Box::pin(async move {
+             let mut analytics = ToolCallAnalytics::new(&invocation, CollabAgentTool::FollowupTask);
+-            let result = self.handle_call(invocation, &mut analytics).await;
++            let result = self
++                .handle_call(invocation, &mut analytics)
++                .await
++                .map_err(|error| analytics.message_error(error));
+             analytics.finish(&result);
+             result
+         })
+diff --git a/codex-rs/core/src/tools/handlers/multi_agents_v2/send_message.rs b/codex-rs/core/src/tools/handlers/multi_agents_v2/send_message.rs
+index 64fb16baf0..020a87e534 100644
+--- a/codex-rs/core/src/tools/handlers/multi_agents_v2/send_message.rs
++++ b/codex-rs/core/src/tools/handlers/multi_agents_v2/send_message.rs
+@@ -20,7 +20,10 @@
+     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
+         Box::pin(async move {
+             let mut analytics = ToolCallAnalytics::new(&invocation, CollabAgentTool::SendMessage);
+-            let result = self.handle_call(invocation, &mut analytics).await;
++            let result = self
++                .handle_call(invocation, &mut analytics)
++                .await
++                .map_err(|error| analytics.message_error(error));
+             analytics.finish(&result);
+             result
+         })

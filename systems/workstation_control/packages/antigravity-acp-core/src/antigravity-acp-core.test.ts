@@ -416,6 +416,15 @@ test('HostWorkspaceExecutionRunner enforces path containment, sanitized env, com
       assert.equal(page.commands[0]!.itemId, reg.itemId)
       assert.equal(page.commands[0]!.sourceCommandMatches, true)
 
+      const unsupported = await runner.controlCommand('exec-1', 'custody-1', {
+        operationId: 'op-no-native-requester', action: 'interruptOwned', custodyId: 'custody-1',
+        itemId: reg.itemId, processId: reg.processId,
+        requester: { threadId: 'root', custodyId: 'custody-1', turnId: 'turn-2', callId: 'original' },
+      })
+      assert.equal(unsupported.state, 'absent')
+      assert.equal(unsupported.reason, 'live_calculation_requester_unavailable')
+      assert.equal(unsupported.result, null)
+
       const mismatchPage = runner.listCommands('exec-1', 'custody-1', {
         custodyId: 'custody-1',
         afterCommandSequence: scopeBefore.commandSequence,

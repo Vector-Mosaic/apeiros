@@ -6,6 +6,9 @@ import { TextDecoder } from 'node:util'
 import type { ManagedParticipantCommandOperation, ManagedParticipantCommandOutcome } from '../../../packages/codex-thread-core/dist/index.js'
 import { MissionBridgeError, type JsonObject, type ParticipantBinding } from './mission-bridge.js'
 import { CalculationDeployment } from './participant-calculation-deployment.js'
+import { memberRegistrations, ownedFollowup, ownedRefusal, type OwnedInterrupt } from './participant-owned-command.js'
+import { calculationCount, calculationDesignAssessment, calculationDesignUsage, parseCalculationDesign,
+  scaleUp, type CalculationDesign } from './participant-calculation-design.js'
 import { ParticipantOperationCustody, type ParticipantOperationState } from './participant-results.js'
 import type { LostCalculationProof } from './participant-stopped-calculation.js'
 import type { ParticipantClosedNativeCustody } from './participant-state.js'
@@ -38,6 +41,7 @@ export interface CalculationPlan {
   calculationId: string
   runToken: string
   purpose: string
+  design?: CalculationDesign
   /** Finish an already launched finite local command during a provider-only hold. */
   quotaPolicy?: 'checkpoint' | 'finish_local'
   command: string
@@ -182,6 +186,7 @@ export interface CalculationRecord {
     pauseOperationIds: string[]
     attempted: boolean
     outcome: CalculationNativeObservation | null
+    replacesUnappliedOwnedOperation?: string
   }
   observation: CalculationDisposition | null
   /** Latest readback can fail without destroying established material custody. */
@@ -350,7 +355,8 @@ export function verifyCalculationPlanSupport(
         original.binding.executionId !== selected.executionId || original.requestDigest !== selected.requestDigest) return unverified('demonstration_original_binding_changed')
     const request = object(original.request)
     const arguments_ = object(request.arguments)
-    if (request.tool !== 'rh_mission_calculation' || !['poll', 'write', 'interrupt'].includes(String(arguments_.action))) return unverified('demonstration_not_actual_command_control')
+    if (request.tool !== 'rh_mission_calculation' || arguments_.plan !== undefined ||
+        !['poll', 'write', 'interrupt'].includes(String(arguments_.action))) return unverified('demonstration_not_actual_command_control')
     const response = object(original.response)
     const actual = response as unknown as ManagedParticipantCommandOutcome
     const command = witness.command
@@ -439,16 +445,11 @@ export function memoryProjection(plan: unknown, observed: JsonObject) {
     keys(request, ['memoryProjection'])
     const m = object(request.memoryProjection)
     keys(m, ['measuredEntries', 'measuredBytes', 'nextEntries', 'overlapBytes', 'residentBytes'])
-    const count = (field: string) => {
-      const raw = m[field]
-      if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0) return BigInt(raw)
-      if (typeof raw === 'string' && /^(0|[1-9][0-9]{0,255})$/.test(raw)) return BigInt(raw)
-      throw new Error()
-    }
+    const count = (field: string) => calculationCount(m[field])
     const n = count('measuredEntries'), bytes = count('measuredBytes'), next = count('nextEntries')
     const overlap = count('overlapBytes'), resident = count('residentBytes')
     if (!n || !bytes || resident > overlap) throw new Error()
-    const layer = (bytes * next + n - 1n) / n
+    const layer = scaleUp(bytes, next, n)
     const peak = layer + overlap
     const additional = peak - resident
     const available = observed.state === 'observed' ? observed.availableBytes : null
@@ -555,7 +556,7 @@ function inside(root: string, filename: string): boolean {
 export function parseCalculationPlan(value: unknown): CalculationPlan {
   const item = object(value)
   const planFields = ['calculationId', 'runToken', 'purpose', 'command', 'cwd', 'source', 'parameters', 'inputs', 'progress', 'stop', 'qualification', 'stateReceiptPath', 'resume']
-  keys(item, [...planFields, 'resumeFrom', 'resumeMaterials', 'quotaPolicy'], planFields)
+  keys(item, [...planFields, 'resumeFrom', 'resumeMaterials', 'quotaPolicy', 'design'], planFields)
   if (item.quotaPolicy !== undefined && item.quotaPolicy !== 'checkpoint' && item.quotaPolicy !== 'finish_local') {
     throw new Error('calculation_quota_policy_invalid')
   }
@@ -578,6 +579,7 @@ export function parseCalculationPlan(value: unknown): CalculationPlan {
   if (!path.isAbsolute(cwd) || !path.isAbsolute(stateReceiptPath)) throw new Error('calculation_absolute_path_required')
   const plan: CalculationPlan = {
     calculationId: string(item.calculationId), runToken, purpose: string(item.purpose), command, cwd, source,
+    ...(item.design !== undefined ? { design: parseCalculationDesign(item.design, DESCRIPTOR_LIMIT) } : {}),
     ...(item.quotaPolicy !== undefined ? { quotaPolicy: item.quotaPolicy } : {}),
     parameters: structuredClone(object(item.parameters)), inputs: materials(item.inputs), resumeFrom: savedBasis(item.resumeFrom), resumeMaterials: resumeMaterials(item.resumeMaterials), progress: material(item.progress),
     stop: stop.action === 'write' ? { action: 'write', chars: stop.chars as string } : { action: 'interrupt' },
@@ -595,6 +597,7 @@ export function parseCalculationPlan(value: unknown): CalculationPlan {
 // Only stable owner codes cross the participant boundary. An exception may otherwise contain
 // command text, a private path, provider output or implementation details.
 const registrationCodes = new Set([
+  'calculation_design_invalid',
   'calculation_package_pin_invalid', 'calculation_package_unavailable', 'calculation_package_changed', 'calculation_resume_package_changed',
   'calculation_launch_support_required', 'calculation_launch_workspace_invalid',
   'participant_calculation_fields_invalid', 'calculation_object_required', 'calculation_string_required',
@@ -631,6 +634,9 @@ export class CalculationRegistrationAttempt {
     return {
       status: { none: 'rejected', registered: 'registered_with_error', unconfirmed: 'not_confirmed' }[this.effect], operation_id: operationId,
       stage: this.stage, registration_effect: this.effect, error: { code },
+      ...(code === 'calculation_design_invalid' ? {
+        guidance: 'Check custody.design under action=usage and preview only plan={design:{...}} before submitting.',
+      } : {}),
       ...(code === 'calculation_launch_support_required' ? { support_issue: this.supportIssue,
         guidance: 'Supply the exact source, inputs and applicable stop/resume demonstration for this workload, then retry.' } : {}),
       ...(code === 'calculation_launch_token_required' ? {
@@ -804,10 +810,10 @@ async function executionFacts(record: CalculationRecord): Promise<JsonObject> {
   return { ...exit, issue, nativeExit: result.exitCode === 0 ? 'zero_without_verified_result' : 'nonzero_without_verified_result' }
 }
 
-function progressFacts(raw: unknown, plan: CalculationPlan): JsonObject {
+function progressFacts(raw: unknown, plan: CalculationPlan, sharedMemory: JsonObject): JsonObject {
   const value = object(raw)
   const required = ['schemaVersion', 'calculationId', 'runToken', 'sourceIdentity', 'unit', 'completed', 'total', 'elapsedSeconds']
-  keys(value, [...required, 'initialCompleted', 'failureCode'], required)
+  keys(value, [...required, 'initialCompleted', 'failureCode', 'layer'], required)
   if (value.schemaVersion !== PROGRESS_SCHEMA || value.calculationId !== plan.calculationId
       || value.runToken !== plan.runToken || value.sourceIdentity !== plan.source.identity) return { state: 'binding_mismatch' }
   const { unit, completed, total, elapsedSeconds, failureCode } = value
@@ -826,8 +832,17 @@ function progressFacts(raw: unknown, plan: CalculationPlan): JsonObject {
   const rate = initialCompleted !== null && elapsedSeconds > 0 ? (completed - initialCompleted) / elapsedSeconds : 0
   const ratePerSecond = Number.isFinite(rate) && rate > 0 ? rate : null
   const eta = ratePerSecond === null ? NaN : (total - completed) / ratePerSecond
+  let layer: JsonObject | undefined
+  if (value.layer !== undefined) {
+    const { bytesTouched, outputBytes, ...measured } = object(value.layer)
+    const next = memoryProjection({ memoryProjection: measured }, failureCode || completed === total ? {} : sharedMemory)
+    layer = { ...measured, next,
+      ...(bytesTouched !== undefined ? { bytesTouched: String(calculationCount(bytesTouched)) } : {}),
+      ...(outputBytes !== undefined ? { outputBytes: String(calculationCount(outputBytes)) } : {}) }
+  }
   return { state: 'reported', unit, completed, total, initialCompleted, elapsedSeconds, ratePerSecond,
     estimatedRemainingSecondsAtSample: Number.isFinite(eta) && !failureCode ? eta : null,
+    ...(layer ? { layer } : {}),
     ...(failureCode ? { failureCode } : {}) }
 }
 
@@ -1112,6 +1127,65 @@ export class ParticipantCalculations {
     }
     return records
   }
+  /** Prepare or inspect an exact live selector only when requested. Do not
+   * scan registration history on the ordinary command or writer paths. */
+  async memberCommands(member: ParticipantBinding, custodyId: string, commands: CalculationTarget[]) {
+    return memberRegistrations(this.options.owners, commands.length ? await this.listForExecution(member.executionId) : [],
+      member, custodyId, commands)
+  }
+
+  /** The same execution lock protects registration, its eventual binding and
+   * this decision. The native owner independently checks the still-live tool
+   * and exact Session. A control receipt is not a checkpoint or terminal exit. */
+  async interruptOwned(target: CalculationTarget, custodyId: string, calculationId: string | undefined,
+    operationId: string, requester: OwnedInterrupt['requester'], stillCurrent: () => boolean): Promise<JsonObject> {
+    return this.locked(target.executionId, async () => {
+      const { nativeThreadId, participantId, executionId, itemId, processId } = target
+      const rejected = (reason: string) => ownedRefusal(operationId, reason)
+      if (!stillCurrent()) return rejected('calculation_owned_control_no_longer_current')
+      const row = (await this.memberCommands({ nativeThreadId, participantId, executionId }, custodyId, [target])).get(itemId)!
+      if (row.issue) return rejected(row.issue)
+      const record = row.record
+      if (record?.plan.calculationId !== calculationId) return rejected('calculation_registration_selector_mismatch')
+      const operation: OwnedInterrupt = { action: 'interruptOwned', operationId, requester, custodyId, itemId, processId,
+        ...(record ? { expectedSourceCommand: record.plan.command } : {}) }
+      if (record) {
+        const { issue } = await this.bind(record)
+        if (issue || record.launchScope.custodyId !== custodyId || canonical(record.target) !== canonical(target)) {
+          return rejected('calculation_owned_target_unconfirmed')
+        }
+        if (!stillCurrent()) return rejected('calculation_owned_control_no_longer_current')
+        // Persist the one exact original before dispatch. An administrative
+        // pause can reconcile it, but may never replay a stale live request.
+        record.stop = { operation, pauseOperationIds: [], attempted: true, outcome: null }
+        await this.write(record)
+      }
+      if (!stillCurrent()) {
+        if (record) { record.stop = null; await this.write(record) }
+        return rejected('calculation_owned_control_no_longer_current')
+      }
+      const followup = ownedFollowup({ execution_id: executionId, custody_id: custodyId, native_thread_id: nativeThreadId,
+        item_id: itemId, process_id: processId, calculation_id: calculationId }, operationId)
+      try {
+        const outcome = await this.options.owners.control(target, operation)
+        if (outcome.operationId !== operationId || outcome.executionId !== executionId || outcome.custodyId !== custodyId ||
+            (outcome.result && (outcome.result.itemId !== itemId || outcome.result.turnId !== target.turnId ||
+              outcome.result.processId !== processId))) throw new Error('calculation_owned_control_outcome_changed')
+        if (record) {
+          this.exactOutcome(record, operationId, outcome)
+          record.stop!.outcome = compactOutcome(outcome)
+          await this.write(record)
+        }
+        return { ...outcome, followup }
+      } catch {
+        // Report neither nonexecution nor a successful stop after an ambiguous
+        // RPC or failed custody write. Preserve the operation ID for recovery.
+        return { executionId, custodyId, operationId, state: 'uncertain', reason: 'calculation_owned_control_unconfirmed',
+          result: null, followup }
+      }
+    })
+  }
+
   private async bind(record: CalculationRecord): Promise<{issue: string | null; heldInterval?: CalculationLaunchInterval}> {
     const found = await this.options.owners.findOriginal(record.registeredBy, record.plan, record.launchScope)
     if (!found.fresh || !found.complete) return {issue:'original_command_coverage_incomplete'}
@@ -1408,6 +1482,23 @@ export class ParticipantCalculations {
         if (quotaOnly && record.plan.quotaPolicy === 'finish_local' && !record.stop) {
           return this.recordObservation(record, compactOutcome(before), 'registered_local_calculation_continues_during_quota')
         }
+        let replacesUnappliedOwnedOperation: string | undefined
+        if (record.stop?.operation.action === 'interruptOwned') {
+          const ownedId = record.stop.operation.operationId
+          const original = await this.options.owners.control(record.target!, this.operation(record, 'readOperation', ownedId))
+          this.exactOutcome(record, ownedId, original)
+          // The live caller has ended. An unresolved or applied request must
+          // never be reissued as an administrative interrupt. If the same
+          // native Session proves no effect, use the actual pause owner below.
+          if (original.state === 'absent' || (original.state === 'completed' && original.result?.controlApplied === false)) {
+            replacesUnappliedOwnedOperation = ownedId
+            record.stop = null
+          } else {
+            if (!record.stop.pauseOperationIds.includes(pauseOperationId)) record.stop.pauseOperationIds.push(pauseOperationId)
+            record.stop.outcome = compactOutcome(original)
+            return this.recordObservation(record, compactOutcome(before))
+          }
+        }
         if (!record.stop) {
           const operation: ManagedParticipantCommandOperation = {
             ...this.operation(record, 'poll', 'calculation-stop-' + digest([this.options.missionId, record.registrationOperationId])),
@@ -1415,7 +1506,8 @@ export class ParticipantCalculations {
             custodyId: string(before.custodyId),
             ...(record.plan.stop.action === 'write' ? { chars: record.plan.stop.chars } : {}),
           }
-          record.stop = { operation, pauseOperationIds: [pauseOperationId], attempted: false, outcome: null }
+          record.stop = { operation, pauseOperationIds: [pauseOperationId], attempted: false, outcome: null,
+            ...(replacesUnappliedOwnedOperation ? { replacesUnappliedOwnedOperation } : {}) }
           await this.write(record)
         } else if (!record.stop.pauseOperationIds.includes(pauseOperationId)) {
           record.stop.pauseOperationIds.push(pauseOperationId)
@@ -1465,6 +1557,20 @@ export class ParticipantCalculations {
     return { calculationTools, storage }
   }
   async trial(plan: unknown, caller?: ParticipantBinding): Promise<JsonObject> {
+    if (caller && typeof plan === 'object' && plan !== null && Object.hasOwn(plan, 'design')) {
+      let design: CalculationDesign
+      try {
+        const request = object(plan)
+        keys(request, ['design'])
+        design = parseCalculationDesign(request.design, DESCRIPTOR_LIMIT)
+      } catch {
+        throw new CalculationReadFieldError('plan', 'calculation_trial_invalid',
+          'Provide only design under plan. See custody.design under action=usage for fields, pilot units and exact counts.',
+          ['action', 'plan'], null)
+      }
+      const storage = await this.demand(this.options.owners.workspaceRoot(caller))
+      return { storage, design: calculationDesignAssessment(design, storage) }
+    }
     if (caller && typeof plan === 'object' && plan !== null && Object.hasOwn(plan, 'memoryProjection')) {
       const storage = await this.demand(this.options.owners.workspaceRoot(caller))
       return { storage, projection: memoryProjection(plan, storage.sharedMemory as JsonObject) }
@@ -1485,22 +1591,24 @@ export class ParticipantCalculations {
     }
     return formatted
   }
-  private async progress(record: CalculationRecord): Promise<JsonObject> {
+  private async progress(record: CalculationRecord, storage: Promise<JsonObject>): Promise<JsonObject> {
     const { plan, workspaceRoot } = record
     if (plan.progress.identity !== PROGRESS_SCHEMA) return { state: 'not_selected' }
     const filename = plan.progress.reference
     if (path.resolve(filename) !== filename || !inside(workspaceRoot, filename)) return { state: 'invalid' }
     try {
-      return progressFacts(await this.readJson(filename, DESCRIPTOR_LIMIT, false, workspaceRoot), plan)
+      const raw = await this.readJson(filename, DESCRIPTOR_LIMIT, false, workspaceRoot)
+      const memory = record.observation?.state === 'continuing' ? (await storage).sharedMemory as JsonObject : {}
+      return progressFacts(raw, plan, memory)
     } catch (error) { return { state: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'unavailable' : 'invalid' } }
   }
   async inspect(executionId: string, calculationId: string) {
     const calculation = await this.readCurrent(executionId, calculationId)
     if (!calculation) return { calculation: null, diagnostics: null }
-    const [execution, progress, storage] = await Promise.all([
-      executionFacts(calculation), this.progress(calculation), this.demand(calculation.workspaceRoot),
-    ])
-    return { calculation, diagnostics: { execution, progress, storage } }
+    const demand = this.demand(calculation.workspaceRoot)
+    const [execution, progress, storage] = await Promise.all([executionFacts(calculation), this.progress(calculation, demand), demand])
+    return { calculation, diagnostics: { execution, progress, storage,
+      ...(calculation.plan.design ? { design: calculationDesignAssessment(calculation.plan.design, storage, progress) } : {}) } }
   }
   /** Poll the authenticated original without sending it input or requesting a stop.
    * A running command may finish between quota release and the researcher's next read. */
@@ -1521,8 +1629,9 @@ export class ParticipantCalculations {
             settlement: record.observation.settlement } }
         }
       }
-      if (record.plan.quotaPolicy !== 'finish_local' || record.admission.state !== 'supported'
-          || record.stop || record.retainedTerminal) return record
+      const owned = record.stop?.operation.action === 'interruptOwned'
+      if ((!owned && (record.plan.quotaPolicy !== 'finish_local' || record.stop)) ||
+          record.admission.state !== 'supported' || record.retainedTerminal) return record
       if (record.observation?.nativeOutcome && hasUnverifiedLocalExit(record, record.observation)) {
         await this.recordObservation(record, record.observation.nativeOutcome)
         return record
@@ -1533,7 +1642,7 @@ export class ParticipantCalculations {
       const pollId = randomUUID()
       const current = await this.options.owners.control(record.target, this.operation(record, 'poll', pollId))
       this.exactOutcome(record, pollId, current)
-      await this.recordObservation(record, compactOutcome(current), 'registered_local_calculation_running')
+      await this.recordObservation(record, compactOutcome(current), owned ? undefined : 'registered_local_calculation_running')
       return record
     })
   }
@@ -2166,6 +2275,8 @@ export function participantCalculationCustodyUsage(): JsonObject {
   return {
     actions: ['launch', 'register', 'read', 'list', 'continuation', 'delivery_prepare', 'delivery_read', 'delivery_advance', 'delivery_run'],
     calculationTools: 'When present, calculationTools.engineering.guide leads to custom programs, checks, recovery and helper assistance. A non-null nativeSdk there pins the C++ and Rust tools. Follow expressionCpu when available for compiled recurrences. For supplied operations, run /usr/bin/python3 -I -B "$entry" usage with an entrypoint from calculationTools.operations and follow managed.guides.start. Use check to get the exact program and pin for the supplied managed calculations. If unavailable, keep using suitable workspace programs. Copy calculationTools.calculationPackage into plan.parameters.calculationPackage to pin the same package ID and manifest SHA-256 through qualification, launch and resume. For a supplied method retain its exact program. For a custom calculation retain your own program and dependencies. Check mathematical validity and measure useful performance independently.',
+    design: calculationDesignUsage,
+    interrupt_owned: 'Check dependencies and other consumers first. Use list with execution_id and native_thread_id for an offered interrupt_owned selector. Use action=interrupt and plan={interruptOwned:true}, with execution_id, native_thread_id, custody_id, item_id, process_id and calculation_id for a registration. A root may target itself or its own helper. Helpers may target only themselves. Use existing shared direction for a shared run. Never use this for qualification. Reconcile uncertain effects by readOperation, poll for actual exit, collect outputs and use read or continuation for registered material.',
     memoryProjection: 'Even for a plain command, action=usage plan={memoryProjection:{measuredEntries,measuredBytes,nextEntries,overlapBytes,residentBytes}} scales your pilot. Include every simultaneous copy and scratch allocation outside the next layer in overlapBytes. residentBytes counts only its already resident part. Use decimal strings for large integers. No launch.',
     storage: 'workspaceAvailableBytes is free space on the guest filesystem. physical.physicalAvailableBytes is shared backing space only when physical.state is observed. sharedMemory observes the shared guest. availableBytes includes reclaimable pages. Using them can evict scientific data and stall others. fullStallPercent10s measures recent memory stalls. contention gives CPU, I/O and memory some-stall percentages over 10s, not utilization. writer.waiting and oldest_ms indicate delayed shared writes. Observe your own peak and growth during the run and project the next expansion alongside other active work. No reading reserves resources.',
     launch: { required: ['action', 'plan'], fields: 'Use the registration plan below. Supply a stable calculationId and the applicable evidence for stopping and resuming. For bound inline source, the Host can fill command, runToken and cwd.',
@@ -2174,7 +2285,7 @@ export function participantCalculationCustodyUsage(): JsonObject {
       retained_schema: 'If your action enum predates launch, use action=register with launch:true inside plan. That is the same single launch action.' },
     register: { required: ['action', 'plan'], plan_fields: ['calculationId', 'runToken', 'purpose', 'cwd',
       'source', 'parameters', 'inputs', 'progress', 'stop', 'qualification', 'stateReceiptPath', 'resume'],
-      optional_plan_fields: ['command', 'resumeFrom', 'resumeMaterials', 'quotaPolicy'],
+      optional_plan_fields: ['command', 'resumeFrom', 'resumeMaterials', 'quotaPolicy', 'design'],
       quotaPolicy: 'New registrations default to finish_local. A supported finite local command already running can finish during a quota-only hold. Put steps with known inputs and a predetermined endpoint in the same invocation. Set quotaPolicy to checkpoint if the job should save and stop when inference pauses. Operator and maintenance stops, including account switches, still checkpoint running jobs. Read the original calculation or use continuation to recover the result. Older registrations with no stored policy use checkpoint.',
       failure: 'A rejected registration reports its stage and safe owner code. registration_effect=none means this call did not publish a registration. With an unconfirmed publication, recover the original operation and read the exact record before acting.',
       source_and_input: { reference: 'exact source/owner reference', identity: 'immutable source/input identity' },
@@ -2204,6 +2315,7 @@ export function participantCalculationCustodyUsage(): JsonObject {
       progress: { identity: PROGRESS_SCHEMA, reference: 'Absolute workspace path. Atomically replace one JSON object at this path, with schemaVersion equal to the progress identity.',
         fields: ['schemaVersion', 'calculationId', 'runToken', 'sourceIdentity', 'unit', 'completed', 'total', 'elapsedSeconds'],
         rate: 'Use cumulative integer counts for one unit, elapsedSeconds for this invocation and initialCompleted for recovered units on resume.',
+        optional_layer: 'For a growing layer report the five memoryProjection fields inside layer and optionally cumulative bytesTouched and outputBytes in this invocation. diagnostics.progress.layer.next scales that sample for nextEntries. Storage and progress are independent samples. Verify freshness before relying on overlap and resident bytes.',
         optional_failureCode: FAILURE_CODES } },
     list: { required: LIST_FIELDS, optional: ['native_thread_id', ...COMMAND_FILTERS], meaning: LIST_GUIDANCE },
     continuation: { required: ['action', 'execution_id', 'calculation_id'], meaning: 'Read verified saved or completed material. historical_material_unavailable preserves a prior terminal outcome whose files are no longer available. For a finish_local command that exited with settled descendants and an unverifiable workload result, exited_without_verified_result gives the original target, exit code and diagnostic. Resume instructions are returned only for a verified saved checkpoint. Check that any original package pin is still available. A successor needs a new calculationId, run token and paths. Preserve the original calculationId inside resumeFrom.' },

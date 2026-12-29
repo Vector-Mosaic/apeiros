@@ -468,6 +468,28 @@ test('existing handshake facts enrich source provenance without entering wire ro
   assert.ok(next.observations.some((row) => row.kind === 'coverage' && row.details.reason === 'native_source_version_changed'))
 })
 
+test('at capacity eviction skips an active field and stops at the first completed field', async (t) => {
+  const context = await fixture(t)
+  context.output('Authorization: Bea', 'still-active')
+  context.send('item/completed', { threadId: 'worker', turnId: 'turn-one', item: {
+    id: 'finished', type: 'commandExecution', command: 'fixture command',
+    status: 'completed', aggregatedOutput: 'done', exitCode: 0, durationMs: 1,
+  } })
+  const fields = context.observer['fields']
+  const [active, first, second] = fields.keys()
+  assert.deepEqual([...fields.values()].map(field => field.complete), [false, true, true])
+  for (let i = 3; i < 4096; i++) context.output('sk-', `unfinished-${i}`)
+  assert.equal(fields.size, 4096)
+  // A retained iterator distinguishes early exit from eager traversal without
+  // a timing threshold or changing Map behavior outside this observer.
+  const scan = fields.entries()
+  t.mock.method(fields, 'entries', () => scan)
+  context.output('sk-', 'replacement')
+  assert.equal(scan.next().value?.[0], second)
+  assert.equal(fields.size, 4096)
+  assert.ok(fields.has(active) && !fields.has(first) && fields.has(second))
+})
+
 test('field-state capacity preserves an unfinished credential scanner and suppresses unknown continuation bytes', async (t) => {
   const context = await fixture(t)
   const retainedCredential = 'fixture_' + 'ad63'.repeat(8)

@@ -103,6 +103,15 @@ export class MissionExecutionObserver {
     })
   }
 
+  private evictCompletedField(): boolean {
+    // Preserve insertion order and active scanners. Stop at the first eligible
+    // field so a busy Host need not materialize the whole table for each miss.
+    for (const [id, field] of this.fields.entries()) {
+      if (field.complete) return this.fields.delete(id)
+    }
+    return false
+  }
+
   /** Returns receipt identity immediately. Filesystem work belongs to the detached store. */
   observe(event: CodexExecutionObservation, epochId: string | null): RhObservationPosition
   observe(event: CodexExecutionObservation, epochId: string | null, requireArguments: true): RhObservationPosition | undefined
@@ -135,18 +144,13 @@ export class MissionExecutionObserver {
         }
         let ephemeralSnapshot = false
         if (!state || input.update_mode === 'snapshot') {
-          if (!this.fields.has(selectedContentId) && this.fields.size >= this.maxFieldStates) {
-            const old = [...this.fields.entries()].find(([, value]) => value.complete)?.[0]
-            if (old !== undefined) {
-              this.fields.delete(old)
-            } else {
-              this.suppressUnknownAppends = true
-              stateUnavailable += 1
-              if (input.update_mode === 'append') continue
-              // Full snapshots remain readable without discarding any active
-              // scanner. Their later unknown deltas are explicitly omitted.
-              ephemeralSnapshot = true
-            }
+          if (this.fields.size >= this.maxFieldStates && !this.fields.has(selectedContentId) && !this.evictCompletedField()) {
+            this.suppressUnknownAppends = true
+            stateUnavailable += 1
+            if (input.update_mode === 'append') continue
+            // Full snapshots remain readable without discarding any active
+            // scanner. Their later unknown deltas are explicitly omitted.
+            ephemeralSnapshot = true
           }
           state = { scanner: new ObservationTextSanitizer(), offset: 0, complete: false }
           if (!ephemeralSnapshot) this.fields.set(selectedContentId, state)

@@ -228,8 +228,9 @@ impl BlockIo for ReductionIo<'_> {
             }
         }
         let body = self.content_body(digest, blocks::BLOCK_BYTES)?;
-        let block = blocks::verified_tree_block(digest, &body)?;
-        self.note_content_work(body.len() as u64, body.len() as u64)?;
+        let len = body.len() as u64;
+        let block = blocks::verified_tree_block(digest, body)?;
+        self.note_content_work(len, len)?;
         if let Some(assembly) = &self.assembly {
             assembly
                 .lock()

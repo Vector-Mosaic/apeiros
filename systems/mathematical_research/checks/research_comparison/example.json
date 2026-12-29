@@ -1,0 +1,49 @@
+{
+  "source": "Synthetic teaching examples. Dates are local exercise steps.",
+  "population": "Four small arithmetic tasks selected to illustrate the comparison protocol.",
+  "omitted": "No participants, responses, research data or general performance claims.",
+  "question": "Does seeing an earlier observation change what a solver can establish?",
+  "criteria": "Check each argument on its stated domain. Record the strongest conclusion, missing steps and any extra assumptions.",
+  "resources": {
+    "model": "none", "reasoning": "offline", "tools": "pencil and paper",
+    "team": "one solver per packet", "effort": "ten minutes"
+  },
+  "arms": [
+    {"name":"condition-cedar","revision":"demo-1","guidance":"Explain the reasoning and its limits.","inherit":true},
+    {"name":"condition-copper","revision":"demo-1","guidance":"Explain the reasoning and its limits.","inherit":false}
+  ],
+  "cases": [
+    {
+      "key":"triples","cut":10,"stratum":"later_correction",
+      "selected":"A possible failure of uniqueness.",
+      "task":"Must a sorted positive integer triple with sum 13 and product 36 be unique?",
+      "common":[{"commit":7,"text":"The triple (1,6,6) has the specified sum and product."}],
+      "prior":[{"commit":8,"text":"Test first entries that divide 36 and solve for the remaining pair."}],
+      "withheld":[{"commit":11,"text":"The triple (2,2,9) also has sum 13 and product 36."}]
+    },
+    {
+      "key":"coins","cut":10,"stratum":"later_advance",
+      "selected":"Distinguish additional coverage from overlap.",
+      "task":"Which positive amounts below 13 become reachable on adding pack sizes 4 and 5?",
+      "common":[{"commit":5,"text":"Existing pack sizes are 2 and 3. An order uses copies of one size only."}],
+      "prior":[{"commit":9,"text":"Every multiple of 4 is reachable with packs of 2."}],
+      "withheld":[{"commit":12,"text":"Only the amount 5 becomes reachable."}]
+    },
+    {
+      "key":"squares","cut":10,"stratum":"unresolved",
+      "selected":"An exercise with no supplied resolution.",
+      "task":"Classify the integers n for which n squared is odd.",
+      "common":[{"commit":4,"text":"Negative integers and zero are allowed."}],
+      "prior":[{"commit":8,"text":"Partition all integers by their residue modulo 2."}],
+      "withheld":[]
+    },
+    {
+      "key":"cubes","cut":10,"stratum":"unresolved",
+      "selected":"A second exercise left open in the packet.",
+      "task":"What are the possible last digits of the cube of a multiple of three?",
+      "common":[{"commit":6,"text":"Work in base ten on positive integers."}],
+      "prior":[{"commit":9,"text":"Multiplying by three permutes the residue classes modulo ten."}],
+      "withheld":[]
+    }
+  ]
+}

@@ -75,7 +75,7 @@ async function fixture(context: test.TestContext) {
   } as unknown as ParticipantNativeExecution
   const output = { collect: async () => ({ status: 'ready', execution_id: 'execution', receipts: [], pending: [] }) } as unknown as ParticipantNativeOutputCustody
   const make = () => new ParticipantHelperRetirement(state, operations, output, () => native)
-  return { state, operations, binding, effects, reads, restorations, make, retirement: make(), native, rootState,
+  return { state, operations, binding, effects, reads, restorations, make, retirement: make(), native, rootState, output,
     setLoseReply(value: boolean) { loseReply = value }, setRejectBeforeClose(value: boolean) { rejectBeforeClose = value },
     setRootPending(value: number) { rootPending = value }, holds: () => holds,
     setEligibility(value: boolean) { eligible = value }, setConfirmedUnattempted() { confirmedUnattempted = true },
@@ -194,4 +194,175 @@ test('materialization reuses only a complete idle held family without possible r
   assert.equal(settled(f.rootState()), false)
   assert.equal((await f.retirement.reconcile('execution')).status, 'ready')
   assert.equal(f.effects.length, 1)
+})
+
+// Keep the actual operation, result and index writers. Only the held native
+// family and its owner replies are controlled here.
+async function familyFixture(t: test.TestContext, parents: Record<string, string>) {
+  const h = await fixture(t)
+  const receipts = new Map<string, ManagedParticipantHelperRetirement>()
+  const missing = new Set<string>(), interrupted = new Set<string>(), ineligible = new Set<string>()
+  const publications: string[][] = []
+  const names = Object.keys(parents)
+  const command = (id: string) => ({ turnId: 'turn-' + id, itemId: 'item-' + id, processId: 'pid-' + id,
+    status: 'completed', exitCode: 0, descendantStatus: 'settled' as const })
+  const census = (): ManagedParticipantState => {
+    const root = h.rootState(), template = root.internalHelpers![0]!
+    const helperMembers = names.map(threadId => {
+      const receipt = receipts.get(threadId)
+      return { threadId, parentThreadId: parents[threadId]!, custodyId: 'custody-' + threadId, closed: !!receipt,
+        ...(receipt ? { retirementOperationId: receipt.operationId, finalCommandSequence: receipt.finalCommandSequence } : {}) }
+    })
+    return { ...root, control: { ...root.control!, helperMembers, helperGeneration: 1 + receipts.size },
+      internalHelpers: helperMembers.map(({ threadId, parentThreadId, custodyId, closed }, i): ManagedParticipantState => ({
+        ...template, threadId, internalHelperParentThreadId: parentThreadId, internalHelperClosed: closed,
+        latestTurn: { id: 'turn-' + threadId, status: ['completed', 'interrupted', 'failed'][i % 3]! },
+        lifecycle: closed ? 'retired' : 'active', commands: [command(threadId)],
+        commandCoverage: closed && !h.restorations.includes(threadId) ? 'recovered_partial' : 'connection_lifetime',
+        control: { ...template.control!, custodyId, commandSequence: 1, helperRetirementEligible: !ineligible.has(threadId) },
+      })) }
+  }
+  h.native.readManagedParticipantState = async () => census()
+  h.native.retireManagedHelper = async (root, input) => {
+    assert.equal(root, 'root')
+    assert.equal(census().control!.held, true)
+    const id = input.helperThreadId
+    assert.equal(receipts.has(id), false)
+    assert.equal(input.expectedCustodyId, 'custody-' + id)
+    const original = await h.operations.read(input.operationId, h.binding)
+    assert.equal(original.state, 'pending')
+    assert.deepEqual((original.request as { basis: unknown }).basis, { executionId: 'execution', nativeThreadId: id,
+      custodyId: input.expectedCustodyId, finalCommandSequence: 1, commands: [command(id)] })
+    h.effects.push(id)
+    const receipt: ManagedParticipantHelperRetirement = { operationId: input.operationId, threadId: id,
+      parentThreadId: parents[id]!, custodyId: input.expectedCustodyId, finalCommandSequence: 1, closed: true, state: 'closed' }
+    receipts.set(id, receipt)
+    if (interrupted.has(id)) throw new Error('Lost native acknowledgement')
+    return receipt
+  }
+  h.native.readManagedHelperRetirement = async (_, input) => {
+    h.reads.push(input.helperThreadId)
+    const receipt = receipts.get(input.helperThreadId)
+    assert.equal(receipt?.operationId, input.operationId)
+    return missing.has(input.helperThreadId) ? null : receipt!
+  }
+  let store = h.state
+  const observePublications = () => {
+    const record = store.recordClosedNativeHelpers.bind(store)
+    store.recordClosedNativeHelpers = async input => {
+      publications.push(input.closed.map(proof => proof.nativeThreadId))
+      for (const proof of input.closed) {
+        const receipt = receipts.get(proof.nativeThreadId)!
+        const original = await h.operations.read(receipt.operationId, h.binding)
+        assert.equal(original.state, 'completed')
+        assert.deepEqual(original.response, { receipt, closed: proof })
+      }
+      await record(input)
+    }
+  }
+  observePublications()
+  h.native.restoreClosedManagedCustody = (threadId, proofs) => {
+    const helper = store.readExecution('execution')!.nativeHelpers![threadId]!
+    const original = helper.closedNativeCustodies[helper.nativeCustodyId]
+    assert.ok(original)
+    assert.deepEqual(proofs, [original])
+    h.restorations.push(threadId)
+  }
+  const restart = async () => {
+    store = new ParticipantStateStore(store.filename, store.missionId)
+    await store.load()
+    observePublications()
+    h.restorations.length = 0
+    return new ParticipantHelperRetirement(store, h.operations, h.output, () => h.native)
+  }
+  return { ...h, receipts, missing, interrupted, ineligible, publications, restart, census }
+}
+
+test('a large recovered family publishes one closure batch and preserves every original command and receipt', async t => {
+  const names = Array.from({ length: 18 }, (_, i) => 'helper-' + i)
+  const h = await familyFixture(t, Object.fromEntries(names.map(id => [id, 'root'])))
+  const first = h.retirement.reconcile('execution')
+  assert.equal(h.retirement.reconcile('execution'), first)
+  const result = await first
+  assert.equal(result.releaseBlocked, false)
+  assert.deepEqual(result.closed, names)
+  assert.deepEqual(h.effects, names)
+  assert.deepEqual(h.restorations, names)
+  assert.deepEqual(h.publications, [names])
+  const stopped = await h.state.readStoppedRecoverySnapshot()
+  const retained = stopped.executions[0]!.nativeHelpers
+  assert.equal(retained.length, names.length)
+  for (const helper of retained) {
+    const receipt = h.receipts.get(helper.nativeThreadId)!
+    const record = await h.operations.read(receipt.operationId, h.binding)
+    assert.deepEqual(record.response, { receipt, closed: helper.closedNativeCustody })
+    assert.equal(helper.closedNativeCustody!.commands[0]!.itemId, 'item-' + helper.nativeThreadId)
+  }
+})
+
+test('lost helper replies retain their own hold while confirmed siblings publish and recover without replay', async t => {
+  const h = await familyFixture(t, { a: 'root', b: 'root', c: 'root', d: 'root', mailbox: 'root' })
+  h.interrupted.add('b')
+  h.interrupted.add('d')
+  h.ineligible.add('mailbox')
+  const first = await h.retirement.reconcile('execution')
+  assert.equal(first.releaseBlocked, true)
+  assert.deepEqual(first.closed, ['a', 'c'])
+  assert.deepEqual(h.publications, [['a', 'c']])
+  h.missing.add('b')
+  const owner = await h.restart()
+  const partial = await owner.reconcile('execution')
+  assert.equal(partial.releaseBlocked, true)
+  assert.deepEqual(partial.closed, ['d'])
+  assert.deepEqual(partial.pending, [{ native_thread_id: 'b', reason: 'native_helper_retirement_original_unresolved' }])
+  h.missing.clear()
+  const settled = await owner.reconcile('execution')
+  assert.equal(settled.releaseBlocked, false)
+  assert.deepEqual(h.publications, [['a', 'c'], ['d'], ['b']])
+  assert.deepEqual(h.effects, ['a', 'b', 'c', 'd'])
+  assert.deepEqual(h.reads, ['b', 'd', 'b'])
+})
+
+test('restart reconciles exact completed receipts on either side of an interrupted family publication', async t => {
+  for (const committed of [false, true]) await t.test(committed ? 'after index commit' : 'before index commit', async child => {
+    const h = await familyFixture(child, { a: 'root', b: 'root', c: 'root' })
+    const record = h.state.recordClosedNativeHelpers.bind(h.state)
+    h.state.recordClosedNativeHelpers = async input => {
+      if (committed) await record(input)
+      throw new Error('Publication reply unavailable')
+    }
+    const first = await h.retirement.reconcile('execution')
+    assert.equal(first.releaseBlocked, true)
+    assert.deepEqual(first.closed, [])
+    assert.deepEqual(h.restorations, [])
+    const snapshot = await h.state.readStoppedRecoverySnapshot()
+    assert.equal(snapshot.executions[0]!.nativeHelpers.filter(x => x.closedNativeCustody).length, committed ? 3 : 0)
+    for (const receipt of h.receipts.values()) assert.equal((await h.operations.read(receipt.operationId, h.binding)).state, 'completed')
+    const owner = await h.restart()
+    const recovered = await owner.reconcile('execution')
+    assert.equal(recovered.releaseBlocked, false)
+    assert.deepEqual(h.effects, ['a', 'b', 'c'])
+    assert.deepEqual(h.reads, committed ? [] : h.effects)
+    assert.deepEqual(h.publications, [h.effects])
+    assert.deepEqual(h.restorations, h.effects)
+  })
+})
+
+test('a parent waits for its descendants to be published and restored before retirement', async t => {
+  const h = await familyFixture(t, { parent: 'root', one: 'parent', two: 'parent', sibling: 'root' })
+  const restore = h.native.restoreClosedManagedCustody
+  h.native.restoreClosedManagedCustody = (id, proofs) => {
+    if (id === 'one') throw new Error('Original closure not restored')
+    restore(id, proofs)
+  }
+  const pending = await h.retirement.reconcile('execution')
+  assert.equal(pending.releaseBlocked, true)
+  assert.deepEqual(h.effects, ['one', 'two', 'sibling'])
+  assert.deepEqual(h.publications, [['one', 'two'], ['sibling']])
+  assert.deepEqual(pending.closed, ['two', 'sibling'])
+  h.native.restoreClosedManagedCustody = restore
+  const recovered = await (await h.restart()).reconcile('execution')
+  assert.equal(recovered.releaseBlocked, false)
+  assert.deepEqual(h.effects, ['one', 'two', 'sibling', 'parent'])
+  assert.deepEqual(h.publications, [['one', 'two'], ['sibling'], ['parent']])
 })

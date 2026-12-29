@@ -118,7 +118,11 @@ fn suffix(mut body: &[u8]) -> (usize, [u8; 32]) {
 }
 
 impl Merge {
-    pub(super) fn normal_step<I: PageIo + ?Sized>(&mut self, io: &mut I) -> Result<bool> {
+    pub(super) fn normal_step<I: PageIo + ?Sized>(
+        &mut self,
+        io: &mut I,
+        mut recovery: Option<&mut identity::Recovery>,
+    ) -> Result<bool> {
         // One bounded step, plus at most one partially consumed first leaf
         // and one lookahead leaf per input. Never hold a full run here.
         let mut rows = pages::MergeRows::default();
@@ -149,6 +153,10 @@ impl Merge {
                 (&mut right, &mut b, &self.right, &mut right_after)
             };
             let row = head.take().unwrap();
+            if self.output.covered && !run.covered {
+                self.output.covered = recovery.as_mut()
+                    .is_some_and(|r| r.account(rows.get(row.index).0));
+            }
             *head = input.next(io, run, &mut rows, Some(row.index))?;
             *after = Some(row.index);
             weight += row.weight;
@@ -156,11 +164,15 @@ impl Merge {
             hi = hi.max(row.cut);
             // Only emitted rows contribute stamp bits. Repeating an exact
             // suffix or adding bits to a full filter is idempotent.
-            if unset != 0 {
+            if unset != 0 || self.output.hint.is_some() {
                 let raw = rows.get(row.index).0;
                 let key = suffix(&raw[..raw.len() - 10]);
                 if previous != Some(key) {
-                    for bit in stamp(&key.1[key.0..]) {
+                    let full = full_stamp(&key.1[key.0..]);
+                    if let Some(bits) = &mut self.output.hint {
+                        bits.add(full);
+                    }
+                    for bit in persisted_stamp(full) {
                         let mask = 1 << (bit % 8);
                         let byte = &mut filter[bit / 8];
                         if *byte & mask == 0 {

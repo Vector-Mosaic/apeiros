@@ -16,7 +16,7 @@ pub struct SearchCache {
     corpus: Mutex<Option<Arc<SignatureCorpus>>>,
     sources: Mutex<Option<Arc<SourceSelection>>>,
     prepared_external: Mutex<Option<Arc<SourceSelection>>>,
-    occurrences: Mutex<Option<(Value, Arc<super::occurrences::OccurrenceIndex>)>>,
+    pub(super) occurrences: super::occurrences::OccurrenceCache,
     semantic: Mutex<SemanticEntries>,
     pub(super) turns: crate::reader_turns::ReaderTurns,
 }
@@ -107,10 +107,22 @@ impl Drop for SemanticProducer<'_> {
 }
 
 pub(super) struct SourceSelection {
+    history: Option<super::RetainedHistory>,
+    pub reused_internal: usize,
     key: Value,
     pub pools: HashMap<String, usize>,
+    // Keep selection order instead of hash order. On extension, affected
+    // records come first and unchanged records retain their previous order.
+    // Ranking and occurrence ties use passage identities, never this order.
+    pub internal: Vec<(String, i64)>,
     pub indexed: i64,
     pub excluded: HashSet<i64>,
+}
+
+pub(super) struct ResolvedSources {
+    pub selected: Arc<SourceSelection>,
+    pub hit: bool,
+    pub seconds: f64,
 }
 
 pub(super) struct SignatureRow {
@@ -138,7 +150,7 @@ pub(super) struct SignatureCorpus {
     pub payload_bytes: usize,
 }
 
-fn cache_error() -> Error {
+pub(super) fn cache_error() -> Error {
     Error::new(
         "search_cache_unavailable",
         "Shared discovery access cache is unavailable",
@@ -164,26 +176,72 @@ fn digest(value: &str) -> Result<[u8; 32]> {
     Ok(result)
 }
 
-impl SearchCache {
-    pub(super) fn occurrences(
-        &self,
-        engine: &Engine,
-        selection: &Selection,
-    ) -> Result<Arc<super::occurrences::OccurrenceIndex>> {
-        let key = selection_key(engine, selection);
-        let mut cached = self.occurrences.lock().map_err(|_| cache_error())?;
-        if let Some((existing, value)) = cached.as_ref() {
-            if existing == &key {
-                return Ok(value.clone());
-            }
-        }
-        let value = Arc::new(super::occurrences::OccurrenceIndex::load(
-            engine, selection,
-        )?);
-        *cached = Some((key, value.clone()));
-        Ok(value)
-    }
+const SOURCE_FIELDS: &str = "s.record_id,(SELECT COUNT(*) FROM passages p WHERE p.record_id=s.record_id),s.corpus,json_extract(s.manifest,'$.original.kind'),json_extract(s.manifest,'$.metadata.canonical_record.authority_digest')";
 
+/// Seek every source identity whose internal membership might have changed.
+/// A new extraction can displace older records of the same source without
+/// changing its availability. Advancing the cut alone can admit old records.
+/// Expand every affected identity, run the original predicate at the new
+/// binding, and also report the records that must leave the old selection.
+/// External membership is always selected afresh when requested.
+fn history_delta(
+    engine: &Engine,
+    selection: &Selection,
+    previous: &SourceSelection,
+) -> Result<Option<(String, Vec<Cell>)>> {
+    let (Some(old), Some(new)) = (&previous.history, &selection.history) else {
+        return Ok(None);
+    };
+    if new.index != old.index
+        || new.mission != old.mission
+        || new.project != old.project
+        || new.root != old.root
+        || new.snapshot < old.snapshot
+        || new.cut < old.cut
+        || engine.db.scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN ('source_identity','source_cut','internal_source_generation','source_state_changes')",
+            &[],
+        )? != 4
+    {
+        return Ok(None);
+    }
+    let mut sql = format!(
+        "WITH changed(source_id) AS (
+            SELECT source_id FROM sources INDEXED BY internal_source_generation
+             WHERE corpus='internal' AND mission_id=? AND generation>? AND generation<=?
+            UNION SELECT source_id FROM sources INDEXED BY source_cut
+             WHERE corpus='internal' AND mission_id=? AND source_commit>? AND source_commit<=?
+            UNION SELECT source_id FROM source_state INDEXED BY source_state_changes
+             WHERE generation>? AND generation<=?)
+         SELECT {SOURCE_FIELDS},CASE WHEN {} THEN 1 ELSE 0 END
+           FROM changed ch CROSS JOIN sources s INDEXED BY source_identity ON s.source_id=ch.source_id
+          WHERE s.corpus='internal' AND s.mission_id=? AND s.generation<=? AND s.source_commit<=?",
+        selection.predicate,
+    );
+    let mission = new.mission.as_str();
+    let mut args: Vec<Cell> = vec![
+        mission.into(),
+        old.snapshot.into(),
+        new.snapshot.into(),
+        mission.into(),
+        old.cut.into(),
+        new.cut.into(),
+        old.snapshot.into(),
+        new.snapshot.into(),
+    ];
+    args.extend_from_slice(&selection.args);
+    args.extend([Cell::from(mission), new.snapshot.into(), new.cut.into()]);
+    if new.external {
+        sql.push_str(&format!(
+             " UNION ALL SELECT {SOURCE_FIELDS},1 FROM sources s INDEXED BY source_cut WHERE s.corpus='external' AND {}",
+             selection.predicate
+        ));
+        args.extend_from_slice(&selection.args);
+    }
+    Ok(Some((sql, args)))
+}
+
+impl SearchCache {
     pub fn with_semantic_retention_bytes(bytes: usize) -> Self {
         Self {
             semantic: Mutex::new(SemanticEntries {
@@ -213,24 +271,26 @@ impl SearchCache {
         &self,
         key: String,
         peer: Option<&Arc<std::os::unix::net::UnixStream>>,
+        defer_unstarted: bool,
         build: impl FnOnce(&ReaderDemand) -> Result<SemanticResult>,
     ) -> Result<SemanticReuse> {
         let started = Instant::now();
         let (slot, producer, joined_pending) = {
             let mut cache = self.semantic.lock().map_err(|_| cache_error())?;
-            if let Some(entry) = cache.entries.get(&key) {
-                let slot = entry.slot.clone();
+            let joined = cache.entries.get(&key).and_then(|entry| {
                 let pending = entry.retained_bytes.is_none();
-                if pending {
-                    slot.demand.attach(peer);
-                } else {
+                (!pending || entry.slot.demand.attach(peer)).then(|| (entry.slot.clone(), pending))
+            });
+            if let Some((slot, pending)) = joined {
+                if !pending {
                     cache.completed_lru.retain(|entry| entry != &key);
                     cache.completed_lru.push_back(key.clone());
                 }
                 (slot, false, pending)
             } else {
-                let demand = ReaderDemand::default();
-                demand.attach(peer);
+                // A withdrawn producer may still be unwinding. Its cleanup
+                // compares slot identity, so it cannot erase this replacement.
+                let demand = ReaderDemand::initial(peer, defer_unstarted);
                 let slot = Arc::new(SemanticSlot {
                     demand,
                     state: Mutex::new(SemanticState::Computing),
@@ -336,6 +396,20 @@ impl SearchCache {
                 .scalar("SELECT COALESCE(MAX(rowid),0) FROM vectors", &[])?,
         ))
     }
+    pub(super) fn resolve_sources(
+        &self,
+        engine: &Engine,
+        selection: &Selection,
+    ) -> Result<ResolvedSources> {
+        let start = Instant::now();
+        let (selected, hit) = self.sources(engine, selection)?;
+        Ok(ResolvedSources {
+            selected,
+            hit,
+            seconds: start.elapsed().as_secs_f64(),
+        })
+    }
+
     pub(super) fn sources(
         &self,
         engine: &Engine,
@@ -355,7 +429,7 @@ impl SearchCache {
         if let Some(current) = slot.as_ref().filter(|v| v.key == key) {
             return Ok((current.clone(), true));
         }
-        let result = Self::load_sources(engine, selection, key)?;
+        let result = Self::load_sources(engine, selection, key, slot.as_deref())?;
         *slot = Some(result.clone());
         Ok((result, false))
     }
@@ -378,7 +452,7 @@ impl SearchCache {
             *slot = Some(current.clone());
             return Ok((current.clone(), true));
         }
-        let result = Self::load_sources(engine, selection, key)?;
+        let result = Self::load_sources(engine, selection, key, None)?;
         *slot = Some(result.clone());
         Ok((result, false))
     }
@@ -387,13 +461,27 @@ impl SearchCache {
         engine: &Engine,
         selection: &Selection,
         key: Value,
+        previous: Option<&SourceSelection>,
     ) -> Result<Arc<SourceSelection>> {
-        let sql = format!(
-            "SELECT s.record_id,(SELECT COUNT(*) FROM passages p WHERE p.record_id=s.record_id),s.corpus,json_extract(s.manifest,'$.original.kind'),json_extract(s.manifest,'$.metadata.canonical_record.authority_digest') FROM sources s WHERE {}",
-            selection.predicate
-        );
-        let mut statement = engine.db.prepare(&sql, &selection.args)?;
-        let mut pools = HashMap::new();
+        let delta = match previous {
+            Some(old) => history_delta(engine, selection, old)?,
+            None => None,
+        };
+        let base = previous.filter(|_| delta.is_some());
+        let (sql, args) = delta.unwrap_or_else(|| {
+            (
+                format!(
+                    "SELECT {SOURCE_FIELDS},1 FROM sources s WHERE {}",
+                    selection.predicate
+                ),
+                selection.args.clone(),
+            )
+        });
+        let mut statement = engine.db.prepare(&sql, &args)?;
+        let size = base.map_or(0, |old| old.internal.len());
+        let mut pools = HashMap::with_capacity(size);
+        let mut internal = Vec::with_capacity(size);
+        let mut dropped = HashSet::new();
         let mut indexed = 0;
         while let Some(row) = statement.next()? {
             if crate::STOP_REQUESTED.load(std::sync::atomic::Ordering::Relaxed) {
@@ -402,15 +490,46 @@ impl SearchCache {
                     "Source selection stopped; committed index is unchanged",
                 ));
             }
+            let record = row[0].text()?;
+            if row[5].integer()? == 0 {
+                dropped.insert(record.to_owned());
+                continue;
+            }
+            let count = row[1].integer()?;
+            if row[2].text()? == "internal" {
+                internal.push((record.to_owned(), count));
+            }
             pools.insert(
-                row[0].text()?.to_owned(),
+                record.to_owned(),
                 super::ranking::pool(
                     row[2].text()?,
                     row[3].text().ok(),
                     row[4].text().is_ok_and(|v| !v.is_empty()),
                 ),
             );
-            indexed += row[1].integer()?;
+            indexed += count;
+        }
+        // Keep every pending reader's original view immutable. Only unchanged
+        // internal rows cross this boundary. Begin with raw passage counts and
+        // charge the complete exclusion set of the new snapshot exactly once.
+        let mut reused_internal = 0;
+        if let Some(old) = base {
+            for (record, count) in &old.internal {
+                if dropped.contains(record) || pools.contains_key(record) {
+                    continue;
+                }
+                if crate::STOP_REQUESTED.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(Error::new(
+                        "operation_interrupted",
+                        "Source selection stopped; committed index is unchanged",
+                    ));
+                }
+                let pool = *old.pools.get(record).ok_or_else(cache_error)?;
+                pools.insert(record.clone(), pool);
+                internal.push((record.clone(), *count));
+                indexed += *count;
+                reused_internal += 1;
+            }
         }
         let excluded =
             crate::source_fidelity::excluded_passage_ids(&engine.db, selection.snapshot)?;
@@ -428,8 +547,11 @@ impl SearchCache {
             }
         }
         Ok(Arc::new(SourceSelection {
+            history: selection.history.clone(),
+            reused_internal,
             key,
             pools,
+            internal,
             indexed,
             excluded,
         }))
@@ -593,6 +715,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_late_resume_replaces_a_withdrawn_slot_before_old_cleanup() {
+        let cache = Arc::new(SearchCache::default());
+        let busy = cache.turns.enter_for(7, &ReaderDemand::default()).unwrap();
+        let (socket, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let socket = Arc::new(socket);
+        let (withdrew, observed) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let old = cache.clone();
+        drop(client);
+        let first = thread::spawn(move || {
+            old.semantic("fresh".into(), Some(&socket), true, |demand| {
+                let error = old.turns.enter_for(3, demand).err().unwrap();
+                withdrew.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(5)).unwrap();
+                Err(error)
+            })
+        });
+        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(busy);
+        let new = cache
+            .semantic("fresh".into(), None, false, |_| Ok(result()))
+            .unwrap();
+        release.send(()).unwrap();
+        assert_eq!(
+            first.join().unwrap().err().unwrap().code,
+            "disconnected_before_inference"
+        );
+        let hit = cache
+            .semantic("fresh".into(), None, false, |_| panic!("lost replacement"))
+            .unwrap();
+        assert!(Arc::ptr_eq(&new.result, &hit.result));
+    }
+
     // Require the second call to acquire the existing pending slot before the
     // producer is allowed to finish. This tests actual overlapping computation,
     // not a scheduling-dependent second lookup after a cache has become warm.
@@ -608,7 +764,7 @@ mod tests {
         let (release_tx, release_rx) = mpsc::channel();
         let first_cache = cache.clone();
         let first = thread::spawn(move || {
-            first_cache.semantic("same".into(), None, |_| {
+            first_cache.semantic("same".into(), None, false, |_| {
                 started_tx.send(()).unwrap();
                 release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
                 match mode {
@@ -627,7 +783,7 @@ mod tests {
         // Map + producer local + producer guard + this observer are four refs.
         let second_cache = cache.clone();
         let second = thread::spawn(move || {
-            second_cache.semantic("same".into(), None, |_| {
+            second_cache.semantic("same".into(), None, false, |_| {
                 panic!("identical pending query started duplicate computation")
             })
         });
@@ -661,7 +817,7 @@ mod tests {
         assert_eq!(first.unwrap().err().unwrap().code, "fixture_unavailable");
         assert_eq!(second.err().unwrap().code, "fixture_unavailable");
         let later = cache
-            .semantic("same".into(), None, |_| Ok(result()))
+            .semantic("same".into(), None, false, |_| Ok(result()))
             .unwrap();
         assert_eq!(later.diagnostics["hit"], false);
     }
@@ -675,7 +831,7 @@ mod tests {
             "semantic_computation_interrupted"
         );
         let later = cache
-            .semantic("same".into(), None, |_| Ok(result()))
+            .semantic("same".into(), None, false, |_| Ok(result()))
             .unwrap();
         assert_eq!(later.diagnostics["hit"], false);
     }

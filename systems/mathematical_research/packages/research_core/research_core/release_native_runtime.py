@@ -32,6 +32,7 @@ LIBRARY_NAME = "native/librh_index_engine_prototype.so"
 FROZEN_OWNER_SET_NAME = "native/frozen-ordinary-owner-set.json"
 _OWNER_PIN = "frozen_ordinary_owner_set_sha256"
 _OWNER_ENV = ("RHX_FROZEN_ORDINARY_OWNER_SET_PATH", "RHX_FROZEN_ORDINARY_OWNER_SET_SHA256")
+_STAGING_EXPERIMENT_ENV = ("RHX_ORDINARY_IDENTITY_MODE",)
 _FIELDS = {"schema", "release_sha", "library", "library_sha256", "qualification_sha256"}
 _LIBRARY_ENV = ("RH_NATIVE_INDEX_LIBRARY", "RH_NATIVE_INDEX_SHA256")
 _ADMISSION_ENV = (
@@ -162,6 +163,9 @@ def _release_native_environment(root: Path):
         raise ValueError("installed native runtime cannot inherit a staging compatibility admission")
     if any(item is not None for item in explicit) and explicit != selected:
         raise ValueError("explicit native runtime conflicts with the immutable release binding")
+    # Comparative replay may opt in explicitly inside a staging dispatch.
+    # Never let the caller's environment alter an installed writer's behavior.
     with (_environment_binding(_LIBRARY_ENV, selected), _environment_binding(_OWNER_ENV, owner_set),
+          _environment_binding(_STAGING_EXPERIMENT_ENV, (None,)),
           native_store._installed_compatibility_scope(compatibility)):
         yield

@@ -5,7 +5,7 @@ import { participantDigest } from './participant-communications.js'
 import type { JsonObject, ParticipantBinding } from './mission-bridge.js'
 import type { ParticipantNativeExecution } from './participant-host.js'
 import { ParticipantOperationCustody, type ParticipantOperationState } from './participant-results.js'
-import { ParticipantStateStore, isCollectionSettled, matchesRuntimeFailureHead, validateParticipantRecoveryReference,
+import { ParticipantStateStore, isCollectionSettled, matchesRuntimeFailureHead, unassignedRuntimeFailure, validateParticipantRecoveryReference,
   type ParticipantCodeModeCollection, type ParticipantCodeModeRuntimeFailure,
   type ParticipantExecutionRecord, type ParticipantRecoveryReference } from './participant-state.js'
 
@@ -120,7 +120,10 @@ export class ParticipantNativeOutputCustody {
           || !matchesRuntimeFailureHead(head, options.runtimeFailure)) throw new Error('participant_interrupted_output_head_changed')
       const id = operationId(execution.executionId, key, 0)
       const original = await this.operations.readIfAdmitted(id, caller)
-      if (options.runtimeFailure === 'start_rejected') {
+      if (unassignedRuntimeFailure(options.runtimeFailure)) {
+        if (options.runtimeFailure === 'interrupted_before_assignment' && nativeThreadId === execution.nativeThreadId) {
+          throw new Error('participant_interrupted_output_head_changed')
+        }
         // Absence is checked under the actual caller even when the head has no
         // operation ID. Admission can precede publication of that ID.
         if (original !== null) throw new Error('participant_interrupted_output_poll_changed')
@@ -227,13 +230,23 @@ export class ParticipantNativeOutputCustody {
   }
 
   private execution(executionId: string): ParticipantExecutionRecord {
+    // Stopped recovery can remove a resolution from this detached copy to
+    // revalidate an original poll. It must never mutate a published head.
     const execution = this.state.readExecution(executionId)
     if (!execution) throw new Error('participant_native_output_execution_unknown')
     return execution
   }
 
+  // Live collection reads each member from the current frozen publication.
+  // A new lookup after each await sees any intervening head or custody change.
+  private published(executionId: string): Readonly<ParticipantExecutionRecord> {
+    const execution = this.state.executionForPoll(executionId)
+    if (!execution) throw new Error('participant_native_output_execution_unknown')
+    return execution
+  }
+
   private member(executionId: string, memberThreadId?: string): NativeOutputMember {
-    const execution = this.execution(executionId)
+    const execution = this.published(executionId)
     const member = outputMember(execution, memberThreadId ?? execution.nativeThreadId)
     if (!member) throw new Error('participant_native_output_helper_unknown')
     return member
@@ -322,7 +335,7 @@ export class ParticipantNativeOutputCustody {
   private async collectExecution(executionId: string, terminateContinuing: boolean): Promise<JsonObject> {
     const root = await this.collectMember(executionId, undefined, terminateContinuing)
     const receipts = root.receipts as JsonObject[], pending = root.pending as JsonObject[]
-    for (const helper of Object.values(this.execution(executionId).nativeHelpers ?? {})) {
+    for (const helper of Object.values(this.published(executionId).nativeHelpers ?? {})) {
       if (helper.closedNativeCustodies[helper.nativeCustodyId]
           && Object.values(helper.nativeCodeModeCollections).every(isCollectionSettled)) continue
       const member = await this.collectMember(executionId, helper.nativeThreadId, terminateContinuing)

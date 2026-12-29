@@ -68,10 +68,10 @@ index f8a703ff..fb117bbd 100644
      };
      if !std::ptr::eq(state.get_thread(caller).await?.as_ref(), parent) {
 diff --git a/codex-rs/linux-sandbox/src/linux_run_main.rs b/codex-rs/linux-sandbox/src/linux_run_main.rs
-index cde6bc6e..facb88de 100644
+index cde6bc6e..49bccb31 100644
 --- a/codex-rs/linux-sandbox/src/linux_run_main.rs
 +++ b/codex-rs/linux-sandbox/src/linux_run_main.rs
-@@ -5,6 +5,7 @@ use std::fs;
+@@ -5,6 +5,7 @@
  use std::fs::File;
  use std::fs::OpenOptions;
  use std::io::Read;
@@ -79,7 +79,7 @@ index cde6bc6e..facb88de 100644
  use std::os::fd::AsRawFd;
  use std::os::fd::FromRawFd;
  use std::os::unix::ffi::OsStrExt;
-@@ -12,8 +13,10 @@ use std::os::unix::fs::MetadataExt;
+@@ -12,8 +13,10 @@
  use std::path::Path;
  use std::path::PathBuf;
  use std::sync::OnceLock;
@@ -90,8 +90,13 @@ index cde6bc6e..facb88de 100644
  
  use crate::bwrap::BwrapNetworkMode;
  use crate::bwrap::BwrapOptions;
-@@ -43,6 +46,9 @@ use codex_sandboxing::linux::CODEX_LINUX_SANDBOX_ARG0;
+@@ -41,8 +44,14 @@
+ use codex_protocol::protocol::NetworkSandboxPolicy;
+ use codex_sandboxing::linux::CODEX_LINUX_SANDBOX_ARG0;
  
++#[path = "managed_command_pressure.rs"]
++mod managed_command_pressure;
++
  static BWRAP_CHILD_PID: AtomicI32 = AtomicI32::new(0);
  static PENDING_FORWARDED_SIGNAL: AtomicI32 = AtomicI32::new(0);
 +// -1 is the legacy/preflight signal target; -2 is a closed control channel.
@@ -100,10 +105,11 @@ index cde6bc6e..facb88de 100644
  
  const FORWARDED_SIGNALS: &[libc::c_int] =
      &[libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM];
-@@ -119,6 +125,18 @@ pub struct LinuxSandboxCommand {
+@@ -118,6 +127,18 @@
+         value_parser = parse_managed_network
      )]
      pub managed_network: Option<ManagedNetworkSandboxContext>,
- 
++
 +    /// Private signal/lifetime pipe from the outer sandbox supervisor.
 +    #[arg(long = "parent-control-fd", hide = true)]
 +    pub parent_control_fd: Option<libc::c_int>,
@@ -115,11 +121,10 @@ index cde6bc6e..facb88de 100644
 +    /// Private completion writer retained only by the outer native supervisor.
 +    #[arg(long = "managed-custody-fd", hide = true)]
 +    pub managed_custody_fd: Option<libc::c_int>,
-+
+
      /// Internal route spec used for managed proxy routing in bwrap mode.
      #[arg(long = "proxy-route-spec", hide = true)]
-     pub proxy_route_spec: Option<String>,
-@@ -169,6 +187,9 @@ pub fn run_main() -> ! {
+@@ -169,6 +190,9 @@
          use_legacy_landlock,
          apply_seccomp_then_exec,
          managed_network,
@@ -129,7 +134,7 @@ index cde6bc6e..facb88de 100644
          proxy_route_spec,
          transparent_tcp,
          transparent_tcp_fd,
-@@ -216,6 +237,16 @@ pub fn run_main() -> ! {
+@@ -216,6 +240,16 @@
      if !apply_seccomp_then_exec && !verify_fd_mounts.is_empty() {
          panic!("--verify-fd-mount is only supported in the inner sandbox stage");
      }
@@ -146,7 +151,7 @@ index cde6bc6e..facb88de 100644
      ensure_inner_stage_mode_is_valid(apply_seccomp_then_exec, use_legacy_landlock);
      let EffectivePermissions {
          permission_profile,
-@@ -274,6 +305,14 @@ pub fn run_main() -> ! {
+@@ -274,6 +308,14 @@
              codex_process_hardening::disable_process_dumping()
                  .unwrap_or_else(|err| panic!("failed to protect the sandbox supervisor: {err}"));
          }
@@ -161,7 +166,7 @@ index cde6bc6e..facb88de 100644
          let supervisor_pid = unsafe { libc::getpid() };
          let signal_mask = ForwardedSignalMask::block();
          let command_pid = unsafe { libc::fork() };
-@@ -283,6 +322,9 @@ pub fn run_main() -> ! {
+@@ -283,6 +325,9 @@
          }
  
          if command_pid == 0 {
@@ -171,20 +176,20 @@ index cde6bc6e..facb88de 100644
              if transparent_tcp && inherit_pid_namespace {
                  kill_on_parent_death(supervisor_pid);
              }
-@@ -292,6 +334,12 @@ pub fn run_main() -> ! {
+@@ -291,6 +336,12 @@
+                 reader
                      .read_exact(&mut [0])
                      .unwrap_or_else(|err| panic!("transparent TCP relay failed to start: {err}"));
-             }
++            }
 +            // The namespace-init supervisor is a different group. Establish the
 +            // command's group before unblocking signals or executing user code.
 +            if parent_control_fd.is_some() && unsafe { libc::setpgid(0, 0) } < 0 {
 +                let err = std::io::Error::last_os_error();
 +                panic!("failed to place sandboxed command in its own process group: {err}");
-+            }
+             }
              reset_forwarded_signal_handlers_to_default();
              signal_mask.restore();
-             exec_or_panic(command);
-@@ -343,6 +391,15 @@ pub fn run_main() -> ! {
+@@ -343,6 +394,15 @@
              exit_with_wait_status(status);
          }
  
@@ -200,17 +205,48 @@ index cde6bc6e..facb88de 100644
          let signal_forwarders = install_bwrap_signal_forwarders(command_pid);
          if let Some((relay, reader)) = transport {
              drop(reader);
-@@ -350,6 +407,9 @@ pub fn run_main() -> ! {
+@@ -350,19 +410,50 @@
                  .serve()
                  .unwrap_or_else(|err| panic!("failed to start transparent TCP relay: {err}"));
          }
 +        if let Some(fd) = parent_control_fd {
 +            start_parent_control_reader(fd);
 +        }
++        // Only the managed private namespace init owns these descendants.
++        // Never target a native handle, the service cgroup or an outer PID.
++        let memory_watch = if parent_control_ack && command_pid > 1 {
++            managed_command_pressure::Watch::start(move |action| {
++                use managed_command_pressure::Action;
++                let signal = match action {
++                    Action::Interrupt => libc::SIGINT,
++                    Action::Terminate => libc::SIGTERM,
++                    Action::Kill => libc::SIGKILL,
++                };
++                // Child and parent both established this group before exec.
++                // Send once to the group so a checkpoint handler cannot get
++                // two simultaneous interrupts. PID 1 stays alive to reap.
++                unsafe { libc::kill(-command_pid, signal) == 0 }
++            })
++        } else {
++            None
++        };
          signal_mask.restore();
          loop {
              let (reaped_pid, status) = wait_for_child(/*pid*/ -1);
-@@ -363,6 +423,9 @@ pub fn run_main() -> ! {
+             if reaped_pid == command_pid {
+                 let exit_signal_mask = ForwardedSignalMask::block();
++                let interrupted = memory_watch.and_then(|watch| watch.finish());
+                 signal_forwarders.restore();
+                 exit_signal_mask.restore();
++                // Preserve actual signals and nonzero exits (including a
++                // registered saved checkpoint). A shell swallowing an emergency
++                // interruption must not turn an interrupted pipeline green.
++                if interrupted.is_some() && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
++                    std::process::exit(128 + libc::SIGINT);
++                }
+                 exit_with_wait_status(status);
+             }
+         }
      }
  
      if file_system_sandbox_policy.has_full_disk_write_access() && !allow_network_for_proxy {
@@ -220,7 +256,7 @@ index cde6bc6e..facb88de 100644
          if let Err(e) = apply_sandbox_policies_to_current_thread(
              &file_system_sandbox_policy,
              network_sandbox_policy,
-@@ -449,9 +512,11 @@ pub fn run_main() -> ! {
+@@ -449,9 +540,11 @@
                  pin_helper,
              },
              proxy_bridges,
@@ -232,7 +268,7 @@ index cde6bc6e..facb88de 100644
      // Legacy pipeline: apply in-process restrictions without bubblewrap.
      if let Err(e) = apply_sandbox_policies_to_current_thread(
          &file_system_sandbox_policy,
-@@ -537,6 +602,7 @@ fn run_bwrap_with_proc_fallback(
+@@ -537,6 +630,7 @@
      mut options: BwrapOptions,
      inner: InnerLaunch,
      proxy_bridges: Vec<HostProxyBridge>,
@@ -240,7 +276,7 @@ index cde6bc6e..facb88de 100644
  ) -> ! {
      let transparent_tcp = options.network_mode == BwrapNetworkMode::PreparedProxy;
      let command_cwd = command_cwd.unwrap_or(sandbox_policy_cwd);
-@@ -589,7 +655,7 @@ fn run_bwrap_with_proc_fallback(
+@@ -589,7 +683,7 @@
      }
      // Host bridge threads must stay in the host network namespace. Only the
      // bubblewrap child enters the private namespace and receives its TUN and resolver.
@@ -249,7 +285,7 @@ index cde6bc6e..facb88de 100644
      if transparent_tcp {
          crate::tcp_net_setup::mount_resolver(
              &mut bwrap_args,
-@@ -727,16 +793,27 @@ fn resolve_true_command() -> String {
+@@ -727,16 +821,27 @@
      "true".to_string()
  }
  
@@ -280,7 +316,7 @@ index cde6bc6e..facb88de 100644
      }
  
      let setup_signal_mask = ForwardedSignalMask::block();
-@@ -747,10 +824,11 @@ fn start_bwrap_supervisors(
+@@ -747,10 +852,11 @@
          let child_pid = fork_supervised_child();
          if child_pid > 0 {
              drop(bwrap_args.preserved_files);
@@ -293,7 +329,7 @@ index cde6bc6e..facb88de 100644
          }
          bwrap_args.preserved_files.extend(
              proxy_bridges
-@@ -759,14 +837,72 @@ fn start_bwrap_supervisors(
+@@ -759,14 +865,72 @@
          );
      }
  
@@ -350,6 +386,7 @@ index cde6bc6e..facb88de 100644
 -            supervise_child(child_pid, &setup_signal_mask, || {
 -                cleanup_synthetic_mount_targets(&registrations);
 -            });
+-        }
 +            BWRAP_CONTROL_FD.store(control_write, Ordering::SeqCst);
 +            supervise_child(
 +                child_pid,
@@ -363,14 +400,14 @@ index cde6bc6e..facb88de 100644
 +        }
 +        if control_write >= 0 {
 +            unsafe { libc::close(control_write) };
-         }
++        }
 +        // The completion writer never enters bubblewrap, namespace init or
 +        // user code. Only this original outer supervisor can acknowledge wait.
 +        drop(managed_custody);
      }
      setup_signal_mask.restore();
      bwrap_args
-@@ -794,19 +930,196 @@ fn fork_supervised_child() -> libc::pid_t {
+@@ -794,17 +958,194 @@
  fn supervise_child(
      pid: libc::pid_t,
      setup_signal_mask: &ForwardedSignalMask,
@@ -407,8 +444,8 @@ index cde6bc6e..facb88de 100644
 +        drop(receipt);
 +    }
      exit_with_wait_status(status);
- }
- 
++}
++
 +fn take_managed_custody_writer(fd: libc::c_int) -> File {
 +    let mut metadata: libc::stat = unsafe { std::mem::zeroed() };
 +    if fd <= libc::STDERR_FILENO
@@ -562,12 +599,10 @@ index cde6bc6e..facb88de 100644
 +        }
 +        unsafe { libc::close(fd) };
 +    });
-+}
-+
- struct ForwardedSignalMask {
-     previous: libc::sigset_t,
  }
-@@ -864,6 +1177,7 @@ fn kill_on_parent_death(parent_pid: libc::pid_t) {
+
+ struct ForwardedSignalMask {
+@@ -864,6 +1205,7 @@
  impl ForwardedSignalHandlers {
      fn restore(self) {
          BWRAP_CHILD_PID.store(0, Ordering::SeqCst);
@@ -575,7 +610,7 @@ index cde6bc6e..facb88de 100644
          PENDING_FORWARDED_SIGNAL.store(0, Ordering::SeqCst);
          for (signal, previous_action) in self.previous {
              unsafe {
-@@ -879,12 +1193,34 @@ impl ForwardedSignalHandlers {
+@@ -879,12 +1221,34 @@
  fn install_bwrap_signal_forwarders(pid: libc::pid_t) -> ForwardedSignalHandlers {
      BWRAP_CHILD_PID.store(pid, Ordering::SeqCst);
      let mut previous = Vec::with_capacity(FORWARDED_SIGNALS.len());
@@ -610,7 +645,7 @@ index cde6bc6e..facb88de 100644
              if libc::sigaction(*signal, &action, &mut previous_action) < 0 {
                  let err = std::io::Error::last_os_error();
                  panic!("failed to install bubblewrap signal forwarder for {signal}: {err}");
-@@ -897,11 +1233,13 @@ fn install_bwrap_signal_forwarders(pid: libc::pid_t) -> ForwardedSignalHandlers
+@@ -897,11 +1261,13 @@
  }
  
  extern "C" fn forward_signal_to_bwrap_child(signal: libc::c_int) {
@@ -624,7 +659,7 @@ index cde6bc6e..facb88de 100644
  }
  
  fn replay_pending_forwarded_signal(pid: libc::pid_t) {
-@@ -912,6 +1250,33 @@ fn replay_pending_forwarded_signal(pid: libc::pid_t) {
+@@ -912,6 +1278,33 @@
  }
  
  fn send_signal_to_bwrap_child(pid: libc::pid_t, signal: libc::c_int) {
@@ -658,6 +693,575 @@ index cde6bc6e..facb88de 100644
      unsafe {
          libc::kill(-pid, signal);
          libc::kill(pid, signal);
+diff --git a/codex-rs/linux-sandbox/src/managed_command_pressure.rs b/codex-rs/linux-sandbox/src/managed_command_pressure.rs
+new file mode 100644
+index 00000000..be6071db
+--- /dev/null
++++ b/codex-rs/linux-sandbox/src/managed_command_pressure.rs
+@@ -0,0 +1,563 @@
++//! Backstop for a managed command in its own freshly mounted PID namespace.
++//! All amounts are KiB. No charge for virtual mappings or file-backed RSS.
++//! No authority to change a family hold, a checkpoint, or a saved receipt.
++use std::fs;
++use std::io::Write;
++use std::path::Path;
++use std::sync::Arc;
++use std::sync::Mutex;
++use std::time::Duration;
++use std::time::Instant;
++
++const PERIOD: Duration = Duration::from_millis(250);
++// Forecast only through the supervisor's observation and cleanup window.
++const HORIZON: Duration = Duration::from_secs(5);
++
++fn kib(text: &str, field: &str) -> Option<u64> {
++    let value = text.lines().find_map(|line| line.strip_prefix(field))?;
++    value.trim().strip_suffix(" kB")?.parse().ok()
++}
++
++fn charge(text: &str, proportional: bool) -> Option<u64> {
++    let fields = if proportional {
++        ["Pss_Anon:", "Pss_Shmem:", "SwapPss:"]
++    } else {
++        ["RssAnon:", "RssShmem:", "VmSwap:"]
++    };
++    fields
++        .into_iter()
++        .try_fold(0_u64, |total, field| total.checked_add(kib(text, field)?))
++}
++
++fn private_view() -> bool {
++    std::process::id() == 1 && fs::read_link("/proc/self").is_ok_and(|path| path == Path::new("1"))
++}
++
++// This PID 1 has forked exactly one command. The relay and the control reader
++// are threads of PID 1. Other numeric entries belong only to this launch.
++// Summing RSS over a fork pool would count each inherited page repeatedly.
++fn command_kib(read_shared: bool) -> Option<u64> {
++    let mut owned = Vec::new();
++    for entry in fs::read_dir("/proc").ok()? {
++        let entry = entry.ok()?;
++        if entry
++            .file_name()
++            .to_str()?
++            .parse::<u32>()
++            .is_ok_and(|pid| pid > 1)
++        {
++            owned.push(entry.path());
++        }
++    }
++    if owned.is_empty() {
++        return None;
++    }
++    let proportional = owned.len() > 1;
++    // smaps_rollup walks page tables. Don't repeatedly scan an entire
++    // fork pool while even all guest growth together cannot consume the
++    // current headroom over the cleanup window.
++    if proportional && !read_shared {
++        return None;
++    }
++    let file = if proportional {
++        "smaps_rollup"
++    } else {
++        "status"
++    };
++    owned.iter().try_fold(0_u64, |total, path| {
++        let bytes = fs::read(path.join(file)).ok()?;
++        total.checked_add(charge(&String::from_utf8_lossy(&bytes), proportional)?)
++    })
++}
++
++#[derive(Clone, Copy)]
++struct Sample {
++    at: Instant,
++    owned: u64,
++    available: u64,
++    active_file: u64,
++    stall_us: Option<u64>,
++    swap_out: Option<u64>,
++}
++
++fn guest() -> Option<Sample> {
++    let info = fs::read_to_string("/proc/meminfo").ok()?;
++    let available = kib(&info, "MemAvailable:")?;
++    let active_file = kib(&info, "Active(file):")?;
++    let total = kib(&info, "MemTotal:")?;
++    if total == 0 || available > total || active_file > total {
++        return None;
++    }
++    let stall_us = fs::read_to_string("/proc/pressure/memory")
++        .ok()
++        .and_then(|text| {
++            text.lines()
++                .find(|l| l.starts_with("full "))?
++                .split_whitespace()
++                .find_map(|word| word.strip_prefix("total="))?
++                .parse()
++                .ok()
++        });
++    let swap_out = fs::read_to_string("/proc/vmstat").ok().and_then(|text| {
++        text.lines()
++            .find_map(|line| line.strip_prefix("pswpout "))?
++            .parse()
++            .ok()
++    });
++    Some(Sample {
++        at: Instant::now(),
++        owned: 0,
++        available,
++        active_file,
++        stall_us,
++        swap_out,
++    })
++}
++
++#[derive(Clone, Copy)]
++struct Threat {
++    sample: Sample,
++    growth: u64,
++    projected: u64,
++    room: u64,
++}
++
++fn increasing(old: Option<u64>, new: Option<u64>) -> bool {
++    matches!((old, new), (Some(a), Some(b)) if b > a)
++}
++
++fn forecast(amount: u64, elapsed: Duration) -> u64 {
++    ((u128::from(amount) * HORIZON.as_nanos()) / elapsed.as_nanos().max(1))
++        .min(u128::from(u64::MAX)) as u64
++}
++
++fn observe(previous: &mut Option<Sample>, watermark: u64) -> Option<Sample> {
++    let current = guest();
++    let before = std::mem::replace(previous, current);
++    let mut sample = current?;
++    let read_shared = before.is_some_and(|a| {
++        let drain = a.available.saturating_sub(sample.available);
++        let projected = forecast(drain, sample.at.saturating_duration_since(a.at));
++        sample.available.saturating_sub(sample.active_file) <= watermark.saturating_add(projected)
++            || increasing(a.swap_out, sample.swap_out)
++    });
++    sample.owned = command_kib(read_shared)?;
++    sample.at = Instant::now();
++    Some(sample)
++}
++
++fn interval(a: Sample, b: Sample, watermark: u64) -> Option<Threat> {
++    let elapsed = b.at.checked_duration_since(a.at)?;
++    if elapsed.is_zero() || elapsed > HORIZON || b.owned <= a.owned || b.owned < watermark {
++        return None;
++    }
++    let growth = b.owned - a.owned;
++    let drain = a.available.saturating_sub(b.available);
++    let projected = forecast(growth, elapsed);
++    // Count hot pages only while actually being displaced, or while the VM
++    // is stalling or swapping. A large cache alone is healthy. Include swap in
++    // the command's footprint, never in the guest's available physical RAM.
++    let stalling = matches!((a.stall_us, b.stall_us), (Some(old), Some(new))
++        if u128::from(new.saturating_sub(old)) * 100 >= elapsed.as_micros().max(1));
++    let swapping = increasing(a.swap_out, b.swap_out);
++    let cache_under_pressure = b.active_file < a.active_file || stalling || swapping;
++    let room = if cache_under_pressure {
++        b.available.saturating_sub(b.active_file)
++    } else {
++        b.available
++    };
++    // Require an actual loss of headroom (or current stalls with swap-out)
++    // AND material growth here. A different command exhausting the machine
++    // cannot select an idle job or a small bystander on PSI alone.
++    if (drain == 0 && !(stalling && swapping))
++        || (projected < watermark && growth.saturating_mul(2) < drain)
++        || room > watermark.saturating_add(projected)
++    {
++        return None;
++    }
++    Some(Threat {
++        sample: b,
++        growth,
++        projected,
++        room,
++    })
++}
++
++fn threat(a: Sample, b: Sample, c: Sample, watermark: u64) -> Option<Threat> {
++    let first = interval(a, b, watermark)?;
++    let last = interval(b, c, watermark)?;
++    Some(Threat {
++        projected: first.projected.min(last.projected),
++        growth: c.owned - a.owned,
++        ..last
++    })
++}
++
++#[derive(Clone, Copy, PartialEq, Debug)]
++pub(crate) enum Action {
++    Interrupt,
++    Terminate,
++    Kill,
++}
++
++#[derive(Clone, Copy)]
++struct Intervention {
++    action: Action,
++    risk: Threat,
++}
++
++fn next(last: Option<Intervention>, risk: Threat) -> Option<Action> {
++    let Some(previous) = last else {
++        return Some(Action::Interrupt);
++    };
++    // Never escalate just because the child is still alive. Require new
++    // post-signal evidence and give cleanup the forecast window unless the
++    // available physical RAM itself is about to run out.
++    let since = risk
++        .sample
++        .at
++        .checked_duration_since(previous.risk.sample.at)?;
++    if risk.sample.owned <= previous.risk.sample.owned
++        || since
++            < if risk.sample.available <= risk.projected {
++                PERIOD * 2
++            } else {
++                HORIZON
++            }
++    {
++        return None;
++    }
++    match previous.action {
++        Action::Interrupt => Some(Action::Terminate),
++        Action::Terminate => Some(Action::Kill),
++        Action::Kill => None,
++    }
++}
++
++#[derive(Default)]
++struct State {
++    exited: bool,
++    intervention: Option<Intervention>,
++}
++
++#[derive(Default)]
++pub(crate) struct Watch(Arc<Mutex<State>>);
++
++fn kernel_watermark() -> Option<u64> {
++    fs::read_to_string("/proc/sys/vm/min_free_kbytes")
++        .ok()
++        .and_then(|value| value.trim().parse::<u64>().ok())
++        .filter(|value| *value > 0)
++}
++
++impl Watch {
++    pub(crate) fn start(signal: impl Fn(Action) -> bool + Send + 'static) -> Option<Self> {
++        if !private_view() {
++            let _ = writeln!(
++                std::io::stderr(),
++                "Apeiros memory observation unavailable: no private procfs"
++            );
++            return None;
++        }
++        let Some(watermark) = kernel_watermark() else {
++            let _ = writeln!(
++                std::io::stderr(),
++                "Apeiros memory observation unavailable: missing VM watermark"
++            );
++            return None;
++        };
++        let mut previous = None;
++        Self::spawn(watermark, move || observe(&mut previous, watermark), signal)
++    }
++
++    fn spawn(
++        watermark: u64,
++        mut sample: impl FnMut() -> Option<Sample> + Send + 'static,
++        signal: impl Fn(Action) -> bool + Send + 'static,
++    ) -> Option<Self> {
++        let watch = Self::default();
++        let inner = Arc::clone(&watch.0);
++        let result = std::thread::Builder::new()
++            .name("command-memory".into())
++            .spawn(move || {
++                let mut history = (None, None);
++                loop {
++                    std::thread::sleep(PERIOD);
++                    let observation = sample();
++                    let pair = history;
++                    history = (pair.1, observation);
++                    let (Some(a), Some(b), Some(c)) = (pair.0, pair.1, observation) else {
++                        continue;
++                    };
++                    let Some(risk) = threat(a, b, c, watermark) else {
++                        continue;
++                    };
++                    let Ok(mut state) = inner.lock() else { break };
++                    if state.exited {
++                        break;
++                    }
++                    if let Some(action) = next(state.intervention, risk)
++                        && signal(action)
++                    {
++                        state.intervention = Some(Intervention { action, risk });
++                        history = (None, None);
++                        if action == Action::Kill {
++                            break;
++                        }
++                    }
++                }
++            });
++        if let Err(err) = result {
++            let _ = writeln!(
++                std::io::stderr(),
++                "Apeiros memory observer could not start: {err}"
++            );
++            return None;
++        }
++        Some(watch)
++    }
++
++    // Reaping and pressure signals share this very short lock. No procfs reads,
++    // child waits or output writes run under it.
++    pub(crate) fn finish(self) -> Option<Action> {
++        let mut state = self.0.lock().ok()?;
++        state.exited = true;
++        let intervention = state.intervention?;
++        drop(state);
++        let Intervention { action, risk } = intervention;
++        let _ = writeln!(
++            std::io::stderr(),
++            "Apeiros command memory pressure: {action:?}; anonymous+swap={} KiB, growth={} KiB over two intervals, projected 5s growth={} KiB, guest available={} KiB, usable before hot cache loss={} KiB. Verify partial output and any checkpoint. Measure a smaller pilot, stream or batch before retry.",
++            risk.sample.owned,
++            risk.growth,
++            risk.projected,
++            risk.sample.available,
++            risk.room,
++        );
++        Some(action)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn samples() -> [Sample; 3] {
++        let now = Instant::now();
++        [0_u32, 1, 2].map(|i| Sample {
++            at: now + i * PERIOD,
++            owned: 20_000 + u64::from(i) * 1_000,
++            available: 12_000 - u64::from(i) * 1_000,
++            active_file: 3_000,
++            stall_us: Some(0),
++            swap_out: Some(0),
++        })
++    }
++
++    #[test]
++    fn actual_anonymous_and_swap_charge_only() {
++        assert_eq!(
++            charge(
++                "VmSize: 9999999 kB\nRssFile: 1234 kB\nRssAnon: 123 kB\nRssShmem: 45 kB\nVmSwap: 6 kB\n",
++                false
++            ),
++            Some(174)
++        );
++        assert_eq!(
++            charge(
++                "Pss_File: 7000 kB\nPss_Anon: 150 kB\nPss_Shmem: 5 kB\nSwapPss: 17 kB\n",
++                true
++            ),
++            Some(172)
++        );
++        assert_eq!(charge("VmSize: 8888888 kB\n", false), None);
++        assert_eq!(charge("Pss_Anon: 150 kB\nSwapPss: 17 kB\n", true), None);
++    }
++
++    #[test]
++    fn repeated_private_growth_and_actual_pressure_required() {
++        let [a, b, c] = samples();
++        assert!(threat(a, b, c, 1000).is_some());
++        assert!(
++            threat(
++                a,
++                b,
++                Sample {
++                    owned: b.owned,
++                    ..c
++                },
++                1000
++            )
++            .is_none()
++        );
++        assert!(
++            threat(
++                a,
++                b,
++                Sample {
++                    available: b.available,
++                    ..c
++                },
++                1000
++            )
++            .is_none()
++        );
++        let ample = |sample: Sample| Sample {
++            available: sample.available + 100_000,
++            ..sample
++        };
++        assert!(threat(ample(a), ample(b), ample(c), 1000).is_none());
++        let idle = |s: Sample| Sample {
++            owned: 500_000,
++            stall_us: Some(500_000 - s.available),
++            ..s
++        };
++        assert!(threat(idle(a), idle(b), idle(c), 1000).is_none());
++        let small = |s: Sample| Sample {
++            owned: s.owned / 50,
++            ..s
++        };
++        assert!(threat(small(a), small(b), small(c), 1000).is_none());
++        assert!(
++            threat(
++                a,
++                b,
++                Sample {
++                    at: b.at + 2 * HORIZON,
++                    ..c
++                },
++                1000
++            )
++            .is_none()
++        );
++    }
++
++    #[test]
++    fn shrinking_hot_cache_and_current_swap_stalls() {
++        let [a, b, c] = samples();
++        let hot = |s: Sample| Sample {
++            available: s.available + 100_000,
++            active_file: 100_000,
++            ..s
++        };
++        assert!(threat(hot(a), hot(b), hot(c), 1000).is_none());
++        let churn = |s: Sample| Sample {
++            active_file: 90_000 + s.available,
++            ..hot(s)
++        };
++        assert!(threat(churn(a), churn(b), churn(c), 1000).is_some());
++        let stalls = |s: Sample| Sample {
++            available: 100_000,
++            stall_us: Some(s.owned * 10),
++            swap_out: Some(s.owned),
++            ..hot(s)
++        };
++        assert!(threat(stalls(a), stalls(b), stalls(c), 1000).is_some());
++        let old_swap = |s: Sample| Sample {
++            swap_out: Some(100_000),
++            ..stalls(s)
++        };
++        assert!(threat(old_swap(a), old_swap(b), old_swap(c), 1000).is_none());
++    }
++
++    #[test]
++    fn grace_and_new_growth_are_required_for_escalation() {
++        let [a, b, c] = samples();
++        let risk = threat(a, b, c, 1000).expect("imminent exhaustion");
++        let interrupt = Intervention {
++            action: Action::Interrupt,
++            risk,
++        };
++        assert_eq!(next(None, risk), Some(Action::Interrupt));
++        assert_eq!(next(Some(interrupt), risk), None);
++        let elapsed = Threat {
++            sample: Sample {
++                at: c.at + HORIZON,
++                ..c
++            },
++            ..risk
++        };
++        assert_eq!(next(Some(interrupt), elapsed), None);
++        let growing = Threat {
++            sample: Sample {
++                owned: c.owned + 1,
++                ..elapsed.sample
++            },
++            ..risk
++        };
++        assert_eq!(next(Some(interrupt), growing), Some(Action::Terminate));
++        assert_eq!(
++            next(
++                Some(Intervention {
++                    action: Action::Terminate,
++                    risk
++                }),
++                growing
++            ),
++            Some(Action::Kill)
++        );
++    }
++
++    // Isolated staging only, real procfs/child/output with synthetic *guest*
++    // pressure. Run the standalone test binary itself as fresh PID 1:
++    // unshare --user --map-root-user --mount --pid --fork --mount-proc \
++    //   ./pressure-test --ignored --exact tests::private_command --nocapture
++    #[test]
++    #[ignore = "requires dedicated throwaway PID namespace and fresh procfs"]
++    fn private_command() {
++        use std::os::unix::process::CommandExt;
++        use std::process::Command;
++        use std::process::Stdio;
++
++        assert!(private_view(), "run in the dedicated private namespace");
++        assert!(kernel_watermark().is_some());
++        assert!(guest().is_some());
++        let child = Command::new("/usr/bin/python3")
++            .args([
++                "-u",
++                "-c",
++                r#"
++import signal, sys, time
++def save(*args):
++    print('saved')
++    sys.exit(75)
++signal.signal(signal.SIGINT, save)
++print('working')
++memory = []
++for _ in range(100):
++    memory.append(bytearray(1024 * 1024))
++    time.sleep(0.05)
++sys.exit(9)
++"#,
++            ])
++            .stdout(Stdio::piped())
++            .process_group(0)
++            .spawn()
++            .expect("start bounded workload");
++        let pid = i32::try_from(child.id()).expect("PID");
++        assert!(pid > 1);
++        let watch = Watch::spawn(
++            1_024,
++            || {
++                let mut sample = guest()?;
++                sample.owned = command_kib(true)?;
++                sample.available = 80_000_u64.saturating_sub(sample.owned);
++                sample.active_file = 0;
++                Some(sample)
++            },
++            move |action| {
++                unsafe extern "C" {
++                    fn kill(pid: i32, signal: i32) -> i32;
++                }
++                assert_eq!(action, Action::Interrupt);
++                // The fixture child is the leader of its own new process group.
++                unsafe { kill(-pid, 2) == 0 }
++            },
++        )
++        .expect("observer");
++        let output = child.wait_with_output().expect("reap");
++        assert_eq!(watch.finish(), Some(Action::Interrupt));
++        assert_eq!(output.status.code(), Some(75));
++        assert_eq!(output.stdout, b"working\nsaved\n");
++    }
++}
 diff --git a/codex-rs/utils/pty/src/pipe.rs b/codex-rs/utils/pty/src/pipe.rs
 index 990ebe0a..f6b7f52c 100644
 --- a/codex-rs/utils/pty/src/pipe.rs

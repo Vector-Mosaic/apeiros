@@ -433,6 +433,214 @@ fn internal_query() -> Value {
 }
 
 #[test]
+fn occurrence_cache_reuses_only_grouping_across_vector_updates_and_reselects_cuts() {
+    let mut f = Fixture::new();
+    f.configure(8);
+    let body = "decisive repeated statement";
+    f.ingest(internal_source("shared", 1, body), [1.0, 0.0]);
+    f.ingest(internal_source("shared", 2, body), [1.0, 0.0]);
+    let pending = internal_source("other", 3, "independent work");
+    f.engine
+        .execute(json!({"operation":"ingest_source","source":pending}))
+        .unwrap();
+    let reader = f.reader();
+    let first = reader.execute(internal_query()).unwrap();
+    assert_eq!(first["timings"]["occurrence_cache"]["loaded_records"], 3);
+    assert_eq!(first["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        first["items"][0]["occurrences"].as_array().unwrap().len(),
+        2
+    );
+    f.engine
+        .execute(
+            json!({"operation":"put_embeddings","recipe_id":RECIPE,"dimensions":2,
+        "items":[{"text_sha256":sha256(b"independent work"),"vector":[0.6,0.8]}]}),
+        )
+        .unwrap();
+    let later = reader.execute(internal_query()).unwrap();
+    assert_ne!(first["snapshot"], later["snapshot"]);
+    assert_eq!(later["timings"]["semantic_result_cache"]["hit"], false);
+    assert_eq!(
+        later["timings"]["semantic_candidates"]["source_selection_reused_internal_records"],
+        3
+    );
+    assert_eq!(later["timings"]["occurrence_cache"]["hit"], true);
+    assert_eq!(later["timings"]["occurrence_cache"]["loaded_passages"], 0);
+    assert_eq!(later["items"].as_array().unwrap().len(), 2);
+    assert_eq!(later["coverage"]["embedded_passages_in_selected_scope"], 3);
+
+    f.ingest(internal_source("shared", 4, body), [1.0, 0.0]);
+    let extended = reader.execute(internal_query()).unwrap();
+    assert_eq!(extended["timings"]["occurrence_cache"]["loaded_records"], 1);
+    assert_eq!(extended["timings"]["occurrence_cache"]["reused_records"], 3);
+    assert_eq!(extended["items"][0]["source_id"], "shared-4");
+    assert_eq!(
+        extended["items"][0]["occurrences"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    // A different question at the old snapshot cannot hit the result cache.
+    let mut old = pinned(internal_query(), &first);
+    old["query"] = json!("Revisit the old proof");
+    let historical = reader.execute(old).unwrap();
+    assert_eq!(
+        historical["timings"]["occurrence_cache"]["loaded_records"],
+        0
+    );
+    assert_eq!(historical["items"], first["items"]);
+    let mut early = internal_query();
+    early["project_commit_cut"] = json!(1);
+    let one = reader.execute(early).unwrap();
+    assert_eq!(one["items"][0]["source_id"], "shared-1");
+    assert!(one["items"][0].get("occurrences").is_none());
+
+    f.engine
+        .execute(
+            json!({"operation":"set_source_current","source_id":"shared-4",
+        "project_commit":5,"current":false}),
+        )
+        .unwrap();
+    let mut current = internal_query();
+    current["revision_scope"] = json!("current");
+    let corrected = reader.execute(current).unwrap();
+    assert_eq!(corrected["items"][0]["source_id"], "shared-2");
+    assert_eq!(
+        corrected["items"][0]["occurrences"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        corrected["timings"]["occurrence_cache"]["loaded_records"],
+        0
+    );
+    let retained = reader.execute(internal_query()).unwrap();
+    assert_eq!(retained["items"][0]["source_id"], "shared-4");
+}
+
+#[test]
+fn occurrence_cache_rechecks_exact_defects_and_recovers_skipped_passages() {
+    let mut f = Fixture::new();
+    let body = "decisive statement with a qualification";
+    f.ingest(internal_source("shared", 1, body), [1.0, 0.0]);
+    let other = internal_source("shared", 2, body);
+    let record = sha256(&serde_json::to_vec(&other).unwrap());
+    f.ingest(other, [1.0, 0.0]);
+    let defect = json!({"kind":"derived_representation_defect","schema":"rh.source_fidelity_notice.v1",
+        "record_id":record,"passage_id":"p","text_sha256":sha256(body.as_bytes()),
+        "effect":"exclude_discovery","reason":"The second representation omits an assumption.",
+        "evidence":["fixture"],"checked_by":"fixture","checked_at":"2026-12-29"});
+    let state = |notices: Value| {
+        json!({"operation":"set_source_state","source_id":"shared-2",
+        "availability":"available","notices":notices})
+    };
+    f.engine.execute(state(json!([defect]))).unwrap();
+    let first = f.reader().execute(internal_query()).unwrap();
+    assert_eq!(first["items"][0]["source_id"], "shared-1");
+    assert!(first["items"][0].get("occurrences").is_none());
+    f.engine.execute(state(json!([]))).unwrap();
+    let restored = f.reader().execute(internal_query()).unwrap();
+    assert_eq!(
+        restored["timings"]["semantic_candidates"]["source_selection_reused_internal_records"],
+        1
+    );
+    assert_eq!(restored["timings"]["occurrence_cache"]["loaded_records"], 1);
+    assert_eq!(restored["items"][0]["source_id"], "shared-2");
+    assert_eq!(
+        restored["items"][0]["occurrences"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    f.engine.execute(state(json!([defect]))).unwrap();
+    let hidden_again = f.reader().execute(internal_query()).unwrap();
+    assert_eq!(
+        hidden_again["timings"]["occurrence_cache"]["loaded_records"],
+        0
+    );
+    assert_eq!(hidden_again["items"][0]["source_id"], "shared-1");
+    assert!(hidden_again["items"][0].get("occurrences").is_none());
+}
+
+#[test]
+fn distinct_concurrent_questions_share_one_cold_occurrence_load() {
+    let mut f = Fixture::new();
+    for revision in 1..=4 {
+        f.ingest(five_fragment_unit(revision), [1.0, 0.0]);
+    }
+    let gate = Arc::new(std::sync::Barrier::new(6));
+    let readers: Vec<_> = (0..6)
+        .map(|index| {
+            let reader = f.reader();
+            let gate = gate.clone();
+            thread::spawn(move || {
+                gate.wait();
+                let mut request = internal_query();
+                request["query"] = json!(format!("Independent question {index}"));
+                reader.execute(request).unwrap()
+            })
+        })
+        .collect();
+    let mut loaded = 0;
+    for t in readers {
+        let result = t.join().unwrap();
+        assert_eq!(result["timings"]["semantic_result_cache"]["hit"], false);
+        assert_eq!(
+            result["items"][0]["occurrences"].as_array().unwrap().len(),
+            4
+        );
+        loaded += result["timings"]["occurrence_cache"]["loaded_passages"]
+            .as_u64()
+            .unwrap();
+    }
+    assert_eq!(loaded, 20);
+}
+
+#[test]
+fn occurrence_cache_keeps_physical_passage_ids_local_to_each_copy() {
+    let mut a = Fixture::new();
+    let mut b = Fixture::new();
+    for n in [1, 2] {
+        a.ingest(internal_source("shared", n, "decisive proof"), [1.0, 0.0]);
+    }
+    // Insert a foreign record first. The two selected records and even the
+    // logical index id are identical, but their local row ids now differ.
+    let mut foreign = internal_source("other", 1, "unrelated");
+    foreign["metadata"]["root_identity"] = json!("different");
+    b.ingest(foreign, [1.0, 0.0]);
+    for n in [1, 2] {
+        b.ingest(internal_source("shared", n, "decisive proof"), [1.0, 0.0]);
+    }
+    let first = a.reader().execute(internal_query()).unwrap();
+    let db = rh_research_discovery::sqlite::Db::open(&b.root.join("index.sqlite"), true).unwrap();
+    db.run(
+        "UPDATE meta SET value=? WHERE key='index_id'",
+        &[first["index_id"].as_str().unwrap().into()],
+    )
+    .unwrap();
+    drop(db);
+    let mut reader = b.reader();
+    reader.cache = a.engine.shared_search_cache();
+    let second = reader.execute(internal_query()).unwrap();
+    assert_eq!(first["index_id"], second["index_id"]);
+    assert_eq!(
+        second["timings"]["semantic_candidates"]["source_selection_reused_internal_records"],
+        0
+    );
+    assert_eq!(second["timings"]["occurrence_cache"]["loaded_records"], 2);
+    assert_eq!(second["items"][0]["source_id"], "shared-2");
+    assert_eq!(
+        second["items"][0]["occurrences"].as_array().unwrap().len(),
+        2
+    );
+    assert!(!second["items"].to_string().contains("unrelated"));
+}
+
+#[test]
 fn repeated_internal_occurrences_leave_candidate_slots_for_distinct_mathematics() {
     let mut f = Fixture::new();
     f.configure(2);

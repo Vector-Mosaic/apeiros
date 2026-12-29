@@ -3,6 +3,12 @@
 Use an independent mathematical control wherever possible. The same bug can
 survive translation, optimization and repeated execution.
 
+## Compare finite methods
+
+[Run the finite examples](finite.md) to measure what a second method adds
+under the same premises, keep undecided cases visible and check how an
+implication can fail when its assumptions still hold.
+
 ## Compile a recurrence
 
 [The two worked examples](expression_examples.py) use a determinant and a

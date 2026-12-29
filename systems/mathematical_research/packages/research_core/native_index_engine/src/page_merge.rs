@@ -68,7 +68,7 @@ impl MergeRows {
                 let Page::Leaf(rows) = page.as_ref() else { return Err(fail("merge leaf differs")); };
                 for (key, value) in rows { self.push(key, value); }
             }
-            Loaded::Selected(_) => unreachable!("merge leaf started a predecessor lookup"),
+            Loaded::Interior(_) | Loaded::Selected(_) => unreachable!("merge leaf started a predecessor lookup"),
         }
         let skip = after.map_or(0, |k| self.offsets[begin..].partition_point(
             |&(start, mid, _)| &self.bytes[start..mid] <= k));

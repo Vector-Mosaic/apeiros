@@ -27,7 +27,7 @@ for package_root in (REPO_ROOT, PACKAGE_ROOT, WORKSTATION_PACKAGES_ROOT):
         sys.path.insert(0, str(package_root))
 
 from research_core.mission_bridge_worker import (  # noqa: E402
-    checkpoint_progress_notifier, checkpoint_response_notifier, pack_admission_gate, run_worker,
+    checkpoint_progress_notifier, checkpoint_response_notifier, pack_admission_gate, run_wal_lifetime, run_worker,
 )
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
 from research_core.scientific_target import COLLATZ, for_project  # noqa: E402
@@ -43,7 +43,7 @@ from research_core.dot6_successor_conversion import (  # noqa: E402
 from research_core.json_support import loads_strict_json_object
 from research_core.evidence_store import IntegrityFreeze
 from research_core.operation_timing import (  # noqa: E402
-    capture_operation_timing, operation_timing_stage,
+    capture_operation_timing, native_work_projection, operation_timing_stage,
 )
 from research_core.mission_operation_contract import (  # noqa: E402
     MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
@@ -87,6 +87,7 @@ from research_core.mission_attempt_runtime import (  # noqa: E402
 )
 from research_core.research_model import deep_thaw  # noqa: E402
 from research_core.release_native_runtime import release_native_environment  # noqa: E402
+from research_core.native_store import capture_native_work  # noqa: E402
 from research_core.validator import _schema_violations  # noqa: E402
 from research_core.workspace_paths import attest_current_principal
 from research_core.workspace_store import (  # noqa: E402
@@ -452,6 +453,10 @@ def _usage_contract(project_id: str = DOT6_PROJECT_ID) -> dict[str, Any]:
                 "side_effects": "install or verify the opening Context of a fresh BSD or Collatz Mission",
             },
             {
+                "name": "host-wal-lifetime",
+                "side_effects": "keep the local SQLite log open for the lifetime of the Host",
+            },
+            {
                 "name": "host-bridge-worker",
                 "side_effects": "Host-only worker dispatching the same validated requests",
             },
@@ -656,6 +661,8 @@ def _parser() -> argparse.ArgumentParser:
     worker = subparsers.add_parser("host-bridge-worker")
     worker.add_argument("--runtime-dir", required=True)
     worker.add_argument("--parent-pid", required=True, type=int)
+    wal = subparsers.add_parser("host-wal-lifetime")
+    wal.add_argument("--parent-pid", required=True, type=int)
     for item in _CLI_PROJECTION["verbs"]:
         command = subparsers.add_parser(item["verb"])
         command.add_argument("--request", required=True)
@@ -1624,6 +1631,22 @@ def _validate_participant_bridge_payload(
                 _require_host_text(value, location=f"payload.request.correspondence.sender.{key}")
             _require_host_text(correspondence["sent_at"], location="payload.request.correspondence.sent_at")
             return
+        if isinstance(request, Mapping) and request.get("mode") == "decision_delivery":
+            # The Host reads one journal window for routing. A participant
+            # instead authenticates a personal research_decisions selection.
+            size, after = request.get("page_size", 12), request.get("after")
+            if ("binding" in payload or set(request) - {"mode", "since", "after", "page_size"}
+                    or ("since" not in request and len(request) != 1)
+                    or ("since" in request and (type(request["since"]) is not int
+                                                 or not 0 <= request["since"] < 1 << 53))
+                    or type(size) is not int or not 1 <= size <= 200
+                    or (after is not None and (not isinstance(after, list) or len(after) != 2
+                                               or not all(isinstance(v, str) and v for v in after)))):
+                raise MissionInterfaceError(
+                    "mission_host_bridge_request_invalid",
+                    "Decision delivery requires a private Host cut or a bounded update since an earlier cut.",
+                )
+            return
         if (not isinstance(request, Mapping) or "mode" not in request
             or set(request) - {"mode", "kind", "id", "revision", "after", "page_size", "participant_id", "request", "action", "materials", "for_operation", "known_proof_progress", "focus"}
             or request["mode"] not in {"read", "list", "usage", "inspect", "workspace_binding",
@@ -2562,6 +2585,7 @@ def _run_host_bridge(
     *,
     warnings: list[dict[str, Any]] | None = None,
     owner_stage_timings: dict[str, Any] | None = None,
+    owner_native_work: dict[str, Any] | None = None,
     owner_failure_diagnostic: dict[str, Any] | None = None,
     checkpoint_source_acquired: Callable[[Mapping[str, Any]], None] | None = None,
     checkpoint_source_cancelled: Callable[[], bool] | None = None,
@@ -2583,7 +2607,13 @@ def _run_host_bridge(
         if raw.get("include_owner_stage_timings", False) and owner_stage_timings is not None
         else nullcontext(None)
     )
-    with timing_scope as timings:
+    if owner_native_work is not None:
+        owner_native_work.clear()
+    # The native hook attaches only at apply and snapshots once at writer
+    # close. Read-only operations never request a native stats call.
+    work_scope = (capture_native_work() if raw.get("include_owner_stage_timings", False)
+                  and owner_stage_timings is not None and owner_native_work is not None else nullcontext(None))
+    with timing_scope as timings, work_scope as work:
         try:
             with operation_timing_stage("bridge_dispatch"):
                 return _run_validated_host_bridge(
@@ -2602,6 +2632,14 @@ def _run_host_bridge(
         finally:
             if timings is not None and owner_stage_timings is not None:
                 owner_stage_timings.update(timings.snapshot())
+                if work is not None and owner_native_work is not None:
+                    try:
+                        projection = native_work_projection(work.snapshot())
+                        if projection is not None:
+                            owner_native_work.update(projection)
+                    except Exception:
+                        # Diagnostics must not override the original owner outcome.
+                        pass
 
 
 def _run_validated_host_bridge(
@@ -2764,6 +2802,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     response_path: Path | None = None
     result_warnings: list[dict[str, Any]] = []
     owner_stage_timings: dict[str, Any] = {}
+    owner_native_work: dict[str, Any] = {}
     owner_failure_diagnostic: dict[str, Any] = {}
     checkpoint_source_finalizer: dict[str, Any] = {}
     checkpoint_responded = False
@@ -2828,6 +2867,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         emitted = dict(payload)
         if verb == "host-bridge" and owner_stage_timings:
             emitted["owner_stage_timings"] = owner_stage_timings
+            if owner_native_work and not checkpoint_responded:
+                emitted["owner_native_work"] = owner_native_work
         if verb == "host-bridge" and owner_failure_diagnostic:
             emitted["owner_failure_diagnostic"] = owner_failure_diagnostic
         destination = response_path
@@ -2850,10 +2891,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             if response_notifier is not None and os.path.lexists(str(response_path) + ".finalizer"):
                 raise ValueError("checkpoint finalizer destination already exists")
+        if verb == "host-wal-lifetime":
+            workspace_root, project_id, mission_id = _require_workspace_options(options)
+            try:
+                return run_wal_lifetime(
+                    workspace_root=workspace_root, project_id=project_id,
+                    mission_id=mission_id, parent_pid=arguments.parent_pid,
+                )
+            except Exception:
+                # Only one readiness byte belongs on the private pipe.
+                return 1
         if verb == "host-bridge-worker":
             workspace_root, project_id, mission_id = _require_workspace_options(options)
-            # This branch precedes runtime admission and every workspace open.
-            # The single-threaded parent only warms immutable declarations.
+            # The single-threaded parent can pin the admitted v4 code and
+            # initialize shared run filters. Only children open the workspace.
             return run_worker(
                 main, workspace_root=workspace_root, project_id=project_id,
                 mission_id=mission_id, runtime_dir=arguments.runtime_dir,
@@ -2880,6 +2931,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             data = _run_host_bridge(
                 arguments, options, warnings=result_warnings,
                 owner_stage_timings=owner_stage_timings,
+                owner_native_work=owner_native_work,
                 owner_failure_diagnostic=owner_failure_diagnostic,
                 **({
                     "checkpoint_source_acquired": acquired,

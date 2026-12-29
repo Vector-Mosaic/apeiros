@@ -118,7 +118,7 @@ class ObservationStoreError extends Error {
   }
 }
 
-function sha256(value: string | Buffer): string {
+function sha256(value: string | Uint8Array): string {
   return createHash('sha256').update(value).digest('hex')
 }
 
@@ -190,7 +190,7 @@ async function readPrivateFile(directory: string, name: string, maximumBytes: nu
 
 // The file itself is durable on return. The caller must also sync the directory
 // before exposing a new cut. Independent files can share that barrier.
-async function placePrivateFile(directory: string, name: string, bytes: string | Buffer, replace: boolean, onPublished?: () => void): Promise<void> {
+async function placePrivateFile(directory: string, name: string, bytes: string | Uint8Array, replace: boolean, onPublished?: () => void): Promise<void> {
   if (!PRIVATE_FILE.test(name)) throw new ObservationStoreError('unsafe_path')
   await requireDirectory(directory)
   const destination = path.join(directory, name)
@@ -298,6 +298,33 @@ async function scanPrior(runtimeDir: string, request: PriorScan): Promise<string
   }
   for (const regular of residue.values()) if (!regular) throw new ObservationStoreError('unsafe_path')
   return [...residue.keys()]
+}
+
+// One publisher delegates only placement of already encoded private pages.
+// The existing segment, directory barrier, manifest, rollback and retirement
+// stay in the Host. No prior-scan worker has publication capability.
+const PAGE_OWNER = 'rh-observation-content-pages'
+const pageEncoder = new TextEncoder()
+type ContentPage = { file: string; chunk: Uint8Array }
+type PageJob = { pages: ContentPage[]; placed: Uint8Array }
+type PageResult = ObservationStoreError['code'] | null
+
+if (parentPort && workerData?.owner === PAGE_OWNER) {
+  const port = parentPort
+  port.on('messageerror', () => port.close())
+  port.on('message', async ({ pages, placed }: PageJob) => {
+    let result: PageResult = null
+    try {
+      if (typeof workerData.incarnation !== 'string') throw new ObservationStoreError('unsafe_path')
+      const directory = await requireStoreDirectory(workerData.runtimeDir, workerData.incarnation)
+      if (!(placed.buffer instanceof SharedArrayBuffer) || placed.length !== pages.length ||
+          pages.some(({ file, chunk }) => !CONTENT_FILE.test(file) || !(chunk instanceof Uint8Array) ||
+            chunk.byteLength > RH_OBSERVATION_STORE_DEFAULTS.pageBytes)) throw new ObservationStoreError('unsafe_path')
+      await settleSegment(pages.map(({ file, chunk }, index) =>
+        placePrivateFile(directory, file, chunk, false, () => { Atomics.store(placed, index, 1) })))
+    } catch (error) { result = error instanceof ObservationStoreError ? error.code : 'write_failed' }
+    port.postMessage(result)
+  })
 }
 
 const SCAN_OWNER = 'rh-observation-prior-scan'
@@ -425,6 +452,7 @@ export class RhObservationStore {
   private pendingPublication: { through: number; sequences: number[] } | null = null
   private readonly inspectedPriorIncarnations = new Set<string>()
   private priorScanner: Worker | null = null
+  private pageWriter: Worker | null = null
   private observedCodexVersion: string | null
 
   constructor(private readonly options: RhObservationStoreOptions) {
@@ -531,8 +559,14 @@ export class RhObservationStore {
   /** Caller may choose a bounded shutdown wait; research never waits on this method. */
   async close(): Promise<void> {
     this.closed = true
-    await this.flush()
-    await this.priorScanner?.terminate()
+    // A failed prefix may leave an untouched tail. Admissions are closed, so
+    // continue only while making progress. Never spin on unresolved custody.
+    let before: number
+    do {
+      before = this.queue.length
+      await this.flush()
+    } while (this.queue.length > 0 && this.queue.length < before)
+    await Promise.all([this.priorScanner?.terminate(), this.pageWriter?.terminate()])
     if (this.initialized && this.queue.length === 0 && !this.dirty) {
       try {
         const next = { ...this.manifest, clean_shutdown: true, updated_at: new Date().toISOString() }
@@ -613,30 +647,55 @@ export class RhObservationStore {
       this.uncommittedFiles.clear()
       this.pendingPublication = null
     }
-    const batch = this.queue.splice(0)
-    const reserved = batch.reduce((sum, entry) => sum + entry.reservedBytes, 0)
+    // Fix the flush horizon once. New admissions append behind this tail,
+    // keep their reservation and cannot extend this flush or its watermark.
     const through = this.seen
+    let remaining = this.queue.length
+    let outstanding = this.queueBytes
     this.dirty = false
+    // Under backlog publish about 1/16 of the queue budget at a time (8 MiB
+    // by default). Fold a short tail into one cut. A large receipt is atomic.
+    const target = Math.max(MAX_METADATA_BYTES, Math.floor(this.limits.queueBytes / 16))
+    do {
+      let count = remaining
+      let reserved = outstanding
+      if (outstanding > 2 * target && remaining > 1) {
+        count = 1
+        reserved = this.queue[0].reservedBytes
+        while (count < remaining && reserved + this.queue[count].reservedBytes <= target) {
+          reserved += this.queue[count].reservedBytes
+          count += 1
+        }
+      }
+      // Include all known gaps before the next receipt, never the receipt.
+      const cut = count === remaining ? through : this.queue[count].observation.sequence - 1
+      await this.writePrefix(this.queue.splice(0, count), reserved, cut, outstanding)
+      remaining -= count
+      outstanding -= reserved
+    } while (remaining > 0)
+  }
+
+  private async writePrefix(batch: QueuedObservation[], reserved: number, through: number, outstanding: number): Promise<void> {
     let committed = false
     let publicationAttempted = false
     let oldMetadata: string[]
     let retired: RhObservationStoreSegment[]
     try {
       await this.initialize()
-      await this.requireDiskReserve(reserved)
+      // Keep the reserve check for the full unpublished part of this flush.
+      await this.requireDiskReserve(outstanding)
       const segments = [...this.manifest.segments]
       let contentSequence = this.manifest.watermark.content_sequence
       let rows: RhObservation[] = []
       let rowBytes = 0
       let contentAllocation = 0
-      const pages: { file: string; chunk: Buffer }[] = []
+      const pages: ContentPage[] = []
       const publishRows = async (): Promise<void> => {
         if (!rows.length) return
         // The segment bounds the fan-out. Collect work before dispatch so
         // encoding errors never strand a partially started group. Each name
         // includes the unique revision, content identity and byte range.
-        await settleSegment(pages.map(({ file, chunk }) =>
-          placePrivateFile(this.directory, file, chunk, false, () => this.uncommittedFiles.add(file))))
+        await this.placePages(pages)
         // The segment's directory sync covers all prior page renames in this
         // directory. The manifest cannot advance until that sync succeeds.
         segments.push(await this.publishSegment(rows, 0, contentAllocation))
@@ -646,7 +705,8 @@ export class RhObservationStore {
       for (const entry of batch) {
         const handles: RhObservationContentHandle[] = []
         for (const content of entry.contents) {
-          const bytes = Buffer.from(content.text, 'utf8')
+          // Own the exact allocation. Never transfer a pooled Buffer slab.
+          const bytes = pageEncoder.encode(content.text)
           let start = 0
           do {
             let end = Math.min(bytes.length, start + this.limits.pageBytes)
@@ -728,6 +788,53 @@ export class RhObservationStore {
     for (const segment of retired) await this.removeSegment(this.directory, segment)
     await this.rotateOlderIncarnations()
     this.notify(this.coverage.length ? 'degraded' : 'healthy', null)
+  }
+
+  // Only one segment can be in flight. Small groups avoid the worker round
+  // trip. Transfer each exclusive UTF-8 allocation once, even for many slices.
+  private async placePages(pages: ContentPage[]): Promise<void> {
+    if (pages.length < 16) {
+      await settleSegment(pages.map(({ file, chunk }) =>
+        placePrivateFile(this.directory, file, chunk, false, () => this.uncommittedFiles.add(file))))
+      return
+    }
+    const transfers = new Set<ArrayBuffer>()
+    for (const { chunk } of pages) {
+      if (!(chunk.buffer instanceof ArrayBuffer)) throw new ObservationStoreError('write_failed')
+      if (chunk.byteLength) transfers.add(chunk.buffer)
+    }
+    const placed = new Uint8Array(new SharedArrayBuffer(pages.length))
+    if (!this.pageWriter) {
+      const worker = new Worker(new URL(import.meta.url), {
+        name: 'observation-pages', env: {}, execArgv: [],
+        workerData: { owner: PAGE_OWNER, runtimeDir: this.runtimeDir, incarnation: this.options.incarnation },
+      })
+      this.pageWriter = worker
+      worker.on('error', () => { /* Exit settles the request without disclosing private errors. */ })
+      worker.on('messageerror', () => { void worker.terminate() })
+      worker.once('exit', () => { if (this.pageWriter === worker) this.pageWriter = null })
+    }
+    const worker = this.pageWriter
+    worker.ref()
+    try {
+      const result = await new Promise<PageResult>((resolve) => {
+        const exit = () => { worker.off('message', reply); resolve('write_failed') }
+        const reply = (code: PageResult) => { worker.off('exit', exit); resolve(code) }
+        worker.once('exit', exit)
+        worker.once('message', reply)
+        try { worker.postMessage({ pages, placed } satisfies PageJob, [...transfers]) }
+        catch { void worker.terminate() } // Wait for exit before rollback or reuse.
+      })
+      // A lost response still leaves an exact acknowledgment for each
+      // confirmed rename. Never infer ownership from existence. Residue from
+      // an unacknowledged rename belongs to the normal restart inspection.
+      let complete = true
+      for (let index = 0; index < pages.length; index += 1) {
+        if (Atomics.load(placed, index) === 1) this.uncommittedFiles.add(pages[index].file)
+        else complete = false
+      }
+      if (result !== null || !complete) throw new ObservationStoreError(result ?? 'write_failed')
+    } finally { worker.unref() }
   }
 
   private projectWorkers(batch: QueuedObservation[]): RhObservationStoredWorker[] {

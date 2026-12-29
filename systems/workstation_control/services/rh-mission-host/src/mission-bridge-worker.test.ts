@@ -8,6 +8,7 @@ import test from 'node:test'
 
 import {
   ForkedMissionBridgeWorker,
+  MissionWalLifetime,
   type BridgeCommandOptions,
   type BridgeCommandResult,
   type MissionBridgeConfig,
@@ -98,9 +99,9 @@ class FakeWorkerChild extends EventEmitter {
   }
 }
 
-function fixture() {
+function workerConfig(): MissionBridgeConfig {
   const root = path.resolve(os.tmpdir(), `rh-fork-worker-fixture-${process.pid}`)
-  const config: MissionBridgeConfig = {
+  return {
     repoRoot: path.join(root, 'release'), releaseSha: 'a'.repeat(40),
     missionWorkspaceRoot: path.join(root, 'workspace'), runtimeDir: path.join(root, 'runtime'),
     codexHome: path.join(root, 'codex-home'), pythonPath: path.join(root, 'python'),
@@ -109,6 +110,94 @@ function fixture() {
     projectId: 'project.rh', missionId: 'mission.rh', pollIntervalMs: 2000,
     permissionProfileId: 'rh-host-boundary.1', trustedMcpServerIds: [], trustedAppIds: [],
   }
+}
+
+test('WAL attachment uses a private process, no requests and collected EOF retirement before replacement', async () => {
+  const config = workerConfig()
+  const children: FakeWorkerChild[] = []
+  const spawns: Array<Parameters<WorkerSpawn>> = []
+  const wal = new MissionWalLifetime(config, (...args) => {
+    spawns.push(args)
+    const child = new FakeWorkerChild()
+    child.autoReapOnInputClose = false
+    children.push(child)
+    return child as unknown as ChildProcessWithoutNullStreams
+  })
+  await wal.setActive(false)
+  assert.equal(wal.status().state, 'off')
+  await wal.setActive(true)
+  await wal.setActive(true)
+  assert.equal(spawns.length, 1)
+  const [python, args, options] = spawns[0]!
+  assert.equal(python, config.pythonPath)
+  assert.deepEqual(args, [config.missionScriptPath, 'host-wal-lifetime',
+    '--workspace-root', config.missionWorkspaceRoot, '--project-id', config.projectId,
+    '--mission-id', config.missionId, '--parent-pid', String(process.pid), '--format', 'json'])
+  assert.equal(options.shell, false)
+  assert.deepEqual(options.stdio, ['pipe', 'pipe', 'pipe'])
+  assert.ok(Object.keys(options.env).every(key =>
+    ['PATH', 'PYTHONUTF8', 'PYTHONDONTWRITEBYTECODE', 'VECTOR_MOSAIC_GUEST_LAUNCH_CONTEXT', 'INVOCATION_ID'].includes(key)))
+  const first = children[0]!
+  assert.equal(wal.status().state, 'opening')
+  first.stdout.write('R')
+  assert.equal(wal.status().state, 'idle')
+  assert.equal(typeof wal.status().last_open_ms, 'number')
+  let retired = false
+  const retirement = wal.setActive(false).then(() => { retired = true })
+  assert.equal(first.stdin.writableEnded, true)
+  assert.equal(wal.status().state, 'retiring')
+  first.exitOnly()
+  await wal.setActive(true)
+  await tick()
+  assert.equal(retired, false)
+  assert.equal(children.length, 1)
+  first.finish()
+  await retirement
+  assert.deepEqual(first.frames, [])
+  assert.deepEqual(first.killSignals, [])
+  assert.equal(typeof wal.status().last_retire_ms, 'number')
+  assert.equal(children.length, 2)
+  // A pause during startup doesn't need a readiness message.
+  const stopping = wal.setActive(false)
+  children[1]!.finish()
+  await stopping
+  assert.equal(wal.status().state, 'off')
+  assert.equal(wal.status().failures, 0)
+})
+
+test('optional WAL failures are supervised separately and never poison a serving worker', async () => {
+  const { ready, close, child, run } = fixture()
+  await ready()
+  const walChild = new FakeWorkerChild()
+  let attempts = 0
+  const wal = new MissionWalLifetime(workerConfig(), () => {
+    if (++attempts === 1) throw new Error('optional spawn refused')
+    return walChild as unknown as ChildProcessWithoutNullStreams
+  })
+  await wal.setActive(true)
+  assert.equal(wal.status().state, 'unavailable')
+  assert.equal(wal.status().last_failure, 'launch')
+  await wal.setActive(true)
+  assert.equal(attempts, 1)
+  await wal.setActive(false)
+  await wal.setActive(true)
+  walChild.stdout.write('R')
+  const running = run(A)
+  await tick()
+  walChild.finish(null, 'SIGKILL')
+  assert.equal(wal.status().failures, 2)
+  assert.equal(wal.status().last_failure, 'lost')
+  assert.equal(wal.status().state, 'unavailable')
+  await wal.setActive(false)
+  assert.equal(wal.status().state, 'off')
+  assert.deepEqual(child.killSignals, [])
+  child.send(complete(A))
+  assert.equal((await running).exitCode, 0)
+  await close()
+})
+
+function fixture() {
+  const config = workerConfig()
   const child = new FakeWorkerChild()
   const spawns: Array<{ executable: string; args: readonly string[]; options: unknown }> = []
   const spawnWorker: WorkerSpawn = (executable, args, options) => {

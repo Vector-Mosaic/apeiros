@@ -152,15 +152,75 @@ function scenario() {
     application: { dispositions: [{ execution_id: 'e1', disposition: 'stop' },
       { execution_id: 'e2', disposition: 'continue', arrival: accepted }] },
   }
+  const extras = new Map<string, JsonObject>()
   const read = () => readVerifiedWorkerTransfer('m', { async readOrganization(q): Promise<JsonObject> {
     if (q.mode === 'original_operation' && q.id === op) return original
+    const extra = extras.get([q.mode, q.id].join(':'))
+    if (extra) return extra
     const records = q.mode === 'execution_authority' && q.id === 'p2' ? [current, responsibility, active]
       : q.mode !== 'read' ? [] : q.kind === 'assignment' && q.id === 'a' && q.revision === 4 ? [prior]
         : q.kind === 'participant' && q.id === 'p1' ? [retired] : q.kind === 'launch' && q.id === 'l2' ? [launch] : []
     return { state: 'present', mission_id: 'm', records }
   } }, direction, old)
-  return { original, direction, prior, accepted, current, active, retired, launch, responsibility, read }
+  return { old, original, direction, prior, accepted, current, active, retired, launch, responsibility, read, row, extras }
 }
+
+function transferredThenRegrouped() {
+  const s = scenario()
+  s.current.document.parent_assignment_id = null
+  s.prior.document.parent_assignment_id = null
+  const original = s.original.original_command_result.result.organization.changes[0]!
+  original.document.parent_assignment_id = null
+  s.direction.original_result!.changes = structuredClone(s.original.original_command_result.result.organization.changes)
+  const handoff = { operation_id: 'move', source_responsibility_id: 'r', destination_responsibility_id: 'other',
+    source_participant_id: 'responsible', destination_participant_id: 'receiving',
+    assignment_revision: 5, assignment_payload_digest: s.current.payload_digest,
+    obligations: 'Still investigate', shared_work: 'Calculation', reason: 'Common estimate' }
+  const after = s.row('assignment', 'a', { ...s.current.document, supervision: handoff, responsibility_id: 'other',
+    reason: handoff.reason, last_direction_by: 'leader' }, 6)
+  const next = s.row('responsibility', 'other', { lifecycle: 'active', current_holder_participant_id: 'receiving' })
+  const binding = { participant_id: 'leader', execution_id: 'root', native_thread_id: 't0' }
+  const receipt = { mission_id: 'm', binding, result: { assignment_id: 'a', holder_changed: false,
+    previous_responsibility_id: 'r', responsibility_id: 'other', supervision: handoff }, changes: [after] }
+  const moved = { state: 'organization_operation_recorded', mission_id: 'm', original_binding: binding,
+    operation_id: 'move', project_commit: 41, original_command_result: { project_commit: 41, result: { organization: receipt } } }
+  s.active.document.responsibility_id = s.retired.document.responsibility_id = 'other'
+  s.extras.set('original_operation:move', moved)
+  s.extras.set('execution_authority:p2', { mission_id: 'm', records: [after, s.active, next] })
+  s.extras.set('read:r', { state: 'present', mission_id: 'm', records: [s.responsibility] })
+  return { ...s, after, moved, next, handoff }
+}
+
+test('only exact supervision changes preserve a pending successor receipt after replacement', async () => {
+  assert.deepEqual(await transferredThenRegrouped().read(), await scenario().read())
+  const corrupt: Array<(s: ReturnType<typeof transferredThenRegrouped>) => void> = [
+    s => { s.handoff.assignment_payload_digest = 'wrong' },
+    s => { s.after.document.instructions = 'new work' },
+    s => { s.moved.project_commit = 31; s.moved.original_command_result.project_commit = 31 },
+    s => { s.next.document.current_holder_participant_id = 'unrelated' },
+    s => { s.retired.document.responsibility_id = 'r' },
+    s => { s.moved.original_command_result.result.organization.result.holder_changed = true },
+    s => { s.moved.original_command_result.result.organization.changes.pop() },
+    s => { s.responsibility.document.lifecycle = 'suspended' },
+    s => { s.extras.delete('original_operation:move') },
+  ]
+  for (const mutate of corrupt) {
+    const s = transferredThenRegrouped()
+    mutate(s)
+    assert.equal(await s.read(), null, String(mutate))
+  }
+})
+
+test('a moved researcher retains the original launch and the separately authenticated responsibility at retirement', async () => {
+  const s = scenario()
+  s.old.responsibilityId = 'original-group'
+  assert.equal(await s.read(), null)
+  Object.assign(s.old, { transferResponsibilityId: 'r' })
+  assert.equal((await s.read())?.responsibility_id, 'r')
+  assert.equal(s.old.responsibilityId, 'original-group')
+  Object.assign(s.old, { transferResponsibilityId: 'unrelated' })
+  assert.equal(await s.read(), null)
+})
 
 test('a settled direction and current Core authority identify an exact direct successor, never a response', async () => {
   assert.deepEqual(await scenario().read(), { operation_id: 'transfer-5', project_commit: 32,

@@ -19,20 +19,25 @@ const object = (value: unknown): value is Record<string, unknown> => value !== n
 const identity = (executionId: string, helper: ParticipantNativeHelperCustody): string => createHash('sha256')
   .update(JSON.stringify(['host-native-helper-retirement-v1', executionId, helper.nativeThreadId, helper.nativeCustodyId])).digest('hex')
 
-function ancestors(threadId: string, members: readonly FamilyMember[]): string[] {
+function familyLineage(members: readonly FamilyMember[]): Map<string, string[]> {
   const index = new Map(members.map(member => [member.threadId, member]))
-  const result: string[] = [], seen = new Set<string>([threadId])
-  let parent = index.get(threadId)?.parentThreadId
-  while (parent !== undefined) {
-    if (seen.has(parent)) throw new Error('Native helper retirement found cyclic lineage')
-    result.push(parent); seen.add(parent)
-    parent = index.get(parent)?.parentThreadId
+  const lineage = new Map<string, string[]>()
+  for (const { threadId, parentThreadId } of members) {
+    const ancestors: string[] = [], seen = new Set<string>([threadId])
+    let parent: string | undefined = parentThreadId
+    while (parent !== undefined) {
+      if (seen.has(parent)) throw new Error('Native helper retirement found cyclic lineage')
+      ancestors.push(parent); seen.add(parent)
+      parent = index.get(parent)?.parentThreadId
+    }
+    lineage.set(threadId, ancestors)
   }
-  return result
+  return lineage
 }
 
-function hasOpenDescendant(threadId: string, members: readonly FamilyMember[], closed: ReadonlySet<string>): boolean {
-  return members.some(member => !closed.has(member.threadId) && ancestors(member.threadId, members).includes(threadId))
+function hasOpenDescendant(threadId: string, lineage: ReadonlyMap<string, string[]>, closed: ReadonlySet<string>): boolean {
+  for (const [child, ancestors] of lineage) if (!closed.has(child) && ancestors.includes(threadId)) return true
+  return false
 }
 
 /** Settles completed internal executions through their original owners. It never
@@ -111,8 +116,8 @@ export class ParticipantHelperRetirement {
         || (['completed', 'failed'].includes(command.status) && command.descendantStatus === 'settled'))
   }
 
-  private async finish(execution: ParticipantExecutionRecord, helper: ParticipantNativeHelperCustody,
-    original: ParticipantOperationState, native: ParticipantNativeExecution, receipt: ManagedParticipantHelperRetirement): Promise<void> {
+  private async completeOriginal(execution: ParticipantExecutionRecord, helper: ParticipantNativeHelperCustody,
+    original: ParticipantOperationState, receipt: ManagedParticipantHelperRetirement): Promise<ParticipantClosedNativeCustody> {
     const request = this.requestBasis(original, execution, helper)
     if (!this.matches(receipt, original.operationId, request)) throw new Error('Native helper retirement receipt differs from retained proof')
     let closed: ParticipantClosedNativeCustody
@@ -130,9 +135,7 @@ export class ParticipantHelperRetirement {
       await this.operations.complete(original.operationId, this.binding(execution), request,
         { receipt, closed } as unknown as JsonObject)
     }
-    await this.state.recordClosedNativeHelpers({ executionId: execution.executionId,
-      rootNativeThreadId: execution.nativeThreadId!, rootCustodyId: execution.nativeCustodyId!, closed: [closed] })
-    native.restoreClosedManagedCustody(helper.nativeThreadId, [closed])
+    return closed
   }
 
   /** Only the just-read, fully idle, held materialization can avoid another family
@@ -162,6 +165,7 @@ export class ParticipantHelperRetirement {
 
   private hasCandidate(execution: ParticipantExecutionRecord, actual: ManagedParticipantState,
     initialMembers: readonly FamilyMember[]): boolean {
+    const lineage = familyLineage(initialMembers)
     const initialClosed = new Set(initialMembers.filter(member => member.closed).map(member => member.threadId))
     const priorRetirement = execution.lastNativeState?.helper_retirement
     const priorPending = new Set(object(priorRetirement) && Array.isArray(priorRetirement.pending)
@@ -171,7 +175,7 @@ export class ParticipantHelperRetirement {
       if (member.closed) return !execution.nativeHelpers?.[member.threadId]?.closedNativeCustodies[member.custodyId]
         || helper?.commandCoverage === 'recovered_partial'
       return (helper?.control?.helperRetirementEligible !== false || priorPending.has(member.threadId))
-        && !hasOpenDescendant(member.threadId, initialMembers, initialClosed) && helper?.activeTurnId === null && helper.latestTurn !== null
+        && !hasOpenDescendant(member.threadId, lineage, initialClosed) && helper?.activeTurnId === null && helper.latestTurn !== null
         && ['completed', 'failed', 'interrupted'].includes(helper.latestTurn.status)
     })
   }
@@ -204,6 +208,29 @@ export class ParticipantHelperRetirement {
       rootCustodyId: execution.nativeCustodyId, members: control.helperMembers })
     execution = this.execution(executionId)
     const rootBinding = this.binding(execution)
+    // Each effect retains its own durable request and exact completion. Publish
+    // the family payload and index once for independent closures. Until that
+    // succeeds, none is restored or counted as a settled descendant. A cold
+    // retry joins the same original operations to the native receipts below.
+    const batch: ParticipantClosedNativeCustody[] = []
+    const publish = async (reason: string, retired?: Set<string>) => {
+      if (!batch.length) return
+      const proofs = batch.splice(0)
+      try {
+        await this.state.recordClosedNativeHelpers({ executionId, rootNativeThreadId: rootBinding.nativeThreadId,
+          rootCustodyId: control.custodyId, closed: proofs })
+      } catch {
+        for (const proof of proofs) pending.push({ native_thread_id: proof.nativeThreadId, reason })
+        return
+      }
+      for (const proof of proofs) {
+        try {
+          native.restoreClosedManagedCustody(proof.nativeThreadId, [proof])
+          closed.push(proof.nativeThreadId)
+          retired?.add(proof.nativeThreadId)
+        } catch { pending.push({ native_thread_id: proof.nativeThreadId, reason }) }
+      }
+    }
     // First reconcile native-closed members. Their old command proof can be
     // partial after reconnect; the retained pre-effect basis supplies it.
     for (const member of control.helperMembers.filter(member => member.closed)) {
@@ -218,10 +245,10 @@ export class ParticipantHelperRetirement {
         const receipt = await native.readManagedHelperRetirement(execution.nativeThreadId!, {
           helperThreadId: member.threadId, expectedCustodyId: member.custodyId, operationId: original.operationId })
         if (!this.matches(receipt, original.operationId, request)) throw new Error('Original helper retirement receipt unavailable')
-        await this.finish(execution, helper, original, native, receipt)
-        closed.push(member.threadId)
+        batch.push(await this.completeOriginal(execution, helper, original, receipt))
       } catch { pending.push({ native_thread_id: member.threadId, reason: 'native_helper_retirement_original_unresolved' }) }
     }
+    await publish('native_helper_retirement_original_unresolved')
     if (pending.length) return result()
     const collection = await this.output.collect(executionId)
     if (collection.status !== 'ready') { pending.push({ reason: 'native_helper_retirement_output_pending' }); return result() }
@@ -242,11 +269,19 @@ export class ParticipantHelperRetirement {
     execution = this.execution(executionId)
     const finalMembers = actual.control.helperMembers
     const retiredMembers = new Set(finalMembers.filter(member => member.closed).map(member => member.threadId))
-    const helpers = [...actual.internalHelpers].sort((left, right) =>
-      ancestors(right.threadId, finalMembers).length - ancestors(left.threadId, finalMembers).length)
+    const lineage = familyLineage(finalMembers)
+    const depth = (helper: ManagedParticipantState) => lineage.get(helper.threadId)?.length ?? 0
+    const helpers = [...actual.internalHelpers].sort((left, right) => depth(right) - depth(left))
+    let level = 0
     for (const helperState of helpers) {
+      // Preserve leaf-first custody. An ancestor can only retire after the
+      // entire descendant path has been published and restored successfully.
+      if (depth(helperState) !== level) {
+        await publish('native_helper_retirement_outcome_unresolved', retiredMembers)
+        level = depth(helperState)
+      }
       if (helperState.internalHelperClosed || !this.settled(helperState)) continue
-      if (hasOpenDescendant(helperState.threadId, finalMembers, retiredMembers)) continue
+      if (hasOpenDescendant(helperState.threadId, lineage, retiredMembers)) continue
       const helper = execution.nativeHelpers?.[helperState.threadId]
       if (!helper || helper.nativeCustodyId !== helperState.control!.custodyId
           || Object.values(helper.nativeCodeModeCollections).some(head => !isCollectionSettled(head))) continue
@@ -285,11 +320,10 @@ export class ParticipantHelperRetirement {
           receipt = await native.retireManagedHelper(execution.nativeThreadId!, args(original.operationId))
         }
         if (!original) throw new Error('Native helper closure has no original operation')
-        await this.finish(execution, helper, original, native, receipt)
-        closed.push(helper.nativeThreadId)
-        retiredMembers.add(helper.nativeThreadId)
+        batch.push(await this.completeOriginal(execution, helper, original, receipt))
       } catch { pending.push({ native_thread_id: helper.nativeThreadId, reason: 'native_helper_retirement_outcome_unresolved' }) }
     }
+    await publish('native_helper_retirement_outcome_unresolved', retiredMembers)
     return result()
   }
 }

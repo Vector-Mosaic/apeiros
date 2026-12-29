@@ -381,12 +381,29 @@ class ParticipantInterfaceTests(unittest.TestCase):
 
     def test_participant_read_result_has_real_execution_not_legacy_child_identity(self):
         facade = Facade()
-        facade._store.read_root_retrieval_cut.return_value = {"project_commit": 9}
-        with patch("research_core.discovery_collections.usage_collections", return_value=[]) as collections:
+        observed = {"project_commit": 9, "observed_project_commit": 9, "root_identity": "root"}
+        facade._store.read_root_retrieval_cut.return_value = observed
+
+        def catalog(service, cut, *, wait):
+            self.assertIs(service, facade)
+            self.assertEqual(cut, 9)
+            self.assertTrue(facade._read_scope_active)
+            with wait(cut, project=True):
+                self.assertFalse(facade._read_scope_active)
+                observed["observed_project_commit"] = 10
+            self.assertTrue(facade._read_scope_active)
+            return []
+
+        with patch("research_core.discovery_collections.usage_collections", side_effect=catalog) as collections, \
+                patch("research_core.discovery_collections.enrolled_lineage", return_value=None):
             result = facade.execute_participant_research_read({"mode": "usage"}, binding=BINDING,
                                                             participant_query_context={"cursor_mac_key": "b" * 64})
-        collections.assert_called_once_with(facade, 9)
+        collections.assert_called_once()
+        self.assertFalse(facade._read_scope_active)
+        self.assertEqual([call.args[0] for call in facade._participant_authority_in_snapshot.call_args_list],
+                         [BINDING, BINDING])
         validate_participant_research_read_result(result)
+        self.assertEqual(result["project_commit_cut"], 9)
         self.assertEqual(result["execution_id"], "execution.2")
         self.assertNotIn("executive_epoch_id", result)
         self.assertNotIn("child_thread_id", result)

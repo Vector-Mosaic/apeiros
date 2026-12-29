@@ -136,6 +136,7 @@ async function joinTimings(env: Replay, samples: Sample[]) {
       if (r.kind.startsWith('save_')) requireStages('host.writer_queue', 'host.bridge_call')
       if (r.kind.startsWith('read_')) requireStages('host.research_read', 'host.bridge_call',
         'owner.bridge_dispatch', 'owner.semantic_dispatch', 'owner.research_snapshot',
+        'owner.read_snapshot_open', 'owner.read_snapshot_held',
         'owner.read_authority', 'owner.read_selection', 'owner.read_records')
       if (r.kind.startsWith('send_')) requireStages('host.communication_queue', 'host.communication_authorize',
         'host.communication_store', 'host.delivery_resolve', 'host.delivery_prepare', 'host.delivery_present')

@@ -69,7 +69,11 @@ impl MissionCut {
 }
 
 impl Engine {
-    fn mission_declaration(&self, root: &MissionRoot, snapshot: i64) -> Result<Option<(i64, i64)>> {
+    pub(super) fn mission_declaration(
+        &self,
+        root: &MissionRoot,
+        snapshot: i64,
+    ) -> Result<Option<(i64, i64)>> {
         let rows=self.db.rows("SELECT generation,document FROM coverage WHERE scope=? AND generation<=? ORDER BY generation DESC LIMIT 1",
             &[root.coverage_scope().into(),snapshot.into()])?;
         let Some(row) = rows.first() else {
@@ -105,7 +109,8 @@ impl Engine {
     ) -> Result<Value> {
         self.snapshot(&json!({"index_id":index}))?;
         let mut answer = json!({"index_id":index,"scope":MISSION_SCOPE,"recipe_id":recipe,"dimensions":dimensions,
-            "project_id":root.project_id,"mission_id":root.mission_id,"root_identity":root.root_identity,"resume":false});
+            "project_id":root.project_id,"mission_id":root.mission_id,"root_identity":root.root_identity,"resume":false,
+            "supports_refresh_on_upkeep":true});
         // On an existing pre-upgrade index the first selection is deliberately read-only.
         let has_populations=self.db.scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='embedding_mission_populations')",&[])?!=0;
         if has_populations {

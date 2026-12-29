@@ -6,21 +6,27 @@ import { gunzipSync, gzipSync } from 'node:zlib'
 
 import type { JsonObject } from './mission-bridge.js'
 import type { ParticipantExecutionRecord } from './participant-state.js'
+import { unassignedRuntimeFailure } from './participant-state.js'
 import { isStoppedAuxiliaryReaderRow } from './participant-stopped-readers.js'
 
 type Range = {path:string; start_byte:number; end_byte:number; sha256:string}
 export const EXEC_START_REJECTED = 'The exec runtime was replaced. Stored values and running cells were lost. Prior external tool operations may have completed; inspect their results before retrying. You may continue with a fresh exec call.'
 export const EXEC_STREAM_CLOSED = 'gRPC code-mode execution outcome failed: code: \'Unknown error\', message: "h2 protocol error: error reading a body from connection", source: hyper::Error(Body, Error { kind: Io(Custom { kind: BrokenPipe, error: "stream closed because of a broken pipe" }) })'
 export const EXEC_FAILURE_RUNTIME_SHA256 = '5d4cbb973a737f5fd9e538ed4c80499b0ca36039a07d62cd212eb4cda2a4a50c'
+export const EXEC_SESSION_CLOSED = 'gRPC code-mode session closed'
+export const SESSION_CLOSED_RUNTIME_SHA256 = '52dbce953570db90c55c2fba765cbe2f63d3e84cb9bff1b1b611a13962d364c7'
 
 export const REPLACED_YIELD_RUNTIME_SHA256 = 'd800233b6722164efddafb81b9fade3563fb8a2c86d2596890c94967efd797f0'
+export const INTERRUPTED_UNASSIGNED_RUNTIME_SHA256 = '857b1a56acdb8506e3446d8e5b8b26a9f4bf22aa7ca2a3b125fd1ed44e0d3285'
 
 export type PendingOutputCell = {execution_id:string; native_thread_id:string; custody_id:string; turn_id:string; call_id:string;
   canonical_call:Range; canonical_tail:Range} & (
     {cell_id:string; canonical_yield:Range | null; interrupted_missing_cell?:true; runtime_failure?:never; canonical_failure?:never}
     | {cell_id:string; canonical_yield:Range; runtime_failure:'replaced_after_yield'; canonical_failure:Range; interrupted_missing_cell?:never}
     | ({canonical_yield:null; canonical_failure:Range; interrupted_missing_cell?:never} &
-      ({runtime_failure:'start_rejected'; cell_id:null} | {runtime_failure:'stream_closed'; cell_id:string})))
+      ({runtime_failure:'start_rejected'; cell_id:null} | {runtime_failure:'interrupted_before_assignment'; cell_id:null}
+        | {runtime_failure:'stream_closed'; cell_id:string}
+        | {runtime_failure:'session_closed'; cell_id:string; canonical_replacement:Range})))
 
 const digest = (value: Buffer) => createHash('sha256').update(value).digest('hex')
 function requireFact(value: unknown, name: string): asserts value {
@@ -47,14 +53,16 @@ export function parsePendingOutputCells(input: unknown, anchor: string, anchored
     const hasMissing = Object.hasOwn(row, 'interrupted_missing_cell')
     const failure = Object.hasOwn(row,'runtime_failure')
     const lostYield = row.runtime_failure === 'replaced_after_yield'
+    const closedSession = row.runtime_failure === 'session_closed'
     if (failure) fields.push('runtime_failure','canonical_failure')
     else if (hasMissing) fields.push('interrupted_missing_cell')
+    if (closedSession) fields.push('canonical_replacement')
     requireFact(exact(row, fields)
       && (!hasMissing || row.interrupted_missing_cell === true)
       && ids.every(k=>validText(row[k]))
       && (failure ? (lostYield ? row.canonical_yield !== null : row.canonical_yield === null) && (
-        (row.runtime_failure === 'start_rejected' && row.cell_id === null)
-        || ((row.runtime_failure === 'stream_closed' || lostYield) && validText(row.cell_id) && /^(?:g\d+:)?\d+$/.test(row.cell_id)))
+        (unassignedRuntimeFailure(row.runtime_failure) && row.cell_id === null)
+        || ((row.runtime_failure === 'stream_closed' || closedSession || lostYield) && validText(row.cell_id) && /^(?:g\d+:)?\d+$/.test(row.cell_id)))
         : validText(row.cell_id)), 'cell_invalid')
     const validateRange = (value: unknown) => {
       const r = object(value)
@@ -69,6 +77,7 @@ export function parsePendingOutputCells(input: unknown, anchor: string, anchored
     if (failure) {
       validateRange(row.canonical_failure)
       if (lostYield) validateRange(row.canonical_yield)
+      if (closedSession) validateRange(row.canonical_replacement)
     }
     else if (!(row.interrupted_missing_cell === true && row.canonical_yield === null)) validateRange(row.canonical_yield)
     const cell = row as unknown as PendingOutputCell
@@ -76,6 +85,9 @@ export function parsePendingOutputCells(input: unknown, anchor: string, anchored
     if (cell.runtime_failure === 'replaced_after_yield') {
       requireFact(cell.canonical_yield.path === tail.path && call.end_byte <= cell.canonical_yield.start_byte
         && cell.canonical_yield.end_byte <= cell.canonical_failure.start_byte, 'range_order_invalid')
+    } else if (cell.runtime_failure === 'session_closed') {
+      requireFact(cell.canonical_replacement.path === tail.path && cell.canonical_failure.end_byte <= cell.canonical_replacement.start_byte
+        && cell.canonical_replacement.end_byte <= tail.end_byte, 'range_order_invalid')
     }
     const output = cell.canonical_failure ?? cell.canonical_yield
     if (output === null) {
@@ -117,11 +129,15 @@ function originalOwner(cell: PendingOutputCell, execution: ParticipantExecutionR
   if (cell.runtime_failure) {
     const runtime = object(holders[0]!.native_runtime)
     requireFact(runtime.version === '0.177.4' && runtime.sha256 ===
-      (cell.runtime_failure === 'replaced_after_yield' ? REPLACED_YIELD_RUNTIME_SHA256 : EXEC_FAILURE_RUNTIME_SHA256)
+      (cell.runtime_failure === 'interrupted_before_assignment' ? INTERRUPTED_UNASSIGNED_RUNTIME_SHA256
+        : cell.runtime_failure === 'replaced_after_yield' ? REPLACED_YIELD_RUNTIME_SHA256
+        : cell.runtime_failure === 'session_closed' ? SESSION_CLOSED_RUNTIME_SHA256 : EXEC_FAILURE_RUNTIME_SHA256)
       && runtime.approval_policy === 'never' && runtime.environment === 'local','runtime_unqualified')
   }
   const files = rows(holders[0]!.canonical_fds).filter(fd=>fd.path === cell.canonical_tail.path)
-  const original = cell.canonical_failure ?? cell.canonical_yield ?? cell.canonical_call
+  const original = cell.runtime_failure === 'session_closed' ? cell.canonical_replacement
+    : cell.canonical_failure ?? cell.canonical_yield ?? cell.canonical_call
+  requireFact(original && Number.isSafeInteger(original.end_byte), 'range_invalid')
   requireFact(files.length === 1 && Number.isSafeInteger(files[0]!.bytes) && original.end_byte <= Number(files[0]!.bytes)
     && Number(files[0]!.bytes) <= cell.canonical_tail.end_byte, 'fd_changed')
   return files[0]!
@@ -146,7 +162,8 @@ export async function readPendingOutputTail(cell: PendingOutputCell, execution: 
       && (begin === tail.start_byte || data[0] === 10), 'tail_changed')
     const raw = data.subarray(tail.start_byte-begin)
     requireFact(digest(raw) === tail.sha256,'tail_digest_changed')
-    return gzipSync(raw, cell.runtime_failure === 'replaced_after_yield' ? {level:1} : {}).toString('base64')
+    return gzipSync(raw, cell.runtime_failure === 'replaced_after_yield' || cell.runtime_failure === 'session_closed'
+      ? {level:1} : {}).toString('base64')
   } finally { await file.close() }
 }
 
@@ -165,6 +182,54 @@ function abortedByUser(output: unknown): boolean {
   return typeof text === 'string' && /^aborted by user after \d+(?:\.\d+)?s$/.test(text)
 }
 
+/** On this producer cancellation can drop the awaiting caller after handoff
+ * to the stream driver, before the Session receives a cell ID. The direct
+ * abort is evidence about the caller only. Even a fully drained command
+ * census cannot certify that the detached program never ran. */
+function verifyInterruptedStart(cell: Extract<PendingOutputCell, {runtime_failure:'interrupted_before_assignment'}>,
+  raw: Buffer, fd: JsonObject): JsonObject {
+  const {canonical_call:call,canonical_failure:failure,canonical_tail:tail} = cell
+  const utf8 = new TextDecoder('utf-8',{fatal:true})
+  const original = (range:Range) => {
+    const line = raw.subarray(range.start_byte-tail.start_byte, range.end_byte-tail.start_byte)
+    requireFact(line.at(-1) === 10 && line.indexOf(10) === line.length-1 && digest(line) === range.sha256,'original_changed')
+    const event = object(JSON.parse(utf8.decode(line))), payload = object(event.payload)
+    requireFact(event.type === 'response_item' && payload.call_id === cell.call_id && validText(payload.id)
+      && object(payload.internal_chat_message_metadata_passthrough).turn_id === cell.turn_id, 'original_changed')
+    return payload
+  }
+  const request = original(call), reply = original(failure)
+  requireFact(request.type === 'custom_tool_call' && request.name === 'exec' && typeof request.input === 'string'
+    && validText(request.input.trim()) && call.end_byte === failure.start_byte, 'call_changed')
+  requireFact(reply.type === 'custom_tool_call_output' && reply.name == null && reply.id !== request.id
+    && typeof reply.output === 'string' && abortedByUser(reply.output), 'original_changed')
+  let aborted = false
+  for (let start=failure.end_byte-tail.start_byte;start<raw.length;) {
+    const end = raw.indexOf(10,start)+1
+    requireFact(end>start, 'line_truncated')
+    const event = object(JSON.parse(utf8.decode(raw.subarray(start,end)))), payload = object(event.payload)
+    if (event.type === 'event_msg' && payload.type === 'turn_aborted') {
+      requireFact(!aborted && payload.reason === 'interrupted' && payload.turn_id === cell.turn_id
+        && end + tail.start_byte <= Number(fd.bytes), 'interruption_changed')
+      aborted = true
+    } else {
+      // The native interruption may append accounting and a turn message.
+      // No second primary, notification, command, tool call or later turn
+      // can establish the fate of an unassigned start.
+      requireFact((event.type === 'event_msg' && payload.type === 'token_count')
+        || (event.type === 'response_item' && payload.type === 'message' && payload.call_id == null
+          && payload.id !== request.id && payload.id !== reply.id), 'interruption_changed')
+    }
+    start=end
+  }
+  requireFact(aborted,'original_missing')
+  return {basis:'interrupted_unassigned_code_mode_start', runtime_failure:cell.runtime_failure,native_terminal_result:null,
+    execution_outcome:'unknown_after_interrupted_start',lower_operation_outcomes:'retained_under_original_owners',
+    native_thread_id:cell.native_thread_id,turn_id:cell.turn_id,call_id:cell.call_id,cell_id:null,
+    original_call_sha256:call.sha256,original_yield_sha256:null,original_failure_sha256:failure.sha256,
+    turn_aborted_interrupted:true,stopped_tail_sha256:tail.sha256,device:fd.device,inode:fd.inode,waits:[]}
+}
+
 /** Only the reader is resolved. Preserve lower operations in their original raw transcript and under their own owners. */
 export function verifyPendingOutputTail(cell: PendingOutputCell, execution: ParticipantExecutionRecord, before: JsonObject,
   encoded: string, selectedCells: readonly PendingOutputCell[] = []): JsonObject {
@@ -176,6 +241,10 @@ export function verifyPendingOutputTail(cell: PendingOutputCell, execution: Part
   } else if (yielded === null) requireFact(cell.interrupted_missing_cell === true, 'cell_invalid')
   const raw = gunzipSync(Buffer.from(encoded,'base64'),{maxOutputLength:tail.end_byte-tail.start_byte})
   requireFact(raw.length === tail.end_byte-tail.start_byte && digest(raw) === tail.sha256 && raw.at(-1) === 10,'tail_digest_changed')
+  if (cell.runtime_failure === 'interrupted_before_assignment') {
+    requireFact(cell.native_thread_id !== execution.nativeThreadId, 'owner_changed')
+    return verifyInterruptedStart(cell, raw, fd)
+  }
   if (replacement) {
     // Recheck the selected later receipt in this exact original, including
     // its complete suffix, without reopening a now-growing live rollout.
@@ -198,12 +267,16 @@ export function verifyPendingOutputTail(cell: PendingOutputCell, execution: Part
     } else if (event.type === 'response_item') {
       const turn = (v.internal_chat_message_metadata_passthrough as JsonObject | undefined)?.turn_id
       const at = start + tail.start_byte, ident = v.call_id
-      if (cell.runtime_failure === 'replaced_after_yield' && validText(ident)) {
-        // A wait can be the first request to observe the successor. Its
-        // diagnostic applies to the runtime, even for a different cell.
+      if ((cell.runtime_failure === 'replaced_after_yield' || cell.runtime_failure === 'session_closed') && validText(ident)) {
+        // The session-closed producer reports loss on a subsequent exec without
+        // leaving a second collection head. A previously yielded cell can also
+        // see a replacement notice on a wait for a different cell.
         if ((v.type === 'custom_tool_call' && v.name === 'exec')
             || (v.type === 'function_call' && v.name === 'wait')) {
           requireFact(!requests.has(ident), 'request_reused')
+          if (cell.runtime_failure === 'session_closed' && v.name === 'exec') {
+            requireFact(typeof v.input === 'string' && v.input.length, 'call_changed')
+          }
           requests.set(ident, {turn, at, exec:v.name === 'exec', seen:false})
         } else if (v.type === 'custom_tool_call_output' && v.name == null || v.type === 'function_call_output') {
           const request = requests.get(ident)
@@ -211,9 +284,11 @@ export function verifyPendingOutputTail(cell: PendingOutputCell, execution: Part
             requireFact(!request.seen, 'primary_repeated')
             request.seen = true
           }
-          const failure = cell.canonical_failure
+          const failure = cell.runtime_failure === 'session_closed' ? cell.canonical_replacement : cell.canonical_failure
           if (at === failure.start_byte) {
-            requireFact(request && yieldedOnce && request.at >= cell.canonical_yield.end_byte
+            requireFact(request && (cell.runtime_failure === 'session_closed'
+              ? request.exec && failures.has(cell.call_id) && request.at >= cell.canonical_failure.end_byte
+              : yieldedOnce && request.at >= cell.canonical_yield.end_byte)
               && ident !== cell.call_id && validText(turn) && request.turn === turn
               && v.type === (request.exec ? 'custom_tool_call_output' : 'function_call_output')
               && v.name == null && v.output === EXEC_START_REJECTED
@@ -246,7 +321,8 @@ export function verifyPendingOutputTail(cell: PendingOutputCell, execution: Part
             && turn === target.turn_id,'original_changed')
           requireFact(opened.has(target.call_id) && !failures.has(target.call_id)
             && v.type === 'custom_tool_call_output' && v.name == null
-            && v.output === (target.runtime_failure === 'start_rejected' ? EXEC_START_REJECTED : EXEC_STREAM_CLOSED)
+            && v.output === (target.runtime_failure === 'start_rejected' ? EXEC_START_REJECTED
+              : target.runtime_failure === 'session_closed' ? EXEC_SESSION_CLOSED : EXEC_STREAM_CLOSED)
             && (v.id == null || (validText(v.id) && !outputIds.has(v.id))), 'failure_changed')
           if (typeof v.id === 'string') outputIds.add(v.id)
           failures.add(target.call_id)
@@ -264,7 +340,8 @@ export function verifyPendingOutputTail(cell: PendingOutputCell, execution: Part
           if (typeof v.id === 'string') outputIds.add(v.id)
           abortedCallOutput = digest(line)
         }
-      } else if ((v.type === 'custom_tool_call_output' || (cell.runtime_failure === 'stream_closed' && v.type === 'function_call_output'))
+      } else if ((v.type === 'custom_tool_call_output'
+        || ((cell.runtime_failure === 'stream_closed' || cell.runtime_failure === 'session_closed') && v.type === 'function_call_output'))
         && yieldedCell(v.output) === cell.cell_id) {
         throw new Error('stopped_recovery_pending_output_cell_reused')
       } else if (v.type === 'function_call' && v.name === 'wait') {
@@ -298,10 +375,12 @@ export function verifyPendingOutputTail(cell: PendingOutputCell, execution: Part
   }
   if (cell.runtime_failure) {
     requireFact(failures.has(cell.call_id) && (!replacement || failures.has(replacement.call_id)), 'original_missing')
+    if (cell.runtime_failure === 'session_closed') requireFact(loss, 'replacement_missing')
     return {basis:'native_code_mode_runtime_failure',runtime_failure:cell.runtime_failure,native_terminal_result:null,
       execution_outcome:'unknown_after_runtime_failure',lower_operation_outcomes:'retained_under_original_owners',
       native_thread_id:cell.native_thread_id,turn_id:cell.turn_id,call_id:cell.call_id,cell_id:cell.cell_id,
       original_call_sha256:call.sha256,original_yield_sha256:null,original_failure_sha256:cell.canonical_failure.sha256,
+      ...(cell.runtime_failure === 'session_closed' ? {...loss,replacement_failure_sha256:cell.canonical_replacement.sha256} : {}),
       ...(replacement ? {replacement_call_id:replacement.call_id,replacement_turn_id:replacement.turn_id,
         replacement_failure_sha256:replacement.canonical_failure.sha256} : {}),
       stopped_tail_sha256:tail.sha256,device:fd.device,inode:fd.inode,waits:[]}

@@ -18,6 +18,14 @@ struct Request {
     offset: u64,
     limit: u64,
     root_sha256: Value,
+    // Project complete height-bound subtrees. No owner proof is produced by
+    // this request. The ordinary ordinal read below is the only row issuer.
+    #[serde(default)]
+    frontier: bool,
+    // V3 also counts the small roots at the unfinished edge of every
+    // forest. Keep V2's range basis and response bytes unchanged.
+    #[serde(default)]
+    complete_normal: bool,
 }
 
 struct Batch<'a> {
@@ -30,6 +38,8 @@ struct Batch<'a> {
     rows: u64,
     owners: BTreeSet<[u8; 32]>,
     anchors: BTreeMap<u64, [u8; 32]>,
+    frontier_limit: usize,
+    frontier: Vec<(u64, u64, u64)>,
 }
 
 fn extent(start: u64, count: u64) -> Result<u64> {
@@ -69,6 +79,21 @@ impl Batch<'_> {
                 .is_some()
         {
             return Err("normal census repeats an anchor ID".into());
+        }
+        // Every eligible root is partitioned by its height-h descendants.
+        // The ordinary decoder has authenticated this node's body, count,
+        // child summaries and height. Do not clip an anchor at either edge.
+        // Unmatched subtrees must be read with the existing full row walk.
+        if self.frontier_limit != 0 && root.height == self.height {
+            if start < self.offset {
+                return Err("normal census frontier resumes inside a subtree".into());
+            }
+            self.frontier.push((root.id, start, limit));
+            self.rows = extent(self.rows, root.count)?;
+            if self.frontier.len() == self.frontier_limit {
+                self.end = limit;
+            }
+            return Ok(());
         }
         match page {
             pages::AuditProbe::Leaf(rows) => {
@@ -148,10 +173,14 @@ pub(super) fn census<I: pages::PageIo + ?Sized>(
     };
     let roots: Vec<_> = selected
         .normal_roots()
-        .filter(|root| root.height >= height)
+        .filter(|root| request.complete_normal || root.height >= height)
         .collect();
     let basis = model::digest(&encode(&(
-        "rhx.normal-ordinary-owner-census-root.v1",
+        if request.complete_normal {
+            "rhx.complete-normal-ordinary-owner-census-root.v1"
+        } else {
+            "rhx.normal-ordinary-owner-census-root.v1"
+        },
         &manifest.profile,
         base,
         snapshot,
@@ -173,7 +202,11 @@ pub(super) fn census<I: pages::PageIo + ?Sized>(
     if offset > total || (offset == total && total != 0) {
         return Err("normal ordinary census offset is beyond its unfinished range".into());
     }
-    let end = extent(offset, request.limit.min(total - offset))?;
+    let end = if request.frontier {
+        total
+    } else {
+        extent(offset, request.limit.min(total - offset))?
+    };
     let mut batch = Batch {
         role: &request.role,
         base,
@@ -184,31 +217,46 @@ pub(super) fn census<I: pages::PageIo + ?Sized>(
         rows: 0,
         owners: BTreeSet::new(),
         anchors: BTreeMap::new(),
+        frontier_limit: if request.frontier { request.limit as usize } else { 0 },
+        frontier: Vec::new(),
     };
     let mut start = 0;
     for root in roots {
-        if start >= end {
+        if start >= batch.end {
             break;
         }
+        // For a short root the whole top-level tree is one disjoint
+        // frontier unit. Do not bind its individual leaves as separate
+        // anchors. Large subtrees retain their existing anchor identities.
+        batch.height = height.min(root.height);
         batch.walk(io, root, start)?;
         start = extent(start, root.count)?;
     }
+    let end = batch.end;
     if batch.rows != end - offset {
         return Err("normal ordinary census returned an incomplete authenticated range".into());
     }
-    let owners: Vec<_> = batch.owners.iter().map(hex).collect();
     let anchors: Vec<_> = batch
         .anchors
         .iter()
         .map(|(&id, hash)| (id, hex(hash)))
         .collect();
-    Ok(json!({
+    let mut result = json!({
         "projection_profile_digest": &manifest.profile,
         "roots": {"current": current, "events": events},
         "role": request.role, "base_cut": base, "snapshot_cut": snapshot,
         "root_sha256": basis, "total_rows": total, "offset": offset, "next_offset": end,
-        "complete": end == total, "owner_sha256": owners, "anchors": anchors,
-    }))
+        "complete": end == total, "anchors": anchors,
+    });
+    if request.frontier {
+        result["frontier"] = json!(batch.frontier);
+    } else {
+        result["owner_sha256"] = json!(batch.owners.iter().map(hex).collect::<Vec<_>>());
+    }
+    if request.complete_normal {
+        result["complete_normal"] = json!(true);
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -293,6 +341,85 @@ mod tests {
             .map(|k| hex(&identity_digest(k, "events").unwrap()))
             .collect();
         json!(owners)
+    }
+
+    #[test]
+    fn complete_ranges_include_short_roots_and_keep_disjoint_legacy_anchors() {
+        let (mut io, manifest, keys) = fixture("owner");
+        let mut query = request(0, 65536, &Value::Null);
+        let old = census(&mut io, &manifest, &query, 2).unwrap();
+        assert!(old.get("complete_normal").is_none());
+        query["complete_normal"] = json!(true);
+        let new = census(&mut io, &manifest, &query, 2).unwrap();
+        assert_eq!(new["complete_normal"], true);
+        assert_eq!(new["total_rows"], 42);
+        assert_eq!(new["owner_sha256"], expected(&keys));
+        assert_ne!(old["root_sha256"], new["root_sha256"]);
+        for anchor in old["anchors"].as_array().unwrap() {
+            assert!(new["anchors"].as_array().unwrap().contains(anchor));
+        }
+        query["offset"] = json!(36);
+        query["root_sha256"] = old["root_sha256"].clone();
+        assert!(census(&mut io, &manifest, &query, 2).is_err());
+        query["root_sha256"] = new["root_sha256"].clone();
+        query["frontier"] = json!(true);
+        let end = census(&mut io, &manifest, &query, 2).unwrap();
+        let last = manifest.ordinary_posting_segments.as_ref().unwrap().events.normal_roots().last().unwrap();
+        assert_eq!(end["frontier"], json!([[last.id,36,42]]));
+        assert_eq!(end["complete_normal"], true);
+        assert_eq!(end["complete"], true);
+        query["offset"] = json!(37);
+        assert!(census(&mut io, &manifest, &query, 2).is_err());
+        query["frontier"] = json!(false);
+        let tail = census(&mut io, &manifest, &query, 2).unwrap();
+        assert_eq!(tail["owner_sha256"], expected(&keys[37..]));
+        assert_eq!(tail["anchors"], end["anchors"]);
+        io.pages.remove(&last.id);
+        assert!(census(&mut io, &manifest, &query, 2).is_err());
+    }
+
+    #[test]
+    fn frontier_partitions_the_same_pinned_normal_ordinal_space() {
+        let (mut io, manifest, keys) = fixture("owner");
+        let roots: Vec<_> = manifest.ordinary_posting_segments.as_ref().unwrap()
+            .events.normal_roots().collect();
+        let pages::AuditProbe::Branch { children, .. } =
+            pages::audit_probe(&mut io, roots[0]).unwrap() else { panic!() };
+        let project = |offset, limit, pin: &Value| {
+            let mut q = request(offset, limit, pin);
+            q["frontier"] = json!(true);
+            q
+        };
+        let full = census(&mut io, &manifest, &request(0, 36, &Value::Null), 2).unwrap();
+        let first = census(&mut io, &manifest, &project(0, 2, &Value::Null), 2).unwrap();
+        let pin = &first["root_sha256"];
+        assert_eq!(pin, &full["root_sha256"]);
+        assert!(first.get("owner_sha256").is_none());
+        assert_eq!(first["frontier"], json!([[children[0].id, 0, 12], [children[1].id, 12, 24]]));
+        assert_eq!(first["next_offset"], 24);
+        assert_eq!(first["complete"], false);
+        let last = census(&mut io, &manifest, &project(24, 2, pin), 2).unwrap();
+        assert_eq!(last["frontier"], json!([[roots[1].id, 24, 36]]));
+        assert_eq!(last["complete"], true);
+        let entire = census(&mut io, &manifest, &project(0, 4, pin), 2).unwrap();
+        assert_eq!(entire["anchors"], full["anchors"]);
+        let changed = census(&mut io, &manifest, &request(12, 12, pin), 2).unwrap();
+        assert_eq!(changed["owner_sha256"], expected(&keys[12..24]));
+        assert!(census(&mut io, &manifest, &project(11, 2, pin), 2).is_err());
+        assert!(census(&mut io, &manifest, &project(12, 2, &Value::Null), 2).is_err());
+        let empty = census(&mut io, &manifest, &project(0, 1, &Value::Null), ANCHOR_HEIGHT).unwrap();
+        assert_eq!(empty["frontier"], json!([]));
+        assert_eq!(empty["complete"], true);
+
+        let pages::AuditProbe::Branch { children: below, .. } =
+            pages::audit_probe(&mut io, &children[0]).unwrap() else { panic!() };
+        io.pages.remove(&below[0].id);
+        // Projection does not visit descendants. A physical census of this
+        // interval still must visit them; a damaged frontier itself fails.
+        assert_eq!(census(&mut io, &manifest, &project(0, 2, pin), 2).unwrap(), first);
+        assert!(census(&mut io, &manifest, &request(0, 12, pin), 2).is_err());
+        io.pages.get_mut(&children[0].id).unwrap()[0] ^= 1;
+        assert!(census(&mut io, &manifest, &project(0, 2, pin), 2).is_err());
     }
 
     #[test]
@@ -460,6 +587,10 @@ mod tests {
         assert_eq!(full["total_rows"], physical);
         assert_eq!(full["next_offset"], physical);
         assert_eq!(full["owner_sha256"].as_array().unwrap().len(), 2048);
+        query["complete_normal"] = json!(true);
+        let all = census(&mut io, &manifest, &query, ANCHOR_HEIGHT).unwrap();
+        assert_eq!(all["total_rows"], physical);
+        assert_eq!(all["owner_sha256"], full["owner_sha256"]);
     }
 
     #[test]
@@ -491,6 +622,8 @@ mod tests {
             rows: 0,
             owners: BTreeSet::new(),
             anchors: BTreeMap::new(),
+            frontier_limit: 0,
+            frontier: Vec::new(),
         };
         assert!(batch.row(&[], value).is_err());
         assert!(batch.row(raw, &[0, 1]).is_err());

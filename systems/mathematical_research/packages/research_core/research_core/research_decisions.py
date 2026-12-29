@@ -11,6 +11,7 @@ import re
 from collections import defaultdict
 from typing import Any, Mapping
 
+from .comparison_evidence import COMPARISON_ASPECTS, SOURCE_COMPARISON_FIELDS
 from .executive_orientation import (
     current_strategy_in_snapshot,
     retrieval_handle,
@@ -133,8 +134,10 @@ _FIELDS = {"selected_bet": "selected_bets", "opportunity": "serious_opportunitie
 _COMMON = {"question", "source", "kind", "index", "treatment_id"}
 _VIEWS = {"questions": _COMMON, "accounts": _COMMON, "alternatives": _COMMON, "all": _COMMON,
           "uses": _COMMON | {"role"}, "reviews": {"since", "source"},
-          "consequences": {"source"}, "comparisons": {"since", "question"},
-          "coverage": {"question", "contributor", "group"}, "changes": {"since"}, "repairs": {"since"}}
+          "consequences": {"source"}, "shared_reliance": {"source"},
+          "comparisons": {"since", "question", "source", "aspect"},
+          "coverage": {"question", "contributor", "group"}, "changes": {"since"}, "repairs": {"since"},
+          "connections": {"source", "direction"}, "affected": {"since"}}
 _PURPOSE = "Check the exact step, its hypotheses, changes and surviving consequences."
 
 
@@ -152,6 +155,14 @@ def _focus(request):
             r"(?:context|strategy|candidate|branch|evidence):[a-zA-Z0-9][a-zA-Z0-9._:-]{0,191}@[1-9][0-9]*",
             request["source"]):
         raise ValueError("focus.source requires one exact scientific id@revision.")
+    if view == "connections":
+        if "source" not in request or request.get("direction", "incoming") not in ("incoming", "outgoing"):
+            raise ValueError("Use one exact focus.source and direction incoming or outgoing.")
+    if view == "comparisons":
+        if "source" in request and not request["source"].startswith("evidence:"):
+            raise ValueError("For comparisons, source selects the exact Evidence owner. Use question to find a citation.")
+        if "aspect" in request and request["aspect"] not in SOURCE_COMPARISON_FIELDS:
+            raise ValueError("Choose one supplied comparison field from " + ", ".join(SOURCE_COMPARISON_FIELDS) + ".")
     if "kind" in request and request["kind"] not in (*_FIELDS, "treatment"):
         raise ValueError("Select the kind from an executive decision row.")
     if "index" in request and "kind" not in request:
@@ -160,7 +171,7 @@ def _focus(request):
         raise ValueError("Select the authored role history, recognition or reliance.")
     if "group" in request and request["group"] not in {"running", "not_running", "blocked", "ended"}:
         raise ValueError("Select a research_coverage group.")
-    if view in {"changes", "repairs"} and "since" not in request:
+    if view in {"changes", "repairs", "affected"} and "since" not in request:
         raise ValueError("Supply focus.since as the last examined project_commit_cut.")
     return view
 
@@ -251,6 +262,8 @@ def _details(service, row, source_index, science, handle, cut, cache):
     if not cited.startswith(("strategy:", "candidate:", "evidence:", "branch:", "context:")):
         return
     row["incoming"] = _incoming(cited)
+    if cited.startswith("evidence:"):
+        row["find_comparisons"] = _focus_call("comparisons", source=cited)
     if cited.startswith("candidate:"):
         row.update(working_record_navigation(service, cited, cut=cut, cache=cache))
     row["argument"]["ids"] = [cited]
@@ -302,6 +315,16 @@ def _consequences(records, science, handle, target=None):
     return sorted(by_source.values(), key=lambda r: (not r["changes"], r["source"]))
 
 
+def _reliant_treatments(group):
+    """One reason per distinct relying treatment. A citation can concern different steps."""
+    steps = {}
+    for account in group["accounts"]:
+        if "reliance" in account["roles"]:
+            part = account["part"]
+            steps.setdefault((part["id"], part["treatment_id"]), account)
+    return list(steps.values())
+
+
 def _consequence_page(service, groups, cut):
     from .mission_retrieval import working_record_navigation
     cache = {}
@@ -313,7 +336,14 @@ def _consequence_page(service, groups, cut):
         # scoped reads when either preview has additional records.
         roles = {role: sum(role in use["roles"] for use in uses)
                  for role in ("reliance", "recognition", "history")}
-        selected = sorted(uses, key=lambda use: "reliance" not in use["roles"])[:3]
+        distinct = _reliant_treatments(group)
+        selected = distinct[:3]
+        if len(selected) < 3:
+            for use in uses:
+                if use not in selected:
+                    selected.append(use)
+                    if len(selected) == 3:
+                        break
         parts = []
         for item in selected + decisions[:3]:
             if item["part"] not in parts:
@@ -324,6 +354,7 @@ def _consequence_page(service, groups, cut):
         row = {"kind": "consequences", "source": ref,
                "source_changes": group["changes"][:3], "change_count": len(group["changes"]),
                "authored_roles": roles, "accounts": selected, "account_count": len(uses),
+               "relying_treatment_count": len(distinct),
                "decisions": decisions[:3], "decision_count": len(decisions),
                "compare": {"mode": "retrieve", "selection": compare},
                "all_accounts": _focus_call("uses", source=ref),
@@ -332,68 +363,190 @@ def _consequence_page(service, groups, cut):
         if ref.startswith(("candidate:", "evidence:")):
             row.update(working_record_navigation(service, ref, cut=cut, cache=cache))
             row["reviews"] = _focus_call("reviews", source=ref)
+        if ref.startswith("evidence:"):
+            row["find_comparisons"] = _focus_call("comparisons", source=ref)
         page.append(row)
     return page
 
 
-def _comparisons(service, common, after, size):
-    """Seek typed comparisons via the authenticated owner index. No vector or historical corpus scan."""
-    from .mission_retrieval import _exact_read
-    focus, cut = common["focus"], common["project_commit_cut"]
-    prior = None
-    if after:
-        try:
-            cut, identity, revision = json.loads(after[1])
-            if (type(cut) is not int or not 0 <= cut <= common["project_commit_cut"]
-                    or after[0] != _digest([common["mission_id"], focus, cut])
-                    or not isinstance(identity, str) or not identity or type(revision) is not int or revision < 1):
+def _comparison_after(mission_id, focus, cut, *position):
+    return [_digest([mission_id, focus, cut]), json.dumps([cut, *position])]
+
+
+def _comparison_position(common, after):
+    """Page by owner across the Mission, by original row index within one exact owner."""
+    if after is None:
+        return common["project_commit_cut"], None, 0
+    focus = common["focus"]
+    try:
+        position = json.loads(after[1])
+        if not isinstance(position, list) or not position:
+            raise ValueError()
+        cut = position[0]
+        if (type(cut) is not int or not 0 <= cut <= common["project_commit_cut"]
+                or after[0] != _digest([common["mission_id"], focus, cut])):
+            raise ValueError()
+        if "source" in focus:
+            _, first = position
+            if type(first) is not int or first < 1:
                 raise ValueError()
-            prior = ("evidence", identity, revision)
-        except (ValueError, TypeError) as exc:
-            raise ValueError("Copy next_after with the same comparison selection.") from exc
+            return cut, None, first
+        _, identity, revision = position
+        if not isinstance(identity, str) or not identity or type(revision) is not int or revision < 1:
+            raise ValueError()
+        return cut, ("evidence", identity, revision), 0
+    except (ValueError, TypeError) as exc:
+        raise ValueError("Copy next_after with the same comparison selection.") from exc
+
+
+def _comparison_preview(ref, index, row, aspect, phrase):
+    field = "subject.source_comparisons" + (f".{aspect}" if aspect else "")
+    part = {"id": ref, "field": field, "index": index}
+    result = {"index": index}
+    truncated, matched = [], []
+    for key in SOURCE_COMPARISON_FIELDS:
+        if key not in row:
+            continue
+        value = row[key]
+        start = 0
+        if phrase and value and (not aspect or aspect == key):
+            folded = value.casefold()
+            position = folded.find(phrase)
+            if position >= 0:
+                matched.append(key)
+                # Both the excerpt and the exact part use original Unicode
+                # character positions. A folded literal can expand one letter.
+                if len(folded) != len(value):
+                    remaining = position
+                    for position, char in enumerate(value):
+                        remaining -= len(char.casefold())
+                        if remaining < 0:
+                            break
+                if position + len(phrase) > 256:
+                    start = max(0, position - 48)
+                    if aspect and start:
+                        part["offset"] = start
+        if start and len(value) > 320:
+            result[key] = "…" + _excerpt(value[start:start + 320], 319)
+        else:
+            result[key] = _excerpt(value) if value else None
+        if result[key] != value:
+            truncated.append(key)
+    if matched:
+        result["matched_fields"] = matched
+    if truncated:
+        result["truncated_fields"] = truncated
+    return result, part
+
+
+def _comparison_window(rows, aspect, phrase, first, size):
+    """Keep original indices for the requested preview and one continuation only."""
+    if not aspect and not phrase:
+        return len(rows), list(range(first, min(len(rows), first + size + 1)))
+    count, indices = 0, []
+    for i, row in enumerate(rows):
+        if aspect and not row.get(aspect):
+            continue
+        if phrase and not _matches(row[aspect] if aspect else row, phrase):
+            continue
+        count += 1
+        if i >= first and len(indices) <= size:
+            indices.append(i)
+    return count, indices
+
+
+def _comparisons(service, common, after, size):
+    """Seek typed comparisons, then verify each against the ordinary reader at the same cut."""
+    from .mission_retrieval import _exact_read, working_record_navigation
+    focus, mission_id = common["focus"], common["mission_id"]
+    cut, prior, first = _comparison_position(common, after)
     if focus.get("since", 0) > cut:
         raise ValueError("since is after the comparison cut.")
-    # A literal match locates a potential owner. Check the actual typed field
-    # after ordinary access checks and keep restricted sources out of the view.
-    matches = service._store.read_owner_content_search_page(
-        mission_id=service._mission_id, source_project_commit=cut, projection_variant="root",
-        kinds=("evidence",), revision_scope="retained_history", fields=("content",),
-        query='"source_comparisons":[{', after=prior, page_size=min(100, size))
+    aspect = focus.get("aspect")
+    source = focus.get("source")
+    next_after = None
+    if source:
+        # Seek this revision only, even when paging a late row in an old account.
+        owners = [{"handle": source}]
+    else:
+        # New aspects are sparse. Seek their canonical text keys directly.
+        # Common fields such as "argument" also occur outside comparisons.
+        marker = f'"{aspect}":"' if aspect in COMPARISON_ASPECTS else '"source_comparisons":[{'
+        matches = service._store.read_owner_content_search_page(
+            mission_id=mission_id, source_project_commit=cut, projection_variant="root",
+            kinds=("evidence",), revision_scope="retained_history", fields=("content",),
+            query=marker, after=prior, page_size=min(100, size))
+        owners = matches["items"]
+        if matches["next_after"]:
+            next_after = _comparison_after(mission_id, focus, cut, *matches["next_after"][1:])
     records = []
     unavailable = 0
     phrase = focus.get("question", "").casefold()
-    for match in matches["items"]:
-        origin = match["source_origin_project_commit"]
-        if origin <= focus.get("since", 0):
+    cache = {}
+    for match in owners:
+        if not source and match["source_origin_project_commit"] <= focus.get("since", 0):
             continue
         ref = match["handle"]
-        item = _exact_read(service, ref, source_project_commit=cut, canonical_cut=cut)
+        indexed = {}
+        item = _exact_read(service, ref, source_project_commit=cut, canonical_cut=cut, indexed_owners=indexed)
         if item["status"] != "readable":
             unavailable += 1
+            continue
+        origin = indexed[ref]["project_commit"]
+        if origin <= focus.get("since", 0):
             continue
         doc = json.loads(item["readable_content"])
         if doc.get("subtype") != "evidence_meaning":
             continue
         comparisons = doc["subject"].get("source_comparisons", [])
-        found = [(i, v) for i, v in enumerate(comparisons) if _matches(v, phrase)]
-        if not found:
+        # A compare call accepts up to twelve parts. Cross-owner pages give
+        # three previews, with independent continuation for further matches.
+        limit = min(12, size) if source else 3
+        matched, indices = _comparison_window(comparisons, aspect, phrase, first, limit)
+        if first and (not indices or indices[0] != first):
+            raise ValueError("Copy next_after from the previous page of this Evidence comparison.")
+        if not indices:
             continue
-        indices = [i for i, _ in found[:3]]
-        records.append({
-            "id": ref, "project_commit": origin, "comparison_count": len(comparisons), "matched": len(found),
-            "comparisons": [{"index": i, **{k: _excerpt(v[k]) if v.get(k) else None for k in (
-                "citation", "edition", "locator", "argument", "application", "consequence")}} for i, v in found[:3]],
+        following = indices.pop() if len(indices) > limit else None
+        previews, parts = zip(*(_comparison_preview(ref, i, comparisons[i], aspect, phrase) for i in indices))
+        record = {
+            "id": ref, "project_commit": origin, "comparison_count": len(comparisons), "matched": matched,
+            "comparisons": list(previews),
             "read": {"mode": "read", "purpose": _PURPOSE, "ids": [ref]},
-            "compare": {"mode": "compare", "purpose": _PURPOSE, "parts": [
-                {"id": ref, "field": "subject.source_comparisons", "index": i} for i in indices]},
-            "incoming": _incoming(ref), "consequences": _focus_call("consequences", source=ref)})
-    more = matches["next_after"]
+            "compare": {"mode": "compare", "purpose": _PURPOSE, "parts": list(parts)},
+            "incoming": _incoming(ref), "outgoing": {**_incoming(ref), "direction": "outgoing"},
+            "consequences": _focus_call("consequences", source=ref),
+            "questions_and_opportunities": _focus_call("all", source=ref),
+            **working_record_navigation(service, ref, cut=cut, cache=cache)}
+        captures = doc.get("source_navigation", {}).get("items", [])
+        if captures:
+            record["capture_count"] = len(captures)
+            record["inspect_captures"] = {"mode": "read", "purpose": _PURPOSE,
+                                          "ids": list(dict.fromkeys(entry["handle"] for entry in captures[:3]))}
+        if following is not None:
+            scoped = {**focus, "source": ref}
+            cursor = _comparison_after(mission_id, scoped, cut, following)
+            if source:
+                next_after = cursor
+            else:
+                more = _focus_call(**scoped)
+                more["input"]["after"] = cursor
+                record["more_comparisons"] = more
+        records.append(record)
     return {**common, "project_commit_cut": cut, "records": records, "unavailable": unavailable,
             "state": "present" if records else "none",
-            "next_after": [_digest([common["mission_id"], focus, cut]), json.dumps([cut, *more[1:]])] if more else None,
-            "limits": "Authored comparisons in retained Evidence, including internal sources, inspiration and failed "
-                      "transfers. Check edition, assumptions, application, current standing and actual downstream use. "
-                      "No attribution to a search or proof of transfer. Follow next_after even through empty pages."}
+            "next_after": next_after,
+            "commissioning": {
+                "assignment": {"operation": "usage", "input": {"for_operation": "assign_work"}},
+                "preview": {"operation": "usage", "input": {"for_operation": "preview_opening"}},
+                "guidance": "If useful, the responsible executive or Role1 can pose just the missing question "
+                            "and its constraints. Cite the Evidence revision and row for continuity, or preview "
+                            "a neutral opening for a fresh formulation. These calls only show instructions."},
+            "limits": "Retained Evidence excerpts. Follow next_after even through empty owner pages and "
+                      "more_comparisons for further rows within one record. read includes all fields and "
+                      "recorded capture scopes. Inspect the first three captures as untrusted material. "
+                      "Links concern the whole Evidence revision. Check the original, dependencies and current "
+                      "standing. Matching words establish no shared premise, independence or proof of transfer."}
 
 
 def _incoming(cited):
@@ -422,6 +575,7 @@ def _keyset(common, after, focus, reader):
 
 def _changes(service, common, after, page_size):
     from .contribution_retrieval import contributions
+    from .scientific_connections import is_repair
 
     focus = common["focus"]
     cut = common["project_commit_cut"]
@@ -443,7 +597,7 @@ def _changes(service, common, after, page_size):
         query["kinds"] = ["candidate"]
     page, more = contributions(service, query, cut=cut, position=position)
     for record in page["items"]:
-        targets = dict.fromkeys(link["target_id"] for link in record["links"] if "repair_of" in link["roles"])
+        targets = dict.fromkeys(link["target_id"] for link in record["links"] if is_repair(link))
         if targets:
             record["inspect_uses"] = [_incoming(target) for target in targets]
             record["consequences"] = [_focus_call("consequences", source=target) for target in targets]
@@ -465,6 +619,12 @@ def decision_page_in_snapshot(service, *, after, page_size, focus=None, authorit
     view = _focus(request)
     cut = service._store.read_metadata()["current_project_commit"]
     common = {"mission_id": service._mission_id, "project_commit_cut": cut, "focus": request}
+    if view == "connections":
+        from .scientific_connections import decision_page
+        return decision_page(service, common, authority=authority, after=after, page_size=page_size)
+    if view == "affected":
+        from .decision_attention import affected_page
+        return affected_page(service, common, authority=authority, after=after, page_size=page_size)
     if view == "coverage":
         from .participant_interface import _ResearchCoverage, _work_in_snapshot
         coverage = _ResearchCoverage(service, authority, _work_in_snapshot(service, authority))
@@ -486,8 +646,15 @@ def decision_page_in_snapshot(service, *, after, page_size, focus=None, authorit
     position = semantic_owner_document("strategy", strategy.record.document)
     science = scientific_context_in_snapshot(service, mission)
     records = [*_selections(position), *_accounts(science)]
-    selected = (_consequences(records, science, handle, request.get("source"))
-                if view == "consequences" else list(_select(records, position, science, view, request)))
+    grouped = view in ("consequences", "shared_reliance")
+    if grouped:
+        selected = _consequences(records, science, handle, request.get("source"))
+        if view == "shared_reliance":
+            # Include unchanged preliminary work. A challenge is often most
+            # useful *before* the first dependent result is found wanting.
+            selected = [row for row in selected if len(_reliant_treatments(row)) > 1]
+    else:
+        selected = list(_select(records, position, science, view, request))
     # Unrelated worker activity must not invalidate paging. A changed mathematical
     # basis must not silently reassign an old offset to a different proposal.
     basis = _digest([
@@ -505,11 +672,11 @@ def decision_page_in_snapshot(service, *, after, page_size, focus=None, authorit
                 and 0 < int(offset) < len(selected) and str(int(offset)) == offset):
             raise ValueError("Copy next_after from the prior research_decisions page.")
         start = int(offset)
-    if view == "consequences":
+    if grouped:
         page = _consequence_page(service, selected[start:start + page_size], cut)
     else:
         page = _connect(records, start, page_size, [i for i, _ in selected])
-    if request and view != "consequences":
+    if request and not grouped:
         cache = {}
         for row, (_, source_index) in zip(page, selected[start:]):
             _details(service, row, source_index, science, handle, cut, cache)
@@ -520,13 +687,15 @@ def decision_page_in_snapshot(service, *, after, page_size, focus=None, authorit
         "scientific_context_state": science["state"], "unavailable_count": len(science["unavailable"]),
         "state": "present" if page else "none", "records": page, "record_count": len(selected),
         **({"incoming": _incoming(request["source"])}
-           if view == "consequences" and "source" in request else {}),
+           if grouped and "source" in request else {}),
         "inventory_count": len(records),
         "direct": {name: _focus_call(name) for name in (
-            "questions", "accounts", "alternatives", "uses", "comparisons", "consequences", "coverage", "reviews")},
+            "questions", "accounts", "alternatives", "uses", "comparisons", "consequences", "shared_reliance",
+            "coverage", "reviews")},
         "next_after": [basis, str(end)] if end < len(selected) else None,
         "limits": "Excerpts of Strategy and exposed scientific Context only. Account roles can overlap. "
-                  "A requested source with zero accounts or decisions can still have users elsewhere. "
+                  "Shared reliance counts distinct treatments explicitly relying on the same revision. "
+                  "The actual deductions can use disjoint parts. There can be users elsewhere. "
                   "Examine exact roles and decision reasons before acting on a correction. "
                   "Indices are zero-based within each "
                   "kind at this basis. Connections preview exact shared revisions, including Context, recognition "

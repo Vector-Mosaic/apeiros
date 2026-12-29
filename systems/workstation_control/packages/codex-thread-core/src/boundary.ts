@@ -1608,6 +1608,28 @@ function nativeAgentRoleThreadConfig(
   }))
 }
 
+// The native default for persistent reasoning is ExplicitRequestOnly. This
+// Mission already commissions substantive parallel work at the root. Deliver
+// that standing request in the same native mode slot on creation and resume,
+// including a change from the default in an existing thread's world state.
+// The mode also reaches descendants, so its depth boundary is essential.
+function managedDelegationThreadConfig(managed: ManagedParticipantRequest, effort: string) {
+  const enabled = managed.allowInternalHelpers !== false
+  return {
+    'agents.enabled': enabled,
+    'features.multi_agent': enabled,
+    'features.multi_agent_v2.enabled': enabled,
+    'features.goals': managed.mode === 'goal',
+    ...(enabled && managed.mode === 'turn' && managed.continuation?.owner === 'apeiros' && effort === 'persistent'
+      ? { 'features.multi_agent_v2.multi_agent_mode_hint_text': [
+        'The Mission explicitly requests proactive parallel work by its appointed root participant. This replaces earlier root guidance to wait for an individual delegation request.',
+        'At the root, use direct helpers for distinct substantial work whenever that materially advances your assignment. Keep making progress yourself. Reassess new opportunities as results arrive, including after interruptions. Avoid duplication and busywork.',
+        'Check results before repeating any effect. Use followup_task for the remaining work of an idle helper. send_message alone only queues mail. A new independent task can go to a new helper.',
+        'If you are a helper, do your own assigned work and return it to the parent. Do not spawn or delegate further.',
+      ].join(' ') } : {}),
+  }
+}
+
 function goalDelegationThreadConfig(): Record<string, boolean | number> {
   return {
     'features.multi_agent_v2.enabled': false,
@@ -5968,11 +5990,29 @@ export class CodexAppServerBoundary
         if (managed.commands.get(operation.itemId)?.processId !== operation.processId) throw new Error('command has no registration in the current Session after physical exit')
       }
     }
-    if (!['poll', 'write', 'interrupt', 'sigterm', 'terminate', 'readOperation'].includes(operation.action)) throw new Error('invalid managed command action')
+    if (!['poll', 'write', 'interrupt', 'interruptOwned', 'sigterm', 'terminate', 'readOperation'].includes(operation.action)) throw new Error('invalid managed command action')
     if (operation.action === 'write' && (typeof operation.chars !== 'string' || operation.chars === '')) throw new Error('managed command write requires explicit nonempty chars')
     if (operation.action !== 'write' && operation.chars !== undefined) throw new Error('chars are only valid for managed command write')
     if (operation.expectedSourceCommand !== undefined) requireNonEmpty(operation.expectedSourceCommand, 'expectedSourceCommand')
-    if (['write', 'interrupt', 'sigterm', 'terminate'].includes(operation.action)) requireNonEmpty(operation.custodyId, 'custodyId')
+    if (['write', 'interrupt', 'interruptOwned', 'sigterm', 'terminate'].includes(operation.action)) requireNonEmpty(operation.custodyId, 'custodyId')
+    if (operation.action === 'interruptOwned') {
+      const actor = operation.requester
+      if (!actor || typeof actor !== 'object' || Array.isArray(actor)
+        || Object.keys(actor).some(key => !['threadId', 'custodyId', 'turnId', 'callId'].includes(key))) {
+        throw new Error('live command interruption requires the exact calculation requester')
+      }
+      for (const key of ['threadId', 'custodyId', 'turnId', 'callId'] as const) requireNonEmpty(actor[key], 'requester.' + key)
+      const requester = this.managedParticipant(actor.threadId)
+      if (managed.internalHelperClosed || requester.internalHelperClosed
+        || managed.lifecycle === 'retired' || requester.lifecycle === 'retired'
+        || managed.custodyId !== operation.custodyId || requester.custodyId !== actor.custodyId
+        || requester.identity.executionId !== managed.identity.executionId
+        || (requester !== managed && requester.internalHelperParentThreadId !== undefined)) {
+        throw new Error('live command interruption requires the launching member or current root in the same original custody')
+      }
+    } else if ('requester' in operation) {
+      throw new Error('requester is exclusive to interruptOwned')
+    }
     const custodyId = operation.custodyId ?? managed.custodyId
     if (!custodyId) throw new Error('managed command requires a bound native Session')
     const identity = { executionId: managed.identity.executionId, custodyId, operationId: operation.operationId }
@@ -5985,7 +6025,7 @@ export class CodexAppServerBoundary
             ...(operation.expectedSourceCommand === undefined ? {} : { expectedSourceCommand: operation.expectedSourceCommand }) }
           : operation
         const result = extractResult(await this.request('thread/managed/command', {
-          threadId, executionId: managed.identity.executionId, ...wire, custodyId,
+          ...wire, threadId, executionId: managed.identity.executionId, custodyId,
         }, undefined, 'managed original command control'))
         if (result?.executionId !== identity.executionId || result.custodyId !== custodyId || result.operationId !== identity.operationId ||
             !['completed', 'pending', 'absent'].includes(result.state)) throw new Error('managed command returned an invalid operation identity or state')
@@ -6304,6 +6344,7 @@ export class CodexAppServerBoundary
       latestTurn, control,
       pendingOwnerOperations: managed.pendingOwnerCalls.size + (runtime ? runtime.pendingMaterials.size
         : helper ? [...helper.runtime.pendingMaterials.keys()].filter(id => helper.runtime.materials.get(id)?.childThreadId === threadId).length : 0),
+      ...(runtime?.pendingMaterials.size ? { pendingHelperCaptures: this.pendingHelperCaptures(runtime) } : {}),
       uncertainInputs: [...managed.inputs.entries()].filter(([, input]) => input.result.state === 'uncertain').map(([id]) => id),
     }
   }
@@ -6370,14 +6411,25 @@ export class CodexAppServerBoundary
     return { result, nextCursor }
   }
 
+  private pendingHelperCaptures(runtime: GoalRuntime): number {
+    let count = 0
+    for (const id of runtime.pendingMaterials.keys()) {
+      const material = runtime.materials.get(id)
+      if (material && material.rootThreadId === runtime.threadId && material.childThreadId !== runtime.threadId
+          && (material.materialKind === 'output' || material.materialKind === 'assignment')) count++
+    }
+    return count
+  }
+
   /** Direct root mail and hold/release requests use the same queue. Native
    * helper mail can still start a turn independently, so the native owner
    * must compare the predecessor under its turn lock at submission. */
   private continuationStillAllowed(runtime: GoalRuntime, managed: ManagedParticipantRecord, after: ContinuationPredecessor,
-    inputRevision: number | undefined): boolean {
+    inputRevision: number | undefined, ordinary: boolean): boolean {
     if (this.activeGoals.get(runtime.threadId) !== runtime || runtime.managed !== managed || runtime.stopping ||
         runtime.activeTurnId !== null || managed.lifecycle !== 'active' || managed.custodyId !== after.custodyId ||
-        managed.pendingHolds || managed.inputRevision !== inputRevision || managed.unsubmittedInitialTurnSha256 || runtime.pendingMaterials.size ||
+        managed.pendingHolds || managed.inputRevision !== inputRevision || managed.unsubmittedInitialTurnSha256 ||
+        (runtime.pendingMaterials.size && (!ordinary || this.pendingHelperCaptures(runtime) !== runtime.pendingMaterials.size)) ||
         (managed.lastStartedTurnId !== undefined && managed.lastStartedTurnId !== after.turnId) ||
         this.options.mayReleaseManagedParticipant?.() === false) return false
     for (const entry of managed.inputs.values()) if (entry.result.state === 'uncertain') return false
@@ -6439,6 +6491,8 @@ export class CodexAppServerBoundary
     if (input.inputKind !== undefined && input.inputKind !== 'runtime_policy') throw new Error('unknown managed input kind')
     const active = options.activeHelperTurn
     const after = validateContinuationClaim(managed, input, options)
+    // Only a compare-and-start after a completed root can overlap child capture.
+    const ordinary = !!options.afterCompletedTurn?.turnId
     if (active && (!managed.internalHelperParentThreadId || input.inputKind !== undefined || options.requireHeld
         || options.prepared || !options.onPrepared || !active.turnId || !active.custodyId)) {
       throw new Error('active helper notices require the original child turn and its canonical receipt owner')
@@ -6461,7 +6515,7 @@ export class CodexAppServerBoundary
       const runtime = binding?.runtime
       if (!runtime || runtime.stopping || ['retired', 'retiring'].includes(managed.lifecycle)) return result
       const control = await this.nativeManagedControl(managed, 'read')
-      if (after && !this.continuationStillAllowed(runtime, managed, after, inputRevision)) return result
+      if (after && !this.continuationStillAllowed(runtime, managed, after, inputRevision, ordinary)) return result
       if (active && (control.held || managed.internalHelperClosed || managed.custodyId !== active.custodyId
           || control.custodyId !== active.custodyId || binding?.descendant?.parentThreadId !== managed.internalHelperParentThreadId
           || binding?.descendant?.status !== 'active' || binding.descendant.activeTurnId !== active.turnId)) return result
@@ -6518,7 +6572,7 @@ export class CodexAppServerBoundary
       let predecessor: ContinuationPredecessor | undefined
       if (after || (managed.continuation && !turnId)) {
         predecessor = await this.readContinuationPredecessor(runtime, managed, control, after, options.afterInterruptedTurn)
-        if (!predecessor || !this.continuationStillAllowed(runtime, managed, predecessor, after ? inputRevision : managed.inputRevision)) return result
+        if (!predecessor || !this.continuationStillAllowed(runtime, managed, predecessor, after ? inputRevision : managed.inputRevision, ordinary)) return result
       } else if (managed.continuation) {
         if (control.managedContinuation !== 'compare_and_start_v1' || control.unsupportedReason) return result
         await this.checkContinuationGoal(managed)
@@ -6535,7 +6589,7 @@ export class CodexAppServerBoundary
         if (method !== 'turn/start' || await after.admit() !== true) return result
         // A positive Host claim precedes native submission. Preserve affirmative
         // non-submission only for this claim, never for a prior pending operation.
-        if (!this.continuationStillAllowed(runtime, managed, after, inputRevision)) {
+        if (!this.continuationStillAllowed(runtime, managed, after, inputRevision, ordinary)) {
           const declined = { ...result, notSubmitted: true as const, reason: 'continuation admission changed before native dispatch' }
           managed.inputs.set(input.deliveryId, { ...original, result: declined })
           return declined
@@ -6946,8 +7000,7 @@ export class CodexAppServerBoundary
               enabled,
             ]),
           ),
-          ...(managed ? { 'agents.enabled': managed.allowInternalHelpers !== false, 'features.multi_agent': managed.allowInternalHelpers !== false,
-            'features.multi_agent_v2.enabled': managed.allowInternalHelpers !== false, 'features.goals': managed.mode === 'goal' }
+          ...(managed ? managedDelegationThreadConfig(managed, request.reasoningEffort)
             : { ...goalDelegationThreadConfig(), ...nativeAgentRoleThreadConfig(request.nativeAgentRoles) }),
           ...goalCapabilityThreadConfig(
             request.selectedCapabilities,
@@ -7199,8 +7252,7 @@ export class CodexAppServerBoundary
               enabled,
             ]),
           ),
-          ...(managed ? { 'agents.enabled': managed.allowInternalHelpers !== false, 'features.multi_agent': managed.allowInternalHelpers !== false,
-            'features.multi_agent_v2.enabled': managed.allowInternalHelpers !== false, 'features.goals': managed.mode === 'goal' }
+          ...(managed ? managedDelegationThreadConfig(managed, request.reasoningEffort)
             : { ...goalDelegationThreadConfig(), ...nativeAgentRoleThreadConfig(request.nativeAgentRoles) }),
           ...goalCapabilityThreadConfig(
             request.selectedCapabilities,

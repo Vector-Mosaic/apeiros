@@ -864,6 +864,12 @@ export class HostWorkspaceExecutionRunner {
     custodyId: string,
     op: ManagedParticipantCommandOperation,
   ): Promise<ManagedParticipantCommandOutcome> {
+    if (op.action === 'interruptOwned') {
+      // This backend has no original Codex callback and custody binding.
+      // Do not degrade a requested live interrupt into a poll or PID signal.
+      return { executionId, custodyId: op.custodyId, operationId: op.operationId,
+        state: 'absent', reason: 'live_calculation_requester_unavailable', result: null }
+    }
     const run = this.runs.get(op.itemId)
     if (!run || run.meta.processId !== op.processId) {
       return {

@@ -73,10 +73,10 @@ def validate_chain(document: dict, project: str, mission: str, physical_root: st
         raise WorkspaceIntegrityError("Discovery transfer enrollment is for another physical Store")
 
 
-def enrolled_lineage(service: Any, physical_root: str) -> dict | None:
+def enrolled_lineage(service: Any, physical_root: str, *, refresh: bool = False) -> dict | None:
     key = (service.project_id, service._mission_id, physical_root)
     cached = getattr(service, "_discovery_transfer_enrollment", None)
-    if isinstance(cached, tuple) and cached[0] == key:
+    if not refresh and isinstance(cached, tuple) and cached[0] == key:
         return cached[1]
     document = read_enrollment(enrollment_path(*key))
     if document is not None:

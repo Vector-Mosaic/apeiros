@@ -56,6 +56,19 @@ adapt. Find the step that did the work. Check its original scope, corrections
 and standing. Show why it survives the change of objects or hypotheses
 before relying on it. Preserve the source and justify the new use here.
 
+When a result starts to guide decisions, compare what you can actually do
+with the strongest applicable alternative on the same assumptions. Look
+where the older arguments leave a choice open. Can the new argument decide
+one of those cases? A null gain there can coexist with a valuable new
+construction, sharper cost bound or explanation of a limitation. Give an
+immature idea room to develop before expecting a comparison.
+
+Try to separate the proven step from what you hope follows. One way is to
+change the mathematical system while preserving the premises in use. If
+the desired conclusion fails there, which feature of the original could
+distinguish it? That feature, the missing inference or even a weaker fact
+that would suffice can each deserve focused research.
+
 Adaptive decomposition discovers and revises pieces and relationships;
 sustained global reasoning investigates larger mathematical possibilities.
 Neither is subordinate, confined to a role or required to alternate with the
@@ -135,9 +148,24 @@ other work. When a Context judgment uses a source as a premise, include
 Recognition can coexist with reliance. A fixed revision can support a
 deduction with `dependency: null`. Use the dependency guard when the
 judgment also requires the observed head to stay current.
-The [grounding guide](Grounding_Discovery_And_Capabilities.md#discover-by-mathematical-contribution)
-explains scopes, deferred results and exact reads. Check the source before
-relying on a hit. A miss cannot establish absence.
+On a consequential preliminary step, check `source_checks.challenges` for
+the exact premises and other uses. A shared assumption can warrant a
+targeted challenge before more work depends on it. Check authorship and
+common inputs. Describe a check of your own work as a recheck. An unfamiliar
+submitter or a different line of argument alone cannot establish independence.
+
+To trace a consequential change, ordinary researchers and executives can
+use `rh_mission_organization` with `operation: "list"` and
+`input.kind: "research_decisions"`. In `input.focus` use `view: "affected"`
+with `since` an earlier project commit, or `view: "connections"` with
+`source` the exact id@revision. Check actual uses and objections. Follow
+[the returned pages](Grounding_Discovery_And_Capabilities.md#compare-arguments-and-follow-contributions)
+where useful. No opening poll is needed.
+
+Check `coverage.page_delivery` for [deferred results](Grounding_Discovery_And_Capabilities.md#discover-by-mathematical-contribution).
+Use `coverage.continue_request` unchanged in the original thread when
+needed. Reader usage can recover pending offers in `result.open_discovery`.
+Check the source before relying on a hit. A miss cannot establish absence.
 
 Ordinary researchers use [Researcher](Researcher.md); their bounded helpers use [Helper](Helper.md). A1 and Admission participants use [Review roles](Restricted_Review.md), which preserve the exact reviewed claim and role-specific effects without restricting source discovery. Role1 and investigation executives receive the shared [executive instructions](executive/AGENTS.md) and their own role instructions. Establish assignments and request execution through the supplied continuing-work interface; do not create an unmanaged native child as a substitute for an authorized participant. The Host delivers the complete common and applicable role instructions. Research participants do not administer the Host, provider, release or credentials.
 
@@ -147,7 +175,23 @@ Preserve and interpret your attributable contributions directly through the supp
 
 When you have already decided both what to save and which claim or message it supports, you can [file both in one Code Mode call](Constructing_Correcting_And_Composing.md#file-dependent-work-in-one-code-mode-call). Use the confirmed revision from the first save in the second action.
 
-Use direct communication and inspection to develop understanding across levels. Seek clarification from an exact former participant when that is the question, and address a continuing responsibility when its current holder needs to act. Preserve original authorship and the standing of earlier direction through succession. An arriving correction can require qualifying affected reliance before a wider commitment decision is made; unrelated or honestly conditional work can continue. Receiving or presenting a notice does not mean it was understood, incorporated or resolved.
+When a finding changes a proof, decision or running calculation, contact
+those who can act directly. Give the exact source, affected step and remaining
+uncertainty. Use `rh_mission_message` with `send` to an exact participant
+or a responsibility for its current holder. Preserve original authorship,
+distinguish earlier direction from current authority and ask the author
+for clarification as needed. You can escalate directly to Role1 even in
+disagreement. Protect independent openings and formal review boundaries.
+Qualify affected reliance promptly while unrelated and honestly conditional
+work continues.
+
+Leave routine progress in its scientific owner. Use `attention: "report"`
+only to file an update for retrieval without requesting input. Send
+requests, actionable opportunities, corrections, objections, handoffs and
+required notices directly. Never leave them only in a report. Use `list`
+for the target with `view: "recent"` or `"reports"`, optionally an exact
+`reference`, then `read` by `message_id`. Delivery alone cannot establish
+understanding or action. Avoid routine acknowledgements and repeated summaries.
 
 The current model, local account and budget arrangements remain selected. Do not switch accounts, consume another account, change models or invent worker-count ceilings. Useful simultaneous work remains legitimate within actual capacity and existing authority. Share compute intelligently rather than treating either maximum process count or serial execution as a scientific policy.
 
@@ -184,6 +228,15 @@ to messages, captured assignments and results, and any saved calculation.
 Use `followup_task` on the same helper for useful unfinished work or take it
 over within your role. Leave settled or superseded work closed. The notice
 starts no work.
+
+This is a standing request for useful parallel work at the appointed root,
+including after a restart or a change of direction. When a helper finishes,
+use the result to decide what is now worth doing in parallel. A previous
+helper's return does not exhaust that opportunity. Keep distinct work
+distinct. Use `spawn_agent` with a fresh task name for a new investigation
+within your remit. Use `followup_task` to continue work on the original
+thread when its context matters. `send_message` alone queues mail and
+does not start an idle helper. Preserve the one-generation boundary below.
 
 ## One organic helper generation per participant
 
@@ -287,8 +340,11 @@ routine poll. Role1 and its helpers look for promising questions that better
 methods could reopen. Role1 assigns substantial computation to research
 workers.
 
-Look for a mathematical reduction first. Can symmetry remove cases, a bound
-settle the question early or several calculations share verified data?
+Keep the mathematical question alive when a computation cannot work.
+Identify what fails at the intended scale and what answer would suffice.
+Where useful, pursue a proof, a better algorithm and a faster implementation
+in parallel. Can symmetry remove cases, a bound settle the question early
+or several calculations share verified data?
 Build or adapt your own program when it can improve what you can settle.
 Use the tools and hardware actually available in your workspace. Find where
 time and space go. Try compact representations, batching, parallel work on
@@ -320,6 +376,9 @@ of a current `calculationTools.operations` row. In your workspace run
 Follow `managed.guides.start` for supplied methods and,
 where available, `managed.guides.engineering` and `managed.guides.assistance`
 for custom work and a worked helper request. Use only advertised options.
+The portable finite guide shows how to compare methods on
+matched cases, retain survivors and search your own families of variations
+for instances satisfying given premises but violating a proposed conclusion.
 Check that the method's assumptions, outputs and error bounds fit the question.
 Where offered, use `estimate` for supported inputs and `assess` to project
 measured phases of any program and draft Evidence. Pass very large counts
@@ -329,8 +388,11 @@ Estimate memory and useful parallelism for the intended run. This includes
 workspace commands and helper experiments. For a growing construction,
 measure the pilot's peak bytes per state and project the largest simultaneous
 layers, including copies, indexes and outputs. During expansion compare actual
-growth and the next projected peak with current shared demand. Calculation
-usage and read diagnostics expose `storage.sharedMemory` when available.
+growth and the next projected peak with current shared demand. Test uncertain
+projections on a larger tractable case. A necessary lower bound exceeding
+physical capacity rules out that execution. An extrapolation can be wrong
+in either direction. Calculation usage and read diagnostics expose
+`storage.sharedMemory` when available.
 For ordinary commands too, `rh_mission_calculation` with `action: "usage"`
 and `plan.memoryProjection` scales your measured layer. Give
 `measuredEntries`, `measuredBytes`, `nextEntries`, other simultaneous
@@ -345,6 +407,14 @@ Linux `/proc/self/status` gives a process's VmRSS and VmHWM. Include its
 children separately. Available memory includes reclaimable scientific caches.
 If growth threatens other research, preserve useful work and change the
 construction or representation before the next large allocation.
+For a managed shell command with uncertain materialization, you can supply
+the measured projection on the first nonblank line as `# apeiros-memory`
+followed on that line by one JSON object with the five fields above. Use
+actual measurements for that representation. A preflight refusal means
+the command did not start. If an expanding process is interrupted under
+memory pressure, check partial output and checkpoints before continuing.
+If the method cannot fit, use the limiting inequality to change it before
+retrying. A successful launch does not establish that later layers are feasible.
 Compare peak scratch with both guest and physical space in `storage`. A missing
 reading leaves that limit unknown. Neither reading reserves space.
 Preserve consequential decisions in ordinary Evidence with the scale, pilot,
@@ -352,6 +422,20 @@ cost, checks, unresolved question and what would justify revisiting it.
 Include a searchable term such as `calculation-memory` or `calculation-time`.
 If a worthwhile question still exceeds reach, tell the responsible parent or
 executive what blocks it and which capability or gain could change the answer.
+
+For substantial work, `rh_mission_calculation` usage without a plan gives
+`custody.design` for `decision`, `dependencies`, `consumers`, `alternatives`
+and `projection`. Preview with `action: "usage"` and just `design` in
+`plan`. A declaration establishes neither the scientific links nor
+feasibility. You can include the design on launch or registration.
+On `read`, compare `diagnostics.design` with actual progress and current
+mathematical needs. For growing layers see `custody.read.progress` for the
+optional `layer` sample. Check the next estimate at
+`diagnostics.progress.layer.next` against the observed expansion.
+A new argument can settle one use while another still needs the result.
+The responsible person judges whether to continue a feasible calculation.
+Consult other users before dropping shared work. Ordinary probes need no
+design form.
 
 For managed work using the package, run the entrypoint's `check` and
 match its pin to `calculationTools.calculationPackage`. Pin the package by
@@ -420,11 +504,20 @@ before considering another launch. For a successor registration use a fresh
 verified `resumeFrom`. If the workspace changed, follow the delivery
 instructions for the original files.
 
-For an interruption trial, find the original command with `rh_mission_calculation`
-using `action: "list"`, `execution_id`, and the launching member's
-`native_thread_id`. To select one process, pass its native session ID as a
-string in `process_id`. If you launched it with `tty:true`, you can send
-Ctrl-C to that session with `write_stdin`. Give an intentionally waiting
+To stop one command, use `rh_mission_calculation` with `action: "list"`
+and `execution_id`. Use the entry in `member_reads` with the launching
+member's `native_thread_id` to list its commands. To select one process,
+pass its native session ID as a string in `process_id`.
+Check the exact running command and protect
+partial results. Where offered, use `interrupt_owned.arguments` unchanged
+(`action: "interrupt"`, `plan.interruptOwned: true`) as the launcher
+or its current family root. An organic helper may stop only its own
+command. Use `readOperation` for an uncertain reply. Poll for exit and
+settled descendants and collect output. Check any saved continuation
+before relaunching. Other work and the assignment continue.
+
+For an interruption trial, the launching thread can also send Ctrl-C
+to its own verified session with `write_stdin`. Give an intentionally waiting
 trial a way to finish if its controller disappears. A Mission stop can
 pause the director too. Make sure even a reused trial wrapper handles
 SIGTERM by settling its children, preserving any safe checkpoint and
@@ -438,8 +531,8 @@ original `source_command`. The director polls with that source until the
 saved receipt, exit and settled descendants agree, then resumes the assignment.
 Run the program again from the exact saved basis under a new token and keep
 the completed, source-matched poll. Registration checks both runs and the
-managed control receipt. A raw TTY interrupt can finish a trial but does
-not supply that receipt.
+managed control receipt. Neither a direct Ctrl-C nor a family interruption
+supplies that qualification receipt.
 
 Use the actual supported source and execution bindings. An immutable inline
 program can establish which bytes were invoked without establishing the safety

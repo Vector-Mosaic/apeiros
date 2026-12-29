@@ -55,6 +55,21 @@ const PROVIDERS = [
   })),
 ]
 const BEARER_ALPHABET = /^[A-Za-z0-9._~+/=-]$/
+
+// Only rule out starts. Every possible first pair, including a PEM opening
+// inside a word, goes through the original state machine. Folding ASCII bit
+// 5 aliases additional punctuation too, which merely gives us false positives.
+function foldedPair(first: number, second: number): number {
+  return (first | 32) * 128 + (second | 32)
+}
+const possiblePair = new Uint8Array(128 * 128)
+for (const prefix of [
+  ...PRIVATE_MARKERS.map(({ begin }) => begin), ...PROVIDERS.map(({ prefix }) => prefix),
+  ...FIELD_PREFIXES, 'bearer',
+]) {
+  possiblePair[foldedPair(prefix.charCodeAt(0), prefix.charCodeAt(1))] = 1
+}
+
 const HORIZONTAL_SPACE = /^[ \t]$/
 const SCALAR_END = /^[\s,;&|}\])"']$/
 
@@ -116,9 +131,28 @@ export class ObservationTextSanitizer {
   push(chunk: string): ObservationTextScrubResult {
     if (this.finished) throw new Error('observation_sanitizer_finished')
     const result = this.result()
-    // Feed bounded slices internally even if the source supplied a huge chunk.
-    for (const character of chunk) {
-      this.pending += character
+    let offset = 0
+    while (offset < chunk.length) {
+      // Emit ordinary ASCII spans without testing every marker per character.
+      // Leave lookahead across chunks, non-ASCII (including split surrogates)
+      // and all in-progress prefixes and values to the scalar scanner.
+      if (!this.pending && this.mode.kind === 'normal') {
+        let end = offset
+        while (end + 1 < chunk.length) {
+          const first = chunk.charCodeAt(end)
+          const second = chunk.charCodeAt(end + 1)
+          if ((first | second) >= 128 || possiblePair[foldedPair(first, second)]) break
+          end += 1
+        }
+        if (end > offset) {
+          result.text += chunk.slice(offset, end)
+          this.previous = chunk[end - 1]
+          offset = end
+        }
+      }
+      const next = offset + (chunk.codePointAt(offset)! > 0xFFFF ? 2 : 1)
+      this.pending += chunk.slice(offset, next)
+      offset = next
       this.drain(false, result)
     }
     result.pendingChars = this.pendingChars

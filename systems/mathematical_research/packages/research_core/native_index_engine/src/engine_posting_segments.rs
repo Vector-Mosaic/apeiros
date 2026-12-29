@@ -3,7 +3,7 @@
 use super::engine_frozen_owner_set::{FrozenOwnerSet, admitted};
 use super::*;
 use crate::native_save_scratch::AssignmentMap;
-use crate::posting_segments::{LOOKUP_BATCH_KEYS, Segments};
+use crate::posting_segments::{LOOKUP_BATCH_KEYS, ProbeWork, Segments, identity};
 use std::collections::VecDeque;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -96,6 +96,48 @@ const BATCH_BYTES: usize = 1024 * 1024;
 // The lookup and merge batch sizes themselves are unchanged.
 const PENDING_KEYS: usize = 8 * LOOKUP_BATCH_KEYS;
 
+// The sortable codec concatenates self-delimiting components. Scope and
+// subject (owner and, for events, the full revision) do not vary between
+// field/gram rows for a given posting identity.
+pub(super) struct PostingIdentity {
+    scope: Vec<u8>,
+    subject: Vec<u8>,
+}
+
+impl PostingIdentity {
+    pub(super) fn new(scope: &[Value], subject: &[Value]) -> Result<Self> {
+        Ok(Self {
+            scope: model::encode_key(scope)?,
+            subject: model::encode_key(subject)?,
+        })
+    }
+
+    pub(super) fn key(&self, pair: &(String, String)) -> Result<Vec<u8>> {
+        let middle = model::encode_key(&[Value::String(pair.0.clone()), Value::String(pair.1.clone())])?;
+        Ok([self.scope.as_slice(), &middle, &self.subject].concat())
+    }
+
+    // Reuse requires an exact, already checked prefix and suffix, plus
+    // exactly two canonical string components. Escaped NULs and every
+    // unrecognized shape take the full typed decoder, never an exclusion.
+    pub(super) fn matches_plain_pair(&self, key: &[u8]) -> bool {
+        let Some(body) = key.strip_prefix(self.scope.as_slice())
+            .and_then(|rest| rest.strip_suffix(self.subject.as_slice()))
+            .and_then(|middle| middle.strip_prefix(b"s"))
+            .and_then(|text| text.strip_suffix(b"\0\0"))
+        else {
+            return false;
+        };
+        let Some(i) = body.iter().position(|&b| b == 0) else {
+            return false;
+        };
+        let Some(gram) = body[i..].strip_prefix(b"\0\0s") else {
+            return false;
+        };
+        !gram.contains(&0) && std::str::from_utf8(body).is_ok()
+    }
+}
+
 enum Preimage {
     Exact(Option<Vec<u8>>),
     Observed,
@@ -133,10 +175,23 @@ impl Update {
 
 #[derive(Debug, Default, PartialEq)]
 struct FrozenLookups {
+    restored_runs: u64,
     proved_absent: u64,
     physical: u64,
     normal_gaps: u64,
     excluded_windows: u64,
+    identity_restored_runs: u64,
+    identity_covered_runs: u64,
+    identity_eligible_keys: u64,
+    identity_proved_keys: u64,
+    identity_skipped_keys: u64,
+    identity_shadow_keys: u64,
+    identity_unproved_keys: u64,
+    identity_excluded_windows: u64,
+    identity_mixed_windows: u64,
+    identity_overlay_hits: u64,
+    identity_base_hits: u64,
+    probes: ProbeWork,
 }
 
 impl FrozenLookups {
@@ -162,6 +217,48 @@ impl FrozenLookups {
             &format!("ordinary_{name}_normal_census_windows"),
             self.excluded_windows,
         );
+        for (suffix, value) in [
+            ("bloom_probes", self.probes.bloom_probes),
+            ("bloom_rejections", self.probes.bloom_rejections),
+            ("hint_restored_runs", self.restored_runs),
+            ("hint_probes", self.probes.hint_probes),
+            ("hint_rejections", self.probes.hint_rejections),
+            ("normal_windows", self.probes.normal_windows),
+            ("scalar_keys", self.probes.scalar_keys),
+            ("wide_fallback_keys", self.probes.wide_fallback_keys),
+            ("identity_restored_runs", self.identity_restored_runs),
+            ("identity_covered_runs", self.identity_covered_runs),
+            ("identity_eligible_keys", self.identity_eligible_keys),
+            ("identity_proved_keys", self.identity_proved_keys),
+            ("identity_skipped_keys", self.identity_skipped_keys),
+            ("identity_shadow_keys", self.identity_shadow_keys),
+            ("identity_unproved_keys", self.identity_unproved_keys),
+            ("identity_excluded_windows", self.identity_excluded_windows),
+            ("identity_mixed_windows", self.identity_mixed_windows),
+            ("identity_overlay_hits", self.identity_overlay_hits),
+            ("identity_base_hits", self.identity_base_hits),
+        ] {
+            io.count(&format!("ordinary_{name}_{suffix}"), value);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Enabled,
+    Shadow,
+    Off,
+}
+
+impl Mode {
+    pub(super) fn selected() -> Self {
+        // A staging override can only remove accelerations. The installed
+        // runtime clears ambient overrides before admitting the release.
+        match std::env::var_os("RHX_ORDINARY_IDENTITY_MODE") {
+            None => Self::Enabled,
+            Some(value) if value == "shadow" => Self::Shadow,
+            Some(_) => Self::Off,
+        }
     }
 }
 
@@ -177,6 +274,23 @@ fn apply<I: pages::PageIo + ?Sized, T>(
 where
     T: Iterator<Item = Result<Update>>,
 {
+    apply_with(io, overlay, base, cut, name, frozen_owners, rows, Mode::selected(), identity::bank(name))
+}
+
+fn apply_with<I: pages::PageIo + ?Sized, T>(
+    io: &mut I,
+    overlay: &mut Segments,
+    base: Option<&pages::Root>,
+    cut: u64,
+    name: &str,
+    frozen_owners: Option<&FrozenOwnerSet>,
+    rows: T,
+    mode: Mode,
+    bank: Option<&[std::sync::atomic::AtomicU64]>,
+) -> Result<FrozenLookups>
+where
+    T: Iterator<Item = Result<Update>>,
+{
     let source = overlay.latest_cut();
     if source.checked_add(1) != Some(cut) {
         return Err("ordinary posting change does not succeed its selected role".into());
@@ -185,8 +299,23 @@ where
     let mut ready = VecDeque::new();
     let mut previous = None;
     let mut lookups = FrozenLookups::default();
+    let shadow = mode == Mode::Shadow;
+    let frozen_owners = frozen_owners.filter(|_| mode != Mode::Off);
     let normal = frozen_owners.and_then(|set| set.normal(name));
-    overlay.apply_sorted(io, cut, |io, segments| {
+    let mut coverage = normal.and_then(|set| {
+        use super::engine_frozen_owner_set::identity_digest;
+        let identify: fn(&[u8]) -> Option<[u8; 32]> = match name {
+            "current" => |key| identity_digest(key, "current"),
+            "events" => |key| identity_digest(key, "events"),
+            _ => return None,
+        };
+        identity::Coverage::begin(overlay, name, set.complete_pin?, bank, |root| set.covers(root), identify)
+    });
+    if let Some(proof) = &coverage {
+        lookups.identity_restored_runs = proof.restored_runs;
+        lookups.identity_covered_runs = proof.covered_runs;
+    }
+    let result = overlay.apply_ordinary(io, name, cut, mode == Mode::Enabled, |io, segments| {
         loop {
             if let Some(row) = ready.pop_front() {
                 return Ok(Some(row));
@@ -194,9 +323,7 @@ where
             let mut batch = Vec::new();
             let mut bytes = 0;
             while batch.len() < PENDING_KEYS && bytes < BATCH_BYTES {
-                let Some(row) = rows.next().transpose()? else {
-                    break;
-                };
+                let Some(row) = rows.next().transpose()? else { break };
                 if row.key.len() > pages::MAX_KEY_BYTES
                     || previous.as_ref().is_some_and(|p: &Vec<u8>| p >= &row.key)
                 {
@@ -210,73 +337,144 @@ where
                 return Ok(None);
             }
             let mut changed = vec![false; batch.len()];
-            let mut missing = Vec::new();
-            // Resolve the mutable state first, including explicit tombstones.
-            // Its subtree coverage and the frozen proof are independent.
-            let probes = batch
-                .iter()
-                .map(|row| row.key.as_slice())
-                .collect::<Vec<_>>();
-            // The pinned normal census covers a union of physical subtrees.
-            // A negative in the union applies to a surviving subtree only
-            // after the entire current summary matches one of its anchors.
-            // Mixed windows containing any possible hit descend normally.
-            let absent = frozen_owners.map(|set| {
-                probes.iter().map(|k| set.exclusions(k, name)).collect::<Vec<_>>()
-            });
-            let exclude = |root: &pages::Root, offset: usize, windows: &[pages::SeekWindow<'_>]| {
-                let (Some(set), Some(negative)) = (normal, absent.as_ref()) else {
-                    return false;
-                };
-                if set.covers(root) && windows.iter().all(|w| negative[offset + w.ordinal].normal) {
-                    lookups.normal_gaps += 1;
-                    lookups.excluded_windows += windows.len() as u64;
-                    return true;
+            let probes: Vec<_> = batch.iter().map(|row| row.key.as_slice()).collect();
+            let absent = frozen_owners.map(|set| set.batch_exclusions(&probes, name));
+            let mut retained = Vec::with_capacity(batch.len());
+            let mut indexes = Vec::with_capacity(batch.len());
+            let mut need_base = vec![false; batch.len()];
+            let mut covered_gap = vec![false; batch.len()];
+            let complete = coverage.as_ref().is_some_and(|proof| proof.complete);
+            for (i, &key) in probes.iter().enumerate() {
+                if let (Some(proof), Some(ids)) = (&coverage, &absent)
+                    && let Some(id) = ids[i].identity
+                    && posting_segments::fits_normal_key(key)
+                {
+                    lookups.identity_eligible_keys += 1;
+                    // A merge can have moved an old unknown row into a
+                    // covered run since the previous batch of this write.
+                    covered_gap[i] = ids[i].normal && proof.absent(&id)
+                        && !segments.recovered_may_contain(&id);
                 }
-                false
+                if complete && covered_gap[i] {
+                    lookups.identity_proved_keys += 1;
+                    if !shadow {
+                        lookups.identity_skipped_keys += 1;
+                        // The mutable proof cannot rule out an older frozen value.
+                        if absent.as_ref().is_some_and(|v| v[i].frozen) {
+                            changed[i] = batch[i].changed(None)?;
+                            lookups.proved_absent += 1;
+                        } else {
+                            need_base[i] = true;
+                        }
+                        continue;
+                    }
+                    lookups.identity_shadow_keys += 1;
+                } else {
+                    lookups.identity_unproved_keys += 1;
+                }
+                indexes.push(i);
+                retained.push(key);
+            }
+            // An unchanged anchor needs only the static set. An inherited
+            // run needs the union with later additions. On a mixed batch
+            // preserve the exact ordinals and order of the unproven keys.
+            let can_prune = absent.as_ref().is_some_and(|ids| indexes.iter().any(|&i| ids[i].normal));
+            let exclude = |covered: bool, root: &pages::Root, offset: usize, windows: &[pages::SeekWindow<'_>]| {
+                if !can_prune {
+                    return pages::WindowGap::None;
+                }
+                let (Some(set), Some(ids)) = (normal, absent.as_ref()) else {
+                    return pages::WindowGap::None;
+                };
+                // The rolling union can include a post-issuance addition.
+                // A surviving older anchor still excludes that identity.
+                let anchored = set.covers(root);
+                if !covered && !anchored {
+                    return pages::WindowGap::None;
+                }
+                let skip = |w: &pages::SeekWindow<'_>| {
+                    let i = indexes[offset + w.ordinal];
+                    if anchored { ids[i].normal } else { covered_gap[i] }
+                };
+                let count = windows.iter().filter(|w| skip(w)).count();
+                if count == 0 {
+                    return pages::WindowGap::None;
+                }
+                if !shadow {
+                    lookups.identity_excluded_windows += count as u64;
+                    if anchored {
+                        lookups.normal_gaps += 1;
+                        lookups.excluded_windows += count as u64;
+                    }
+                }
+                if count == windows.len() {
+                    return pages::WindowGap::All;
+                }
+                lookups.identity_mixed_windows += count as u64;
+                pages::WindowGap::Mixed(windows.iter().map(skip).collect())
             };
-            let mut index = 0;
-            segments.selections_with_gaps(io, &probes, source, exclude, |key, actual| {
-                let i = index;
-                index += 1;
-                let row = batch.get(i).ok_or("extra ordinary overlay result")?;
+            let mut at = 0;
+            segments.selections_with_gaps(io, &retained, source, &mut lookups.probes, shadow, exclude, |key, actual| {
+                let i = *indexes.get(at).ok_or("extra ordinary overlay result")?;
+                at += 1;
+                let row = &batch[i];
                 if key != row.key {
                     return Err("ordinary overlay returned a different key".into());
                 }
                 match actual {
-                    Some(actual) => changed[i] = row.changed(actual.as_deref())?,
-                    None if absent.as_ref().is_some_and(|batch| batch[i].frozen) => {
+                    Some(actual) => {
+                        if shadow && complete && covered_gap[i] {
+                            return Err("shadow complete identity absence returned a posting".into());
+                        }
+                        lookups.identity_overlay_hits += 1;
+                        changed[i] = row.changed(actual.as_deref())?;
+                    }
+                    None if !shadow && absent.as_ref().is_some_and(|v| v[i].frozen) => {
                         changed[i] = row.changed(None)?;
                         lookups.proved_absent += 1;
                     }
-                    None => missing.push(i),
+                    None => need_base[i] = true,
                 }
                 Ok(())
             })?;
-            if index != batch.len() {
+            if at != indexes.len() {
                 return Err("ordinary overlay did not exhaust its keys".into());
             }
-            let keys: Vec<_> = missing.iter().map(|&i| batch[i].key.as_slice()).collect();
+            let missing: Vec<_> = (0..batch.len()).filter(|&i| need_base[i]).collect();
+            let keys: Vec<_> = missing.iter().map(|&i| probes[i]).collect();
             lookups.physical += keys.len() as u64;
-            let mut indexes = missing.iter();
+            let mut base_indexes = missing.iter();
             pages::visit_keys(io, base, &keys, &mut |key, actual| {
-                let i = *indexes.next().ok_or("extra ordinary base result")?;
+                let i = *base_indexes.next().ok_or("extra ordinary base result")?;
                 if key != batch[i].key {
                     return Err("ordinary base lookup returned a different key".into());
+                }
+                if actual.is_some() {
+                    if shadow && absent.as_ref().is_some_and(|v| v[i].frozen) {
+                        return Err("shadow frozen owner absence returned a posting".into());
+                    }
+                    lookups.identity_base_hits += 1;
                 }
                 changed[i] = batch[i].changed(actual)?;
                 Ok(())
             })?;
-            if indexes.next().is_some() {
+            if base_indexes.next().is_some() {
                 return Err("ordinary base lookup did not exhaust its keys".into());
             }
-            for (row, needed) in batch.into_iter().zip(changed) {
+            for (i, (row, needed)) in batch.into_iter().zip(changed).enumerate() {
                 if needed {
+                    if let Some(proof) = &mut coverage {
+                        proof.account(absent.as_ref().and_then(|v| v[i].identity.as_ref()));
+                    }
                     ready.push_back((row.key, row.value));
                 }
             }
         }
-    })?;
+    });
+    if let Some(proof) = coverage {
+        proof.finish(overlay, name, result.is_ok());
+    }
+    lookups.restored_runs = result?;
     Ok(lookups)
 }
 
@@ -554,6 +752,300 @@ mod tests {
         model::encode_key(&parts).unwrap()
     }
 
+    fn complete_asset(io: &mut TestPages, m: &Manifest, frozen: &[&str]) -> Value {
+        use super::super::engine_frozen_owner_set::{ANCHOR_HEIGHT, owner_digest};
+        use super::super::engine_normal_census::census;
+        let mut owners: Vec<_> = frozen.iter().map(|owner| {
+            owner_digest(owner).iter().map(|b| format!("{b:02x}")).collect::<String>()
+        }).collect();
+        owners.sort();
+        let mut asset = json!({
+            "schema":"rhx.frozen-ordinary-owner-set.v3", "projection_profile_digest":m.profile,
+            "base_cut":5, "roots":{"current":m.roots["current"],"events":m.roots["events"]},
+            "row_counts": {
+                "current":m.roots["current"].as_ref().map_or(0, |r| r.count),
+                "events":m.roots["events"].as_ref().map_or(0, |r| r.count)
+            },
+            "owner_sha256":owners,
+            "normal":{"snapshot_cut":m.ordinary_posting_segments.as_ref().unwrap().current.latest_cut()},
+        });
+        for role in ["current", "events"] {
+            let page = census(io, m, &json!({
+                "op":"audit_normal_ordinary_owner_census","role":role,
+                "offset":0,"limit":65536,"root_sha256":null,"complete_normal":true,
+            }), ANCHOR_HEIGHT).unwrap();
+            assert_eq!(page["complete"], true);
+            assert_eq!(page["complete_normal"], true);
+            asset["normal"][role] = json!({
+                "anchors":page["anchors"], "owner_sha256":page["owner_sha256"],
+                "root_sha256":page["root_sha256"], "total_rows":page["total_rows"],
+            });
+        }
+        asset
+    }
+
+    fn test_bank() -> Vec<std::sync::atomic::AtomicU64> {
+        (0..identity::BANK).map(|_| std::sync::atomic::AtomicU64::new(0)).collect()
+    }
+
+    fn on_bank(
+        io: &mut TestPages,
+        m: &mut Manifest,
+        role: &str,
+        cut: u64,
+        owners: &FrozenOwnerSet,
+        mode: Mode,
+        bank: &[std::sync::atomic::AtomicU64],
+        edits: Vec<Update>,
+    ) -> Result<FrozenLookups> {
+        let (segments, base, cut) = writer(m, role, Some(cut))?;
+        apply_with(io, segments, base, cut, role, Some(owners),
+            edits.into_iter().map(Ok), mode, Some(bank))
+    }
+
+    #[test]
+    fn complete_identity_matches_physical_and_shadow_after_sibling_merges_and_deletions() {
+        use super::super::engine_frozen_owner_set::bind_for_test;
+        for name in ["current", "events"] {
+            let mut io = TestPages::default();
+            let base = inverse_key(name, "base");
+            let mut m = with_root(&mut io, name, &[(&base, b"true")]);
+            let old = inverse_key(name, "seed");
+            for role in ["current", "events"] {
+                let key = inverse_key(role, "seed");
+                change(&mut io, &mut m, role, 6, vec![exact(&key, None, Some(b"true"))]).unwrap();
+            }
+            let set = bind_for_test(&complete_asset(&mut io, &m, &["base"]), &m).unwrap();
+            // Event revision is part of the identity even with the same owner.
+            let fresh = if name == "events" {
+                let mut parts = model::decode_key(&old).unwrap();
+                parts[7] = json!(1);
+                model::encode_key(&parts).unwrap()
+            } else {
+                inverse_key(name, "fresh")
+            };
+            let other = inverse_key(name, "second");
+            let updates = |cut| match cut {
+                7 => vec![exact(&fresh, None, Some(b"true"))],
+                8 => vec![exact(&fresh, Some(b"true"), None)],
+                9 => vec![exact(&fresh, None, Some(b"true"))],
+                10 => vec![exact(&other, None, Some(b"false"))],
+                11 => vec![exact(&base, Some(b"true"), None)],
+                12 => vec![exact(&base, None, Some(b"true"))],
+                13 => vec![exact(&old, Some(b"true"), None)],
+                _ => unreachable!(),
+            };
+            let (mut reference, mut plain) = (io.clone(), m.clone());
+            let (mut replay, mut audited) = (io.clone(), m.clone());
+            let (fast, shadow) = (test_bank(), test_bank());
+            for cut in 7..=13 {
+                // A sibling sees only serialized committed input and the private bank.
+                m = serde_json::from_slice(&encode(&m).unwrap()).unwrap();
+                let stats = on_bank(&mut io, &mut m, name, cut, &set, Mode::Enabled,
+                    &fast, updates(cut)).unwrap();
+                let check = on_bank(&mut replay, &mut audited, name, cut, &set, Mode::Shadow,
+                    &shadow, updates(cut)).unwrap();
+                let full = on_bank(&mut reference, &mut plain, name, cut, &set, Mode::Off,
+                    &[], updates(cut)).unwrap();
+                assert_eq!(stats.identity_skipped_keys, check.identity_shadow_keys);
+                assert_eq!(check.identity_skipped_keys, 0);
+                assert_eq!(check.identity_overlay_hits, full.identity_overlay_hits);
+                assert_eq!(check.identity_base_hits, full.identity_base_hits);
+                assert_eq!(stats.identity_skipped_keys, u64::from(matches!(cut, 7 | 10 | 11)));
+                assert_eq!(stats.identity_base_hits, u64::from(cut == 11));
+                assert_eq!(stats.identity_overlay_hits, u64::from(matches!(cut, 8 | 9 | 12 | 13)));
+                assert_eq!(stats.identity_restored_runs > 0, cut > 7);
+                assert_eq!(encode(&m).unwrap(), encode(&plain).unwrap());
+                assert_eq!(encode(&audited).unwrap(), encode(&plain).unwrap());
+                assert_eq!(io.data, reference.data);
+                assert_eq!(replay.data, reference.data);
+            }
+        }
+    }
+
+    #[test]
+    fn complete_identity_rejects_false_shadow_gaps_false_preimages_and_bad_observed_bytes() {
+        use super::super::engine_frozen_owner_set::bind_for_test;
+        let mut io = TestPages::default();
+        let mut m = with_root(&mut io, "current", &[]);
+        let key = inverse_key("events", "old");
+        change(&mut io, &mut m, "current", 6, vec![]).unwrap();
+        change(&mut io, &mut m, "events", 6, vec![exact(&key, None, Some(b" true "))]).unwrap();
+        let mut asset = complete_asset(&mut io, &m, &[]);
+        let set = bind_for_test(&asset, &m).unwrap();
+        for mode in [Mode::Enabled, Mode::Off, Mode::Shadow] {
+            let false_old = exact(&inverse_key("events", "new"), Some(b"true"), None);
+            for edit in [false_old, observed(&key, None)] {
+                let error = on_bank(&mut io.clone(), &mut m.clone(), "events", 7, &set,
+                    mode, &test_bank(), vec![edit]).unwrap_err();
+                assert!(error.contains("preimage"), "{error}");
+            }
+        }
+        // Simulate a bad issuance only in this test. The shadow lane must
+        // catch a physical hit under an otherwise exact root and pin.
+        asset["normal"]["events"]["owner_sha256"][0] = json!("0".repeat(64));
+        let damaged = bind_for_test(&asset, &m).unwrap();
+        let error = on_bank(&mut io, &mut m, "events", 7, &damaged, Mode::Shadow,
+            &test_bank(), vec![observed(&key, None)]).unwrap_err();
+        assert!(error.contains("shadow complete identity"), "{error}");
+    }
+
+    #[test]
+    fn stale_identity_recovers_from_consumed_rows_without_relying_on_denied_commits() {
+        use super::super::engine_frozen_owner_set::bind_for_test;
+        use std::sync::atomic::Ordering;
+        let mut io = TestPages::default();
+        let mut m = with_root(&mut io, "current", &[]);
+        let set = bind_for_test(&complete_asset(&mut io, &m, &[]), &m).unwrap();
+        let bank = test_bank();
+        let a = inverse_key("current", "a");
+        let b = inverse_key("current", "b");
+        let c = inverse_key("current", "c");
+        // The installed census precedes an existing, entirely untracked run.
+        change(&mut io, &mut m, "current", 6, vec![exact(&a, None, Some(b"true"))]).unwrap();
+        let unproven = on_bank(&mut io, &mut m, "current", 7, &set, Mode::Enabled,
+            &bank, vec![exact(&b, None, Some(b"true"))]).unwrap();
+        assert_eq!(unproven.identity_skipped_keys, 0);
+        // That merge consumed both inputs. Keep 7 intact when 8 rolls back.
+        let denied = on_bank(&mut io.clone(), &mut m.clone(), "current", 8, &set,
+            Mode::Enabled, &bank, vec![exact(&c, None, Some(b"true"))]).unwrap();
+        assert!(denied.identity_restored_runs > 0);
+        assert_eq!(denied.identity_skipped_keys, 1);
+        let retry = on_bank(&mut io, &mut m, "current", 8, &set, Mode::Enabled, &bank, vec![
+            exact(&a, Some(b"true"), None), exact(&b, Some(b"true"), None),
+            exact(&c, None, Some(b"false")),
+        ]).unwrap();
+        assert_eq!(retry.identity_skipped_keys, 1);
+        assert_eq!(retry.identity_overlay_hits, 2);
+        // A different fork at the same cut must not inherit the speculative result.
+        let mut branch = m.clone();
+        branch.ordinary_posting_segments.as_mut().unwrap().current = Segments::new(5);
+        let mut alternate = TestPages::default();
+        for cut in 6..=8 {
+            let edits = if cut == 8 { vec![exact(&a, None, Some(b"true"))] } else { vec![] };
+            change(&mut alternate, &mut branch, "current", cut, edits).unwrap();
+        }
+        let miss = on_bank(&mut alternate, &mut branch, "current", 9, &set, Mode::Enabled,
+            &bank, vec![exact(&a, Some(b"true"), None)]).unwrap();
+        assert_eq!(miss.identity_restored_runs, 0);
+        for word in &bank {
+            word.fetch_xor(1, Ordering::Relaxed);
+        }
+        let miss = on_bank(&mut io, &mut m, "current", 9, &set, Mode::Enabled,
+            &bank, vec![exact(&c, Some(b"false"), None)]).unwrap();
+        assert_eq!(miss.identity_restored_runs, 0);
+        assert_eq!(miss.identity_overlay_hits, 1);
+    }
+
+    #[test]
+    fn earlier_merge_recovers_old_unknown_rows_before_later_preimage_queries() {
+        use super::super::engine_frozen_owner_set::bind_for_test;
+        let mut io = TestPages::default();
+        let mut m = with_root(&mut io, "current", &[]);
+        let set = bind_for_test(&complete_asset(&mut io, &m, &[]), &m).unwrap();
+        let key = |i: usize| {
+            let mut parts = model::decode_key(&inverse_key("current", "old")).unwrap();
+            parts[5] = json!(format!("g{i:06}"));
+            model::encode_key(&parts).unwrap()
+        };
+        // Activation is late. This row has no static or private coverage.
+        let old = PENDING_KEYS + 1;
+        change(&mut io, &mut m, "current", 6, vec![
+            exact(&key(old), None, Some(b"true")),
+        ]).unwrap();
+        let edits = || (0..PENDING_KEYS + 5).map(|i| {
+            if i == old {
+                exact(&key(i), Some(b"true"), None)
+            } else {
+                exact(&key(i), None, Some(b"true"))
+            }
+        }).collect();
+        // The first batch merges away the stale source. The next batch
+        // must still find its old value in the newly covered merge output.
+        let (mut physical, mut plain) = (io.clone(), m.clone());
+        change(&mut physical, &mut plain, "current", 7, edits()).unwrap();
+        for mode in [Mode::Enabled, Mode::Shadow] {
+            let (mut sibling, mut trial) = (io.clone(), m.clone());
+            let stats = on_bank(&mut sibling, &mut trial, "current", 7, &set, mode,
+                &test_bank(), edits()).unwrap();
+            assert_eq!(stats.identity_covered_runs, 0);
+            assert_eq!(stats.identity_overlay_hits, 1);
+            assert_eq!(encode(&trial).unwrap(), encode(&plain).unwrap());
+            assert_eq!(sibling.data, physical.data);
+        }
+    }
+
+    #[test]
+    fn complete_identity_survives_multiple_batches_and_wide_keys_keep_scalar_selection() {
+        use super::super::engine_frozen_owner_set::bind_for_test;
+        let mut io = TestPages::default();
+        let mut m = with_root(&mut io, "current", &[]);
+        let set = bind_for_test(&complete_asset(&mut io, &m, &[]), &m).unwrap();
+        let bank = test_bank();
+        let (mut physical, mut plain) = (io.clone(), m.clone());
+        let total = PENDING_KEYS + 5;
+        let key = |i: usize, owner: &str| {
+            let mut parts = model::decode_key(&inverse_key("current", owner)).unwrap();
+            parts[5] = json!(format!("g{i:06}"));
+            model::encode_key(&parts).unwrap()
+        };
+        for (cut, owner) in [(6, "new"), (7, "other")] {
+            let edits = || (0..total).map(|i| exact(&key(i, owner), None, Some(b"true"))).collect();
+            let fast = on_bank(&mut io, &mut m, "current", cut, &set, Mode::Enabled,
+                &bank, edits()).unwrap();
+            change(&mut physical, &mut plain, "current", cut, edits()).unwrap();
+            assert_eq!(fast.identity_skipped_keys, total as u64);
+            assert_eq!(fast.probes.bloom_probes, 0);
+            assert_eq!(encode(&m).unwrap(), encode(&plain).unwrap());
+            assert_eq!(io.data, physical.data);
+        }
+        // The logical key fits but its escaped coordinate does not.
+        let wide = key(0, &"\0".repeat(pages::MAX_KEY_BYTES / 3));
+        assert!(wide.len() < pages::MAX_KEY_BYTES);
+        assert!(!posting_segments::fits_normal_key(&wide));
+        let wide_insert = on_bank(&mut io, &mut m, "current", 8, &set, Mode::Enabled,
+            &bank, vec![exact(&wide, None, Some(b"true"))]).unwrap();
+        assert_eq!(wide_insert.identity_skipped_keys, 0);
+        let wide_read = on_bank(&mut io, &mut m, "current", 9, &set, Mode::Enabled,
+            &bank, vec![exact(&wide, Some(b"true"), None)]).unwrap();
+        assert_eq!(wide_read.identity_restored_runs, 0);
+        assert_eq!(wide_read.probes.wide_fallback_keys, 1);
+        assert_eq!(wide_read.identity_overlay_hits, 1);
+    }
+
+    #[test]
+    fn writer_reports_actual_filter_rejections_and_scalar_fallbacks() {
+        // Only one visible run. The same two edits exercise both selection
+        // paths. A wide coordinate forces all probes through scalar lookup.
+        for wide in [false, true] {
+            let mut io = TestPages::default();
+            let mut m = with_root(&mut io, "current", &[]);
+            let mut rows = vec![exact(b"a", None, Some(b"true"))];
+            if wide {
+                rows.push(exact(&vec![b'z'; pages::MAX_KEY_BYTES], None, Some(b"true")));
+            }
+            change(&mut io, &mut m, "current", 6, rows).unwrap();
+            let counts = with_census(
+                &mut io,
+                &mut m,
+                "current",
+                7,
+                vec![
+                    exact(b"a", Some(b"true"), None),
+                    exact(b"b", None, Some(b"true")),
+                ],
+                None,
+            )
+            .unwrap();
+            assert_eq!(counts.probes.bloom_probes, 2);
+            assert_eq!(counts.probes.bloom_rejections, 1);
+            assert_eq!(counts.probes.normal_windows, if wide { 0 } else { 1 });
+            assert_eq!(counts.probes.scalar_keys, if wide { 2 } else { 0 });
+            assert_eq!(counts.probes.wide_fallback_keys, if wide { 2 } else { 0 });
+            assert_eq!(counts.physical, 1);
+        }
+    }
+
     #[test]
     fn complete_normal_absence_skips_only_unchanged_subtrees_and_preserves_the_store() {
         use super::super::engine_frozen_owner_set::{ANCHOR_HEIGHT, bind_for_test};
@@ -686,6 +1178,10 @@ mod tests {
         )
         .unwrap();
         assert!(stats.normal_gaps > 0 && stats.excluded_windows >= 8);
+        assert!(stats.probes.normal_windows >= stats.excluded_windows);
+        assert!(stats.probes.bloom_probes >= stats.probes.normal_windows);
+        assert_eq!(stats.probes.bloom_rejections, 0); // Same suffix, different owners.
+        assert_eq!(stats.probes.scalar_keys, 0);
         change(
             &mut physical,
             &mut control,
@@ -760,6 +1256,8 @@ mod tests {
             FrozenLookups {
                 proved_absent: 0,
                 physical: 2,
+                identity_unproved_keys: 2,
+                identity_base_hits: 1,
                 ..FrozenLookups::default()
             },
         );
@@ -768,6 +1266,8 @@ mod tests {
             FrozenLookups {
                 proved_absent: 1,
                 physical: 1,
+                identity_unproved_keys: 2,
+                identity_base_hits: 1,
                 ..FrozenLookups::default()
             },
         );
@@ -781,7 +1281,17 @@ mod tests {
             ]
         };
         let counts = with_census(&mut io, &mut m, "current", 7, edits(), Some(&owners)).unwrap();
-        assert_eq!(counts, FrozenLookups::default());
+        assert_eq!(counts.probes.bloom_probes, 2);
+        assert_eq!(counts.probes.bloom_rejections, 0);
+        assert_eq!(counts.probes.normal_windows, 2);
+        assert_eq!(
+            FrozenLookups { probes: ProbeWork::default(), ..counts },
+            FrozenLookups {
+                identity_unproved_keys: 2,
+                identity_overlay_hits: 2,
+                ..FrozenLookups::default()
+            }
+        );
         change(&mut ordinary_io, &mut ordinary_m, "current", 7, edits()).unwrap();
         assert_eq!(encode(&m).unwrap(), encode(&ordinary_m).unwrap());
         assert_eq!(io.data, ordinary_io.data);
@@ -823,6 +1333,8 @@ mod tests {
             FrozenLookups {
                 proved_absent: 1,
                 physical: 2,
+                identity_unproved_keys: 3,
+                identity_base_hits: 2,
                 ..FrozenLookups::default()
             }
         );

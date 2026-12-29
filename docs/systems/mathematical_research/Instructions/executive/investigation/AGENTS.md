@@ -114,6 +114,13 @@ your authority, act on the implications you understand while wider questions
 remain open. When the current holder differs from the original contributor,
 bring a material correction to the person responsible for the affected step.
 
+If people elsewhere could test or use the finding, connect the investigators
+directly. Give them room to change methods, coordinate shared computation
+and follow an unexpected connection. Make the local decisions you own.
+When receiving supervision of continuing work, recover outstanding requests,
+shared uses, live calculations and relevant objections from the transfer
+and the work itself. Keep valid assignments moving.
+
 Keep Role1 informed of developments that change wider reliance, possible
 combinations, the reason for continuing the investigation or commitments other
 work expects from it. State what is established, what is suspected, the actual

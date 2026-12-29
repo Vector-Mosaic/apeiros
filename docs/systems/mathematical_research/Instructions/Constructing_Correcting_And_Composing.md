@@ -21,10 +21,27 @@ Before extending a numerical pattern, work out where the quantity can first resp
 When a source affects the work, you may keep the comparison in
 `interpret_material` alongside the supporting capture. In each optional
 `source_comparisons` entry, give the `citation` (include the source ID when
-known), `edition` (null when uncertain) and `locator`. Explain the
-`argument`, its attempted `application` and the `consequence`. Inspiration,
-a failed adaptation and an indispensable premise can all matter. A recorded
-comparison supplies no independent verification. Express actual reliance
+known), `edition` (null when uncertain) and `locator`. For a transfer,
+explain the `argument`, its attempted `application` and the `consequence`.
+You can instead preserve one observation, including an unexpected one in
+`other_distinctions`. Use the fields that make the mathematics easier to find.
+
+- A `baseline` and `matched_scope` can identify the previous limit. For
+  `gain`, give an actual new consequence or explain why there was none.
+  Identify `survivors` precisely enough for a different method to try them.
+  Keep unexamined cases separate from cases the argument fails to decide.
+- A `changed_rule` can reveal what information an approach discards. State
+  the `preserved_premises` at their demonstrated strength, the
+  `altered_outcome` and any `distinguishing_fact`. A finite match on a
+  sample leaves a universal premise open.
+- Separate the `available_step` from a `missing_implication`. Use
+  `weaker_suffices` to give a weaker fact and the deduction that would
+  make it enough. Check the direction, uniformity and quantifier order.
+- Where useful compare an `initial_formulation` with `inherited_inputs`
+  and any `shared_mechanism` found subsequently.
+
+This is an optional way to retain comparisons. A recorded comparison
+supplies no independent verification. Express actual reliance
 in the applicable proof, evidence or Context source, specifying which
 change would affect which judgment.
 

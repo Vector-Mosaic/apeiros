@@ -386,6 +386,13 @@ for line in sys.stdin:
   out.update(token_counts=c,truncated=[False]*len(c))
   if op=='embed':
    mode=pathlib.Path('fail').read_text() if pathlib.Path('fail').exists() else ''
+   if mode=='hold':
+    import time
+    pathlib.Path('model-entered').touch()
+    until=time.monotonic()+15
+    while not pathlib.Path('continue').exists():
+     if time.monotonic()>until: raise TimeoutError()
+     time.sleep(.005)
    if mode=='different': c[0]+=1
    if mode.startswith('oom'):
     bad=c[:1] if mode=='oom-short' else [n+1 for n in c] if mode=='oom-changed' else c
@@ -519,6 +526,305 @@ fn ordered_window_retries_only_valid_failures_and_never_advances_before_commit()
             .matches("tokenize")
             .count(),
         1
+    );
+}
+
+#[test]
+fn recent_vectors_obey_completed_feed_and_live_access_without_advancing_coverage() {
+    let (mut f, request) = planning_fixture();
+    let status = mission_request(&request, "population_status");
+    let fixed = f.engine.execute(status.clone()).unwrap();
+    let mut refresh = f.engine.mission_refresh(&request).unwrap();
+    let mut wrong = request.clone();
+    wrong["project_id"] = json!("wrong");
+    assert!(f.engine.mission_refresh(&wrong).is_err());
+    let other = Fixture::new();
+    assert_eq!(
+        refresh.plan(&other.engine).unwrap_err().code,
+        "population_binding_mismatch"
+    );
+
+    // Keep a known vector for a real semantic search on the previous cut.
+    vector(&mut f, "100 independent source");
+    f.ingest(internal(11, "101 newly visible", true));
+    f.ingest(internal(12, "101 newly visible", true));
+    let mut foreign = internal(13, "104 wrong root", true);
+    foreign["metadata"]["root_identity"] = json!("another");
+    f.ingest(foreign);
+    f.ingest(internal(14, "105 to be quarantined", true));
+    f.ingest(internal(15, "950 independent source", true));
+    f.ingest(internal(30, "107 higher scientific cut", true));
+    refresh.plan(&f.engine).unwrap();
+    assert!(refresh.counts().is_empty());
+    assert_eq!(refresh.examined, 0);
+    let sel = declare(&mut f, 16);
+    assert_eq!(sel["population_id"], request["population_id"]);
+    assert_eq!(sel["supports_refresh_on_upkeep"], true);
+    let mut reader = Engine::open(&f.root.join("index.sqlite"), false).unwrap();
+    let query = json!({"operation":"search", "query":"independent", "matching":"description",
+        "query_vector":[1.0,0.0],"recipe_id":"mission-recipe","corpora":["internal"],
+        "revision_scope":"retained","mission_id":"mission","project_id":"project",
+        "root_identity":"root","project_commit_cut":16});
+    let before = reader.execute(query.clone()).unwrap();
+    refresh.plan(&f.engine).unwrap();
+    assert_eq!(refresh.counts(), &[101, 105]);
+    assert_eq!(refresh.embed(&f.engine, 1).unwrap()["inserted"], 1);
+    f.engine
+        .execute(
+            json!({"operation":"set_source_state","source_id":"internal-revision-14",
+        "availability":"quarantined","notices":[]}),
+        )
+        .unwrap();
+    assert_eq!(refresh.embed(&f.engine, 1).unwrap()["inserted"], 0);
+    assert!(refresh.counts().is_empty());
+    assert_eq!(f.engine.execute(status).unwrap(), fixed);
+    let log = fs::read_to_string(f.root.join("requests")).unwrap();
+    assert_eq!(log.lines().count(), 2);
+    assert!(log.ends_with("embed [101]\n"));
+    let current = reader.execute(query.clone()).unwrap();
+    let has_new = |r: &Value| {
+        r["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["passage"]["text"] == "101 newly visible")
+    };
+    assert!(!has_new(&before));
+    assert!(has_new(&current));
+    assert_eq!(current["coverage"]["description_coverage"], "partial");
+    let mut pinned = query;
+    pinned["snapshot"] = before["snapshot"].clone();
+    assert!(!has_new(&reader.execute(pinned).unwrap()));
+
+    // A restart can skip already durable work; the original cut and the
+    // subsequent truthful coverage readback are still the only promotion path.
+    let mut reopened = f.engine.mission_refresh(&request).unwrap();
+    reopened.plan(&f.engine).unwrap();
+    assert!(reopened.counts().is_empty());
+    for _ in 0..4 {
+        if f.engine.execute(request.clone()).unwrap()["phase"] == "complete" {
+            break;
+        }
+    }
+    let next = f
+        .engine
+        .mission_vector_selection(
+            request["index_id"].as_str().unwrap(),
+            &mission_root(),
+            "mission-recipe",
+            2,
+        )
+        .unwrap();
+    assert_eq!(next["project_commit_cut"], 16);
+    assert_eq!(next["state"], "ready");
+    let mut prepare = mission_request(&next, "population_prepare");
+    prepare["scan_batch_size"] = json!(128);
+    let final_cut = f.engine.execute(prepare).unwrap();
+    assert_eq!(final_cut["phase"], "complete");
+    assert_eq!(final_cut["target_texts"], 0);
+}
+
+#[test]
+fn recent_cli_serves_short_records_beside_large_capture_and_resumes_fixed_work_first() {
+    use std::process::Command;
+    let (mut f, request) = planning_fixture();
+    f.ingest(internal(11, "100 short witness", true));
+    let mut raw = internal(12, "900 large capture", false);
+    raw["title"] = json!("ordinary research");
+    raw["metadata"]
+        .as_object_mut()
+        .unwrap()
+        .remove("discovery_extraction");
+    raw["metadata"]["source_handle"] = json!("capture-artifact:document#1");
+    raw["passages"] = Value::Array(
+        (0..96)
+            .map(|i| {
+                json!({"passage_id":format!("p{i}"),
+        "ordinal":i*3,"text":format!("900 large capture {i}"),"representation":"captured_text",
+        "location":{},"extraction_recipe":"test","qualifications":[]})
+            })
+            .collect(),
+    );
+    f.ingest(raw);
+    declare(&mut f, 12);
+    let config = f.root.join("config.json");
+    let log = f.root.join("upkeep.jsonl");
+    let db = f.root.join("index.sqlite");
+    fs::write(
+        &config,
+        serde_json::to_vec(
+            &json!({"argv":["/usr/bin/python3",f.root.join("pinned.py")],
+        "cwd":f.root,"recipe_id":"mission-recipe","dimensions":2}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let exe = env!("CARGO_BIN_EXE_rh-discovery-embed");
+    let generation = request["snapshot"].to_string();
+    let args = [
+        "--database",
+        db.to_str().unwrap(),
+        "--embedding-config",
+        config.to_str().unwrap(),
+        "--expected-recipe-id",
+        "mission-recipe",
+        "--expected-dimensions",
+        "2",
+        "--index-id",
+        request["index_id"].as_str().unwrap(),
+        "--scope",
+        "internal_mission_retained",
+        "--project-id",
+        "project",
+        "--mission-id",
+        "mission",
+        "--root-identity",
+        "root",
+        "--project-commit-cut",
+        "10",
+        "--snapshot",
+        &generation,
+        "--population-id",
+        request["population_id"].as_str().unwrap(),
+        "--log",
+        log.to_str().unwrap(),
+        "--format",
+        "json",
+        "--refresh-on-upkeep",
+    ];
+    for mode in ["--status", "--prepare-only", "--upkeep-selection"] {
+        assert!(
+            !Command::new(exe)
+                .args(args)
+                .arg(mode)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    assert!(!log.exists());
+    let run = |max: &str| {
+        let output = Command::new(exe)
+            .args(args)
+            .args(["--max-batches", max])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let first = run("2");
+    let events = first
+        .iter()
+        .filter_map(|d| d["event"].as_str())
+        .filter(|v| matches!(*v, "embedding_progress" | "refresh_progress"))
+        .collect::<Vec<_>>();
+    assert_eq!(events, vec!["embedding_progress", "refresh_progress"]);
+    let recent = first
+        .iter()
+        .find(|r| r["event"] == "refresh_progress")
+        .unwrap();
+    assert_eq!(recent["recent"]["token_counts"], json!([100]));
+    assert_eq!(recent["recent"]["project_commit_cut"], 12);
+    assert_eq!(recent["recent"]["coverage_advanced"], false);
+    assert_eq!(recent["population"]["project_commit_cut"], 10);
+    assert_eq!(recent["population"]["remaining_texts"], 5);
+    assert_eq!(
+        first.last().unwrap()["event"],
+        "qualification_batch_boundary"
+    );
+    let log_before = fs::read_to_string(f.root.join("requests")).unwrap();
+    assert!(log_before.contains("tokenize [100, 900]"));
+    let second = run("2");
+    let recent = second
+        .iter()
+        .find(|r| r["event"] == "refresh_progress")
+        .unwrap();
+    assert_eq!(recent["recent"]["token_counts"], json!([900]));
+    assert_eq!(recent["recent"]["inserted"], 1);
+    assert!(recent["population"]["remaining_texts"].as_u64().unwrap() < 5);
+    let mut reopened = f.engine.mission_refresh(&request).unwrap();
+    reopened.plan(&f.engine).unwrap();
+    assert!(reopened.counts().is_empty());
+    reopened.plan(&f.engine).unwrap();
+    assert_eq!(reopened.counts(), &[900]);
+}
+
+#[test]
+fn recent_refresh_preserves_pending_work_on_failed_inference() {
+    let (mut f, request) = planning_fixture();
+    f.ingest(internal(11, "110 pending example", true));
+    declare(&mut f, 11);
+    let mut refresh = f.engine.mission_refresh(&request).unwrap();
+    refresh.plan(&f.engine).unwrap();
+    assert_eq!(refresh.counts(), &[110]);
+    fs::write(f.root.join("fail"), "oom").unwrap();
+    assert_eq!(
+        refresh.embed(&f.engine, 1).unwrap_err().code,
+        "cuda_out_of_memory"
+    );
+    assert_eq!(refresh.counts(), &[110]);
+    fs::remove_file(f.root.join("fail")).unwrap();
+    assert_eq!(refresh.embed(&f.engine, 1).unwrap()["inserted"], 1);
+    f.ingest(internal(12, "114 second arrival", true));
+    declare(&mut f, 12);
+    refresh.plan(&f.engine).unwrap();
+    assert_eq!(refresh.counts(), &[114]);
+    vector(&mut f, "114 second arrival");
+    assert_eq!(refresh.embed(&f.engine, 1).unwrap()["inserted"], 0);
+    assert_eq!(
+        f.engine
+            .execute(mission_request(&request, "population_status"))
+            .unwrap()["remaining_texts"],
+        6
+    );
+}
+
+#[test]
+fn recent_inference_rechecks_custody_before_commit_without_holding_a_write_lock() {
+    use std::time::{Duration, Instant};
+    let (mut f, request) = planning_fixture();
+    f.ingest(internal(11, "112 changed while computing", true));
+    declare(&mut f, 11);
+    let mut refresh = f.engine.mission_refresh(&request).unwrap();
+    refresh.plan(&f.engine).unwrap();
+    fs::write(f.root.join("fail"), "hold").unwrap();
+    let root = f.root.clone();
+    let restriction = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !root.join("model-entered").exists() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut writer = Engine::open(&root.join("index.sqlite"), true).unwrap();
+        writer
+            .execute(
+                json!({"operation":"set_source_state","source_id":"internal-revision-11",
+            "availability":"quarantined","notices":[]}),
+            )
+            .unwrap();
+        fs::write(root.join("continue"), "").unwrap();
+    });
+    let receipt = refresh.embed(&f.engine, 1).unwrap();
+    restriction.join().unwrap();
+    assert_eq!(receipt["inserted"], 0);
+    assert_eq!(receipt["completed"], 0);
+    let db = Db::open(&f.root.join("index.sqlite"), false).unwrap();
+    assert_eq!(
+        db.scalar(
+            "SELECT COUNT(*) FROM vectors WHERE recipe_id='mission-recipe'",
+            &[]
+        )
+        .unwrap(),
+        0
     );
 }
 

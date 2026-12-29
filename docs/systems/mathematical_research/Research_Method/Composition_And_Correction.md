@@ -532,6 +532,19 @@ a real consequence; a broad connection cannot create one. The present
 organization remains a working understanding, not the boundary of what the
 Mission may notice.
 
+An attempted use often exposes the real issue sooner than examining the
+ingredient in isolation. Let the researcher who needs it substitute it in
+the receiving argument while the author develops the construction. The
+first step that fails may reveal a hidden uniformity requirement or show
+that a weaker statement would suffice. Send that discovery back. Someone
+with different evidence or a fresh formulation can attack the inference
+independently. Choose such challenges by the importance and vulnerability
+of the step, even where only one argument would fall. Trace any correction
+to the actual users, including people deciding whether a computation still
+answers a live question. Preserve the affected conclusions as conditional
+or unsupported until justified. This scrutiny can proceed during exploration
+and leaves the separate duties of formal review intact.
+
 ## Motivation, application, and proof dependence
 
 A conjecture can motivate an investigation without being a premise in every

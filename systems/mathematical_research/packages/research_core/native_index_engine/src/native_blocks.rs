@@ -23,7 +23,7 @@ pub(crate) trait BlockIo {
     /// An implementation may retain verified immutable content by its digest.
     /// Caller-supplied tree summaries are still compared on every `load`.
     fn verified_block(&mut self, digest: &str) -> Result<VerifiedBlock> {
-        verified_tree_block(digest, &self.read_block(digest)?)
+        verified_tree_block(digest, self.read_block(digest)?)
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,9 +42,33 @@ pub(crate) struct Record {
     pub value: Vec<u8>,
 }
 #[derive(Clone, Debug)]
-enum Node {
-    Leaf(Vec<Record>),
+enum Node<T = Record> {
+    Leaf(Vec<T>),
     Branch(Vec<TreeRef>),
+}
+
+/// A verified leaf keeps its encoded body once. The decoder checks the length
+/// words, bounds and strict order before publishing these offsets. A position
+/// index may contain tens of thousands of tiny keys per block.
+#[derive(Debug)]
+struct Frame {
+    key_start: u32,
+    key_end: u32,
+    end: u32,
+}
+impl Frame {
+    fn key<'a>(&self, raw: &'a [u8]) -> &'a [u8] {
+        &raw[self.key_start as usize..self.key_end as usize]
+    }
+    fn value<'a>(&self, raw: &'a [u8]) -> &'a [u8] {
+        &raw[self.key_end as usize + 4..self.end as usize]
+    }
+    fn owned(&self, raw: &[u8]) -> Record {
+        Record {
+            key: self.key(raw).to_vec(),
+            value: self.value(raw).to_vec(),
+        }
+    }
 }
 
 /// Authenticated immutable block contents, never authority for a cursor or a
@@ -56,7 +80,8 @@ pub(crate) struct VerifiedBlock {
 }
 #[derive(Debug)]
 struct VerifiedBlockData {
-    node: Node,
+    node: Node<Frame>,
+    leaf_body: Box<[u8]>,
     summary: TreeRef,
     resident_bytes: usize,
 }
@@ -78,24 +103,22 @@ fn ref_heap_bytes(root: &TreeRef) -> usize {
 
 /// Authenticate and decode a bounded immutable tree body once. This checks the
 /// actual body, not a caller's reference; `load` binds that reference each time.
-pub(crate) fn verified_tree_block(digest: &str, raw: &[u8]) -> Result<VerifiedBlock> {
-    if raw.len() > BLOCK_BYTES || !digest_shape(digest) || crate::model::digest(raw) != digest {
+pub(crate) fn verified_tree_block(digest: &str, raw: Vec<u8>) -> Result<VerifiedBlock> {
+    if raw.len() > BLOCK_BYTES || !digest_shape(digest) || crate::model::digest(&raw) != digest {
         return Err(fail("content hash differs"));
     }
-    let node = decode(raw)?;
-    let summary = summary(&node, digest.to_owned())?;
-    let node_heap = match &node {
-        Node::Leaf(rows) => {
-            rows.capacity() * std::mem::size_of::<Record>()
-                + rows
-                    .iter()
-                    .map(|row| row.key.capacity() + row.value.capacity())
-                    .sum::<usize>()
-        }
-        Node::Branch(children) => {
+    let node = decode(&raw)?;
+    let summary = summary(&node, &raw, digest.to_owned())?;
+    let (node_heap, leaf_body) = match &node {
+        Node::Leaf(rows) => (
+            rows.capacity() * std::mem::size_of::<Frame>() + raw.len(),
+            raw.into_boxed_slice(),
+        ),
+        Node::Branch(children) => (
             children.capacity() * std::mem::size_of::<TreeRef>()
-                + children.iter().map(ref_heap_bytes).sum::<usize>()
-        }
+                + children.iter().map(ref_heap_bytes).sum::<usize>(),
+            Box::default(),
+        ),
     };
     let resident_bytes = std::mem::size_of::<VerifiedBlock>()
         + std::mem::size_of::<VerifiedBlockData>()
@@ -105,6 +128,7 @@ pub(crate) fn verified_tree_block(digest: &str, raw: &[u8]) -> Result<VerifiedBl
     Ok(VerifiedBlock {
         inner: Arc::new(VerifiedBlockData {
             node,
+            leaf_body,
             summary,
             resident_bytes,
         }),
@@ -200,7 +224,7 @@ impl<'a> Decoder<'a> {
         self.take(n)
     }
 }
-fn decode(raw: &[u8]) -> Result<Node> {
+fn decode(raw: &[u8]) -> Result<Node<Frame>> {
     if raw.len() > BLOCK_BYTES {
         return Err(fail("block exceeds envelope"));
     }
@@ -217,16 +241,21 @@ fn decode(raw: &[u8]) -> Result<Node> {
     let node = match kind {
         0 => {
             let mut rows = Vec::with_capacity(n);
+            let mut previous = &[][..];
             for _ in 0..n {
-                rows.push(Record {
-                    key: d.bytes(MAX_KEY)?.to_vec(),
-                    value: d.bytes(CHUNK_BYTES)?.to_vec(),
+                let key = d.bytes(MAX_KEY)?;
+                let key_end = d.at;
+                d.bytes(CHUNK_BYTES)?;
+                if previous >= key {
+                    return Err(fail("leaf order differs"));
+                }
+                previous = key;
+                // All offsets are bounded by BLOCK_BYTES, including framing.
+                rows.push(Frame {
+                    key_start: (key_end - key.len()) as u32,
+                    key_end: key_end as u32,
+                    end: d.at as u32,
                 });
-            }
-            if rows.iter().any(|r| r.key.is_empty())
-                || rows.windows(2).any(|p| p[0].key >= p[1].key)
-            {
-                return Err(fail("leaf order differs"));
             }
             Node::Leaf(rows)
         }
@@ -256,13 +285,16 @@ fn decode(raw: &[u8]) -> Result<Node> {
     }
     Ok(node)
 }
-fn summary(node: &Node, digest: String) -> Result<TreeRef> {
+fn summary(node: &Node<Frame>, raw: &[u8], digest: String) -> Result<TreeRef> {
     let (height, count, first, last) = match node {
         Node::Leaf(rows) => (
             0,
             rows.len() as u64,
-            rows.first().ok_or_else(|| fail("empty leaf"))?.key.clone(),
-            rows.last().unwrap().key.clone(),
+            rows.first()
+                .ok_or_else(|| fail("empty leaf"))?
+                .key(raw)
+                .to_vec(),
+            rows.last().unwrap().key(raw).to_vec(),
         ),
         Node::Branch(children) => {
             let height = children
@@ -298,7 +330,7 @@ fn save<I: BlockIo + ?Sized>(io: &mut I, node: Node) -> Result<TreeRef> {
     let digest = crate::model::digest(&body);
     // Validate the exact serialized body and its summary before the first write.
     let checked = decode(&body)?;
-    let root = summary(&checked, digest.clone())?;
+    let root = summary(&checked, &body, digest.clone())?;
     if io.write_block(&body)? != digest {
         return Err(fail("writer returned different digest"));
     }
@@ -330,7 +362,7 @@ pub(crate) fn audit_probe(raw: &[u8]) -> Result<Option<serde_json::Value>> {
         return Ok(None);
     }
     let node = decode(raw)?;
-    let root = summary(&node, crate::model::digest(raw))?;
+    let root = summary(&node, raw, crate::model::digest(raw))?;
     let children = match node {
         Node::Leaf(_) => Vec::new(),
         Node::Branch(children) => children,
@@ -531,70 +563,84 @@ impl Builder {
         Ok(None)
     }
 }
+fn before(key: &[u8], bound: Option<&[u8]>, strict: bool) -> bool {
+    bound.is_some_and(|k| key < k || (strict && key == k))
+}
+
+/// An authenticated branch has non-overlapping, ordered child ranges. Only the
+/// first child whose last key qualifies can contain the requested successor.
+/// Passing a projection avoids copying a neighboring record on an exact miss.
+fn seek_with<I: BlockIo + ?Sized, T>(
+    io: &mut I,
+    root: Option<&TreeRef>,
+    bound: Option<&[u8]>,
+    strict: bool,
+    project: impl FnOnce(&[u8], &[u8]) -> Option<T>,
+) -> Result<Option<T>> {
+    let Some(root) = root else { return Ok(None) };
+    checked_ref(root)?;
+    if before(&root.last, bound, strict) {
+        return Ok(None);
+    }
+    let block = load(io, root)?;
+    let raw = &block.inner.leaf_body;
+    match &block.inner.node {
+        Node::Leaf(rows) => {
+            let at = rows.partition_point(|row| before(row.key(raw), bound, strict));
+            let row = rows.get(at).ok_or_else(|| fail("missing successor row"))?;
+            Ok(project(row.key(raw), row.value(raw)))
+        }
+        Node::Branch(children) => {
+            let at = children.partition_point(|r| before(&r.last, bound, strict));
+            let child = children
+                .get(at)
+                .ok_or_else(|| fail("missing successor subtree"))?;
+            seek_with(io, Some(child), bound, strict, project)
+        }
+    }
+}
 pub(crate) fn seek<I: BlockIo + ?Sized>(
     io: &mut I,
     root: Option<&TreeRef>,
     bound: Option<&[u8]>,
     strict: bool,
 ) -> Result<Option<Record>> {
-    let Some(root) = root else {
-        return Ok(None);
-    };
-    checked_ref(root)?;
-    if bound
-        .is_some_and(|key| root.last.as_slice() < key || (strict && root.last.as_slice() == key))
-    {
-        return Ok(None);
-    }
-    match &load(io, root)?.inner.node {
-        Node::Leaf(rows) => Ok(rows
-            .iter()
-            .find(|r| {
-                bound.is_none_or(|key| {
-                    r.key.as_slice() > key || (!strict && r.key.as_slice() == key)
-                })
-            })
-            .cloned()),
-        Node::Branch(children) => {
-            for child in children {
-                if let Some(row) = seek(io, Some(child), bound, strict)? {
-                    return Ok(Some(row));
-                }
-            }
-            Ok(None)
-        }
-    }
+    seek_with(io, root, bound, strict, |key, value| {
+        Some(Record {
+            key: key.to_vec(),
+            value: value.to_vec(),
+        })
+    })
 }
 pub(crate) fn get<I: BlockIo + ?Sized>(
     io: &mut I,
     root: Option<&TreeRef>,
     key: &[u8],
 ) -> Result<Option<Vec<u8>>> {
-    Ok(seek(io, root, Some(key), false)?
-        .filter(|r| r.key == key)
-        .map(|r| r.value))
+    seek_with(io, root, Some(key), false, |found, value| {
+        (found == key).then(|| value.to_vec())
+    })
 }
 pub(crate) fn floor<I: BlockIo + ?Sized>(
     io: &mut I,
     root: Option<&TreeRef>,
     key: &[u8],
 ) -> Result<Option<Record>> {
-    let Some(root) = root else {
-        return Ok(None);
-    };
+    let Some(root) = root else { return Ok(None) };
     checked_ref(root)?;
     if root.first.as_slice() > key {
         return Ok(None);
     }
-    match &load(io, root)?.inner.node {
-        Node::Leaf(rows) => Ok(rows.iter().rev().find(|r| r.key.as_slice() <= key).cloned()),
+    let block = load(io, root)?;
+    let raw = &block.inner.leaf_body;
+    match &block.inner.node {
+        Node::Leaf(rows) => {
+            let end = rows.partition_point(|row| row.key(raw) <= key);
+            Ok(rows[..end].last().map(|row| row.owned(raw)))
+        }
         Node::Branch(children) => {
-            for child in children.iter().rev() {
-                if let Some(row) = floor(io, Some(child), key)? {
-                    return Ok(Some(row));
-                }
-            }
-            Ok(None)
+            let end = children.partition_point(|r| r.first.as_slice() <= key);
+            floor(io, children[..end].last(), key)
         }
     }
 }
@@ -606,10 +652,11 @@ pub(crate) fn visit<I: BlockIo + ?Sized>(
     let Some(root) = root else {
         return Ok(());
     };
-    match &load(io, root)?.inner.node {
+    let block = load(io, root)?;
+    match &block.inner.node {
         Node::Leaf(rows) => {
             for row in rows {
-                f(row)?;
+                f(&row.owned(&block.inner.leaf_body))?;
             }
         }
         Node::Branch(children) => {
@@ -630,46 +677,63 @@ pub(crate) fn range<I: BlockIo + ?Sized>(
     limit: usize,
     max_bytes: usize,
 ) -> Result<Vec<Record>> {
+    range_through_prefix(io, root, bound, strict, limit, max_bytes, None)
+}
+
+/// For a positional run include one differing row for the caller's usual
+/// decoding and validation, then stop. Later grams are unrelated to this run.
+pub(crate) fn range_through_prefix<I: BlockIo + ?Sized>(
+    io: &mut I,
+    root: Option<&TreeRef>,
+    bound: Option<&[u8]>,
+    strict: bool,
+    limit: usize,
+    max_bytes: usize,
+    prefix: Option<&[u8]>,
+) -> Result<Vec<Record>> {
     if limit == 0 || limit > 65536 || max_bytes == 0 || max_bytes > 2 * BLOCK_BYTES {
         return Err(fail("range envelope differs"));
     }
-    fn walk<I: BlockIo + ?Sized>(
-        io: &mut I,
-        root: &TreeRef,
-        bound: Option<&[u8]>,
+    struct Window<'a> {
+        bound: Option<&'a [u8]>,
         strict: bool,
         limit: usize,
-        max_bytes: usize,
-        bytes: &mut usize,
-        rows: &mut Vec<Record>,
-    ) -> Result<bool> {
+        remaining: usize,
+        prefix: Option<&'a [u8]>,
+        rows: Vec<Record>,
+    }
+    fn walk<I: BlockIo + ?Sized>(io: &mut I, root: &TreeRef, w: &mut Window<'_>) -> Result<bool> {
         checked_ref(root)?;
-        if bound.is_some_and(|k| root.last.as_slice() < k || (strict && root.last.as_slice() == k))
-        {
+        let skip = |key: &[u8]| before(key, w.bound, w.strict);
+        if skip(&root.last) {
             return Ok(true);
         }
-        match &load(io, root)?.inner.node {
+        let block = load(io, root)?;
+        match &block.inner.node {
             Node::Leaf(items) => {
-                for row in items {
-                    if bound.is_some_and(|k| {
-                        row.key.as_slice() < k || (strict && row.key.as_slice() == k)
-                    }) {
-                        continue;
-                    }
-                    let size = 8 + row.key.len() + row.value.len();
-                    if rows.len() == limit || *bytes + size > max_bytes {
-                        if rows.is_empty() {
+                let raw = &block.inner.leaf_body;
+                let at = items.partition_point(|row| skip(row.key(raw)));
+                for row in &items[at..] {
+                    let size = 8 + row.key(raw).len() + row.value(raw).len();
+                    if size > w.remaining {
+                        if w.rows.is_empty() {
                             return Err(fail("range budget cannot hold first record"));
                         }
                         return Ok(false);
                     }
-                    *bytes += size;
-                    rows.push(row.clone());
+                    w.remaining -= size;
+                    w.rows.push(row.owned(raw));
+                    if w.rows.len() == w.limit
+                        || w.prefix.is_some_and(|p| !row.key(raw).starts_with(p))
+                    {
+                        return Ok(false);
+                    }
                 }
             }
             Node::Branch(children) => {
-                for child in children {
-                    if !walk(io, child, bound, strict, limit, max_bytes, bytes, rows)? {
+                let at = children.partition_point(|child| skip(&child.last));
+                for child in &children[at..] {
+                    if !walk(io, child, w)? {
                         return Ok(false);
                     }
                 }
@@ -677,11 +741,18 @@ pub(crate) fn range<I: BlockIo + ?Sized>(
         }
         Ok(true)
     }
-    let mut rows = Vec::new();
+    let mut window = Window {
+        bound,
+        strict,
+        limit,
+        remaining: max_bytes,
+        prefix,
+        rows: Vec::new(),
+    };
     if let Some(root) = root {
-        walk(io, root, bound, strict, limit, max_bytes, &mut 0, &mut rows)?;
+        walk(io, root, &mut window)?;
     }
-    Ok(rows)
+    Ok(window.rows)
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -925,10 +996,15 @@ impl JsonBuilder {
 /// UTF-8 order is the canonical scalar order. NUL is escaped, so a gram can
 /// contain any Unicode scalar without colliding with its position suffix.
 pub(crate) fn gram_key(gram: &str, position: u64) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(gram.len().min(12) + 10);
+    write_gram_key(&mut out, gram, position)?;
+    Ok(out)
+}
+pub(crate) fn write_gram_key(out: &mut Vec<u8>, gram: &str, position: u64) -> Result<()> {
     if !(1..=3).contains(&gram.chars().count()) {
         return Err(fail("gram width differs"));
     }
-    let mut out = Vec::new();
+    out.clear();
     for b in gram.bytes() {
         out.push(b);
         if b == 0 {
@@ -937,7 +1013,7 @@ pub(crate) fn gram_key(gram: &str, position: u64) -> Result<Vec<u8>> {
     }
     out.extend_from_slice(&[0, 0]);
     out.extend_from_slice(&position.to_be_bytes());
-    Ok(out)
+    Ok(())
 }
 pub(crate) fn decode_gram(key: &[u8]) -> Result<(String, u64)> {
     let mut at = 0;
@@ -990,7 +1066,9 @@ pub(crate) fn next_gram_memberships<I: BlockIo + ?Sized>(
     if after.is_some_and(|a| root.last.as_slice() <= a) {
         return Ok(None);
     }
-    match &load(io, root)?.inner.node {
+    let block = load(io, root)?;
+    let raw = &block.inner.leaf_body;
+    match &block.inner.node {
         Node::Branch(children) => {
             let at =
                 children.partition_point(|child| after.is_some_and(|a| child.last.as_slice() <= a));
@@ -1000,20 +1078,20 @@ pub(crate) fn next_gram_memberships<I: BlockIo + ?Sized>(
             next_gram_memberships(io, Some(child), after, emit)
         }
         Node::Leaf(rows) => {
-            let at = rows.partition_point(|row| after.is_some_and(|a| row.key.as_slice() <= a));
+            let at = rows.partition_point(|row| after.is_some_and(|a| row.key(raw) <= a));
             let mut previous = None;
             for row in &rows[at..] {
                 // Once the prefix has passed canonical decoding, any further
                 // key with that exact prefix and eight more bytes differs only
                 // in its position. Leaf authentication checks strict ordering.
-                let end = row
-                    .key
+                let key = row.key(raw);
+                let end = key
                     .len()
                     .checked_sub(8)
                     .ok_or_else(|| fail("short gram key"))?;
-                let prefix = &row.key[..end];
+                let prefix = &key[..end];
                 if previous != Some(prefix) {
-                    let (gram, _) = decode_gram(&row.key)?;
+                    let (gram, _) = decode_gram(key)?;
                     emit(gram)?;
                     previous = Some(prefix);
                 }
@@ -1067,7 +1145,7 @@ mod verified_block_tests {
             if let Some(block) = self.blocks.get(digest) {
                 return Ok(block.clone());
             }
-            let block = verified_tree_block(digest, &self.read_block(digest)?)?;
+            let block = verified_tree_block(digest, self.read_block(digest)?)?;
             self.blocks.insert(digest.to_owned(), block.clone());
             Ok(block)
         }
@@ -1083,6 +1161,122 @@ mod verified_block_tests {
                 value: b"second".to_vec(),
             },
         ])
+    }
+
+    #[test]
+    fn packed_leaf_lookups_match_ordered_oracle_across_sparse_branches() {
+        let mut io = Cached::default();
+        let mut builder = Builder::default();
+        let mut expected = Vec::new();
+        for n in 1..=173u16 {
+            let key = (3 * n).to_be_bytes().to_vec();
+            let value = vec![n as u8; (n % 11) as usize];
+            builder.push(&mut io, key.clone(), value.clone()).unwrap();
+            expected.push(Record { key, value });
+            if n % 2 == 0 {
+                builder.flush(&mut io).unwrap();
+            }
+        }
+        let root = builder.finish(&mut io).unwrap().unwrap();
+        assert!(root.height >= 2);
+        for bound in 0..=522u16 {
+            let key = bound.to_be_bytes();
+            let floor_row = expected
+                .iter()
+                .rev()
+                .find(|row| row.key.as_slice() <= &key[..]);
+            assert_eq!(
+                floor(&mut io, Some(&root), &key).unwrap().as_ref(),
+                floor_row
+            );
+            assert_eq!(
+                get(&mut io, Some(&root), &key).unwrap(),
+                floor_row
+                    .filter(|row| row.key == key)
+                    .map(|row| row.value.clone())
+            );
+            for strict in [false, true] {
+                let later = expected
+                    .iter()
+                    .filter(|row| row.key.as_slice() > &key[..] || (!strict && row.key == key));
+                let wanted: Vec<_> = later.take(5).cloned().collect();
+                assert_eq!(
+                    seek(&mut io, Some(&root), Some(&key), strict)
+                        .unwrap()
+                        .as_ref(),
+                    wanted.first()
+                );
+                assert_eq!(
+                    range(&mut io, Some(&root), Some(&key), strict, 5, 1024).unwrap(),
+                    wanted
+                );
+            }
+        }
+        assert!(range(&mut io, Some(&root), None, false, 3, 10).is_err());
+        assert_eq!(
+            range(&mut io, Some(&root), None, false, 3, 11).unwrap(),
+            expected[..1]
+        );
+    }
+
+    #[test]
+    fn gram_range_keeps_the_different_lookahead_and_skips_unrelated_leaves() {
+        let mut io = Memory::default();
+        let mut builder = Builder::default();
+        let mut keys = Vec::new();
+        for name in ["a\0é", "a\0界", "a\0🪐", "aaa"] {
+            for p in 0..3 {
+                let key = gram_key(name, p).unwrap();
+                builder.push(&mut io, key.clone(), Vec::new()).unwrap();
+                keys.push(key);
+            }
+            builder.flush(&mut io).unwrap();
+        }
+        let root = builder.finish(&mut io).unwrap().unwrap();
+        assert_eq!(root.height, 1);
+        let first = &keys[3];
+        let rows = range_through_prefix(
+            &mut io,
+            Some(&root),
+            Some(first),
+            true,
+            256,
+            CHUNK_BYTES,
+            Some(&first[..first.len() - 8]),
+        )
+        .unwrap();
+        assert_eq!(
+            rows.into_iter().map(|r| r.key).collect::<Vec<_>>(),
+            keys[4..7]
+        );
+        assert_eq!(io.reads, 3);
+    }
+
+    #[test]
+    fn packed_positions_charge_body_and_offsets_and_reject_invalid_framing() {
+        let mut io = Cached::default();
+        let mut builder = Builder::default();
+        for n in 0..23000 {
+            builder
+                .push(&mut io, gram_key("aaa", n).unwrap(), Vec::new())
+                .unwrap();
+        }
+        let root = builder.finish(&mut io).unwrap().unwrap();
+        assert_eq!(root.height, 0);
+        let block = load(&mut io, &root).unwrap();
+        let raw = io.memory.bodies[&root.digest].clone();
+        assert!(block.resident_bytes() >= raw.len() + 23000 * std::mem::size_of::<Frame>());
+        assert!(block.resident_bytes() < raw.len() * 2);
+        assert_eq!(
+            get(&mut io, Some(&root), &gram_key("aaa", 22999).unwrap()).unwrap(),
+            Some(Vec::new())
+        );
+        assert_eq!(io.memory.reads, 1);
+        for at in [13, 30, raw.len() - 4] {
+            let mut bad = raw.clone();
+            bad[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert!(verified_tree_block(&crate::model::digest(&bad), bad).is_err());
+        }
     }
 
     #[test]

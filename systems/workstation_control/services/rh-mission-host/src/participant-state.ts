@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { hasQualifiedCanonicalStartupFailure, isManagedParticipantLostSession, type ManagedParticipantLostSession, type ManagedParticipantCommand, type ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
 import type { JsonObject } from './mission-bridge.js'
 import { validateContinuation, type ContinuationBinding, type TurnProgress } from './participant-continuation.js'
+import { ParticipantStateFiles, type ParticipantPublication } from './participant-state-files.js'
 
 export type ParticipantRole = 'role1' | 'executive' | 'researcher' | 'helper' | 'advisory' | 'candidate_a1_reviewer' | 'admission_reviewer' | 'admitter' | 'closeout'
 /** Core's continuing responsibility identity, independent of its current holder. */
@@ -22,7 +23,14 @@ export interface ParticipantRecoveryReference {
   evidence: { handle: string; operationId: string; payloadSha256: string; totalBytes: number }
 }
 
-export type ParticipantCodeModeRuntimeFailure = 'start_rejected' | 'stream_closed' | 'replaced_after_yield'
+export type ParticipantCodeModeRuntimeFailure = 'start_rejected' | 'interrupted_before_assignment'
+  | 'stream_closed' | 'session_closed' | 'replaced_after_yield'
+
+/** Both leave an unassigned collection with no admitted poll. Only a
+ * pre-dispatch refusal establishes that the runtime rejected the start. */
+export function unassignedRuntimeFailure(failure: unknown): failure is 'start_rejected' | 'interrupted_before_assignment' {
+  return failure === 'start_rejected' || failure === 'interrupted_before_assignment'
+}
 
 export type ParticipantCodeModeResolution = {
   kind: 'not_admitted_terminal_preserved'
@@ -112,6 +120,8 @@ export interface ParticipantExecutionRecord {
   pendingStoppedRecovery?: ParticipantRecoveryReference
   launchId: string
   dispatchId: string
+  /** Original physical dispatch identity. Core's current assignment authority
+   * can change without replacing this participant, request or native family. */
   responsibilityId: string
   assignmentId: string | null
   role: ParticipantRole
@@ -121,6 +131,9 @@ export interface ParticipantExecutionRecord {
   turnProgress?: TurnProgress
   /** Immutable locator of the predecessor's transfer. Only the original owners can prove it applied. */
   transferOperationId?: string
+  /** If supervision had moved, preserve the actual responsibility at that
+   * holder change as well as the original custody identity. */
+  transferResponsibilityId?: string
   request: ManagedParticipantRequest
   originalOperationId: string
   dispatchRequest: JsonObject
@@ -203,8 +216,9 @@ export function validateParticipantRecoveryReference(value: unknown): asserts va
 export function matchesRuntimeFailureHead(head: ParticipantCodeModeCollection, failure: unknown): boolean {
   if (head.ordinal !== 0 || head.collected !== false || head.lastRetainedOperationId !== null
       || Object.hasOwn(head, 'pendingAction')) return false
-  if (failure === 'start_rejected') return head.cellId === null && head.pendingOperationId === null
-  return (failure === 'stream_closed' || failure === 'replaced_after_yield') && typeof head.cellId === 'string' && /^(?:g\d+:)?\d+$/.test(head.cellId)
+  if (unassignedRuntimeFailure(failure)) return head.cellId === null && head.pendingOperationId === null
+  return (failure === 'stream_closed' || failure === 'session_closed' || failure === 'replaced_after_yield')
+    && typeof head.cellId === 'string' && /^(?:g\d+:)?\d+$/.test(head.cellId)
     && typeof head.pendingOperationId === 'string' && /^[a-f0-9]{64}$/.test(head.pendingOperationId)
 }
 
@@ -215,7 +229,7 @@ function validateCollectionResolution(head: ParticipantCodeModeCollection): void
       if (!exact(value, ['kind', 'recovery', 'originalYieldsSha256', 'runtimeFailure'])
           || !matchesRuntimeFailureHead(head, value.runtimeFailure)
           || typeof value.originalYieldsSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(value.originalYieldsSha256)
-          || (value.runtimeFailure === 'start_rejected') !== (value.originalYieldsSha256 === emptyPollInventorySha256)) {
+          || unassignedRuntimeFailure(value.runtimeFailure) !== (value.originalYieldsSha256 === emptyPollInventorySha256)) {
         throw new Error('Invalid interrupted native collection')
       }
       validateParticipantRecoveryReference(value.recovery)
@@ -525,7 +539,14 @@ function validateState(value: unknown, missionId: string, previous?: Participant
         throw new Error('Invalid retired researcher transfer reference')
       }
     }
-    if (prior?.transferOperationId !== undefined && prior.transferOperationId !== execution.transferOperationId) {
+    if (execution.transferResponsibilityId !== undefined) {
+      required(execution.transferResponsibilityId, 'researcher transfer responsibility')
+      if (!execution.transferOperationId || execution.transferResponsibilityId === execution.responsibilityId) {
+        throw new Error('Invalid changed researcher supervision reference')
+      }
+    }
+    if (prior?.transferOperationId !== undefined && (prior.transferOperationId !== execution.transferOperationId
+        || prior.transferResponsibilityId !== execution.transferResponsibilityId)) {
       throw new Error('Retained researcher transfer reference changed')
     }
     if (!prior || prior.nativeThreadId !== execution.nativeThreadId || prior.closedNativeCustodies !== execution.closedNativeCustodies) {
@@ -580,7 +601,7 @@ function validateState(value: unknown, missionId: string, previous?: Participant
  * state change only after all referenced private records are durable. Large
  * inputs are immutable, content-addressed revisions; a status update never
  * copies, hashes or rewrites unchanged requests and scientific openings. */
-export class ParticipantStateStore {
+export class ParticipantStateStore extends ParticipantStateFiles {
   private state: ParticipantHostState | null = null
   private tail: Promise<void> = Promise.resolve()
   private loading: Promise<ParticipantHostState> | null = null
@@ -591,7 +612,7 @@ export class ParticipantStateStore {
   private payloads = new Map<string, PayloadReference>()
   private controls = new Map<string, ControlReference>()
 
-  constructor(readonly filename: string, readonly missionId: string) {}
+  constructor(filename: string, readonly missionId: string) { super(filename) }
 
   async load(): Promise<ParticipantHostState> {
     if (this.loading !== null) { await this.loading; return this.snapshot() }
@@ -814,12 +835,21 @@ export class ParticipantStateStore {
     return Object.hasOwn(executions, executionId) ? this.copyExecution(executions[executionId]!) : null
   }
 
+  /** A poll only reads the last publication. Freeze its detached controls once
+   * instead of cloning the entire native history on every scheduler wake. A
+   * later publication replaces the execution; callers must reread after awaits. */
+  executionForPoll(executionId: string): Readonly<ParticipantExecutionRecord> | null {
+    const executions = this.currentState().executions
+    return Object.hasOwn(executions, executionId) ? freeze(executions[executionId]!) : null
+  }
+
   /** Attach only operational state to an already authorized coverage row.
    * Never copy family histories, private prompts, receipts or pending choices. */
-  coverageContinuation(holder: string, responsibility: string, assignment: string) {
+  coverageContinuation(holder: string, responsibility: string, assignment: string,
+    currentResponsibility: (execution: Readonly<ParticipantExecutionRecord>) => string = e => e.responsibilityId) {
     const execution = Object.values(this.currentState().executions).find(e =>
-      e.participantId === holder && e.responsibilityId === responsibility && e.assignmentId === assignment
-      && e.role === 'researcher' && e.phase !== 'retired')
+      e.participantId === holder && e.assignmentId === assignment && e.role === 'researcher'
+      && e.phase !== 'retired' && currentResponsibility(e) === responsibility)
     if (!execution?.turnProgress) return
     const { state, reason } = execution.turnProgress
     return { state, phase: execution.phase, updated_at: execution.updatedAt,
@@ -871,11 +901,61 @@ export class ParticipantStateStore {
     return this.publishChange(state => change(state.executions[executionId]!), executionId)
   }
 
-  private async publishChange<T>(change: (next: ParticipantHostState) => T, executionId?: string): Promise<T> {
+  /** Retrying a pending park under the same hold does not change the phase.
+   * Compare in the publication lane. The caller still checks each owner and
+   * writes the actual outcome, including the timestamp of that observation. */
+  recordSuspending(executionId: string, nativeThreadId: string, nativeCustodyId: string | null, pauseId: string): Promise<void> {
+    if (typeof executionId !== 'string') return Promise.reject(new Error('Unknown execution identity'))
+    return this.publishChange<void>(state => {
+      const execution = state.executions[executionId]!
+      if (execution.phase === 'completed') return
+      execution.phase = 'suspending'
+      execution.updatedAt = new Date().toISOString()
+    }, executionId, {
+      matches: current => {
+        const prior = current.lastNativeState?.participant
+        return current.phase === 'suspending' && current.nativeThreadId === nativeThreadId
+          && nativeCustodyId !== null && current.nativeCustodyId === nativeCustodyId
+          && current.lastNativeState?.pause_operation_id === pauseId && record(prior)
+          && prior.executionId === executionId && prior.threadId === nativeThreadId && record(prior.control)
+          && prior.control.executionId === executionId && prior.control.custodyId === nativeCustodyId
+      },
+      result: undefined,
+    })
+  }
+
+  /** Recovery and resume both bind the same retained thread. The binding and
+   * the subsequent authority decision are separate, ordered observations. */
+  recordMaterialization(executionId: string, nativeThreadId: string, nativeCustodyId: string,
+    disposition?: ParticipantExecutionRecord['disposition']): Promise<void> {
+    if (typeof executionId !== 'string') return Promise.reject(new Error('Unknown execution identity'))
+    return this.publishChange<void>(state => {
+      const execution = state.executions[executionId]!
+      if (disposition === undefined) {
+        execution.nativeThreadId = nativeThreadId
+        execution.nativeCustodyId = nativeCustodyId
+        execution.phase = 'materialized'
+      } else execution.disposition = disposition
+      execution.updatedAt = new Date().toISOString()
+    }, executionId, {
+      matches: current => current.phase === 'materialized' && current.nativeThreadId === nativeThreadId
+        && current.nativeCustodyId === nativeCustodyId && (disposition === undefined || current.disposition === disposition),
+      result: undefined,
+    })
+  }
+
+  private async publishChange<T>(change: (next: ParticipantHostState) => T, executionId?: string,
+    unchanged?: { matches: (current: Readonly<ParticipantExecutionRecord>) => boolean; result: T }): Promise<T> {
     let result!: T
     const next = this.tail.then(async () => {
       const base = this.currentState()
       if (executionId !== undefined && !Object.hasOwn(base.executions, executionId)) throw new Error('Unknown execution identity')
+      // Compare here, after prior publications (including a racing stop) and
+      // the reconciliation check. Never skip a required legacy normalization.
+      if (executionId !== undefined && unchanged && !this.normalizeOnUpdate.length && unchanged.matches(base.executions[executionId]!)) {
+        result = unchanged.result
+        return
+      }
       const previous = executionId === undefined ? base : { ...base,
         executions: Object.fromEntries([...this.normalizeOnUpdate, executionId].map(id => [id, base.executions[id]!])) }
       const candidate = this.copyState(previous)
@@ -968,7 +1048,7 @@ export class ParticipantStateStore {
       seen.add(member.threadId)
     }
     await this.drain()
-    const current = this.readExecution(input.executionId)
+    const current = this.executionForPoll(input.executionId)
     if (current?.nativeThreadId !== input.rootNativeThreadId || current.nativeCustodyId !== input.rootCustodyId) {
       throw new Error('Native helper census root custody changed')
     }
@@ -1155,6 +1235,8 @@ export class ParticipantStateStore {
   }
 
   private async persist(value: ParticipantHostState, retained?: ParticipantHostState): Promise<void> {
+    const records: ParticipantPublication['records'] = []
+    const obsolete: ParticipantPublication['obsolete'] = []
     const payloads = new Map<string, PayloadReference>(retained && this.payloads)
     const controls = new Map<string, ControlReference>(retained && this.controls)
     const references: DiskIndex['executions'] = {}
@@ -1166,14 +1248,14 @@ export class ParticipantStateStore {
         const immutable = freeze(payloadOf(execution))
         const text = json({ schemaVersion: 'workstation_control.rh_participant_payload.v1', missionId: this.missionId, executionId: id, payload: immutable })
         payload = { payload: immutable, sha256: digest(text) }
-        await this.writeContent(id, 'payload', payload.sha256, text)
+        records.push({ id, kind: 'payload', sha256: payload.sha256, text })
       }
       const selected = payload!
       Object.assign(execution, composeExecution(controlOf(execution), selected.payload))
       const controlText = serializeControl(this.missionId, id, selected.sha256, execution)
       const priorControl = this.controls.get(id)
       const control = priorControl?.text === controlText ? priorControl : { sha256: digest(controlText), text: controlText }
-      if (control !== priorControl) await this.writeContent(id, 'control', control.sha256, control.text)
+      if (control !== priorControl) records.push({ id, kind: 'control', sha256: control.sha256, text: control.text })
       payloads.set(id, selected)
       controls.set(id, control)
     }
@@ -1182,99 +1264,14 @@ export class ParticipantStateStore {
       Object.defineProperty(references, id, { value: { controlSha256: control.sha256 }, enumerable: true })
     }
     const index: DiskIndex = { ...value, schemaVersion: 'workstation_control.rh_participant_host_index.v2', executions: references }
-    await this.atomicWrite(this.filename, json(index))
-    // Compact former status projections have no remaining readers after the
-    // committed index changes. Exact request revisions and original results
-    // retain their separate custody and are never removed here.
     for (const [id, prior] of this.controls) {
-      if (controls.get(id)?.sha256 !== prior.sha256) {
-        await this.removeControl(id, prior.sha256)
-        await this.syncDirectory(path.dirname(this.contentPath(id, 'control', prior.sha256)))
-      }
+      if (controls.get(id)?.sha256 !== prior.sha256) obsolete.push({ id, sha256: prior.sha256 })
     }
+    await this.dispatchPublication({ records, index: json(index), obsolete })
     // Only a confirmed publication advances memory. An uncertain replacement
     // can leave the old or new index on disk; load reconciles its actual bytes.
     // Unreferenced candidates retain the original work for crash recovery.
     this.payloads = payloads
     this.controls = controls
-  }
-
-  private contentPath(executionId: string, kind: 'control' | 'payload', sha256: string): string {
-    return path.join(`${this.filename}.records`, 'executions', digest(executionId), `${kind}-${sha256}.json`)
-  }
-
-  private async readPrivate(filename: string): Promise<string>
-  private async readPrivate(filename: string, encoding: null): Promise<Buffer>
-  private async readPrivate(filename: string, encoding: null | 'utf8' = 'utf8'): Promise<string | Buffer> {
-    const stat = await fs.promises.lstat(filename)
-    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 ||
-        (process.platform !== 'win32' && (stat.mode & 0o077) !== 0)) throw new Error('Participant state is not a private regular file')
-    return encoding === null ? fs.promises.readFile(filename) : fs.promises.readFile(filename, 'utf8')
-  }
-
-  private async readContent(id: string, kind: 'control' | 'payload', sha256: string): Promise<string> {
-    const text = await this.readPrivate(this.contentPath(id, kind, sha256))
-    if (digest(text) !== sha256) throw new Error('Participant retained record content changed')
-    return text
-  }
-
-  private async removeControl(id: string, sha256: string): Promise<void> {
-    try {
-      await this.readContent(id, 'control', sha256)
-      await fs.promises.unlink(this.contentPath(id, 'control', sha256))
-    } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
-  }
-
-  private async confirmIndexDurability(): Promise<void> {
-    const file = await fs.promises.open(this.filename, 'r')
-    try { await file.sync() } finally { await file.close() }
-    await this.syncDirectory(path.dirname(this.filename))
-  }
-
-  private async writeContent(id: string, kind: 'control' | 'payload', sha256: string, text: string): Promise<void> {
-    const filename = this.contentPath(id, kind, sha256)
-    try {
-      if (await this.readPrivate(filename) !== text) throw new Error('Participant immutable record content changed')
-      // This can be an unreferenced candidate from an interrupted publication.
-      // Confirm its durability before a new index makes it authoritative.
-      const existing = await fs.promises.open(filename, 'r')
-      try { await existing.sync() } finally { await existing.close() }
-      await this.syncDirectory(path.dirname(filename))
-      return
-    } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
-    await this.atomicWrite(filename, text)
-  }
-
-  private async ensureDirectory(directory: string): Promise<void> {
-    try { await fs.promises.mkdir(directory, { mode: 0o700 }) } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code
-      if (code === 'ENOENT') {
-        await this.ensureDirectory(path.dirname(directory))
-        await this.ensureDirectory(directory)
-        return
-      }
-      if (code !== 'EEXIST') throw error
-    }
-    const stat = await fs.promises.lstat(directory)
-    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('Participant state directory is not private')
-    // A newly created directory entry must be durable before an index can
-    // publish a path beneath it. Existing ancestors are never chmodded.
-    await this.syncDirectory(path.dirname(directory))
-  }
-
-  private async syncDirectory(directory: string): Promise<void> {
-    if (process.platform === 'win32') return
-    const parent = await fs.promises.open(directory, 'r')
-    try { await parent.sync() } finally { await parent.close() }
-  }
-
-  private async atomicWrite(filename: string, text: string): Promise<void> {
-    const directory = path.dirname(filename)
-    await this.ensureDirectory(directory)
-    const temporary = `${filename}.${randomUUID()}.tmp`
-    const file = await fs.promises.open(temporary, 'wx', 0o600)
-    try { await file.writeFile(text, 'utf8'); await file.sync() } finally { await file.close() }
-    await fs.promises.rename(temporary, filename)
-    await this.syncDirectory(directory)
   }
 }

@@ -6,7 +6,7 @@ import test from 'node:test'
 
 import type { JsonObject, ParticipantBinding } from './mission-bridge.js'
 import { planOpeningDelivery } from './opening-delivery.js'
-import { PARTICIPANT_RESULT_PAGE_BYTES, ParticipantOperationCustody, ParticipantResultCustody } from './participant-results.js'
+import { PARTICIPANT_RESULT_PAGE_BYTES, ParticipantOperationCustody, ParticipantPageRequestError, ParticipantResultCustody } from './participant-results.js'
 
 const caller: ParticipantBinding = {
   participantId: 'researcher-one', executionId: 'execution-one', nativeThreadId: 'native-thread-one',
@@ -123,13 +123,26 @@ test('page requests require the closed shape and a real UTF-8 page boundary', as
   const { store } = await fixture(context)
   const first = await store.begin(largeValue(), caller, 'bounded-pages')
   for (const request of [
-    { handle: first.handle, offset: 1 },
+    {}, null, [], { handle: first.handle }, { offset: 0 },
     { handle: first.handle, offset: -1 },
-    { handle: first.handle, offset: first.total_bytes },
+    { handle: first.handle, offset: 1.5 },
+    { handle: first.handle, offset: Number.MAX_SAFE_INTEGER + 1 },
+    { handle: first.handle, offset: '0' },
     { handle: first.handle, offset: 0, authority: 'successor' },
     { handle: '../outside', offset: 0 },
-  ]) await assert.rejects(store.read(request, caller))
-  assert.equal((await store.read({ handle: first.handle, offset: first.next_offset }, caller)).complete, true)
+  ]) await assert.rejects(store.read(request, caller), { code: 'participant_page_request_invalid' })
+  for (const offset of [1, Number(first.next_offset) - 1, Number(first.total_bytes) + 1]) {
+    await assert.rejects(store.read({ handle: first.handle, offset }, caller), { code: 'participant_page_offset_invalid' })
+  }
+  const last = await store.read({ handle: first.handle, offset: first.next_offset }, caller)
+  assert.equal(last.complete, true)
+  const eof = { handle: first.handle, offset: last.next_offset }
+  await assert.rejects(store.read(eof, caller), { code: 'participant_page_already_complete' })
+  // An outsider cannot use EOF distinctions to probe private result sizes.
+  await assert.rejects(store.read(eof, successor), (error: unknown) =>
+    error instanceof Error && !(error instanceof ParticipantPageRequestError))
+  assert.deepEqual(await store.read({ handle: first.handle, offset: 0 }, caller), first)
+  assert.deepEqual(await store.read({ handle: first.handle, offset: first.next_offset }, caller), last)
 })
 
 test('same original operation recovers its one file, while changed content is rejected', async (context) => {

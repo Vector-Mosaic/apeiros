@@ -47,10 +47,15 @@ impl Cache {
         self.order.push_back(id);
         self.bytes += charge;
     }
+    /// A one-use ordered read may reuse a staged or previously fetched
+    /// body without inserting the coarse scan's misses into residency.
+    pub(super) fn resident(&self, id: u64) -> Option<Vec<u8>> {
+        self.values.get(&id).cloned()
+    }
     pub(super) fn read(
         &mut self, id: u64, fetch: impl FnOnce() -> Result<Vec<u8>>,
     ) -> Result<(Vec<u8>, bool)> {
-        if let Some(raw) = self.values.get(&id) { return Ok((raw.clone(), true)); }
+        if let Some(raw) = self.resident(id) { return Ok((raw, true)); }
         match fetch() {
             Ok(raw) => { self.insert(id, &raw); Ok((raw, false)) }
             Err(error) => { self.clear(); Err(error) }
@@ -148,8 +153,10 @@ mod tests {
         let mut cache = Cache::default();
         cache.read(1, || Ok(b"old".to_vec())).unwrap();
         cache.write(1, b"new", || Ok(())).unwrap();
+        assert_eq!(cache.resident(1).as_deref(), Some(b"new".as_slice()));
         assert_eq!(cache.read(1, || unreachable!()).unwrap().0, b"new".to_vec());
         cache.retire(1, || Ok(())).unwrap();
+        assert!(cache.resident(1).is_none());
         assert!(cache.read(1, || Err("retired".into())).is_err());
         cache.write(2, b"other", || Ok(())).unwrap();
         assert!(cache.write(1, b"unpublished", || Err("write failed".into())).is_err());

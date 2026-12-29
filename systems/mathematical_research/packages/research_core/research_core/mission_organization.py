@@ -47,6 +47,11 @@ _ROLES = {"role1", "executive"} | _ASSIGNMENT_ROLES
 _TARGET_KINDS = {"responsibility", "assignment"}
 _INITIAL_CONTEXTS = {"inherited", "formulate_first"}
 _OPENING_FIELDS = {"initial_context", "opening_preview_sha256"}
+_SUPERVISION_FIELDS = {
+    "source_responsibility_id", "destination_responsibility_id",
+    "source_participant_id", "destination_participant_id", "operation_id",
+    "assignment_revision", "assignment_payload_digest", "obligations", "shared_work", "reason",
+}
 _HOST_OPERATIONS = {"bootstrap", "reconcile_role1_mandate", "establish_closeout", "authorize_dispatch", "bind_materialization", "report_execution", "report_launch_failure"}
 _INPUT_KEYS = {
     "bootstrap": {"participant_id", "launch_id", "maintenance_scopes"},
@@ -60,6 +65,12 @@ _INPUT_KEYS = {
     "set_work_state": {"target_kind", "target_id", "expected_revision", "expected_payload_digest", "state", "reason"},
     "prepare_successor": {"target_kind", "target_id", "expected_revision", "expected_payload_digest", "participant_id", "launch_id"},
     "transfer_responsibility": {"target_kind", "target_id", "expected_revision", "expected_payload_digest", "expected_holder_participant_id", "successor_participant_id"},
+    "transfer_supervision": {
+        "assignment_id", "expected_revision", "expected_payload_digest",
+        "source_responsibility_id", "expected_source_revision", "expected_source_payload_digest",
+        "destination_responsibility_id", "expected_destination_revision", "expected_destination_payload_digest",
+        "obligations", "shared_work", "reason",
+    },
     "authorize_dispatch": {"launch_id", "expected_revision", "expected_payload_digest", "dispatch_id"},
     "bind_materialization": {"launch_id", "dispatch_id", "execution_id", "native_thread_id"},
     "report_launch_failure": {"launch_id", "expected_revision", "expected_payload_digest", "noncreation_established", "failure"},
@@ -81,6 +92,13 @@ class OrganizationError(ValueError):
     def __init__(self, code: str, message: str):
         self.code = code
         super().__init__(message)
+
+
+class OrganizationPreconditionConflict(OrganizationError):
+    """A failed consistency check. Only the read-only caller can attest non-dispatch."""
+    def __init__(self, reason: str, message: str):
+        self.reason = reason
+        super().__init__("mission_organization_conflict", message)
 
 
 def _fail(code: str, message: str) -> None:
@@ -147,6 +165,9 @@ def validate_organization_document(document: Mapping[str, Any]) -> Mapping[str, 
     kind = document.get("record_kind") if isinstance(document, Mapping) else None
     _choice(kind, ORGANIZATION_KINDS, "record_kind")
     keys = _COMMON | _KEYS[kind]
+    if kind == "assignment" and "supervision" in document:
+        # Pre-transfer assignments retain their original signed shape.
+        keys.add("supervision")
     if kind == "launch" and document.get("purpose") == "succession" and "opening_note" in document:
         keys.add("opening_note")
     if kind == "launch" and document.get("purpose") == "initial":
@@ -183,6 +204,17 @@ def validate_organization_document(document: Mapping[str, Any]) -> Mapping[str, 
                 raise FormalAssignmentError("participant_formal_scope_invalid", "formal scope differs from assignment role")
         elif value["formal_scope"] is not None:
             _fail("mission_organization_invalid", "ordinary assignment cannot claim formal authority")
+        if "supervision" in value:
+            handoff = _closed(value["supervision"], _SUPERVISION_FIELDS, "supervision")
+            _positive(handoff["assignment_revision"], "supervision assignment_revision")
+            for key in _SUPERVISION_FIELDS - {"assignment_revision"}:
+                _text(handoff[key], "supervision " + key)
+            if (value["role"] != "researcher" or value["parent_assignment_id"] is not None
+                    or handoff["destination_responsibility_id"] != value["responsibility_id"]
+                    or handoff["source_responsibility_id"] == value["responsibility_id"]
+                    or handoff["source_participant_id"] == handoff["destination_participant_id"]
+                    or not re.fullmatch(r"[0-9a-f]{64}", handoff["assignment_payload_digest"])):
+                _fail("mission_organization_invalid", "supervision must identify a change on an ordinary top-level researcher")
         _text(value["instructions"], "instructions")
         _choice(value["lifecycle"], {"active", "suspended", "withdrawn", "completed"}, "lifecycle")
         if value["role"] == "closeout" and (value["parent_assignment_id"] is not None or value["routine_succession"] is not False):
@@ -339,7 +371,8 @@ def _write(state: OrganizationState, document: Mapping[str, Any], *, new: bool =
     kind, identity = document["record_kind"], document["record_id"]
     prior = state.read(kind, identity, optional=True)
     if new and prior is not None:
-        _fail("mission_organization_conflict", "new organization identity already exists; recover the original operation")
+        raise OrganizationPreconditionConflict(
+            "identity_in_use", "new organization identity already exists; recover the original operation")
     if not new and prior is None:
         _fail("mission_organization_not_found", "cannot revise an absent organization record")
     return OrganizationWrite(kind, identity, document, None if prior is None else prior["revision"], None if prior is None else prior["payload_digest"])
@@ -354,7 +387,8 @@ def _expected(record: Mapping[str, Any], value: Mapping[str, Any]) -> None:
     if not isinstance(value["expected_payload_digest"], str) or re.fullmatch(r"[0-9a-f]{64}", value["expected_payload_digest"]) is None:
         _fail("mission_organization_invalid", "expected digest must be lowercase SHA256")
     if record["revision"] != value["expected_revision"] or record["payload_digest"] != value["expected_payload_digest"]:
-        _fail("mission_organization_conflict", "the relevant organization revision changed; reconcile before a new decision")
+        raise OrganizationPreconditionConflict(
+            "stale_target", "the relevant organization revision changed; reconcile before a new decision")
 
 
 def _target(state: OrganizationState, kind: str, identity: str) -> Mapping[str, Any]:
@@ -955,6 +989,114 @@ def _launch_result(state: OrganizationState, launch: Mapping[str, Any], *, dispo
             "current_target_revision": target["revision"], "disposition": disposition or _disposition(state, launch["target_kind"], launch["target_id"])}
 
 
+def _materialized_member(state: OrganizationState, member: Mapping[str, Any],
+                         kind: str, identity: str) -> None:
+    launch = state.read("launch", member["launch_id"])["document"]
+    if (launch["state"] != "materialized" or launch["target_kind"] != kind
+            or launch["target_id"] != identity or launch["participant_id"] != member["record_id"]
+            or member["execution_id"] is None or member["execution_id"] != launch["execution_id"]
+            or member["native_thread_id"] != launch["native_thread_id"]):
+        _fail("mission_organization_integrity", "supervision needs the existing exact materialized participant binding")
+
+
+def _supervision_executive(state: OrganizationState, value: Mapping[str, Any], side: str) -> str:
+    identity = value[side + "_responsibility_id"]
+    record = state.read("responsibility", identity)
+    _expected(record, {"expected_revision": value["expected_" + side + "_revision"],
+                       "expected_payload_digest": value["expected_" + side + "_payload_digest"]})
+    responsibility = record["document"]
+    executive = state.read("participant", responsibility["current_holder_participant_id"])["document"]
+    role1 = role1_responsibility_id(state.mission_id)
+    if (responsibility["lifecycle"] != "active" or executive["status"] != "active"
+            or (side == "destination" and executive["execution_state"] != "running")):
+        _fail("mission_organization_permission_denied",
+              "supervision needs active responsibilities and a running receiving executive")
+    if (responsibility["parent_responsibility_id"] != (None if identity == role1 else role1)
+            or executive["role"] != ("role1" if identity == role1 else "executive")
+            or executive["responsibility_id"] != identity or executive["assignment_id"] is not None):
+        _fail("mission_organization_integrity", "supervision requires the actual executive of each responsibility")
+    _materialized_member(state, executive, "responsibility", identity)
+    return executive["record_id"]
+
+
+def _transfer_supervision(state: OrganizationState, facts: Mapping[str, Any], operation_id: str,
+                          value: Mapping[str, Any]) -> OrganizationChange:
+    """Move one intact ordinary assignment family without a participant succession.
+
+    Only this operation performs the indexed family read. The Store derives it
+    again in its committing transaction. Existing advances, grants, native
+    bindings and lifecycle decisions are not reissued with a different author.
+    """
+    if facts["role"] != "role1" or facts["responsibility_id"] != role1_responsibility_id(state.mission_id):
+        _fail("mission_organization_permission_denied", "only current Role1 can change supervision")
+    identity = value["assignment_id"]
+    prior = state.read("assignment", identity)
+    _expected(prior, value)
+    root = prior["document"]
+    source, destination = value["source_responsibility_id"], value["destination_responsibility_id"]
+    if root["role"] != "researcher" or root["parent_assignment_id"] is not None or root["lifecycle"] != "active":
+        _fail("mission_organization_permission_denied", "select an active top-level researcher assignment")
+    if source != root["responsibility_id"] or source == destination:
+        _fail("mission_organization_invalid", "use the current responsibility and a different receiving responsibility")
+    handoff = {
+        "source_responsibility_id": source, "destination_responsibility_id": destination,
+        "source_participant_id": _supervision_executive(state, value, "source"),
+        "destination_participant_id": _supervision_executive(state, value, "destination"),
+        "assignment_revision": prior["revision"], "assignment_payload_digest": prior["payload_digest"],
+        "operation_id": operation_id, **{key: _text(value[key], key) for key in ("obligations", "shared_work", "reason")},
+    }
+    lookup = getattr(state.records, "supervision_members", None)
+    if lookup is None:
+        _fail("mission_organization_integrity", "supervision requires a complete current assignment family")
+    members = lookup(assignment_id=identity)
+    assignments = {key: state.read("assignment", key)["document"] for kind, key in members if kind == "assignment"}
+    if identity not in assignments:
+        _fail("mission_organization_integrity", "supervision family lacks its current root")
+    writes = []
+    for key, job in assignments.items():
+        if job["role"] not in {"researcher", "helper", "advisory"} or job["formal_scope"] is not None:
+            _fail("mission_organization_permission_denied", "supervision cannot move a formal or closeout assignment")
+        if (job["responsibility_id"] != source
+                or (key != identity and job["parent_assignment_id"] not in assignments)):
+            _fail("mission_organization_integrity", "supervision cannot split an assignment family")
+        updated = {**job, "responsibility_id": destination}
+        if key == identity:
+            updated.update(supervision=handoff, last_direction_by=facts["participant_id"], reason=handoff["reason"])
+        writes.append(_write(state, updated))
+
+    holders = set()
+    participants = []
+    for kind, key in members:
+        if kind != "participant":
+            continue
+        member = state.read("participant", key)["document"]
+        assignment_id = member["assignment_id"]
+        job = assignments.get(assignment_id)
+        if job is None or member["role"] != job["role"] or member["responsibility_id"] != source:
+            _fail("mission_organization_integrity", "participant is outside its assignment's supervision")
+        if member["status"] in {"pending", "preparing"}:
+            _fail("mission_organization_permission_denied", "resolve the existing launch or succession before regrouping")
+        _materialized_member(state, member, "assignment", assignment_id)
+        current = job["current_holder_participant_id"] == key
+        if current != (member["status"] == "active"):
+            _fail("mission_organization_integrity", "assignment must have one effective holder")
+        if current:
+            holders.add(assignment_id)
+        # Retained predecessors follow inspection of the continuing work.
+        # They remain retired. Never reassociate their prior authorship.
+        writes.append(_write(state, {**member, "responsibility_id": destination}))
+        participants.append(key)
+    if holders != set(assignments):
+        _fail("mission_organization_integrity", "supervision family lacks a current holder")
+    return OrganizationChange(tuple(writes), {
+        "assignment_id": identity, "previous_responsibility_id": source, "responsibility_id": destination,
+        "assignment_ids": list(assignments), "participant_ids": participants,
+        "previous_executive_participant_id": handoff["source_participant_id"],
+        "executive_participant_id": handoff["destination_participant_id"],
+        "holder_changed": False, "delivery": "not_established", "supervision": handoff,
+    })
+
+
 def derive_organization_operation(state: OrganizationState, request: Mapping[str, Any], binding: Mapping[str, Any] | None = None, host: bool = False, *, admitted_result: Mapping[str, Any] | None = None,
                                   resolve_a1: Callable | None = None) -> OrganizationChange:
     """Derive one atomic owner change from the transaction's authenticated state."""
@@ -1090,6 +1232,8 @@ def derive_organization_operation(state: OrganizationState, request: Mapping[str
         writes.extend(_new_participant_and_launch(state, participant_id=value["participant_id"], launch_id=value["launch_id"], kind="assignment", target_id=value["assignment_id"],
                                                   responsibility_id=value["responsibility_id"], role=role, issuer=issuer, purpose="initial", opening=opening))
         result = {**opening, "assignment_id": value["assignment_id"], "participant_id": value["participant_id"], "launch_id": value["launch_id"], "execution_state": "not_started"}
+    elif operation == "transfer_supervision":
+        return _transfer_supervision(state, facts, parsed["operation_id"], value)
     elif operation in {"revise_investigation", "revise_assignment", "set_work_state", "prepare_successor", "transfer_responsibility"}:
         kind = "responsibility" if operation == "revise_investigation" else "assignment" if operation == "revise_assignment" else value["target_kind"]
         identity = value["investigation_id"] if operation == "revise_investigation" else value["assignment_id"] if operation == "revise_assignment" else value["target_id"]
@@ -1266,6 +1410,8 @@ def organization_operation_inputs(*, participant: bool = False) -> Mapping[str, 
 
 
 def organization_usage(*, participant: bool, for_operation: str | None = None) -> dict[str, Any]:
+    from .comparison_evidence import SOURCE_COMPARISON_FIELDS
+
     operations = organization_operation_inputs(participant=participant)
     terms = {
         "binding": "authenticated by Host; never supplied by the model",
@@ -1295,10 +1441,21 @@ def organization_usage(*, participant: bool, for_operation: str | None = None) -
         }
         terms["research_decisions"] = {
             "call": {"operation": "list", "input": {"kind": "research_decisions"}},
-            "scope": "Executives can compare selected questions with accounts in current scientific Context, "
-                     "including exact source overlap, Evidence lookup and continuity reads. "
-                     "Accounts without an explicit connection appear separately.",
+            "scope": "Current researchers and executives can use focus.view affected and connections. "
+                     "The other views and the unfocused inventory are for executives. Compare the selected "
+                     "questions and Context accounts, including accounts without an explicit connection.",
             "focus": {
+                "affected": "Set since to the last examined commit. See changes linked to your work or "
+                            "work you supervise. Follow next_after even through empty pages. At the end "
+                            "use complete_through as the next since. Revisit earlier work after a transfer.",
+                "affected_example": {"operation": "list", "input": {"kind": "research_decisions",
+                                     "focus": {"view": "affected", "since": 120}}},
+                "connections": "Supply one exact scientific source id@revision. Incoming shows recorded links to it. "
+                               "Set direction to outgoing for links from it. Inspect the actual use, objections "
+                               "and corrections. A link alone establishes neither reliance nor independent review.",
+                "connections_example": {"operation": "list", "input": {"kind": "research_decisions",
+                                        "focus": {"view": "connections", "source": "candidate:example@1",
+                                                  "direction": "incoming"}}},
                 "example": {"operation": "list", "input": {"kind": "research_decisions",
                              "focus": {"view": "accounts", "question": "uniformity"}}},
                 "selection": "Without focus, page the complete inventory. Use focus.view questions, accounts, "
@@ -1307,10 +1464,18 @@ def organization_usage(*, participant: bool, for_operation: str | None = None) -
                              "Keep focus unchanged with after. Read the selected argument and its limits.",
                 "consequences": "Use view consequences with optional source (exact id@revision). See authored "
                              "Context roles, changes and explicit Strategy inputs together. Inspect incoming for other "
-                             "uses and check any decisions excluding further work. A shared source does not prove reliance.",
-                "comparisons": "Use view comparisons with optional question (literal) or since (exclusive commit). "
-                             "Inspect authored adaptations and failures in retained Evidence. Check the original, "
-                             "test the transfer and follow incoming uses. These can concern internal material.",
+                             "uses and check any decisions excluding further work. View shared_reliance selects "
+                             "sources with explicit reliance in multiple exposed treatments, even before a change. "
+                             "Compare the passages to see which deductions, if any, need the same assumption.",
+                "comparisons": "Use view comparisons across investigations or source for one exact Evidence "
+                             "id@revision. Optional since is an exclusive commit. Use aspect to find rows supplying "
+                             "one named field and search only it with optional question (case-insensitive literal). "
+                             "Without aspect, question searches all fields. Follow next_after even on empty pages. "
+                             "Use more_comparisons for additional rows of one record. Inspect compare for the "
+                             "selected step, read for all fields, and consequences for uses and decisions.",
+                "comparison_fields": list(SOURCE_COMPARISON_FIELDS),
+                "comparison_example": {"operation": "list", "input": {"kind": "research_decisions",
+                                       "focus": {"view": "comparisons", "aspect": "missing_implication"}}},
                 "changes": "Use focus {view:changes, since:project_commit} for subsequent scientific revisions. "
                            "Use view repairs with the same since for authored Candidate repairs. Follow next_after "
                            "even through empty pages. inspect_uses follows a repaired revision to recorded users. "
@@ -1354,7 +1519,18 @@ def organization_usage(*, participant: bool, for_operation: str | None = None) -
             "correction": {"operation": "usage", "input": {}},
         }
     guide = {"operation": for_operation, "required_inputs": required, "optional_inputs": optional, **terms}
-    if for_operation in {"assign_work", "prepare_successor", "transfer_responsibility", "set_work_state"}:
+    if for_operation == "transfer_supervision":
+        guide["supervision"] = (
+            "Current Role1 only. Select an active top-level researcher assignment and a different active "
+            "responsibility with a running executive. Read the assignment and both responsibilities. Copy "
+            "each revision and payload_digest into the matching expected fields. Explain obligations, shared_work "
+            "(including who still needs any calculations), and reason. The whole ordinary assignment family moves "
+            "together. First resolve pending launches or succession. Formal work stays separate. The assignment "
+            "retains the handoff and the prior revision for inspection. Holders, threads, grants and lifecycle "
+            "do not change. Responsibility-scoped permissions follow current membership. Verify delivery of "
+            "obligations separately. Recover an uncertain operation by original_operation before acting again."
+        )
+    if for_operation in {"assign_work", "prepare_successor", "transfer_responsibility", "transfer_supervision", "set_work_state"}:
         guide["researcher_authority"] = (
             "Only the current holder of the researcher's responsibility (Role1 for direct assignments) may "
             "prepare or transfer its successor, or complete or withdraw its assignment. This also protects "

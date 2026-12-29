@@ -39,6 +39,8 @@ mod engine_posting_segments;
 mod engine_ordinary_owner_census;
 #[path = "engine_normal_census.rs"]
 mod engine_normal_census;
+#[path = "engine_identity_audit.rs"]
+mod engine_identity_audit;
 #[path = "engine_frozen_owner_set.rs"]
 mod engine_frozen_owner_set;
 use temporal_index::{TemporalState, TemporalImport, OwnerTransition};
@@ -156,6 +158,34 @@ fn record_elapsed(metrics: &mut BTreeMap<String,u64>, prefix: &str, started: Ins
         *counter = counter.saturating_add(value);
     }
 }
+// One interval per successfully finalized streamed save, before outer COMMIT.
+// This includes any intervening activity on the same SQLite connection. Cache
+// misses may hit the OS cache. Memory is a gauge and may fall during a save.
+fn record_save_cache(
+    metrics: &mut BTreeMap<String, u64>,
+    before: Option<crate::sql::CacheSnapshot>,
+    after: Option<crate::sql::CacheSnapshot>,
+) {
+    let sample = before.zip(after).and_then(|(start, end)| {
+        Some((end.hits.checked_sub(start.hits)?, end.misses.checked_sub(start.misses)?,
+              start.used_bytes, end.used_bytes))
+    });
+    for (name, value) in [
+        ("save_sqlite_cache_samples", u64::from(sample.is_some())),
+        ("save_sqlite_cache_unavailable", u64::from(sample.is_none())),
+    ] {
+        let counter = metrics.entry(name.into()).or_default();
+        *counter = counter.saturating_add(value);
+    }
+    if let Some((hits, misses, start, end)) = sample {
+        for (name, delta) in [("save_sqlite_cache_hits", hits), ("save_sqlite_cache_misses", misses)] {
+            let counter = metrics.entry(name.into()).or_default();
+            *counter = counter.saturating_add(delta);
+        }
+        metrics.entry("save_sqlite_cache_used_start_bytes".into()).or_insert(start);
+        metrics.insert("save_sqlite_cache_used_end_bytes".into(), end);
+    }
+}
 fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
     let mut result = prefix.to_vec();
     while let Some(value) = result.pop() { if value != 255 { result.push(value + 1); return Some(result); } }
@@ -169,8 +199,14 @@ pub struct State {
     bulk_driver: Option<crate::bulk_prepare::Driver>,
     bulk_assembly: Option<crate::bulk_packed::Shared>,
     graph_audit_cache: graph_audit::Cache,
+    identity_audit: Option<engine_identity_audit::Audit>,
 }
-struct Stage { base: Option<Descriptor>, manifest: Manifest, next_page: u64, token: u64, poisoned: bool, temporal_import:Option<TemporalImport>, save_content:Option<save_content::Driver>, profile_adoption_pending:bool }
+// Immutable, validated at stage creation. The descriptor and original row
+// travel together; the successor Manifest and allocator change during apply.
+struct Predecessor { descriptor: Descriptor, bytes: Vec<u8>, next_page: u64 }
+struct Stage { base: Option<Predecessor>, manifest: Manifest, next_page: u64, token: u64, poisoned: bool, temporal_import:Option<TemporalImport>, save_content:Option<save_content::Driver>, profile_adoption_pending:bool,
+    save_cache: Option<crate::sql::CacheSnapshot>,
+}
 
 impl State {
     fn page_format_for_profile(&self, profile: &str) -> Result<pages::PageFormat> {
@@ -234,6 +270,10 @@ impl State {
         // Audit residency never carries authority into a writer or control
         // operation. Statistics reads do not discard the object being measured.
         if !matches!(op, 2 | 7) { self.graph_audit_cache.invalidate(); }
+        if op != 7 && !(op == 2 && args.get(1).and_then(|a| a.get("op")).and_then(Value::as_str)
+            == Some(engine_identity_audit::OP)) {
+            self.identity_audit = None;
+        }
         let result = (|| match op {
             6 if args.len() == 1 => {
                 if self.stage.is_some() || self.folder.is_some() { return Err("configuration is once per fresh connection".into()); }
@@ -261,7 +301,8 @@ impl State {
                 self.metrics.insert("temporal_scratch_current_rows".into(), rows);
                 // Connection-wide observations include all Store/TEMP activity;
                 // they do not attribute every spilled byte to temporal scratch.
-                for (name, value) in [("sqlite_cache_spill_pages", db.cache_spill_pages()),
+                for (name, value) in [("sqlite_cache_write_pages", db.cache_write_pages()),
+                    ("sqlite_cache_spill_pages", db.cache_spill_pages()),
                     ("sqlite_tempbuf_spill_bytes", db.tempbuf_spill_bytes())] {
                     self.metrics.insert(format!("{name}_available"), u64::from(value.is_some()));
                     if let Some(value) = value { self.metrics.insert(name.into(), value); }
@@ -302,7 +343,7 @@ impl State {
             19 if args.len() == 1 => self.adopt_profile(db, &args[0]),
             _ => Err("unknown closed native index operation/arity".into()),
         })();
-        if result.is_err() { self.graph_audit_cache.invalidate(); }
+        if result.is_err() { self.graph_audit_cache.invalidate(); self.identity_audit = None; }
         result
     }
     fn configure_schema(db: Db) -> Result<()> {
@@ -341,13 +382,26 @@ impl State {
         manifest.check(expected, &expected.projection_profile_digest)?;
         Ok(manifest)
     }
-    fn committed(db: Db, expected: &Descriptor) -> Result<(Manifest, u64)> {
+    fn committed_row(db: Db) -> Result<(Vec<u8>, u64)> {
         let mut q = db.prepare("SELECT manifest,next_page FROM rhx_index_meta WHERE singleton=1", &[])?;
         if !q.step()? { return Err("native index manifest is absent".into()); }
-        let manifest = Self::committed_manifest(&q.blob(0)?, expected)?;
-        let next = q.integer(1)?;
+        Ok((q.blob(0)?, q.integer(1)?))
+    }
+    fn verified_manifest(bytes: &[u8], next: u64, expected: &Descriptor) -> Result<Manifest> {
+        let manifest = Self::committed_manifest(bytes, expected)?;
         if next == 0 || next != manifest.next_page { return Err("native page allocator differs from its authenticated manifest".into()); }
-        Ok((manifest, next))
+        Ok(manifest)
+    }
+    fn committed(db: Db, expected: &Descriptor) -> Result<(Manifest, u64)> {
+        let (bytes, next) = Self::committed_row(db)?;
+        Ok((Self::verified_manifest(&bytes, next, expected)?, next))
+    }
+    fn recheck_predecessor(&self, base: &Predecessor, bytes: &[u8], next: u64) -> Result<()> {
+        // A live stage prevents reconfiguration. A fresh, byte-identical
+        // SQLite row therefore has precisely the validation result from begin.
+        // A different spelling still goes through the complete original checks.
+        if next == base.next_page && bytes == base.bytes.as_slice() { return Ok(()); }
+        self.check_adoption_profiles(&Self::verified_manifest(bytes, next, &base.descriptor)?)
     }
     fn begin_stage(&mut self, db: Db, base: Option<Descriptor>) -> Result<()> {
         self.begin_stage_for_profile(db, base, None)
@@ -367,12 +421,13 @@ impl State {
         let mut check = db.prepare("SELECT token FROM temp.rhx_stage_control LIMIT 1", &[])?;
         if check.step()? { return Err("unreconciled native stage requires outer rollback".into()); }
         drop(check);
-        let (manifest, next_page) = if let Some(ref expected) = base {
-            let (mut manifest, next) = Self::committed(db, expected)?;
+        let (base, manifest, next_page) = if let Some(descriptor) = base {
+            let (bytes, next_page) = Self::committed_row(db)?;
+            let mut manifest = Self::verified_manifest(&bytes, next_page, &descriptor)?;
             self.check_adoption_profiles(&manifest)?;
             manifest.generation = manifest.generation.checked_add(1).ok_or("native generation overflow")?;
-            (manifest, next)
-        } else { (Manifest::empty(self.profile.clone()), 1) };
+            (Some(Predecessor { descriptor, bytes, next_page }), manifest, next_page)
+        } else { (None, Manifest::empty(self.profile.clone()), 1) };
         self.next_token = self.next_token.checked_add(1).ok_or("native stage token overflow")?;
         db.execute("DELETE FROM temp.rhx_stage_pages", &[])?;
         db.execute("DELETE FROM temp.rhx_stage_blobs", &[])?;
@@ -383,7 +438,7 @@ impl State {
             return Err("native operation=apply_delta reason=invalid_cursor; unreconciled save scratch requires outer rollback".into());
         }
         db.execute_exact("INSERT INTO temp.rhx_stage_control VALUES(?)", &[Bind::Int(self.next_token)],1)?;
-        self.stage = Some(Stage { base, manifest, next_page, token: self.next_token, poisoned: false, temporal_import:None, save_content:None, profile_adoption_pending:adoption.is_some() });
+        self.stage = Some(Stage { base, manifest, next_page, token: self.next_token, poisoned: false, temporal_import:None, save_content:None, profile_adoption_pending:adoption.is_some(), save_cache:None });
         Ok(())
     }
     fn stage_check(db: Db, stage: &Stage) -> Result<()> {
@@ -448,11 +503,15 @@ impl State {
         if stage.temporal_import.is_some() {return Err("temporal conversion has not completed its explicit history".into());}
         let previous = if previous.is_null() { None } else { Some(descriptor_value(previous)?) };
         let successor = descriptor_value(successor)?;
-        if previous != stage.base || successor != stage.manifest.descriptor()? { return Err("late finalization changed its exact predecessor/successor".into()); }
+        if previous.as_ref() != stage.base.as_ref().map(|base| &base.descriptor) {
+            return Err("late finalization changed its exact predecessor/successor".into());
+        }
+        let encoded = encode(&stage.manifest)?;
+        if successor != stage.manifest.descriptor_for(&encoded) { return Err("late finalization changed its exact predecessor/successor".into()); }
         if let Some(ref base) = stage.base {
-            self.page_format_for_profile(&base.projection_profile_digest)?;
-            let (committed, _) = Self::committed(db, base)?;
-            self.check_adoption_profiles(&committed)?;
+            self.page_format_for_profile(&base.descriptor.projection_profile_digest)?;
+            let (bytes, next) = Self::committed_row(db)?;
+            self.recheck_predecessor(base, &bytes, next)?;
         }
         self.check_adoption_profiles(&stage.manifest)?;
         // SQLite statements below remain inside the science transaction. An error
@@ -483,7 +542,7 @@ impl State {
             // a body into TEMP or rewrite its durable overflow pages.
             db.execute_exact("INSERT INTO rhx_index_blobs SELECT digest,body FROM temp.rhx_stage_blobs JOIN temp.rhx_stage_blob_refs USING(digest) WHERE refs>0", &[],saved_blobs)?;
             db.execute_exact("INSERT OR REPLACE INTO rhx_index_blob_refs SELECT digest,refs FROM temp.rhx_stage_blob_refs WHERE refs>0", &[],saved_refs)?;
-            db.execute_exact("INSERT OR REPLACE INTO rhx_index_meta VALUES(1,?,?)", &[Bind::Blob(&encode(&stage.manifest)?), Bind::Int(stage.next_page)],1)?;
+            db.execute_exact("INSERT OR REPLACE INTO rhx_index_meta VALUES(1,?,?)", &[Bind::Blob(&encoded), Bind::Int(stage.next_page)],1)?;
             db.execute("DELETE FROM temp.rhx_stage_pages", &[])?;
             db.execute("DELETE FROM temp.rhx_stage_blobs", &[])?;
             db.execute("DELETE FROM temp.rhx_stage_blob_refs", &[])?;
@@ -499,6 +558,9 @@ impl State {
                 // These are unique staged rows/body bytes, not disk traffic.
                 *self.metrics.entry("page_rows_flushed".into()).or_default()+=saved_pages;
                 *self.metrics.entry("page_body_bytes_flushed".into()).or_default()+=saved_page_bytes;
+                if stage.save_content.is_some() {
+                    record_save_cache(&mut self.metrics, stage.save_cache, db.cache_snapshot());
+                }
                 self.stage = None;
                 Ok(value)
             },
@@ -530,10 +592,14 @@ impl State {
             if self.folder.is_none() { return Err("native operation=save_content reason=binding_mismatch; native index is not configured".into()); }
             let expected = descriptor_value(previous)?;
             let begin = control.get("action").and_then(Value::as_str) == Some("begin");
-            if begin { self.begin_stage(db, Some(expected.clone()))?; }
+            if begin {
+                let cache = db.cache_snapshot();
+                self.begin_stage(db, Some(expected.clone()))?;
+                self.stage.as_mut().ok_or("native streamed save stage missing")?.save_cache = cache;
+            }
             let stage = self.stage.as_mut().ok_or("native operation=save_content reason=invalid_cursor; no staged successor")?;
             Self::stage_check(db, stage)?;
-            if stage.base.as_ref() != Some(&expected) || stage.temporal_import.is_some() {
+            if stage.base.as_ref().map(|base| &base.descriptor) != Some(&expected) || stage.temporal_import.is_some() {
                 return Err("native operation=save_content reason=binding_mismatch; predecessor or stage kind differs".into());
             }
             let mut view = View { db, overlay:true, next_page:&mut stage.next_page,
@@ -640,7 +706,10 @@ struct ApplyWork {
     facts:BTreeMap<Vec<(String,String)>,Arc<Facts>>,
 }
 impl View<'_> {
-    fn count(&mut self, key: &str, n: u64) { *self.metrics.entry(key.into()).or_default() += n; }
+    fn count(&mut self, key: &str, n: u64) {
+        if let Some(value) = self.metrics.get_mut(key) { *value += n; }
+        else { self.metrics.insert(key.into(), n); }
+    }
     fn blob_refs(&self,digest:&str)->Result<Option<u64>> {
         if self.overlay {
             let mut q=self.db.prepare("SELECT refs FROM temp.rhx_stage_blob_refs WHERE digest=?",&[Bind::Text(digest)])?;
@@ -770,6 +839,35 @@ impl pages::PageIo for View<'_> {
     fn page_format(&self) -> pages::PageFormat { self.page_format }
     fn read_cache(&mut self) -> Option<&mut pages::ReadCache> { self.read_pages.as_mut() }
     fn write_cache(&mut self) -> Option<&mut pages::WriteCache> { self.write_pages.as_mut() }
+    fn get_ordered(&mut self, id: u64) -> Result<Vec<u8>> {
+        // The walker already checked decoded residency. An interior miss
+        // cannot serve a later key in this walk. Read through to the current
+        // overlay without copying the body into the callback's raw cache.
+        if let Some(body) = self.pages.resident(id) {
+            self.count("page_read_requests", 1);
+            self.count("page_callback_cache_hits", 1);
+            self.count("page_callback_cache_bytes_reused", body.len() as u64);
+            return Ok(body);
+        }
+        let result = self.page_sql.get_ordered(id);
+        if result.is_err() {
+            self.pages = page_cache::Cache::default();
+            if let Some(cache) = self.write_pages.as_mut() { cache.clear(); }
+        }
+        result
+    }
+    fn end_ordered_reads(&mut self) {
+        let reads = self.page_sql.end_ordered_reads();
+        if reads.requests != 0 {
+            // Publish before the caller samples the role's work, including
+            // partial walks that failed during SQL or authentication.
+            self.count("page_read_requests", reads.requests);
+            self.count("page_loads", reads.loads);
+            self.count("page_bytes_loaded", reads.bytes);
+            self.count("ordinary_write_ordered_page_reads", reads.requests);
+            self.count("ordinary_write_ordered_overlay_gap_hits", reads.gap_hits);
+        }
+    }
     fn get(&mut self, id: u64) -> Result<Vec<u8>> {
         self.count("page_read_requests",1);
         let page_sql = &mut self.page_sql;
@@ -858,6 +956,9 @@ impl SourceBlock {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Binding { source: String, current: bool, retained: bool }
+// One occurrence in the held read. Keep the continuation digest paired with
+// the exact authenticated source, without adding any cross-occurrence cache.
+struct BoundSource { binding: Binding, source: Arc<SourceBlock> }
 #[derive(Clone)]
 struct Prepared { digest: String, source: Arc<SourceBlock> }
 #[derive(Default)]
@@ -1427,114 +1528,299 @@ fn binding_from_row(bytes:&[u8])->Result<Binding>{decode(bytes)}
 
 #[derive(Clone)]
 enum RunBound { First, Point(Vec<Value>), AfterOwner(Value) }
+#[derive(Debug, PartialEq)]
 struct PresenceRun { owner:Value, start:Value, end:Option<Value> }
 
-impl View<'_> {
-    fn current_intersection(&mut self,manifest:&Manifest,terms:&[Vec<Value>],
-        mut lower:Option<Value>,mut strict:bool)->Result<Option<Value>> {
-        // Leapfrog authenticated owner membership paths. No head, immutable
-        // source, or position block is loaded until every query gram agrees.
-        'advance: loop {
-            for term in terms {
-                self.count("current_gram_membership_seeks",1);
-                let prefix=model::encode_key(term)?;
-                let bound=match &lower {Some(owner)=>scoped_key(term,&[owner.clone()])?,None=>prefix.clone()};
-                let Some((key,value))=engine_posting_segments::seek(self,manifest,"current",Some(&bound),false,strict)?else{return Ok(None);};
-                if !key.starts_with(&prefix){return Ok(None);}
-                if crate::strict_json::value(&value)?!=true{return Err("current inverse membership is not present".into());}
-                let parts=model::decode_key(&key)?;
-                if parts.len()!=term.len()+1||!parts[term.len()].is_string(){return Err("current inverse key shape differs".into());}
-                let owner=parts[term.len()].clone();
-                let same=lower.as_ref().is_some_and(|old|old==&owner);
-                if !same {
-                    if let Some(old)=&lower {
-                        if model::encode_key(&[owner.clone()])?<=model::encode_key(&[old.clone()])?{
-                            return Err("current membership seek failed to advance".into());
-                        }
-                    }
-                    lower=Some(owner);strict=false;continue 'advance;
-                }
-                if strict{return Err("exclusive current membership seek did not advance".into());}
-            }
-            return Ok(lower);
-        }
+enum GramHit {
+    Exhausted,
+    Present,
+    Advance(Vec<Value>),
+}
+
+// Keep only small slices of repeatedly used lists, scoped to one search
+// field and one manifest. In particular no read cache crosses an edit, a
+// continuation call, or a temporal cut. The initial point probes still cost
+// one exact lookup and sparse queries do not prefetch every gram.
+struct SearchGram {
+    prefix: Vec<u8>,
+    budget: usize,
+    probes: u8,
+    window: Option<posting_segments::ReadWindow>,
+}
+
+impl SearchGram {
+    fn terms(prefixes: Vec<Vec<u8>>) -> Vec<Self> {
+        let budget = (16 * 1024 * 1024 / prefixes.len().max(1)).min(128 * 1024);
+        prefixes.into_iter().map(|prefix| Self {
+            prefix, budget, probes: 0, window: None,
+        }).collect()
     }
-    fn retained_run(&mut self,manifest:&Manifest,term:&[Value],lower:&RunBound)->Result<Option<PresenceRun>> {
-        self.count("retained_gram_run_seeks",1);
-        let prefix=model::encode_key(term)?;
-        let bound=match lower {
-            RunBound::First=>prefix.clone(),
-            RunBound::Point(point)=>scoped_key(term,point)?,
-            RunBound::AfterOwner(owner)=>prefix_end(&scoped_key(term,&[owner.clone()])?).ok_or("retained owner fence has no successor")?,
+
+    fn prepare<I: IntersectionRead + ?Sized>(
+        &mut self, io: &mut I, manifest: &Manifest, role: &str, bound: &[u8], owner: Option<&Value>,
+    ) -> Result<()> {
+        let Some(ordinary) = &manifest.ordinary_posting_segments else { return Ok(()) };
+        if self.budget == 0 || bound.len() > pages::MAX_KEY_BYTES { return Ok(()); }
+        self.probes = self.probes.saturating_add(1);
+        if self.probes < 4 || self.window.as_ref().is_some_and(|w| w.covers(bound)) {
+            return Ok(());
+        }
+        let (segments, metric) = match role {
+            "current" => (&ordinary.current, "current_gram_window_fills"),
+            "events" => (&ordinary.events, "retained_gram_window_fills"),
+            _ => return Err("unknown gram window role".into()),
         };
-        let mut floor=None;
-        if let RunBound::Point(point)=lower {
-            if let Some((key,value))=engine_posting_segments::seek(self,manifest,"events",Some(&bound),true,false)? {
-                if key.starts_with(&prefix) {
-                    let parts=model::decode_key(&key)?;
-                    if parts.len()!=term.len()+2||!parts[term.len()].is_string(){return Err("retained event key shape differs".into());}
-                    let present=crate::strict_json::value(&value)?.as_bool().ok_or("retained event value is not bool")?;
-                    if parts[term.len()]==point[0]&&present{floor=Some((key,value));}
-                }
-            }
+        // Start at a complete owner, including transitions before a
+        // retained revision. A gram search can begin at its prefix too.
+        let first = match owner {
+            Some(id) => [self.prefix.as_slice(), &model::encode_key(std::slice::from_ref(id))?].concat(),
+            None => self.prefix.clone(),
+        };
+        let before = prefix_end(&self.prefix).ok_or("gram prefix has no upper fence")?;
+        let limit = if self.window.is_some() { 384 } else { 48 };
+        self.window = segments.read_window(
+            io, manifest.roots[role].as_ref(), first, before, self.budget, limit,
+        )?;
+        if self.window.as_ref().is_some_and(|w| w.covers(bound)) {
+            io.count_probe(metric);
+        } else {
+            // An indivisible wide coordinate or a long history of a single
+            // owner should not repeatedly refill the same insufficient slice.
+            self.window = None;
+            self.budget = 0;
         }
-        let mut next_bound=bound;let mut strict=false;
-        loop {
-            let row=if floor.is_some(){floor.take()}else{engine_posting_segments::seek(self,manifest,"events",Some(&next_bound),false,strict)?};
-            let Some((key,value))=row else{return Ok(None);};
-            if !key.starts_with(&prefix){return Ok(None);}
-            let parts=model::decode_key(&key)?;
-            if parts.len()!=term.len()+2||!parts[term.len()].is_string(){return Err("retained event key shape differs".into());}
-            let present=crate::strict_json::value(&value)?.as_bool().ok_or("retained event value is not bool")?;
-            self.count("retained_gram_events_examined",1);
-            if !present {next_bound=key;strict=true;continue;}
-            let owner=parts[term.len()].clone();let mut start=parts[term.len()+1].clone();
-            let following=engine_posting_segments::seek(self,manifest,"events",Some(&key),false,true)?;
-            let end=if let Some((next_key,next_value))=following {
-                if next_key.starts_with(&prefix) {
-                    let next=model::decode_key(&next_key)?;
-                    if next.len()!=term.len()+2||!next[term.len()].is_string(){return Err("retained successor event key shape differs".into());}
-                    if next[term.len()]==owner {
-                        if crate::strict_json::value(&next_value)?.as_bool()!=Some(false){return Err("retained presence events are not canonical transitions".into());}
-                        Some(next[term.len()+1].clone())
-                    }else{None}
-                }else{None}
-            }else{None};
-            if let RunBound::Point(point)=lower {
-                if point[0]==owner&&int_le(&start,&point[1])?{start=point[1].clone();}
+        Ok(())
+    }
+
+    fn get<I: IntersectionRead + ?Sized>(
+        &self, io: &mut I, manifest: &Manifest, role: &str, key: &[u8],
+    ) -> Result<Option<Vec<u8>>> {
+        if let Some(window) = self.window.as_ref().filter(|w| w.covers(key)) {
+            io.count_probe(if role == "current" { "current_gram_window_points" } else { "retained_gram_window_points" });
+            return Ok(window.get(key));
+        }
+        engine_posting_segments::get(io, manifest, role, key)
+    }
+
+    fn seek<I: IntersectionRead + ?Sized>(
+        &self, io: &mut I, manifest: &Manifest, role: &str, key: &[u8], reverse: bool, strict: bool,
+    ) -> Result<Option<pages::Entry>> {
+        if let Some(result) = self.window.as_ref().and_then(|w| w.seek(key, reverse, strict)) {
+            io.count_probe(if role == "current" { "current_gram_window_seeks" } else { "retained_gram_window_seeks" });
+            return Ok(result);
+        }
+        engine_posting_segments::seek(io, manifest, role, Some(key), reverse, strict)
+    }
+}
+
+// A seek to a greater coordinate proves this gram there and rules out every
+// earlier result. Keep its proof only until the next advance. Put the two
+// most recent advancing grams first: on a long literal, common grams no
+// longer get tested from scratch before each jump of a sparse posting list.
+// Each gram moves with its own bounded read window.
+fn intersect_grams(
+    terms: &mut [SearchGram],
+    mut lower: Vec<Value>,
+    mut strict: bool,
+    mut probe: impl FnMut(&mut SearchGram, &[Value], &[u8], bool) -> Result<GramHit>,
+) -> Result<Option<Vec<Value>>> {
+    if terms.is_empty() { return Err("empty gram intersection".into()); }
+    let mut encoded = model::encode_key(&lower)?;
+    let mut checked = 0;
+    while checked < terms.len() {
+        match probe(&mut terms[checked], &lower, &encoded, strict)? {
+            GramHit::Exhausted => return Ok(None),
+            GramHit::Present => {
+                if strict || lower.is_empty() {
+                    return Err("exclusive gram seek did not advance".into());
+                }
+                checked += 1;
             }
-            if end.as_ref().map(|end|int_le(end,&start)).transpose()?.unwrap_or(false){return Err("retained run ended before its seek boundary".into());}
-            return Ok(Some(PresenceRun{owner,start,end}));
+            GramHit::Advance(next) => {
+                let next_key = model::encode_key(&next)?;
+                if next_key <= encoded {
+                    return Err("gram intersection failed to advance".into());
+                }
+                if checked > 0 {
+                    terms.swap(1, checked);
+                    terms.swap(0, 1);
+                }
+                lower = next;
+                encoded = next_key;
+                strict = false;
+                checked = 1;
+            }
         }
     }
-    fn retained_intersection(&mut self,manifest:&Manifest,terms:&[Vec<Value>],mut lower:RunBound)->Result<Option<PresenceRun>> {
-        // Intersect run intervals, not expanded revision lists. Only the shared
-        // interval is used to seek actual retained occurrence rows afterward.
-        'advance: loop {
-            let mut end:Option<Value>=None;
-            for term in terms {
-                let Some(run)=self.retained_run(manifest,term,&lower)?else{return Ok(None);};
-                let point=vec![run.owner.clone(),run.start.clone()];
-                let same=matches!(&lower,RunBound::Point(old) if old==&point);
-                if !same {
-                    if let RunBound::Point(old)=&lower {
-                        if model::encode_key(&point)?<=model::encode_key(old)?{return Err("retained gram intersection failed to advance".into());}
+    Ok(Some(lower))
+}
+
+fn retained_key(suffix: &[u8]) -> Result<Vec<Value>> {
+    let point = model::decode_key(suffix)?;
+    if point.len() != 2 || !point[0].is_string() || !natural(&point[1]) {
+        return Err("retained event key shape differs".into());
+    }
+    Ok(point)
+}
+
+fn present_event(value: &[u8]) -> Result<bool> {
+    crate::strict_json::value(value)?.as_bool().ok_or_else(|| "retained event value is not bool".into())
+}
+
+trait IntersectionRead: pages::PageIo {
+    fn count_probe(&mut self, key: &'static str);
+
+    fn current_intersection(
+        &mut self, manifest: &Manifest, terms: &mut [SearchGram], lower: Option<Value>, strict: bool,
+    ) -> Result<Option<Value>> {
+        let found = intersect_grams(terms, lower.into_iter().collect(), strict, |term, point, suffix, exclusive| {
+            self.count_probe("current_gram_membership_seeks");
+            let bound = [term.prefix.as_slice(), suffix].concat();
+            term.prepare(self, manifest, "current", &bound, point.first())?;
+            // Unlike a range seek, selection can use the authenticated
+            // segment filters and skip runs without this exact coordinate.
+            if !point.is_empty() && !exclusive && manifest.ordinary_posting_segments.is_some() {
+                if let Some(value) = term.get(self, manifest, "current", &bound)? {
+                    if crate::strict_json::value(&value)? != true {
+                        return Err("current inverse membership is not present".into());
                     }
-                    lower=RunBound::Point(point);continue 'advance;
-                }
-                if let Some(candidate)=run.end {
-                    if end.as_ref().map(|old|int_le(&candidate,old)).transpose()?.unwrap_or(true){end=Some(candidate);}
+                    self.count_probe("current_gram_point_hits");
+                    return Ok(GramHit::Present);
                 }
             }
-            let RunBound::Point(point)=lower else{return Err("empty retained gram intersection".into());};
-            return Ok(Some(PresenceRun{owner:point[0].clone(),start:point[1].clone(),end}));
+            self.count_probe("current_gram_range_seeks");
+            let Some((key, value)) = term.seek(
+                self, manifest, "current", &bound, false, exclusive,
+            )? else { return Ok(GramHit::Exhausted) };
+            let Some(tail) = key.strip_prefix(term.prefix.as_slice()) else { return Ok(GramHit::Exhausted) };
+            if crate::strict_json::value(&value)? != true {
+                return Err("current inverse membership is not present".into());
+            }
+            let owner = model::decode_key(tail)?;
+            if owner.len() != 1 || !owner[0].is_string() {
+                return Err("current inverse key shape differs".into());
+            }
+            Ok(if owner == point { GramHit::Present } else { GramHit::Advance(owner) })
+        })?;
+        Ok(found.and_then(|mut point| point.pop()))
+    }
+
+    fn retained_start(
+        &mut self, manifest: &Manifest, term: &mut SearchGram, lower: &[Value], suffix: &[u8],
+    ) -> Result<GramHit> {
+        self.count_probe("retained_gram_run_seeks");
+        let mut bound = [term.prefix.as_slice(), suffix].concat();
+        term.prepare(self, manifest, "events", &bound, lower.first())?;
+        let prefix = term.prefix.as_slice();
+        let mut strict = false;
+        if lower.len() == 1 {
+            bound = prefix_end(&bound).ok_or("retained owner fence has no successor")?;
+        } else if lower.len() == 2 {
+            let exact = if manifest.ordinary_posting_segments.is_some() {
+                term.get(self, manifest, "events", &bound)?
+            } else { None };
+            if let Some(value) = exact {
+                self.count_probe("retained_gram_point_hits");
+                self.count_probe("retained_gram_events_examined");
+                if present_event(&value)? { return Ok(GramHit::Present); }
+                strict = true;
+            } else {
+                // No event at this exact revision need exist: the latest
+                // transition for this owner can be many revisions earlier.
+                self.count_probe("retained_gram_floor_seeks");
+                if let Some((key, value)) = term.seek(
+                    self, manifest, "events", &bound, true, false,
+                )? {
+                    if let Some(tail) = key.strip_prefix(prefix) {
+                        let point = retained_key(tail)?;
+                        let present = present_event(&value)?;
+                        if point[0] == lower[0] && present {
+                            self.count_probe("retained_gram_events_examined");
+                            return Ok(GramHit::Present);
+                        }
+                        strict = key == bound;
+                    }
+                }
+            }
+        }
+        loop {
+            self.count_probe("retained_gram_forward_seeks");
+            let Some((key, value)) = term.seek(
+                self, manifest, "events", &bound, false, strict,
+            )? else { return Ok(GramHit::Exhausted) };
+            let Some(tail) = key.strip_prefix(prefix) else { return Ok(GramHit::Exhausted) };
+            let point = retained_key(tail)?;
+            self.count_probe("retained_gram_events_examined");
+            if present_event(&value)? { return Ok(GramHit::Advance(point)); }
+            bound = key;
+            strict = true;
         }
     }
-    fn matched_posting(&mut self,binding:&Binding,key:Vec<Value>,field_name:&str,query:&str,cut:&Value)->Result<Option<Value>> {
+
+    fn retained_intersection(
+        &mut self, manifest: &Manifest, terms: &mut [SearchGram], lower: RunBound,
+    ) -> Result<Option<PresenceRun>> {
+        let first = match lower {
+            RunBound::First => Vec::new(),
+            RunBound::Point(point) => point,
+            RunBound::AfterOwner(owner) => vec![owner],
+        };
+        let Some(point) = intersect_grams(terms, first, false, |term, lower, suffix, _| {
+            self.retained_start(manifest, term, lower, suffix)
+        })? else { return Ok(None) };
+
+        // Only a shared point needs its end. For each gram the predecessor
+        // just certified was present and there was no intervening transition,
+        // so its first successor after the shared point is exactly its run
+        // boundary. Take the earliest same-owner end, never a different
+        // owner's transition. Disjoint candidates need no successor seeks.
+        let suffix = model::encode_key(&point)?;
+        let mut end = None;
+        let mut limiting = None;
+        for (index, term) in terms.iter().enumerate() {
+            let bound = [term.prefix.as_slice(), &suffix].concat();
+            self.count_probe("retained_gram_end_seeks");
+            if let Some((key, value)) = term.seek(
+                self, manifest, "events", &bound, false, true,
+            )? {
+                let Some(tail) = key.strip_prefix(term.prefix.as_slice()) else { continue };
+                let next = retained_key(tail)?;
+                if next[0] != point[0] { continue; }
+                if present_event(&value)? {
+                    return Err("retained presence events are not canonical transitions".into());
+                }
+                if int_le(&next[1], &point[1])? {
+                    return Err("retained run ended before its seek boundary".into());
+                }
+                if end.as_ref().map(|old| int_le(&next[1], old)).transpose()?.unwrap_or(true) {
+                    end = Some(next[1].clone());
+                    limiting = Some(index);
+                }
+            }
+        }
+        if let Some(index) = limiting { terms.swap(0, index); }
+        Ok(Some(PresenceRun { owner: point[0].clone(), start: point[1].clone(), end }))
+    }
+}
+
+impl IntersectionRead for View<'_> {
+    fn count_probe(&mut self, key: &'static str) { self.count(key, 1); }
+}
+
+#[cfg(test)]
+#[path = "engine_intersection_tests.rs"]
+mod intersection_tests;
+
+impl View<'_> {
+    fn bound_source(&mut self, binding: Binding) -> Result<BoundSource> {
+        let source = self.source(&binding)?;
+        Ok(BoundSource { binding, source })
+    }
+    fn matched_posting(&mut self,selected:&BoundSource,key:Vec<Value>,field_name:&str,query:&str,cut:&Value)->Result<Option<Value>> {
         self.count("lexical_candidate_occurrences",1);
-        let source=self.source(binding)?;
+        let BoundSource { binding, source } = selected;
         if !int_le(&source.metadata["origin_commit"],cut)? {return Ok(None);}
-        let field=self.field(&source,field_name)?;
+        let field=self.field(source,field_name)?;
         self.count("candidate_field_utf8_bytes",field.utf8_bytes);
         let mut after=None;
         let page=loop{
@@ -1584,6 +1870,10 @@ impl State {
         }
         if op=="audit_frozen_ordinary_owner_census" {return engine_ordinary_owner_census::read(&mut view,&manifest,request);}
         if op=="audit_normal_ordinary_owner_census" {return engine_normal_census::read(&mut view,&manifest,request);}
+        if op == engine_identity_audit::OP {
+            if manifest.profile != self.profile { return Err("lineage requires the installed v4 profile".into()); }
+            return engine_identity_audit::read(&mut view, &manifest, descriptor, request, &mut self.identity_audit);
+        }
         if op=="audit_content" {return content::audit_content(&mut view,request);}
         if op=="json_value" {return content::json_value(&mut view,request);}
         if op=="json_values" {return content::json_values(&mut view,request);}
@@ -1701,31 +1991,40 @@ impl State {
             if key[0]!=*kind{after=None;}
         }
         let field=directory[6].as_str().unwrap();
-        let terms:Vec<Vec<Value>>=query_grams.into_iter().map(|gram|
-            vec![directory[1].clone(),directory[2].clone(),directory[4].clone(),kind.clone(),json!(field),json!(gram)]).collect();
+        let terms:Vec<Vec<u8>>=query_grams.into_iter().map(|gram|
+            model::encode_key(&[directory[1].clone(),directory[2].clone(),directory[4].clone(),kind.clone(),json!(field),json!(gram)]))
+            .collect::<Result<_>>()?;
+        let mut terms=SearchGram::terms(terms);
         let mut result=Vec::new();
         if directory[3]=="current_at_cut" {
             let mut bound=after.as_ref().map(|key|key[1].clone());
             let mut strict=false;
             while result.len()<=limit {
-                let Some(identity)=view.current_intersection(&manifest,&terms,bound.clone(),strict)?else{break;};
+                let Some(identity)=view.current_intersection(&manifest,&mut terms,bound.clone(),strict)?else{break;};
                 let owner=vec![directory[1].clone(),directory[2].clone(),directory[4].clone(),kind.clone(),identity.clone()];
                 let head=view.map_get(&manifest,"heads",&owner)?.ok_or("current membership has no head")?;
                 if latest_temporal_cut.is_some()&&!natural(&head["revision"]){return Err("temporal head target shape differs".into());}
                 let posting_key=vec![kind.clone(),owner[4].clone(),head["revision"].clone()];
                 let occurrence=[owner.as_slice(),&[head["revision"].clone()]].concat();
-                let selected_binding=if let Some(selected)=latest_temporal_cut {
+                let selected_source=if let Some(selected)=latest_temporal_cut {
                     temporal_index::owner_check(&owner,&manifest.temporal.as_ref().unwrap().project_id)?;
                     // Temporal selection authenticates the selected source even
                     // when its revision is excluded by the continuation key.
-                    Some(temporal_index::selected_occurrence(&mut view,&manifest,&occurrence,selected)?)
+                    let bound=temporal_index::selected_occurrence(&mut view,&manifest,&occurrence,selected)?;
+                    if !bound.binding.current{return Err("head occurrence is not current".into());}
+                    Some(bound)
                 }else{None};
-                if selected_binding.as_ref().is_some_and(|binding|!binding.current){return Err("head occurrence is not current".into());}
                 let is_after=after.as_ref().map(|a|->Result<bool>{Ok(model::encode_key(&posting_key)?>model::encode_key(a)?)}).transpose()?.unwrap_or(true);
                 if is_after {
-                    let binding=match selected_binding {Some(binding)=>binding,None=>view.binding(&manifest,&occurrence)?.ok_or("head occurrence missing")?};
-                    if !binding.current{return Err("head occurrence is not current".into());}
-                    if let Some(row)=view.matched_posting(&binding,posting_key,field,&query,cut)?{result.push(row);}
+                    let selected=match selected_source {
+                        Some(selected)=>selected,
+                        None=>{
+                            let binding=view.binding(&manifest,&occurrence)?.ok_or("head occurrence missing")?;
+                            if !binding.current{return Err("head occurrence is not current".into());}
+                            view.bound_source(binding)?
+                        }
+                    };
+                    if let Some(row)=view.matched_posting(&selected,posting_key,field,&query,cut)?{result.push(row);}
                 }
                 bound=Some(identity);strict=true;
             }
@@ -1734,7 +2033,7 @@ impl State {
             // retained occurrences. This is NOT old-cut current-head selection.
             let mut bound=after.as_ref().map(|key|RunBound::Point(vec![key[1].clone(),key[2].clone()])).unwrap_or(RunBound::First);
             while result.len()<=limit {
-                let Some(run)=view.retained_intersection(&manifest,&terms,bound)?else{break;};
+                let Some(run)=view.retained_intersection(&manifest,&mut terms,bound)?else{break;};
                 let owner=vec![directory[1].clone(),directory[2].clone(),directory[4].clone(),kind.clone(),run.owner.clone()];
                 let mut occurrence_bound=scoped_key(&owner,&[run.start.clone()])?;
                 let mut occurrence_strict=false;
@@ -1752,7 +2051,8 @@ impl State {
                     if run.end.as_ref().map(|e|int_le(e,&identity[5])).transpose()?.unwrap_or(false){break;}
                     let binding=binding_from_row(&raw)?;
                     if binding.retained {
-                        if let Some(row)=view.matched_posting(&binding,vec![kind.clone(),owner[4].clone(),identity[5].clone()],field,&query,cut)?{result.push(row);}
+                        let selected=view.bound_source(binding)?;
+                        if let Some(row)=view.matched_posting(&selected,vec![kind.clone(),owner[4].clone(),identity[5].clone()],field,&query,cut)?{result.push(row);}
                         if result.len()>limit{break;}
                     }
                     occurrence_bound=key;occurrence_strict=true;
@@ -1778,6 +2078,60 @@ fn validate_directory(parts:&[Value],lexical:bool)->Result<()> {
         if !kinds.contains(&s[5]){return Err("source family is outside native projection variant".into());}
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn save_cache_snapshots_count_deltas_and_never_guess_after_discontinuities() {
+    let snapshot = |hits, misses, used_bytes| Some(crate::sql::CacheSnapshot { hits, misses, used_bytes });
+    let mut counters = BTreeMap::new();
+    let initial = snapshot(90, 18, 15360);
+    for (before, after) in [
+        (None, initial), (initial, None), (initial, snapshot(89, 19, 0)), (initial, snapshot(91, 17, 0)),
+    ] {
+        record_save_cache(&mut counters, before, after);
+    }
+    assert_eq!(counters.len(), 2);
+    assert_eq!(counters["save_sqlite_cache_samples"], 0);
+    assert_eq!(counters["save_sqlite_cache_unavailable"], 4);
+    record_save_cache(&mut counters, initial, snapshot(95, 20, 30720));
+    record_save_cache(&mut counters, snapshot(120, 30, 20480), snapshot(122, 30, 8192));
+    assert_eq!(counters.len(), 6);
+    assert_eq!(counters["save_sqlite_cache_samples"], 2);
+    assert_eq!(counters["save_sqlite_cache_unavailable"], 4);
+    assert_eq!(counters["save_sqlite_cache_hits"], 7);
+    assert_eq!(counters["save_sqlite_cache_misses"], 2);
+    assert_eq!(counters["save_sqlite_cache_used_start_bytes"], 15360);
+    assert_eq!(counters["save_sqlite_cache_used_end_bytes"], 8192);
+}
+
+#[cfg(test)]
+#[test]
+fn predecessor_recheck_authenticates_changes_and_rejects_allocator_drift() {
+    let state = State { predecessor_profile: "prior-profile".into(), ..State::default() };
+    let mut original = Manifest::empty(state.predecessor_profile.clone());
+    let base = Predecessor {
+        descriptor: original.descriptor().unwrap(),
+        bytes: encode(&original).unwrap(),
+        next_page: original.next_page,
+    };
+    let verified = State::verified_manifest(&base.bytes, base.next_page, &base.descriptor).unwrap();
+    state.check_adoption_profiles(&verified).unwrap();
+    state.recheck_predecessor(&base, &base.bytes, base.next_page).unwrap();
+    for changed in [0, base.next_page + 1] {
+        assert!(state.recheck_predecessor(&base, &base.bytes, changed).is_err());
+    }
+    let pretty = serde_json::to_vec_pretty(&original).unwrap();
+    state.recheck_predecessor(&base, &pretty, base.next_page).unwrap();
+    assert!(state.recheck_predecessor(&base, &pretty, base.next_page + 1).is_err());
+    let duplicate = String::from_utf8(base.bytes.clone()).unwrap()
+        .replacen("\"roots\":{", "\"roots\":{\"curr\\u0065nt\":null,", 1);
+    assert!(state.recheck_predecessor(&base, duplicate.as_bytes(), base.next_page).unwrap_err().contains("duplicate key"));
+    assert!(state.recheck_predecessor(&base, b"{", base.next_page).is_err());
+    original.generation += 1;
+    assert!(state.recheck_predecessor(&base, &encode(&original).unwrap(), base.next_page).is_err());
+    original.next_page += 1;
+    assert!(state.recheck_predecessor(&base, &encode(&original).unwrap(), original.next_page).is_err());
 }
 
 #[cfg(test)]

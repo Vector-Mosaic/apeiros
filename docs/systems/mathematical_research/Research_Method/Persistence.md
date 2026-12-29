@@ -490,6 +490,18 @@ the limitation does not automatically make repairing it the best next work.
 Nor must every unsuccessful attempt yield a complete diagnosis; what the
 limitation is can itself remain unclear.
 
+A calculation can ask for much more than the argument needs. A full table
+might require more simultaneous storage than the machine possesses, yet
+the proof might use only a bound on its entries. Establish what really has
+to coexist in memory for that algorithm. A demonstrated lower bound on
+that quantity has different force from a pilot's forecast. Before relying
+on the forecast, check its scaling on larger tractable inputs and account
+for the work of collecting and verifying the answer. A proof of the bound,
+a way to avoid materializing the table and a faster implementation of a
+feasible method can all justify concurrent effort. If the proof arrives
+first, another argument may still need the table. Reconsider the execution
+with its users and preserve any useful work through its authorized owner.
+
 ### Operational facts and what a diagnosis establishes remain separate
 
 A failed tool call, process, provider operation, computation or Session is not

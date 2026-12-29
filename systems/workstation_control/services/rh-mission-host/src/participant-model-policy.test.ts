@@ -269,7 +269,8 @@ test('continuing workers and their helpers receive current grouped Discovery sco
   // Only the original description tells us whether the example is visible.
   const fresh = discoveryGuidance(installed, true)
   assert.match(fresh, /ranking_depth="preview"/)
-  assert.match(fresh, /result\.coverage\.continue_request directly to tools\.rh_mission_research_read.*coverage\.resume unchanged as selection/)
+  assert.match(fresh, /result\.coverage\.continue_request unchanged to tools\.rh_mission_research_read.*keeps the delivery choice.*coverage\.resume unchanged as selection/)
+  assert.match(fresh, /set only delivery on that full selection.*Avoid polling/)
   assert.match(fresh, /method\.selection, cursor:method\.next_cursor/)
   const earlier = fresh.replace(DISCOVERY_REQUEST_GUIDANCE, '').trim()
   const stale = earlier.replace(EXPLORATION_GUIDANCE, 'Indexed text is the default.')
@@ -281,7 +282,7 @@ test('continuing workers and their helpers receive current grouped Discovery sco
       assert.doesNotMatch(text, /predate grouped Discovery|each discover_batch query search all applicable/)
       assert.equal(text.split(DISCOVERY_REQUEST_GUIDANCE).length - 1, description === fresh ? 0 : 1)
       assert.equal((description + text).split(EXPLORATION_GUIDANCE).length - 1, 1)
-      assert.match(description + text, /progressive default.*coverage\.resume/)
+      assert.match(description + text, /Progressive delivery is the default even for one collection and continuations.*coverage\.resume/)
       assert.equal(text.includes("supersedes the saved reader defaults"), description === stale)
       assert.equal((description + text).split(DISCOVERY_REQUEST_GUIDANCE).length - 1, 1)
       assert.ok(text.includes(assignment))

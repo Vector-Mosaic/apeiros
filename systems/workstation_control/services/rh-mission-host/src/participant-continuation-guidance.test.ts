@@ -34,7 +34,8 @@ test('ordinary replies continue without polling and only the root can choose wha
     assert.match(policy, /bound to this root turn and scope.*turn ends cleanly and outstanding work drains/)
     assert.match(policy, /changes no assignment, scientific standing or hold/)
     assert.doesNotMatch(policy, /"finish"/)
-    assert.match(policy, /direct helpers.*parallel.*after interruptions/)
+    assert.match(policy, /direct helpers.*parallel.*Reconsider new parallel work.*After interruptions check actual outcomes/)
+    assert.match(policy, /idle helper use followup_task.*send_message queues mail without starting an idle helper/)
     if (role === 'researcher') {
       assert.match(policy, /Only the responsible executive can end your assignment or replace you/)
       assert.match(policy, /full assignment is exhausted.*convey.*Stay available/)

@@ -12,10 +12,12 @@ import os
 import re
 import socket
 from collections.abc import Generator, Mapping
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
 from .discovery_continuity import enrolled_lineage, index_scope, scientific_binding
+from .operation_timing import operation_timing_stage
 from .research_model import deep_thaw
 from .workspace_store import RawCaptureArtifactUnavailableError, StaleCommandError, WorkspaceIntegrityError
 
@@ -77,6 +79,14 @@ def reader_path(external_collection: str | None) -> str:
     return value
 
 
+def wire_timing(collection: str | None):
+    """Per-call elapsed times overlap when several readers answer together."""
+    return operation_timing_stage({
+        "shared-library": "read_discovery_library",
+        "mission-archive": "read_discovery_archive",
+    }.get(collection, "read_discovery_project"))
+
+
 def _request(payload: Mapping[str, Any], *, source_read: bool = False,
              external_collection: str | None = None) -> dict[str, Any]:
     value = reader_path(external_collection)
@@ -84,7 +94,7 @@ def _request(payload: Mapping[str, Any], *, source_read: bool = False,
     # A page contains at most one rendered image. Large originals remain sources,
     # not an accidental all-library transfer in a model tool result.
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        with wire_timing(external_collection), socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
             connection.settimeout(READ_TIMEOUT)
             connection.connect(value)
             connection.sendall(json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8") + b"\n")
@@ -169,8 +179,13 @@ def _external_library_request(payload: Mapping[str, Any], *, external_collection
     return _external_reply(result, operation, external_collection, cache)
 
 
+def _edition_status(result: dict[str, Any]) -> dict[str, Any]:
+    return _request({"operation": "status", "index_id": result["index_id"], "snapshot": result["snapshot"],
+                     "corpora": ["external"]}, external_collection="mission-archive")
+
+
 def _external_reply(result: dict[str, Any], operation: str, external_collection: str,
-                    cache: dict | None) -> dict[str, Any]:
+                    cache: dict | None, *, edition_status: dict | None = None) -> dict[str, Any]:
     denied = {"status": "unavailable", "reason": "source_not_available_to_this_reader"}
     if result.get("status") == "unavailable":
         # A supplied handle must not distinguish an absent item from a private one.
@@ -191,8 +206,7 @@ def _external_reply(result: dict[str, Any], operation: str, external_collection:
             # once, including when a directly supplied handle bypasses search.
             editions = cache.get(key) if cache is not None else None
             if editions is None:
-                status = _request({"operation": "status", "index_id": index, "snapshot": snapshot,
-                                   "corpora": ["external"]}, external_collection=external_collection)
+                status = _edition_status(result) if edition_status is None else edition_status
                 if (status.get("index_id"), status.get("snapshot")) != (index, snapshot):
                     raise WorkspaceIntegrityError("Discovery archive changed during exact read")
                 declarations = status.get("coverage", [])
@@ -727,6 +741,13 @@ def _compact_coverage(coverage: Mapping[str, Any]) -> dict[str, Any]:
     Full status continues to return the original declaration objects.
     """
     result = dict(coverage)
+    # Only Core issues bound selections. Transport declarations, including
+    # arbitrary metadata on a source, cannot authorize a later search or
+    # describe delivery by the Host. Do not project a conflicting envelope.
+    if result.keys() & {"resume", "continue_request", "method_state", "page_delivery",
+                        "open_discovery", "continuation_retention", "earlier_pending",
+                        "fresh_search_required", "fresh_search", "all_responded"}:
+        raise WorkspaceIntegrityError("Discovery reader attempted to set an owner delivery field")
     declarations = result.pop("declared_inputs", [])
     groups: dict[str, list[dict[str, Any]]] = {}
     for declaration in declarations:
@@ -753,11 +774,27 @@ def _compact_source_context(item: dict[str, Any]) -> None:
     item["context_passages"] = [passage for passage in item.pop("passages") if passage != selected]
 
 
+def page_delivery(result: dict, *, pending: int = 0, unbound: int = 0, later: int = 0) -> dict:
+    """Separate the answer the caller has from the work still missing.
+
+    A pinned page may join an existing order or need computation on resume.
+    This reports delivery of the requested pages, never availability of a
+    cached order, scientific completeness or the absence of a theorem.
+    """
+    hits = len(result["items"])
+    result["coverage"] = {"page_delivery": {
+        "state": "pending" if pending else "incomplete" if unbound else "delivered" if hits else "empty",
+        "visible_hits": hits, "pending_pages": pending, "unbound_pages": unbound, "later_pages": later,
+    }, **result["coverage"]}
+    return result
+
+
 def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
              position: Mapping[str, Any] | None,
-             index_binding: Mapping[str, Any] | None = None) -> tuple[dict[str, Any], dict[str, Any] | None]:
+             index_binding: Mapping[str, Any] | None = None, wait=None) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Return a qualified page and a private position for Core's signed cursor."""
-    reader = reader_steps(service, selection, cut=cut, position=position, index_binding=index_binding)
+    reader = reader_steps(service, selection, cut=cut, position=position, index_binding=index_binding,
+                          source_wait=wait if selection["mode"] == "source_read" else None)
     external = selection.get("collection")
     answer = None
     while True:
@@ -765,13 +802,16 @@ def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
             payload = reader.send(answer)
         except StopIteration as done:
             return done.value
-        answer = (_request(payload, external_collection=external, source_read=False) if external in _EXTERNAL_COLLECTIONS
-                  else _request(payload))
+        release = wait is not None and payload["operation"] in ("search", "status")
+        with wait(cut, project=external not in _EXTERNAL_COLLECTIONS) if release else nullcontext():
+            answer = (_request(payload, external_collection=external, source_read=False) if external in _EXTERNAL_COLLECTIONS
+                      else _request(payload))
+        wait = None  # Any refill is part of the same authenticated delivery snapshot.
 
 
 def reader_steps(service: Any, selection: Mapping[str, Any], *, cut: int,
                  position: Mapping[str, Any] | None, index_binding: Mapping[str, Any] | None = None,
-                 preview_candidates: int | None = None
+                 preview_candidates: int | None = None, source_wait=None
                  ) -> Generator[dict[str, Any], dict[str, Any] | None, tuple[dict[str, Any], dict[str, Any] | None]]:
     """Yield only the transport work. All authorization stays on the held Store thread.
 
@@ -805,10 +845,21 @@ def reader_steps(service: Any, selection: Mapping[str, Any], *, cut: int,
                 _error("research_read_cursor_invalid", "Discovery selection differs from the transferred index.")
             payload = {**payload, "index_id": expected}
         if source_read:
+            # Only the synchronous exact reader can release its own scope here.
+            # Keep just the raw wire data across the wait. A page image has a
+            # separate preflight and must earn fresh source authority on return.
+            edition_status = None
+            if source_wait is not None:
+                canonical_cache.clear()
+            with source_wait(cut, project=not external_collection) if source_wait is not None else nullcontext():
+                answer = _request(payload, source_read=True, external_collection=external_collection)
+                if (source_wait is not None and external_collection == "mission-archive"
+                        and payload["operation"] == "read" and answer.get("status") == "ok"
+                        and answer.get("source", {}).get("corpus") == "external"):
+                    edition_status = _edition_status(answer)
             if external_collection:
-                return _external_library_request(payload, external_collection=external_collection,
-                                                 cache=canonical_cache, source_read=True)
-            answer = _request(payload, source_read=True)
+                return _external_reply(answer, payload["operation"], external_collection, canonical_cache,
+                                       edition_status=edition_status)
         else:
             if external_collection:
                 payload = {**payload, "corpora": ["external"]}
@@ -858,6 +909,10 @@ def reader_steps(service: Any, selection: Mapping[str, Any], *, cut: int,
             image_result = yield from request_reader({"operation": "render_page", "handle": selection["handle"],
                                      "page_number": selection["page_number"],
                                      "index_id": observed["index_id"]}, source_read=True)
+            if source_wait is not None and not _source_authorized(
+                    service, observed["source"], cut, canonical_cache=canonical_cache):
+                result.update(state="unavailable", snapshot=None, coverage={"reason": "source_not_available_to_this_reader"})
+                return result, None
             if image_result.get("status") == "unavailable":
                 result.update(state="unavailable", coverage={**result["coverage"], "reason": image_result["reason"]})
                 return result, None
@@ -993,4 +1048,4 @@ def reader_steps(service: Any, selection: Mapping[str, Any], *, cut: int,
         **({"ranking_profile": ranking_profile} if semantic else {}),
         **({"preview_candidates": preview_candidates} if preview_candidates is not None else {}),
     }
-    return result, continuation
+    return page_delivery(result, later=int(continuation is not None)), continuation

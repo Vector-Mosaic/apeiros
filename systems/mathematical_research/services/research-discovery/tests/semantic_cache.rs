@@ -396,6 +396,148 @@ fn eligibility_cache_keeps_internal_scope_history_and_current_membership_distinc
     );
 }
 
+fn retained_query(cut: i64, mixed: bool) -> Value {
+    let mut q = query();
+    q["mission_id"] = json!("mission6");
+    q["project_id"] = json!("project");
+    q["root_identity"] = json!("root1");
+    q["corpora"] = if mixed {
+        json!(["internal", "external"])
+    } else {
+        json!(["internal"])
+    };
+    q["project_commit_cut"] = json!(cut);
+    q
+}
+
+fn check_history(f: &Fixture, q: Value, reused: usize) -> Value {
+    let actual = f.reader().execute(q.clone()).unwrap();
+    let mut independent = Engine::open(&f.root.join("index.sqlite"), false).unwrap();
+    let exact = independent.execute(q).unwrap();
+    assert_eq!(
+        actual["timings"]["semantic_candidates"]["source_selection_reused_internal_records"],
+        reused
+    );
+    assert_eq!(without_timings(actual.clone()), without_timings(exact));
+    actual
+}
+
+#[test]
+fn retained_eligibility_rechecks_changed_sources_and_reuses_only_untouched_history() {
+    let mut f = Fixture::new();
+    let earlier = internal("target", "old original", 3, "root1");
+    f.ingest(internal("anchor", "reference", 1, "root1"));
+    f.ingest(earlier.clone());
+    f.ingest(internal("other-root", "outside", 1, "root2"));
+    f.ingest(source("external", "library"));
+    f.vectors(
+        RECIPE,
+        &[
+            ("reference", [0.8, 0.6]),
+            ("old original", [1.0, 0.0]),
+            ("outside", [1.0, 0.0]),
+            ("library", [0.6, 0.8]),
+        ],
+    );
+    let first = check_history(&f, retained_query(1, true), 0);
+    assert_eq!(ids(&first), vec!["anchor", "external"]);
+    // Same generation. Only the cut changed; no availability event reports this admission.
+    let second = check_history(&f, retained_query(4, false), 1);
+    assert_eq!(ids(&second), vec!["target", "anchor"]);
+    let mut pinned = retained_query(4, false);
+    pinned["snapshot"] = second["snapshot"].clone();
+    // An earlier commit arrives late. Replacing an extraction need not produce
+    // another source-state row. A partial successor must not hide the complete one.
+    for (body, complete) in [
+        ("complete representation", true),
+        ("partial representation", false),
+    ] {
+        let mut next = earlier.clone();
+        next["metadata"]["discovery_extraction"] = json!({"recipe":"core-authorized-semantic-units-v2","complete":complete,"source_projection_sha256":earlier["original"]["sha256"]});
+        next["passages"][0]["text"] = json!(body);
+        f.ingest(next);
+    }
+    f.ingest(internal("late", "additional", 2, "root1"));
+    f.ingest(source("external", "new edition"));
+    f.vectors(
+        RECIPE,
+        &[
+            ("complete representation", [1.0, 0.0]),
+            ("partial representation", [1.0, 0.0]),
+            ("additional", [0.6, 0.8]),
+            ("new edition", [0.6, 0.8]),
+        ],
+    );
+    let mixed = check_history(&f, retained_query(4, true), 1);
+    assert_eq!(mixed["coverage"]["indexed_passages_in_selected_scope"], 6);
+    assert!(!mixed["items"].to_string().contains("old original"));
+    f.engine.execute(json!({"operation":"set_source_state","source_id":"target","availability":"quarantined","notices":[]})).unwrap();
+    let removed = check_history(&f, retained_query(5, false), 2);
+    assert_eq!(ids(&removed), vec!["anchor", "late"]);
+    f.engine.execute(json!({"operation":"set_source_state","source_id":"target","availability":"available","notices":[]})).unwrap();
+    let restored = check_history(&f, retained_query(6, true), 2);
+    assert_eq!(ids(&mixed), ids(&restored));
+    // The same reader can return to an older pinned generation. Delivery
+    // re-evaluates present-day state, so compare with a cold historical reader.
+    let past = check_history(&f, pinned, 0);
+    assert_eq!(ids(&past), ids(&second));
+    check_history(&f, retained_query(1, true), 0);
+    let mut changed = retained_query(10, true);
+    changed["root_identity"] = json!("root2");
+    check_history(&f, changed, 0);
+    check_history(&f, retained_query(10, true), 0);
+    let mut filtered = retained_query(12, true);
+    filtered["source_ids"] = json!(["target"]);
+    check_history(&f, filtered, 0);
+    check_history(&f, retained_query(13, true), 0);
+    let mut current = retained_query(14, true);
+    current["revision_scope"] = json!("current");
+    check_history(&f, current, 0);
+    check_history(&f, retained_query(14, false), 0);
+    // Read-only installations created before the incremental indexes still work.
+    let db = rh_research_discovery::sqlite::Db::open(&f.root.join("index.sqlite"), true).unwrap();
+    db.exec("DROP INDEX internal_source_generation").unwrap();
+    drop(db);
+    check_history(&f, retained_query(15, false), 0);
+}
+
+#[test]
+fn independent_pinned_and_current_selections_share_no_mutable_membership() {
+    let mut f = Fixture::new();
+    for i in 1..=16 {
+        f.ingest(internal(&format!("a{i}"), "common", i, "root1"));
+    }
+    f.vectors(RECIPE, &[("common", [1.0, 0.0])]);
+    let generation = check_history(&f, retained_query(1, false), 0)["snapshot"].clone();
+    f.ingest(internal("late", "common", 1, "root1"));
+    let start = std::sync::Arc::new(std::sync::Barrier::new(6));
+    let readers = (1..=6)
+        .map(|i| {
+            let mut q = retained_query(i * 2, i % 3 == 0);
+            if i % 2 == 0 {
+                q["snapshot"] = generation.clone();
+            }
+            let path = f.root.join("index.sqlite");
+            let expected = Engine::open(&path, false)
+                .unwrap()
+                .execute(q.clone())
+                .unwrap();
+            let cache = f.engine.shared_search_cache();
+            let start = start.clone();
+            thread::spawn(move || {
+                start.wait();
+                let mut reader = Engine::open(&path, false).unwrap();
+                reader.use_shared_search_cache(cache);
+                let actual = reader.execute(q).unwrap();
+                assert_eq!(without_timings(actual), without_timings(expected));
+            })
+        })
+        .collect::<Vec<_>>();
+    for reader in readers {
+        reader.join().unwrap();
+    }
+}
+
 #[test]
 fn recipe_and_index_identities_cannot_reuse_another_corpus_or_vector_recipe() {
     let mut first = Fixture::new();
@@ -568,5 +710,78 @@ fn daemon_binding_reuses_the_cache_across_separate_socket_connections() {
         }
         assert!(Instant::now() < until, "daemon did not finish shutdown");
         thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// A timed staging exercise. Reopen the same committed index twice for
+// every observation, alternating the order. Only one reader inherits
+// eligibility results. Neither the SQLite pager nor the OS cache is cold
+// by construction. The comparison covers source eligibility and the
+// end-to-end response with a supplied vector, not GPU execution.
+#[test]
+#[ignore = "explicit retained-source growth qualification on isolated staging"]
+fn retained_source_growth_matches_full_selection() {
+    let mut f = Fixture::new();
+    let body = "internal eligibility scale reference";
+    f.ingest(source("library-scale", "independent source"));
+    f.ingest(internal("scale-seed", body, 1, "root1"));
+    f.vectors(
+        RECIPE,
+        &[(body, [1.0, 0.0]), ("independent source", [0.6, 0.8])],
+    );
+    let mut next = 2_i64;
+    for boundary in [1_024_i64, 8_192, 32_768] {
+        while next <= boundary {
+            f.ingest(internal(&format!("scale-{next}"), body, next, "root1"));
+            if next % 2048 == 0 {
+                eprintln!("scale_ingest committed={next} target=32768");
+            }
+            next += 1;
+        }
+        // Seed the inherited scope at the new size. The measured path
+        // then advances both the scientific cut and the index generation.
+        let mut seed = f.reader();
+        seed.execute(retained_query(boundary - 64, false)).unwrap();
+        drop(seed);
+        for pair in 0_i64..16 {
+            let cut = boundary - 60 + 4 * pair;
+            if pair % 3 == 0 {
+                f.ingest(internal(
+                    &format!("scale-late-{boundary}-{pair}"),
+                    body,
+                    cut - 8,
+                    "root1",
+                ));
+            }
+            let request = retained_query(cut, pair % 4 < 2);
+            let execute = |mut reader: Engine| {
+                let request = request.clone();
+                let start = Instant::now();
+                let answer = reader.execute(request).unwrap();
+                let wall = start.elapsed().as_secs_f64();
+                let m = &answer["timings"]["semantic_candidates"];
+                let source = m["source_eligibility_and_passage_count_seconds"]
+                    .as_f64()
+                    .unwrap();
+                let reused = m["source_selection_reused_internal_records"]
+                    .as_i64()
+                    .unwrap();
+                (without_timings(answer), source, wall, reused)
+            };
+            let independent = || Engine::open(&f.root.join("index.sqlite"), false).unwrap();
+            let (baseline, candidate) = if pair % 2 == 0 {
+                (execute(independent()), execute(f.reader()))
+            } else {
+                let cached = execute(f.reader());
+                (execute(independent()), cached)
+            };
+            assert_eq!(baseline.0, candidate.0);
+            assert_eq!(baseline.3, 0);
+            assert!(candidate.3 >= boundary - 64);
+            eprintln!(
+                "scale_pair rows={boundary} index={pair} old_selection={} new_selection={} old_total={} new_total={} reused={}",
+                baseline.1, candidate.1, baseline.2, candidate.2, candidate.3
+            );
+        }
     }
 }

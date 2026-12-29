@@ -8,6 +8,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 
+#[path = "posting_segments_run_hints.rs"]
+mod run_hints;
+#[path = "posting_segments_identity.rs"]
+pub(crate) mod identity;
+
 pub(crate) const BULK_READY: bool = false;
 // Ordinary map keys are at most MAX_KEY_BYTES. A temporal key prefixes a
 // canonical owner (up to 64 KiB) with its 8-byte term ID.
@@ -19,6 +24,37 @@ const FILTER_BYTES: usize = 64;
 pub(crate) const LOOKUP_BATCH_KEYS: usize = 1024;
 type Selected = Option<Vec<u8>>;
 type Posting = (Vec<u8>, Selected);
+
+// Count actual key/run decisions rather than estimating from filter density.
+// Kept on the stack for one ordinary role. No new pass over keys or pages.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct ProbeWork {
+    pub(crate) bloom_probes: u64,
+    pub(crate) bloom_rejections: u64,
+    pub(crate) hint_probes: u64,
+    pub(crate) hint_rejections: u64,
+    pub(crate) normal_windows: u64,
+    pub(crate) scalar_keys: u64,
+    pub(crate) wide_fallback_keys: u64,
+    pub(crate) excluded_cut_windows: u64,
+}
+
+impl ProbeWork {
+    fn may_match_suffix(&mut self, run: &Run, signature: [u16; 3]) -> bool {
+        let Some(bits) = &run.hint else { return true };
+        self.hint_probes += 1;
+        let possible = bits.possible(signature);
+        self.hint_rejections += u64::from(!possible);
+        possible
+    }
+
+    fn may_contain(&mut self, run: &Run, signature: &[usize; 3]) -> Result<bool> {
+        let hit = run.may_contain(signature)?;
+        self.bloom_probes += 1;
+        self.bloom_rejections += u64::from(!hit);
+        Ok(hit)
+    }
+}
 
 fn error(message: &str) -> String {
     format!("posting segment: {message}")
@@ -61,6 +97,10 @@ fn valid_row(row: &Row) -> Result<()> {
 // Use the ordinal lane if the exact framing would exceed an old page limit.
 fn encoded(point: &Point) -> Option<Vec<u8>> {
     coordinate(&point.key, point.cut)
+}
+pub(crate) fn fits_normal_key(key: &[u8]) -> bool {
+    key.len() <= (pages::MAX_KEY_BYTES - 10) / 2
+        || key.len() + 10 + key.iter().filter(|&&byte| byte == 0).count() <= pages::MAX_KEY_BYTES
 }
 fn coordinate(key: &[u8], cut: u64) -> Option<Vec<u8>> {
     let n = 10 + key.len() + key.iter().filter(|&&v| v == 0).count();
@@ -421,16 +461,25 @@ fn normal_bound(p: &Point) -> Vec<u8> {
     }
     k
 }
-fn stamp(key: &[u8]) -> [usize; 3] {
+fn full_stamp(key: &[u8]) -> [u16; 3] {
     let h = Sha256::digest(&key[key.len().saturating_sub(32)..]);
-    std::array::from_fn(|i| {
-        u16::from_be_bytes([h[2 * i], h[2 * i + 1]]) as usize % (FILTER_BYTES * 8)
-    })
+    std::array::from_fn(|i| u16::from_be_bytes([h[2 * i], h[2 * i + 1]]))
+}
+fn persisted_stamp(full: [u16; 3]) -> [usize; 3] {
+    full.map(|i| i as usize % (FILTER_BYTES * 8))
+}
+fn stamp(key: &[u8]) -> [usize; 3] {
+    persisted_stamp(full_stamp(key))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Run {
+    #[serde(skip)]
+    hint: Option<run_hints::Bits>,
+    /// Transient, only while applying the authenticated predecessor.
+    #[serde(skip)]
+    covered: bool,
     normal: Forest,
     wide: Wide,
     filter: Vec<u8>,
@@ -440,6 +489,8 @@ struct Run {
 impl Default for Run {
     fn default() -> Self {
         Self {
+            hint: None,
+            covered: false,
             normal: Default::default(),
             wide: Default::default(),
             filter: vec![0; FILTER_BYTES],
@@ -449,6 +500,10 @@ impl Default for Run {
     }
 }
 impl Run {
+    fn fresh(track: bool) -> Self {
+        Self { hint: track.then(run_hints::Bits::empty), ..Self::default() }
+    }
+
     fn empty(&self) -> bool {
         self.normal.roots.is_empty() && self.wide.start == self.wide.end
     }
@@ -507,7 +562,11 @@ impl Run {
         for row in rows {
             self.min_cut = self.min_cut.min(row.point.cut);
             self.max_cut = self.max_cut.max(row.point.cut);
-            for i in stamp(&row.point.key) {
+            let full = full_stamp(&row.point.key);
+            if let Some(bits) = &mut self.hint {
+                bits.add(full);
+            }
+            for i in persisted_stamp(full) {
                 self.filter[i / 8] |= 1 << (i % 8)
             }
             match simple_entry(&row) {
@@ -598,13 +657,22 @@ impl MergeInput {
 mod normal_merge;
 
 impl Merge {
+    #[cfg(test)]
     fn step<I: PageIo + ?Sized>(&mut self, io: &mut I) -> Result<bool> {
+        self.step_tracking(io, None)
+    }
+    fn step_tracking<I: PageIo + ?Sized>(
+        &mut self,
+        io: &mut I,
+        recovery: Option<&mut identity::Recovery>,
+    ) -> Result<bool> {
         if io.page_format() == pages::PageFormat::CompactV3
             && [&self.left, &self.right, &self.output].iter()
             .all(|run| run.wide.start == 0 && run.wide.end == 0)
         {
-            return self.normal_step(io);
+            return self.normal_step(io, recovery);
         }
+        self.output.covered &= self.left.covered && self.right.covered;
         self.step_with(io, true)
     }
     #[cfg(test)]
@@ -673,9 +741,95 @@ struct Level {
     merging: Option<Merge>,
 }
 
+/// One complete half-open slice of the frozen map overlaid by the visible
+/// runs at the latest cut. Valid only during this immutable reader call.
+/// The exclusive fence can precede the end of the gram, even when the last
+/// logical key was a deletion. Never infer exhaustion across that fence.
+pub(crate) struct ReadWindow {
+    first: Vec<u8>,
+    before: Vec<u8>,
+    complete: bool,
+    rows: Vec<Entry>,
+}
+
+impl ReadWindow {
+    pub(crate) fn covers(&self, key: &[u8]) -> bool {
+        key.len() <= pages::MAX_KEY_BYTES && self.first.as_slice() <= key && key < self.before.as_slice()
+    }
+
+    pub(crate) fn get(&self, key: &[u8]) -> Selected {
+        self.rows.binary_search_by(|(k, _)| k.as_slice().cmp(key)).ok()
+            .map(|i| self.rows[i].1.clone())
+    }
+
+    /// Outer None means the answer may lie outside the authenticated slice.
+    pub(crate) fn seek(&self, key: &[u8], reverse: bool, strict: bool) -> Option<Option<Entry>> {
+        if !self.covers(key) {
+            return None;
+        }
+        let at = self.rows.partition_point(|(k, _)| {
+            k.as_slice() < key || (reverse != strict && k.as_slice() == key)
+        });
+        if reverse {
+            return at.checked_sub(1).map(|i| Some(self.rows[i].clone()));
+        }
+        match self.rows.get(at) {
+            Some(entry) => Some(Some(entry.clone())),
+            None if self.complete => Some(None),
+            None => None,
+        }
+    }
+}
+
+// Keep the smallest distinct coordinates observed, including tombstones.
+// Each discarded key moves the exclusive upper fence towards the start.
+// Ordered inputs may then stop at that fence. Later inputs can shrink the
+// proven interval further, but cannot expose a previously discarded row.
+struct WindowMerge {
+    rows: std::collections::BTreeMap<Vec<u8>, (u64, Selected)>,
+    before: Vec<u8>,
+    bytes: usize,
+    budget: usize,
+    limit: usize,
+    complete: bool,
+}
+
+impl WindowMerge {
+    fn add(&mut self, key: Vec<u8>, cut: u64, value: Selected) -> Result<bool> {
+        if key >= self.before {
+            return Ok(false);
+        }
+        let weight = |key: &[u8], v: &Selected| 96 + key.len() + v.as_ref().map_or(0, Vec::len);
+        if let Some((previous, old)) = self.rows.get(&key) {
+            match cut.cmp(previous) {
+                Ordering::Equal => return Err(error("duplicate selected posting cut")),
+                Ordering::Less => return Ok(true),
+                Ordering::Greater => self.bytes -= weight(&key, old),
+            }
+        }
+        self.bytes += weight(&key, &value);
+        self.rows.insert(key, (cut, value));
+        while !self.rows.is_empty() &&
+            (self.rows.len() > self.limit || self.bytes + self.before.len() > self.budget)
+        {
+            let (key, (_, old)) = self.rows.pop_last().ok_or_else(|| error("empty posting window"))?;
+            self.bytes -= weight(&key, &old);
+            self.before = key;
+            self.complete = false;
+        }
+        Ok(true)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Segments {
+    #[serde(skip)]
+    track_new_runs: bool,
+    #[serde(skip)]
+    track_identities: bool,
+    #[serde(skip)]
+    recovery: Option<identity::Recovery>,
     base_cut: u64,
     latest_cut: u64,
     levels: Vec<Level>,
@@ -683,6 +837,9 @@ pub(crate) struct Segments {
 impl Segments {
     pub(crate) fn new(base_cut: u64) -> Self {
         Self {
+            track_new_runs: false,
+            track_identities: false,
+            recovery: None,
             base_cut,
             latest_cut: base_cut,
             levels: Vec::new(),
@@ -705,6 +862,69 @@ impl Segments {
     }
     pub(crate) fn normal_roots(&self) -> impl Iterator<Item = &Root> {
         self.visible().flat_map(|run| run.normal.roots.iter())
+    }
+    /// Read a bounded ordered part of a single current/event posting list.
+    /// A single descent per intersecting tree replaces one per tested owner.
+    /// The ordinary scalar reader remains authoritative for an unsupported
+    /// fence, overlapping wide lane, or a slice unable to make progress.
+    pub(crate) fn read_window<I: PageIo + ?Sized>(
+        &self, io: &mut I, base: Option<&Root>, first: Vec<u8>, before: Vec<u8>,
+        budget: usize, limit: usize,
+    ) -> Result<Option<ReadWindow>> {
+        // The complete encoded gram or owner ends in zero. Removing that
+        // byte yields the exact exclusive predecessor for visit_after.
+        let Some(after) = first.strip_suffix(&[0]) else { return Ok(None) };
+        let Some(start) = coordinate(&first, 0) else { return Ok(None) };
+        if first >= before || before.len() > pages::MAX_KEY_BYTES
+            || 2 * first.len() + before.len() >= budget
+        {
+            return Ok(None);
+        }
+        let mut window = WindowMerge {
+            rows: Default::default(), bytes: 0, budget: budget - first.len(),
+            limit, before, complete: true,
+        };
+        if let Some(root) = base.filter(|r| r.first < window.before) {
+            pages::visit_after(io, Some(root), Some(after), &mut |key, value| {
+                window.add(key.to_vec(), self.base_cut, Some(value.to_vec()))
+            })?;
+        }
+        // Includes each live input suffix and the already-merged output.
+        // A partially consumed leaf can still hold bytes before its frontier.
+        for run in self.visible().filter(|run| run.min_cut <= self.latest_cut) {
+            if run.wide.start != run.wide.end {
+                let fence = Point { key: first.clone(), cut: 0 };
+                if run.wide.seek(io, Some(&fence), false, false)?
+                    .is_some_and(|row| row.point.key < window.before)
+                {
+                    return Ok(None);
+                }
+            }
+            let after = run.normal.after.as_deref().unwrap_or_default().max(&start[..start.len() - 1]);
+            let roots = &run.normal.roots;
+            let begin = roots.partition_point(|root| root.last.as_slice() <= after);
+            for root in &roots[begin..] {
+                if coordinate(&window.before, 0).is_some_and(|end| root.first >= end) {
+                    break;
+                }
+                let exhausted = pages::visit_after(io, Some(root), Some(after), &mut |raw, value| {
+                    let point = normal_point(raw)?;
+                    if point.key >= window.before { return Ok(false); }
+                    if point.cut < run.min_cut || point.cut > run.max_cut {
+                        return Err(error("posting outside run cut range"));
+                    }
+                    window.add(point.key, point.cut, normal_value(value)?)
+                })?;
+                if !exhausted { break; }
+            }
+        }
+        if first >= window.before || first.len() + window.before.len() + window.bytes > budget {
+            return Ok(None);
+        }
+        let rows = window.rows.into_iter().filter_map(|(key, (_, value))| {
+            value.map(|body| (key, body))
+        }).collect();
+        Ok(Some(ReadWindow { first, before: window.before, complete: window.complete, rows }))
     }
     fn horizon(&self, cut: u64) -> Result<()> {
         if cut < self.base_cut || cut > self.latest_cut {
@@ -786,15 +1006,26 @@ impl Segments {
         key: &[u8],
         cut: u64,
     ) -> Result<Option<Selected>> {
+        self.scalar_selection(io, key, cut, &mut ProbeWork::default())
+    }
+
+    fn scalar_selection<I: PageIo + ?Sized>(
+        &self,
+        io: &mut I,
+        key: &[u8],
+        cut: u64,
+        work: &mut ProbeWork,
+    ) -> Result<Option<Selected>> {
         self.horizon(cut)?;
         check_key(key)?;
+        work.scalar_keys += 1;
         if cut == self.base_cut {
             return Ok(None);
         }
         let signature = stamp(key);
         let mut result = None;
         for run in self.visible() {
-            if run.min_cut <= cut && run.may_contain(&signature)? {
+            if run.min_cut <= cut && work.may_contain(run, &signature)? {
                 Self::consider(io, run, key, cut, &mut result)?;
             }
         }
@@ -838,6 +1069,79 @@ impl Segments {
         Ok(())
     }
 
+    /// Enumerate the exact changes of one key, including deletions, at
+    /// the incoming horizon. The list is a logical property of the cut.
+    /// It contains no run references and stays valid across compaction.
+    /// A wide lane or an incomplete enumeration supplies no exclusion.
+    pub(crate) fn history_cuts<I: PageIo + ?Sized>(
+        &self,
+        io: &mut I,
+        key: &[u8],
+        capacity: usize,
+        mut validate: impl FnMut(Option<&[u8]>) -> Result<()>,
+    ) -> Result<Option<Vec<u64>>> {
+        check_key(key)?;
+        let Some(upper) = coordinate(key, self.latest_cut) else {
+            return Ok(None);
+        };
+        if self.visible().any(|r| r.wide.start != r.wide.end) {
+            return Ok(None);
+        }
+        let prefix = &upper[..upper.len() - 8];
+        let signature = stamp(key);
+        let mut cuts = Vec::new();
+        for run in self.visible() {
+            if run.empty() || !run.may_contain(&signature)? {
+                continue;
+            }
+            // The prefix ends just before the cut, strictly below all
+            // coordinates of this key. A merge frontier is exclusive too.
+            let after = run.normal.after.as_deref().unwrap_or_default().max(prefix);
+            if after >= upper.as_slice() {
+                continue;
+            }
+            let roots = &run.normal.roots;
+            let start = roots.partition_point(|r| r.last.as_slice() <= after);
+            for root in &roots[start..] {
+                if root.first > upper {
+                    break;
+                }
+                let mut overflow = false;
+                let exhausted =
+                    pages::visit_after(io, Some(root), Some(after), &mut |raw, value| {
+                        if raw > upper.as_slice() {
+                            return Ok(false);
+                        }
+                        if raw.len() != upper.len() || !raw.starts_with(prefix) {
+                            return Err(error("history coordinate framing"));
+                        }
+                        let (_, at) = normal_parts(raw)?;
+                        if at <= self.base_cut || at < run.min_cut || at > run.max_cut {
+                            return Err(error("history coordinate outside run cut range"));
+                        }
+                        validate(normal_value_ref(value)?)?;
+                        if cuts.len() == capacity {
+                            overflow = true;
+                            return Ok(false);
+                        }
+                        cuts.push(at);
+                        Ok(true)
+                    })?;
+                if overflow {
+                    return Ok(None);
+                }
+                if !exhausted {
+                    break;
+                }
+            }
+        }
+        cuts.sort_unstable();
+        if cuts.windows(2).any(|p| p[0] == p[1]) {
+            return Err(error("duplicate historical coordinate"));
+        }
+        Ok(Some(cuts))
+    }
+
     /// Resolve a sorted writer batch against this exact physical view. Every
     /// key is validated before the first callback. No result or page pointer
     /// survives the next block's possible compaction.
@@ -851,7 +1155,8 @@ impl Segments {
     where
         F: FnMut(&[u8], Option<Selected>) -> Result<()>,
     {
-        self.selections_with_gaps(io, keys, cut, |_, _, _| false, visit)
+        self.selections_with_gaps(io, keys, cut, &mut ProbeWork::default(), false,
+            |_, _, _, _| pages::WindowGap::None, visit)
     }
 
     // The optional proof operates on the exact physical subtree, at the
@@ -861,11 +1166,60 @@ impl Segments {
         io: &mut I,
         keys: &[&[u8]],
         cut: u64,
+        work: &mut ProbeWork,
+        shadow: bool,
+        exclude: Exclude,
+        visit: F,
+    ) -> Result<()>
+    where
+        Exclude: FnMut(bool, &Root, usize, &[pages::SeekWindow<'_>]) -> pages::WindowGap,
+        F: FnMut(&[u8], Option<Selected>) -> Result<()>,
+    {
+        self.select_windows(io, keys, cut, work, shadow, |_, _, _| true, exclude, visit)
+    }
+
+    /// The caller supplies complete, sorted sets of possible change cuts.
+    /// Missing proof means normal lookup. Keep equality at both run ends:
+    /// one change cut can span several blocks, runs and merge frontiers.
+    pub(crate) fn selections_at_cuts<I: PageIo + ?Sized>(
+        &self,
+        io: &mut I,
+        keys: &[&[u8]],
+        cut: u64,
+        work: &mut ProbeWork,
+        shadow: bool,
+        cuts: &[Option<&[u64]>],
+        visit: impl FnMut(&[u8], Option<Selected>) -> Result<()>,
+    ) -> Result<()> {
+        if cuts.len() != keys.len() {
+            return Err(error("change-cut window count differs"));
+        }
+        self.select_windows(
+            io, keys, cut, work, shadow,
+            |i, min, max| {
+                cuts[i].is_none_or(|available| {
+                    let first = available.partition_point(|at| *at < min);
+                    available.get(first).is_some_and(|at| *at <= max)
+                })
+            },
+            |_, _, _, _| pages::WindowGap::None,
+            visit,
+        )
+    }
+
+    fn select_windows<I: PageIo + ?Sized, F, Exclude>(
+        &self,
+        io: &mut I,
+        keys: &[&[u8]],
+        cut: u64,
+        work: &mut ProbeWork,
+        shadow: bool,
+        possible: impl Fn(usize, u64, u64) -> bool,
         mut exclude: Exclude,
         mut visit: F,
     ) -> Result<()>
     where
-        Exclude: FnMut(&Root, usize, &[pages::SeekWindow<'_>]) -> bool,
+        Exclude: FnMut(bool, &Root, usize, &[pages::SeekWindow<'_>]) -> pages::WindowGap,
         F: FnMut(&[u8], Option<Selected>) -> Result<()>,
     {
         self.horizon(cut)?;
@@ -885,8 +1239,11 @@ impl Segments {
                     visit(key, None)?;
                 }
             } else if batch.len() == 1 || wide {
+                if wide {
+                    work.wide_fallback_keys += batch.len() as u64;
+                }
                 for key in batch {
-                    visit(key, self.selection(io, key, cut)?)?;
+                    visit(key, self.scalar_selection(io, key, cut, work)?)?;
                 }
             } else {
                 let offset = index * LOOKUP_BATCH_KEYS;
@@ -894,7 +1251,10 @@ impl Segments {
                     io,
                     batch,
                     cut,
-                    &mut |root, windows| exclude(root, offset, windows),
+                    work,
+                    shadow,
+                    |i, min, max| possible(offset + i, min, max),
+                    &mut |covered, root, windows| exclude(covered, root, offset, windows),
                     &mut visit,
                 )?;
             }
@@ -907,11 +1267,14 @@ impl Segments {
         io: &mut I,
         keys: &[&[u8]],
         cut: u64,
+        work: &mut ProbeWork,
+        shadow: bool,
+        possible: impl Fn(usize, u64, u64) -> bool,
         exclude: &mut Exclude,
         visit: &mut F,
     ) -> Result<()>
     where
-        Exclude: FnMut(&Root, &[pages::SeekWindow<'_>]) -> bool,
+        Exclude: FnMut(bool, &Root, &[pages::SeekWindow<'_>]) -> pages::WindowGap,
         F: FnMut(&[u8], Option<Selected>) -> Result<()>,
     {
         // Ordinary booleans and temporal digests fit in 32 bytes. Never
@@ -931,31 +1294,45 @@ impl Segments {
         for &key in keys {
             let Some(upper) = coordinate(key, cut) else {
                 for key in keys {
-                    visit(key, self.selection(io, key, cut)?)?;
+                    visit(key, self.scalar_selection(io, key, cut, work)?)?;
                 }
                 return Ok(());
             };
             let suffix = &key[key.len().saturating_sub(32)..];
             if last_suffix != Some(suffix) {
-                signature = stamp(key);
+                signature = full_stamp(key);
                 last_suffix = Some(suffix);
             }
-            queries.push((upper, signature));
+            queries.push((upper, persisted_stamp(signature), signature));
         }
         let mut winners: Vec<Option<Winner>> = (0..keys.len()).map(|_| None).collect();
         let mut windows = Vec::with_capacity(keys.len());
+        // Qualification still visits the would-be gaps, even if another
+        // run would win. A tombstone here disproves absence just as a value does.
+        let marks = vec![std::cell::Cell::new(false); if shadow { keys.len() } else { 0 }];
         for run in self.visible() {
             if run.min_cut > cut {
                 continue;
             }
             windows.clear();
             let floor = run.normal.after.as_deref();
-            for (i, (upper, signature)) in queries.iter().enumerate() {
-                if !run.may_contain(signature)?
+            for (i, (upper, signature, full)) in queries.iter().enumerate() {
+                if !work.may_contain(run, signature)?
                     || winners[i].as_ref().is_some_and(|w| w.cut > run.max_cut)
                     || floor.is_some_and(|f| upper.as_slice() <= f)
+                    || !work.may_match_suffix(run, *full)
                 {
                     continue;
+                }
+                let excluded = !possible(i, run.min_cut, run.max_cut);
+                if excluded {
+                    work.excluded_cut_windows += 1;
+                    if !shadow {
+                        continue;
+                    }
+                }
+                if shadow {
+                    marks[i].set(excluded);
                 }
                 // The escaped logical key plus terminator is prefix-free.
                 // All cuts for this key, and no other valid coordinate, lie
@@ -966,14 +1343,38 @@ impl Segments {
                     upper,
                 });
             }
+            work.normal_windows += windows.len() as u64;
             pages::visit_predecessors(
                 io,
                 &run.normal.roots,
                 &windows,
-                exclude,
+                &mut |root, selected| {
+                    let decision = exclude(run.covered, root, selected);
+                    if !shadow {
+                        return decision;
+                    }
+                    match decision {
+                        pages::WindowGap::None => (),
+                        pages::WindowGap::All => {
+                            for w in selected { marks[w.ordinal].set(true); }
+                        }
+                        pages::WindowGap::Mixed(mask) => {
+                            for (w, gap) in selected.iter().zip(mask) {
+                                if gap { marks[w.ordinal].set(true); }
+                            }
+                        }
+                    }
+                    pages::WindowGap::None
+                },
                 &mut |i, raw, value| {
                     if floor.is_some_and(|f| raw <= f) {
                         return Ok(());
+                    }
+                    if shadow && marks[i].get() {
+                        if !possible(i, run.min_cut, run.max_cut) {
+                            return Err(error("shadow cut gap returned a posting"));
+                        }
+                        return Err(error("shadow identity gap returned a posting"));
                     }
                     let upper = &queries[i].0;
                     if raw.len() != upper.len() || !raw.starts_with(&upper[..upper.len() - 8]) {
@@ -1001,7 +1402,7 @@ impl Segments {
             let selected = match winner.map(|w| w.payload) {
                 None => None,
                 Some(Payload::Buffered(value)) => Some(value),
-                Some(Payload::Revisit) => self.selection(io, key, cut)?,
+                Some(Payload::Revisit) => self.scalar_selection(io, key, cut, work)?,
             };
             visit(key, selected)?;
         }
@@ -1090,7 +1491,10 @@ impl Segments {
         }
     }
     fn add_block<I: PageIo + ?Sized>(&mut self, io: &mut I, rows: Vec<Row>) -> Result<()> {
-        let mut r = Run::default();
+        let mut r = Run::fresh(self.track_new_runs);
+        // New rows are accounted for in the successor delta. They cannot
+        // change lookups against the incoming cut in this transaction.
+        r.covered = self.track_identities;
         r.append(io, rows)?;
         if self.levels.is_empty() {
             self.levels.push(Level::default())
@@ -1102,14 +1506,16 @@ impl Segments {
             if l.merging.is_none() && l.ready.len() >= 2 {
                 let left = l.ready.remove(0);
                 let right = l.ready.remove(0);
+                let mut output = Run::fresh(self.track_new_runs);
+                output.covered = self.track_identities;
                 l.merging = Some(Merge {
                     left,
                     right,
-                    output: Run::default(),
+                    output,
                 });
             }
             if let Some(m) = &mut l.merging {
-                if m.step(io)? {
+                if m.step_tracking(io, self.recovery.as_mut())? {
                     let completed = l.merging.take().unwrap().output;
                     if i + 1 == self.levels.len() {
                         if self.levels.len() >= 64 {
@@ -1127,6 +1533,29 @@ impl Segments {
         }
         Ok(())
     }
+    /// Use verified extra negatives only for ordinary preimage lookups. A
+    /// missing old summary never starts as an empty filter. Only a freshly
+    /// created run can learn from scratch, including a new merge output.
+    pub(crate) fn apply_ordinary<I: PageIo + ?Sized, F>(
+        &mut self,
+        io: &mut I,
+        name: &str,
+        cut: u64,
+        hints: bool,
+        next: F,
+    ) -> Result<u64>
+    where
+        F: FnMut(&mut I, &Segments) -> Result<Option<Posting>>,
+    {
+        let Some(bank) = run_hints::bank(name).filter(|_| hints) else {
+            return self.apply_sorted(io, cut, next).map(|_| 0);
+        };
+        let restored = self.load_hints(bank, name);
+        let result = self.apply_sorted(io, cut, next);
+        self.finish_hints(bank, name, result.is_ok());
+        result.map(|_| restored)
+    }
+
     /// On any error discard the outer Store Stage/transaction and this mutable
     /// state. The original scientific root and bytes still belong to its view.
     /// The callback receives the current physical layout to validate old values

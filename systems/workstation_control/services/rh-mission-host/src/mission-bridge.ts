@@ -52,6 +52,8 @@ const OWNER_TIMING_STAGES = new Set([
   'bridge_dispatch', 'owner_open', 'host_binding', 'capture_cas',
   'semantic_dispatch', 'transaction', 'current_boundary',
   'research_snapshot', 'read_authority', 'read_selection', 'read_records',
+  'read_snapshot_open', 'read_snapshot_held', 'read_discovery_wait',
+  'read_discovery_project', 'read_discovery_library', 'read_discovery_archive',
   'read_discovery', 'read_history', 'read_navigation', 'read_search',
   'scientific_validation', 'interpreted_evidence_validation', 'exact_source',
   'context_prepare', 'index_prepare', 'capture_projection', 'index_update',
@@ -66,7 +68,94 @@ const OWNER_TIMING_STAGES = new Set([
 export type OwnerOperationStageTimings = Record<string, {
   calls: number; failed_calls: number; wall_inclusive_seconds: number; cpu_inclusive_seconds: number
 }>
-export type OwnerOperationTimingObserver = (timings: OwnerOperationStageTimings) => void
+// Mirror research_core.operation_timing's private writer projection. Labels
+// are a closed set even when a native library reports other numeric counters.
+const OWNER_NATIVE_COUNTERS = new Set([
+  'qualified_input_records', 'save_fact_gram_leaves', 'save_gram_resident_rows', 'save_gram_spill_rows',
+  'sqlite_cache_write_pages', 'sqlite_cache_write_pages_available',
+  'save_sqlite_cache_hits', 'save_sqlite_cache_misses',
+  'save_sqlite_cache_used_start_bytes', 'save_sqlite_cache_used_end_bytes',
+  'save_sqlite_cache_samples', 'save_sqlite_cache_unavailable',
+  'ordinary_inventory_bytes_checked', 'ordinary_inventory_wall_ns',
+  'ordinary_inventory_decodes', 'ordinary_inventory_decode_reuses',
+  'ordinary_inventory_scope_rejections', 'ordinary_inventory_rejection_reuses',
+  'page_read_requests', 'page_callback_cache_hits', 'page_loads', 'page_bytes_loaded',
+  'page_writes_staged', 'page_bytes_staged', 'page_retirements_staged',
+  'page_rows_flushed', 'page_body_bytes_flushed', 'blob_body_bytes_flushed', 'blob_body_bytes_staged',
+  'ordinary_write_page_decodes', 'ordinary_write_page_decoded_bytes', 'ordinary_write_page_expanded_bytes',
+  'ordinary_write_page_cache_hits', 'ordinary_write_page_cache_misses', 'ordinary_write_page_cache_evictions',
+  'sqlite_cache_spill_pages', 'sqlite_cache_spill_pages_available',
+  'sqlite_tempbuf_spill_bytes', 'sqlite_tempbuf_spill_bytes_available',
+  'temporal_plan_resident_rows', 'temporal_plan_spill_rows', 'temporal_scratch_peak_bytes',
+  'temporal_scratch_read_bytes', 'temporal_scratch_write_bytes',
+  'temporal_catalogue_wall_ns', 'temporal_catalogue_page_loads', 'temporal_catalogue_page_bytes_loaded',
+  'temporal_catalogue_page_writes_staged', 'temporal_catalogue_terms_selected', 'temporal_catalogue_terms_inserted',
+  'temporal_catalogue_owner_keys_selected', 'temporal_catalogue_owner_keys_inserted',
+  'temporal_catalogue_targets_selected', 'temporal_catalogue_targets_inserted',
+  'temporal_predecessor_absent_new_identity', 'temporal_predecessor_segments', 'temporal_predecessor_both',
+  'temporal_head_history_wall_ns', 'temporal_head_history_page_loads', 'temporal_head_history_page_bytes_loaded',
+  'temporal_head_history_scopes', 'temporal_head_history_cuts', 'temporal_head_history_incomplete',
+  'temporal_overlay_wall_ns', 'temporal_overlay_page_loads', 'temporal_overlay_page_bytes_loaded',
+  'temporal_overlay_excluded_cut_windows', 'temporal_overlay_scoped_normal_windows', 'temporal_overlay_scoped_scalar_keys',
+  'temporal_overlay_probes', 'temporal_overlay_values', 'temporal_overlay_tombstones',
+  'temporal_resolution_wall_ns', 'temporal_resolution_page_loads', 'temporal_resolution_page_bytes_loaded',
+  'temporal_frozen_lookups', 'temporal_frozen_opens', 'temporal_frozen_body_loads', 'temporal_frozen_node_cache_hits',
+  'temporal_ordered_page_reads', 'temporal_ordered_overlay_gap_hits',
+  ...['sources', 'actions', 'used_sources', 'plan', 'positive_refs', 'old_successors',
+    'old_targets', 'old_heads', 'occurrences', 'new_heads', 'new_targets', 'build_facts',
+    'current', 'events', 'ordinary', 'temporal', 'negative_refs', 'cleanup'].map(phase => `save_apply_${phase}_wall_ns`),
+  ...['begin', 'source_begin', 'field_begin', 'field_chunk', 'field_step',
+    'source_finish', 'scope_action', 'finish', 'apply_step'].map(action => `save_content_${action}_wall_ns`),
+  'save_finalize_wall_ns', 'save_content_apply_step_calls',
+  ...['current', 'events', 'ordinary', 'temporal'].flatMap(phase =>
+    ['page_bytes_loaded', 'page_bytes_staged', 'page_writes_staged', 'sqlite_cache_spill_pages']
+      .map(metric => `save_apply_${phase}_${metric}`)),
+  ...['current', 'events'].flatMap(role => [
+    'publish_wall_ns', 'frozen_census_admitted_applies', 'frozen_census_unavailable_applies',
+    'frozen_census_absent_keys', 'frozen_physical_keys', 'normal_census_gaps',
+    'normal_census_windows', 'bloom_probes', 'bloom_rejections',
+    'hint_restored_runs', 'hint_probes', 'hint_rejections',
+    'identity_restored_runs', 'identity_covered_runs', 'identity_eligible_keys',
+    'identity_proved_keys', 'identity_skipped_keys', 'identity_shadow_keys',
+    'identity_unproved_keys', 'identity_excluded_windows', 'identity_mixed_windows',
+    'identity_overlay_hits', 'identity_base_hits',
+    'normal_windows', 'scalar_keys', 'wide_fallback_keys',
+  ].map(metric => `ordinary_${role}_${metric}`)),
+])
+interface OwnerNativeWork {
+  apply_calls: number
+  successful_finalizations: number
+  stats_snapshots: number
+  observation_errors: number
+  at_connection_close?: 1
+  staged?: 0 | 1
+  connection_in_transaction?: 0 | 1
+  counters?: Record<string, number>
+}
+export type OwnerOperationTimingObserver = (timings: OwnerOperationStageTimings, nativeWork?: OwnerNativeWork) => void
+
+function validatedOwnerNativeWork(value: unknown): OwnerNativeWork | undefined {
+  const count = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0
+  if (!isRecord(value) || !count(value.apply_calls) || value.apply_calls === 0 ||
+      !count(value.successful_finalizations) || value.successful_finalizations > value.apply_calls ||
+      !count(value.stats_snapshots) || value.stats_snapshots > value.apply_calls || !count(value.observation_errors)) return
+  const state = { apply_calls: value.apply_calls, successful_finalizations: value.successful_finalizations,
+    stats_snapshots: value.stats_snapshots, observation_errors: value.observation_errors }
+  if (state.observation_errors || !state.stats_snapshots) return Object.keys(value).length === 4 ? state : undefined
+  if (state.stats_snapshots > 1 && (state.stats_snapshots !== state.apply_calls ||
+      state.successful_finalizations !== state.apply_calls || value.staged !== 0 || value.connection_in_transaction !== 0)) return
+  if (Object.keys(value).length !== 8 || value.at_connection_close !== 1 ||
+      (value.staged !== 0 && value.staged !== 1) ||
+      (value.connection_in_transaction !== 0 && value.connection_in_transaction !== 1) ||
+      !isRecord(value.counters)) return
+  const counters: Record<string, number> = {}
+  for (const [name, n] of Object.entries(value.counters)) {
+    if (!OWNER_NATIVE_COUNTERS.has(name) || !count(n)) return
+    counters[name] = n
+  }
+  return { ...state, at_connection_close: 1, staged: value.staged,
+    connection_in_transaction: value.connection_in_transaction, counters }
+}
 
 export interface OwnerFailureDiagnostic {
   stage: 'owner_open' | 'host_binding' | 'owner_execution'
@@ -84,7 +173,7 @@ const PARTICIPANT_COMMANDS = new Set([
   'prepare_recovery_source', 'read_recovery_source', 'reconcile_recovery_source',
 ])
 const ORGANIZATION_READ_MODES = [
-  'read', 'list', 'usage', 'inspect', 'authorize_communication', 'formal_correspondence_outcome', 'workspace_binding',
+  'read', 'list', 'usage', 'inspect', 'authorize_communication', 'formal_correspondence_outcome', 'workspace_binding', 'decision_delivery',
   'original_operation', 'execution_authority', 'a1_visible_source', 'prepare_operation', 'mission_execution', 'authorize_execution_control', 'calculation_materials',
 ] as const
 type OrganizationReadMode = typeof ORGANIZATION_READ_MODES[number]
@@ -421,6 +510,7 @@ export interface OrganizationOperationRequest {
 
 export interface OrganizationReadRequest {
   mode: OrganizationReadMode
+  since?: number
   known_proof_progress?: string
   for_operation?: string
   kind?: string
@@ -455,6 +545,8 @@ interface OrganizationInvocationRecord {
 }
 
 export interface ParticipantMissionOwnerBridge extends MissionOwnerBridge {
+  setWalLifetime?(active: boolean): Promise<void>
+  walLifetimeStatus?(): JsonObject
   readRecoverySource(request: RecoverySourceRequest, signal?: AbortSignal): Promise<JsonObject>
   reconcileRecoverySource(request: RecoverySourceRequest, signal?: AbortSignal): Promise<JsonObject>
   prepareRecoverySource(request: RecoverySourceRequest, signal?: AbortSignal, observer?: RecoverySourceObserver,
@@ -818,6 +910,128 @@ type BridgeWorkerSpawn = (
   },
 ) => ChildProcessWithoutNullStreams
 
+interface WalAttachment {
+  child: ChildProcessWithoutNullStreams
+  ready: boolean
+  closed: Promise<void>
+  retiringAt: number | null
+  retirement: NodeJS.Timeout | null
+}
+
+/** Optional SQLite lifecycle only. Never a request worker, fork parent or readiness gate. */
+export class MissionWalLifetime {
+  private active = false
+  private current: WalAttachment | null = null
+  private retry: NodeJS.Timeout | null = null
+  private backoffMs = 1_000
+  private starts = 0
+  private failures = 0
+  private lastFailure: 'launch' | 'opening' | 'lost' | 'retirement' | null = null
+  private openMs: number | null = null
+  private retireMs: number | null = null
+
+  constructor(
+    private readonly config: MissionBridgeConfig,
+    private readonly spawnWorker: BridgeWorkerSpawn = (executable, args, options) => spawn(executable, [...args], options),
+  ) {}
+
+  status(): JsonObject {
+    const entry = this.current
+    return {
+      state: !entry ? (this.active ? 'unavailable' : 'off')
+        : entry.retiringAt !== null ? 'retiring' : entry.ready ? 'idle' : 'opening',
+      pid: entry?.child.pid ?? null, starts: this.starts, failures: this.failures,
+      last_failure: this.lastFailure,
+      last_open_ms: this.openMs, last_retire_ms: this.retireMs,
+    }
+  }
+
+  setActive(active: boolean): Promise<void> {
+    this.active = active
+    if (active) {
+      if (!this.current && !this.retry) this.start()
+      return Promise.resolve()
+    }
+    if (this.retry) clearTimeout(this.retry)
+    this.retry = null
+    this.backoffMs = 1_000
+    const entry = this.current
+    if (!entry) return Promise.resolve()
+    if (entry.retiringAt === null) {
+      entry.retiringAt = performance.now()
+      // EOF retires even an attachment still starting. Never leave a wedged
+      // optional read-only child behind across a stopped-source boundary.
+      entry.retirement = setTimeout(() => this.terminate(entry), 2_000).unref()
+      entry.child.stdin?.end()
+    }
+    return entry.closed
+  }
+
+  private terminate(entry: WalAttachment): void {
+    const child = entry.child
+    if (this.current === entry && child.pid && !child.killed && child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGKILL')
+    }
+  }
+
+  private unavailable(stage: NonNullable<MissionWalLifetime['lastFailure']>): void {
+    this.failures++
+    this.lastFailure = stage
+    if (!this.active) return
+    // Back off only this optional process. Neither requests nor admission
+    // depend on its existence or wait for a retry.
+    this.retry = setTimeout(() => {
+      this.retry = null
+      if (this.active && !this.current) this.start()
+    }, this.backoffMs).unref()
+    this.backoffMs = Math.min(this.backoffMs * 2, 60_000)
+  }
+
+  private start(): void {
+    const config = this.config
+    const started = performance.now()
+    this.starts++
+    let child: ChildProcessWithoutNullStreams
+    try {
+      child = this.spawnWorker(config.pythonPath, [
+        config.missionScriptPath, 'host-wal-lifetime',
+        '--workspace-root', config.missionWorkspaceRoot,
+        '--project-id', config.projectId, '--mission-id', config.missionId,
+        '--parent-pid', String(process.pid), '--format', 'json',
+      ], {
+        cwd: config.repoRoot,
+        env: { PATH: MISSION_BRIDGE_PATH, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1', ...nativeIndexEnvironment() },
+        shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
+      })
+    } catch { this.unavailable('launch'); return }
+    let resolve!: () => void
+    const entry: WalAttachment = { child, ready: false, closed: new Promise(done => { resolve = done }),
+      retiringAt: null, retirement: null }
+    this.current = entry
+    // A failed OS spawn can return a child object without a PID or pipes.
+    child.on('error', () => { /* spawn failure is collected by close */ })
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (entry.ready || chunk.length !== 1 || chunk[0] !== 0x52) return this.terminate(entry)
+      entry.ready = true
+      this.openMs = performance.now() - started
+      this.backoffMs = 1_000
+    })
+    child.stderr?.on('error', () => this.terminate(entry))
+    child.stderr?.resume()
+    child.stdin?.on('error', () => this.terminate(entry))
+    child.stdout?.on('error', () => this.terminate(entry))
+    child.once('close', (code, signal) => {
+      if (entry.retirement) clearTimeout(entry.retirement)
+      this.current = null
+      if (entry.retiringAt !== null) this.retireMs = performance.now() - entry.retiringAt
+      resolve()
+      if (entry.retiringAt === null || code !== 0 || signal) {
+        this.unavailable(!child.pid ? 'launch' : entry.retiringAt !== null ? 'retirement' : entry.ready ? 'lost' : 'opening')
+      } else if (this.active) this.start() // A release raced an earlier retirement.
+    })
+  }
+}
+
 type WorkerResponse = Readonly<{ kind: 'response' }> |
   Readonly<{ kind: 'pack_ready'; release: (allowed: boolean) => void }> |
   Readonly<{ kind: 'terminal'; result: BridgeCommandResult }>
@@ -1156,7 +1370,7 @@ function assertClosedToolResult(
   }
   const expectedKeys = ['data', 'errors', 'schema_version', 'status', 'summary', 'tool_id', 'verb', 'warnings']
   const actualKeys = Object.keys(value).filter((key) =>
-    key !== 'owner_stage_timings' && key !== 'owner_failure_diagnostic').sort()
+    key !== 'owner_stage_timings' && key !== 'owner_native_work' && key !== 'owner_failure_diagnostic').sort()
   if (
     actualKeys.length !== expectedKeys.length ||
     actualKeys.some((key, index) => key !== expectedKeys[index]) ||
@@ -1382,6 +1596,7 @@ function checkpointCommittedSourceHandoffFailure(
 
 export class PythonMissionBridge implements ParticipantMissionOwnerBridge {
   private readonly config: MissionBridgeConfig
+  private readonly wal: MissionWalLifetime | null
   private worker: ForkedMissionBridgeWorker | null = null
   private closing = false
   private closeOperation: Promise<void> | null = null
@@ -1423,6 +1638,15 @@ export class PythonMissionBridge implements ParticipantMissionOwnerBridge {
       trustedMcpServerIds: config.trustedMcpServerIds,
       trustedAppIds: config.trustedAppIds,
     }
+    this.wal = run === undefined && process.platform === 'linux' ? new MissionWalLifetime(this.config) : null
+  }
+
+  setWalLifetime(active: boolean): Promise<void> {
+    return this.wal?.setActive(active && !this.closing) ?? Promise.resolve()
+  }
+
+  walLifetimeStatus(): JsonObject {
+    return this.wal?.status() ?? { state: 'off' }
   }
 
   async cancelOutstanding(reason: unknown = 'operator_stop'): Promise<void> {
@@ -1446,6 +1670,7 @@ export class PythonMissionBridge implements ParticipantMissionOwnerBridge {
     if (this.closeOperation !== null) return this.closeOperation
     this.closing = true
     this.closeOperation = (async () => {
+      const detached = this.setWalLifetime(false)
       // Keep the supervisor available for exact fence/readback if a stopping
       // finalizer reports a fatal owner outcome. Close it only after observers.
       let closeFailure: unknown
@@ -1453,6 +1678,7 @@ export class PythonMissionBridge implements ParticipantMissionOwnerBridge {
       await Promise.allSettled([...this.activeInvocations].map(({ pending }) => pending))
       await Promise.allSettled([...this.finalizerNotifications])
       try { await this.worker?.close() } catch (error) { closeFailure ??= error }
+      await detached
       if (this.backgroundFailure !== null) throw this.backgroundFailure
       if (closeFailure !== undefined) throw closeFailure
     })()
@@ -1834,7 +2060,7 @@ export class PythonMissionBridge implements ParticipantMissionOwnerBridge {
         if (timingObserver && Object.hasOwn(parsed, 'owner_stage_timings')) {
           try {
             const timings = validatedOwnerStageTimings(parsed.owner_stage_timings)
-            if (timings !== null) timingObserver(timings)
+            if (timings !== null) timingObserver(timings, validatedOwnerNativeWork(parsed.owner_native_work))
           }
           catch { /* Diagnostic delivery does not own scientific success. */ }
         }

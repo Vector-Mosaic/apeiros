@@ -109,6 +109,54 @@ Context premises first. Check `recorded_links` for the exact role and step,
 another author's work. Check incoming references and the argument itself
 when its validity matters.
 
+Even without a withdrawal, `source_checks.challenges` can put a cited
+premise beside the deductions using it. Pass a challenge's `inspect`
+selection to the reader, and follow `uses` to check the scope elsewhere.
+Read `authorship`, `shared_participants` and `helper_material` alongside
+the argument. Submission can be on behalf of another person. Shared
+captures concern the whole record. Missing overlap leaves independence
+undetermined. Seek someone with appropriate distance from the work when
+an independent challenge would be valuable.
+
+For ordinary researchers and executives, use `rh_mission_organization`
+when a decision calls for changes affecting your own work or the work
+you supervise. For example, substitute the project commit you examined.
+
+```json
+{
+  "operation": "list",
+  "input": {
+    "kind": "research_decisions",
+    "focus": {"view": "affected", "since": 120}
+  }
+}
+```
+
+This selects changes strictly after that commit. Check `complete_through`
+and `omissions`.
+A page can have no rows while more remain. Continue with the returned
+`next_after` as `input.after` on the same request. Do not jump to the end of
+the selected cut merely because an early page reports its number.
+Use a row's `read` or `compare` with `rh_mission_research_read`. If a source
+you used has changed, test the step that used it. A correction can affect
+one application and spare another. Give the affected investigator the
+precise consequence as soon as it matters.
+
+For a known revision go straight to it. Replace the focus above with
+`{"view":"connections","source":"candidate:example@1"}` using the real
+identifier. Examine who linked to it and why. Add `direction: "outgoing"`
+to inspect its own references. An objection need not concern every source
+it cites. Check the exact passage, any proposed repair and the standing
+of each claim. Seek uses beyond the recorded links when warranted.
+
+To compare particular passages across investigations, take a row's
+zero-based index from that Evidence revision. For example, put
+`{"id":"evidence:example@2","field":"subject.source_comparisons.survivors","index":0}`
+in `parts` alongside a second selection. Substitute an actual handle.
+Use a returned `next_offset` as the `offset` of that same selection to
+continue a long excerpt, or use `read` for the whole account. Changing
+revision can change which comparison an index selects.
+
 For a possible connection, ask what would have to hold for each argument.
 Try to derive one implication or construct a separating case. A different
 question can remove the need for either step. Preserve a tentative analogy
@@ -138,6 +186,10 @@ When the useful idea might have a different name elsewhere, describe the
 operation, hypotheses and obstruction in terms another field would recognize.
 For instance, if the issue is uniformity, ask what makes a bound independent
 of a growing parameter and say what must stay fixed. You can start here.
+You can also start from an unexpected construction. What can it do under
+which assumptions? Look for arguments that would benefit from that ability,
+including ones where the original authors never imagined such a use.
+An unrecorded connection may have to be invented.
 If seeing earlier attempts could constrain a fresh formulation, work out your
 own approach first and then compare the exact steps that matter.
 
@@ -187,27 +239,46 @@ combination only when exposure to prior work is appropriate.
 }
 ```
 
-Multiple collections default to progressive delivery. One collection
-defaults to waiting for its page. Explicit early and progressive delivery
-also work with one collection, including a continuation. Set `delivery` on
-`discover` or the outer `discover_batch`. During a Mission pause even a
-complete request may return the available pages and defer the rest.
-An unresolved page says nothing about the presence of matches.
-Each batch entry in
-`result.items` has `query_index`, `selection` and its own `result`.
-When missing pages could change the inquiry, a partial answer can offer
-`coverage.continue_request`. Pass it directly to the reader in this same
-thread. For example, with `answer` the individual question's result,
+Participant searches default to progressive delivery, even for one
+collection or a continuation. A slow reader can defer its page while you
+work with the available material. Use `delivery: "early"` for first leads
+or `delivery: "complete"` when you need to wait for all selected readers.
+Set it on `discover`, the outer `discover_batch`, or `compare` with
+`queries`. Waiting and ranking depth are independent. During a Mission
+pause even a complete request may defer pending pages.
+
+Inspect `coverage.page_delivery` on each question's result, including a single
+collection. Each batch item in `result.items` has `query_index`, `selection`
+and its own `result`. In a comparison follow `coverage.discovery`.
+Check `visible_hits` alongside `pending_pages`, `unbound_pages` and
+`later_pages`. A `pending` or `incomplete` answer leaves work unresolved.
+Even `delivered` can have further pages. Read `empty` at the scope of
+the returned page, never as proof that no such mathematics exists.
+
+If the missing pages matter, pass the offered `coverage.continue_request`
+directly to the same thread's reader. With `answer` the individual
+question's result, use
 
 ```js
 const more = JSON.parse(await tools.rh_mission_research_read(answer.coverage.continue_request))
 ```
 
-This waits for the outstanding bound pages together. Keep earlier results.
-After restart, expiry or when no shortcut is offered, use that question's
+This requests outstanding bound pages with the same delivery choice.
+Keep earlier results and continue other work. A continuation can fetch,
+continue or start the outstanding computation. To recover an offer, even
+after a switch, check `result.open_discovery.offers` in the same thread's
+`rh_mission_research_read` response to `{"mode":"usage"}`, or
+`result.coverage.open_discovery.offers` for unscoped `discovery_status`.
+Pass the relevant `continue_request` unchanged. An absent offer or
+unconfirmed retention leaves the original inquiry open.
+Avoid polling or repeating the original search.
+
+After expiry or when no shortcut is offered, use that question's
 `coverage.resume` unchanged as `selection` under `mode: "retrieve"` if
-available. Check `fresh_search_required` for methods needing a separate
-new search.
+available. To wait in a single follow-up, use the full selection with
+`{...answer.coverage.resume, delivery: "complete"}`. Never edit the
+compact shortcut. Check `fresh_search_required` for methods needing a
+separate new search.
 
 In a grouped result, `coverage.collections` identifies each collection's
 state and slice of `items` by `item_offset` and `item_count`. Rankings and

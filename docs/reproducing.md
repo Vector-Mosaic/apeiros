@@ -23,6 +23,20 @@ and the first one passing all six pairwise tests. The
 [Four earlier research episodes](../examples/README.md) have separate
 checks and dependency requirements.
 
+### Two more exercises with Python alone
+
+```sh
+python3 -IB systems/mathematical_research/packages/research_calculations/engineering/finite_test.py
+python3 -B -m unittest discover -s systems/mathematical_research/checks/research_comparison
+```
+
+The [finite guide](../systems/mathematical_research/packages/research_calculations/engineering/finite.md)
+shows how to find the single amount a new method adds to an earlier test.
+Its second example finds different triples with the same sum and product.
+The [comparison guide](../systems/mathematical_research/checks/research_comparison/README.md)
+explains how to prepare a paired exercise, hide later evidence and follow
+unpaired assignments at different horizons. Both use local examples.
+
 ## 2. Reproduce the review and handoff
 
 Use a **clean, trusted Git checkout** on x86-64 Linux as an unprivileged
@@ -120,6 +134,24 @@ It tests participant stop, inspection, restart and same-thread recovery.
 The patched [native provider runtime](../systems/workstation_control/ops/native_codex/README.md)
 has a separate source build and local protocol checks. Neither is required
 for steps 1–3.
+
+### Follow a correction
+
+After `pnpm build`, run just the scripted [delivery cases](../systems/workstation_control/services/rh-mission-host/src/participant-decision-delivery.test.ts)
+and the [supervision case](../systems/workstation_control/services/rh-mission-host/src/participant-supervision.test.ts).
+
+```sh
+host=systems/workstation_control/services/rh-mission-host
+node --test "$host/dist/participant-decision-delivery.test.js" "$host/dist/participant-supervision.test.js"
+```
+
+One fixture records an objection and checks who received it. Another
+simulates a missed receipt, reopens the reader and checks for duplicate
+delivery. The tests also distinguish a bare mention from reliance and
+check a held recipient after a transfer. These scripted tests use the
+real delivery logic with synthetic records and recipients. They measure
+routing behavior. They cannot tell us whether a person or model would
+correct the argument.
 
 ## More checks
 

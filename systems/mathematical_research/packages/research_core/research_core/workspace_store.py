@@ -6718,6 +6718,37 @@ class _OrganizationRecords(Mapping[tuple[str, str], Mapping[str, Any]]):
             scope_kind="assignment", scope_id=assignment_id, responsibility_id=responsibility_id,
             after_id="", limit=-1)
 
+    def supervision_members(self, *, assignment_id: str) -> tuple[tuple[str, str], ...]:
+        """Identify the entire family, including pending and retired participants.
+
+        Do not scope to the expected responsibility here. A mismatched descendant
+        must invalidate the move rather than disappear from it. The domain owner
+        authenticates the returned current keys inside this same transaction.
+        """
+        return tuple((str(kind), str(identity)) for kind, identity in self.connection.execute("""
+            WITH RECURSIVE family(id) AS (
+                SELECT :assignment_id
+                UNION
+                SELECT r.record_id FROM family parent
+                JOIN mission_organization_revision r INDEXED BY mission_organization_assignment_parent
+                    ON r.mission_id=:mission AND r.record_kind='assignment'
+                   AND json_extract(r.document_json,'$.parent_assignment_id')=parent.id
+                JOIN mission_organization_head h
+                    ON (h.mission_id,h.record_kind,h.record_id,h.revision,h.payload_digest)
+                     = (r.mission_id,r.record_kind,r.record_id,r.revision,r.payload_digest)
+            )
+            SELECT 'assignment' AS kind, id FROM family
+            UNION ALL
+            SELECT r.record_kind, r.record_id
+            FROM mission_organization_revision r INDEXED BY mission_organization_participant_assignment
+            JOIN mission_organization_head h
+                ON (h.mission_id,h.record_kind,h.record_id,h.revision,h.payload_digest)
+                 = (r.mission_id,r.record_kind,r.record_id,r.revision,r.payload_digest)
+            WHERE r.mission_id=:mission AND r.record_kind='participant'
+              AND json_extract(r.document_json,'$.assignment_id') IN (SELECT id FROM family)
+            ORDER BY 1,2
+        """, {"mission": self.mission_id, "assignment_id": assignment_id}))
+
     def native_binding_participant_ids(self, *, execution_id: str, native_thread_id: str) -> tuple[str, ...]:
         """Discover exact current binding collisions without loading all participants."""
         result: set[str] = set()
@@ -31374,21 +31405,26 @@ class WorkspaceStore:
             )
         self.paths.revalidate_physical(require_root=True, require_database=True)
         read_scope = ExitStack()
-        connection = read_scope.enter_context(self._connection(read_only=True))
+        connection = None
         token = None
         history_cache_token = None
         commit_cache_token = None
         epoch_proofs_token = None
         try:
-            if connection.in_transaction and self._sealed_read_only_identity is None:
-                raise WorkspaceIntegrityError(
-                    "direct recovery snapshot opened with an unexpected transaction"
-                )
-            if not connection.in_transaction:
-                connection.execute("BEGIN")
-            connection.execute(
-                "SELECT current_project_commit FROM workspace_metadata WHERE singleton = 1"
-            ).fetchone()
+            with operation_timing_stage("read_snapshot_open"):
+                connection = read_scope.enter_context(self._connection(read_only=True))
+                if connection.in_transaction and self._sealed_read_only_identity is None:
+                    raise WorkspaceIntegrityError(
+                        "direct recovery snapshot opened with an unexpected transaction"
+                    )
+                if not connection.in_transaction:
+                    connection.execute("BEGIN")
+                connection.execute(
+                    "SELECT current_project_commit FROM workspace_metadata WHERE singleton = 1"
+                ).fetchone()
+            # BEGIN is deferred. Measure the confirmed snapshot through rollback,
+            # excluding admission, WAL recovery and final connection teardown.
+            read_scope.enter_context(operation_timing_stage("read_snapshot_held"))
             token = self._direct_recovery_read_connection.set(connection)
             history_cache_token = _ACTIVE_EXPLICIT_HISTORY_READ_CACHE.set(
                 (connection, {})
@@ -31423,7 +31459,7 @@ class WorkspaceStore:
                         authentication_facts.selected = None
         finally:
             try:
-                if connection.in_transaction:
+                if connection is not None and connection.in_transaction:
                     connection.execute("ROLLBACK")
             finally:
                 if epoch_proofs_token is not None:

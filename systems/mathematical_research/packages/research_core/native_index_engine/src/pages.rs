@@ -90,6 +90,11 @@ pub struct Change {
 /// `put` and `retire` do not independently commit anything.
 pub trait PageIo {
     fn get(&mut self, id: u64) -> PageResult<Vec<u8>>;
+    /// An interior miss of an ordered predecessor traversal. The same staged
+    /// view and exact bytes as get, without any need to retain this page.
+    fn get_ordered(&mut self, id: u64) -> PageResult<Vec<u8>> { self.get(id) }
+    /// Close the traversal on success or error, before another operation.
+    fn end_ordered_reads(&mut self) {}
     fn allocate(&mut self) -> PageResult<u64>;
     fn put(&mut self, id: u64, raw: Vec<u8>) -> PageResult<()>;
     fn retire(&mut self, id: u64) -> PageResult<()>;
@@ -503,7 +508,13 @@ impl<'a> Decoder<'a> {
     }
 }
 
-fn decode(id: u64, raw: &[u8]) -> PageResult<(Page, Root)> {
+// Most callers already have an authenticated summary. Check its bounds
+// directly against the decoded page while borrowing both key buffers.
+fn decode_with_summary<T>(
+    id: u64,
+    raw: &[u8],
+    finish: impl FnOnce(u8, u64, &[u8], &[u8], [u8; 32]) -> T,
+) -> PageResult<(Page, T)> {
     if raw.starts_with(codec::MAGIC) {
         let page = codec::decode_body(id, raw)?;
         let (height, count, first, last) = validate_page(&page)?;
@@ -515,9 +526,8 @@ fn decode(id: u64, raw: &[u8]) -> PageResult<(Page, Root)> {
         if !page_size_allowed(packing_bytes, entries, leaf) {
             return Err(fail("compact page exceeds its packing envelope"));
         }
-        let root = Root { id, digest: digest(raw), count,
-            first: first.to_vec(), last: last.to_vec(), height };
-        return Ok((page, root));
+        let result = finish(height, count, first, last, digest(raw));
+        return Ok((page, result));
     }
     if raw.len() < HEADER_BYTES || raw.len() > MAX_PAGE_BYTES {
         return Err(fail("invalid encoded page length"));
@@ -566,10 +576,15 @@ fn decode(id: u64, raw: &[u8]) -> PageResult<(Page, Root)> {
     if !page_size_allowed(raw.len(), length, kind == 0) {
         return Err(fail("page exceeds its target/indivisible-group envelope"));
     }
-    let root = Root {
-        id, digest: digest(raw), count, first: first.to_vec(), last: last.to_vec(), height,
-    };
-    Ok((page, root))
+    let result = finish(height, count, first, last, digest(raw));
+    Ok((page, result))
+}
+
+// Private edit scratch also reconstructs an owned summary from cold bytes.
+fn decode(id: u64, raw: &[u8]) -> PageResult<(Page, Root)> {
+    decode_with_summary(id, raw, |height, count, first, last, digest| Root {
+        id, digest, count, first: first.to_vec(), last: last.to_vec(), height,
+    })
 }
 
 fn digest(raw: &[u8]) -> [u8; 32] {
@@ -594,6 +609,8 @@ enum Use<'a, 'b> {
 
 enum Loaded {
     Full(Arc<Page>),
+    // An interior branch of a single ordered writer walk has one consumer.
+    Interior(Vec<Root>),
     // Positions in the supplied window slice, never physical row offsets.
     Selected(Vec<(usize, Entry)>),
     Merged,
@@ -637,7 +654,11 @@ fn load_for_use<I: PageIo + ?Sized>(
         cache.resident.bind_format(format)?;
         if let Some(page) = cache.resident.get(root)? { return Ok(Loaded::Full(page)); }
     }
-    let raw = io.get(root.id)?;
+    let raw = if matches!(usage, Use::Select(_)) && io.write_cache().is_some() {
+        io.get_ordered(root.id)?
+    } else {
+        io.get(root.id)?
+    };
     if format == PageFormat::LegacyV2 && raw.starts_with(codec::MAGIC) {
         return Err(fail("compact page is outside the selected legacy profile"));
     }
@@ -658,17 +679,26 @@ fn load_for_use<I: PageIo + ?Sized>(
     // The decoder bounds, parses and validates this body once, derives its
     // summary from that validation, and hashes the exact supplied bytes once.
     // No persistent "already trusted" flag can bypass a later body's checks.
-    let (page, actual) = decode(root.id, &raw)?;
+    // The header decoder checks the expected ID in both encodings.
+    let (page, matches) = decode_with_summary(root.id, &raw, |height, count, first, last, digest| {
+        root.height == height && root.count == count && root.digest == digest
+            && root.first == first && root.last == last
+    })?;
     if let Some(cache) = io.write_cache() {
         cache.expanded_bytes += expanded_page_bytes(&page)? as u64;
     }
-    if actual != *root {
+    if !matches {
         return Err(fail("loaded page differs from its entire child/root summary"));
     }
     if let Page::Branch { children, .. } = &page {
         if children.iter().any(|child| child.id == root.id) {
             return Err(fail("self-referencing branch"));
         }
+    }
+    if matches!(usage, Use::Select(_)) && io.write_cache().is_some()
+        && let Page::Branch { children, .. } = page
+    {
+        return Ok(Loaded::Interior(children));
     }
     let page = Arc::new(page);
     if let Some(cache) = io.read_cache() { cache.insert(root, &page); }
@@ -840,10 +870,18 @@ where
 
 /// A closed interval in the existing ordered encoding. The caller owns the
 /// original ordinal so it can omit probes already excluded by its run filter.
+#[derive(Clone, Copy)]
 pub(crate) struct SeekWindow<'a> {
     pub ordinal: usize,
     pub lower: &'a [u8],
     pub upper: &'a [u8],
+}
+
+/// The mask follows this subtree's partition, not the original ordinals.
+pub(crate) enum WindowGap {
+    None,
+    All,
+    Mixed(Vec<bool>),
 }
 
 /// Find the greatest entry in each disjoint window, emitting hits only.
@@ -862,7 +900,7 @@ pub(crate) fn visit_predecessors<I, F, Exclude>(
 ) -> PageResult<()>
 where
     I: PageIo + ?Sized,
-    Exclude: FnMut(&Root, &[SeekWindow<'_>]) -> bool,
+    Exclude: FnMut(&Root, &[SeekWindow<'_>]) -> WindowGap,
     F: FnMut(usize, &[u8], &[u8]) -> PageResult<()>,
 {
     for (i, window) in windows.iter().enumerate() {
@@ -873,7 +911,9 @@ where
         }
     }
     let Some(last) = windows.last() else { return Ok(()) };
-    visit_predecessor_forest(io, roots, windows, last.upper, exclude, visit)
+    let result = visit_predecessor_forest(io, roots, windows, last.upper, exclude, visit);
+    io.end_ordered_reads();
+    result
 }
 
 fn visit_predecessor_forest<I, F, Exclude>(
@@ -886,7 +926,7 @@ fn visit_predecessor_forest<I, F, Exclude>(
 ) -> PageResult<()>
 where
     I: PageIo + ?Sized,
-    Exclude: FnMut(&Root, &[SeekWindow<'_>]) -> bool,
+    Exclude: FnMut(&Root, &[SeekWindow<'_>]) -> WindowGap,
     F: FnMut(usize, &[u8], &[u8]) -> PageResult<()>,
 {
     let Some(first) = roots.first() else {
@@ -907,19 +947,38 @@ where
             continue;
         }
         let selected = &group[..keep];
-        // Only the caller with a proof for this exact summary and every
-        // selected key can establish a tighter gap than the two fences.
-        // An exclusion says nothing about this root's siblings.
-        if root.height > 0 && exclude(root, selected) {
-            validate_root(root)?;
-            continue;
-        }
+        // Partition first. Each dropped interval needs a proof on this
+        // very root. Retain unknown keys in order with original ordinals.
+        // No sibling inherits a decision.
+        let kept;
+        let selected = match exclude(root, selected) {
+            WindowGap::None => selected,
+            WindowGap::All => {
+                validate_root(root)?;
+                continue;
+            }
+            WindowGap::Mixed(mask) => {
+                if mask.len() != selected.len() {
+                    return Err(fail("predecessor gap extent differs"));
+                }
+                kept = selected.iter().zip(mask)
+                    .filter_map(|(w, skip)| (!skip).then_some(*w)).collect::<Vec<_>>();
+                if kept.is_empty() {
+                    return Err(fail("empty mixed predecessor selection"));
+                }
+                kept.as_slice()
+            }
+        };
         // Ordered windows visit each subtree once. Only a subtree reaching
         // the high edge of this batch can serve a following, higher key.
         // An unrelated later read can still reauthenticate any cold page.
         let usage = if root.last.as_slice() < through { Use::Select(selected) } else { Use::Full };
         let page = match load_for_use(io, root, usage)? {
             Loaded::Full(page) => page,
+            Loaded::Interior(children) => {
+                visit_predecessor_forest(io, &children, selected, through, exclude, visit)?;
+                continue;
+            }
             Loaded::Merged => unreachable!("a predecessor lookup cannot collect merge input"),
             Loaded::Selected(matches) => {
                 for (position, (key, value)) in matches {
@@ -1665,14 +1724,17 @@ mod tests {
         format: PageFormat,
         cache: WriteCache,
         reads: usize,
+        ordered: Vec<u64>,
+        walks_closed: usize,
         fail: Option<&'static str>,
     }
     impl WriteMemory {
         fn new(inner: Memory) -> Self {
-            Self { inner, format: PageFormat::LegacyV2, cache: WriteCache::default(), reads: 0, fail: None }
+            Self { inner, format: PageFormat::LegacyV2, cache: WriteCache::default(), reads: 0,
+                ordered: Vec::new(), walks_closed: 0, fail: None }
         }
         fn with_limits(inner: Memory, bytes: usize, items: usize) -> Self {
-            Self { inner, format: PageFormat::LegacyV2, cache: WriteCache::with_limits(bytes, items), reads: 0, fail: None }
+            Self { cache: WriteCache::with_limits(bytes, items), ..Self::new(inner) }
         }
         fn check(&mut self, operation: &'static str) -> PageResult<()> {
             if self.fail == Some(operation) {
@@ -1684,6 +1746,11 @@ mod tests {
     }
     impl PageIo for WriteMemory {
         fn page_format(&self) -> PageFormat { self.format }
+        fn get_ordered(&mut self, id: u64) -> PageResult<Vec<u8>> {
+            self.ordered.push(id);
+            self.get(id)
+        }
+        fn end_ordered_reads(&mut self) { self.walks_closed += 1; }
         fn get(&mut self, id: u64) -> PageResult<Vec<u8>> {
             self.check("get")?;
             self.reads += 1;
@@ -1728,12 +1795,14 @@ mod tests {
         let windows = [SeekWindow { ordinal: 0, lower: &[1], upper: &[1] },
             SeekWindow { ordinal: 1, lower: &[3], upper: &[3] }];
         let mut found = Vec::new();
-        visit_predecessors(&mut writer, roots, &windows, &mut |_, _| false, &mut |i, k, v| {
+        visit_predecessors(&mut writer, roots, &windows, &mut |_, _| WindowGap::None, &mut |i, k, v| {
             found.push((i, k[0], v[0]));
             Ok(())
         }).unwrap();
         assert_eq!(found, [(0, 1, 11), (1, 3, 33)]);
         assert_eq!(writer.reads, 3);
+        assert_eq!(writer.ordered, [left.id]);
+        assert_eq!(writer.walks_closed, 1);
         assert!(!writer.cache.resident.pages.contains_key(&left.id));
         assert!(writer.cache.resident.pages.contains_key(&right.id));
         assert!(writer.cache.resident.pages.contains_key(&root.id));
@@ -1742,8 +1811,94 @@ mod tests {
         let mut corrupt = writer.inner.get(left.id).unwrap();
         *corrupt.last_mut().unwrap() ^= 1;
         writer.put(left.id, corrupt).unwrap();
-        assert!(visit_predecessors(&mut writer, roots, &windows, &mut |_, _| false, &mut |_, _, _| panic!()).is_err());
+        assert!(visit_predecessors(&mut writer, roots, &windows, &mut |_, _| WindowGap::None, &mut |_, _, _| panic!()).is_err());
+        assert_eq!(writer.ordered, [left.id, left.id]);
+        assert_eq!(writer.walks_closed, 2);
         assert!(writer.cache.resident.pages.is_empty());
+    }
+
+    #[test]
+    fn mixed_predecessor_gaps_preserve_original_ordinals_and_require_exact_extent() {
+        let format = PageFormat::CompactV3;
+        let mut raw = FormatMemory { inner: Memory::default(), format };
+        let left = bulk_leaf(&mut raw, vec![(vec![1], vec![11]), (vec![4], vec![44])]).unwrap();
+        let right = bulk_leaf(&mut raw, vec![(vec![6], vec![66]), (vec![9], vec![99])]).unwrap();
+        let root = bulk_branch(&mut raw, vec![left.clone(), right]).unwrap();
+        let mut io = WriteMemory::new(raw.inner);
+        io.format = format;
+        let roots = std::slice::from_ref(&root);
+        let windows = [
+            SeekWindow { ordinal: 2, lower: &[2], upper: &[2] },
+            SeekWindow { ordinal: 5, lower: &[6], upper: &[6] },
+            SeekWindow { ordinal: 8, lower: &[8], upper: &[9] },
+        ];
+        io.inner.retire(left.id).unwrap();
+        let mut hits = Vec::new();
+        visit_predecessors(&mut io, roots, &windows, &mut |subtree, group| {
+            if subtree.id == root.id {
+                assert_eq!(group.len(), 3);
+                WindowGap::Mixed(vec![true, false, false])
+            } else {
+                WindowGap::None
+            }
+        }, &mut |i, k, v| {
+            hits.push((i, k[0], v[0]));
+            Ok(())
+        }).unwrap();
+        assert_eq!(hits, [(5, 6, 66), (8, 9, 99)]);
+        assert_eq!(io.reads, 2);
+        let err = visit_predecessors(&mut io, roots, &windows,
+            &mut |_, _| WindowGap::Mixed(vec![true]), &mut |_, _, _| panic!()).unwrap_err();
+        assert!(err.contains("extent"));
+    }
+
+    #[test]
+    fn single_walk_branch_checks_every_fence_before_visiting_a_child() {
+        for format in [PageFormat::LegacyV2, PageFormat::CompactV3] {
+            let mut raw = FormatMemory { inner: Memory::default(), format };
+            let a = bulk_leaf(&mut raw, vec![(vec![2], vec![22])]).unwrap();
+            let b = bulk_leaf(&mut raw, vec![(vec![4], vec![44])]).unwrap();
+            let branch = bulk_branch(&mut raw, vec![a.clone(), b.clone()]).unwrap();
+            let last = bulk_leaf(&mut raw, vec![(vec![6], vec![66])]).unwrap();
+            let windows = [SeekWindow { ordinal: 0, lower: &[2], upper: &[2] },
+                SeekWindow { ordinal: 1, lower: &[6], upper: &[6] }];
+            let mut io = WriteMemory::new(raw.inner);
+            io.format = format;
+            let walk = |io: &mut WriteMemory, root: &Root, out: &mut Vec<(usize, u8)>| {
+                visit_predecessors(io, &[root.clone(), last.clone()], &windows,
+                    &mut |_, _| WindowGap::None, &mut |i, _, v| { out.push((i, v[0])); Ok(()) })
+            };
+            let mut hits = Vec::new();
+            walk(&mut io, &branch, &mut hits).unwrap();
+            assert_eq!(hits, [(0, 22), (1, 66)]);
+            assert_eq!(io.ordered, [branch.id, a.id]);
+            assert!(!io.cache.resident.pages.contains_key(&branch.id));
+            assert!(io.cache.resident.pages.contains_key(&last.id));
+
+            // All these roots are locally well formed and still select the same window.
+            for bad in [
+                Root { first: vec![1], ..branch.clone() },
+                Root { last: vec![5], ..branch.clone() },
+                Root { height: 2, ..branch.clone() },
+                Root { count: 3, ..branch.clone() },
+                Root { digest: [0; 32], ..branch.clone() },
+            ] {
+                validate_root(&bad).unwrap();
+                hits.clear();
+                assert!(walk(&mut io, &bad, &mut hits).is_err());
+                assert!(hits.is_empty() && io.cache.resident.pages.is_empty());
+            }
+            // The unselected child still participates in structural checks,
+            // even with the correct digest and matching outer fences.
+            let mut circular = b;
+            circular.id = branch.id;
+            let page = Page::Branch { height: 1, children: vec![a, circular] };
+            let (bytes, authority) = encode_for(format, branch.id, &page).unwrap();
+            io.put(branch.id, bytes).unwrap();
+            assert!(walk(&mut io, &authority, &mut hits).is_err());
+            assert!(hits.is_empty());
+            assert_eq!(io.walks_closed, 7);
+        }
     }
 
     #[test]

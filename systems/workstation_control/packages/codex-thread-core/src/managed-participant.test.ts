@@ -86,6 +86,7 @@ class ManagedWireBoundary extends CodexAppServerBoundary {
   compareAndStart = false
   blockedTools = 0
   samplingFailure?: unknown
+  private readonly selectedEffort: string
   unresolvedCodeModeExecutions: ManagedParticipantControl['unresolvedCodeModeExecutions'] = []
   get custodyId(): string { return 'native-custody-' + this.threadId }
 
@@ -103,6 +104,7 @@ class ManagedWireBoundary extends CodexAppServerBoundary {
       ...options,
     })
     this.workspace = workspace
+    this.selectedEffort = options.goalPolicy?.reasoningEffort ?? POLICY.reasoningEffort
   }
 
   protected override async ensureReady(): Promise<void> {}
@@ -133,7 +135,7 @@ class ManagedWireBoundary extends CodexAppServerBoundary {
       thread: this.thread(),
       modelProvider: 'openai',
       model: MODEL,
-      reasoningEffort: 'ultra',
+      reasoningEffort: this.selectedEffort,
       cwd: this.workspace,
       runtimeWorkspaceRoots: [this.workspace],
       approvalPolicy: 'never',
@@ -675,6 +677,33 @@ const apeirosRequest = (retainedGoal = false) => managedRequest('continuing-exec
 
 const nextInput = { deliveryId: 'continued', text: 'Continue the current work.' }
 
+test('persistent Apeiros applies its standing parallel request on actual start and cold resume only where authorized', async () => {
+  const hint = 'features.multi_agent_v2.multi_agent_mode_hint_text'
+  let expected: string | undefined
+  for (const effort of ['persistent', 'ultra']) for (const allowInternalHelpers of [true, false]) {
+    for (const cold of [false, true]) {
+      const thread = 'parallel-' + [effort, allowInternalHelpers, cold].join('-')
+      const boundary = new ManagedWireBoundary(thread, { goalPolicy: { ...POLICY, reasoningEffort: effort } })
+      boundary.compareAndStart = true
+      const request = { ...apeirosRequest(), allowInternalHelpers }
+      if (cold) {
+        boundary.handlers.set('thread/turns/list', async () => ({ result: { data: [{ id: 'prior', status: 'completed' }], nextCursor: null } }))
+        await boundary.recoverManagedParticipant(thread, request)
+      } else await boundary.startManagedParticipant(request)
+      const config = record(boundary.calls.find(c => c.method === (cold ? 'thread/resume' : 'thread/start'))!.params.config)
+      assert.equal(config['features.multi_agent_v2.enabled'], allowInternalHelpers)
+      assert.equal(config['features.goals'], false)
+      assert.equal('agents.max_threads' in config, false)
+      if (effort === 'persistent' && allowInternalHelpers) {
+        assert.match(String(config[hint]), /proactive parallel work/)
+        assert.match(String(config[hint]), /Do not spawn or delegate further/)
+        expected ??= String(config[hint])
+        assert.equal(config[hint], expected)
+      } else assert.equal(hint in config, false)
+    }
+  }
+})
+
 async function completedApeirosRoot(threadId: string, options?: CodexAppServerBoundaryOptions) {
   const boundary = new ManagedWireBoundary(threadId, options)
   boundary.compareAndStart = true
@@ -721,6 +750,53 @@ test('Apeiros starts an ordinary turn and authorizes a single exact successor de
     input: [{ type: 'text', text: nextInput.text, text_elements: [] }],
     managedContinuation: { executionId, custodyId, afterTurnId: turnId } })
   assert.equal(boundary.calls.some(c => c.method === 'turn/steer'), false)
+})
+
+test('Apeiros starts the next root turn while a helper final is still being captured exactly once', async () => {
+  const threadId = 'apeiros-capture'
+  const helper = { threadId: 'capture-child', parentThreadId: threadId, custodyId: 'capture-custody' }
+  let release!: () => void, entered!: () => void
+  const writing = new Promise<void>(resolve => { entered = resolve })
+  const pending = new Promise<void>(resolve => { release = resolve })
+  let captures = 0, settled = false
+  const { boundary, afterCompletedTurn, executionId, turnId } = await completedApeirosRoot(threadId, {
+    onNativeMaterialObserved: async observation => {
+      captures++
+      entered()
+      assert.equal(observation.childThreadId, helper.threadId)
+      assert.equal(observation.materialKind, 'output')
+      await pending
+      settled = true
+      return { status: 'captured', observationId: observation.observationId,
+        captureRef: { materialId: 'capture:helper-final', revision: 1 } }
+    },
+  })
+  Object.assign(boundary, { nativeHelperPolicy: 'parent_owned_family_custody_v1' })
+  boundary.handlers.set('thread/managed/control', async () => ({ result: {
+    executionId, custodyId: boundary.custodyId, held: false, managedContinuation: 'compare_and_start_v1',
+    commandSequence: 0, admittedTools: 0, admittedToolCalls: [], unresolvedCodeModeExecutions: [],
+    activeInference: 0, activeOwnerOperations: 0, blockedTools: 0, waitingInference: 0,
+    helpersCoverage: 'current_family_incarnation', helperGeneration: 1, helperMembers: [helper],
+    familyAdmittedTools: 0, familyActiveInference: 0, familyWaitingInference: 0, familyActiveOwnerOperations: 0,
+  } }))
+  await boundary.deliver({ method: 'thread/started', params: { thread: { id: helper.threadId, parentThreadId: threadId,
+    source: { subAgent: { thread_spawn: { parent_thread_id: threadId, agent_role: null } } } } } })
+  const final = { method: 'item/completed', params: { threadId: helper.threadId, turnId: 'helper-turn',
+    item: { id: 'final', type: 'agentMessage', phase: 'final_answer', text: 'A finite check.' } } }
+  const first = boundary.deliver(final)
+  await writing
+  const duplicate = boundary.deliver(final)
+  try {
+    const next = await boundary.presentParticipantInput(threadId, nextInput, { afterCompletedTurn })
+    assert.equal(next.state, 'accepted')
+    assert.notEqual(next.nativeTurnId, turnId)
+    assert.equal(settled, false)
+  } finally {
+    release()
+    await Promise.all([first, duplicate])
+  }
+  assert.equal(settled, true)
+  assert.equal(captures, 1)
 })
 
 test('Apeiros can continue or receive mail after a refused tool, only on a released exact predecessor', async () => {
@@ -3908,6 +3984,51 @@ test('runtime policy reconciliation reapplies the exact prior custody item witho
   assert.equal(boundary.nativeHeld, true)
   assert.equal(boundary.calls.slice(before).some(call => ['turn/start', 'turn/steer', 'turn/interrupt', 'thread/items/list'].includes(call.method)), false)
   assert.equal(boundary.calls.slice(before).some(call => call.method === 'thread/managed/control' && call.params.action === 'release'), false)
+})
+
+test('live interrupt binds the requester separately from the command and never confers sibling control', async () => {
+  const boundary = new ManagedWireBoundary('live-root')
+  const request = managedRequest('live-owner-execution')
+  await boundary.startManagedParticipant(request)
+  Object.assign(boundary, { nativeHelperPolicy: 'parent_owned_family_custody_v1' })
+  const member = { threadId: 'helper-A', parentThreadId: boundary.threadId, custodyId: 'A-original' }
+  const sibling = { threadId: 'helper-B', parentThreadId: boundary.threadId, custodyId: 'B-original' }
+  boundary.handlers.set('thread/managed/control', async () => ({ result: {
+    executionId: request.executionId, custodyId: boundary.custodyId, held: false,
+    commandSequence: 0, admittedTools: 0, admittedToolCalls: [], unresolvedCodeModeExecutions: [],
+    activeInference: 0, activeOwnerOperations: 0, blockedTools: 0, waitingInference: 0,
+    helpersCoverage: 'current_family_incarnation', helperGeneration: 2, helperMembers: [member, sibling],
+    familyAdmittedTools: 0, familyActiveInference: 0, familyWaitingInference: 0, familyActiveOwnerOperations: 0,
+  } }))
+  await boundary.readManagedHelperMembership(boundary.threadId, new AbortController().signal)
+  const requester = { threadId: boundary.threadId, custodyId: boundary.custodyId, turnId: boundary.activeTurnId!, callId: 'stop-from-root' }
+  const operation = { action: 'interruptOwned' as const, itemId: 'first', processId: '9182',
+    custodyId: member.custodyId, operationId: 'stop-op', requester }
+  await assert.rejects(boundary.controlManagedCommand(member.threadId, { ...operation,
+    requester: { ...requester, custodyId: 'old' } }), /launching member or current root/)
+  await assert.rejects(boundary.controlManagedCommand(member.threadId, { ...operation,
+    requester: { ...requester, threadId: sibling.threadId, custodyId: sibling.custodyId } }), /launching member or current root/)
+  await assert.rejects(boundary.controlManagedCommand(member.threadId, { ...operation, custodyId: 'old' }), /launching member or current root/)
+  await assert.rejects(boundary.controlManagedCommand(member.threadId, { ...operation, action: 'interrupt' }), /exclusive to interruptOwned/)
+  await assert.rejects(boundary.controlManagedCommand(member.threadId, { ...operation,
+    requester: { ...requester, callId: '' } }), /requester.callId/)
+  assert.equal(boundary.calls.some(call => call.method === 'thread/managed/command'), false)
+  const received: unknown[] = []
+  boundary.handlers.set('thread/managed/command', async params => {
+    received.push(params)
+    return { result: { executionId: request.executionId, custodyId: member.custodyId, operationId: operation.operationId,
+      state: 'completed', result: { itemId: operation.itemId, processId: operation.processId, turnId: 'launch-turn',
+        output: 'partial', totalOutputBytes: 7, omittedOutputBytes: 0,
+        outputScope: 'retained_head_tail_snapshot', snapshotMode: 'operation',
+        descendantStatus: 'unestablished', exited: false, exitCode: null, controlApplied: true, sourceCommandMatches: null } } }
+  })
+  const outcome = await boundary.controlManagedCommand(member.threadId, operation)
+  assert.equal(outcome.result?.controlApplied, true)
+  assert.equal(outcome.result?.exited, false)
+  assert.equal(outcome.result?.output, 'partial')
+  assert.deepEqual(received, [{ ...operation, threadId: member.threadId, executionId: request.executionId }])
+  assert.equal(boundary.nativeHeld, false)
+  assert.equal(boundary.calls.some(call => call.method === 'turn/interrupt'), false)
 })
 
 test('managed command sigterm requires custodyId, rejects chars, and records settled exit', async () => {

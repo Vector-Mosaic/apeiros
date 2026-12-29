@@ -218,6 +218,29 @@ test('organic helper output retains its own native source and custody under the 
   assert.deepEqual(restarted.state.snapshot().executions[binding.executionId]!.nativeHelpers![h.threadId], helper)
 })
 
+test('live collection preserves member reads and acknowledgement without copying each family control', async context => {
+  const h = await helperFixture(context)
+  const detached = context.mock.method(h.state, 'readExecution')
+  const reads = context.mock.method(h.boundary, 'readManagedParticipantState')
+  const previous = h.state.executionForPoll(binding.executionId)!
+  const ready = await h.output.collect(binding.executionId)
+  assert.equal(ready.status, 'ready')
+  assert.deepEqual(reads.mock.calls.map(call => call.arguments[0]),
+    [binding.nativeThreadId, binding.nativeThreadId, h.threadId, h.threadId])
+  assert.deepEqual(h.calls.map(call => call.action), ['poll', 'acknowledge'])
+  assert.equal(previous.nativeHelpers, undefined)
+  const published = h.state.executionForPoll(binding.executionId)!
+  const key = hash(JSON.stringify([h.helperCustody, cell.turnId, cell.callId, cell.cellId]))
+  const head = published.nativeHelpers![h.threadId]!.nativeCodeModeCollections[key]!
+  assert.equal(Object.isFrozen(head), true)
+  assert.equal(head.collected, true)
+  const receipt = object((ready.receipts as JsonObject[])[0])
+  assert.equal(receipt.operation_id, head.lastRetainedOperationId)
+  receipt.operation_id = 'changed outside'
+  assert.equal(head.lastRetainedOperationId, h.calls[0]!.operationId)
+  assert.equal(detached.mock.callCount(), 0)
+})
+
 test('missing helper or lost original poll never becomes a fresh root-labelled collection', async context => {
   const h = await helperFixture(context)
   h.setLosePoll(true)
@@ -265,11 +288,15 @@ test('settled output history adds no execution rereads when a new cell needs col
       }
     })
     const roster = context.mock.method(h.state, 'snapshot')
-    const scoped = context.mock.method(h.state, 'readExecution')
+    const detached = context.mock.method(h.state, 'readExecution')
+    const scoped = context.mock.method(h.state, 'executionForPoll')
+    const reads = context.mock.method(h.native.boundary, 'readManagedParticipantState')
     const outcome = await h.output.collect(binding.executionId)
     assert.equal(outcome.status, 'ready')
     assert.deepEqual(h.native.calls.map(call => [call.action, call.cellId]), [['poll', cell.cellId], ['acknowledge', cell.cellId]])
+    assert.deepEqual(reads.mock.calls.map(call => call.arguments[0]), [binding.nativeThreadId, binding.nativeThreadId])
     assert.equal(roster.mock.callCount(), 0)
+    assert.equal(detached.mock.callCount(), 0)
     assert.ok(scoped.mock.calls.every(call => call.arguments[0] === binding.executionId))
     counts.push(scoped.mock.callCount())
   }
@@ -818,7 +845,7 @@ async function runtimeFailureFixture(context: test.TestContext, helper: boolean,
 }
 
 test('runtime failure recovery preserves an absent or unresolved first poll for the exact root or helper across restart', async context => {
-  for (const helper of [false, true]) for (const runtimeFailure of ['start_rejected', 'stream_closed', 'replaced_after_yield'] as const) {
+  for (const helper of [false, true]) for (const runtimeFailure of ['start_rejected', 'stream_closed', 'session_closed', 'replaced_after_yield'] as const) {
     const h = await runtimeFailureFixture(context, helper, runtimeFailure === 'start_rejected' ? null : helper ? 'g2:17' : '5')
     const { caller, key, id, head, poll } = h
     const read = () => h.output.readInterruptedYields(h.current(), caller.nativeThreadId, key, { runtimeFailure })
@@ -843,8 +870,10 @@ test('runtime failure recovery preserves an absent or unresolved first poll for 
     await assert.rejects(read(), /head_changed/, 'a resolved head cannot be selected again as a fresh interruption')
     const published = await fs.promises.readFile(h.filename)
     const restarted = await h.restart()
+    const snapshot = restarted.state.executionForPoll(binding.executionId)!
     await restarted.output.reconcileInterruptedCollection(request)
     const stored = h.owner(h.current(restarted.state)).nativeCodeModeCollections[key]
+    assert.deepEqual(h.owner(snapshot).nativeCodeModeCollections[key], stored)
     assert.deepEqual(stored, { ...head, resolution: { kind: 'interrupted_by_service_closure', runtimeFailure,
       originalYieldsSha256: request.originalYieldsSha256, recovery: request.recovery } })
     assert.deepEqual(await restarted.operations.readIfAdmitted(id, caller), original)
@@ -860,16 +889,19 @@ test('runtime failure recovery preserves an absent or unresolved first poll for 
 })
 
 test('stream closure rejects a different original action, source, cell or poll identity', async context => {
-  for (const drift of ['action', 'source', 'cell', 'poll']) {
+  for (const drift of ['action', 'source', 'cell', 'poll', 'answered']) {
     const h = await runtimeFailureFixture(context, true, 'g2:5')
     const { caller, key, id, poll } = h
     if (drift === 'action') poll.operation.action = 'terminate'
     if (drift === 'source') poll.source.parent_native_thread_id = 'unrelated'
     if (drift === 'cell') poll.operation.cellId = '5'
     await h.operations.begin(id, caller, poll)
+    if (drift === 'answered') await h.operations.complete(id, caller, poll, { state: 'completed' })
     const current = h.current()
     if (drift === 'poll') h.owner(current).nativeCodeModeCollections[key]!.pendingOperationId = hash('other')
-    await assert.rejects(h.output.readInterruptedYields(current, caller.nativeThreadId, key, { runtimeFailure: 'stream_closed' }), /poll_changed/)
+    for (const runtimeFailure of ['stream_closed', 'session_closed'] as const) {
+      await assert.rejects(h.output.readInterruptedYields(current, caller.nativeThreadId, key, { runtimeFailure }), /poll_changed/)
+    }
     assert.deepEqual(h.native.calls, [])
   }
 })

@@ -13,13 +13,18 @@ use std::time::Instant;
 // complete input is scored once, including oversized singleton sequences.
 const TURN_BYTES: usize = 96 * 1024;
 
+fn pair_bytes(query: &str, document: &str) -> usize {
+    // Preserve the original allowance for instruction text and formatting.
+    query
+        .len()
+        .saturating_add(document.len())
+        .saturating_add(256)
+}
+
 fn rank_turn(query: &str, inputs: &[String]) -> (usize, usize) {
     let mut bytes = 0usize;
     for (i, document) in inputs.iter().enumerate() {
-        let next = bytes
-            .saturating_add(query.len())
-            .saturating_add(document.len())
-            .saturating_add(256); // common instruction and formatting
+        let next = bytes.saturating_add(pair_bytes(query, document));
         if i > 0 && next > TURN_BYTES {
             return (i, bytes);
         }
@@ -197,9 +202,9 @@ impl Engine {
         query: &str,
         candidates: &[(i64, f64)],
         demand: &crate::reader_turns::ReaderDemand,
+        selected_sources: &super::cache::SourceSelection,
     ) -> Result<Ranked> {
         let started = Instant::now();
-        let (selected_sources, _) = self.search_cache.sources(self, selection)?;
         let mut metadata = HashMap::new();
         // Read only candidate metadata, not thousands of full text bodies. The
         // bound here is SQLite parameter batching, not retrieval truncation.
@@ -417,11 +422,17 @@ impl Engine {
         let mut metrics = Vec::new();
         let mut scores = Vec::with_capacity(unique_inputs.len());
         let mut token_counts = Vec::with_capacity(unique_inputs.len());
+        // Estimate work to a complete ordering without extra tokenization.
+        // The model still receives the original sequence of rank_turn slices.
+        let mut rank_bytes = unique_inputs.iter().fold(0usize, |total, document| {
+            total.saturating_add(pair_bytes(query, document))
+        });
+        let mut turn = self.search_cache.turns.sequence();
         while scores.len() < unique_inputs.len() {
             let remaining = &unique_inputs[scores.len()..];
             let (count, work) = rank_turn(query, remaining);
             let queued = Instant::now();
-            let turn = self.search_cache.turns.enter_for(work, demand)?;
+            turn.enter(work, rank_bytes, demand)?;
             reader_queue_seconds += queued.elapsed().as_secs_f64();
             let lock_started = Instant::now();
             let mut adapter = runtime.lock().map_err(|_| {
@@ -441,7 +452,6 @@ impl Engine {
             let reply = adapter.rerank(query, &remaining[..count])?;
             longest_exchange_seconds = longest_exchange_seconds.max(sent.elapsed().as_secs_f64());
             drop(adapter);
-            drop(turn);
             // rerank validates identity, cardinality and complete token
             // coverage for this exact slice. Publish only after all succeed.
             if reply.scores.len() != count {
@@ -462,7 +472,9 @@ impl Engine {
                     .cloned(),
             );
             metrics.push(reply.metrics);
+            rank_bytes = rank_bytes.saturating_sub(work);
         }
+        drop(turn);
         if scores.len() != unique_inputs.len() || scores.iter().any(|v| !v.is_finite()) {
             return Err(Error::new(
                 "reranking_protocol_error",
@@ -517,13 +529,16 @@ mod turn_tests {
             "another".to_owned(),
         ];
         let mut remaining = &text[..];
+        let mut rank_bytes: usize = text.iter().map(|s| pair_bytes("χ", s)).sum();
         let mut groups = vec![];
         while !remaining.is_empty() {
             let (count, cost) = rank_turn("χ", remaining);
             assert!(count > 0 && (cost <= TURN_BYTES || count == 1));
+            rank_bytes = rank_bytes.checked_sub(cost).unwrap();
             groups.push(count);
             remaining = &remaining[count..];
         }
+        assert_eq!(rank_bytes, 0);
         assert_eq!(groups, vec![1, 1, 1, 2]);
         assert_eq!(rank_turn(&"q".repeat(TURN_BYTES), &text).0, 1);
     }

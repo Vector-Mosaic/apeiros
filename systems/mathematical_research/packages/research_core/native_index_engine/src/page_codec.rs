@@ -237,9 +237,17 @@ impl<'a> Decoder<'a> {
         }
         Ok(())
     }
+    #[inline]
     fn delta(&mut self, previous: &[u8], maximum: usize) -> PageResult<(usize, &'a [u8])> {
-        let prefix = self.varint()?;
-        let suffix_length = self.varint()?;
+        // Most posting deltas have two single-byte lengths. Both varints are
+        // canonical in that case. Keep the full decoder for all other frames.
+        let (prefix, suffix_length) = match self.raw.get(self.offset..) {
+            Some(&[p, s, ..]) if (p | s) < 128 => {
+                self.offset += 2;
+                (usize::from(p), usize::from(s))
+            }
+            _ => (self.varint()?, self.varint()?),
+        };
         if prefix > previous.len() { return Err(fail("prefix exceeds preceding field")); }
         let length = add(prefix, suffix_length)?;
         if length > maximum { return Err(fail("expanded field exceeds its envelope")); }
@@ -297,8 +305,10 @@ pub(super) fn scan_leaf(
     for i in 0..count {
         d.charge(8)?;
         let (prefix, suffix) = d.delta(&key, MAX_KEY_BYTES)?;
-        // The shared prefix compares equal, including for a shorter key.
-        if i != 0 && key[prefix..] >= *suffix {
+        // delta already verified a maximal prefix. The first differing
+        // bytes now decide order, with None before any byte for a strict
+        // prefix and None == None for a duplicate.
+        if i != 0 && key.get(prefix) >= suffix.first() {
             return Err(fail("leaf keys are not strictly ordered"));
         }
         key.truncate(prefix);
@@ -469,6 +479,40 @@ mod tests {
             let mut decoder = Decoder { raw: &raw, offset: 0, expanded: 0 };
             assert_eq!(decoder.varint().unwrap(), value);
             assert_eq!(decoder.offset, raw.len());
+        }
+    }
+
+    #[test]
+    fn front_coded_scan_checks_order_at_single_and_multibyte_length_boundaries() {
+        let mut keys = vec![vec![], vec![0], vec![255]];
+        for length in [127, 128, 255] {
+            let prefix = vec![7; length];
+            keys.push(prefix.clone());
+            for byte in [0, 1, 255] {
+                let mut key = prefix.clone();
+                key.push(byte);
+                keys.push(key);
+            }
+        }
+        for first in &keys {
+            for last in &keys {
+                // Construct even invalid pairs directly, since the ordinary
+                // encoder refuses duplicate and descending keys.
+                let mut raw = header(0, 0, 2);
+                put_field(&mut raw, &[], first).unwrap();
+                put_field(&mut raw, &[], b"x").unwrap();
+                put_field(&mut raw, first, last).unwrap();
+                put_field(&mut raw, b"x", b"x").unwrap();
+                let root = Root { id: 7, height: 0, count: 2, first: first.clone(),
+                    last: last.clone(), digest: super::super::digest(&raw) };
+                let mut seen = Vec::new();
+                let scan = scan_leaf(&root, &raw, |k, v| seen.push((k.to_vec(), v.to_vec())));
+                assert_eq!(scan.is_ok(), first < last);
+                if let Ok(size) = scan {
+                    assert_eq!(seen, [(first.clone(), vec![b'x']), (last.clone(), vec![b'x'])]);
+                    assert_eq!(size, HEADER_BYTES + 18 + first.len() + last.len());
+                }
+            }
         }
     }
 

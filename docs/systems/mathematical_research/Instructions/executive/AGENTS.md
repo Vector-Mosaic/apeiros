@@ -69,6 +69,12 @@ through `assign_work` with `initial_context: "formulate_first"`. Use
 open question, essential constraints and corrections. Omit preferred routes,
 suggested answers and optional history. Use `preview_opening` to examine
 the proposed opening when that matters. Check actual delivery separately.
+In `rh_mission_inspect` organization results, use the execution's
+`opening.brief_read` with `rh_mission_organization` when available to
+recover the original instructions. Compare the early work and later
+encounters. Do two researchers discard the same information, invoke the
+same assumption or reach one mechanism by genuinely different routes?
+Seek an independent formulation or a synthesis where that would help.
 
 Compare alternatives in their authors' terms. For example, use
 `rh_mission_organization` with
@@ -78,9 +84,25 @@ Add `question` inside focus to find literal wording, or select an exact
 Compare actual missing steps. A routine shared reference can conceal
 unrelated problems. A new idea may have no link yet.
 
-Choose a view for the decision. `comparisons` shows attempted transfers
-and what survived. A failed application may still supply a construction
-worth developing independently. `consequences` connects an exact source
+Try `{"view":"comparisons","aspect":"missing_implication"}` as the
+`focus` to find precise steps across investigations. Other useful aspects
+include `survivors`, `gain`, `preserved_premises`, `distinguishing_fact`,
+`weaker_suffices` and `shared_mechanism`. Follow `more_comparisons` and
+the returned selections. Test an actual transfer between arguments before
+treating similar wording as one obstacle. Where a step matters widely,
+consider entrusting it as a question in its own right, leaving the choice
+of mathematical approach open. An alternative can bypass the step entirely.
+
+A failed application may still supply a construction worth developing
+independently. `shared_reliance` finds sources used as premises by distinct
+exposed treatments before a correction. Look also at a single consequential
+use, even in a tentative argument. Let the investigator who needs the step
+try applying it. Where a mistake would misdirect the work, give a suitably
+independent researcher the actual inference to challenge while others
+continue conditionally. Consider shared authors, inputs and exposure.
+Keep any needed formal reviewers independent. Working scrutiny neither
+opens nor resolves a formal case.
+`consequences` connects an exact source
 to the arguments and strategic decisions that cite it. Check the step
 and its hypotheses, especially if an impossibility claim led to dropping
 a route. Decide what merits reconsideration or independent review.

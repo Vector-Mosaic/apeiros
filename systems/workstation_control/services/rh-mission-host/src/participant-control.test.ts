@@ -5,12 +5,15 @@ import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { Worker } from 'node:worker_threads'
 
 import {
   ParticipantAdmissionDeniedError, ParticipantControl, ParticipantControlServer,
   type ParticipantCapacityObservation, type ParticipantControlEffect, type ParticipantControlOwners,
   type ParticipantControlRequest, type ParticipantControlOperationRecord,
 } from './participant-control.js'
+import { readControlRecord } from './participant-control-files.js'
+import { ParticipantStateFiles } from './participant-state-files.js'
 import { ParticipantTimings } from './participant-timing.js'
 
 function deferred<T>() {
@@ -19,7 +22,8 @@ function deferred<T>() {
   return { promise, resolve }
 }
 
-async function fixture(t: test.TestContext, overrides: Partial<ParticipantControlOwners> = {}, socket = false) {
+async function fixture(t: test.TestContext, overrides: Partial<ParticipantControlOwners> = {}, socket = false,
+  Control: typeof ParticipantControl = ParticipantControl) {
   // The staging recipe's private TMPDIR can exceed Linux sun_path by itself.
   // Socket fixtures own a short private root and remove it in their normal hook.
   const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'ac-'))
@@ -36,7 +40,7 @@ async function fixture(t: test.TestContext, overrides: Partial<ParticipantContro
     ...overrides,
   }
   const options = { directory: path.join(root, 'control'), binding, accountBinding: 'current-account-home', owners }
-  const control = new ParticipantControl(options)
+  const control = new Control(options)
   const request = (operation: ParticipantControlRequest['operation'], input: Record<string, unknown>, operationId: string = operation): ParticipantControlRequest => ({
     operation_id: operationId, operation, binding, input,
   })
@@ -809,6 +813,214 @@ test('concurrent duplicates share one owner effect and changed requests cannot r
   assert.deepEqual(await first, await duplicate)
   await rejected
   assert.deepEqual(context.events, ['copy'])
+})
+
+test('83 overlapping same-account denials retain both reads, status and one stop during file contention', async t => {
+  // Compare the same checks under the same control lock. The inline arm
+  // runs every filesystem callback on the Host, as in the prior control.
+  class Inline extends ParticipantControl {
+    protected override readDenialFile(name: string) { return readControlRecord(this.options.directory, name, true) }
+  }
+  class ConcurrentPublication extends ParticipantStateFiles {
+    publish(index: string) { return this.dispatchPublication({ records: [], index, obsolete: [] }) }
+  }
+  const run = async (Control: typeof ParticipantControl) => {
+    const entered = deferred<void>(), finish = deferred<void>()
+    let stops = 0
+    const ctx = await fixture(t, {
+      async stop() {
+        stops++
+        entered.resolve()
+        await finish.promise
+        return { state: 'completed', result: { status: 'stopped' } }
+      },
+      async reconcileOperation() { assert.fail('status must not reconcile the held pause') },
+    }, false, Control)
+    ctx.owners.status = async () => ({ recovering: await ctx.control.pendingOperations('prepare_recovery_source') })
+    const deny = (id: string) => ctx.control.recordQuotaSuspension({ operation_id: id, detail: 'denied',
+      evidence: { ...ctx.quota, observation_id: id, native_account_id: 'same' } })
+    const file = new ConcurrentPublication(path.join(ctx.root, 'synthetic-index.json'))
+    await deny('leader')
+    await entered.promise
+    try {
+      await file.publish('seed')
+      await deny('warm')
+      const scans = t.mock.method(fs.promises, 'lstat')
+      const sends = t.mock.method(Worker.prototype, 'postMessage')
+      const sample = Array.from({ length: 128 }, (_, i) => ({ thread: i, command: 'x'.repeat(256) }))
+      let turns = 0, next: NodeJS.Immediate
+      const busy = () => {
+        // Charge ordinary Host-side control serialization on successive turns.
+        JSON.stringify(structuredClone(sample))
+        turns++
+        next = setImmediate(busy)
+      }
+      busy()
+      try {
+        const began = performance.now()
+        const status = async () => {
+          const value = await ctx.control.execute(ctx.request('status', {}))
+          assert.deepEqual(value.host, { recovering: [] })
+          assert.deepEqual((value.state as { pauses: { operation_id: string }[] }).pauses.map(p => p.operation_id), ['leader'])
+          return performance.now() - began
+        }
+        const publications = (async () => {
+          for (let i = 0; i < 8; i++) await file.publish('publication-' + i)
+        })()
+        const first = Array.from({ length: 41 }, (_, i) => deny('first-' + i))
+        const mid = status()
+        const second = Array.from({ length: 42 }, (_, i) => deny('second-' + i))
+        const end = status()
+        const [results, middleMs, statusMs] = await Promise.all([Promise.all([...first, ...second]), mid, end, publications])
+        const elapsed = performance.now() - began
+        assert.equal(stops, 1)
+        assert.equal(await fs.promises.readFile(file.filename, 'utf8'), 'publication-7')
+        assert.deepEqual(await fs.promises.readdir(ctx.options.directory).then(names => names.sort()),
+          ['operation.' + canonicalDigest('leader') + '.json', 'state.json'])
+        for (const outcome of results) assert.deepEqual(outcome,
+          { state: 'pending', result: { status: 'stop_requested', coalesced_into_operation_id: 'leader' } })
+        const names = sends.mock.calls.flatMap(call => {
+          const data = call.arguments[0] as { directory?: string; receipt?: string }
+          return data?.directory === ctx.options.directory && data.receipt ? [data.receipt] : []
+        })
+        const inlineDirectoryChecks = scans.mock.calls.filter(call => call.arguments[0] === ctx.options.directory).length
+        const observations = { milliseconds: Math.round(elapsed), middle_status_ms: Math.round(middleMs),
+          final_status_ms: Math.round(statusMs), turns, host_directory_checks: inlineDirectoryChecks, worker_reads: names.length }
+        t.diagnostic(Control.name + ' ' + JSON.stringify(observations))
+        if (Control === Inline) {
+          assert.equal(inlineDirectoryChecks, 2 * results.length)
+          assert.equal(names.length, 0)
+        } else {
+          assert.equal(inlineDirectoryChecks, 0)
+          const ids = [...first.map((_, i) => 'first-' + i), ...second.map((_, i) => 'second-' + i)]
+          assert.deepEqual(names, ids.flatMap(id => [id, 'leader'].map(value => 'operation.' + canonicalDigest(value) + '.json')))
+        }
+        return results
+      } finally {
+        clearImmediate(next!)
+        scans.mock.restore()
+        sends.mock.restore()
+      }
+    } finally {
+      finish.resolve()
+      await ctx.control.close()
+    }
+  }
+  assert.deepEqual(await run(Inline), await run(ParticipantControl))
+})
+
+test('source-only readback detaches selected operations without cloning pending fleet evidence', async t => {
+  const ctx = await fixture(t, {
+    async prepareRecoverySource() { return { state: 'unknown', result: { status: 'outcome_unresolved' } } },
+    async stop() { return { state: 'pending', result: { status: 'pending', fleet: 'x'.repeat(1024 * 1024) } } },
+  })
+  await ctx.control.execute(ctx.request('prepare_recovery_source', { protected_cut: null, protected_position: null }, 'pending-source'))
+  await ctx.control.recordQuotaSuspension({ operation_id: 'pending-quota', detail: 'quota', evidence: ctx.quota })
+  await ctx.control.close()
+  const full = await ctx.control.pendingOperations()
+  const serialize = t.mock.method(JSON, 'stringify')
+  const selected = await ctx.control.pendingOperations('prepare_recovery_source')
+  const copiedFleet = serialize.mock.calls.some(call => Array.isArray(call.arguments[0])
+    && call.arguments[0].some(row => row?.request?.operation_id === 'pending-quota'))
+  serialize.mock.restore()
+  assert.equal(copiedFleet, false)
+  assert.equal(full.length, 2)
+  assert.deepEqual(selected, full.filter(row => row.request.operation_id === 'pending-source'))
+  assert.equal(selected.length, 1)
+  selected[0]!.request.input.protected_cut = 'caller mutation'
+  assert.deepEqual(await ctx.control.pendingOperations(), full)
+  assert.ok(Buffer.byteLength(JSON.stringify(full)) > 1024 * 1024)
+  assert.ok(Buffer.byteLength(JSON.stringify(selected)) < 2048)
+})
+
+test('an observed quota receipt cannot be replaced by a pending, missing or damaged version', async t => {
+  const entered = deferred<void>(), finish = deferred<void>()
+  let stops = 0
+  const ctx = await fixture(t, {
+    async stop() {
+      stops++
+      entered.resolve()
+      await finish.promise
+      return { state: 'completed', result: { status: 'stopped' } }
+    },
+  })
+  const deny = (id: string, owner = ctx.control) => owner.recordQuotaSuspension({
+    operation_id: id, detail: 'native denial', evidence: { ...ctx.quota, observation_id: id } })
+  const name = (id: string) => path.join(ctx.options.directory, 'operation.' + canonicalDigest(id) + '.json')
+  await deny('original')
+  await entered.promise
+  const file = name('original')
+  let pending: Buffer
+  try { pending = await fs.promises.readFile(file) } finally { finish.resolve() }
+  await ctx.control.close()
+  const terminal = await fs.promises.readFile(file)
+  const reopened = new ParticipantControl(ctx.options)
+  t.after(() => reopened.close())
+  assert.deepEqual(await reopened.snapshot(), await ctx.control.snapshot())
+  for (const owner of [ctx.control, reopened]) {
+    await fs.promises.writeFile(file, pending)
+    await assert.rejects(deny('stale', owner), /participant_control_file_changed/)
+    await fs.promises.writeFile(file, terminal.subarray(0, terminal.length - 10))
+    await assert.rejects(deny('torn', owner), /participant_control_file_changed/)
+    await fs.promises.unlink(file)
+    await assert.rejects(deny('missing', owner), /participant_control_file_changed/)
+    await fs.promises.writeFile(file, terminal, { mode: 0o600 })
+    await fs.promises.link(file, name('other'))
+    await assert.rejects(deny('linked', owner), /participant_control_file_invalid/)
+    await fs.promises.unlink(name('other'))
+    await fs.promises.writeFile(name('foreign-id'), terminal, { mode: 0o600 })
+    await assert.rejects(deny('foreign-id', owner), /participant_control_operation_record_invalid/)
+    await fs.promises.unlink(name('foreign-id'))
+    const actual = await deny('current', owner)
+    assert.deepEqual(actual, { state: 'completed', result: { status: 'stopped', coalesced_into_operation_id: 'original' } })
+    assert.equal(owner.activationBlocked(), true)
+    assert.equal(stops, 1)
+    assert.deepEqual(await fs.promises.readFile(file), terminal)
+  }
+})
+
+test('a named control receipt must still designate the opened file after the read', async t => {
+  const ctx = await fixture(t)
+  await ctx.control.snapshot()
+  const name = 'operation.' + canonicalDigest('original') + '.json'
+  const filename = path.join(ctx.options.directory, name)
+  const other = filename + '.replacement'
+  for (const f of [filename, other]) await fs.promises.writeFile(f, '{}\n', { mode: 0o600 })
+  let replaced = false
+  const checks = t.mock.method(fs.promises, 'lstat', new Proxy(fs.promises.lstat, {
+    apply(target, self, args) {
+      if (!replaced && args[0] === filename) {
+        fs.renameSync(other, filename)
+        replaced = true
+      }
+      return Reflect.apply(target, self, args)
+    },
+  }))
+  try { await assert.rejects(readControlRecord(ctx.options.directory, name, true), /participant_control_file_changed/) }
+  finally { checks.mock.restore() }
+  assert.equal(replaced, true)
+})
+
+test('loss of the receipt worker fails the denial read without a second stop or a made-up reply', async t => {
+  const ctx = await fixture(t)
+  const deny = (id: string) => ctx.control.recordQuotaSuspension({
+    operation_id: id, detail: 'native denial', evidence: { ...ctx.quota, observation_id: id } })
+  await deny('first')
+  await ctx.control.close()
+  const send = Worker.prototype.postMessage
+  let reads = 0
+  const fault = t.mock.method(Worker.prototype, 'postMessage', function (this: Worker, request: { directory?: string }) {
+    if (request?.directory !== ctx.options.directory) return send.call(this, request)
+    reads++
+    void this.terminate()
+  })
+  try { await assert.rejects(deny('interrupted'), /worker exited without confirmation/) }
+  finally { fault.mock.restore() }
+  assert.equal(reads, 1)
+  assert.equal(ctx.control.activationBlocked(), true)
+  assert.deepEqual(ctx.events, ['stop:first'])
+  assert.equal((await deny('independent')).result.coalesced_into_operation_id, 'first')
+  assert.deepEqual((await ctx.control.snapshot()).pauses.map(pause => pause.operation_id), ['first'])
 })
 
 test('repeated quota notification does not repeat a completed stop', async (t) => {

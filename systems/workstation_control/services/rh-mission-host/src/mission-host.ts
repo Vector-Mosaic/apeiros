@@ -4055,7 +4055,7 @@ export function ownerTimingObserver(
 ): OwnerOperationTimingObserver {
   const epochId = 'executionId' in binding ? binding.executionId : binding.executiveEpochId
   const rootThreadId = 'nativeThreadId' in binding ? binding.nativeThreadId : binding.rootThreadId
-  return (timings) => {
+  return (timings, nativeWork) => {
     try {
       observer?.observe({
         phase: 'processed', kind: 'tool', source_method: 'rh_mission/owner_operation_timing',
@@ -4067,7 +4067,8 @@ export function ownerTimingObserver(
           : 'Checkpoint terminal invocation stage timings, after semantic acknowledgement',
         details: { tool_name: tool, ...(timingScope === undefined ? {} : { timing_scope: timingScope }) }, contents: [{
           content_key: `${epochId}:${context.callerThreadId}:${operationId}:owner-stage-timings${timingScope === undefined ? '' : `:${timingScope}`}`,
-          field: 'result', text: JSON.stringify({ owner_stage_timings: timings }),
+          field: 'result', text: JSON.stringify({ owner_stage_timings: timings,
+            ...(nativeWork === undefined ? {} : { owner_native_work: nativeWork }) }),
           update_mode: 'snapshot', complete: true,
         }],
       }, epochId)

@@ -60,9 +60,11 @@ function firstAccount(orientation: MissionHostSnapshot['executive_orientation'],
       formal_sessions: orientation.formal_attention.map(({ session_handle, session_state }) => ({ session_handle, session_state })),
       deferred: ['current_strategy', 'scientific_context', 'formal_request_details', 'recommended_calls'],
     } : {}),
+    formulation: 'You can compare now or develop your own question first. If a fresh view matters, preserve your initial mathematical statement and the inputs already available to you before comparing. Keep that version distinct from later revisions.',
     compare: { tool: 'rh_mission', arguments: { operation: 'orient', input: {} },
-      result: 'result.orientation.scientific_inheritance' },
-    meaning: 'You may form your own view first or compare immediately. Preserve an idea or question when useful. The comparison call supplies the current full account. Use it before assuming inherited obligations or relying on previous work. Check applicable corrections and exact sources. Messages, corrections, proof duties and shared access continue throughout. No independence is presumed.',
+      result: 'result.orientation.scientific_inheritance',
+      follow_up: 'Compare the arguments, including any common assumption behind apparent agreement. When interpreting preserved material, optional source_comparisons can relate initial_formulation, inherited_inputs and shared_mechanism to an exact source. Disagreement can remain open.' },
+    meaning: 'The comparison call supplies the current full account. Use it before assuming inherited obligations or relying on previous work. Check applicable corrections and exact sources. Messages, corrections, proof duties and shared access continue throughout. No independence is presumed.',
   }
 }
 
@@ -125,7 +127,7 @@ export function renderParticipantOpening(input: RenderInput) {
   // changed basis visible on the root even in the descriptor-only layout.
   const notice = delivery.portions.length && (explicit || proposal)
     ? `\nOpening selection:\n${JSON.stringify({ requested_initial_context: requested, initial_context: effective,
-      ...(first ? { compare: first.compare } : {}),
+      ...(first ? { formulation: first.formulation, compare: first.compare } : {}),
       ...(expected === undefined ? {} : { opening_preview_match: expected === rendered }) })}` : ''
   const initialContextText = executive
     ? `${delivery.initialContextText}${notice}\nActual assigned purpose:\n${JSON.stringify({ instructions: instruction })}` : delivery.initialContextText
@@ -136,6 +138,7 @@ export function renderParticipantOpening(input: RenderInput) {
       ...(request.continuation ? { continuation: request.continuation, initial_input: request.initialInput?.text } : {}),
       developer_instructions: resolved, dynamic_tools: request.dynamicTools ?? [], opening_portions: delivery.portions },
     coverage: 'This is the proposed new root with a fresh private workspace. No prior native thread, helper history or files are attached. Later messages, file transfers, reads, helper results and changes to the mandate or authority are outside this preview. The execution ID and any page handles are illustrative and cannot be used to read live material.',
+    ...(first ? { commissioning: 'For a fresh attempt at a missing step, state the question and necessary constraints without suggesting a method or answer. If you supply a countermodel or prior argument, distinguish that starting point from what the investigator develops. Share optional comparisons later when useful.' } : {}),
     use: 'Inspect the wording and names. Include required corrections and duties. Submit the original creation separately, optionally copying opening_preview_sha256 into its input to compare against the actual opening. Current authority and current material always govern.',
   } : undefined
   return { request: { ...request, initialContextText }, portions: [...delivery.portions], preview }

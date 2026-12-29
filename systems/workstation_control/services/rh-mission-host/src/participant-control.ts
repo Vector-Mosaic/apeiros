@@ -2,7 +2,9 @@ import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import net from 'node:net'
 import path from 'node:path'
+import { prepareControlDirectory, readControlRecord } from './participant-control-files.js'
 import type { ParticipantParkedHelpers } from './participant-state.js'
+import { readParticipantReceipt } from './participant-state-files.js'
 import type { WriterTimings } from './participant-timing.js'
 
 type JsonObject = Record<string, unknown>
@@ -357,6 +359,9 @@ export class ParticipantControl {
   private capacityCheck: Promise<CapacityCheck> | null = null
   private quotaParking: Promise<void> = Promise.resolve()
   private readonly newDenials = new Map<string | null, ParticipantPause[]>()
+  // Compare actual receipt bytes with the last observed or durably published
+  // version for this live hold. A digest never substitutes for a fresh read.
+  private readonly quotaReceipts = new WeakMap<ParticipantPause, string>()
   private readonly reconcilingQuotaStops = new Set<string>()
   private readonly settlingPauseStops = new Set<string>()
   private readonly sourcePreemptions = new Map<string, AbortController>()
@@ -484,48 +489,25 @@ export class ParticipantControl {
     })
   }
 
-  private async prepareDirectory(): Promise<void> {
-    await fs.promises.mkdir(this.options.directory, { recursive: true, mode: 0o700 })
-    let current = this.options.directory
-    while (true) {
-      const stat = await fs.promises.lstat(current)
-      if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('participant_control_directory_invalid')
-      if (current === this.options.directory && process.platform !== 'win32') {
-        if ((stat.mode & 0o077) !== 0 || (process.geteuid && stat.uid !== process.geteuid())) throw new Error('participant_control_directory_not_private')
-      }
-      const parent = path.dirname(current)
-      if (parent === current) break
-      current = parent
-    }
-  }
-
   private async readFile<T>(filename: string): Promise<T | null> {
-    await this.prepareDirectory()
-    let file: fs.promises.FileHandle
-    try { file = await fs.promises.open(path.join(this.options.directory, filename), fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0)) }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error }
-    try {
-      const before = await file.stat()
-      if (!before.isFile() || before.nlink !== 1 || (process.platform !== 'win32' && (before.mode & 0o077) !== 0)) throw new Error('participant_control_file_invalid')
-      const raw = await file.readFile('utf8')
-      const after = await file.stat()
-      if (before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.size !== Buffer.byteLength(raw)) throw new Error('participant_control_file_changed')
-      return JSON.parse(raw) as T
-    } finally { await file.close() }
+    const raw = await readControlRecord(this.options.directory, filename)
+    return raw === null ? null : JSON.parse(raw) as T
   }
 
-  private async writeFile(filename: string, value: unknown): Promise<void> {
-    await this.prepareDirectory()
+  private async writeFile(filename: string, value: unknown): Promise<string> {
+    await prepareControlDirectory(this.options.directory)
     const target = path.join(this.options.directory, filename)
     const temporary = target + '.' + randomUUID() + '.tmp'
+    const raw = canonical(value) + '\n'
     const file = await fs.promises.open(temporary, 'wx', 0o600)
-    try { await file.writeFile(canonical(value) + '\n', 'utf8'); await file.sync() }
+    try { await file.writeFile(raw, 'utf8'); await file.sync() }
     finally { await file.close() }
     await fs.promises.rename(temporary, target)
     if (process.platform !== 'win32') {
       const directory = await fs.promises.open(this.options.directory, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY)
       try { await directory.sync() } finally { await directory.close() }
     }
+    return raw
   }
 
   private async loadState(): Promise<ParticipantControlSnapshot> {
@@ -547,11 +529,11 @@ export class ParticipantControl {
           if (request.operation !== 'pause' || request.operation_id !== pause.operation_id
             || request.binding.mission_id !== stored.mission_id || request.binding.workspace_root !== stored.workspace_root
             || request.input.reason !== pause.reason || request.input.detail !== pause.detail) throw new Error('participant_control_pause_intent_invalid')
-          const operation = await this.readOperation(pause.operation_id)
+          const operation = await this.readOperation(pause.operation_id, pause)
           if (operation && operation.request_digest !== digest(request)) throw new Error('participant_control_pause_intent_invalid')
           if (!operation) {
             await this.saveOperation({ schema_version: 1, request: clone(request), request_digest: digest(request), state: 'pending',
-              result: { status: 'stop_requested', recovered_from_durable_pause: true }, created_at: pause.requested_at, updated_at: this.now() })
+              result: { status: 'stop_requested', recovered_from_durable_pause: true }, created_at: pause.requested_at, updated_at: this.now() }, pause)
           }
         }
       }
@@ -574,20 +556,51 @@ export class ParticipantControl {
 
   private operationFile(operationId: string): string { return `operation.${digest(operationId)}.json` }
 
-  private async readOperation(operationId: string): Promise<ParticipantControlOperationRecord | null> {
-    const record = await this.readFile<ParticipantControlOperationRecord>(this.operationFile(operationId))
-    return record ? this.validateOperation(record, operationId) : null
-  }
-
-  private validateOperation(record: ParticipantControlOperationRecord, operationId: string): ParticipantControlOperationRecord {
-    if (record && (record.schema_version !== 1 || record.request.operation_id !== operationId || record.request_digest !== digest(record.request)
-      || !['prepared', 'pending', 'completed', 'unknown'].includes(record.state))) throw new Error('participant_control_operation_record_invalid')
+  private async readOperation(operationId: string, recovering?: ParticipantPause): Promise<ParticipantControlOperationRecord | null> {
+    const raw = await readControlRecord(this.options.directory, this.operationFile(operationId))
+    if (raw === null) return null
+    const record = this.validateOperation(JSON.parse(raw), operationId)
+    if (recovering?.reason === 'quota') this.quotaReceipts.set(recovering, createHash('sha256').update(raw).digest('hex'))
     return record
   }
 
-  private async saveOperation(record: ParticipantControlOperationRecord): Promise<void> {
+  protected readDenialFile(name: string): Promise<string | null> {
+    return readParticipantReceipt(this.options.directory, name)
+  }
+
+  /** Only during an existing quota hold. Keep the serial lock and both
+   * separate receipt reads; move their filesystem awaits off the Host loop. */
+  private async denialReceipt(operationId: string): Promise<ParticipantControlOperationRecord | null> {
+    if (!this.state?.pauses.some(pause => pause.reason === 'quota')) return this.readOperation(operationId)
+    const hold = this.state.pauses.find(pause => pause.reason === 'quota' && pause.operation_id === operationId)
+    const raw = await this.readDenialFile(this.operationFile(operationId))
+    if (hold) {
+      const expected = this.quotaReceipts.get(hold)
+      if (expected && (raw === null || createHash('sha256').update(raw).digest('hex') !== expected)) {
+        throw new Error('participant_control_file_changed')
+      }
+    }
+    if (raw === null) return null
+    const record = this.validateOperation(JSON.parse(raw), operationId)
+    if (hold?.original_request && record.request_digest !== digest(hold.original_request)) {
+      throw new Error('participant_control_pause_intent_invalid')
+    }
+    return record
+  }
+
+  private validateOperation(record: ParticipantControlOperationRecord, operationId: string): ParticipantControlOperationRecord {
+    if (!record || record.schema_version !== 1 || record.request?.operation_id !== operationId || record.request_digest !== digest(record.request)
+      || !['prepared', 'pending', 'completed', 'unknown'].includes(record.state)) throw new Error('participant_control_operation_record_invalid')
+    return record
+  }
+
+  private async saveOperation(record: ParticipantControlOperationRecord, recovering?: ParticipantPause): Promise<void> {
     const pending = await this.loadPendingOperations()
-    try { await this.writeFile(this.operationFile(record.request.operation_id), record) }
+    try {
+      const raw = await this.writeFile(this.operationFile(record.request.operation_id), record)
+      const hold = recovering ?? this.state?.pauses.find(pause => pause.operation_id === record.request.operation_id)
+      if (hold?.reason === 'quota') this.quotaReceipts.set(hold, createHash('sha256').update(raw).digest('hex'))
+    }
     catch (error) {
       // A rename may have taken effect before its final durability check failed.
       // Recover actual receipts before trusting the in-memory admission index again.
@@ -601,21 +614,24 @@ export class ParticipantControl {
   async snapshot(): Promise<ParticipantControlSnapshot> { return this.locked(async () => clone(await this.loadState())) }
 
   /** Only active original outcomes are revisited; retained terminal receipts stay on disk. */
-  async pendingOperations(): Promise<ParticipantControlOperationRecord[]> {
-    return this.locked(() => this.readPendingOperations())
+  async pendingOperations(operation?: ParticipantControlOperation): Promise<ParticipantControlOperationRecord[]> {
+    return this.locked(() => this.readPendingOperations(operation))
   }
 
-  private async readPendingOperations(): Promise<ParticipantControlOperationRecord[]> {
+  private async readPendingOperations(operation?: ParticipantControlOperation): Promise<ParticipantControlOperationRecord[]> {
     // A pending read can be the first call after restart. Recover missing stop
     // receipts from durable pause intents before returning the active index.
     await this.loadState()
-    return clone([...this.pending!.values()])
+    // A single unresolved pause can retain the entire fleet readback. A
+    // source-only status check has no use for any of those bytes.
+    const pending = [...this.pending!.values()]
+    return clone(operation === undefined ? pending : pending.filter(row => row.request.operation === operation))
   }
 
   /** Called only under the control lock; a new Host reconstructs this index once. */
   private async loadPendingOperations(): Promise<Map<string, ParticipantControlOperationRecord>> {
     if (this.pending) return this.pending
-    await this.prepareDirectory()
+    await prepareControlDirectory(this.options.directory)
     const pending = new Map<string, ParticipantControlOperationRecord>()
     for (const filename of await fs.promises.readdir(this.options.directory)) {
       if (!/^operation\.[a-f0-9]{64}\.json$/.test(filename)) continue
@@ -792,7 +808,7 @@ export class ParticipantControl {
       }
       if (request.operation === 'prepare_recovery_source') {
         await this.checkRecoverySourceAdmission()
-        const prior = (await this.readPendingOperations()).some(record => record.request.operation === 'prepare_recovery_source')
+        const prior = (await this.readPendingOperations('prepare_recovery_source')).length !== 0
         // Core retains the latest source journal. Never let a newer demand erase
         // the only owner evidence for an uncollected earlier original operation.
         if (prior) throw new Error('participant_control_previous_source_unresolved')
@@ -924,7 +940,7 @@ export class ParticipantControl {
       input: { reason: 'quota', detail: input.detail, evidence: clone(evidence) },
     }
     return this.locked(async () => {
-      const old = await this.readOperation(request.operation_id)
+      const old = await this.denialReceipt(request.operation_id)
       if (old) {
         if (old.request_digest !== digest(request)) throw new Error('participant_control_operation_reused')
         return { state: old.state === 'prepared' ? 'unknown' as const : old.state,
@@ -939,7 +955,7 @@ export class ParticipantControl {
           return existingAccount === incomingAccount || (existingAccount !== null && incomingAccount === null)
         })
         if (existing) {
-          const existingRecord = await this.readOperation(existing.operation_id)
+          const existingRecord = await this.denialReceipt(existing.operation_id)
           if (existingRecord && existingRecord.state !== 'completed'
             && !this.reconcilingQuotaStops.has(existing.operation_id)
             && !this.executing.has(existing.operation_id)) {

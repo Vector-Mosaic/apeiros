@@ -83,7 +83,22 @@ fn signature_distance_matches_every_bit_including_unaligned_blocks_and_tails() {
     }
 }
 
+/// A broad retained internal selection has three change sources: appended
+/// extractions, a later scientific cut and a changed source state. Keep this
+/// eligibility proof separate from the exact semantic result/cache binding.
+#[derive(Clone)]
+struct RetainedHistory {
+    index: (String, (u64, u64)),
+    mission: String,
+    project: String,
+    root: String,
+    snapshot: i64,
+    cut: i64,
+    external: bool,
+}
+
 struct Selection {
+    history: Option<RetainedHistory>,
     predicate: String,
     args: Vec<Cell>,
     snapshot: i64,
@@ -150,6 +165,7 @@ impl Selection {
                 "revision_scope must be retained or current",
             ));
         }
+        let mut history = None;
         let mut predicate = "s.generation<=? AND (".to_string();
         let mut args = vec![snapshot.into()];
         if external {
@@ -172,6 +188,19 @@ impl Selection {
                         "Internal discovery requires project_commit_cut",
                     )
                 })?;
+            // Current membership has additional transitions in source_current.
+            // Narrow selections continue to use the exact targeted predicate.
+            if scope == "retained" && request.get("source_ids").is_none() {
+                history = Some(RetainedHistory {
+                    index: (engine.index_id.clone(), engine.index_file_identity),
+                    mission: mission.to_owned(),
+                    project: project.to_owned(),
+                    root: root_identity.to_owned(),
+                    snapshot,
+                    cut,
+                    external,
+                });
+            }
             predicate.push_str("(s.corpus='internal' AND s.mission_id=? AND json_extract(s.manifest,'$.metadata.project_id')=? AND json_extract(s.manifest,'$.metadata.root_identity')=? AND s.source_commit<=?)");
             args.extend([
                 mission.into(),
@@ -258,6 +287,7 @@ impl Selection {
             }
         };
         Ok(Self {
+            history,
             predicate,
             args,
             snapshot,
@@ -391,15 +421,13 @@ impl Engine {
         vector: &[f32],
         separate_pools: bool,
         occurrences: Option<&occurrences::OccurrenceIndex>,
+        sources: &cache::ResolvedSources,
     ) -> Result<(Vec<(i64, f64)>, usize, i64, Value)> {
         let started = Instant::now();
         let signature = signature(vector);
         let distance_between = signature_distance(signature.len());
-        let source_started = Instant::now();
-        let (selected_sources, source_selection_cache_hit) =
-            self.search_cache.sources(self, selection)?;
+        let selected_sources = &sources.selected;
         let indexed = selected_sources.indexed;
-        let source_eligibility_seconds = source_started.elapsed().as_secs_f64();
         // Explicit source selections never initialize a corpus cache or count
         // every recipe vector. Both paths still visit every eligible represented
         // passage with exactly the same signature/id candidate ordering.
@@ -608,19 +636,20 @@ impl Engine {
         reranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         let exact_order_seconds = order_started.elapsed().as_secs_f64();
         let timings = json!({
-            "source_eligibility_and_passage_count_seconds":source_eligibility_seconds,
+            "source_eligibility_and_passage_count_seconds":sources.seconds,
             "scan_strategy_estimate_seconds":strategy_estimate_seconds,
             "signature_cache_preparation_seconds":signature_cache_preparation_seconds,
             "signature_cache_hit":signature_cache_hit,
             "signature_cache_reused_rows":signature_cache_reused_rows,
             "signature_cache_loaded_rows":signature_cache_loaded_rows,
-            "source_selection_cache_hit":source_selection_cache_hit,
+            "source_selection_cache_hit":sources.hit,
+            "source_selection_reused_internal_records":if sources.hit { selected_sources.internal.len() } else { selected_sources.reused_internal },
             "signature_cache_payload_bytes":signature_cache_payload_bytes,
             "signature_scan_and_selection_seconds":signature_scan_and_selection_seconds,
             "exact_vector_fetch_decode_seconds":exact_vector_fetch_decode_seconds,
             "exact_cosine_scoring_seconds":exact_cosine_scoring_seconds,
             "exact_order_seconds":exact_order_seconds,
-            "semantic_candidates_seconds":started.elapsed().as_secs_f64(),
+            "semantic_candidates_seconds":sources.seconds + started.elapsed().as_secs_f64(),
             "strategy":if point_probe{"selected_source_point_probe"}else{"packed_signature_scan"},
             "selected_source_records":selected_sources.pools.len(),
             "scanned_rows":scanned_rows,
@@ -649,9 +678,18 @@ impl Engine {
     ) -> Result<cache::SemanticResult> {
         let mut timings = json!({"embedding":null,"semantic_candidates":null,"joint_ranking":null,
             "literal_candidates_seconds":null,"query_vector_preparation_seconds":null,"fusion_and_page_seconds":null});
+        // Keep the exact selection for the entire calculation. Another
+        // caller can replace the last-source cache while we wait for the GPU.
+        let prepared = if ranking.is_some() && selection.includes_internal {
+            Some(self.search_cache.resolve_sources(self, selection)?)
+        } else {
+            None
+        };
         let occurrence_started = Instant::now();
-        let occurrences = if ranking.is_some() && selection.includes_internal {
-            Some(self.search_cache.occurrences(self, selection)?)
+        let occurrences = if let Some(sources) = &prepared {
+            let (index, metrics) = self.search_cache.occurrences.get(self, &sources.selected)?;
+            timings["occurrence_cache"] = metrics;
+            Some(index)
         } else {
             None
         };
@@ -711,16 +749,28 @@ impl Engine {
         };
         drop(turn);
         timings["query_vector_preparation_seconds"] = json!(vector_started.elapsed().as_secs_f64());
+        let sources = match prepared {
+            Some(sources) => sources,
+            None => self.search_cache.resolve_sources(self, selection)?,
+        };
         let (semantic, count, indexed, semantic_timings) = self.description_candidates(
             &selection,
             &selected_recipe,
             &query_vector,
             ranking.is_some(),
             occurrences.as_deref(),
+            &sources,
         )?;
         timings["semantic_candidates"] = semantic_timings;
         let ranked_semantic = if let Some(profile) = ranking {
-            let ranked = self.joint_rank(&selection, profile, query, &semantic, demand)?;
+            let ranked = self.joint_rank(
+                selection,
+                profile,
+                query,
+                &semantic,
+                demand,
+                &sources.selected,
+            )?;
             timings["joint_ranking"] = ranked.diagnostics;
             ranked.items
         } else {
@@ -838,6 +888,16 @@ impl Engine {
         } else {
             None
         };
+        // Only Core's bounded, fresh first-page offer can be withdrawn
+        // after its announcement. Continuations pin the ranking profile,
+        // including when they resume at offset zero.
+        let defer_unstarted = on_binding.is_some()
+            && self.reader.is_some()
+            && request["announce_selection"] == true
+            && request["defer_unstarted"] == true
+            && selection.offset == 0
+            && request.get("ranking_profile").is_none()
+            && request.get("query_vector").is_none();
         // These exact values also drive candidate selection and the terminal
         // reply. A concurrent writer can advance the index after this point.
         let announce = |recipe: Option<&str>| -> Result<()> {
@@ -954,6 +1014,7 @@ impl Engine {
                 let reused = self.search_cache.semantic(
                     crate::sha256(key.to_string().as_bytes()),
                     self.reader.as_ref(),
+                    defer_unstarted,
                     build,
                 )?;
                 let hit = reused.diagnostics["hit"] == true;

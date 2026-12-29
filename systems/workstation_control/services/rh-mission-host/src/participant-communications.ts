@@ -58,6 +58,8 @@ export type LostPresentation = {
 export interface ParticipantCommunicationOwners {
   /** A recorded Mission pause rules out ordinary input, never original receipt reconciliation. */
   ordinaryInputPaused?(): boolean
+  /** Only fresh ordinary presentations. Keep pending mail indexed during an interrupted restart. */
+  deferOrdinaryInput?(recipient: ParticipantDeliveryTarget): boolean
   /** Only a fresh Host observation can activate a blocked-researcher notice, including after restart. */
   researchBlockCurrent?(executionId: string, operationId: string, recipient?: ParticipantDeliveryTarget): boolean
   /** Authenticate on every request; past authorship does not restore governing powers. */
@@ -153,7 +155,9 @@ function sendRequest(request: Record<string, unknown>) {
   if (request.attention != null && request.requested_attention != null && request.attention !== request.requested_attention) {
     throw new ParticipantSendRequestError('Use one attention value. When both attention and requested_attention are supplied, they must agree.')
   }
-  if (attention !== 'normal' && attention !== 'next_input') throw new ParticipantSendRequestError('Set attention to normal or next_input.')
+  if (attention !== 'normal' && attention !== 'next_input' && attention !== 'report') {
+    throw new ParticipantSendRequestError('Set attention to normal, next_input, or report (record only).')
+  }
   if (request.references !== undefined && !Array.isArray(request.references)) throw new ParticipantSendRequestError('Supply references as a JSON array, or omit it.')
   return { operationId, destination, body, attention, references: request.references as unknown[] | undefined } as const
 }
@@ -301,7 +305,7 @@ export interface ParticipantCommunication {
   /** Link a helper refusal to a deferred notice for its enrolled root; both see their existing original. */
   quota_helper_evidence?: QuotaHelperEvidence
   body: string
-  attention: 'normal' | 'next_input'
+  attention: 'normal' | 'next_input' | 'report'
   references: unknown[]
   created_at: string
   /** Core's scope at original authorization. Null means this message has no qualified scope.
@@ -344,9 +348,20 @@ function participantMessage(message: ParticipantCommunication, disposition?: unk
   return visible
 }
 
-function personalDeliveryReceipt(message: ParticipantCommunication, disposition: unknown): JsonObject {
-  if (message.target.kind !== 'participant' || 'owner' in message.author) return {}
+function deliveryReceipt(message: ParticipantCommunication, disposition: unknown): JsonObject {
+  if ('owner' in message.author) return {}
   const selection = isObject(disposition) ? disposition : {}
+  if (message.attention === 'report' && !message.deliveries.length && !message.attention_notes.some(note => note.carry_forward)) {
+    const receipt: JsonObject = { message_id: message.message_id, operation_id: message.operation_id, target: message.target,
+      state: 'recorded_report', meaning: 'Retained for inspection. No input was requested. For attention, send a separate direct message with a new operation_id.' }
+    if (message.target.kind === 'participant') {
+      if (selection.reason === 'recipient_retired' || message.personal_recipient_retired) receipt.recipient_state = 'recipient_retired'
+      else if (selection.reason === 'execution_stopped') receipt.recipient_state = 'execution_stopped'
+      if (isObject(selection.alternative)) receipt.alternative = selection.alternative
+    }
+    return { delivery_receipt: receipt }
+  }
+  if (message.target.kind !== 'participant') return {}
   const outcomes = message.deliveries.map(participantEffectiveInputOutcome)
   let state = 'awaiting_recipient'
   if (outcomes.some(item => item.state === 'accepted')) state = 'accepted'
@@ -371,7 +386,9 @@ function personalDeliveryReceipt(message: ParticipantCommunication, disposition:
 function assertMessage(value: ParticipantCommunication, id: string): void {
   if (value.schema_version !== 1 || value.message_id !== id || !Array.isArray(value.deliveries) || !Array.isArray(value.attention_notes)
     || typeof value.body !== 'string' || typeof value.operation_id !== 'string' || !Array.isArray(value.references)
-    || !['normal', 'next_input'].includes(value.attention)
+    || !['normal', 'next_input', 'report'].includes(value.attention)
+    || (value.attention === 'report' && ('owner' in value.author
+      || ((value.deliveries.length || value.awaiting_current_recipient) && !value.attention_notes.some(note => note.carry_forward))))
     || participantDigest('owner' in value.author ? value.author : { author: value.author, operation_id: value.operation_id }) !== id
     || participantDigest({ author: value.author, target: value.target, body: value.body, attention: value.attention, references: value.references,
       ...(value.held_author === undefined ? {} : { held_author: value.held_author }),
@@ -525,7 +542,8 @@ export function participantCommunicationUsage(): Record<string, unknown> {
         result: 'The verified file manifest and destination. Inspect the files before choosing whether to run them.' },
       send: { required: ['operation', 'operation_id', 'target', 'body'], optional: ['attention', 'requested_attention', 'references'],
         fields: { operation_id: 'Caller-selected original operation identifier; exact replay is safe, changed content conflicts.',
-          body: 'Nonempty expressive text.', attention: { values: ['normal', 'next_input'], default: 'normal' },
+          body: 'Nonempty expressive text.', attention: { values: ['normal', 'next_input', 'report'], default: 'normal',
+            meaning: 'Normal requests direct input. For timely attention including corrections or escalation use next_input. Report retains an update for inspection without requesting input.' },
           requested_attention: 'The attention field from a delivered message can be reused under this name. If both names are present, give them the same value.',
           references: 'Optional JSON array of source references.' },
         example: { operation: 'send', operation_id: 'correction-message-1', target: { kind: 'responsibility', id: '<responsibility-id>' },
@@ -533,15 +551,18 @@ export function participantCommunicationUsage(): Record<string, unknown> {
       read: { required: ['operation', 'message_id'], optional: ['receipt_only'],
         fields: { receipt_only: 'Set true for the original sender’s compact current receipt for an exact participant, including across investigations.' },
         example: { operation: 'read', message_id: '<returned-message-id>' } },
-      list: { required: ['operation', 'target'], optional: ['after', 'limit'],
-        fields: { after: 'Previous returned next_cursor; message-id inventory order, not chronological coverage.', limit: { default: 50, minimum: 1, maximum: 200 } },
-        example: { operation: 'list', target: { kind: 'responsibility', id: '<responsibility-id>' }, limit: 20 } },
+      list: { required: ['operation', 'target'], optional: ['view', 'reference', 'after', 'limit'],
+        fields: { view: 'Omit for complete records in message-id order. Use recent for newest summaries or reports for explicitly filed reports. Read the full text by message_id.',
+          reference: 'For recent or reports, select one exact JSON value from references across all pages for this target. Different versions remain distinct.',
+          after: 'Use next_cursor unchanged with the same target, view and reference. Refresh the first page for new arrivals.', limit: { default: 50, minimum: 1, maximum: 200 } },
+        example: { operation: 'list', target: { kind: 'responsibility', id: '<responsibility-id>' }, view: 'reports', limit: 20 } },
       attention_note: { required: ['operation', 'message_id', 'text', 'carry_forward'], optional: [],
-        fields: { text: 'Attributed account of handling; not a required acknowledgement or scientific resolution.', carry_forward: 'Boolean controlling this matter’s continuing attention.' },
+        fields: { text: 'Attributed account of handling, without resolving any scientific question.', carry_forward: 'Boolean controlling continuing attention. True explicitly requests input even for a filed report.' },
         example: { operation: 'attention_note', message_id: '<returned-message-id>', text: 'The affected consumer is being examined; preserve this unfinished matter.', carry_forward: true } },
     },
     meaning: ['Authenticated caller binding is supplied by the Host, never the request.',
       'Queued or accepted input does not establish reading, resolution or incorporation.',
+      'Ask an affected participant or Role1 for attention directly. Do not use report for a decision, correction, objection, or alert. To escalate a report, send separately with a new operation_id.',
       'After a personal send, show delivery_receipt to the worker. A message_id alone establishes retention. Check any explicit alternative before choosing a new addressee.',
       'Communication and attention do not revise scientific records, assignments or execution controls.',
       'Exact-participant addressing does not redirect to a successor. Timely or explicitly carried responsibility matters do.'],
@@ -573,6 +594,93 @@ class CommunicationIndex {
   }
 }
 
+type MailLocator = { id: string; created: string }
+type MailView = 'recent' | 'reports'
+
+function compareMail(a: MailLocator, b: MailLocator): number {
+  // Host UTC write times order this view. IDs are the stable tie-breaker,
+  // never a claim about causality across concurrent authors.
+  if (a.created !== b.created) return a.created < b.created ? -1 : 1
+  return a.id === b.id ? 0 : a.id < b.id ? -1 : 1
+}
+
+function mailOffset(entries: MailLocator[], item: MailLocator): number {
+  let low = 0, high = entries.length
+  while (low < high) {
+    const mid = low + Math.floor((high - low) / 2)
+    if (compareMail(entries[mid], item) < 0) low = mid + 1
+    else high = mid
+  }
+  return low
+}
+
+/** One locator per immutable identity, shared across its selected views.
+ * Rebuild from checked owner files. Never retain text, authorization or mutable
+ * handling in the index. Delivery attempts do not create new messages. */
+class TargetMail {
+  readonly inventory = new Map<string, MailLocator>()
+  private readonly timelines = new Map<string, MailLocator[]>()
+
+  add(message: ParticipantCommunication, rebuilding: boolean): void {
+    if (this.inventory.has(message.message_id)) return
+    const item = { id: message.message_id, created: message.created_at }
+    const references = new Set(message.references.map(participantDigest))
+    const insert = (key: string) => {
+      let items = this.timelines.get(key)
+      if (!items) { items = []; this.timelines.set(key, items) }
+      if (rebuilding || !items.length || compareMail(items[items.length - 1], item) < 0) items.push(item)
+      else items.splice(mailOffset(items, item), 0, item)
+    }
+    const include = (view: MailView) => {
+      insert(view)
+      for (const digest of references) insert(view + ':' + digest)
+    }
+    include('recent')
+    if (message.attention === 'report') include('reports')
+    this.inventory.set(item.id, item)
+  }
+
+  finishRebuild(): void {
+    for (const entries of this.timelines.values()) if (entries.length > 1) entries.sort(compareMail)
+  }
+
+  page(view: MailView, reference: unknown, after: string | null, limit: number) {
+    const key = reference === undefined ? view : view + ':' + participantDigest(reference)
+    const items = this.timelines.get(key) ?? []
+    const cursor = (id: string) => 'mail.' + id + '.' + participantDigest({ id, key })
+    let end = items.length
+    if (after !== null) {
+      const id = after.slice(5, 69)
+      const marker = this.inventory.get(id)
+      if (!marker || cursor(id) !== after) throw new Error('participant_page_cursor_invalid')
+      end = mailOffset(items, marker)
+      if (items[end]?.id !== id) throw new Error('participant_page_cursor_invalid')
+    }
+    const start = Math.max(0, end - limit)
+    const ids = items.slice(start, end).reverse().map(item => item.id)
+    return { ids, next: start > 0 ? cursor(items[start].id) : null }
+  }
+}
+
+function mailSummary(message: ParticipantCommunication) {
+  const latest = message.deliveries.at(-1)
+  // A preview may omit a restriction or qualification. Preserve exact text
+  // through the regular read and never turn a preview into an asserted claim.
+  const body = message.body.slice(0, 384).replace(/[\ud800-\udbff]$/, '')
+  const handling = message.attention_notes.at(-1)
+  return {
+    message_id: message.message_id, operation_id: message.operation_id, body_digest: message.body_digest,
+    author: message.author, target: message.target, created_at: message.created_at, attention: message.attention,
+    body_excerpt: body, body_complete: body.length === message.body.length, reference_count: message.references.length,
+    attempts: message.deliveries.length, last_attempt: latest ? {
+      attempted_at: latest.attempted_at, execution_id: latest.target.executionId, state: participantEffectiveInputOutcome(latest).state,
+    } : null,
+    awaiting_current_recipient: message.awaiting_current_recipient === true, personal_recipient_retired: message.personal_recipient_retired === true,
+    handling_notes: message.attention_notes.length,
+    latest_handling: handling ? { author: handling.author, recorded_at: handling.recorded_at, carry_forward: handling.carry_forward } : null,
+  }
+}
+
 /** Distinct participant authors own disjoint receipts. The native boundary
  * orders presentations on each actual execution, including address aliases. */
 export class ParticipantCommunications {
@@ -584,7 +692,7 @@ export class ParticipantCommunications {
   private registeringNotices = 0
   private readonly records: ParticipantRecordDirectory<ParticipantCommunication>
   private initialized = false
-  private readonly messagesByTarget = new Map<string, Set<string>>()
+  private readonly messagesByTarget = new Map<string, TargetMail>()
   private readonly pendingByTarget = new CommunicationIndex()
   private readonly uncertainByExecution = new CommunicationIndex()
   private readonly continuingByResponsibility = new CommunicationIndex()
@@ -625,6 +733,7 @@ export class ParticipantCommunications {
     }
     // Recover an interruption between the private original and its deferred parent notice.
     for (const handoff of missing.values()) await this.recordOwnerMessage(handoff, 'normal')
+    for (const targetMail of this.messagesByTarget.values()) targetMail.finishRebuild()
     this.initialized = true
   }
 
@@ -701,10 +810,10 @@ export class ParticipantCommunications {
     const targetKey = `${message.target.kind}:${message.target.id}`
     let byTarget = this.messagesByTarget.get(targetKey)
     if (!byTarget) {
-      byTarget = new Set()
+      byTarget = new TargetMail()
       this.messagesByTarget.set(targetKey, byTarget)
     }
-    byTarget.add(message.message_id)
+    byTarget.add(message, !this.initialized)
     const uncertain = new Set(message.deliveries.filter(delivery => !delivery.reconciliation && delivery.outcome.state === 'uncertain')
       .map(delivery => delivery.target.executionId))
     for (const delivery of message.deliveries) {
@@ -712,8 +821,9 @@ export class ParticipantCommunications {
       this.uncertainByExecution.update(executionId, message.message_id, uncertain.has(executionId))
     }
     const current = this.ownerEventCurrent(message)
+    const requestsInput = message.attention === 'report' ? handling?.carry_forward === true : handling?.carry_forward !== false
     const pending = uncertain.size > 0
-      || (handling?.carry_forward !== false && (message.awaiting_current_recipient === true || !latest || participantEffectiveInputOutcome(latest).state !== 'accepted'))
+      || (requestsInput && (message.awaiting_current_recipient === true || !latest || participantEffectiveInputOutcome(latest).state !== 'accepted'))
     this.pendingByTarget.update(`${message.target.kind}:${message.target.id}`, message.message_id,
       current && pending && !message.personal_recipient_retired && latest?.reconciliation?.state !== 'uncertain')
     if (message.target.kind === 'responsibility') {
@@ -772,7 +882,7 @@ export class ParticipantCommunications {
           assertMessage(existing, id)
           if (existing.body_digest !== participantDigest(immutable)) throw new Error('participant_communication_operation_conflict')
           await this.recordRetiredRecipient(existing, authority?.personal_recipient, timings)
-          return { operation, ...personalDeliveryReceipt(existing, authority?.personal_recipient), communication: participantMessage(existing), replay: true }
+          return { operation, ...deliveryReceipt(existing, authority?.personal_recipient), communication: participantMessage(existing), replay: true }
         }
         const message: ParticipantCommunication = { schema_version: 1, message_id: id, operation_id: operationId,
           body_digest: participantDigest(immutable), ...immutable, created_at: this.now(), deliveries: [], attention_notes: [] }
@@ -784,6 +894,9 @@ export class ParticipantCommunications {
           message.personal_recipient_retired = true
         }
         await this.save(message, timings)
+        if (attention === 'report') {
+          return { operation, ...deliveryReceipt(message, authority?.personal_recipient), communication: participantMessage(message), replay: false }
+        }
         await deliver(message)
         // A transfer can commit between authorization and native resolution.
         let disposition = authority?.personal_recipient
@@ -792,7 +905,7 @@ export class ParticipantCommunications {
           disposition = (await authorize(destination, 'communicate'))?.personal_recipient
           await this.recordRetiredRecipient(message, disposition, timings)
         }
-        return { operation, ...personalDeliveryReceipt(message, disposition), communication: participantMessage(message), replay: false }
+        return { operation, ...deliveryReceipt(message, disposition), communication: participantMessage(message), replay: false }
       }, timings)
     }
     if (operation === 'read') {
@@ -803,22 +916,51 @@ export class ParticipantCommunications {
       if (request.receipt_only === true) {
         if (message.target.kind !== 'participant' || !isDeepStrictEqual(caller, message.author)) throw new Error('participant_communication_unavailable')
         const authority = await authorize(message.target, 'communicate')
-        return { operation, ...personalDeliveryReceipt(message, authority?.personal_recipient) }
+        return { operation, ...deliveryReceipt(message, authority?.personal_recipient) }
       }
       const authority = await authorize(message.target, 'inspect')
-      return { operation, ...personalDeliveryReceipt(message, authority?.personal_recipient), communication: participantMessage(message, authority?.personal_recipient) }
+      return { operation, ...deliveryReceipt(message, authority?.personal_recipient), communication: participantMessage(message, authority?.personal_recipient) }
     }
     if (operation === 'list') {
-      exactKeys(request, ['operation', 'target', 'after', 'limit'], ['operation', 'target'])
+      exactKeys(request, ['operation', 'target', 'after', 'limit', 'view', 'reference'], ['operation', 'target'])
       const destination = target(request.target)
       const authority = await authorize(destination, 'inspect')
       const limit = request.limit ?? 50
       if (!Number.isSafeInteger(limit) || Number(limit) < 1 || Number(limit) > 200) throw new Error('participant_page_limit_invalid')
       const after = request.after === undefined || request.after === null ? null : text(request.after)
+      const { view, reference } = request
+      if ((view !== undefined && view !== 'recent' && view !== 'reports')
+          || (view === undefined && (reference !== undefined || after?.startsWith('mail.')))) throw new Error('participant_request_invalid')
       await this.ensureInitialized(timings)
       const indexed = this.messagesByTarget.get(`${destination.kind}:${destination.id}`)
+      if (view !== undefined) {
+        const { ids, next } = (indexed ?? new TargetMail()).page(view, reference, after, Number(limit))
+        const page = ids.length ? await timeParticipantStage(timings, 'communication_store', () => this.records.loadMany(ids)) : []
+        const groups = new Map<string, { reference: unknown; message_ids: string[] }>()
+        const selection = reference === undefined ? undefined : participantCanonical(reference)
+        const communications = page.map(({ id, value: message }) => {
+          if (!message) throw new Error('participant_communication_unavailable')
+          assertMessage(message, id)
+          if (message.held_author || message.target.kind !== destination.kind || message.target.id !== destination.id
+              || (view === 'reports' && message.attention !== 'report')) {
+            throw new Error('participant_communication_custody_invalid')
+          }
+          for (const item of message.references) {
+            const key = participantCanonical(item)
+            let group = groups.get(key)
+            if (!group) { group = { reference: item, message_ids: [] }; groups.set(key, group) }
+            if (group.message_ids.at(-1) !== id) group.message_ids.push(id)
+          }
+          if (selection !== undefined && groups.get(selection)?.message_ids.at(-1) !== id) {
+            throw new Error('participant_communication_custody_invalid')
+          }
+          return mailSummary(participantMessage(message, authority?.personal_recipient))
+        })
+        return { operation, view, communications, reference_groups: [...groups.values()], next_cursor: next, has_more: next !== null,
+          coverage: 'Newest retained messages by creation time and ID. Reference groups show exact supplied values on this page only. Refresh for new arrivals or changed handling. Read each original by message_id before relying on an excerpt. Attempts do not establish reading or action.' }
+      }
       const candidateIds = indexed
-        ? [...indexed].filter(id => after === null || id > after).sort()
+        ? [...indexed.inventory.keys()].filter(id => after === null || id > after).sort()
         : []
       const pageLimit = Number(limit)
       const messages: ParticipantCommunication[] = []
@@ -1090,6 +1232,7 @@ export class ParticipantCommunications {
   private async deliver(message: ParticipantCommunication, opportunityExecutionId?: string,
     authorOpportunity?: { author: ParticipantCaller; activeHelperTurn?: ParticipantActiveHelperTurn }, timings?: ParticipantTimings): Promise<void> {
     if (!this.ownerEventCurrent(message) || message.personal_recipient_retired) return
+    if (message.attention === 'report' && message.attention_notes.at(-1)?.carry_forward !== true) return
     // This is a historical ambiguity. Keep it visible on the original,
     // without treating it as an in-flight request of a new Session.
     if (message.deliveries.some(d => d.reconciliation?.state === 'uncertain')) return
@@ -1138,6 +1281,14 @@ export class ParticipantCommunications {
       }
       if (!authorOpportunity || outcome.state !== 'unavailable') return
     }
+    // Held-author input has its own admission. Do not touch that traffic or
+    // reconciliation of prior attempts. An interrupted turn cannot be woken
+    // by ordinary mail, but even trying can cancel its only authorized restart.
+    const defer = () => !authorOpportunity && this.owners.deferOrdinaryInput?.(recipient)
+    if (defer()) {
+      if (!message.awaiting_current_recipient) { message.awaiting_current_recipient = true; await this.save(message, timings) }
+      return
+    }
     // Fingerprinted IDs include a kind before the first colon; legacy IDs are bare
     // digests. A retry with a tagged ID must reuse the bytes it authenticated.
     if (researchBlock && (!this.ownerEventCurrent(message, recipient) || this.owners.ordinaryInputPaused?.())) return
@@ -1163,6 +1314,10 @@ export class ParticipantCommunications {
       // A hold, assignment change or transfer can win during the durable intent write.
       if (researchBlock && (!this.ownerEventCurrent(message, recipient) || this.owners.ordinaryInputPaused?.())) {
         attempt.outcome = { state: 'unavailable', reason: 'research_block_or_recipient_changed' }
+      } else if (defer()) {
+        // Admission can start while we persist the delivery intent. No native
+        // submission occurred. Preserve this ID and presentation for retry.
+        attempt.outcome = { state: 'unavailable', reason: 'recipient_resuming_interrupted_turn' }
       } else attempt.outcome = await timeParticipantStage(timings, 'delivery_present', () =>
         this.owners.present(recipient, { deliveryId, text: presentation, ...admission }, locator =>
           timeParticipantStage(timings, 'delivery_prepare', async () => {

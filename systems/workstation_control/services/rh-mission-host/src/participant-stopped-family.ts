@@ -7,7 +7,7 @@ import { managedInitialTurnDigest, isNativeArgumentListStartupRefusal, isQualifi
   isQualifiedNativeNulStartupRefusal, isQualifiedNativeNulProducer, NATIVE_NUL_COMMAND_DISPLAY,
   type ManagedParticipantCommand } from '../../../packages/codex-thread-core/dist/index.js'
 import type { JsonObject } from './mission-bridge.js'
-import { isCollectionSettled, participantRequestBindingMetadata, type ParticipantClosedNativeCustody, type ParticipantCodeModeRuntimeFailure,
+import { isCollectionSettled, participantRequestBindingMetadata, unassignedRuntimeFailure, type ParticipantClosedNativeCustody, type ParticipantCodeModeRuntimeFailure,
   type ParticipantExecutionRecord } from './participant-state.js'
 import { isStoppedAuxiliaryReaderRow } from './participant-stopped-readers.js'
 import { finishedResearchTurn, hasContinuation, sameContinuation, stoppedModeMatches } from './participant-stopped-mode.js'
@@ -332,13 +332,17 @@ function checkOutputMembers(execution: ParticipantExecutionRecord, row: JsonObje
     const root = output.nativeThreadId === execution.nativeThreadId
     const member = root ? execution : execution.nativeHelpers?.[output.nativeThreadId]
     const assigned = output.cells.flatMap(cell => cell.cellId === null ? [] : [cell.cellId])
+    if (output.cells.some(cell => cell.runtimeFailure === 'interrupted_before_assignment')) {
+      requireFact(!root && outputs.length === 1 && output.cells.length === 1, 'output_target_invalid')
+    }
     requireFact(member && member.nativeCustodyId === output.custodyId && !members.has(output.nativeThreadId) && output.cells.length > 0
       && new Set(output.cells.map(cell=>cell.callId)).size === output.cells.length
       && new Set(assigned).size === assigned.length
-      && output.cells.every(cell=>(cell.runtimeFailure === 'start_rejected' ? cell.cellId === null : text(cell.cellId))
+      && output.cells.every(cell=>(unassignedRuntimeFailure(cell.runtimeFailure) ? cell.cellId === null : text(cell.cellId))
         && text(cell.callId) && text(cell.turnId)
         && (cell.runtimeFailure === undefined || (!cell.interruptedMissingCell &&
-          (cell.runtimeFailure === 'start_rejected' || cell.runtimeFailure === 'stream_closed' || cell.runtimeFailure === 'replaced_after_yield')))
+          (unassignedRuntimeFailure(cell.runtimeFailure) || cell.runtimeFailure === 'stream_closed'
+            || cell.runtimeFailure === 'session_closed' || cell.runtimeFailure === 'replaced_after_yield')))
         && (cell.interruptedMissingCell === undefined || cell.interruptedMissingCell === true)), 'output_target_invalid')
     members.add(output.nativeThreadId)
     const heads = Object.entries(member.nativeCodeModeCollections).filter(([,head])=>!isCollectionSettled(head))
@@ -362,10 +366,11 @@ function checkOutputMembers(execution: ParticipantExecutionRecord, row: JsonObje
       && pending.every(p=>{
         const owner = pendingOwners.get(text(p.collection_key))
         if (!owner || (owner.nativeThreadId === execution.nativeThreadId ? Object.hasOwn(p,'native_thread_id') : p.native_thread_id !== owner.nativeThreadId)) return false
-        if (owner.selected.runtimeFailure === 'start_rejected') {
+        if (unassignedRuntimeFailure(owner.selected.runtimeFailure)) {
           return p.reason === 'native_cell_identity_unestablished' && !Object.hasOwn(p,'operation_id') && owner.pollId === null
         }
-        if (owner.selected.runtimeFailure === 'stream_closed' || owner.selected.runtimeFailure === 'replaced_after_yield') {
+        if (owner.selected.runtimeFailure === 'stream_closed' || owner.selected.runtimeFailure === 'session_closed'
+            || owner.selected.runtimeFailure === 'replaced_after_yield') {
           return p.reason === 'native_collection_not_resolved' && owner.pollId !== null && p.operation_id === owner.pollId
         }
         return p.reason===(owner.selected.interruptedMissingCell ? 'native_collection_not_resolved' : 'native_cell_continues_after_retained_output') && text(p.operation_id)
@@ -375,6 +380,15 @@ function checkOutputMembers(execution: ParticipantExecutionRecord, row: JsonObje
 
 function failedOutputTurn(member: JsonObject, output: StoppedOutputHelper, quota: boolean, allowInterruptedMissingCell = false) {
   const turn = object(member.latestTurn), control = object(member.control)
+  if (output.cells.some(cell => cell.runtimeFailure === 'interrupted_before_assignment')) {
+    // Only the interrupted helper's original turn can witness this gap. Other
+    // commands on the same turn still require the complete Session census.
+    const [cell] = output.cells
+    return quota && allowInterruptedMissingCell && output.cells.length === 1 && cell?.turnId === turn.id
+      && member.activeTurnId === null && object(member.threadStatus).type === 'idle' && turn.status === 'interrupted'
+      && control.waitingInference === 0 && control.blockedTools === 0
+      && rows(member.commands).every(command => command.itemId !== cell!.callId && command.descendantStatus === 'settled')
+  }
   // A direct runtime error or replacement was delivered. Later turns can have run on
   // the replacement runtime. Authenticate the old turn from its original tail,
   // and the current, drained gate independently from its held native census.
@@ -634,6 +648,13 @@ function inspectFamily(execution: ParticipantExecutionRecord, row: JsonObject, b
     const waiting = [native,...snapshots].map(m=>object(m.control).waitingInference)
     requireFact(serviceStop.quotaOutput && waiting.every(natural)
       && waiting.reduce((sum,n) => sum+n,0) === root.familyWaitingInference,'family_waiting_changed')
+    if (serviceStop.outputs.some(group => group.cells.some(cell => cell.runtimeFailure === 'interrupted_before_assignment'))) {
+      const turn = object(native.latestTurn)
+      requireFact(!contained && !failed && !hasUnavailable && !hasRefusal && !rootOutput
+        && native.mode === 'turn' && object(native.threadStatus).type === 'active'
+        && turn.status === 'inProgress' && text(turn.id) === native.activeTurnId
+        && root.waitingInference === 1 && root.blockedTools === 0, 'output_root_not_held')
+    }
   }
   const expectedFiles = new Set([closed.nativeThreadId]), retainedIds = new Set<string>(), currentMembers = new Set<string>()
   for (const member of members) {

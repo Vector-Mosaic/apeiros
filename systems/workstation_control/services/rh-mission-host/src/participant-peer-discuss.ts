@@ -113,6 +113,7 @@ const LOCKED_ORGANIZATION_OPERATIONS = new Set([
   'revise_investigation',
   'prepare_successor',
   'transfer_responsibility',
+  'transfer_supervision',
 ])
 
 /**
@@ -2066,6 +2067,7 @@ export class Role1PeerDeliberationController implements Role1PeerDeliberationOwn
             'rh_mission_organization:set_work_state (responsibilities, research lines, or non-completed states)',
             'rh_mission_organization:prepare_successor',
             'rh_mission_organization:transfer_responsibility',
+            'rh_mission_organization:transfer_supervision',
           ],
           unlocked: [
             'All read-only tools and operations',

@@ -163,6 +163,13 @@ export const NATIVE_NUL_STARTUP_REFUSAL_PRODUCERS = Object.freeze([
   Object.freeze({ version: '0.177.4', sha256: 'd800233b6722164efddafb81b9fade3563fb8a2c86d2596890c94967efd797f0' }),
   Object.freeze({ version: '0.177.4', sha256: 'dc41c31a18add9328960903715f0153e72c747df3e506c97fcf8c2fa2db97d5e' }),
   Object.freeze({ version: '0.177.4', sha256: '0d6edd2cb67ae743a05ceb5c90363d995c16cea45f7dde127a2ae24208b94196' }),
+  Object.freeze({ version: '0.177.4', sha256: '52dbce953570db90c55c2fba765cbe2f63d3e84cb9bff1b1b611a13962d364c7' }),
+  Object.freeze({ version: '0.177.4', sha256: 'eb41a021bac102d1521a823db78b7d2c604b9132d98b9bae411c2523542b1801' }),
+  Object.freeze({ version: '0.177.4', sha256: '3068088a9036b7f8e303a3cd813a347df6e29385de53e79ba22d938d21ce49eb' }),
+  Object.freeze({ version: '0.177.4', sha256: 'e411dd7545ce3c3648eb0cc2d639345c3862bd1bbb5794ca8e206a3c9d78cc01' }),
+  Object.freeze({ version: '0.177.4', sha256: '857b1a56acdb8506e3446d8e5b8b26a9f4bf22aa7ca2a3b125fd1ed44e0d3285' }),
+  Object.freeze({ version: '0.177.4', sha256: 'be8ba540524320cc982703d210e192e40b6008ca9254bb9fdf00170502311ca7' }),
+  Object.freeze({ version: '0.177.4', sha256: '586fe9bbae6341f41d509436c66915d43b8f01a0fd81792f5e06b3ef2f877b9d' }),
 ])
 
 export function isQualifiedNativeNulProducer(version: unknown, sha256: unknown): boolean {
@@ -310,6 +317,9 @@ export type ManagedParticipantControl = Readonly<{
   /** Qualified native family inventory covers this process incarnation only. */
   helpersCoverage?: 'current_family_incarnation'
   helperGeneration?: number
+  /** Optional root-only action counters since binding this native family.
+   * Local acceptance does not certify inference, delivery or useful work. */
+  familyHelperCalls?: Readonly<Record<string, number>>
   /** Native helper Session has no active turn or queued mailbox work. */
   helperRetirementEligible?: boolean
   helperMembers?: readonly Readonly<{ threadId: string; parentThreadId: string; custodyId: string; closed?: boolean; retirementOperationId?: string; finalCommandSequence?: number }>[]
@@ -391,7 +401,11 @@ export type ManagedParticipantCommandOperation = Readonly<{
   /** Exact expected source; native compares its privately retained effective command. */
   expectedSourceCommand?: string
 }> & (Readonly<{ action: 'poll' | 'readOperation'; custodyId?: string }> |
-  Readonly<{ action: 'write' | 'interrupt' | 'sigterm' | 'terminate'; custodyId: string }>)
+  Readonly<{ action: 'write' | 'interrupt' | 'sigterm' | 'terminate'; custodyId: string }> |
+  /** A single live calculation call, distinct from held administrative control.
+   * Native independently matches this identity and the original command. */
+  Readonly<{ action: 'interruptOwned'; custodyId: string; chars?: never
+    requester: Readonly<{ threadId: string; custodyId: string; turnId: string; callId: string }> }>)
 export type ManagedParticipantCommandOutcome = Readonly<{
   executionId: string
   custodyId: string
@@ -430,6 +444,8 @@ export type ManagedParticipantState = GoalEpochState & ManagedParticipantIdentit
   readErrors: readonly Readonly<{ source: 'thread' | 'goal' | 'control' | 'commands'; reason: string }>[]
   lifecycle: 'active' | 'parking' | 'retiring' | 'suspended' | 'retired'
   pendingOwnerOperations: number
+  /** Included in pendingOwnerOperations. Child observations settle independently of the root turn. */
+  pendingHelperCaptures?: number
   uncertainInputs: readonly string[]
   commands: readonly ManagedParticipantCommand[]
   /** Current Session coverage, acknowledged historical custody, or a partially recovered owner. */

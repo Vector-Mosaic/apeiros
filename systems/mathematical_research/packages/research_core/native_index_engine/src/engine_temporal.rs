@@ -296,6 +296,15 @@ impl PageIo for KeyView<'_, '_> {
     fn get(&mut self, id: u64) -> Result<Vec<u8>> {
         self.view.get(id)
     }
+    // The temporal segment walk uses the same ordered predecessor traversal
+    // as ordinary postings. Keep its single-use misses out of raw residency
+    // and close the overlay gap on both successful and failed walks.
+    fn get_ordered(&mut self, id: u64) -> Result<Vec<u8>> {
+        self.view.get_ordered(id)
+    }
+    fn end_ordered_reads(&mut self) {
+        self.view.end_ordered_reads()
+    }
     fn allocate(&mut self) -> Result<u64> {
         self.view.allocate()
     }
@@ -491,7 +500,9 @@ fn apply_planned(
     let prior_next_owner = state.compact.owners.next_id;
     let (prepared, mut cursor) = pending.seal(view, state)?;
     if let Some(mut history)=state.posting_segments.take(){
-        let changed=segment::write(view,state,&mut history,cut,cursor,prior_next_term,prior_next_owner);
+        let changed = segment::write(
+            view, state, &mut history, cut, cursor, prior_next_term, prior_next_owner, &prepared.heads,
+        );
         state.posting_segments=Some(history);
         changed?;
         return prepared.close();
@@ -861,32 +872,66 @@ fn selected_binding(
     owner: &[Value],
     row: &temporal::Row,
     cut: u64,
-) -> Result<(Vec<Value>, Binding)> {
+) -> Result<(Vec<Value>, BoundSource)> {
     let identity = target_identity(view, state, &row.value)?;
     if identity[..5] != owner[..] {
         return Err("temporal selected target owner differs".into());
     }
-    let binding = selected_occurrence(view, manifest, &identity, cut)?;
-    Ok((identity, binding))
+    let selected = selected_occurrence(view, manifest, &identity, cut)?;
+    Ok((identity, selected))
 }
 pub(super) fn selected_occurrence(
     view: &mut View<'_>, manifest: &Manifest, identity: &[Value], cut: u64,
-) -> Result<Binding> {
+) -> Result<BoundSource> {
     let binding = view
         .binding(manifest, identity)?
         .ok_or("historically selected native occurrence is absent")?;
+    select_source_at_cut(binding, cut, |binding| view.bound_source(binding))
+}
+fn select_source_at_cut(
+    binding: Binding, cut: u64, load: impl FnOnce(Binding) -> Result<BoundSource>,
+) -> Result<BoundSource> {
     if !binding.retained && !binding.current {
         return Err("historically selected occurrence has no source custody".into());
     }
-    let source = view.source(&binding)?;
-    if source.metadata["origin_commit"]
+    let selected = load(binding)?;
+    if selected.source.metadata["origin_commit"]
         .as_u64()
         .is_none_or(|born| born > cut)
     {
         return Err("historical head precedes its source creation".into());
     }
-    Ok(binding)
+    Ok(selected)
 }
+
+#[cfg(test)]
+#[test]
+fn selected_source_preserves_custody_birth_and_exact_loaded_block() {
+    let binding = Binding { source: "a".repeat(64), current: false, retained: true };
+    let inactive = Binding { retained: false, ..binding.clone() };
+    assert!(matches!(select_source_at_cut(inactive, 7, |_| panic!("inactive source read")),
+        Err(message) if message.contains("no source custody")));
+    assert!(matches!(select_source_at_cut(binding.clone(), 7, |_| Err("missing block".into())),
+        Err(message) if message == "missing block"));
+
+    for born in [json!(6), json!(7), json!(8), json!("7"), Value::Null] {
+        let source = Arc::new(SourceBlock {
+            r#type: "source-v2".into(), metadata: json!({"origin_commit": born}),
+            fields: BTreeMap::new(), ordinary_retained: vec![], ordinary_current: vec![],
+        });
+        let selected = select_source_at_cut(binding.clone(), 7, |binding| {
+            Ok(BoundSource { binding, source: Arc::clone(&source) })
+        });
+        if born == 6 || born == 7 {
+            let selected = selected.unwrap();
+            assert!(selected.binding == binding);
+            assert!(Arc::ptr_eq(&selected.source, &source));
+        } else {
+            assert!(matches!(selected, Err(message) if message.contains("precedes its source creation")));
+        }
+    }
+}
+
 fn intersection<I: OwnerKeyIo + ?Sized>(
     reader: &mut segment::Reader<'_, I>,
     terms: &[u64],
@@ -1162,7 +1207,7 @@ pub(super) fn read_at_cut(
         let owner = [scope.as_slice(), decoded.as_slice()].concat();
         let row = reader.get(head, &owner_key)?
             .ok_or("temporal membership has no selected head")?;
-        let (identity, binding) = selected_binding(reader.io()?.view, manifest, &state, &owner, &row, cut)?;
+        let (identity, selected) = selected_binding(reader.io()?.view, manifest, &state, &owner, &row, cut)?;
         let posting = vec![kind.clone(), identity[4].clone(), identity[5].clone()];
         let is_after = after
             .as_ref()
@@ -1174,7 +1219,7 @@ pub(super) fn read_at_cut(
         if is_after {
             if lexical {
                 if let Some(row) = reader.io()?.view.matched_posting(
-                    &binding,
+                    &selected,
                     posting,
                     directory[6].as_str().unwrap(),
                     &query,
@@ -1183,8 +1228,7 @@ pub(super) fn read_at_cut(
                     result.push(row);
                 }
             } else {
-                let source = reader.io()?.view.source(&binding)?;
-                let value = source
+                let value = selected.source
                     .ordinary_retained
                     .first()
                     .ok_or("historical selected source has no qualified inventory")?

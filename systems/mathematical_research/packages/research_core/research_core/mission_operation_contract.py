@@ -12,6 +12,12 @@ from __future__ import annotations
 from typing import Any, Iterable, Mapping, Sequence
 
 from .candidate_revision import CANDIDATE_IDENTITY_FIELDS
+from .comparison_evidence import (
+    COMPARISON_ACCOUNTS,
+    COMPARISON_ASPECTS,
+    SOURCE_COMPARISON_LOCATOR,
+    TRANSFER_ACCOUNT,
+)
 from .context_revision import (
     _validate_scientific_treatment,
     context_reference_key,
@@ -560,6 +566,18 @@ _CAPTURE_SCOPE = {
         _ADOPTED_ROOT_CAPTURE_SCOPE,
     ]
 }
+_COMPARISON_TEXT = {**_TEXT, "pattern": r"\S"}
+_SOURCE_COMPARISON = {
+    **_closed({
+        "citation": _COMPARISON_TEXT,
+        "edition": _nullable(_COMPARISON_TEXT),
+        "locator": _COMPARISON_TEXT,
+        **{key: _COMPARISON_TEXT for key in TRANSFER_ACCOUNT},
+        **{key: {**_COMPARISON_TEXT, "description": meaning}
+           for key, meaning in COMPARISON_ASPECTS.items()},
+    }, required=SOURCE_COMPARISON_LOCATOR),
+    "anyOf": [{"required": list(account)} for account in COMPARISON_ACCOUNTS],
+}
 _CAPTURE_ANNOTATION_INPUT = _closed(
     {
         "judgment": {"const": "reviewed_no_current_semantic_delta"},
@@ -959,7 +977,7 @@ def _root_query_schema(mode: str, properties: Mapping[str, Any], *, required: Se
 _DISCOVERY_COLLECTION = {**_enum("project", "shared-library", "mission-archive"),
     "description": "Select one reader. Project contains local work and acquired literature, shared-library contains published sources, mission-archive contains enrolled earlier research including working and corrected material. Keep the collection on reads and continuations. No claim or authority transfers."}
 _DISCOVERY_DELIVERY = {**_enum("early", "complete", "progressive"),
-    "description": "One collection waits by default. Multiple collections default to progressive delivery. Early shortens the wait after useful leads. A Mission hold can defer pending pages even on complete delivery. Pass result.coverage.resume unchanged as selection for the outstanding bound pages."}
+    "description": "Participant searches and continuations default to progressive delivery, even in one collection. Early shortens the wait after useful leads. Complete waits for replies unless a Mission hold intervenes. Pass result.coverage.resume as selection for pending bound pages. Change only delivery on that full selection to adjust the wait."}
 _DISCOVERY_QUERY_PROPERTIES = {
     "collection": _DISCOVERY_COLLECTION,
     "collections": {**_array(_DISCOVERY_COLLECTION, nonempty=True),
@@ -991,6 +1009,11 @@ def _discovery_selections(*, observation: bool) -> list[dict[str, Any]]:
             "query", "matching", "text_mode", "exclude", "bibliography", "revision_scope",
         )}
         query["collection"] = collection
+        # The published v1 observer chooses one reader. Its text query and
+        # batch semantics are independent of participant exploration guidance.
+        query["query"] = {**query["query"], "description":
+            "Text matching defaults to whitespace-separated literal terms; double quotes group an exact phrase. "
+            "No synonym inference. Inspect original mathematics before reliance."}
         query["matching"] = {**query["matching"], "description":
             "Single-reader observation defaults to text. Literal selects a whole substring. "
             "Description selects vector ranking. Combined adds literal matching to vector ranking."}
@@ -1205,13 +1228,11 @@ _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
                     "evidence_id": _EVIDENCE_RECORD_ID,
                     "capture_scopes": _array(_CAPTURE_SCOPE, nonempty=True),
                     "interpretation": _TEXT,
-                    "source_comparisons": {**_array(_closed({
-                        "citation": _TEXT, "edition": _nullable(_TEXT), "locator": _TEXT,
-                        "argument": _TEXT, "application": _TEXT, "consequence": _TEXT,
-                    }), nonempty=True), "description": (
-                        "Optional authored mathematical comparisons. Identify the source, edition (null if "
-                        "unknown) and passage. Explain the step, compatibility or attempted adaptation and "
-                        "what follows or fails. Cite a precise source ID when known. Verification is separate.")},
+                    "source_comparisons": {**_array(_SOURCE_COMPARISON, nonempty=True), "description": (
+                        "Optional authored comparisons. Cite the exact source or id@revision, edition "
+                        "(null if unknown) and part in locator. Supply argument, application and consequence "
+                        "for a transfer, or any relevant aspect, even just other_distinctions. Omit unknown "
+                        "aspects. Citation alone confers no dependency, verification or authority.")},
                     "scope": _TEXT,
                     "strength": _enum(*_DIRECT_EVIDENCE_STRENGTHS),
                     "limitations": _TEXTS,
@@ -2701,7 +2722,8 @@ _OPERATIONS = (
             "Create attributable Evidence by interpreting preserved material within your assignment. "
             f"For strength, choose one of {', '.join(_DIRECT_EVIDENCE_STRENGTHS)}. "
             "State the precise mathematical conclusion in interpretation and its hypotheses and range in scope. "
-            "Use optional source_comparisons for an adapted argument, inspiration or failed transfer. "
+            "Optional source_comparisons can describe a gain, an unresolved case, a changed rule, "
+            "a missing implication, shared inputs, an inspiration or an attempted transfer. "
             "Revising an existing Evidence identity requires its maintenance scope. Role1 or a holder "
             "of that scope can use rh_mission_organization grant_maintenance. A native helper can ask "
             "its parent to arrange the grant for the parent's participant or pass the revision to the maintainer. A distinct "
@@ -3040,6 +3062,15 @@ def validate_participant_research_read_result(value: Mapping[str, Any]) -> Mappi
     schema = {"oneOf": [
         _closed({**envelope, "mode": {"const": "usage"}, "result": _closed({
             "collections": _array({"type": "object"}),
+            # Optional execution-local projection added by the participant Host.
+            "open_discovery": _closed({
+                "offers": _array(_closed({
+                    "query_excerpt": _TEXT,
+                    "continue_request": _closed({"mode": {"const": "retrieve"}, "selection": {"type": "object"}}),
+                })),
+                "more": {"type": "boolean"},
+                "retention": _enum("available", "unconfirmed"),
+            }),
             "selection_schema": {"type": "object"},
             "source_families": _array(_enum(*RESEARCH_SOURCE_FAMILIES), nonempty=True),
             "authority": _TEXT,

@@ -9,6 +9,7 @@
 //! whole-cut temporal apply are bounded-memory single callbacks, not qualified
 //! wall-time bounds. Each role seals before its dependent successor phase.
 use super::save_refs::ReferenceFrontier;
+use super::engine_posting_segments::PostingIdentity;
 use super::*;
 use crate::native_save_scratch::{AssignmentMap, ChangeMap, Facts};
 
@@ -1105,15 +1106,14 @@ impl SaveApply {
             return Ok(());
         }
         let changes = ChangeMap::open(view.db, CURRENT.to_vec())?;
+        let Some(owner) = head.owner.get(..5) else {
+            return Err(fail("head facts owner lacks its subject"));
+        };
+        let identity = PostingIdentity::new(&owner[..4], &owner[4..])?;
         for (pair, [was, now]) in pairs {
             if was != now {
-                let parts = [
-                    &head.owner[..4],
-                    &[json!(pair.0), json!(pair.1), head.owner[4].clone()],
-                ]
-                .concat();
                 changes.add_change(
-                    model::encode_key(&parts)?,
+                    identity.key(&pair)?,
                     was.then(|| json!(true)),
                     now.then(|| json!(true)),
                 )?;
@@ -1146,24 +1146,18 @@ impl SaveApply {
             return Ok(());
         }
         let assignments = AssignmentMap::open(view.db, EVENTS.to_vec())?;
+        let Some(owner) = target.identity.get(..6) else {
+            return Err(fail("event facts target lacks its subject or revision"));
+        };
+        let identity = PostingIdentity::new(&owner[..4], &owner[4..])?;
         for (pair, [_, _, present, prior]) in pairs {
             let now = (target.new_current.is_some() && present != prior)
                 .then(|| json!(present));
-            let parts = [
-                &target.identity[..4],
-                &[
-                    json!(pair.0),
-                    json!(pair.1),
-                    target.identity[4].clone(),
-                    target.identity[5].clone(),
-                ],
-            ]
-            .concat();
             // Events remains unchanged until this complete ordered plan is
             // applied. Observe its actual preimage in that authenticated leaf
             // visit, preserving indexed-value acceptance without a second
             // per-key seek or a stricter inferred source-fact preimage.
-            assignments.add_assignment(model::encode_key(&parts)?, now)?;
+            assignments.add_assignment(identity.key(&pair)?, now)?;
             self.fact_after = Some(pair);
         }
         Ok(())
@@ -1194,27 +1188,37 @@ impl SaveApply {
         {
             return Err(fail("unowned scratch remains at apply completion"));
         }
-        let mut rows=view.db.prepare("SELECT length(key),key FROM temp.rhx_save_scratch WHERE namespace=? ORDER BY key LIMIT 128",&[Bind::Blob(&namespace)])?;
-        let mut keys = Vec::new();
-        while rows.step()? {
-            if rows.integer(0)? > pages::MAX_KEY_BYTES as u64 {
-                return Err(fail("cleanup key envelope differs"));
-            }
-            keys.push(rows.blob(1)?);
+        // The primary key is (namespace, key). Validate the same bounded
+        // prefix inside SQLite and copy just its last BLOB. Once every key
+        // in the prefix has passed the type and length checks, its upper
+        // bound identifies exactly that prefix in this private TEMP table.
+        let mut rows = view.db.prepare(
+            "SELECT count(*),max(length(key)),min(typeof(key)='blob'),max(key)
+             FROM (SELECT key FROM temp.rhx_save_scratch WHERE namespace=? ORDER BY key LIMIT 128)",
+            &[Bind::Blob(&namespace)],
+        )?;
+        if !rows.step()? {
+            return Err(fail("cleanup prefix returned no summary"));
         }
-        drop(rows);
-        if keys.is_empty() {
+        let count = rows.integer(0)?;
+        if count == 0 || count > 128 {
             return Err(fail("cleanup namespace changed unexpectedly"));
         }
-        let sql = format!(
-            "DELETE FROM temp.rhx_save_scratch WHERE namespace=? AND key IN ({})",
-            std::iter::repeat_n("?", keys.len())
-                .collect::<Vec<_>>()
-                .join(",")
-        );
-        let mut bindings = vec![Bind::Blob(&namespace)];
-        bindings.extend(keys.iter().map(|key| Bind::Blob(key)));
-        view.db.execute_exact(&sql, &bindings, keys.len() as u64)
+        if rows.integer(1)? > pages::MAX_KEY_BYTES as u64 {
+            return Err(fail("cleanup key envelope differs"));
+        }
+        if rows.integer(2)? != 1 {
+            return Err("expected SQLite BLOB".into());
+        }
+        let last = rows.blob(3)?;
+        if rows.step()? {
+            return Err(fail("cleanup prefix returned multiple summaries"));
+        }
+        drop(rows);
+        view.db.execute_exact(
+            "DELETE FROM temp.rhx_save_scratch WHERE namespace=? AND key<=?",
+            &[Bind::Blob(&namespace), Bind::Blob(&last)], count,
+        )
     }
 }
 

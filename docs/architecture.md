@@ -129,10 +129,46 @@ neither mathematical certainty nor permission to publish. The
 and [vocabulary](systems/mathematical_research/Vocabulary.md) define these
 distinctions.
 
+### How a result travels between investigations
+
+A researcher can send a specific colleague an exact reference, a possible
+use and what remains uncertain. The [researcher instructions](systems/mathematical_research/Instructions/Researcher.md)
+encourage a recipient to try the argument while its author keeps working.
+If it fails at a particular step, the recipient can ask for a weaker claim
+that would still suffice. The lead need not relay the conversation.
+
+When an estimate is consequential, the [comparison reader](../systems/mathematical_research/packages/research_core/research_core/scientific_comparison.py)
+can put the cited premise beside deductions that use it. A colleague can
+challenge a specific inference before anyone files a formal case. The reader
+exposes recorded links. Choosing a useful connection and judging the
+reasoning remain research decisions.
+
+### Who needs to know when a premise changes?
+
+Suppose an application cites the first version of a lemma. Its author later
+withdraws that version and proposes a repair. The citation still resolves to
+the version actually used. The reader can see its current standing and follow
+the separate repair. The [connection reader](../systems/mathematical_research/packages/research_core/research_core/scientific_connections.py)
+preserves the direction and location of each reference. The [change reader](../systems/mathematical_research/packages/research_core/research_core/decision_attention.py)
+can follow the earlier version to records that use it.
+
+The [Host](../systems/workstation_control/services/rh-mission-host/src/participant-decision-delivery.ts)
+distinguishes a declared dependency, a supporting argument and a historical
+mention. It routes a relevant change to current holders and, for selected
+objections and dependencies, their supervisors. A citation alone stays
+available for inspection. A fresh independent opening and a formal review
+have separate rules. A receipt records delivery. Deciding whether the
+objection invalidates a particular inference remains mathematical work.
+
+[Supervision can move](../systems/workstation_control/services/rh-mission-host/src/participant-supervision.ts)
+while a researcher retains the same work. A change of researcher uses
+succession instead. [Run the delivery tests](reproducing.md#follow-a-correction)
+to inspect both the notices and the cases in which they stay quiet.
+
 ## 4. Structured memory, comparison, and grouped hybrid Discovery
 
 The [native index](../systems/mathematical_research/packages/research_core/native_index_engine/src/lib.rs)
-maintains derived structures inside Store transactions; its local shared
+maintains derived structures inside Store transactions. Its local shared
 library is selected by path and SHA-256 digest.
 
 Beyond exact handle reads, the system supports structured scientific comparison and

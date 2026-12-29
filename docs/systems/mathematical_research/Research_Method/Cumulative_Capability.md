@@ -452,6 +452,33 @@ No inventory of sources, compulsory transfer or new classification is needed.
 
 ### Comparing what remains out of reach
 
+To tell what has changed, find the strongest applicable earlier conclusion
+under comparable conditions. Compare its reach with the new one. For
+instance, a method that covers fewer cases overall can be the first to
+handle a stubborn subfamily. Conversely, even complete coverage of a newly
+described population may follow from an elementary fact available all
+along. Match the underlying objects, assumptions and quantifiers before
+comparing counts. Where two descriptions use different resolutions, show
+how they correspond. Keep what remains undecided accessible for a further
+argument, including regimes or hypotheses for which no list of cases exists.
+
+The same question applies to a new method of proof, a construction, an
+impossibility result or an improvement in cost. What can we now do, and
+what became harder or requires stronger inputs? An independent derivation
+can establish reliability without enlarging the conclusion. A new operation
+can matter before it yields a stronger theorem. A promising investigation
+needs no advance evidence of success.
+
+An instructive way to challenge a reduction is to construct a second
+mathematical system. Keep precisely the information the proposed proof
+uses, and try to make the conclusion fail. Establish which hypotheses
+survive the change and in what sense. A valid example rules out the
+inference from those hypotheses alone in the demonstrated class. It may
+say little about the original target until someone identifies and uses a
+distinguishing property. A partial example can suggest that property even
+when it fails to refute the inference. Both the construction and the work
+of finding the difference can merit continuing investigation.
+
 An unresolved step can be a useful way into another investigation. Begin
 from what each argument would actually need, allowing either requirement
 to change under examination. Two results can share every preliminary lemma
@@ -945,6 +972,19 @@ resource, the capacity it supports and the Mission's ability or actual use at
 the claimed scope. This does not impose a compulsory benchmark, a comprehension
 receipt or a test after every epoch. It keeps evaluation precise enough to
 distinguish cumulative advantage from the appearance of continuity.
+
+When judging whether a change in organization accelerated transfer, compare
+what the receiving argument could establish before and after, on comparable
+assumptions. For a claim of verified use, measure elapsed time until both
+the relevant check and the actual application have taken place, in either
+order. Keep incomplete attempts, objections and reversals in view. Where
+the result arrived but the argument did not advance, ask what intervened.
+Someone may have lacked its proof, the authority to change the work, access
+to a needed calculation or a mathematical idea nobody yet possesses. Faster
+delivery alone addresses only some of these cases. Evaluate independent
+invention on its own merits and follow later uses when they arise. A rise
+in recorded applications at the expense of developing genuinely new
+capabilities can leave the Mission worse off.
 
 ## Context serves the method without defining all mathematical capability
 

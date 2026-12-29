@@ -4,18 +4,29 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { Worker } from 'node:worker_threads'
 
 import type { ManagedParticipantCommand, ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
+import type { ParticipantPublication } from './participant-state-files.js'
 import { ParticipantStateStore, isCollectionSettled, type ParticipantClosedNativeCustody, type ParticipantCodeModeCollection,
   type ParticipantCodeModeResolution, type ParticipantExecutionRecord, type ParticipantRecoveryReference } from './participant-state.js'
 
 const hash = (text: string): string => createHash('sha256').update(text).digest('hex')
 
-async function fixture(context: test.TestContext) {
+// The filesystem injection tests need to see individual calls. Run the same
+// publication body in this isolate for those tests only. All other fixtures
+// use the production worker, including physical faults and lost confirmations.
+class InspectableStore extends ParticipantStateStore {
+  protected override dispatchPublication(publication: ParticipantPublication): Promise<void> {
+    return this.writePublication(publication)
+  }
+}
+
+async function fixture(context: test.TestContext, Store = ParticipantStateStore) {
   const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-participant-state-'))
   context.after(async () => { await fs.promises.rm(directory, { recursive: true, force: true }) })
   const filename = path.join(directory, 'participants.json')
-  const store = new ParticipantStateStore(filename, 'mission-rh')
+  const store = new Store(filename, 'mission-rh')
   await store.load()
   return { directory, filename, store }
 }
@@ -116,7 +127,7 @@ test('an observed empty native helper inventory survives immutable payload publi
 })
 
 test('status changes reuse exact large input bytes and leave unrelated control records untouched', async context => {
-  const { filename, store } = await fixture(context)
+  const { filename, store } = await fixture(context, InspectableStore)
   const large = 'ζ(s): conditional argument; retain the exact assumptions.\n'.repeat(24000)
   await store.update(state => { state.executions.one = execution('one', large); state.executions.two = execution('two', large) })
   const first = await filesFor(filename, 'one')
@@ -275,9 +286,105 @@ test('single execution and whole-state edits share the same order and custody ch
   assert.deepEqual(await new ParticipantStateStore(filename, 'mission-rh').load(), previous)
 })
 
+test('worker exit fences the queued writer and never replays an uncertain publication', async context => {
+  const { filename, store } = await fixture(context)
+  await store.update(state => { state.executions.one = execution('one') })
+  const before = await fs.promises.readFile(filename)
+  const send = Worker.prototype.postMessage
+  let submissions = 0
+  const fault = context.mock.method(Worker.prototype, 'postMessage', function (this: Worker, request: { filename?: string }) {
+    if (request?.filename !== filename) return send.call(this, request)
+    submissions++
+    void this.terminate()
+  })
+  await Promise.all([
+    assert.rejects(store.updateExecution('one', e => { e.phase = 'starting' }), /worker exited without confirmation/),
+    assert.rejects(store.updateExecution('one', e => { e.phase = 'running' }), /requires reconciliation/),
+  ])
+  fault.mock.restore()
+  assert.equal(submissions, 1)
+  assert.throws(() => store.snapshot(), /requires reconciliation/)
+  assert.deepEqual(await fs.promises.readFile(filename), before)
+  assert.equal((await store.load()).executions.one!.phase, 'dispatch_prepared')
+  await store.updateExecution('one', e => { e.phase = 'suspended' })
+  assert.deepEqual((await new ParticipantStateStore(filename, 'mission-rh').readStoppedRecoveryState()).state, store.snapshot())
+})
+
+test('worker reports failed control cleanup after durable replacement and reload selects the actual index', async context => {
+  const { filename, store } = await fixture(context)
+  await store.update(state => { state.executions.one = execution('one') })
+  const { controlPath, payloadPath } = await filesFor(filename, 'one')
+  const original = await fs.promises.readFile(controlPath)
+  await fs.promises.writeFile(controlPath, 'fixture corruption')
+  await assert.rejects(store.updateExecution('one', e => { e.phase = 'running' }), /retained record content changed/)
+  await assert.rejects(store.update(() => {}), /requires reconciliation/)
+  const published = await filesFor(filename, 'one')
+  assert.notEqual(published.controlPath, controlPath)
+  assert.equal(published.control.control.phase, 'running')
+  assert.equal(published.payloadPath, payloadPath)
+  assert.equal(await fs.promises.readFile(controlPath, 'utf8'), 'fixture corruption')
+  await fs.promises.writeFile(controlPath, original)
+  assert.equal((await store.load()).executions.one!.phase, 'running')
+  await assert.rejects(fs.promises.lstat(controlPath), { code: 'ENOENT' })
+})
+
+test('suspending retries preserve the published timestamp only for the same pending hold and binding', async context => {
+  const { store, filename } = await fixture(context)
+  const original = execution('one')
+  original.nativeThreadId = 'root'
+  original.nativeCustodyId = 'owner'
+  original.phase = 'suspending'
+  original.lastNativeState = { state: 'retained_execution', pause_operation_id: 'hold',
+    participant: { executionId: 'one', threadId: 'root', control: { executionId: 'one', custodyId: 'owner' } } }
+  await store.update(state => { state.executions.one = original })
+  const publish = context.mock.method(store as unknown as { persist(...args: unknown[]): Promise<void> }, 'persist')
+  const park = (pause = 'hold', owner = 'owner') => store.recordSuspending('one', 'root', owner, pause)
+  const before = store.executionForPoll('one')!
+  const index = await fs.promises.readFile(filename)
+  await park()
+  assert.equal(publish.mock.callCount(), 0)
+  assert.equal(store.executionForPoll('one'), before)
+  assert.equal(before.updatedAt, original.updatedAt)
+  assert.deepEqual(await fs.promises.readFile(filename), index)
+
+  const phase = store.updateExecution('one', row => { row.phase = 'suspended' })
+  const recheck = park()
+  assert.equal(store.executionForPoll('one'), before)
+  await Promise.all([phase, recheck])
+  assert.equal(publish.mock.callCount(), 2)
+  assert.equal(store.executionForPoll('one')!.phase, 'suspending')
+  assert.notEqual(store.executionForPoll('one')!.updatedAt, before.updatedAt)
+  await park('next')
+  await park('hold', 'different-owner')
+  assert.equal(publish.mock.callCount(), 4)
+  const change = store.updateExecution('one', row => { row.nativeCustodyId = 'replacement' })
+  const current = park('hold', 'replacement')
+  await Promise.all([change, current])
+  assert.equal(publish.mock.callCount(), 6, 'the earlier hold belongs to the old native owner')
+  const finish = store.updateExecution('one', row => { row.phase = 'completed' })
+  const late = park()
+  await Promise.all([finish, late])
+  assert.equal(store.executionForPoll('one')!.phase, 'completed')
+  await assert.rejects(store.recordSuspending('unknown', 'root', 'owner', 'hold'), /Unknown execution identity/)
+})
+
+test('a pending park retry cannot skip the failed-publication fence', async context => {
+  const { store } = await fixture(context)
+  await store.update(state => {
+    state.executions.one = { ...execution('one'), nativeThreadId: 'root', nativeCustodyId: 'owner',
+      phase: 'suspending', lastNativeState: { pause_operation_id: 'hold',
+        participant: { executionId: 'one', threadId: 'root', control: { executionId: 'one', custodyId: 'owner' } } } }
+  })
+  context.mock.method(store as unknown as { persist(...args: unknown[]): Promise<void> }, 'persist',
+    async () => { throw new Error('unconfirmed publication') })
+  const first = store.updateExecution('one', row => { row.phase = 'suspended' })
+  const repeat = store.recordSuspending('one', 'root', 'owner', 'hold')
+  await Promise.all([assert.rejects(first, /unconfirmed publication/), assert.rejects(repeat, /requires reconciliation/)])
+})
+
 test('a single-execution publication fences both writers on either side of an uncertain index replacement', async context => {
   for (const replace of [false, true]) {
-    const { filename, store } = await fixture(context)
+    const { filename, store } = await fixture(context, InspectableStore)
     await store.update(state => { state.executions.one = execution('one'); state.executions.two = execution('two') })
     const otherRevision = store.executionRevision('two')
     const rename = fs.promises.rename.bind(fs.promises)
@@ -300,7 +407,7 @@ test('a single-execution publication fences both writers on either side of an un
 })
 
 test('every indexed control and input is durable before the new index becomes visible', async context => {
-  const { filename, store } = await fixture(context)
+  const { filename, store } = await fixture(context, InspectableStore)
   const rename = fs.promises.rename.bind(fs.promises)
   const open = fs.promises.open.bind(fs.promises)
   const synced = new Set<string>()
@@ -338,7 +445,7 @@ test('every indexed control and input is durable before the new index becomes vi
 })
 
 test('failure before index publication exposes neither half of a multi-execution change', async context => {
-  const { filename, store } = await fixture(context)
+  const { filename, store } = await fixture(context, InspectableStore)
   await store.update(state => { state.executions.one = execution('one'); state.executions.two = execution('two') })
   const before = await fs.promises.readFile(filename, 'utf8')
   const rename = fs.promises.rename.bind(fs.promises)
@@ -358,7 +465,7 @@ test('failure before index publication exposes neither half of a multi-execution
 })
 
 test('an uncertain reply after index replacement recovers the committed state before another update', async context => {
-  const { filename, store } = await fixture(context)
+  const { filename, store } = await fixture(context, InspectableStore)
   await store.update(state => { state.executions.one = execution('one') })
   const rename = fs.promises.rename.bind(fs.promises)
   const intercepted = context.mock.method(fs.promises, 'rename', async (source: fs.PathLike, destination: fs.PathLike) => {
@@ -924,7 +1031,7 @@ test('stopped collection recovery rejects changed originals and cannot rewrite p
 })
 
 test('runtime failure receipts keep distinct ordinal-zero shapes and cannot assert an acknowledgement', () => {
-  for (const runtimeFailure of ['start_rejected', 'stream_closed'] as const) {
+  for (const runtimeFailure of ['start_rejected', 'stream_closed', 'session_closed'] as const) {
     const rejected = runtimeFailure === 'start_rejected'
     const head: ParticipantCodeModeCollection = { custodyId: 'session', turnId: 'turn', callId: 'call',
       cellId: rejected ? null : 'g2:7', ordinal: 0, collected: false,

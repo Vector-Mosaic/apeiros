@@ -126,6 +126,63 @@ its proof. A capable agent can lead an inquiry whose present warrant has ended;
 a worthwhile inquiry can need a different holder; an appropriate holder can
 need only renewed context.
 
+## Changing supervision of existing research
+
+Role1 can place new work with the investigation that needs to make the decisions.
+When an existing researcher and its dependants would benefit from a different
+continuing executive, Role1 can change their supervision together. This choice
+can follow a shared obstacle, a new relationship or a change in where judgment
+is most needed. A busy communications channel or a count of direct reports
+alone cannot determine the placement. Direct escalation to Role1 remains open.
+
+Use `transfer_supervision` through the organization interface. Only effective
+Role1 can select the move. Read the active top-level researcher assignment and
+both active responsibilities. Supply the assignment ID, its `expected_revision`
+and `expected_payload_digest`, the `source_responsibility_id` and
+`destination_responsibility_id`, and the matching `expected_source_revision`,
+`expected_source_payload_digest`, `expected_destination_revision` and
+`expected_destination_payload_digest`. Select a different responsibility
+with a running executive. Describe the reason, obligations and shared work in
+the `reason`, `obligations` and `shared_work` fields. Include the live decisions,
+exact records to recover, open objections, affected calculations and other
+users where they matter. Identify what remains with each investigation.
+If there is no shared work, say so.
+
+The Mission Store checks authority and resolves the actual assignment family
+again at commit. It moves the whole ordinary subtree and the inspection of its
+participants in one transaction. Pending launches or preparatory successors
+in that family require prior resolution. A formal or closeout member excludes
+the family from this operation. An earlier preview reserves nothing. Recover
+an uncertain outcome by the original operation identity. A stale reference
+requires reconsidering the current assignment and both responsibilities.
+
+The Host declines a move with `recovery_unsettled` if an active participant
+in the family has a blocked or uncertain turn, or pending recovery from a stop.
+Resolve the block under the current executive, using ordinary succession if
+another holder must take over. When an organization direction is already
+settling on the same path, the later request can receive
+`overlapping_supervision`. Let the earlier direction settle. In both cases
+inspect the current family and responsibilities again before deciding whether
+the move still serves the research. Neither refusal pauses unrelated work.
+
+The researchers keep their holders, helpers, threads, calculations and
+instructions. Grants retain their grantees. Permissions scoped to membership
+use the current responsibility. Suspensions, ended work, independent holds and
+retirements retain their effects. The receiving executive can inspect the
+family, including the retained records of predecessor participants. Historical
+work and formal exclusions keep their original attribution. A transfer neither
+establishes a claim nor cancels another investigation's use of a calculation.
+
+The assignment's `supervision` field preserves the handoff, original operation,
+executives at transfer, and exact revision and digest of the prior assignment.
+The receiver can follow that revision through earlier changes and recover the
+underlying records with current permissions. A committed move establishes who
+can act. The Store reports delivery as `not_established`. Use actual delivery
+and inspect the affected work to judge whether the executive and researchers
+have the understanding they need. The current executive continues to own
+direction through a later succession. An earlier delivery receipt cannot give
+a former executive authority over the research.
+
 ## Active work and truthful lineage
 
 Active work remains connected to continuing responsibilities rather than solely

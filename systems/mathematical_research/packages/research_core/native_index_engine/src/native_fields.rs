@@ -700,14 +700,17 @@ pub(crate) fn query_positions_page<I: BlockIo + ?Sized>(
     let mut examined = after_position;
     let mut positions = Vec::new();
     let lower = blocks::gram_key(&first, examined.unwrap_or(0))?;
-    let candidates = blocks::range(
+    let candidates = blocks::range_through_prefix(
         io,
         m.grams.as_ref(),
         Some(&lower),
         examined.is_some(),
         MAX_CANDIDATES,
         blocks::CHUNK_BYTES,
+        Some(&lower[..lower.len() - 8]),
     )?;
+    let mut gram = String::with_capacity(12);
+    let mut key = Vec::with_capacity(22);
     // Candidate/output count and field memory are bounded. Per-candidate work
     // remains proportional to the caller's query length, including authenticated
     // positional intersection and exact literal verification. This is not a
@@ -729,12 +732,10 @@ pub(crate) fn query_positions_page<I: BlockIo + ?Sized>(
         let mut matches = true;
         for c in chars {
             if offset != 0 {
-                let gram: String = [a, b, c].iter().collect();
-                match blocks::get(
-                    io,
-                    m.grams.as_ref(),
-                    &blocks::gram_key(&gram, add(position, offset)?)?,
-                )? {
+                gram.clear();
+                gram.extend([a, b, c]);
+                blocks::write_gram_key(&mut key, &gram, add(position, offset)?)?;
+                match blocks::get(io, m.grams.as_ref(), &key)? {
                     Some(value) if value.is_empty() => (),
                     Some(_) => return Err(fail("gram record has a payload")),
                     None => {

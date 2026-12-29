@@ -107,6 +107,13 @@ struct BatchChoice {
     target: u64,
 }
 
+#[derive(Clone, Copy)]
+struct TurnRate {
+    rows: u64,
+    mean_tokens: f64,
+    useful_tokens_per_second: f64,
+}
+
 // A long population and live readers use the same non-preemptive adapter.
 // Calibrate again on resume: a persisted throughput winner from yesterday
 // says nothing about who is waiting today. Never trim an individual input
@@ -116,9 +123,16 @@ struct SharedTurns {
     sample: Option<(u64, f64)>,
     quiet: u32,
     last_size: u64,
+    reference: Option<TurnRate>,
+    probe: Option<TurnRate>,
+    plateau: bool,
 }
 
 impl SharedTurns {
+    // One ordinary foreground ranking turn on this adapter. This is a
+    // batching preference, not a timeout. Work continues between requests.
+    const RANKER_SECONDS: f64 = 1.0;
+
     fn request(&self, choice: &BatchChoice, lengths: &[u64]) -> u64 {
         if lengths.is_empty() {
             return choice.requested;
@@ -132,15 +146,9 @@ impl SharedTurns {
                 choice.requested
             };
         };
-        if self.quiet >= 2 {
-            return choice
-                .requested
-                .min(self.last_size.saturating_mul(2).max(1));
-        }
-        // Use the nearest fitting prefix to one ordinary shared ranker turn
-        // (~1s on this device). A whole long row can take longer. Do not
-        // wait between turns, discard work or change the underlying recipe.
-        let goal = tokens as f64 / seconds;
+        // Padded tokens predict occupancy, but only useful tokens count as
+        // delivered work. Even one whole row can occupy more than a turn.
+        let goal = Self::RANKER_SECONDS * tokens as f64 / seconds;
         let mut count = 0u64;
         for &longest in lengths.iter().take(choice.requested as usize) {
             if count > 0 && (count as f64 + 0.5) * longest as f64 > goal {
@@ -148,12 +156,85 @@ impl SharedTurns {
             }
             count += 1;
         }
-        count.max(1)
+        let ordinary = count.max(1);
+        let Some(base) = self.reference else {
+            return ordinary;
+        };
+        if self.quiet < 2 || !comparable_lengths(lengths[0] as f64, base.mean_tokens) {
+            return ordinary;
+        }
+        // A quiet exchange says we did not have to queue. A reader may
+        // still have waited the entire frame behind us. Only spend more
+        // than an ordinary turn on a probe or a demonstrated improvement.
+        let next = if self.plateau {
+            base.rows
+        } else if let Some(probe) = self.probe {
+            probe.rows
+        } else {
+            base.rows.saturating_mul(2)
+        };
+        ordinary.max(
+            next.min(choice.requested)
+                .min(self.last_size.saturating_mul(2)),
+        )
     }
 
-    fn observe(&mut self, response: &Value) -> Option<f64> {
+    fn learn(&mut self, current: TurnRate, service: f64) {
+        let Some(base) = self
+            .reference
+            .filter(|base| comparable_lengths(current.mean_tokens, base.mean_tokens))
+        else {
+            self.reference = Some(current);
+            self.probe = None;
+            self.plateau = false;
+            self.quiet = 1;
+            return;
+        };
+        if current.rows == base.rows {
+            // Recalibrate if the same work is now running in a different
+            // speed regime. A window tail at a smaller size is no such proof.
+            if !comparable_lengths(
+                current.useful_tokens_per_second,
+                base.useful_tokens_per_second,
+            ) {
+                self.plateau = false;
+                self.quiet = 1;
+            }
+            self.reference = Some(current);
+            self.probe = None;
+            return;
+        }
+        if current.rows < base.rows {
+            return;
+        }
+        // Keep efficient short batches on the ordinary Scheduler path. For
+        // longer turns require an improvement above small timing variations
+        // on TWO completed batches of this width. Never credit padded tokens
+        // or compare GPU time alone against a full durable completion.
+        if service > Self::RANKER_SECONDS {
+            if current.useful_tokens_per_second < 1.05 * base.useful_tokens_per_second {
+                self.plateau = true;
+                self.probe = None;
+                return;
+            }
+            if !self.probe.is_some_and(|prior| {
+                prior.rows == current.rows
+                    && comparable_lengths(prior.mean_tokens, current.mean_tokens)
+            }) {
+                self.probe = Some(current);
+                self.plateau = false;
+                return;
+            }
+        }
+        self.reference = Some(current);
+        self.probe = None;
+        self.plateau = false;
+    }
+
+    fn observe(&mut self, response: &Value, requested: u64) -> Option<f64> {
         self.sample = None;
         self.last_size = number(response, "completed");
+        let quiet = std::mem::take(&mut self.quiet);
         let run = &response["metrics"];
         let exchange = response["engine_metrics"]["embedding_exchange_seconds"].as_f64()?;
         let service = run["total_seconds"].as_f64()?;
@@ -165,15 +246,30 @@ impl SharedTurns {
             return None;
         }
         let excess = (exchange - service).max(0.0);
-        // This residual also includes transport. Ordinary local transfers
-        // cost milliseconds, while queued interactive calls take ~0.9s.
-        // Require two clear exchanges to avoid bouncing on a single gap.
-        self.quiet = if excess < 0.1 {
-            self.quiet.saturating_add(1)
+        self.sample = Some((padded, service));
+        let useful = number(run, "input_tokens");
+        let comparison = response["engine_metrics"]["comparison_seconds"].as_f64();
+        // Transport normally costs milliseconds. A queued reader, cold
+        // model load or short completion is not a fair performance trial.
+        if excess < 0.1
+            && run["model_load_seconds"].as_f64().unwrap_or_default() < 0.1
+            && completed == requested
+            && useful > 0
+            && useful <= padded
+            && let Some(wall) = comparison.filter(|t| t.is_finite() && *t >= service)
+        {
+            self.quiet = quiet.saturating_add(1);
+            self.learn(
+                TurnRate {
+                    rows: completed,
+                    mean_tokens: useful as f64 / completed as f64,
+                    useful_tokens_per_second: useful as f64 / wall,
+                },
+                service,
+            );
         } else {
-            0
-        };
-        self.sample = Some((padded, seconds));
+            self.probe = None;
+        }
         Some(excess)
     }
 }
@@ -750,6 +846,7 @@ struct Options {
     mission_root: Option<MissionRoot>,
     mission_cut: Option<i64>,
     selection: bool,
+    refresh_on_upkeep: bool,
     prepare_only: bool,
     status: bool,
     scan_batch: u64,
@@ -761,7 +858,10 @@ fn options(args: &[String]) -> Result<Options> {
     let mut i = 0;
     while i < args.len() {
         let key = args[i].as_str();
-        let flag = matches!(key, "--prepare-only" | "--status" | "--upkeep-selection");
+        let flag = matches!(
+            key,
+            "--prepare-only" | "--status" | "--upkeep-selection" | "--refresh-on-upkeep"
+        );
         if !matches!(
             key,
             "--database"
@@ -777,6 +877,7 @@ fn options(args: &[String]) -> Result<Options> {
                 | "--prepare-only"
                 | "--status"
                 | "--upkeep-selection"
+                | "--refresh-on-upkeep"
                 | "--project-id"
                 | "--mission-id"
                 | "--root-identity"
@@ -837,6 +938,19 @@ fn options(args: &[String]) -> Result<Options> {
         return Err(invalid("Unsupported --scope"));
     }
     let selection = values.contains_key("--upkeep-selection");
+    let refresh_on_upkeep = values.contains_key("--refresh-on-upkeep");
+    if refresh_on_upkeep
+        && (selection
+            || status
+            || values.contains_key("--prepare-only")
+            || scope != MISSION_SCOPE
+            || !values.contains_key("--expected-recipe-id")
+            || !values.contains_key("--expected-dimensions"))
+    {
+        return Err(invalid(
+            "Recent work requires an active Mission population and an explicit recipe and dimension pin",
+        ));
+    }
     let root_keys = [
         "--project-id",
         "--mission-id",
@@ -912,6 +1026,7 @@ fn options(args: &[String]) -> Result<Options> {
     };
     Ok(Options {
         expected_recipe,
+        refresh_on_upkeep,
         database: path("--database")?,
         config: if status && !values.contains_key("--embedding-config") {
             None
@@ -958,6 +1073,7 @@ fn options(args: &[String]) -> Result<Options> {
 }
 fn usage() -> Value {
     json!({"purpose":"Durably populate one explicitly scoped fixed discovery generation using the exact configured embedding recipe.",
+        "refresh_on_upkeep":"Optional --refresh-on-upkeep for an active internal_mission_retained job with both recipe preconditions. After durable batches, offer newer completed declarations of the same root one bounded numerical turn. These vectors never advance a population receipt. --max-batches counts both kinds.",
         "syntax":"rh-discovery-embed --database ABS --embedding-config ABS --population-id ID --index-id ID --snapshot N --log ABS [--scope external_latest_representations|internal_latest_complete_representations|internal_mission_retained] [--project-id ID --mission-id ID --root-identity ID --project-commit-cut N] [--prepare-only | --status] [--scan-batch-size N] [--max-batches N] [--format text|json]",
         "upkeep_selection":"rh-discovery-embed --upkeep-selection --database ABS --embedding-config ABS --index-id ID --scope internal_mission_retained --project-id ID --mission-id ID --root-identity ID --format json. Read-only. Resume an existing finite cohort first, otherwise return the latest completed feed declaration and deterministic population ID.",
         "recipe_precondition":"Optional pair for every mode: --expected-recipe-id ID --expected-dimensions N. With a configuration, both must match the loaded numerical configuration before any sidecar, index write or model process. Status also checks the stored population. Omit both for the existing invocation behavior.",
@@ -972,6 +1088,80 @@ fn usage() -> Value {
         "limitations":"ETA extrapolates measured work and is conditional, especially before longer-token regimes are measured. Full-run admission must separately establish practical completion and safe interruption.",
         "effects":"Writes only selected derived index, private computation checkpoint/lock and requested log; never Mission state or scientific admission."})
 }
+// The fixed population goes first on every restart. Its advancement, clock,
+// and checkpoint do not count a recent vector as a completed frozen input.
+// Separate measurements prevent short new material from obscuring measured
+// long-row behavior or forcing a fresh accelerator probe for each old frame.
+struct Refresh {
+    queue: rh_research_discovery::population::MissionRefresh,
+    scheduler: Scheduler,
+    turns: SharedTurns,
+    planning_per_token: f64,
+}
+
+impl Refresh {
+    fn serve(&mut self, engine: &Engine, files: &mut Files, population: &Value) -> Result<()> {
+        let start = Instant::now();
+        let preflight = self.queue.counts().is_empty();
+        self.queue.plan(engine)?;
+        let planning = start.elapsed().as_secs_f64();
+        let lengths = self.queue.counts();
+        if lengths.is_empty() && self.queue.examined == 0 {
+            return Ok(());
+        }
+        // Keep the original cut visible without counting the preceding
+        // frame's token, timing or insertion metrics a second time.
+        let population = json!({"population_id":population["population_id"],
+            "snapshot":population["snapshot"],"project_commit_cut":population["project_commit_cut"],
+            "completed_texts":population["completed_texts"],"remaining_texts":population["remaining_texts"],
+            "target_texts":population["target_texts"],"phase":population["phase"]});
+        if lengths.is_empty() {
+            return files.event(json!({"event":"refresh_scan","population":population,
+                "sources_examined":self.queue.examined,"wall_seconds":planning}));
+        }
+        if preflight {
+            self.planning_per_token = planning / lengths.iter().map(|n| *n as f64).sum::<f64>();
+        }
+        let choice = self.scheduler.choose(0, lengths);
+        let batch = self.turns.request(&choice, lengths);
+        let result = self.queue.embed(engine, batch as usize);
+        let elapsed = start.elapsed().as_secs_f64();
+        let mut recent = match result {
+            Ok(v) => v,
+            Err(e) if e.code == "cuda_out_of_memory" || e.code == "embedding_frame_limit" => {
+                if e.code == "cuda_out_of_memory" {
+                    self.scheduler.oom(&e, batch)?;
+                } else {
+                    self.scheduler.frame_limit(&e, batch)?;
+                }
+                return files.event(
+                    json!({"event":"refresh_reduced_batch","population":population,
+                  "code":e.code,"requested_batch_size":batch,"wall_seconds":elapsed}),
+                );
+            }
+            // In particular, propagate the original typed pressure result.
+            Err(e) => return Err(e),
+        };
+        if number(&recent, "completed") > 0 {
+            let share = self.planning_per_token * number(&recent["metrics"], "input_tokens") as f64;
+            recent["engine_metrics"]["comparison_seconds"] = json!(elapsed - planning + share);
+            let overhead = self.turns.observe(&recent, batch);
+            recent["engine_metrics"]["exchange_overhead_seconds"] = json!(overhead);
+            self.scheduler.succeeded(
+                &recent,
+                elapsed,
+                choice.target,
+                number(&recent, "batch_text_bytes"),
+            );
+        }
+        files.event(
+            json!({"event":"refresh_progress","population":population,"recent":recent,
+          "planning_seconds":planning,"sources_examined":self.queue.examined,
+          "requested_batch_size":batch,"wall_seconds":elapsed}),
+        )
+    }
+}
+
 fn work(options: Options) -> Result<i32> {
     let config: Option<EmbeddingConfig> = options
         .config
@@ -1118,16 +1308,26 @@ fn work(options: Options) -> Result<i32> {
             engine.shared_embedding_process(),
         )?;
         let initial_batches = scheduler.completed_batches;
+        let mut refresh = if options.refresh_on_upkeep {
+            Some(Refresh {
+                queue: engine.mission_refresh(&prepare)?,
+                scheduler: Scheduler::default(),
+                turns: SharedTurns::default(),
+                planning_per_token: 0.0,
+            })
+        } else {
+            None
+        };
+        let mut recent_batches = 0;
         let mut window: Option<TokenWindow> = None;
         let mut planning_cost_per_token = 0.0;
         while population["phase"] != "complete" {
             if STOP_REQUESTED.load(Ordering::Relaxed) {
                 return Ok(130);
             }
-            if options
-                .max_batches
-                .is_some_and(|max| scheduler.completed_batches - initial_batches >= max)
-            {
+            if options.max_batches.is_some_and(|max| {
+                scheduler.completed_batches - initial_batches + recent_batches >= max
+            }) {
                 files.event(
                     json!({"event":"qualification_batch_boundary","population":population}),
                 )?;
@@ -1216,7 +1416,7 @@ fn work(options: Options) -> Result<i32> {
                             json!(elapsed - planning_seconds + apportioned);
                     }
                     if let Some(turns) = sharing.as_mut().filter(|_| ordered_turn) {
-                        let transport_and_queue = turns.observe(&response);
+                        let transport_and_queue = turns.observe(&response, batch);
                         if let Some(timing) = response["engine_metrics"].as_object_mut() {
                             timing.insert(
                                 "exchange_overhead_seconds".into(),
@@ -1226,6 +1426,13 @@ fn work(options: Options) -> Result<i32> {
                                 "population_before_interleaving".into(),
                                 json!(choice.requested),
                             );
+                            timing.insert("shared_turn".into(), json!({
+                                "quiet_exchanges": turns.quiet,
+                                "reference_rows": turns.reference.map(|r| r.rows),
+                                "reference_input_tokens_per_second": turns.reference.map(|r| r.useful_tokens_per_second),
+                                "probe_rows": turns.probe.map(|r| r.rows),
+                                "plateau": turns.plateau
+                            }));
                         }
                     }
                     scheduler.succeeded(&response, elapsed, choice.target, bytes);
@@ -1236,6 +1443,21 @@ fn work(options: Options) -> Result<i32> {
                         "wall_seconds":elapsed,"next_batch_size":scheduler.next_batch,"estimated_fitting_padded_tokens":scheduler.fitting_tokens,
                         "estimate":scheduler.estimate(remaining)}))?;
                     population = response;
+                    if let Some(extra) = refresh.as_mut()
+                        && completed > 0
+                        && population["phase"] == "embedding"
+                        && !STOP_REQUESTED.load(Ordering::Relaxed)
+                        && options.max_batches.is_none_or(|bound| {
+                            scheduler.completed_batches - initial_batches + recent_batches < bound
+                        })
+                    {
+                        let interleaved = Instant::now();
+                        extra.serve(&engine, &mut files, &population)?;
+                        // Include elapsed work in the next old-cut forecast,
+                        // but never credit it with retiring old bytes.
+                        scheduler.measured_seconds += interleaved.elapsed().as_secs_f64();
+                        recent_batches = extra.scheduler.completed_batches;
+                    }
                 }
                 Err(error) if error.code == "cuda_out_of_memory" => {
                     scheduler.oom(&error, batch)?;
@@ -1353,37 +1575,107 @@ mod tests {
             "cuda_memory":{"allocated_bytes":1000,"reserved_bytes":1000,
                 "peak_allocated_bytes":1000+n*longest,"free_bytes":available}}})
     }
+    fn shared_report(n: u64, length: u64, service: f64, excess: f64) -> Value {
+        json!({"completed":n,"metrics":{"total_seconds":service,
+            "inference_seconds":service*0.98,"input_tokens":length*n,"padded_tokens":length*n},
+            "engine_metrics":{"embedding_exchange_seconds":service+excess,
+                "comparison_seconds":service+excess+0.002}})
+    }
     #[test]
-    fn shared_population_responds_to_other_work_without_an_inherited_size_or_rate_limit() {
+    fn shared_population_rejects_quiet_long_frames_with_no_useful_gain() {
+        // A resumed throughput target can be much wider than one shared turn.
+        // Exercise the real observed 32- and 40-row service costs as well as
+        // the first two-row probe on the same nearly linear service curve.
+        let choice = BatchChoice {
+            requested: 40,
+            target: 40,
+        };
+        let rows = [10575; 40];
+        for (width, service) in [(2, 52.21 / 20.), (32, 41.52), (40, 52.21)] {
+            let mut turns = SharedTurns::default();
+            for _ in 0..2 {
+                assert_eq!(turns.request(&choice, &rows), 1);
+                turns.observe(&shared_report(1, 10575, 1.28, 0.005), 1);
+            }
+            assert_eq!(turns.request(&choice, &rows), 2);
+            turns.observe(&shared_report(width, 10575, service, 0.005), width);
+            for _ in 0..20 {
+                assert_eq!(turns.request(&choice, &rows), 1);
+                turns.observe(&shared_report(1, 10575, 1.28, 0.005), 1);
+            }
+            assert!(turns.plateau);
+            // A different sustained service rate permits a new probe.
+            for _ in 0..2 {
+                assert_eq!(turns.request(&choice, &rows), 1);
+                turns.observe(&shared_report(1, 10575, 2.05, 0.005), 1);
+            }
+            assert_eq!(turns.request(&choice, &rows), 2);
+        }
+    }
+    #[test]
+    fn shared_turn_gain_needs_useful_tokens_and_durable_time() {
+        let choice = BatchChoice {
+            requested: 32,
+            target: 32,
+        };
+        for adjustment in ["padding", "commit", "partial", "load"] {
+            let mut turns = SharedTurns::default();
+            for _ in 0..2 {
+                turns.observe(&shared_report(1, 10000, 1.28, 0.005), 1);
+            }
+            let mut candidate = shared_report(2, 10000, 2.30, 0.005);
+            let mut requested = 2;
+            match adjustment {
+                "padding" => candidate["metrics"]["input_tokens"] = json!(18000),
+                "commit" => candidate["engine_metrics"]["comparison_seconds"] = json!(2.60),
+                "partial" => requested = 4,
+                "load" => candidate["metrics"]["model_load_seconds"] = json!(0.7),
+                _ => unreachable!(),
+            };
+            turns.observe(&candidate, requested);
+            assert_eq!(turns.request(&choice, &[10000; 32]), 1, "{adjustment}");
+            assert!(turns.probe.is_none());
+            assert_eq!(turns.reference.unwrap().rows, 1);
+        }
+    }
+    #[test]
+    fn shared_population_grows_after_confirmed_gains_and_yields_to_readers() {
         let mut turns = SharedTurns::default();
         let choice = BatchChoice {
             requested: 62,
             target: 62,
         };
         let rows = [10575; 62];
-        let report = |n: u64, excess: f64| {
-            let service = n as f64 * 0.8;
-            json!({"completed":n,"metrics":{"total_seconds":service,
-                "inference_seconds":service-0.01,"padded_tokens":10575*n},
-                "engine_metrics":{"embedding_exchange_seconds":service+excess}})
-        };
         assert_eq!(turns.request(&choice, &[]), 62);
         assert_eq!(turns.request(&choice, &rows), 1);
         for &size in &[62, 1, 1] {
-            assert!(turns.observe(&report(size, 0.93)).is_some());
+            assert!(
+                turns
+                    .observe(&shared_report(size, 10575, size as f64 * 0.8, 0.93), size)
+                    .is_some()
+            );
             assert_eq!(turns.request(&choice, &rows), 1);
             assert!(turns.request(&choice, &[1024; 62]) > 10);
         }
-        turns.observe(&report(1, 0.004));
+        turns.observe(&shared_report(1, 10575, 0.8, 0.004), 1);
         assert_eq!(turns.request(&choice, &rows), 1);
-        for n in [1, 2, 4, 8, 16, 32, 62] {
-            turns.observe(&report(n, 0.005));
+        turns.observe(&shared_report(1, 10575, 0.8, 0.004), 1);
+        for (n, service) in [(2, 1.4), (4, 2.4), (8, 4.), (16, 7.), (32, 12.)] {
+            assert_eq!(turns.request(&choice, &rows), n);
+            turns.observe(&shared_report(n, 10575, service, 0.005), n);
+            // No doubling through a single fast measurement.
+            assert_eq!(turns.request(&choice, &rows), n);
+            turns.observe(&shared_report(n, 10575, service, 0.005), n);
             assert_eq!(turns.request(&choice, &rows), (2 * n).min(62));
         }
-        turns.observe(&report(62, 0.9));
+        turns.observe(&shared_report(62, 10575, 49.6, 0.9), 62);
         assert_eq!(turns.request(&choice, &rows), 1);
+        // A new, shorter shape takes the ordinary batching path even after
+        // contention and is not pinned to the last long-row measurement.
+        turns.observe(&shared_report(1, 100, 0.01, 0.93), 1);
+        assert_eq!(turns.request(&choice, &[100; 62]), 62);
         // Do not disable efficient batching for other adapter generations.
-        assert!(turns.observe(&completed(1, 100, 10000)).is_none());
+        assert!(turns.observe(&completed(1, 100, 10000), 1).is_none());
         assert_eq!(turns.request(&choice, &rows), 62);
     }
 

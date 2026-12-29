@@ -1,8 +1,10 @@
-"""Private Linux Host-owned preloader; each request runs in a fresh process.
+"""Private Linux Host-owned processes; each request runs in a fresh process.
 
-The parent retains only code and immutable schema/Unicode declarations. It never
-opens a workspace, loads a native extension, executes an owner request, or holds
-a transaction. Request/response files retain the existing CLI custody protocol.
+The parent can pin the admitted v4 code and its anonymous run hints alongside
+immutable declarations. It never registers a SQLite extension, opens a workspace,
+executes an owner request, or holds a transaction. Request/response files retain
+the existing CLI custody protocol. The optional WAL lifetime process is a
+separate Host child with no requests, descendants or shared database handles.
 """
 from __future__ import annotations
 
@@ -23,6 +25,7 @@ MAX_FRAME = 256 * 1024
 TAIL_CHARACTERS = 32768
 _ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 _LIBC = None
+_RELEASE_ROOT = Path(__file__).resolve().parents[5]
 _CHILD_CONTROL = ContextVar("bridge_child_control", default=None)
 _PACK_GATE = ContextVar("bridge_pack_gate", default=None)
 _DISCOVERY_CONTROL = ContextVar("bridge_discovery_control", default=None)
@@ -33,16 +36,14 @@ def discovery_pause_probe():
     return _DISCOVERY_CONTROL.get()
 
 
-def _discovery_parked(runtime, mission, workspace):
-    # Read the Host's atomic snapshot only while waiting for reader I/O.
-    # A missed hint leaves the original wait intact. Never consult science,
-    # request parameters, user-supplied paths or an operator command here.
+def _pause_state(runtime, mission, workspace):
+    """True for held, False for open, None if the Host hint is unavailable."""
     try:
         folder = os.open(runtime / "participant-control", os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
         try:
             owner = os.fstat(folder)
             if owner.st_uid != os.geteuid() or owner.st_mode & 0o022:
-                return False
+                return None
             fd = os.open("state.json", os.O_NOFOLLOW | os.O_RDONLY | os.O_NONBLOCK, dir_fd=folder)
         finally:
             os.close(folder)
@@ -50,18 +51,26 @@ def _discovery_parked(runtime, mission, workspace):
             meta = os.fstat(fd)
             if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid()
                     or meta.st_mode & 0o022 or not 0 < meta.st_size <= MAX_FRAME):
-                return False
+                return None
             state = json.loads(stream.read(MAX_FRAME + 1))
-        return (isinstance(state, dict) and type(state.get("schema_version")) is int
+        if (isinstance(state, dict) and type(state.get("schema_version")) is int
                 and state["schema_version"] == 1 and state.get("mission_id") == mission
                 and state.get("workspace_root") == workspace and type(state.get("revision")) is int
                 and state["revision"] > 0 and isinstance(state.get("pauses"), list)
-                and bool(state["pauses"]) and all(
+                and all(
                     isinstance(pause, dict) and pause.get("reason") in ("quota", "operator", "maintenance")
                     and isinstance(pause.get("operation_id"), str) and bool(pause["operation_id"])
-                    for pause in state["pauses"]))
+                    for pause in state["pauses"])):
+            return bool(state["pauses"])
     except (OSError, ValueError, RecursionError):
-        return False
+        pass
+    return None
+
+
+def _discovery_parked(runtime, mission, workspace):
+    # Unknown does not cancel an existing interactive search. By contrast,
+    # the optional background inventory reader requires affirmative availability.
+    return _pause_state(runtime, mission, workspace) is True
 
 
 class _PackInterrupted(BaseException):
@@ -103,6 +112,49 @@ def _require_single_thread():
         raise RuntimeError("bridge preloader must have exactly one OS thread")
 
 
+def run_wal_lifetime(*, workspace_root, project_id, mission_id, parent_pid):
+    """Keep SQLite's WAL index attached between request processes, until EOF."""
+    from contextlib import ExitStack, closing
+    from .release_native_runtime import release_native_environment
+    from .workspace_paths import WorkspacePaths
+    from .workspace_schema import open_snapshot_connection, verify_connection_profile
+
+    if not sys.platform.startswith("linux") or parent_pid <= 1:
+        return 1
+    _parent_death(parent_pid, signal.SIGKILL)
+    for fd in (0, 1):
+        mode = os.fstat(fd).st_mode
+        if not (stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)):
+            return 1
+    with selectors.DefaultSelector() as selector, ExitStack() as resources:
+        selector.register(0, selectors.EVENT_READ)
+        if selector.select(0):  # Already held or shutting down during import.
+            return 0 if not os.read(0, 1) else 1
+        with release_native_environment(_RELEASE_ROOT):
+            paths = WorkspacePaths.from_root(workspace_root)
+            paths.revalidate_physical(require_root=True, require_database=True)
+            connection = resources.enter_context(closing(open_snapshot_connection(paths.database)))
+            verify_connection_profile(connection)
+            # Physical attachment only. No Store, caller, grants, authorizing
+            # snapshot or scientific results are requested or made available.
+            # Autocommit alone would not rule out a cursor still on a row.
+            with closing(connection.cursor()) as cursor:
+                cursor.execute(
+                    "SELECT 1 FROM workspace_metadata WHERE singleton = 1 "
+                    "AND project_id = ? AND root_identity = ? AND operating_mode = 'mission_runtime' "
+                    "AND lifecycle = 'active' AND current_writer_epoch IS NOT NULL "
+                    "AND EXISTS (SELECT 1 FROM mission_head WHERE object_id = ?)",
+                    (project_id, paths.root_identity, mission_id),
+                )
+                if len(cursor.fetchall()) != 1:
+                    return 1
+            if connection.in_transaction:
+                return 1
+        # No SQL, polling, command protocol or new work after readiness.
+        os.write(1, b"R")
+        return 0 if not os.read(0, 1) else 1
+
+
 def _warm_immutable_setup():
     from importlib import import_module
     from .native_store import casefold_configuration
@@ -129,6 +181,54 @@ def _warm_immutable_setup():
         # generation. Only the registered migration digests survive the fork.
         registered_schema_contract(schema_version)
     # All schema builder :memory: connections have closed before any fork.
+
+
+def _prepare_run_hints():
+    """Pin optional v4 acceleration without carrying a request into a fork."""
+    from . import native_store
+    from .release_native_runtime import release_native_environment
+
+    try:
+        with release_native_environment(_RELEASE_ROOT):
+            installed = native_store._INSTALLED_RUNTIME_COMPATIBILITY.get()
+            if installed is None:
+                # An explicit staging library/hash alone cannot select v4.
+                digest = os.environ.get("RH_NATIVE_INDEX_SHA256")
+                writer = native_store.admitted_writer(writer_native_sha256=digest)
+                if (writer is None or writer["format_id"] != native_store.POSTING_SEGMENT_FORMAT_ID
+                        or native_store.admitted_reader(reader_native_sha256=digest) is not None):
+                    return None
+            elif type(installed) is not native_store.InstalledPostingSegmentUpgrade:
+                return None
+            library = Path(os.environ["RH_NATIVE_INDEX_LIBRARY"])
+            native_store._admission_custody(library, kind="run hints")
+            # Load by inode without teaching the loader the child's canonical
+            # pathname. A later replacement there must not resolve to old code.
+            with library.open("rb") as stream:
+                native_store.admitted_library()
+                if not os.path.samestat(os.fstat(stream.fileno()), library.lstat()):
+                    return None
+                handle = ctypes.CDLL(f"/proc/self/fd/{stream.fileno()}")
+            # Only a sealed installed v4 release selects a warm inventory.
+            # The file and native library descriptor are closed before fork.
+            # Missing or older hooks must not disable the independent run hints.
+            if installed is not None and "RHX_FROZEN_ORDINARY_OWNER_SET_PATH" in os.environ:
+                try:
+                    parse = handle.rhx_prepare_ordinary_inventory
+                    parse.argtypes = ()
+                    parse.restype = ctypes.c_int
+                    parse()
+                except (AttributeError, OSError, TypeError, ValueError, ctypes.ArgumentError):
+                    pass
+        # No descriptor or request-local admission survives into the hints hook.
+        prepare = handle.rhx_prepare_run_hints
+        prepare.argtypes = ()
+        prepare.restype = ctypes.c_int
+        return handle if prepare() == 1 else None
+    except (AttributeError, OSError, TypeError, ValueError, RecursionError):
+        # A miss changes only acceleration. Every child still authenticates
+        # the release, its bytes, the actual Store and its own authority.
+        return None
 
 
 def _write_frame(value):
@@ -268,10 +368,17 @@ def run_worker(dispatch, *, workspace_root, project_id, mission_id,
     if type(parent_pid) is not int or parent_pid <= 1 or parent_pid != os.getppid():
         raise ValueError("bridge preloader parent binding differs")
     _parent_death(parent_pid)
+    from .mission_inventory_audit import InventoryAudit
+    from .mission_inventory_restart import RestartInventory
+    _run_hints = None
     if warm:
         _warm_immutable_setup()
+        _run_hints = _prepare_run_hints()  # Pin the handle through the last fork.
     _require_single_thread()
 
+    restart = RestartInventory(_run_hints, workspace_root, project_id, mission_id, runtime, _RELEASE_ROOT)
+    restart.restore()
+    audit = InventoryAudit(_run_hints, workspace_root, project_id, mission_id, runtime, _RELEASE_ROOT)
     selector = selectors.DefaultSelector()
     wake_read, wake_write = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
     previous_wakeup = signal.set_wakeup_fd(wake_write)
@@ -300,6 +407,7 @@ def run_worker(dispatch, *, workspace_root, project_id, mission_id,
         closing[0] = True
         if not admission_closed:
             admission_closed = True
+            audit.stop()
             try:
                 selector.unregister(0)
             except KeyError:
@@ -505,7 +613,9 @@ def run_worker(dispatch, *, workspace_root, project_id, mission_id,
                         raise ValueError("unknown bridge control frame")
                 if len(buffer) >= MAX_FRAME:
                     raise ValueError("partial bridge frame exceeds private bound")
+            had_work = bool(children)
             complete_ready()
+            audit.poll(work=had_work and not closing[0])
         return 1 if failed else 0
     except BaseException:
         failed = True
@@ -543,6 +653,9 @@ def run_worker(dispatch, *, workspace_root, project_id, mission_id,
                 if (item["status"] is not None
                         and item["stderr_closed"] and item["control_closed"]):
                     del children[identity]
+        audit.close()
+        if not failed:
+            restart.save()
         selector.close()
         for descriptor in (wake_read, wake_write):
             os.close(descriptor)

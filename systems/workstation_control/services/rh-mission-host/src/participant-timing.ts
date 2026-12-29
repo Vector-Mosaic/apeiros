@@ -33,7 +33,7 @@ const actions = new Map<string, readonly string[]>([
   ['rh_mission_organization', ['usage', 'read', 'list', 'original_operation', 'preview_opening', 'peer_discuss', 'commission_intermediate_review', 'commission_a1_review',
     'open_intermediate_admission_case', 'submit_intermediate_review',
     'establish_investigation', 'revise_investigation', 'assign_work', 'revise_assignment', 'set_work_state',
-    'prepare_successor', 'transfer_responsibility', 'grant_maintenance', 'revoke_maintenance']],
+    'prepare_successor', 'transfer_responsibility', 'transfer_supervision', 'grant_maintenance', 'revoke_maintenance']],
   ['rh_mission_peer_discuss', ['usage', 'begin', 'exchange', 'close']],
   ['rh_mission_message', ['usage', 'send', 'read', 'list', 'attention_note', 'pack_files', 'unpack_files']],
   ['rh_mission_inspect', ['usage', 'organization', 'activity', 'snapshot', 'content', 'history', 'history_content']],

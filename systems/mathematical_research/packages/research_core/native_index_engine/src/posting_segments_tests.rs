@@ -2,6 +2,8 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 #[path = "posting_segments_scale.rs"]
 mod scale;
+#[path = "posting_segments_hint_tests.rs"]
+mod hints;
 
 #[derive(Default)]
 struct Mem {
@@ -268,12 +270,15 @@ fn normal_merge_preserves_binary_order_and_exact_stamp_suffixes() {
     assert!(compare_normal_step(&seed, inputs.clone()).1.unwrap());
     // The first key fills all outstanding bits. All later keys must still
     // have validated coordinates, values, cut bounds and physical output.
+    inputs.output = Run::fresh(true);
     inputs.output.filter.fill(255);
     let bit = stamp(&[])[0];
     inputs.output.filter[bit / 8] &= !(1 << (bit % 8));
     let (done, result) = compare_normal_step(&seed, inputs);
     assert!(result.unwrap());
     assert!(done.output.filter.iter().all(|&b| b == 255));
+    let bits = done.output.hint.as_ref().unwrap();
+    assert!(keys.iter().all(|k| bits.possible(full_stamp(k))));
 }
 
 #[test]

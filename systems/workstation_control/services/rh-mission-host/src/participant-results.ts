@@ -15,6 +15,23 @@ const HANDLE = /^(?:result\.[0-9a-f]{64}|opening-result\.[0-9a-f]{8}-[0-9a-f]{4}
 const SHA256 = /^[0-9a-f]{64}$/
 const utf8 = new TextDecoder('utf-8', { fatal: true })
 
+// Only these deterministic mistakes identify a page call that cannot advance.
+// File, binding and integrity errors must keep their unresolved custody semantics.
+const PAGE_REQUEST_ISSUES = {
+  participant_page_request_invalid: 'Expected exactly a private handle and a nonnegative integer byte offset.',
+  participant_page_offset_invalid: 'This offset is not a page boundary. Do not infer byte offsets from string length.',
+  participant_page_already_complete: 'The final next_offset equals total_bytes. There is no page at that offset.',
+}
+
+export class ParticipantPageRequestError extends Error {
+  constructor(readonly code: keyof typeof PAGE_REQUEST_ISSUES) {
+    super(PAGE_REQUEST_ISSUES[code] +
+      ' Stop on read_failed or complete=true. Only continue a host_private_json_pages reply with complete=false.' +
+      ' In Code Mode use JSON.parse(await tools.rh_mission_page({handle:page.handle,offset:page.next_offset})).' +
+      ' To reread, use its handle with offset 0. tools.rh_mission_research_read already assembles pages.')
+  }
+}
+
 type Page = Readonly<{ offset: number; length: number; sha256: string }>
 type ResultOrigin = Readonly<{
   binding: ParticipantBinding
@@ -91,7 +108,7 @@ function handle(value: unknown): string {
   return result
 }
 
-function resultHandle(owner: ParticipantBinding, operationId: string): string {
+export function resultHandle(owner: ParticipantBinding, operationId: string): string {
   return `result.${sha256(JSON.stringify([bindingKey(owner), operationId]))}`
 }
 
@@ -345,6 +362,34 @@ export class ParticipantResultCustody {
     return { handle: name, operationId, payloadSha256: header.payloadSha256, totalBytes: header.totalBytes }
   }
 
+  /** Stream references from a dedicated custody namespace. A directory entry
+   * is never a grant. Check the exact recipient and header, and require the
+   * ordinary readComplete check before disclosing any part of the payload.
+   * A damaged header leaves a gap without hiding other usable references. */
+  async *retainedReferences(caller: ParticipantBinding): AsyncGenerator<RetainedParticipantResult | null> {
+    const owner = binding(caller)
+    let directory: string
+    try { directory = await this.ownerDirectory(owner, false) }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+      throw error
+    }
+    for await (const entry of await fs.promises.opendir(directory)) {
+      const name = /^(result\.[a-f0-9]{64})\.json-page$/.exec(entry.name)?.[1]
+      if (!name) continue
+      // A concurrently answered question can already have retired this offer.
+      let opened: OpenResult
+      try { opened = await this.open(name, owner) }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') yield null
+        continue
+      }
+      const { operationId, payloadSha256, totalBytes } = opened.header
+      await opened.file.close()
+      yield { handle: name, operationId, payloadSha256, totalBytes }
+    }
+  }
+
   /** Read an original full response for owner reconciliation, never a current-state requery. */
   async readComplete(nameValue: string, caller: ParticipantBinding, expectedPayloadSha256: string): Promise<JsonObject> {
     const owner = binding(caller)
@@ -415,7 +460,8 @@ export class ParticipantResultCustody {
     const opened = await this.open(name, owner)
     try {
       const page = opened.header.pages.find((candidate) => candidate.offset === offset)
-      if (!page) throw new Error('Participant result offset must be an exact page boundary')
+      if (!page) throw new ParticipantPageRequestError(offset === opened.header.totalBytes
+        ? 'participant_page_already_complete' : 'participant_page_offset_invalid')
       const body = await readExactly(opened.file, page.length, opened.bodyOffset + offset)
       if (sha256(body) !== page.sha256 || !sameFile(opened.stat, await opened.file.stat())) {
         throw new Error('Participant result bytes changed after original custody')
@@ -440,12 +486,14 @@ export class ParticipantResultCustody {
 
   async read(request: unknown, caller: ParticipantBinding): Promise<JsonObject> {
     const owner = binding(caller)
-    if (!record(request) || !exactKeys(request, ['handle', 'offset']) ||
-        !Number.isSafeInteger(request.offset) || (request.offset as number) < 0) {
-      throw new Error('Participant page request must contain only an exact handle and byte offset')
+    if (!record(request) || !exactKeys(request, ['handle', 'offset'])) {
+      throw new ParticipantPageRequestError('participant_page_request_invalid')
     }
-    const name = handle(request.handle)
-    return this.serialized(`${bindingKey(owner)}\0${name}`, () => this.readPage(name, request.offset as number, owner))
+    const { handle: name, offset } = request
+    if (typeof name !== 'string' || !HANDLE.test(name) || typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) {
+      throw new ParticipantPageRequestError('participant_page_request_invalid')
+    }
+    return this.serialized(`${bindingKey(owner)}\0${name}`, () => this.readPage(name, offset, owner))
   }
 
   /** Native response shape; success remains the original operation's outcome. */
@@ -558,7 +606,7 @@ export type ParticipantOperationState = Readonly<{
   success?: boolean
 }>
 
-function canonicalJSON(value: unknown, ancestors = new Set<object>()): string {
+export function canonicalJSON(value: unknown, ancestors = new Set<object>()): string {
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return JSON.stringify(value)
   if (typeof value === 'number' && Number.isFinite(value)) return JSON.stringify(value)
   if (typeof value !== 'object' || value === null || ancestors.has(value)) {

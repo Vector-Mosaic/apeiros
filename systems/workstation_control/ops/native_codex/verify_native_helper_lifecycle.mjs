@@ -13,13 +13,13 @@
  * The JSON-RPC/SSE fixture uses the Host's existing Node transport boundary and
  * only built-in modules. It needs no install, transpilation or ambient package.
  *
- * The late-spawn case is deliberately strict: it must observe a native spawn
- * already admitted, establish the family hold before member materialization,
- * and then observe that member join held. Failure to observe that ordering is
- * a failed qualification, never substituted by an easier hold-before-spawn.
+ * The late-spawn case briefly delays creation of the new thread's writer
+ * in this fixture home only. It must observe a native spawn already admitted,
+ * establish the family hold before member materialization, release the writer
+ * and observe that member join held. Missing any step fails qualification.
  */
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
@@ -298,11 +298,20 @@ class Fixture {
       TMPDIR: this.tmp, TMP: this.tmp, TEMP: this.tmp, PATH: '/usr/bin:/bin', USER: 'fixture',
       CODEX_RH_ROOT_REASONING_EFFORT: 'ultra', CODEX_RH_HELPER_REASONING_EFFORT: this.helperEffort }
     await this.startProcess()
+    const dynamicTools = [{ type: 'function', name: PROBE, description: 'Synthetic fixture probe; no external effect.',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false } }]
+    if (this.caseName === 'child_command_and_code_mode_custody') {
+      const names = ['action', 'execution_id', 'native_thread_id', 'custody_id', 'item_id', 'process_id']
+      dynamicTools.push({ type: 'function', name: 'rh_mission_calculation',
+        description: 'Select the exact original command for this isolated fixture.',
+        inputSchema: { type: 'object', additionalProperties: false, required: [...names, 'plan'],
+          properties: { ...Object.fromEntries(names.map(key => [key, { type: 'string' }])),
+            plan: { type: 'object', properties: { interruptOwned: { type: 'boolean' } },
+              required: ['interruptOwned'], additionalProperties: false } } } })
+    }
     const started = await this.rpc.request('thread/start', {
       model: this.model.slug, modelProvider: PROVIDER, cwd: this.workspace,
-      approvalPolicy: 'never', sandbox: this.sandbox,
-      dynamicTools: [{ type: 'function', name: PROBE, description: 'Synthetic fixture probe; no external effect.',
-        inputSchema: { type: 'object', properties: {}, additionalProperties: false } }],
+      approvalPolicy: 'never', sandbox: this.sandbox, dynamicTools,
     })
     this.root = started.thread.id
     this.threads.set('root', this.root)
@@ -751,6 +760,173 @@ class Fixture {
   }
 }
 
+// Optional installed-binary regression. Pause the single warmed Code Mode
+// child of THIS private fixture only. EOF, deadline and normal completion all
+// release the same pidfd. No production code, timing knobs or external input.
+const PAUSE_SIDECAR = String.raw`
+import os, select, signal, sys, time
+from pathlib import Path
+
+def stopping(signum, _):
+    raise SystemExit(128 + signum)
+signal.signal(signal.SIGTERM, stopping)
+signal.signal(signal.SIGINT, stopping)
+app_pid = int(sys.argv[1])
+app = Path('/proc') / str(app_pid)
+binary = Path(sys.argv[2])
+def check(value):
+    if not value:
+        raise RuntimeError('fixture identity or fault-injection ordering changed')
+def fields(p):
+    return (p/'stat').read_text().rsplit(')', 1)[1].split()
+def owned():
+    check(os.getuid() != 0 and int(fields(app)[1]) == os.getppid())
+    check((app/'exe').samefile(binary) and (app/'cmdline').read_bytes().split(b'\0')[1:] ==
+          [b'app-server', b'--stdio', b'--strict-config', b''])
+    pids = set()
+    for task in (app/'task').iterdir():
+        try: pids.update((task/'children').read_text().split())
+        except (FileNotFoundError, ProcessLookupError): pass
+    candidates = []
+    for pid in pids:
+        p = Path('/proc') / pid
+        try:
+            state = fields(p)
+            if (p.stat().st_uid == os.getuid() and int(state[1]) == app_pid and state[0] != 'Z'
+                    and (p/'exe').samefile(binary.with_name('codex-code-mode-host'))
+                    and (p/'cmdline').read_bytes().split(b'\0')[1:] == [b'--listen',b'grpc+stdio://',b'']):
+                candidates.append((p, state[19]))
+        except (FileNotFoundError, ProcessLookupError, PermissionError): pass
+    check(len(candidates) == 1)
+    return candidates[0]
+target = owned()
+p = target[0]
+fd = os.pidfd_open(int(p.name))
+try:
+    check(owned() == target and fields(p)[0] not in ('T','t'))
+    try:
+        signal.pidfd_send_signal(fd, signal.SIGSTOP)
+        deadline = time.monotonic()+3
+        while fields(p)[0] != 'T':
+            check(time.monotonic() < deadline)
+            time.sleep(.002)
+        check(owned() == target)
+        print('held', flush=True)
+        check(select.select([sys.stdin], [], [], 25)[0] and sys.stdin.readline().strip() == 'release')
+    finally:
+        signal.pidfd_send_signal(fd, signal.SIGCONT)
+finally:
+    os.close(fd)
+`
+
+async function interruptedAssignment(fixture, expectation) {
+  const retained = expectation === 'assignment-retained'
+  const { first, child } = await ordinaryChild(fixture)
+  await fixture.completed(fixture.root)
+  const warm = 'warm-' + randomUUID()
+  fixture.answer(first, customCall(warm, 'text("assignment-ready")'))
+  const next = await fixture.next('child', 2)
+  assert.ok(JSON.stringify(outputFor(next.body, warm)).includes('assignment-ready'))
+  const turnId = await fixture.activeTurn(child.threadId)
+  const before = await fixture.control(child.threadId)
+  assert.deepEqual(before.unresolvedCodeModeExecutions, [])
+  assert.equal(before.commandSequence, 0)
+  const marker = path.join(fixture.workspace, 'must-not-run')
+  const nested = { cmd: 'printf X >> must-not-run', workdir: fixture.workspace, shell: '/bin/sh',
+    login: false, tty: false, yield_time_ms: 1000, max_output_tokens: 128 }
+  const body = '// @exec: {"yield_time_ms": 30000}\nawait tools.exec_command('
+    + JSON.stringify(nested) + '); await new Promise(r => setTimeout(r,60000)); text("too_late")'
+  const controller = spawn('/usr/bin/python3', ['-IB', '-c', PAUSE_SIDECAR,
+    String(fixture.child.pid), fixture.binary], { cwd: fixture.workspace, env: fixture.processEnv,
+      stdio: ['pipe', 'pipe', 'inherit'] })
+  const lines = readline.createInterface({ input: controller.stdout })
+  const done = new Promise(resolve => {
+    controller.once('error', error => resolve(error.message))
+    controller.once('close', (code, sig) => resolve(sig ?? code))
+  })
+  controller.stdin.on('error', () => {}) // A lost writer is also a nonzero controller exit.
+  const held = new Promise(resolve => lines.once('line', resolve))
+  try {
+    assert.equal(await Promise.race([held, done]), 'held')
+    fixture.answer(next, customCall(CELL_CALL, body))
+    const pending = await fixture.until(async () => {
+      const current = await fixture.control(child.threadId)
+      const head = current.unresolvedCodeModeExecutions.find(c => c.callId === CELL_CALL)
+      if (!head) return null
+      assert.equal(head.turnId, turnId)
+      assert.ok(head.cellId == null)
+      assert.equal(current.familyAdmittedTools, 1)
+      assert.equal(current.admittedToolCalls[0]?.callId, CELL_CALL)
+      assert.equal(current.admittedToolCalls[0]?.handler, 'code_mode_execute')
+      return head
+    }, 'dispatch notice was not observed before assignment')
+    await fixture.control(fixture.root, 'hold')
+    await fixture.rpc.request('turn/interrupt', { threadId: child.threadId, turnId })
+    await fixture.completed(child.threadId, 'interrupted')
+    const state = await fixture.control(child.threadId)
+    fixture.record('interrupted_before_assignment', { pending, turnId, familyAdmittedTools: state.familyAdmittedTools })
+    assert.equal(state.custodyId, child.local.custodyId)
+    assert.equal(state.held, true)
+    assert.deepEqual(state.unresolvedCodeModeExecutions, [pending])
+    assert.equal(state.familyAdmittedTools, retained ? 1 : 0)
+  } finally {
+    controller.stdin.end('release\n')
+    const exit = await done
+    lines.close()
+    assert.equal(exit, 0, 'could not identify, delay and release the private fixture companion')
+  }
+  const original = await fixture.until(async () => {
+    const state = await fixture.control(child.threadId)
+    assert.equal(state.custodyId, child.local.custodyId)
+    assert.equal(state.held, true)
+    assert.equal(state.unresolvedCodeModeExecutions.length, 1)
+    if (state.familyAdmittedTools || state.familyActiveInference) return null
+    return state.unresolvedCodeModeExecutions[0]
+  }, 'original starter did not settle')
+  assert.equal(original.turnId, turnId)
+  assert.equal(original.callId, CELL_CALL)
+  const method = 'thread/managed/codeMode'
+  const identity = { threadId: child.threadId, custodyId: child.local.custodyId }
+  if (retained) {
+    assert.ok(original.cellId)
+    let terminal = false
+    for (let i = 0; i < 2 && !terminal; i++) {
+      const operationId = 'late-' + randomUUID()
+      const selector = { ...identity, ...original, operationId }
+      const captured = await fixture.owner(method, { ...selector, action: 'poll' })
+      assert.deepEqual(await fixture.owner(method, { ...identity, operationId, action: 'readOperation' }), captured)
+      const observation = captured.result
+      assert.equal(observation.source, 'live')
+      assert.equal(observation.callId, CELL_CALL)
+      assert.equal(observation.turnId, turnId)
+      assert.equal(observation.cellId, original.cellId)
+      assert.equal(observation.acknowledged, false)
+      terminal = observation.terminal
+      assert.deepEqual(Object.keys(observation.runtimeResponse), [terminal ? 'Terminated' : 'Yielded'])
+      assert.ok(!JSON.stringify(observation.runtimeResponse).includes('too_late'))
+      assert.deepEqual((await fixture.control(child.threadId)).unresolvedCodeModeExecutions, [original])
+      freshJSON(path.join(fixture.directory, operationId + '.json'), captured)
+      const ack = await fixture.owner(method, { ...selector, action: 'acknowledge' })
+      assert.equal(ack.result.acknowledged, true)
+    }
+    assert.equal(terminal, true)
+    assert.deepEqual((await fixture.control(child.threadId)).unresolvedCodeModeExecutions, [])
+  } else {
+    assert.ok(original.cellId == null)
+    // Prove the pre-fix path lost the only receiver. Never guess an ID or acknowledge.
+    await delay(300)
+    assert.deepEqual((await fixture.control(child.threadId)).unresolvedCodeModeExecutions, [original])
+  }
+  assert.equal(fixture.counts.get('child'), 2)
+  const after = await fixture.control(child.threadId)
+  assert.equal(after.commandSequence, before.commandSequence)
+  assert.equal(after.blockedTools, before.blockedTools)
+  assert.equal(fs.existsSync(marker), false)
+  assert.deepEqual((await fixture.commands(child.threadId, child.local.custodyId)).commands, [])
+  fixture.record('late_assignment_effects', { retained, original, commandSequence: after.commandSequence,
+    noNestedEffect: true, helperRequests: fixture.counts.get('child') })
+}
+
 async function interruptedCell(fixture, expectation) {
   const { first, child } = await ordinaryChild(fixture)
   await fixture.completed(fixture.root)
@@ -957,24 +1133,167 @@ async function heldReport(fixture, expectation) {
   assert.equal(fixture.counts.get('child'), 2, 'the retired author was asked to regenerate its report')
 }
 
+
+// Exercise the actual nested dynamic request on both sides of a parent/child
+// boundary. The original PTY fixture still verifies administrative control.
+async function liveOwnedInterrupts(fixture, child, continuation) {
+  const method = 'thread/managed/command'
+  const tool = 'rh_mission_calculation'
+  const local = { threadId: child.threadId, custodyId: child.custodyId }
+  await fixture.control(fixture.root, 'release')
+  await fixture.completed(fixture.root)
+  fixture.captureReportProbe = true
+  // Both marks are durable evidence in the retained transcript even after
+  // write_stdin consumes the output for one of the tests.
+  const launches = [false, true].map(tty => {
+    const label = tty ? 'PTY' : 'PIPE'
+    const program = [
+      'import time',
+      'try:',
+      ' print("BEFORE_' + label + '", flush=True)',
+      ' time.sleep(75)',
+      'except KeyboardInterrupt:',
+      ' print("PARTIAL_' + label + '", flush=True)',
+      ' raise SystemExit(130)',
+      'raise SystemExit(123)',
+    ].join('\n')
+    return { cmd: "exec python3 -I -B -u -c '" + program + "'", shell: '/bin/sh',
+      tty, login: false, workdir: fixture.workspace, yield_time_ms: 500, max_output_tokens: 128 }
+  })
+  const prefix = '// @exec: {"yield_time_ms": 30000, "max_output_tokens": 500}\n'
+  fixture.answer(continuation, customCall('launch-pair', prefix
+    + launches.map(options => 'text(await tools.exec_command(' + JSON.stringify(options) + '));').join('\n')))
+  const waiting = await fixture.next('child', continuation.sequence + 1)
+  const choices = (await fixture.commands(child.threadId, child.custodyId)).commands
+  assert.equal(choices.length, 3, 'two new live commands and the original completed command expected')
+  const [pipe, tty] = choices.slice(1).map(({ itemId, processId }) => ({ ...local, itemId, processId }))
+  let pollCount = 0
+  async function poll(selected) {
+    return (await fixture.owner(method, { ...selected, operationId: 'live-read-' + (++pollCount), action: 'poll' })).result
+  }
+  for (const [selected, label] of [[pipe, 'PIPE'], [tty, 'PTY']]) {
+    const observed = await poll(selected)
+    assert.equal(observed.exited, false)
+    assert.ok(observed.output.includes('BEFORE_' + label))
+  }
+
+  async function interrupt(call, member, selected, label) {
+    const id = 'present-' + label
+    const args = { action: 'interrupt', plan: { interruptOwned: true },
+      execution_id: fixture.executionId, native_thread_id: selected.threadId,
+      custody_id: selected.custodyId, item_id: selected.itemId, process_id: selected.processId }
+    fixture.answer(call, customCall(id, prefix + 'text(await tools.' + tool + '(' + JSON.stringify(args) + '));'))
+    const request = await fixture.rpc.receive(item => item.method === 'item/tool/call'
+      && item.params?.threadId === member.threadId && item.params.tool === tool)
+    const requester = { ...member, turnId: request.params.turnId, callId: request.params.callId }
+    const target = { executionId: fixture.executionId, ...selected, operationId: 'interrupt-' + label,
+      requester, action: 'interruptOwned' }
+    const admitted = await fixture.control(member.threadId)
+    assert.ok(admitted.admittedToolCalls.some(item => item.handler === 'dynamic'
+      && item.turnId === requester.turnId && item.callId === requester.callId && item.sourceCellId))
+    const reject = async (suffix, overrides) => {
+      await fixture.rpc.rejected(method, { ...target, operationId: target.operationId + suffix, ...overrides })
+    }
+    await reject('-no-requester', { requester: undefined })
+    await reject('-old-requester', { requester: { ...requester, custodyId: 'old' } })
+    await reject('-old-call', { requester: { ...requester, callId: 'old' } })
+    await reject('-old-target', { custodyId: 'replaced' })
+    await reject('-foreign', { executionId: 'foreign' })
+    await reject('-admin', { action: 'interrupt', requester: undefined })
+    await reject('-input', { chars: 'no' })
+    if (label === 'PIPE') {
+      // The other *real* command has the same family, same launching helper,
+      // same custody and turn. Only the exact command named by this call passes.
+      await reject('-wrong-target', tty)
+      await fixture.control(fixture.root, 'hold')
+      await reject('-held', {})
+      assert.equal((await fixture.control(member.threadId)).held, true)
+      await fixture.control(fixture.root, 'release')
+    }
+    const effect = await fixture.owner(method, target)
+    assert.equal(effect.result.controlApplied, true)
+    assert.equal(effect.result.snapshotMode, 'operation')
+    assert.ok(effect.result.output.includes('BEFORE_' + label))
+    assert.deepEqual(await fixture.rpc.request(method, target), effect, 'an operation replay lost its original receipt')
+    await reject('-repeated', {})
+    const read = { ...local, executionId: fixture.executionId, operationId: target.operationId, action: 'readOperation' }
+    assert.deepEqual(await fixture.rpc.request(method, read), effect)
+    fixture.rpc.send({ id: request.id, result: { success: true,
+      contentItems: [{ type: 'inputText', text: 'Requested only ' + label }] } })
+    const next = await fixture.next(call.actor, call.sequence + 1)
+    assert.ok(JSON.stringify(outputFor(next.body, id)).includes('Requested only ' + label))
+    const exit = await fixture.until(async () => {
+      const observation = await poll(selected)
+      return observation.exited && observation.descendantStatus === 'settled' ? observation : null
+    }, 'missing original process terminal receipt for ' + label)
+    assert.equal(exit.exitCode, 130)
+    assert.ok(exit.output.includes('BEFORE_' + label) && exit.output.includes('PARTIAL_' + label))
+    await reject('-completed-request', {})
+    fixture.record('live_owned_interrupt', { label, owner: call.actor, keptPartial: true, descendantStatus: exit.descendantStatus })
+    return next
+  }
+
+  const nextRoot = (fixture.counts.get('root') ?? 0) + 1
+  await fixture.rpc.request('turn/start', { threadId: fixture.root, input: input('Review helper calculation') })
+  const rootCall = await fixture.next('root', nextRoot)
+  // Real, pending output collection must not pin the owner behind an empty
+  // stdout read for the selected process. The poll still owns its terminal.
+  fixture.answer(waiting, customCall('live-poll', prefix + 'text(await tools.write_stdin('
+    + JSON.stringify({ session_id: Number(pipe.processId), chars: '', yield_time_ms: 25000, max_output_tokens: 128 }) + '));'))
+  await fixture.until(async () => (await fixture.control(child.threadId)).admittedToolCalls
+    .some(item => item.toolName === 'write_stdin' && item.sourceCellId),
+  'waiting helper never entered the ordinary write_stdin poll')
+  const rootContinuation = await interrupt(rootCall, { threadId: fixture.root, custodyId: fixture.rootCustody }, pipe, 'PIPE')
+  const helperContinuation = await fixture.next('child', waiting.sequence + 1)
+  assert.ok(JSON.stringify(outputFor(helperContinuation.body, 'live-poll')).includes('PARTIAL_PIPE'))
+  assert.equal((await poll(tty)).exited, false, 'sibling command stopped with the selected one')
+  const finalChild = await interrupt(helperContinuation, local, tty, 'PTY')
+  fixture.answer(rootContinuation, message('Parent retained its live turn and original command receipt'))
+  await fixture.completed(fixture.root)
+  fixture.answer(finalChild, message('Child commands and code-mode custody collected'))
+  await fixture.completed(child.threadId)
+}
+
 async function runScenario(fixture) {
   if (fixture.caseName === 'late_spawn_joins_held_family') {
     await fixture.launch()
     const rootRequest = await fixture.next('root')
-    fixture.answerRoot(rootRequest)
-    const admitted = await fixture.until(async () => {
-      const current = await fixture.control(fixture.root)
-      assert.equal(current.helperMembers.length, 0,
-        'late-spawn ordering was not observed: child materialized before the admitted-spawn hold')
-      // Pinned ToolName Display concatenates nondefault namespace and name;
-      // wire responses still carry namespace and name as separate fields.
-      return current.admittedToolCalls.some(call => call.toolName === 'collaborationspawn_agent') ? current : null
-    }, 'native spawn was not observed while admitted', 0)
-    const held = await fixture.control(fixture.root, 'hold')
-    assert.equal(held.held, true)
-    assert.equal(held.helperMembers.length, 0,
-      'late-spawn ordering was not observed: child materialized before the hold became effective')
-    assert.ok(held.admittedToolCalls.some(call => call.toolName === 'collaborationspawn_agent'))
+    // Match upstream's thread_unload test. The root's writer already exists.
+    // Creation of a new persistent thread acquires this coordinator shared,
+    // after spawn admission and before managed family membership. On Linux
+    // flock stays with the inherited open file description until final close.
+    const coordinator = path.join(fixture.codex, 'thread-writer-locks', '.coordination.lock')
+    const fd = fs.openSync(coordinator, fs.constants.O_RDWR | fs.constants.O_NOFOLLOW)
+    // Pinned ToolName Display concatenates nondefault namespace and name.
+    const rootSpawn = call => call.toolName === 'collaborationspawn_agent' && call.callId === 'root-spawn'
+    let admitted, held
+    try {
+      assert.ok(fs.fstatSync(fd).isFile())
+      const lock = spawnSync('/usr/bin/python3', ['-I', '-B', '-c',
+        'import fcntl; fcntl.flock(3, fcntl.LOCK_EX)'], {
+        stdio: ['ignore', 'ignore', 'pipe', fd], timeout: 5000, encoding: 'utf8',
+      })
+      if (lock.error) throw lock.error
+      assert.equal(lock.status, 0, 'failed to acquire fixture writer coordinator: ' + lock.stderr)
+      const expires = Date.now() + 5000
+      fixture.answerRoot(rootRequest)
+      admitted = await fixture.until(async () => {
+        assert.ok(Date.now() < expires, 'spawn did not reach admission inside the writer barrier')
+        const current = await fixture.control(fixture.root)
+        assert.equal(current.helperMembers.length, 0,
+          'late-spawn ordering was not observed: child materialized before the admitted-spawn hold')
+        return current.admittedToolCalls.some(rootSpawn) ? current : null
+      }, 'native spawn was not observed inside the admission barrier')
+      assert.equal(admitted.held, false)
+      held = await fixture.control(fixture.root, 'hold')
+      assert.equal(held.held, true)
+      assert.equal(held.helperMembers.length, 0,
+        'late-spawn ordering was not observed: child materialized before the hold became effective')
+      assert.ok(held.admittedToolCalls.some(rootSpawn))
+      fixture.record('admitted_spawn_held_before_membership', { callId: 'root-spawn', helperCount: 0 })
+    } finally {
+      fs.closeSync(fd)
+    }
     const child = await fixture.member(fixture.root, 'child')
     assert.equal(child.local.held, true)
     await fixture.until(async () => (await fixture.control(child.threadId)).waitingInference > 0,
@@ -1169,8 +1488,7 @@ async function runScenario(fixture) {
     }, 'original helper code-mode execution did not finish')
     assert.ok(output.includes('HELPER_CODE_MODE_FINISHED'), 'original yielded cell result was lost')
     assert.deepEqual((await fixture.control(child.threadId)).unresolvedCodeModeExecutions, [])
-    fixture.answer(continuation, message('Child command and code-mode custody collected'))
-    await fixture.completed(child.threadId)
+    await liveOwnedInterrupts(fixture, child, continuation)
   } else if (fixture.caseName === 'helper_interrupt_and_resume') {
     // The parent's post-spawn inference must finish before holding the family;
     // otherwise awaiting it under the shared hold would deadlock this fixture.
@@ -1304,8 +1622,9 @@ async function main() {
   const reportExpectation = args['--held-report-expect']
   if (reportExpectation) assert.ok(['historical-loss', 'delivered'].includes(reportExpectation))
   const cellExpectation = args['--interrupted-cell-expect']
-  if (cellExpectation) assert.ok(!reportExpectation && ['historical-loss', 'retained'].includes(cellExpectation))
+  if (cellExpectation) assert.ok(!reportExpectation && ['historical-loss', 'retained', 'assignment-retained', 'assignment-loss'].includes(cellExpectation))
   const selectedCases = reportExpectation ? ['interrupted_helper_report_to_original_parent']
+    : cellExpectation?.startsWith('assignment-') ? ['interrupted_helper_before_assignment']
     : cellExpectation ? ['interrupted_helper_cell_to_original_owner'] : CASES
   for (const caseName of selectedCases) {
     const result = { case: caseName, status: 'failed', cleanup_complete: true, variants: [],
@@ -1329,6 +1648,7 @@ async function main() {
       try {
         variant.executed = true
         if (reportExpectation) await heldReport(fixture, reportExpectation)
+        else if (cellExpectation?.startsWith('assignment-')) await interruptedAssignment(fixture, cellExpectation)
         else if (cellExpectation) await interruptedCell(fixture, cellExpectation)
         else await runScenario(fixture)
         variant.status = 'passed'

@@ -16,6 +16,11 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from .comparison_evidence import (
+    COMPARISON_ACCOUNTS,
+    SOURCE_COMPARISON_FIELDS,
+    SOURCE_COMPARISON_LOCATOR,
+)
 from .evidence_store import (
     BlobRecord,
     EvidenceCAS,
@@ -963,12 +968,19 @@ def prepare_evidence_meaning(
     }
     if source_comparisons:
         comparisons = []
-        fields = ("citation", "edition", "locator", "argument", "application", "consequence")
-        for row in source_comparisons:
-            if not isinstance(row, Mapping) or set(row) != set(fields):
-                raise ValueError("source comparison requires the citation, edition, locator and mathematical account")
-            comparisons.append({name: None if name == "edition" and row[name] is None
-                                else _require_text(row[name], name) for name in fields})
+        for index, row in enumerate(source_comparisons):
+            label = f"source_comparisons[{index}]"
+            if not isinstance(row, Mapping) or not set(row).issubset(SOURCE_COMPARISON_FIELDS):
+                raise ValueError(f"{label} must be a comparison with recognized fields")
+            if not all(key in row for key in SOURCE_COMPARISON_LOCATOR):
+                raise ValueError(f"{label} requires citation, edition and locator")
+            if not any(all(key in row for key in account) for account in COMPARISON_ACCOUNTS):
+                raise ValueError(f"{label} needs a transfer account or at least one comparison aspect")
+            comparisons.append({
+                name: None if name == "edition" and row[name] is None
+                else _require_text(row[name], f"{label}.{name}")
+                for name in SOURCE_COMPARISON_FIELDS if name in row
+            })
         subject["source_comparisons"] = comparisons
     if answers_closed_finding is not None:
         if semantic_role != "objection":

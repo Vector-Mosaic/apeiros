@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 
+import { resolvePythonExecutable } from './participant-bridge.fixture.js'
 import {
   MissionBridgeError,
   PythonMissionBridge,
@@ -260,6 +263,59 @@ test('participant research timing is a private opt-in and observer faults do not
     }
     assert.equal(calls, 3)
     assert.deepEqual(observed, [timings, timings])
+  } finally { await bridge.close(); fs.rmSync(local.root, { recursive: true, force: true }) }
+})
+
+test('native work rejects unknown labels and non-counts without losing owner timing or changing science', async () => {
+  // Exercise every label selected by this release's actual owner. A missing
+  // Host label otherwise silently discards the entire successful snapshot.
+  const ownerRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../..')
+  const paired = JSON.parse(execFileSync(resolvePythonExecutable(ownerRoot), ['-IB', '-c', [
+    'import json, runpy, sys',
+    'owner = runpy.run_path(sys.argv[1])',
+    'project = owner["native_work_projection"]',
+    'counters = {key: i for i, key in enumerate(sorted(owner["_NATIVE_COUNTERS"]))}',
+    'value = project(dict(apply_calls=2, successful_finalizations=2, stats_snapshots=2, observation_errors=0,',
+    '    at_connection_close=1, staged=0, connection_in_transaction=0, counters=counters))',
+    'assert value and value["counters"] == counters and project(value) == value',
+    'print(json.dumps(value))',
+  ].join('\n'), path.join(ownerRoot, 'systems/mathematical_research/packages/research_core/research_core/operation_timing.py')],
+  { encoding: 'utf8', cwd: ownerRoot })) as JsonObject
+  const local = fixture()
+  const query = { cursor_mac_key: 'ab'.repeat(32) }
+  const scientific = { result: 'unchanged' }
+  const timings = { native_apply: { calls: 1, failed_calls: 0,
+    wall_inclusive_seconds: 1.5, cpu_inclusive_seconds: 0.25 } }
+  const state = { apply_calls: 1, successful_finalizations: 1, stats_snapshots: 1, observation_errors: 0 }
+  const valid = { ...state, at_connection_close: 1, staged: 0, connection_in_transaction: 0,
+    counters: { ordinary_current_bloom_probes: 22, save_apply_events_wall_ns: 100, page_loads: 14,
+      temporal_catalogue_page_loads: 2, temporal_catalogue_page_bytes_loaded: 2100,
+      temporal_predecessor_segments: 3, temporal_predecessor_both: 5, temporal_overlay_probes: 8,
+      temporal_overlay_values: 1, temporal_overlay_tombstones: 2, temporal_overlay_wall_ns: 1934,
+      temporal_resolution_page_loads: 10, temporal_resolution_page_bytes_loaded: 3000,
+      temporal_frozen_lookups: 4, temporal_frozen_opens: 2, temporal_frozen_body_loads: 9,
+      temporal_frozen_node_cache_hits: 7, temporal_ordered_page_reads: 3 } }
+  const failedSnapshot = { ...state, observation_errors: 1 }
+  const accepted = [valid, failedSnapshot, paired]
+  const samples = [...accepted, { ...valid, private_owner: 10 }, { ...valid, counters: { private_owner: 21 } },
+    { ...valid, at_connection_close: 0 }, { ...valid, observation_errors: 1 }, { ...valid, stats_snapshots: 2 },
+    { ...paired, staged: 1 }, { ...paired, connection_in_transaction: 1 },
+    { ...paired, successful_finalizations: 1 }, { ...paired, stats_snapshots: 3 },
+    ...[Number.MAX_SAFE_INTEGER + 1, 1.25, -1, false, 'PRIVATE'].map(page_loads => ({ ...valid, counters: { page_loads } }))]
+  const observed: unknown[] = []
+  let calls = 0
+  const bridge = new PythonMissionBridge(local.config, async (_executable, args) => {
+    writeResponse(args, { ...envelope(scientific), owner_stage_timings: timings, owner_native_work: samples[calls++] })
+    return SUCCESS
+  })
+  try {
+    for (let i = 0; i < samples.length; i++) {
+      const result = await bridge.executeParticipantResearchRead({ mode: 'retrieve', selection: { mode: 'inventory' } },
+        PARTICIPANT, undefined, query, undefined, (stage, work) => observed.push({ stage, work }))
+      assert.deepEqual(result, scientific)
+    }
+    assert.equal(calls, samples.length)
+    assert.deepEqual(observed, samples.map((sample, i) => ({ stage: timings, work: i < accepted.length ? sample : undefined })))
   } finally { await bridge.close(); fs.rmSync(local.root, { recursive: true, force: true }) }
 })
 

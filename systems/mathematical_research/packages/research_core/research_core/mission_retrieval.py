@@ -12,6 +12,7 @@ import hashlib
 import json
 import re
 from collections.abc import Iterator, Mapping
+from contextlib import ExitStack
 from typing import Any
 
 from .json_support import canonical_json_bytes
@@ -1648,16 +1649,25 @@ def _native_hooks(
             "hook_after": None, "strategy": deep_thaw(strategy),
         }
 
-def _research_selected_context(service: Any, selection: Mapping[str, Any], *, cut: int) -> dict[str, Any]:
+def _research_selected_context(
+    service: Any, selection: Mapping[str, Any], *, cut: int,
+    indexed_owner: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     from .context_revision import context_reference_projection, validate_context_source_selection
     from .executive_orientation import source_qualification_document
 
     kind, identity, revision = service._parse_retrieval_id(str(selection["id"]))
-    owner = service._store.read_indexed_observation_owner(
-        mission_id=service._mission_id, kind=kind, identity=identity,
-        revision=revision, source_project_commit=cut,
-    )
-    if owner is None or owner["owner"]["mission_id"] != service._mission_id:
+    # A comparison may already have authenticated this exact version at this
+    # cut. Reuse the internal owner, never a projection supplied on the wire.
+    owner = indexed_owner
+    if owner is None:
+        owner = service._store.read_indexed_observation_owner(
+            mission_id=service._mission_id, kind=kind, identity=identity,
+            revision=revision, source_project_commit=cut,
+        )
+    if (owner is None or owner["owner"]["mission_id"] != service._mission_id
+            or owner["project_commit"] > cut or kind != "context"
+            or (indexed_owner is not None and _ref_handle(owner["owner"]["reference"]) != selection["id"])):
         _error("research_read_material_unavailable", "The selected Context revision is not available in this Mission at the read cut.")
     document = owner["owner"]["document"]
     chosen = selection["selection"]
@@ -1687,6 +1697,7 @@ def research_retrieve(
     service: Any, selection: Mapping[str, Any], *, caller: Mapping[str, Any],
     research_query_context: Mapping[str, Any],
     project_commit_cut: int | None = None,
+    participant_snapshot=None,
 ) -> tuple[dict[str, Any], int]:
     """Read within the caller's held snapshot; never enter the root console.
 
@@ -1712,8 +1723,16 @@ def research_retrieve(
         service._store.read_root_retrieval_cut(cut_project_commit=cut)
     query = {key: deep_thaw(value) for key, value in selection.items() if key != "cursor"}
     mode = str(query["mode"])
-    from .discovery_collections import RESUME_PREFIX
+    from .discovery_collections import DEFAULT_DELIVERY, RESUME_PREFIX, participant_wait
+    wait = (participant_wait(service, *participant_snapshot) if participant_snapshot is not None
+            and mode in ("discover", "discover_batch", "discovery_status", "source_read", "compare") else None)
     inquiry = mode == "discover" and selection.get("cursor", "").startswith(RESUME_PREFIX)
+    # Participants use either the shared reader or the executive's root
+    # interface. Keep the fixed observer and direct Epoch single-reader
+    # contracts intact. Never infer delivery from availability of a pause probe.
+    worker_reader = ("participant_id" in caller or "child_thread_id" in caller
+                     or "participant_binding" in caller.get("root_reader", {}))
+    single_default = DEFAULT_DELIVERY if worker_reader else "complete"
 
     def cursor_scope(entry, *, grouped=False):
         if grouped:
@@ -1742,7 +1761,7 @@ def research_retrieve(
     # including earlier project continuations, still name a single reader.
     if mode in ("discover", "discover_batch", "discovery_status") and "cursor" not in selection:
         from .discovery_collections import explore
-        grouped = explore(service, query, cut=cut, sign=sign)
+        grouped = explore(service, query, cut=cut, sign=sign, single_default=single_default, wait=wait)
         if grouped is not None:
             return grouped, cut
     from .mission_discovery import MODES as DISCOVERY_MODES
@@ -1791,24 +1810,25 @@ def research_retrieve(
                    "Copy coverage.resume unchanged, or use a method's own selection and next_cursor or details_cursor.")
     if inquiry:
         from .discovery_collections import resume
-        return resume(service, query, cut=cut, position=continuation, sign=sign), cut
+        return resume(service, query, cut=cut, position=continuation, sign=sign, wait=wait), cut
     if mode in DISCOVERY_MODES:
         from .mission_discovery import retrieve
         with operation_timing_stage("read_discovery"):
             if mode == "discover":
                 from .discovery_collections import single_page
                 from .mission_bridge_worker import discovery_pause_probe
-                delivery = selection.get("delivery", "complete")
+                delivery = selection.get("delivery", single_default)
                 if delivery != "complete" or discovery_pause_probe() is not None:
                     return single_page(service, query, cut=cut, position=continuation,
-                                       delivery=delivery, sign=sign), cut
-            result, continuation = retrieve(service, query, cut=cut, position=continuation)
+                                       delivery=delivery, sign=sign, wait=wait), cut
+            result, continuation = retrieve(service, query, cut=cut, position=continuation, wait=wait)
     elif mode in {"compare", "contributions"}:
         if service._store.read_metadata()["schema_version"] not in {12, 13}:
             _error("research_read_index_unavailable", "These selections require the authenticated owner index.")
         if mode == "compare":
             from .scientific_comparison import compare
-            result, continuation = compare(service, query, cut=cut, position=continuation, sign=sign)
+            result, continuation = compare(service, query, cut=cut, position=continuation, sign=sign,
+                                           reader=caller.get("participant_id"), wait=wait)
         else:
             from .contribution_retrieval import contributions
             result, continuation = contributions(service, query, cut=cut, position=continuation)
@@ -1832,7 +1852,8 @@ def research_retrieve(
         if owners:
             from .scientific_comparison import source_checks
             with operation_timing_stage("read_navigation"):
-                notices = source_checks(service, result["items"], owners, cut=cut)
+                notices = source_checks(service, result["items"], owners, cut=cut,
+                                        reader=caller.get("participant_id"))
             if notices:
                 result["source_checks"] = notices
     elif mode == "selected_context":
@@ -1871,7 +1892,8 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
     if root_query_context is not None and (not isinstance(root_query_context, Mapping) or set(root_query_context) != {"cursor_mac_key"} or not isinstance(root_query_context["cursor_mac_key"], str) or re.fullmatch(r"[0-9a-f]{64}", root_query_context["cursor_mac_key"]) is None):
         _error("mission_retrieval_context_invalid", "The private root query context is invalid.")
     key = None if root_query_context is None else str(root_query_context["cursor_mac_key"])
-    with service._store.direct_recovery_read_scope():
+    with ExitStack() as snapshot:
+        snapshot.enter_context(service._store.direct_recovery_read_scope())
         cut_profile = service._store.read_root_retrieval_cut()
         mission = service._require_mission()
         if mission["lifecycle"] != "active" or mission["effective"] is not True:
@@ -1892,7 +1914,8 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
                       if participant_authority is not None else
                       {"epoch_id": authority.executive_epoch_id, "root_thread_id": authority.goal_thread_id})
             result, _ = research_retrieve(service, selection, caller={"root_reader": caller},
-                                         research_query_context={"cursor_mac_key": key})
+                                         research_query_context={"cursor_mac_key": key},
+                                         participant_snapshot=(snapshot, authority) if participant_authority is not None else None)
             return result
         if mode == "publication_result":
             result = service._store.read_scientific_publication_result(

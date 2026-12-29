@@ -95,7 +95,7 @@ async function fixture(t: test.TestContext, calculationDirectory = 'custody', pa
       if (operation.action === 'readOperation') return effects.get(operation.operationId) ?? {
         executionId: caller.executionId, custodyId, operationId: operation.operationId, state: 'absent', reason: null, result: null,
       }
-      if (operation.action === 'interrupt' || operation.action === 'write') {
+      if (operation.action === 'interrupt' || operation.action === 'write' || operation.action === 'interruptOwned') {
         if (throwBeforeControl) throw new Error('request not dispatched')
         assert.equal(operation.custodyId, custodyId)
         stopCount += 1
@@ -505,6 +505,96 @@ test('a completed Goal retains separate completed and unlaunched calculations ac
   await assert.rejects(inspect,/saved_material_changed/)
   replay()
   assert.deepEqual(f.calls, ['poll'])
+})
+
+const liveRequester = { threadId: caller.nativeThreadId, custodyId: 'native-session-one', turnId: 'current-decision', callId: 'one-action' }
+test('owned interruption protects exact registered checkpoint work, even before first native binding', async t => {
+  const f = await fixture(t)
+  f.plan.quotaPolicy = 'checkpoint'
+  await f.store.register('register-one', caller, f.plan)
+  f.launch()
+  f.hold(false)
+  const stop = (id: string | undefined, current = () => true) => f.store.interruptOwned(f.target,
+    liveRequester.custodyId, id, 'stop-live', liveRequester, current)
+  assert.equal((await stop(undefined)).reason, 'calculation_registration_selector_mismatch', 'a raw request cannot stop a registration')
+  assert.equal((await stop('wrong')).reason, 'calculation_registration_selector_mismatch')
+  f.coverage(false)
+  assert.equal((await stop(undefined)).reason, 'calculation_registration_scope_uncertain')
+  f.coverage(true)
+  let passes = 0
+  assert.equal((await stop(f.plan.calculationId, () => ++passes < 3)).reason, 'calculation_owned_control_no_longer_current')
+  assert.equal((await f.store.read(caller.executionId, f.plan.calculationId))!.stop, null)
+  assert.equal(f.stops(), 0)
+  const [first, second] = await Promise.all([stop(f.plan.calculationId), stop(f.plan.calculationId)])
+  assert.equal(first.state, 'completed')
+  assert.equal(second.reason, 'calculation_stop_or_exit_already_recorded')
+  assert.equal(f.stops(), 1)
+  assert.deepEqual(f.calls, ['interruptOwned'])
+  const original = (await f.store.read(caller.executionId, f.plan.calculationId))!.stop!
+  assert.deepEqual(original.pauseOperationIds, [])
+  assert.equal(original.operation.expectedSourceCommand, f.plan.command)
+  assert.equal((await f.store.readCurrent(caller.executionId, f.plan.calculationId))!.observation!.state, 'stopping')
+  f.finish(75)
+  await f.receipt()
+  f.descendants('unestablished')
+  assert.equal((await f.store.readCurrent(caller.executionId, f.plan.calculationId))!.observation!.state, 'pending')
+  f.descendants('settled')
+  const ended = await f.store.readCurrent(caller.executionId, f.plan.calculationId)
+  assert.equal(ended!.observation!.disposition, 'saved')
+  assert.equal((await f.store.continuation(caller.executionId, f.plan.calculationId)).state, 'saved')
+  assert.equal(f.stops(), 1)
+})
+
+test('owned interruption never substitutes for a registered protocol, declared consumers or a missing launch identity', async t => {
+  for (const kind of ['shared', 'write', 'unverified', 'ambiguous']) {
+    const f = await fixture(t)
+    if (kind === 'shared') f.plan.design = { consumers: ['a dependent investigation'] }
+    if (kind === 'write') f.plan.stop = { action: 'write', chars: 'save\n' }
+    if (kind === 'unverified') f.owners.readPlanSupport = async (_, plan) => ({
+      state: 'unverified', planDigest: calculationPlanDigest(plan), evidence: {} })
+    await f.store.register('register-one', caller, f.plan)
+    f.launch()
+    if (kind === 'ambiguous') f.duplicate()
+    f.hold(false)
+    const row = (await f.store.memberCommands(caller, liveRequester.custodyId, [f.target])).get(f.target.itemId)!
+    assert.equal(row.issue, kind === 'shared' ? 'calculation_shared_work_requires_direction' :
+      kind === 'ambiguous' ? 'calculation_registration_scope_uncertain' : 'calculation_requires_registered_stop')
+    for (const id of [f.plan.calculationId, undefined]) {
+      const result = await f.store.interruptOwned(f.target, liveRequester.custodyId, id, 'stop-live', liveRequester, () => true)
+      assert.equal(result.reason, row.issue)
+    }
+    assert.equal(f.stops(), 0)
+    assert.equal((await f.store.read(caller.executionId, f.plan.calculationId))!.stop, null)
+  }
+})
+
+test('an owned interrupt racing maintenance preserves uncertain work and never replays a stale dynamic tool', async t => {
+  for (const delivered of [true, false]) {
+    const f = await fixture(t)
+    await f.store.register('register-one', caller, f.plan)
+    f.launch()
+    f.hold(false)
+    f.loseBeforeDispatch(!delivered)
+    f.loseReply(delivered)
+    const result = await f.store.interruptOwned(f.target, liveRequester.custodyId, f.plan.calculationId, 'owned-one', liveRequester, () => true)
+    assert.equal(result.state, 'uncertain')
+    f.loseBeforeDispatch(false)
+    f.loseReply(false)
+    f.hold(true)
+    const recovered = new ParticipantCalculations(f.options)
+    const stopped = await recovered.stop(caller.executionId, f.plan.calculationId, 'maintenance')
+    assert.equal(stopped.state, 'stopping')
+    const stop = (await recovered.read(caller.executionId, f.plan.calculationId))!.stop!
+    assert.equal(stop.operation.action, delivered ? 'interruptOwned' : 'interrupt')
+    assert.equal(stop.replacesUnappliedOwnedOperation, delivered ? undefined : 'owned-one')
+    assert.equal(f.calls.filter(action => action === 'interruptOwned').length, 1)
+    assert.ok(f.calls.includes('readOperation'))
+    assert.equal(f.stops(), 1)
+    f.finish(75)
+    await f.receipt()
+    assert.equal((await recovered.stop(caller.executionId, f.plan.calculationId, 'maintenance')).disposition, 'saved')
+    assert.equal(f.stops(), 1)
+  }
 })
 
 test('an uncertain stop retains original action and restart reconciles without duplicate input', async t => {
@@ -1218,7 +1308,55 @@ test('delivery preserves an occupied destination and refuses changed source or c
 // resumes those bytes. The injected transport represents the native owner;
 // its namespace/supervisor receipt is qualified separately, not inferred here.
 const shellQuote = (value: string): string => "'" + value.replaceAll("'", "'\"'\"'") + "'"
-const cooperativeSource = "exec " + shellQuote(process.execPath) + " <<'RH_CALCULATION_FIXTURE'\n" + "const fs = require('node:fs'); const path = require('node:path'); const crypto = require('node:crypto');\nconst p = JSON.parse(process.env.RH_CALCULATION_STATE);\nconst hash = b => 'sha256:' + crypto.createHash('sha256').update(b).digest('hex');\nlet n = 0, sum = 0, stopping = false;\nif (p.resumeFrom) {\n  const file = p.resumeFrom.files[0], local = p.resumeMaterials ? p.resumeMaterials.files.find(m => m.sourcePath === file.path && m.size === file.size && m.identity === file.identity) : null; if (p.resumeMaterials && !local) throw Error('missing local saved binding'); const bytes = fs.readFileSync(local ? local.path : file.path), saved = JSON.parse(bytes);\n  if (bytes.length !== file.size || hash(bytes) !== file.identity || saved.source !== p.sourceIdentity ||\n      saved.total !== p.parameters.total || saved.n !== p.resumeFrom.progress.completed) throw Error('incompatible saved work');\n  n = saved.n; sum = saved.sum;\n  fs.appendFileSync(p.progress.reference, 'resumed-through:' + n + '\\n');\n}\nprocess.on('SIGINT', () => { stopping = true; });\nfunction durable(file, bytes) { const tmp = file + '.tmp'; const fd = fs.openSync(tmp, 'w', 0o600); fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); fs.closeSync(fd); fs.renameSync(tmp, file); const directory = fs.openSync(path.dirname(file), 'r'); fs.fsyncSync(directory); fs.closeSync(directory); }\nfunction finish(disposition, code) {\n  const file = path.join(path.dirname(p.stateReceiptPath), p.runToken + '.state.json');\n  const bytes = Buffer.from(JSON.stringify({source:p.sourceIdentity,total:p.parameters.total,n,sum})); durable(file,bytes);\n  durable(p.stateReceiptPath, JSON.stringify({schemaVersion:'workstation_control.rh_calculation_state.v1',\n    calculationId:p.calculationId,runToken:p.runToken,sourceIdentity:p.sourceIdentity,parameters:p.parameters,inputs:p.inputs,\n    revision:1,disposition,exitCode:code,progress:{completed:n,total:p.parameters.total},\n    files:[{path:file,size:bytes.length,identity:hash(bytes)}],continuation:disposition==='saved'?'Continue the saved next counter and accumulator':null,\n    resumedFrom:p.resumeFrom,resumedMaterials:p.resumeMaterials}));\n  process.exit(code);\n}\nfunction step() { if(stopping) return finish('saved',75); for(let count=0;count<5 && n<p.parameters.total;count++,n++) sum+=n; fs.appendFileSync(p.progress.reference,String(n)+'\\n'); if(n===p.parameters.total) return finish('completed',0); setTimeout(step,2); }\nstep();" + "\nRH_CALCULATION_FIXTURE\n"
+const cooperativeSource = "exec " + shellQuote(process.execPath) + " <<'RH_CALCULATION_FIXTURE'\n" + String.raw`const fs = require('node:fs'); const path = require('node:path'); const crypto = require('node:crypto');
+const p = JSON.parse(process.env.RH_CALCULATION_STATE);
+const hash = b => 'sha256:' + crypto.createHash('sha256').update(b).digest('hex');
+let n = 0, sum = 0, stopping = false;
+if (p.resumeFrom) {
+  const file = p.resumeFrom.files[0], local = p.resumeMaterials ? p.resumeMaterials.files.find(m => m.sourcePath === file.path && m.size === file.size && m.identity === file.identity) : null; if (p.resumeMaterials && !local) throw Error('missing local saved binding'); const bytes = fs.readFileSync(local ? local.path : file.path), saved = JSON.parse(bytes);
+  if (bytes.length !== file.size || hash(bytes) !== file.identity || saved.source !== p.sourceIdentity ||
+      saved.total !== p.parameters.total || saved.n !== p.resumeFrom.progress.completed) throw Error('incompatible saved work');
+  n = saved.n; sum = saved.sum;
+  fs.appendFileSync(p.progress.reference, 'resumed-through:' + n + '\n');
+}
+process.on('SIGINT', () => { stopping = true; });
+function durable(file, bytes) { const tmp = file + '.tmp'; const fd = fs.openSync(tmp, 'w', 0o600); fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); fs.closeSync(fd); fs.renameSync(tmp, file); const directory = fs.openSync(path.dirname(file), 'r'); fs.fsyncSync(directory); fs.closeSync(directory); }
+function finish(disposition, code) {
+  const file = path.join(path.dirname(p.stateReceiptPath), p.runToken + '.state.json');
+  const bytes = Buffer.from(JSON.stringify({source:p.sourceIdentity,total:p.parameters.total,n,sum})); durable(file,bytes);
+  durable(p.stateReceiptPath, JSON.stringify({schemaVersion:'workstation_control.rh_calculation_state.v1',
+    calculationId:p.calculationId,runToken:p.runToken,sourceIdentity:p.sourceIdentity,parameters:p.parameters,inputs:p.inputs,
+    revision:1,disposition,exitCode:code,progress:{completed:n,total:p.parameters.total},
+    files:[{path:file,size:bytes.length,identity:hash(bytes)}],continuation:disposition==='saved'?'Continue the saved next counter and accumulator':null,
+    resumedFrom:p.resumeFrom,resumedMaterials:p.resumeMaterials}));
+  process.exit(code);
+}
+// Quota observations allow arithmetic to advance. Only SIGINT can end a
+// child held at its partial result. Host latency cannot pick which event wins.
+let barrier;
+function waitingFor(tag, interruptOnly) {
+  const marker = p.progress.reference + tag;
+  if (!barrier) {
+    barrier = { at: performance.now(), identity: JSON.stringify({ pid: process.pid, runToken: p.runToken, n }) };
+    durable(marker, barrier.identity);
+  }
+  if (interruptOnly || !fs.existsSync(marker + '.release')) {
+    if (performance.now() - barrier.at > 15000) throw Error('missing control at ' + tag);
+    return true;
+  }
+  if (fs.readFileSync(marker + '.release', 'utf8') !== barrier.identity) throw Error('wrong release at ' + tag);
+  barrier = undefined;
+  return false;
+}
+function step() {
+  if (stopping) return finish('saved',75);
+  const id = p.calculationId;
+  if ((id === 'demonstration-stopped' && n === 100 || id === 'actual-registered' && n === 200)
+      && waitingFor('.interrupt', true)) return setTimeout(step, 5);
+  if (id === 'actual-registered' && n === 100 && waitingFor('.quota', false)) return setTimeout(step, 5);
+  if (id === 'actual-resumed' && n + 5 >= p.parameters.total && waitingFor('.last-batch', false)) return setTimeout(step, 5);
+  for(let count=0;count<5 && n<p.parameters.total;count++,n++) sum+=n; fs.appendFileSync(p.progress.reference,String(n)+'\n'); if(n===p.parameters.total) return finish('completed',0); setTimeout(step,2); }
+step();` + "\nRH_CALCULATION_FIXTURE\n"
 
 function canonicalFixture(value: unknown): string {
   if (Array.isArray(value)) return '[' + value.map(canonicalFixture).join(',') + ']'
@@ -1305,9 +1443,9 @@ async function inlineLifecycle(t: test.TestContext, program: string, deployment?
     effects.set(operation.operationId, outcome)
     return outcome
   }
-  async function progress(plan: CalculationPlan, afterBytes = 0) {
+  async function progress(plan: CalculationPlan, afterBytes = 0, reference = plan.progress.reference) {
     for (let attempt = 0; attempt < 1000; attempt++) {
-      try { if ((await fs.promises.stat(plan.progress.reference)).size > afterBytes) return } catch { /* actual child has not published yet */ }
+      try { if ((await fs.promises.stat(reference)).size > afterBytes) return } catch { /* actual child has not published yet */ }
       await new Promise(resolve => setTimeout(resolve, 5))
     }
     assert.fail('actual cooperative fixture did not publish progress')
@@ -1367,15 +1505,32 @@ test('trial formatting preserves exact shell quoting, saved basis and invocation
 
 test('actual inline calculation binds qualified saved-work resumption and keeps its arithmetic through Host stopping', { skip: process.platform !== 'linux' }, async t => {
   const { f, sourceText, materialReadback, witnesses, makePlan, launch, progress, witness, interrupts } = await inlineLifecycle(t, cooperativeSource)
+  async function atBoundary(plan: CalculationPlan, run: ReturnType<typeof launch>, tag: string, n: number) {
+    const marker = plan.progress.reference + tag
+    await progress(plan, 0, marker)
+    assert.deepEqual(JSON.parse(await fs.promises.readFile(marker, 'utf8')),
+      { pid: run.child.pid, runToken: plan.runToken, n })
+    assert.equal(run.exited, false)
+    assert.equal((await fs.promises.readFile(plan.progress.reference, 'utf8')).trimEnd().split('\n').at(-1), String(n))
+    return marker
+  }
+  async function verifySaved(plan: CalculationPlan, basis: ReturnType<typeof calculationSavedBasis>, n: number) {
+    assert.equal(basis.runToken, plan.runToken)
+    assert.equal(basis.progress.completed, n)
+    const state = JSON.parse(await fs.promises.readFile(basis.files[0]!.path, 'utf8'))
+    assert.deepEqual(state, { source: plan.source.identity, total: plan.parameters.total, n, sum: n * (n - 1) / 2 })
+  }
   const demoPlan = makePlan('demonstration-stopped')
   const demo = launch(demoPlan)
   await progress(demoPlan)
+  await atBoundary(demoPlan, demo, '.interrupt', 100)
   witnesses.push(await witness(demo, 'interrupt', 'demonstrated-interrupt'))
   assert.equal(await demo.done, 75, demo.errors)
   const savedWitness = await witness(demo, 'poll', 'demonstrated-saved')
   witnesses.push(savedWitness)
   assert.equal(savedWitness.terminal?.receipt.disposition, 'saved')
   const savedBasis = calculationSavedBasis(savedWitness.terminal!.receipt, caller.executionId)
+  await verifySaved(demoPlan, savedBasis, 100)
   assert.deepEqual(await f.store.trial({ trialResume: { executionId: caller.executionId, receipt: savedWitness.terminal!.receipt } }), { resumeFrom: savedBasis })
   const demoResumePlan = makePlan('demonstration-resumed', 600, savedBasis)
   const resumedDemo = launch(demoResumePlan)
@@ -1403,10 +1558,14 @@ test('actual inline calculation binds qualified saved-work resumption and keeps 
   assert.equal(registered.plan.quotaPolicy, 'finish_local')
   const actual = launch(plan)
   await progress(plan)
+  const quotaBoundary = await atBoundary(plan, actual, '.quota', 100)
   const running = await f.store.stop(caller.executionId, plan.calculationId, 'quota', undefined, true)
   assert.equal(running.state, 'continuing')
   assert.equal(running.target?.processId, String(actual.child.pid))
-  await progress(plan, (await fs.promises.stat(plan.progress.reference)).size)
+  const beforeAdvance = (await fs.promises.stat(plan.progress.reference)).size
+  await fs.promises.rename(quotaBoundary, quotaBoundary + '.release')
+  await progress(plan, beforeAdvance)
+  await atBoundary(plan, actual, '.interrupt', 200)
   assert.equal(interrupts(), 1, 'the only interrupt so far was the qualification demonstration')
   await f.store.stop(caller.executionId, plan.calculationId, 'account-switch')
   assert.equal(await actual.done, 75, actual.errors)
@@ -1416,6 +1575,7 @@ test('actual inline calculation binds qualified saved-work resumption and keeps 
   assert.equal((await f.store.continuation(caller.executionId, plan.calculationId)).state, 'saved')
   const successor = await f.addWorkspace('execution-successor')
   const basis = calculationSavedBasis(saved.receipt!, caller.executionId)
+  await verifySaved(plan, basis, 200)
   const inaccessible = makePlan('predecessor-path-is-not-access', 900, basis, successor)
   await assert.rejects(f.store.register('inaccessible-resumption', successor, inaccessible), /resume_materials_required/)
   const prepared = await f.store.prepareDelivery('saved-delivery', successor, caller.executionId, plan.calculationId)
@@ -1432,12 +1592,16 @@ test('actual inline calculation binds qualified saved-work resumption and keeps 
   assert.equal(resumedRegistration.plan.quotaPolicy, 'finish_local')
   const final = launch(actualResume, successor)
   await progress(actualResume)
+  const lastBatch = await atBoundary(actualResume, final, '.last-batch', 895)
   const firstQuota = await f.store.stop(successor.executionId, actualResume.calculationId, 'first-quota-notice', undefined, true)
   assert.equal(firstQuota.state, 'continuing')
   assert.equal(firstQuota.target?.processId, String(final.child.pid))
   const bytesAtPause = (await fs.promises.stat(actualResume.progress.reference)).size
   const laterQuota = await f.store.stop(successor.executionId, actualResume.calculationId, 'later-quota-notice', undefined, true)
+  assert.equal(laterQuota.state, 'continuing')
   assert.equal(laterQuota.target?.processId, firstQuota.target?.processId)
+  assert.equal((await fs.promises.stat(actualResume.progress.reference)).size, bytesAtPause)
+  await fs.promises.rename(lastBatch, lastBatch + '.release')
   assert.equal(await final.done, 0, final.errors)
   assert.ok((await fs.promises.stat(actualResume.progress.reference)).size > bytesAtPause,
     'the same local child advanced after the quota pause')
@@ -2143,4 +2307,54 @@ test('a projection combines simultaneous live structures and measured guest cond
   assert.deepEqual(sharedGuestContention('some avg10=0.00 avg60=7.00\n', 'some avg10=21.53 avg60=27.17', 'full avg10=3.00\n'),
     { cpuSomePercent10s: 0, ioSomePercent10s: 21.53, memorySomePercent10s: null })
   assert.equal(sharedGuestContention('some avg10=150.53', null, '').cpuSomePercent10s, null)
+})
+
+test('a preview does not launch and a registered design stays bound to the original decision during progress', async t => {
+  const f = await fixture(t)
+  const { plan, store } = f
+  plan.progress.identity = 'workstation_control.rh_calculation_progress.v1'
+  const design = {
+    decision: 'Check the cancellation under the original hypotheses.',
+    dependencies: [{ id: 'candidate:original', revision: 2, payload_sha256: 'c'.repeat(64) }],
+    consumers: ['neighboring investigation'], alternatives: ['independent bound', 'compressed recurrence'],
+    projection: { unit: 'segments', targetUnits: 100, pilots: [{ units: 30, elapsedMs: 91 }] },
+  }
+  const legacy = parseCalculationPlan(plan)
+  assert.equal(Object.hasOwn(legacy, 'design'), false)
+  assert.notEqual(calculationPlanDigest(legacy), calculationPlanDigest(parseCalculationPlan({ ...plan, design })))
+  const preview = await store.trial({ design }, caller)
+  assert.equal((preview.design as JsonObject).phase, 'preview')
+  assert.deepEqual(await store.listForExecution(caller.executionId), [])
+  assert.deepEqual(f.calls, [])
+  await assert.rejects(store.trial({ design, trialResume: {} }, caller), /Provide only design/)
+  await assert.rejects(store.register('bad', caller, { ...plan, design: { consumers: [3] } }), /calculation_design_invalid/)
+  assert.deepEqual(await store.listForExecution(caller.executionId), [])
+  const original = await store.requestLaunch('launch', caller, { ...plan, design })
+  assert.equal(original.status, 'launch_requested')
+  await assert.rejects(store.requestLaunch('duplicate', caller, { ...plan, design: { ...design, consumers: [] } }),
+    /calculation_registration_reused/)
+  f.launch()
+  await fs.promises.writeFile(plan.progress.reference, JSON.stringify({
+    schemaVersion: plan.progress.identity, calculationId: plan.calculationId, runToken: plan.runToken,
+    sourceIdentity: plan.source.identity, unit: 'segments', completed: 60, total: 100, elapsedSeconds: 1,
+    layer: { measuredEntries: 20, measuredBytes: 70, nextEntries: 50, overlapBytes: 72,
+      residentBytes: 70, bytesTouched: '9007199254740993', outputBytes: 100 },
+  }))
+  const { calculation, diagnostics } = await store.inspect(caller.executionId, plan.calculationId)
+  assert.deepEqual(calculation?.plan.design, design)
+  assert.equal(calculation?.plan.purpose, plan.purpose)
+  assert.equal(diagnostics?.design?.phase, 'read')
+  assert.equal(diagnostics?.design?.projection?.remainingUnitsAtSample, '40')
+  assert.equal(diagnostics?.design?.projection?.forecastFromEachPilot[0].remainingAtPilotMs, '122')
+  const layer = diagnostics?.progress.layer as JsonObject
+  assert.equal(layer.bytesTouched, '9007199254740993')
+  assert.equal(layer.outputBytes, '100')
+  assert.equal((layer.next as JsonObject).projectedLayerBytes, '175')
+  assert.equal((layer.next as JsonObject).additionalBytes, '177')
+  const report = JSON.parse(await fs.promises.readFile(plan.progress.reference, 'utf8'))
+  for (const change of [{ unknown: 'private' }, { bytesTouched: -1 }, { residentBytes: 73 }]) {
+    await fs.promises.writeFile(plan.progress.reference, JSON.stringify({ ...report, layer: { ...report.layer, ...change } }))
+    assert.deepEqual((await store.inspect(caller.executionId, plan.calculationId)).diagnostics?.progress, { state: 'invalid' })
+  }
+  assert.equal(f.stops(), 0)
 })

@@ -794,6 +794,14 @@ static int rhx_checkpoint_read_transaction(sqlite3 *source) {
         !sqlite3_get_autocommit(source) && sqlite3_txn_state(source, "main") == SQLITE_TXN_READ;
 }
 
+/* A live audit pins one normal read transaction. Unlike a checkpoint
+ * source, an audit fork must never have a writable main connection. */
+int rx_lineage_read_transaction(void *db) {
+    sqlite3 *source = (sqlite3 *)db;
+    return source && sqlite3_db_readonly(source, "main") == 1 &&
+        rhx_checkpoint_read_transaction(source);
+}
+
 static int rhx_checkpoint_setup_destination(RhxCheckpoint *session) {
     sqlite3_stmt *statement = NULL;
     int result, ended;
@@ -1059,8 +1067,29 @@ const char *rx_immutable_read_filename(void *db) {
     return name;
 }
 int rx_changes(void *db) { return sqlite3_changes((sqlite3 *)db); }
-/* Read-only connection-wide spill observations. Unsupported verbs are absent,
- * not zero spill. Never reset SQLite's counters or change its cache settings. */
+/* Read-only connection-wide observations. Leave unsupported counts absent.
+ * Never reset SQLite's counters or change its cache settings. */
+int rx_cache_snapshot(void *db, int *hits, int *misses, int *used) {
+#if defined(SQLITE_DBSTATUS_CACHE_HIT) && defined(SQLITE_DBSTATUS_CACHE_MISS) && defined(SQLITE_DBSTATUS_CACHE_USED)
+    int highwater = 0;
+    sqlite3 *conn = (sqlite3 *)db;
+    return sqlite3_db_status(conn, SQLITE_DBSTATUS_CACHE_HIT, hits, &highwater, 0) == SQLITE_OK
+        && sqlite3_db_status(conn, SQLITE_DBSTATUS_CACHE_MISS, misses, &highwater, 0) == SQLITE_OK
+        && sqlite3_db_status(conn, SQLITE_DBSTATUS_CACHE_USED, used, &highwater, 0) == SQLITE_OK;
+#else
+    (void)db; (void)hits; (void)misses; (void)used;
+    return 0;
+#endif
+}
+int rx_cache_write_pages(void *db) {
+    int current = 0, highwater = 0;
+#ifdef SQLITE_DBSTATUS_CACHE_WRITE
+    if (sqlite3_db_status((sqlite3 *)db, SQLITE_DBSTATUS_CACHE_WRITE,
+                         &current, &highwater, 0) == SQLITE_OK)
+        return current;
+#endif
+    return -1;
+}
 int rx_cache_spill_pages(void *db) {
     int current = 0, highwater = 0;
 #ifdef SQLITE_DBSTATUS_CACHE_SPILL

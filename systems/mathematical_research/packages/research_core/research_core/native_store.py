@@ -20,7 +20,7 @@ import stat
 import unicodedata
 
 from .owner_content_index import Posting
-from .operation_timing import operation_timing_stage
+from .operation_timing import merge_native_work_counters, operation_timing_stage
 from .research_model import deep_thaw
 
 LEGACY_FORMAT_ID = "rhx-temporal-compact-v2"
@@ -517,54 +517,109 @@ def _json(value):
 
 
 _ACTIVE_NATIVE_WORK = ContextVar("native_store_work", default=None)
+_NATIVE_WORK_COUNTER_LIMIT = 256 + 2 * (5 + 11) + 2 + 6
+_NATIVE_WORK_COUNTER_NAME = re.compile(r"[a-z][a-z0-9_]{0,99}")
+
+
+def _writer_boundary(bridge, metadata):
+    """Private continuity witness from the writer's existing authenticated reads."""
+    if type(bridge) is not NativeConnection or metadata is None:
+        return None
+    try:
+        return (bridge.library_sha256, bridge.format_id, bridge.profile_digest, bridge.installed_compatibility,
+                bridge.writer_admission and bridge.writer_admission["producer_native_sha256"],
+                metadata["project_id"], metadata["root_identity"], metadata["current_writer_epoch"],
+                metadata["canonical_authority_digest"], metadata["current_project_commit"],
+                metadata["current_root_digest"], metadata["transition_head_digest"])
+    except (AttributeError, LookupError, TypeError):
+        return None
 
 
 class NativeStoreWork:
-    """Optional one-writer numeric diagnostics, never its durable outcome.
+    """Invocation-local diagnostics. No observation authorizes or proves a commit.
 
-    Totals belong to one connection; mismatched/reused writers and unavailable
-    close snapshots are visible rather than added into misleading totals.
+    Each connection contributes its cumulative counters once, on actual close.
+    A second writer must start at the preceding finalized Store boundary on
+    the same producer. Overlap or a missing link invalidates the measurement.
     """
     def __init__(self):
         self.bridge = None
+        self._closed = False
+        self._successor = None
+        # Closed local diagnostic for the staging comparison. Never include
+        # exception content, raw labels or this classification on the wire.
+        self.close_failure = None
         self.values = {"apply_calls": 0, "successful_finalizations": 0,
                        "stats_snapshots": 0, "observation_errors": 0, "counters": {}}
 
-    def begin_apply(self, bridge):
-        if self.bridge is None:
-            self.bridge = bridge
-        if self.bridge is not bridge or self.values["stats_snapshots"]:
+    def begin_apply(self, bridge, metadata=None):
+        if self._closed:
+            state = self.values
+            if (bridge is self.bridge or state["observation_errors"]
+                    or state["apply_calls"] != state["stats_snapshots"]
+                    or state["apply_calls"] != state["successful_finalizations"]
+                    or state["staged"] or state["connection_in_transaction"]
+                    or self._successor is None or self._successor != _writer_boundary(bridge, metadata)):
+                state["observation_errors"] += 1
+                return
+        elif self.bridge is not None and self.bridge is not bridge:
             self.values["observation_errors"] += 1
             return
+        self.bridge = bridge
+        self._closed = False
+        self._successor = None
         self.values["apply_calls"] += 1
         bridge._work_observer = self
 
-    def finalized(self, bridge):
-        if self.bridge is bridge:
+    def finalized(self, bridge, metadata=None):
+        if self.bridge is bridge and not self._closed:
             self.values["successful_finalizations"] += 1
+            self._successor = _writer_boundary(bridge, metadata)
 
     def closing_connection(self, bridge):
-        if bridge is not self.bridge or self.values["stats_snapshots"]:
+        if bridge is not self.bridge or self._closed:
             return
-        self.values["stats_snapshots"] = 1
+        self._closed = True
+        self.values["stats_snapshots"] += 1
+        step = "stats_read"
         try:
             value = bridge.call("rhx_stats")
+            step = "stats_shape"
             if (type(value) is not dict or set(value) != {"counters", "staged"}
-                    or type(value["staged"]) is not bool or type(value["counters"]) is not dict
-                    or len(value["counters"]) > 256
-                    or any(type(key) is not str or re.fullmatch(r"[a-z][a-z0-9_]{0,99}", key) is None
-                           or type(number) is not int or not 0 <= number <= 2**64 - 1
-                           for key, number in value["counters"].items())):
-                raise ValueError("native work snapshot is not bounded numeric counters")
-            self.values.update(counters=dict(value["counters"]), staged=int(value["staged"]),
-                               connection_in_transaction=int(bridge.connection.in_transaction),
-                               at_connection_close=1)
+                    or type(value["staged"]) is not bool or type(value["counters"]) is not dict):
+                raise ValueError("invalid native work envelope")
+            counters = value["counters"]
+            step = "counter_limit"
+            if len(counters) > _NATIVE_WORK_COUNTER_LIMIT:
+                raise ValueError("native work counter count exceeds limit")
+            step = "counter_shape"
+            if any(type(key) is not str or _NATIVE_WORK_COUNTER_NAME.fullmatch(key) is None
+                   or type(number) is not int or not 0 <= number <= 2**64 - 1
+                   for key, number in counters.items()):
+                raise ValueError("invalid native work counter")
+            step = "connection_state"
+            active = int(bridge.connection.in_transaction)
+            if self.values["stats_snapshots"] > 1:
+                if (active or value["staged"] or self._successor is None
+                        or self.values["apply_calls"] != self.values["stats_snapshots"]
+                        or self.values["apply_calls"] != self.values["successful_finalizations"]):
+                    raise ValueError("incomplete writer sequence")
+                step = "counter_merge"
+                counters = merge_native_work_counters(self.values["counters"], counters)
+            self.values.update(counters=dict(counters), staged=int(value["staged"]),
+                               connection_in_transaction=active, at_connection_close=1)
         except Exception:
+            self.close_failure = step
             self.values["observation_errors"] += 1
 
     def snapshot(self):
-        return {key: dict(value) if isinstance(value, dict) else value
-                for key, value in self.values.items()}
+        result = {key: dict(value) if isinstance(value, dict) else value
+                  for key, value in self.values.items()}
+        if result["stats_snapshots"] and not self._closed:
+            result["observation_errors"] += 1
+        if result["observation_errors"]:
+            result["counters"] = {}
+        return result
 
 
 @contextmanager
@@ -696,6 +751,35 @@ def _apply_delta_stream(call, previous, delta, *, store_cut):
         require_phase(completed, "complete" if completed["done"] else "apply")
         if completed["done"]:
             return completed["descriptor"]
+
+
+# Main and TEMP both revisit pages during a streamed v4 save. The matched
+# Store replay eliminated measured cache spills at 32 MiB per pager and
+# showed no further benefit at 128/64. These are connection-local hints.
+# SQLite allocates on demand and may still spill. Never set the persistent
+# default_cache_size. None leaves a pager untouched in comparisons.
+_SAVE_CACHE_MIB = (32, 32)
+
+
+def _configure_save_cache(connection):
+    if (not connection.in_transaction
+            or getattr(connection, "_workspace_read_only_snapshot", False)
+            or getattr(connection, "_workspace_authorizer_active", False)):
+        return
+    for schema, mib in zip(("main", "temp"), _SAVE_CACHE_MIB, strict=True):
+        if mib is None:
+            continue
+        # Positive values count pages. Negative values count KiB. Respect
+        # any larger setting already selected on this specific connection.
+        target_kib = mib * 1024
+        current = connection.execute(f"PRAGMA {schema}.cache_size").fetchone()[0]
+        if current < 0:
+            current_bytes = -current * 1024
+        else:
+            page_size = connection.execute(f"PRAGMA {schema}.page_size").fetchone()[0]
+            current_bytes = current * page_size
+        if current_bytes < target_kib * 1024:
+            connection.execute(f"PRAGMA {schema}.cache_size = -{target_kib}")
 
 
 def _posting(row):
@@ -835,7 +919,17 @@ class NativeConnection:
             raise ValueError("native save content requires a byte chunk")
         row = self.connection.execute("SELECT rhx_save_content(?,?,?)",
             (_json(previous), _json(control), chunk)).fetchone()
-        return json.loads(row[0])
+        result = json.loads(row[0])
+        # Native begin has validated the predecessor, entered the caller's
+        # transaction and opened TEMP. Read-only and malformed requests never
+        # select this policy. All change handling stays with the Store owner.
+        if (self.format_id == POSTING_SEGMENT_FORMAT_ID and previous is not None
+                and type(control) is dict and control.get("action") == "begin"
+                and control.get("store_cut") is not None
+                and type(result) is dict and result.get("contract") == "rhx.save-content.v1"
+                and result.get("phase") == "input" and result.get("done") is False):
+            _configure_save_cache(self.connection)
+        return result
 
     def profile_digest_for_format(self, format_id):
         """Exact configured format identity; this does not admit a Store cut."""
@@ -1054,9 +1148,9 @@ class NativeIndex:
         if update_lifetime or not self.connection.in_transaction or delta.pending_capture_projection:
             raise ValueError("native save requires the compound Store transaction and late finalization")
         work = _ACTIVE_NATIVE_WORK.get()
-        if work is not None:
-            work.begin_apply(self.bridge)
         metadata = self.connection.execute("SELECT * FROM workspace_metadata WHERE singleton=1").fetchone()
+        if work is not None:
+            work.begin_apply(self.bridge, metadata)
         pending = self.connection.execute("SELECT * FROM project_commit ORDER BY commit_no DESC LIMIT 1").fetchone()
         if (metadata is None or pending is None or pending["project_id"] != metadata["project_id"]
                 or pending["commit_no"] != metadata["current_project_commit"] + 1):
@@ -1085,7 +1179,7 @@ class NativeIndex:
         self._previous = None
         work = getattr(self.bridge, "_work_observer", None)
         if work is not None:
-            work.finalized(self.bridge)
+            work.finalized(self.bridge, metadata)
 
     def _pages(self, request, *, fetch_limit=None):
         while True:

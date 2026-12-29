@@ -95,7 +95,8 @@ def contribution_result_schema() -> dict[str, Any]:
         "contributor": _nullable(_TEXT), "current_id": _nullable(_RETRIEVAL_RECORD_ID),
         "standing": _nullable(_TEXT), "current_standing": _nullable(_TEXT),
         "semantic_role": _nullable(_TEXT), "current_excerpts": _array(excerpt_schema()),
-        "candidate_contributors": _array(_TEXT),
+        "candidate_contributors": _array(_TEXT), "candidate_origin": _TEXT,
+        "rigor": _TEXT, "current_semantic_role": _nullable(_TEXT), "current_rigor": _TEXT,
         "check_holder": _closed({"operation": {"const": "list"}, "input": _closed({
             "kind": {"const": "research_decisions"},
             "focus": _closed({"view": {"const": "coverage"}, "contributor": _TEXT}),
@@ -381,11 +382,31 @@ def _delta_hits(service, *, since, cut, kinds, size, position):
     return hits, ((start, "") if start > since else None)
 
 
+def candidate_attribution(kind, publisher, document):
+    """Known Candidate participants from the exact record, without a history scan.
+
+    A Mission participant can preserve a predecessor's Candidate. Only pair
+    authenticated submissions with that validated provenance. A case lists
+    contributors to its underlying proposal, distinct from whoever opened it.
+    """
+    from .intermediate_admission import INTERMEDIATE_CASE_SUBTYPE
+
+    if kind == "candidate" and publisher:
+        original = document.get("provenance")
+        if isinstance(original, Mapping) and original.get("kind") == "mission_participant":
+            origin = original["participant_id"]
+            return {"candidate_origin": origin, "candidate_contributors": sorted({publisher, origin})}
+    elif kind == "evidence" and document.get("subtype") == INTERMEDIATE_CASE_SUBTYPE:
+        return {"candidate_contributors": sorted({
+            actor["participant_id"] for actor in document["subject"]["contributors"] if actor["participant_id"]
+        })}
+    return {}
+
+
 def contributions(
     service: Any, query: Mapping[str, Any], *, cut: int, position: Any,
 ) -> tuple[dict[str, Any], Any]:
-    """One complete page under research_retrieve's authenticated cut and caller."""
-    from .intermediate_admission import INTERMEDIATE_CASE_SUBTYPE
+    """One complete page under the enclosing reader's authenticated cut and caller."""
     from .mission_retrieval import _error, _exact_read, _ref_handle, working_record_navigation
     from .scientific_comparison import excerpts
     from .workspace_store import WorkspaceIntegrityError
@@ -466,30 +487,36 @@ def contributions(
         if "since" in query and kind == "candidate":
             # Surface typed repairs even after a long list of references.
             links.sort(key=lambda link: "repair_of" not in link["roles"])
-        if kind == "evidence" and document.get("subtype") == INTERMEDIATE_CASE_SUBTYPE:
-            navigation["candidate_contributors"] = sorted({
-                c["participant_id"] for c in document["subject"]["contributors"] if c["participant_id"]
-            })
-        if current is not None and current[0]["revision"] > revision:
-            navigation["newer_revision"] = {"as_of_project_commit": cut, "handle": current_id}
+        navigation.update(candidate_attribution(kind, publisher, owner["owner"]["document"]))
+        if kind == "evidence" and isinstance(document.get("rigor"), str) and document["rigor"].strip():
+            navigation["rigor"] = document["rigor"]
+        if current is not None and current_id != handle:
+            if current[0]["revision"] > revision:
+                navigation["newer_revision"] = {"as_of_project_commit": cut, "handle": current_id}
             if current_id not in cache:
                 latest = _exact_read(service, current_id, source_project_commit=cut, canonical_cut=cut)
                 if latest["status"] == "readable":
                     head = json.loads(latest["readable_content"])
-                    cache[current_id] = (_standing(kind, head), excerpts(kind, head))
+                    cache[current_id] = (_standing(kind, head), excerpts(kind, head),
+                                         _semantic_role(kind, head), head.get("rigor"))
                 else:
-                    cache[current_id] = (None, None)
+                    cache[current_id] = (None, None, None, None)
                     result["omissions"].append(f"{current_id}: {latest['reason']}")
-            current_standing, current_excerpts = cache[current_id]
+            current_standing, current_excerpts, current_role, current_rigor = cache[current_id]
             if current_excerpts is not None:
                 navigation["current_excerpts"] = current_excerpts
+                if kind == "evidence":
+                    navigation["current_semantic_role"] = current_role
+                    if isinstance(current_rigor, str) and current_rigor.strip():
+                        navigation["current_rigor"] = current_rigor
+        visible = links[:_LINK_PREVIEW]
         return {
             "id": handle, "kind": kind, "contributor": publisher, "origin_project_commit": origin,
             "semantic_role": _semantic_role(kind, document),
             "standing": status, "current_standing": current_standing, "current_id": current_id,
             "canonical_item": document.get("canonical_item") if kind == "evidence" else None,
             "excerpts": excerpts(kind, document, query=query.get("query")),
-            "links": links[:_LINK_PREVIEW], "links_omitted": max(0, len(links) - _LINK_PREVIEW),
+            "links": visible, "links_omitted": len(links) - len(visible),
             "read": {"mode": "read", "purpose": "Check this exact contribution and its qualifications.",
                      "ids": [handle]}, **navigation,
         }

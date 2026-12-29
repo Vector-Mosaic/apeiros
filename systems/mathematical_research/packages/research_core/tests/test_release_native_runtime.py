@@ -11,8 +11,9 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from research_core import mission_bridge_worker as worker
 from research_core import release_native_runtime as runtime
 from research_core.json_support import canonical_json_bytes
 from research_core.owner_content_projection import projection_profile_digest
@@ -80,15 +81,20 @@ class ReleaseNativeRuntimeTests(unittest.TestCase):
                     "projection_digest": projection_profile_digest(),
                     "projection_profile_digest": "c" * 64, "qualification_sha256": "e" * 64}}
 
-    def test_segment_package_identifies_earlier_producer_and_delegated_writer(self):
+    def _segment_binding(self):
         native = runtime.native_store
         compat = self._compatible_binding()["compatibility"] | {
             "mode": native.INSTALLED_SEGMENT_UPGRADE_MODE, "format_id": native.POSTING_SEGMENT_FORMAT_ID,
             "projection_profile_digest": "5" * 64, "legacy_format_id": native.LEGACY_FORMAT_ID,
             "legacy_projection_profile_digest": "6" * 64, "predecessor_format_id": native.PREDECESSOR_FORMAT_ID,
             "predecessor_projection_profile_digest": "7" * 64, "predecessor_native_sha256": "8" * 64}
-        val = self.binding | {"schema": runtime.POSTING_SEGMENT_SCHEMA, "compatibility": compat,
+        return self.binding | {"schema": runtime.POSTING_SEGMENT_SCHEMA, "compatibility": compat,
             "qualification_sha256": compat["qualification_sha256"]}
+
+    def test_segment_package_identifies_earlier_producer_and_delegated_writer(self):
+        native = runtime.native_store
+        val = self._segment_binding()
+        compat = val["compatibility"]
         self._write_binding(val)
         with runtime.release_native_environment(self.root):
             self._assert_runtime()
@@ -105,6 +111,140 @@ class ReleaseNativeRuntimeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 with runtime.release_native_environment(self.root):
                     self.fail("invalid posting segment release admitted")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux forked Mission bridge")
+    def test_bridge_pins_exact_v4_code_and_leaves_no_request_scope_or_descriptor(self):
+        native = runtime.native_store
+        self._write_binding(self._segment_binding())
+        loaded = []
+
+        def load(path):
+            self.assertTrue(os.path.samefile(path, self.library))
+            loaded.append(path)
+            return handle
+
+        def prepare():
+            self.assertEqual(dict(os.environ), {})
+            self.assertIsNone(native._REQUEST_LIBRARY_ADMISSION.get())
+            self.assertIsNone(native._INSTALLED_RUNTIME_COMPATIBILITY.get())
+            self.assertFalse(os.path.exists(loaded[0]))
+            return 1
+
+        hook = Mock(side_effect=prepare)
+        handle = SimpleNamespace(rhx_prepare_run_hints=hook)
+        with patch.object(worker, "_RELEASE_ROOT", self.root), \
+                patch.object(worker.ctypes, "CDLL", side_effect=load) as loader:
+            self.assertIs(worker._prepare_run_hints(), handle)
+            loader.assert_called_once()
+        hook.assert_called_once_with()
+        self.assertEqual((hook.argtypes, hook.restype), ((), worker.ctypes.c_int))
+        # Preloading must not waive admission at the next dispatch.
+        self.library.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, "sealed"):
+            with runtime.release_native_environment(self.root):
+                self.fail("a modified library reached dispatch")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux forked Mission bridge")
+    def test_optional_inventory_hook_only_receives_installed_scope_and_cannot_grant_it(self):
+        native = runtime.native_store
+        pin = "f" * 64
+        binding = self._segment_binding() | {"frozen_ordinary_owner_set_sha256": pin}
+        self._write_binding(binding)
+        loaded = []
+
+        def load(path):
+            self.assertTrue(os.path.samefile(path, self.library))
+            loaded.append(path)
+            return handle
+
+        def inventory():
+            self.assertFalse(os.path.exists(loaded[-1]))
+            self._assert_runtime()
+            self.assertEqual(os.environ[runtime._OWNER_ENV[0]], str(self.root / runtime.FROZEN_OWNER_SET_NAME))
+            self.assertEqual(os.environ[runtime._OWNER_ENV[1]], pin)
+            return 1
+
+        hints = Mock(return_value=1)
+        parse = Mock(side_effect=inventory)
+        handle = SimpleNamespace(rhx_prepare_run_hints=hints, rhx_prepare_ordinary_inventory=parse)
+        with patch.object(worker, "_RELEASE_ROOT", self.root), patch.object(worker.ctypes, "CDLL", side_effect=load):
+            self.assertIs(worker._prepare_run_hints(), handle)
+            parse.assert_called_once_with()
+            self.assertEqual((parse.argtypes, parse.restype), ((), worker.ctypes.c_int))
+            self.assertEqual(dict(os.environ), {})
+            self.assertIsNone(native._REQUEST_LIBRARY_ADMISSION.get())
+            self.assertIsNone(native._INSTALLED_RUNTIME_COMPATIBILITY.get())
+            for failure in (0, OSError("optional hook failed")):
+                handle.rhx_prepare_ordinary_inventory = Mock(side_effect=[failure])
+                self.assertIs(worker._prepare_run_hints(), handle)
+                handle.rhx_prepare_ordinary_inventory.assert_called_once_with()
+            del handle.rhx_prepare_ordinary_inventory
+            self.assertIs(worker._prepare_run_hints(), handle)
+            self.assertEqual(hints.call_count, 4)
+            handle.rhx_prepare_ordinary_inventory = parse
+            self._write_binding(self._segment_binding())
+            with patch.dict(os.environ, dict.fromkeys(runtime._OWNER_ENV, "ambient")):
+                self.assertIs(worker._prepare_run_hints(), handle)
+            parse.assert_called_once_with()
+            self._write_binding(binding | {"library_sha256": "1" * 64})
+            self.assertIsNone(worker._prepare_run_hints())
+            parse.assert_called_once_with()
+            with self.assertRaisesRegex(ValueError, "digest"):
+                with runtime.release_native_environment(self.root):
+                    self.fail("a prepared inventory cannot authorize a changed native library")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux forked Mission bridge")
+    def test_bridge_skips_unbound_legacy_invalid_conflicting_and_unavailable_hints(self):
+        segment = self._segment_binding()
+        with patch.object(worker, "_RELEASE_ROOT", self.root), \
+                patch.object(worker.ctypes, "CDLL") as loader:
+            for binding in (self.binding, self._compatible_binding(), segment | {"library_sha256": "0" * 64}):
+                self._write_binding(binding)
+                self.assertIsNone(worker._prepare_run_hints())
+            self._write_binding(segment)
+            with patch.dict(os.environ, {"RH_NATIVE_INDEX_WRITER_ADMISSION": "staging"}):
+                self.assertIsNone(worker._prepare_run_hints())
+            with patch.object(worker, "_RELEASE_ROOT", self.root.parent):
+                self.assertIsNone(worker._prepare_run_hints())
+            loader.assert_not_called()
+            unavailable = Mock(return_value=0)
+            loader.side_effect = [OSError("unavailable"), object(), SimpleNamespace(rhx_prepare_run_hints=unavailable)]
+            for _ in range(3):
+                self.assertIsNone(worker._prepare_run_hints())
+            unavailable.assert_called_once_with()
+        self.assertEqual(dict(os.environ), {})
+        self.assertIsNone(runtime.native_store._REQUEST_LIBRARY_ADMISSION.get())
+        self.assertIsNone(runtime.native_store._INSTALLED_RUNTIME_COMPATIBILITY.get())
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux forked Mission bridge")
+    def test_bridge_staging_requires_existing_v4_writer_admission(self):
+        native = runtime.native_store
+        root = self.root.parent
+        explicit = dict(zip(runtime._LIBRARY_ENV, (str(self.library), self.digest)))
+        grant = self._segment_binding()["compatibility"] | {
+            "schema": native.SEGMENT_WRITER_ADMISSION_SCHEMA,
+            "mode": "posting_segment_derivative_read_write", "writer_native_sha256": self.digest,
+            "target": {"workspace_root": str(root), "database_path": str(root / "workspace.sqlite3"),
+                       "project_id": "fixture", "root_identity": "fixture", "workspace_identity": [1, 2],
+                       "database_identity": [3, 4]}}
+        record = root / "writer.json"
+        body = canonical_json_bytes(grant)
+        record.write_bytes(body)
+        record.chmod(0o444)
+        with patch.object(worker, "_RELEASE_ROOT", root), patch.dict(os.environ, explicit), \
+                patch.object(worker.ctypes, "CDLL") as loader:
+            self.assertIsNone(worker._prepare_run_hints())
+            os.environ.update(RH_NATIVE_INDEX_WRITER_ADMISSION=str(record),
+                              RH_NATIVE_INDEX_WRITER_ADMISSION_SHA256="0" * 64)
+            self.assertIsNone(worker._prepare_run_hints())
+            loader.assert_not_called()
+            os.environ["RH_NATIVE_INDEX_WRITER_ADMISSION_SHA256"] = hashlib.sha256(body).hexdigest()
+            loader.return_value.rhx_prepare_run_hints.return_value = 1
+            with patch.dict(os.environ, dict.fromkeys(runtime._OWNER_ENV, "ambient")):
+                self.assertIs(worker._prepare_run_hints(), loader.return_value)
+            loader.return_value.rhx_prepare_ordinary_inventory.assert_not_called()
+            loader.return_value.rhx_prepare_run_hints.assert_called_once_with()
+            self.assertFalse((root / "workspace.sqlite3").exists())
 
     def test_same_v4_writer_admits_only_qualified_prior_v4_genesis(self):
         native = runtime.native_store

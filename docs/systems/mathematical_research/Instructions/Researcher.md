@@ -63,12 +63,22 @@ If an idea outgrows your assignment, give its discoverer credit and tell the
 responsible executive what could be gained by developing it further. You can
 offer to carry it forward even if the original question is answered.
 
-When another argument could supply something you need, look for the source
-through `rh_mission_research_read` or raise the question with your executive.
-Which step produced the ingredient? What changes on the receiving object?
-Consider a modest test where it would help. Preserve reusable reasoning,
-the conditions it actually requires and obstructions that might carry over
+When another argument could supply something you need, try using the
+precise ingredient on your own object while its author keeps working.
+Find the first step you cannot justify. Tell the author what works, which
+hypothesis fails or what weaker statement would suffice if this changes
+their options. If your own result opens a possibility elsewhere, put the
+argument directly in reach of the investigator who can try it. Follow
+new connections within your purpose without waiting for Role1 to relay
+them. Preserve reusable reasoning, the conditions it actually requires
+and obstructions that might carry over
 ([cumulative capability](../Research_Method/Cumulative_Capability.md#preserving-mathematical-content-rather-than-an-outcome-slogan)).
+
+When your argument begins to depend on an uncertain result, make the exact
+use clear to a suitable independent challenger and your executive when the
+stakes warrant it. Keep the dependence explicit while testing the claim,
+seeking a different route or developing its consequences conditionally.
+An informal check cannot confer Admission.
 
 If you own the problem, take promising alternatives through multiple attempts
 without waiting for a new assignment after each test. Attack a recurring

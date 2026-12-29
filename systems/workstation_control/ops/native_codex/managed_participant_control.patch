@@ -62,7 +62,7 @@ diff --git a/codex-rs/app-server-protocol/src/protocol/v2/thread.rs b/codex-rs/a
 index 03349ac9..ad30a961 100644
 --- a/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
 +++ b/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
-@@ -1329,6 +1329,412 @@ pub struct ThreadApproveGuardianDeniedActionParams {
+@@ -1329,6 +1329,425 @@ pub struct ThreadApproveGuardianDeniedActionParams {
  #[ts(export_to = "v2/")]
  pub struct ThreadApproveGuardianDeniedActionResponse {}
  
@@ -321,7 +321,7 @@ index 03349ac9..ad30a961 100644
 +    pub execution_id: String,
 +    pub custody_id: String,
 +    pub operation_id: String,
-+    /// poll, write, interrupt, sigterm, terminate, or readOperation.
++    /// poll, write, interrupt, interruptOwned, sigterm, terminate, or readOperation.
 +    pub action: String,
 +    #[ts(optional = nullable)]
 +    pub item_id: Option<String>,
@@ -332,6 +332,19 @@ index 03349ac9..ad30a961 100644
 +    /// Optional exact original source predicate; readOperation omits operands.
 +    #[ts(optional = nullable)]
 +    pub expected_source_command: Option<String>,
++    /// Required only for an admitted calculation tool's interruptOwned request.
++    #[ts(optional = nullable)]
++    pub requester: Option<ThreadManagedCommandRequester>,
++}
++
++#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
++#[serde(rename_all = "camelCase", deny_unknown_fields)]
++#[ts(export_to = "v2/")]
++pub struct ThreadManagedCommandRequester {
++    pub thread_id: String,
++    pub custody_id: String,
++    pub turn_id: String,
++    pub call_id: String,
 +}
 +
 +#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -475,7 +488,7 @@ index 03349ac9..ad30a961 100644
  #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
  #[serde(rename_all = "camelCase")]
  #[ts(export_to = "v2/")]
-@@ -1969,6 +2375,19 @@ pub struct ThreadInjectItemsParams {
+@@ -1969,6 +2388,19 @@ pub struct ThreadInjectItemsParams {
      pub thread_id: String,
      /// Raw Responses API items to append to the thread's model-visible history.
      pub items: Vec<JsonValue>,
@@ -686,7 +699,7 @@ index 93393e91..b55aa3fc 100644
  use codex_app_server_protocol::ThreadMetadataListParams;
  use codex_app_server_protocol::ThreadRevertParams;
  use codex_app_server_protocol::ThreadRevertResponse;
-@@ -984,6 +996,126 @@ impl ThreadRequestProcessor {
+@@ -984,6 +996,134 @@ impl ThreadRequestProcessor {
              .map(|response| Some(response.into()))
      }
  
@@ -758,6 +771,14 @@ index 93393e91..b55aa3fc 100644
 +                &params.action,
 +                params.chars.as_deref(),
 +                params.expected_source_command.as_deref(),
++                params.requester.as_ref().map(|requester| {
++                    codex_core::managed_participant::ManagedInterruptRequester {
++                        thread_id: &requester.thread_id,
++                        custody_id: &requester.custody_id,
++                        turn_id: &requester.turn_id,
++                        call_id: &requester.call_id,
++                    }
++                }),
 +            )
 +            .await
 +            .map_err(invalid_request)?;
@@ -813,7 +834,7 @@ index 93393e91..b55aa3fc 100644
      async fn send_deprecation_notice(&self, connection_id: ConnectionId, summary: &str) {
          self.outgoing
              .send_server_notification_to_connections(
-@@ -2781,6 +2913,10 @@ impl ThreadRequestProcessor {
+@@ -2781,6 +2921,10 @@ impl ThreadRequestProcessor {
              command,
              timeout_ms,
          } = params;
@@ -1240,7 +1261,7 @@ index dc317d5c..21c871e0 100644
      /// Starts a regular turn only when the thread is idle.
      ///
      /// Core declines the input without recording or enqueueing it when idle
-@@ -932,6 +943,191 @@ impl CodexThread {
+@@ -932,6 +943,193 @@ impl CodexThread {
          self.io.submit_turn_input(request, mode).await
      }
  
@@ -1335,6 +1356,7 @@ index dc317d5c..21c871e0 100644
 +        action: &str,
 +        chars: Option<&str>,
 +        expected_source_command: Option<&str>,
++        requester: Option<crate::managed_participant::ManagedInterruptRequester<'_>>,
 +    ) -> Result<serde_json::Value, String> {
 +        self.session
 +            .services
@@ -1349,6 +1371,7 @@ index dc317d5c..21c871e0 100644
 +                action,
 +                chars,
 +                expected_source_command,
++                requester,
 +            )
 +            .await
 +    }
@@ -1432,7 +1455,7 @@ index dc317d5c..21c871e0 100644
      /// Persist whether this thread is eligible for future memory generation.
      pub async fn set_thread_memory_mode(&self, mode: ThreadMemoryMode) -> anyhow::Result<()> {
          self.session.set_thread_memory_mode(mode).await
-@@ -1287,6 +1483,60 @@ impl CodexThread {
+@@ -1287,6 +1485,60 @@ impl CodexThread {
              .await
      }
  
@@ -1837,10 +1860,9 @@ new file mode 100644
 +}
 diff --git a/codex-rs/core/src/managed_participant.rs b/codex-rs/core/src/managed_participant.rs
 new file mode 100644
-index 00000000..c2a29385
 --- /dev/null
 +++ b/codex-rs/core/src/managed_participant.rs
-@@ -0,0 +1,2437 @@
+@@ -0,0 +1,2648 @@
 +//! Opt-in, process-local admission control for a Host-managed participant.
 +//!
 +//! Holding admission does not cancel an active response, tool, or process. The
@@ -1970,6 +1992,25 @@ index 00000000..c2a29385
 +    r#"source: hyper::Error(Body, Error { kind: Io(Custom { kind: BrokenPipe, error: "stream closed because of a broken pipe" }) })"#,
 +);
 +
++const CLOSED_EXEC_SESSION: &str = "gRPC code-mode session closed";
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum InitialCodeModeReply {
++    Yielded,
++    BrokenStream,
++    SessionClosed,
++}
++
++impl InitialCodeModeReply {
++    fn failure(message: &str) -> Option<Self> {
++        match message {
++            BROKEN_EXEC_STREAM => Some(Self::BrokenStream),
++            CLOSED_EXEC_SESSION => Some(Self::SessionClosed),
++            _ => None,
++        }
++    }
++}
++
 +fn code_mode_receipts(items: &[codex_history::RolloutItem]) -> impl Iterator<Item = (&str, &str, bool)> {
 +    use codex_protocol::models::ResponseItem;
 +    items.iter().filter_map(|item| {
@@ -1991,17 +2032,29 @@ index 00000000..c2a29385
 +            }
 +        })?;
 +        (message == REPLACED_EXEC_RUNTIME
-+            || (!wait && (message == BROKEN_EXEC_STREAM || message.starts_with(YIELD_HEADER))))
++            || (!wait && (InitialCodeModeReply::failure(message).is_some()
++                || message.starts_with(YIELD_HEADER))))
 +            .then_some((call_id.as_str(), message, wait))
 +    })
 +}
 +
 +const YIELD_HEADER: &str = "Script running with cell ID ";
 +
++/// Wire identity of the already admitted calculation request. Its target is
++/// captured from the actual native invocation, independently of Host arguments.
++#[derive(Debug, Clone, Copy, Serialize)]
++#[serde(rename_all = "camelCase")]
++pub struct ManagedInterruptRequester<'a> {
++    pub thread_id: &'a str,
++    pub custody_id: &'a str,
++    pub turn_id: &'a str,
++    pub call_id: &'a str,
++}
++
 +struct TrackedStart {
 +    cell_id: String,
 +    replaced: CancellationToken,
-+    yielded: bool,
++    reply: InitialCodeModeReply,
 +    appended: bool,
 +}
 +
@@ -2013,7 +2066,13 @@ index 00000000..c2a29385
 +    admitted_tools: u64,
 +    admitted_tool_calls: BTreeMap<(String, String), ManagedAdmittedToolCall>,
 +    unresolved_code_mode_executions: BTreeMap<(String, String), ManagedCodeModeExecution>,
++    // One original tool admission has two owners only while an exec's
++    // starter receiver and dispatch wrapper can be dropped independently.
++    shared_starts: BTreeSet<(String, String)>,
 +    tracked_starts: BTreeMap<(String, String), TrackedStart>,
++    // Private exact target for one particular post-hook calculation call.
++    // Never retain raw dynamic arguments or return this as a permission token.
++    requested_interrupts: BTreeMap<(String, String), [String; 5]>,
 +    replacement_reports: BTreeMap<(String, String), bool>,
 +    code_mode_terminal_received: BTreeSet<String>,
 +    code_mode_collections: BTreeMap<String, (String, String, String)>,
@@ -2604,6 +2663,12 @@ index 00000000..c2a29385
 +            .lock()
 +            .expect("managed participant lock poisoned");
 +        let state = &mut family.member_mut(&self.thread_id, self.incarnation).state;
++        if let Some(key) = self.tool_key.as_ref()
++            && state.shared_starts.remove(key)
++        {
++            // The other owner still holds this exact tool and its lineage.
++            return;
++        }
 +        let count = match self.admission {
 +            Admission::Tool => &mut state.admitted_tools,
 +            Admission::Inference => &mut state.active_inference,
@@ -2612,6 +2677,7 @@ index 00000000..c2a29385
 +        };
 +        *count = count.checked_sub(1).expect("managed admission underflow");
 +        if let Some(key) = self.tool_key.as_ref() {
++            state.requested_interrupts.remove(key);
 +            state
 +                .admitted_tool_calls
 +                .remove(key)
@@ -2918,29 +2984,41 @@ index 00000000..c2a29385
 +
 +    /// Retain start uncertainty even if the backend fails after receiving work
 +    /// but before returning its cell identity. Failed parsing never reaches here.
-+    pub(crate) fn begin_code_mode_execution(&self, turn_id: &str, call_id: &str) {
++    /// Share the existing tool admission until the original starter resolves.
++    /// Neither cancellation nor holding the family admits a replacement call.
++    pub(crate) fn begin_code_mode_execution(
++        &self,
++        turn_id: &str,
++        call_id: &str,
++    ) -> Option<ManagedActionGuard> {
 +        let mut family = self
 +            .inner
 +            .state
 +            .lock()
 +            .expect("managed participant lock poisoned");
 +        if self.ensure_member_live(&family).is_err() {
-+            return;
++            return None;
 +        }
 +        let state = &mut family.member_mut(&self.thread_id, self.incarnation).state;
 +        if state.execution_id.is_none() {
-+            return;
++            return None;
 +        }
 +        let key = (turn_id.to_string(), call_id.to_string());
 +        assert!(!state.unresolved_code_mode_executions.contains_key(&key));
++        let admitted = state.admitted_tool_calls.get(&key).expect("original exec admission");
++        assert_eq!(admitted.handler, ManagedToolHandler::CodeModeExecute);
++        assert!(state.shared_starts.insert(key.clone()));
 +        state.unresolved_code_mode_executions.insert(
-+            key,
++            key.clone(),
 +            ManagedCodeModeExecution {
 +                turn_id: turn_id.to_string(),
 +                call_id: call_id.to_string(),
 +                cell_id: None,
 +            },
 +        );
++        let mut lease = self.guard(Admission::Tool, true);
++        lease.tool_key = Some(key);
++        Some(lease)
 +    }
 +
 +    /// Called by the actual execute handler before that cell is allowed to
@@ -2983,18 +3061,28 @@ index 00000000..c2a29385
 +        replaced: CancellationToken,
 +        error: &str,
 +    ) {
-+        if error == BROKEN_EXEC_STREAM {
-+            self.track_code_mode_start(turn_id, call_id, cell_id, replaced, false);
++        if let Some(reply) = InitialCodeModeReply::failure(error) {
++            self.track_code_mode_start(turn_id, call_id, cell_id, replaced, reply);
 +        }
 +    }
 +
-+    pub(crate) fn track_code_mode_start(
++    pub(crate) fn track_code_mode_yield(
 +        &self,
 +        turn_id: &str,
 +        call_id: &str,
 +        cell_id: &str,
 +        replaced: CancellationToken,
-+        yielded: bool,
++    ) {
++        self.track_code_mode_start(turn_id, call_id, cell_id, replaced, InitialCodeModeReply::Yielded);
++    }
++
++    fn track_code_mode_start(
++        &self,
++        turn_id: &str,
++        call_id: &str,
++        cell_id: &str,
++        replaced: CancellationToken,
++        reply: InitialCodeModeReply,
 +    ) {
 +        let mut family = self
 +            .inner
@@ -3021,7 +3109,7 @@ index 00000000..c2a29385
 +                TrackedStart {
 +                    cell_id: cell_id.to_owned(),
 +                    replaced,
-+                    yielded,
++                    reply,
 +                    appended: false,
 +                },
 +            );
@@ -3057,7 +3145,7 @@ index 00000000..c2a29385
 +    ) -> bool {
 +        let mut flush = false;
 +        for (call_id, message, _) in code_mode_receipts(items) {
-+            if message == REPLACED_EXEC_RUNTIME || message == BROKEN_EXEC_STREAM {
++            if message == REPLACED_EXEC_RUNTIME || InitialCodeModeReply::failure(message).is_some() {
 +                flush = true;
 +                continue;
 +            }
@@ -3070,7 +3158,7 @@ index 00000000..c2a29385
 +            }
 +            let state = &mut family.member_mut(&self.thread_id, self.incarnation).state;
 +            if let Some(start) = state.tracked_starts.get_mut(&(turn_id.to_owned(), call_id.to_owned()))
-+                && start.yielded && start.cell_id == cell
++                && start.reply == InitialCodeModeReply::Yielded && start.cell_id == cell
 +            {
 +                start.appended = true;
 +            }
@@ -3097,8 +3185,9 @@ index 00000000..c2a29385
 +        for (call_id, message, wait) in code_mode_receipts(items) {
 +            let key = (turn_id.to_owned(), call_id.to_owned());
 +            if message != REPLACED_EXEC_RUNTIME {
-+                if message == BROKEN_EXEC_STREAM && let Some(loss) = state.tracked_starts.get_mut(&key)
-+                    && !loss.yielded
++                if let Some(reply) = InitialCodeModeReply::failure(message)
++                    && let Some(loss) = state.tracked_starts.get_mut(&key)
++                    && loss.reply == reply
 +                {
 +                    loss.appended = true;
 +                }
@@ -3130,7 +3219,8 @@ index 00000000..c2a29385
 +                    cell_id = %loss.cell_id,
 +                    replacement_turn_id = %turn_id,
 +                    replacement_call_id = %call_id,
-+                    yielded = loss.yielded,
++                    yielded = (loss.reply == InitialCodeModeReply::Yielded),
++                    session_closed = (loss.reply == InitialCodeModeReply::SessionClosed),
 +                    via_wait = wait,
 +                    "Code Mode replaced after assigned cell; external effects remain unknown"
 +                );
@@ -3259,8 +3349,81 @@ index 00000000..c2a29385
 +        Ok(())
 +    }
 +
-+    /// The Host can control original retained processes only after model-side
-+    /// tool admission is held and all previously admitted tools have settled.
++    pub(crate) fn bind_requested_interrupt(
++        &self,
++        turn_id: &str,
++        call_id: &str,
++        arguments: &serde_json::Value,
++    ) {
++        let [Some(execution), Some(thread), Some(custody), Some(item), Some(process)] =
++            ["execution_id", "native_thread_id", "custody_id", "item_id", "process_id"]
++                .map(|name| arguments[name].as_str().filter(|v| !v.is_empty()))
++        else {
++            return;
++        };
++        let mut family = self.inner.state.lock().expect("managed participant lock poisoned");
++        if self.ensure_member_live(&family).is_err() {
++            return;
++        }
++        let state = &mut family.member_mut(&self.thread_id, self.incarnation).state;
++        let key = (turn_id.to_string(), call_id.to_string());
++        if !state.held && state.execution_id.as_deref() == Some(execution)
++            && state.admitted_tool_calls.get(&key).is_some_and(|call| {
++                call.handler == ManagedToolHandler::Dynamic
++            })
++        {
++            state.requested_interrupts.entry(key).or_insert_with(||
++                [execution, thread, custody, item, process].map(str::to_owned)
++            );
++        }
++    }
++
++    /// Only the original launcher or its managed root can consume a matching
++    /// request. A helper can never target its parent, child or sibling. The
++    /// check and consumption are atomic with holds, turnover and cancellation.
++    pub(crate) fn admit_requested_interrupt(
++        &self,
++        execution_id: &str,
++        custody_id: &str,
++        item_id: &str,
++        process_id: &str,
++        requester: ManagedInterruptRequester<'_>,
++    ) -> Result<ManagedOwnerGuard, String> {
++        let mut family = self.inner.state.lock().expect("managed participant lock poisoned");
++        self.ensure_member_live(&family)?;
++        let target = &family.member(&self.thread_id, self.incarnation).state;
++        if target.held || target.unsupported_reason.is_some()
++            || target.execution_id.as_deref() != Some(execution_id)
++            || target.custody_id.as_deref() != Some(custody_id)
++            || (requester.thread_id != self.thread_id.as_str()
++                && family.root_thread_id.as_deref() != Some(requester.thread_id))
++        {
++            return Err("live interruption requires the exact available command family".into());
++        }
++        let member = family.members.get_mut(requester.thread_id)
++            .ok_or_else(|| "requester is outside the live command family".to_owned())?;
++        let state = &mut member.state;
++        let key = (requester.turn_id.to_owned(), requester.call_id.to_owned());
++        let requested = [execution_id, self.thread_id.as_str(), custody_id, item_id, process_id];
++        if member.closed || member.retiring.is_some() || state.held
++            || state.unsupported_reason.is_some()
++            || state.execution_id.as_deref() != Some(execution_id)
++            || state.custody_id.as_deref() != Some(requester.custody_id)
++            || !state.admitted_tool_calls.contains_key(&key)
++            || !state.requested_interrupts.get(&key)
++                .is_some_and(|bound| bound.each_ref().map(String::as_str) == requested)
++        {
++            return Err("no matching live calculation interruption request".into());
++        }
++        state.requested_interrupts.remove(&key);
++        let target = &mut family.member_mut(&self.thread_id, self.incarnation).state;
++        target.active_owner_operations = target.active_owner_operations.checked_add(1)
++            .expect("managed owner count overflow");
++        Ok(self.guard(Admission::Owner, true))
++    }
++
++    /// The Host's separate administrative path requires model-side tool
++    /// admission held and all previously admitted tools settled.
 +    pub fn admit_owner(&self, execution_id: &str) -> Result<ManagedOwnerGuard, String> {
 +        let mut family = self
 +            .inner
@@ -3402,6 +3565,63 @@ index 00000000..c2a29385
 +    }
 +
 +    #[test]
++    fn owned_interrupt_requires_live_admitted_exact_root_or_launcher() {
++        let (family, root) = bound_family();
++        let root_custody = root.control("execution", "release").unwrap().custody_id;
++        let child = family.member("child".into(), Some("root".into())).unwrap();
++        let sibling = family.member("sibling".into(), Some("root".into())).unwrap();
++        let child_custody = child.control("execution", "read").unwrap().custody_id;
++        let sibling_custody = sibling.control("execution", "read").unwrap().custody_id;
++        let request = ManagedInterruptRequester {
++            thread_id: "root", custody_id: &root_custody, turn_id: "turn", call_id: "call",
++        };
++        let target = serde_json::json!({
++            "execution_id":"execution","native_thread_id":"child","custody_id":child_custody,
++            "item_id":"item","process_id":"456",
++        });
++        let interrupt = |caller| child.admit_requested_interrupt(
++            "execution", &child_custody, "item", "456", caller,
++        );
++        let _busy = child.try_admit_tool(tool(ManagedToolHandler::Other)).unwrap();
++        let _sibling_busy = sibling.try_admit_tool(tool(ManagedToolHandler::Dynamic)).unwrap();
++        sibling.bind_requested_interrupt("turn", "call", &target);
++        assert!(interrupt(ManagedInterruptRequester {
++            thread_id: "sibling", custody_id: &sibling_custody, ..request
++        }).is_err());
++        let active = root.try_admit_tool(tool(ManagedToolHandler::Dynamic)).unwrap();
++        assert!(interrupt(request).is_err());
++        root.bind_requested_interrupt("turn", "call", &target);
++        assert!(interrupt(ManagedInterruptRequester { custody_id: "old", ..request }).is_err());
++        assert!(child.admit_requested_interrupt(
++            "execution", &child_custody, "wrong", "456", request,
++        ).is_err());
++        assert!(child.admit_owner("execution").is_err());
++        let signal = interrupt(request).unwrap();
++        assert!(interrupt(request).is_err());
++        let held = root.control("execution", "hold").unwrap();
++        assert_eq!(held.family_admitted_tools, 3);
++        assert_eq!(held.family_active_owner_operations, 1);
++        assert!(root.control("execution", "release").is_err());
++        drop(signal);
++        drop(active);
++        root.control("execution", "release").unwrap();
++        let active = root.try_admit_tool(tool(ManagedToolHandler::Dynamic)).unwrap();
++        root.bind_requested_interrupt("turn", "call", &target);
++        root.control("execution", "hold").unwrap();
++        assert!(interrupt(request).is_err());
++        drop(active);
++        root.control("execution", "release").unwrap();
++        let _replacement = root.try_admit_tool(tool(ManagedToolHandler::Dynamic)).unwrap();
++        assert!(interrupt(request).is_err());
++        drop(_busy);
++        let _child_call = child.try_admit_tool(tool(ManagedToolHandler::Dynamic)).unwrap();
++        child.bind_requested_interrupt("turn", "call", &target);
++        assert!(interrupt(ManagedInterruptRequester {
++            thread_id: "child", custody_id: &child_custody, ..request
++        }).is_ok());
++    }
++
++    #[test]
 +    fn managed_continuation_requires_live_unheld_root_custody() {
 +        let (family, root) = bound_family();
 +        let snapshot = root.control("execution", "read").unwrap();
@@ -3517,10 +3737,10 @@ index 00000000..c2a29385
 +                let mut entry = tool(ManagedToolHandler::CodeModeExecute);
 +                entry.call_id = call.to_owned();
 +                let _call = root.try_admit_tool(entry).unwrap();
-+                root.begin_code_mode_execution("turn", call);
++                drop(root.begin_code_mode_execution("turn", call));
 +                root.record_code_mode_cell("turn", call, call);
 +                let binding = if call == "current" { CancellationToken::new() } else { token.clone() };
-+                root.track_code_mode_start("turn", call, call, binding, true);
++                root.track_code_mode_yield("turn", call, call, binding);
 +                let cell = if call == "wrong" { "other" } else { call };
 +                let output = format!("Script running with cell ID {cell}\nWall time 0.2 seconds\nOutput:\n");
 +                if call != "unwritten" {
@@ -3556,107 +3776,120 @@ index 00000000..c2a29385
 +
 +    #[test]
 +    fn only_original_flushed_stream_loss_and_a_replaced_binding_release_the_unreadable_output() {
-+        let (family, root) = bound_family();
-+        let child = family
-+            .member("child".to_string(), Some("root".to_string()))
-+            .unwrap();
-+        root.control("execution", "release").unwrap();
-+        let replaced = CancellationToken::new();
-+        for member in [&root, &child] {
-+            let _call = member
-+                .try_admit_tool(tool(ManagedToolHandler::CodeModeExecute))
++        for error in [BROKEN_EXEC_STREAM, CLOSED_EXEC_SESSION] {
++            let (family, root) = bound_family();
++            let child = family
++                .member("child".to_string(), Some("root".to_string()))
 +                .unwrap();
-+            member.begin_code_mode_execution("turn", "call");
-+            member.record_code_mode_cell("turn", "call", "cell");
-+            member.note_initial_response_loss(
-+                "turn",
-+                "call",
-+                "cell",
-+                replaced.clone(),
-+                BROKEN_EXEC_STREAM,
-+            );
++            root.control("execution", "release").unwrap();
++            let replaced = CancellationToken::new();
++            for member in [&root, &child] {
++                let _call = member
++                    .try_admit_tool(tool(ManagedToolHandler::CodeModeExecute))
++                    .unwrap();
++                drop(member.begin_code_mode_execution("turn", "call"));
++                member.record_code_mode_cell("turn", "call", "cell");
++                member.note_initial_response_loss(
++                    "turn",
++                    "call",
++                    "cell",
++                    replaced.clone(),
++                    error,
++                );
++            }
++            let count = |member: &ManagedParticipantControl| {
++                member
++                    .control("execution", "read")
++                    .unwrap()
++                    .unresolved_code_mode_executions
++                    .len()
++            };
++            let reset = [native_error("reset", REPLACED_EXEC_RUNTIME)];
++            let original = [native_error("call", error)];
++            assert!(root.code_mode_reports_appended("turn", &original));
++            root.code_mode_reports_flushed("turn", &original);
++            replacement(&root, false);
++            root.code_mode_reports_flushed("later", &reset);
++            assert_eq!(count(&root), 1); // A string alone is not a generation retirement.
++            replaced.cancel();
++            // The diagnostic must match the exact error received by this member.
++            let other = if error == BROKEN_EXEC_STREAM { CLOSED_EXEC_SESSION } else { BROKEN_EXEC_STREAM };
++            let mismatch = [native_error("call", other)];
++            child.code_mode_reports_flushed("turn", &mismatch);
++            child.code_mode_reports_flushed("different-turn", &original);
++            replacement(&child, false);
++            child.code_mode_reports_flushed("later", &reset);
++            assert_eq!(count(&child), 1);
++            replacement(&root, false);
++            root.code_mode_reports_flushed("later", &reset);
++            assert_eq!(count(&root), 0);
++            assert_eq!(count(&child), 1);
++            let printed = [native_error("call", &format!("Script finished\nOutput:\n{error}"))];
++            assert!(!child.code_mode_reports_appended("turn", &printed));
++            child.code_mode_reports_flushed("turn", &printed);
++            replacement(&child, false);
++            child.code_mode_reports_flushed("later", &reset);
++            assert_eq!(count(&child), 1);
++            assert!(child.code_mode_reports_appended("turn", &original));
++            child.code_mode_reports_flushed("turn", &original);
++            replacement(&child, false);
++            child.code_mode_reports_flushed("later", &reset);
++            assert_eq!(count(&child), 0);
 +        }
-+        let count = |member: &ManagedParticipantControl| {
-+            member
-+                .control("execution", "read")
-+                .unwrap()
-+                .unresolved_code_mode_executions
-+                .len()
-+        };
-+        let reset = [native_error("reset", REPLACED_EXEC_RUNTIME)];
-+        let original = [native_error("call", BROKEN_EXEC_STREAM)];
-+        root.code_mode_reports_flushed("turn", &original);
-+        replacement(&root, false);
-+        root.code_mode_reports_flushed("later", &reset);
-+        assert_eq!(count(&root), 1); // A string alone is not a generation retirement.
-+        replaced.cancel();
-+        child.code_mode_reports_flushed("different-turn", &original);
-+        replacement(&child, false);
-+        child.code_mode_reports_flushed("later", &reset);
-+        assert_eq!(count(&child), 1);
-+        replacement(&root, false);
-+        root.code_mode_reports_flushed("later", &reset);
-+        assert_eq!(count(&root), 0);
-+        assert_eq!(count(&child), 1);
-+        child.code_mode_reports_flushed("turn", &original);
-+        replacement(&child, false);
-+        child.code_mode_reports_flushed("later", &reset);
-+        assert_eq!(count(&child), 0);
 +    }
 +
 +    #[test]
 +    fn code_mode_loss_never_acknowledges_unrelated_cells_or_an_owner_observation() {
-+        let (_family, root) = bound_family();
-+        root.control("execution", "release").unwrap();
-+        let replaced = CancellationToken::new();
-+        for call in [
-+            "polled",
-+            "yielded",
-+            "invalid",
-+            "null",
-+            "unreported",
-+            "disconnect",
-+        ] {
-+            let mut entry = tool(ManagedToolHandler::CodeModeExecute);
-+            entry.call_id = call.to_owned();
-+            let _call = root.try_admit_tool(entry).unwrap();
-+            root.begin_code_mode_execution("turn", call);
-+            if call != "null" {
-+                root.record_code_mode_cell("turn", call, call);
++        for error in [BROKEN_EXEC_STREAM, CLOSED_EXEC_SESSION] {
++            let (_family, root) = bound_family();
++            root.control("execution", "release").unwrap();
++            let replaced = CancellationToken::new();
++            for call in [
++                "polled",
++                "yielded",
++                "invalid",
++                "null",
++                "unreported",
++                "disconnect",
++            ] {
++                let mut entry = tool(ManagedToolHandler::CodeModeExecute);
++                entry.call_id = call.to_owned();
++                let _call = root.try_admit_tool(entry).unwrap();
++                drop(root.begin_code_mode_execution("turn", call));
++                if call != "null" {
++                    root.record_code_mode_cell("turn", call, call);
++                }
++                if call != "yielded" {
++                    let lookalike = format!("{error} ");
++                    let reason = if call == "invalid" { lookalike.as_str() } else { error };
++                    root.note_initial_response_loss("turn", call, call, replaced.clone(), reason);
++                }
++                if call != "unreported" {
++                    root.code_mode_reports_flushed("turn", &[native_error(call, error)]);
++                }
 +            }
-+            if call != "yielded" {
-+                let reason = if call == "invalid" {
-+                    "unknown"
-+                } else {
-+                    BROKEN_EXEC_STREAM
-+                };
-+                root.note_initial_response_loss("turn", call, call, replaced.clone(), reason);
-+            }
-+            if call != "unreported" {
-+                root.code_mode_reports_flushed("turn", &[native_error(call, BROKEN_EXEC_STREAM)]);
-+            }
++            replacement(&root, false);
++            root.control("execution", "hold").unwrap();
++            root.begin_code_mode_collection("turn", "polled", "polled", "original-poll")
++                .unwrap();
++            replaced.cancel();
++            root.code_mode_reports_flushed("later", &[native_error("reset", REPLACED_EXEC_RUNTIME)]);
++            let pending = root
++                .control("execution", "read")
++                .unwrap()
++                .unresolved_code_mode_executions;
++            assert_eq!(
++                pending
++                    .iter()
++                    .map(|cell| cell.call_id.as_str())
++                    .collect::<Vec<_>>(),
++                ["invalid", "null", "polled", "unreported", "yielded"]
++            );
++            assert!(
++                root.begin_code_mode_collection("turn", "polled", "polled", "another-poll")
++                    .is_err()
++            );
 +        }
-+        replacement(&root, false);
-+        root.control("execution", "hold").unwrap();
-+        root.begin_code_mode_collection("turn", "polled", "polled", "original-poll")
-+            .unwrap();
-+        replaced.cancel();
-+        root.code_mode_reports_flushed("later", &[native_error("reset", REPLACED_EXEC_RUNTIME)]);
-+        let pending = root
-+            .control("execution", "read")
-+            .unwrap()
-+            .unresolved_code_mode_executions;
-+        assert_eq!(
-+            pending
-+                .iter()
-+                .map(|cell| cell.call_id.as_str())
-+                .collect::<Vec<_>>(),
-+            ["invalid", "null", "polled", "unreported", "yielded"]
-+        );
-+        assert!(
-+            root.begin_code_mode_collection("turn", "polled", "polled", "another-poll")
-+                .is_err()
-+        );
 +    }
 +
 +    #[test]
@@ -3673,7 +3906,7 @@ index 00000000..c2a29385
 +            .try_admit_tool(tool(ManagedToolHandler::CodeModeExecute))
 +            .unwrap();
 +        for member in [&root, &child] {
-+            member.begin_code_mode_execution("turn", "call");
++            drop(member.begin_code_mode_execution("turn", "call"));
 +            member.record_code_mode_cell("turn", "call", "cell");
 +        }
 +        assert_eq!(
@@ -4030,7 +4263,7 @@ index 00000000..c2a29385
 +        let call = child
 +            .try_admit_tool(tool(ManagedToolHandler::CodeModeExecute))
 +            .unwrap();
-+        child.begin_code_mode_execution("turn", "call");
++        drop(child.begin_code_mode_execution("turn", "call"));
 +        child.record_code_mode_cell("turn", "call", "cell");
 +        root.control("execution", "hold").unwrap();
 +        assert!(
@@ -4832,55 +5065,47 @@ index 20b82522..aab90334 100644
                      session_store: &self.services.session_extension_data,
                      thread_store: &self.services.thread_extension_data,
 diff --git a/codex-rs/core/src/tools/code_mode/execute_handler.rs b/codex-rs/core/src/tools/code_mode/execute_handler.rs
-index 367af5ee..1d47eb29 100644
 --- a/codex-rs/core/src/tools/code_mode/execute_handler.rs
 +++ b/codex-rs/core/src/tools/code_mode/execute_handler.rs
-@@ -79,6 +79,7 @@
+@@ -79,23 +79,20 @@
              .map_err(|error| FunctionCallError::Fatal(error.to_string()))?
              .apply_code_mode(&mut enabled_tools);
          let started_at = std::time::Instant::now();
-+        let mut replaced = None;
-         let started_cell = exec
-             .session
-             .services
-@@ -92,11 +93,35 @@
-                     max_output_tokens: args.max_output_tokens,
-                 },
-                 Arc::clone(&step_context),
-+                |token| {
-+                    replaced = token;
-+                    exec.session
-+                        .managed_participant
-+                        .begin_code_mode_execution(&exec.turn.sub_id, &call_id);
-+                },
-             )
-             .await
+-        let started_cell = exec
+-            .session
+-            .services
+-            .code_mode_service
+-            .execute(
+-                codex_code_mode::ExecuteRequest {
+-                    tool_call_id: call_id.clone(),
+-                    enabled_tools,
+-                    source: args.code.clone(),
+-                    yield_time_ms: args.yield_time_ms,
+-                    max_output_tokens: args.max_output_tokens,
+-                },
+-                Arc::clone(&step_context),
+-            )
+-            .await
 -            .map_err(FunctionCallError::RespondToModel)?;
-+            .map_err(|error| {
-+                exec.session.managed_participant.note_code_mode_replacement(
-+                    &exec.turn.sub_id, &call_id, &error, false,
-+                );
-+                FunctionCallError::RespondToModel(error)
-+            })?;
-         let cell_id = started_cell.cell_id.clone();
-         tracing::Span::current().record("cell.id", trace_id(cell_id.as_str()));
-+        exec.session.managed_participant.record_code_mode_cell(
-+            &exec.turn.sub_id,
-+            &call_id,
-+            &cell_id.to_string(),
-+        );
-+        let initial = if exec.session.managed_participant.is_bound() {
-+            let observation = exec.session.services.code_mode_service
-+                .observe_managed_start(&exec.turn.sub_id, &call_id, started_cell)
-+                .map_err(FunctionCallError::RespondToModel)?;
-+            futures::future::Either::Left(observation.receive())
-+        } else {
-+            futures::future::Either::Right(started_cell.initial_response())
+-        let cell_id = started_cell.cell_id.clone();
++        let request = codex_code_mode::ExecuteRequest {
++            tool_call_id: call_id.clone(),
++            enabled_tools,
++            source: args.code.clone(),
++            yield_time_ms: args.yield_time_ms,
++            max_output_tokens: args.max_output_tokens,
 +        };
++        let (cell_id, mut replaced, initial) = super::managed_interrupt::assign(
++            exec.clone(),
++            Arc::clone(&step_context),
++            request,
++        )
++        .await
++        .map_err(FunctionCallError::RespondToModel)?;
+         tracing::Span::current().record("cell.id", trace_id(cell_id.as_str()));
          telemetry.cell_id = Some(cell_id.to_string());
          exec.session
-             .services
-@@ -126,10 +151,18 @@
+@@ -126,10 +123,18 @@
              .services
              .code_mode_service
              .mark_cell_ready_for_dispatch(&cell_id, originating_call);
@@ -4903,19 +5128,18 @@ index 367af5ee..1d47eb29 100644
          if let Some(code_mode_host_duration) = response.code_mode_host_duration() {
              telemetry.record_code_mode_host_duration(code_mode_host_duration);
          }
-@@ -140,6 +173,11 @@
+@@ -140,12 +145,20 @@
          // Yielded cells keep running, so terminal lifecycle is only emitted
          // here when the first response also ended the runtime.
          if matches!(response, codex_code_mode::RuntimeResponse::Yielded { .. }) {
 +            if let Some(replaced) = replaced {
-+                exec.session.managed_participant.track_code_mode_start(
-+                    &exec.turn.sub_id, &call_id, cell_id.as_str(), replaced, true,
++                exec.session.managed_participant.track_code_mode_yield(
++                    &exec.turn.sub_id, &call_id, cell_id.as_str(), replaced,
 +                );
 +            }
              telemetry.record_cell_timing(
                  &cell_id,
                  codex_extension_api::CodeModeCellTiming::ExecYielded,
-@@ -146,6 +184,9 @@
              );
          } else {
              code_cell_trace.record_ended(&response);
@@ -4925,7 +5149,7 @@ index 367af5ee..1d47eb29 100644
              exec.session
                  .services
                  .code_mode_service
-@@ -253,6 +294,16 @@
+@@ -253,6 +266,16 @@
  }
 
  impl CoreToolRuntime for CodeModeExecuteHandler {
@@ -5131,6 +5355,1809 @@ index b1ec01f1..60d769f5 100644
                                      .to_string(),
                              )),
                          ),
+diff --git a/codex-rs/core/src/tools/handlers/unified_exec.rs b/codex-rs/core/src/tools/handlers/unified_exec.rs
+--- a/codex-rs/core/src/tools/handlers/unified_exec.rs
++++ b/codex-rs/core/src/tools/handlers/unified_exec.rs
+@@ -20,6 +20,7 @@
+ use std::sync::Arc;
+
+ mod exec_command;
++pub(super) mod managed_preflight;
+ pub(crate) mod preparation;
+ mod write_stdin;
+
+diff --git a/codex-rs/core/src/tools/handlers/unified_exec/exec_command.rs b/codex-rs/core/src/tools/handlers/unified_exec/exec_command.rs
+--- a/codex-rs/core/src/tools/handlers/unified_exec/exec_command.rs
++++ b/codex-rs/core/src/tools/handlers/unified_exec/exec_command.rs
+@@ -266,6 +266,14 @@ impl ExecCommandHandler {
+             }));
+         }
+
++        if session.managed_participant.is_bound() {
++            // This is the same prepared source that will be retained under
++            // native command custody. No command start has been published.
++            super::managed_preflight::check(&prepared.hook_command)
++                .await
++                .map_err(FunctionCallError::FailedBeforeExecution)?;
++        }
++
+         emit_unified_exec_tty_metric(&step_context.session_telemetry, prepared.tty);
+         crate::tools::lifecycle::notify_command_start(
+             context.session.as_ref(),
+diff --git a/codex-rs/core/src/tools/handlers/unified_exec/managed_preflight.rs b/codex-rs/core/src/tools/handlers/unified_exec/managed_preflight.rs
+new file mode 100644
+--- /dev/null
++++ b/codex-rs/core/src/tools/handlers/unified_exec/managed_preflight.rs
+@@ -0,0 +1,111 @@
++//! Managed, local execution only. The ordinary command handler also serves
++//! helpers, nested Code Mode and the Host's private calculation redispatch.
++//! Run before allocating a native command identity or publishing its start.
++use std::process::Stdio;
++use std::time::Duration;
++use tokio::io::AsyncWriteExt;
++use tokio::process::Command;
++
++const ANALYZER: &str = include_str!("managed_preflight.py");
++const UNAVAILABLE: &str = "Apeiros memory preflight: command not started. Could not check the source or current capacity. Split the calculation into a smaller pilot and recheck shared memory.";
++const MAX_SOURCE_BYTES: usize = 32 * 4096; // Linux x86_64 single argument boundary
++
++fn candidate(command: &str) -> bool {
++    // Leave existing invalid-C-string refusals and their custody unchanged.
++    !command.contains('\0')
++        && (command.trim_start().starts_with("# apeiros-memory")
++            || ((command.contains("python") || command.contains("pypy"))
++                && (command.contains("<<") || command.contains('(')
++                    || command.contains('[') || command.contains('{'))))
++}
++
++async fn inspect(command: &str) -> std::io::Result<std::process::Output> {
++    // The constant program parses text only. Never give the interpreter
++    // worker-controlled options, startup files, environment, cwd or source
++    // paths. The input never appears in argv or in a failure diagnostic.
++    let mut process = Command::new("/usr/bin/python3")
++        .args(["-I", "-B", "-S", "-c", ANALYZER])
++        .current_dir("/")
++        .env_clear()
++        .stdin(Stdio::piped())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::null())
++        .kill_on_drop(true)
++        .spawn()?;
++    let mut input = process.stdin.take().ok_or_else(|| std::io::Error::other("no input"))?;
++    input.write_all(command.as_bytes()).await?;
++    drop(input);
++    process.wait_with_output().await
++}
++
++pub(in crate::tools::handlers) fn refusal_reason(message: &str) -> Option<&'static str> {
++    if message.starts_with("Apeiros memory preflight: command not started. ") {
++        Some("memory_preflight")
++    } else if message.starts_with("Apeiros computation preflight: command not started. ") {
++        Some("computation_preflight")
++    } else {
++        None
++    }
++}
++
++pub(super) async fn check(command: &str) -> Result<(), String> {
++    if !candidate(command) {
++        return Ok(());
++    }
++    if command.len() > MAX_SOURCE_BYTES {
++        return Err(UNAVAILABLE.to_string());
++    }
++    // This bounds the isolated analyzer, never the computation being assessed.
++    let result = tokio::time::timeout(Duration::from_secs(3), inspect(command)).await;
++    let Ok(Ok(output)) = result else {
++        return Err(UNAVAILABLE.to_string());
++    };
++    if output.status.success() && output.stdout == b"ok\n" {
++        return Ok(());
++    }
++    if output.status.code() == Some(78)
++        && output.stdout.len() <= 1024
++        && let Ok(diagnostic) = std::str::from_utf8(&output.stdout)
++        && refusal_reason(diagnostic).is_some()
++    {
++        return Err(diagnostic.trim_end().to_owned());
++    }
++    Err(UNAVAILABLE.to_string())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn skip_unrelated_commands_and_preserve_embedded_nul_refusal() {
++        assert!(!candidate("cat result.txt"));
++        assert!(!candidate("python3 ./saved.py"));
++        assert!(!candidate("python3 -c 'x=list(range(3))'\0"));
++        assert!(candidate("python3 -I -B - <<'PY'\nx=set(range(1<<60))\nPY"));
++        assert!(candidate("  # apeiros-memory {}\n./custom"));
++    }
++
++    #[tokio::test]
++    async fn distinguish_serial_enumeration_from_memory_refusal() {
++        let bad = check("python3 -c 'c=sum(i for i in range(1<<100))'").await.unwrap_err();
++        assert_eq!(refusal_reason(&bad), Some("computation_preflight"));
++        assert_eq!(refusal_reason(UNAVAILABLE), Some("memory_preflight"));
++        assert_eq!(refusal_reason("Apeiros computation preflight: exited"), None);
++        assert!(bad.contains("1267650600228229401496703205376 serial generator terms"));
++        check("python3 -c 'c=next(i for i in range(1<<100))'").await.unwrap();
++        check("python3 -c 'if False: c=sum(i for i in range(1<<100))'").await.unwrap();
++    }
++
++    #[tokio::test]
++    async fn private_parser_refuses_materialization_without_executing_source() {
++        check("python3 -c 'raise RuntimeError(); print(sum(range(1<<60)))'").await.unwrap();
++        let refusal = check("python3 -c 'x=set(range(1<<60)); print(\"private-marker\")'")
++            .await.unwrap_err();
++        assert!(refusal.starts_with("Apeiros memory preflight:"));
++        assert!(!refusal.contains("private-marker"));
++        assert!(refusal.contains("capacity"));
++        assert!(check(&format!("python3 -c 'x=({})'", "1".repeat(MAX_SOURCE_BYTES)))
++            .await.is_err());
++    }
++}
+diff --git a/codex-rs/core/src/tools/handlers/unified_exec/managed_preflight.py b/codex-rs/core/src/tools/handlers/unified_exec/managed_preflight.py
+new file mode 100644
+--- /dev/null
++++ b/codex-rs/core/src/tools/handlers/unified_exec/managed_preflight.py
+@@ -0,0 +1,1312 @@
++"""Parse a managed inline command without running it or opening workspace files.
++
++Hard floors describe the stated representation, assuming that expression is
++reached with the observed literal parameters. A branch, filter or non-injective
++key can make a projection much smaller. Ask for a measured projection in those
++cases, never declare a count of iterations to be a count of live states.
++"""
++import ast
++import json
++import math
++import os
++import re
++import resource
++import shlex
++import sys
++
++HEADER = "# apeiros-memory"
++FIELDS = {"measuredEntries", "measuredBytes", "nextEntries", "overlapBytes", "residentBytes"}
++GUIDE = ("Use a smaller pilot or stream/split live layers. For a measured bound, "
++         "start the shell with # apeiros-memory and a JSON object with measuredEntries, "
++         "measuredBytes, nextEntries, overlapBytes and residentBytes (decimal strings).")
++MAX = (1 << 1024) - 1
++
++
++def number(x):
++    if type(x) is int and 0 <= x <= MAX:
++        return x
++    if type(x) is str and re.fullmatch(r"0|[1-9][0-9]{0,255}", x):
++        return int(x)
++    raise ValueError()
++
++
++def distinct_fields(pairs):
++    values = dict(pairs)
++    if len(values) != len(pairs):
++        raise ValueError()
++    return values
++
++
++def projection(command):
++    first = command.lstrip().partition("\n")[0]
++    if not first.startswith(HEADER):
++        return None
++    raw = json.loads(first[len(HEADER):], object_pairs_hook=distinct_fields)
++    if not isinstance(raw, dict) or set(raw) != FIELDS:
++        raise ValueError()
++    m = {k: number(v) for k, v in raw.items()}
++    n, size, entries = m["measuredEntries"], m["measuredBytes"], m["nextEntries"]
++    overlap, resident = m["overlapBytes"], m["residentBytes"]
++    if not n or not size or not entries or resident > overlap:
++        raise ValueError()
++    layer = (size * entries + n - 1) // n
++    return layer + overlap, layer + overlap - resident
++
++
++def read(path):
++    with open(path, encoding="ascii") as stream:
++        return stream.read()
++
++
++def capacity():
++    ram = {}
++    for line in read("/proc/meminfo").splitlines():
++        field, _, value = line.partition(":")
++        if field in ("MemTotal", "MemAvailable"):
++            count, unit = value.split()
++            if unit != "kB":
++                raise ValueError()
++            ram[field] = int(count) * 1024
++    total, available = ram["MemTotal"], ram["MemAvailable"]
++    if not 0 <= available <= total or not total:
++        raise ValueError()
++    # Check every visible v2 ancestor. Do not add logical zram/swap, count a
++    # cgroup's file charges twice, or assume a proposed balloon move occurred.
++    root = "/sys/fs/cgroup"
++    for line in read("/proc/self/cgroup").splitlines():
++        if not line.startswith("0::/"):
++            continue
++        parts = line[4:].split("/")
++        if ".." in parts:
++            raise ValueError()
++        while True:
++            directory = os.path.join(root, *parts)
++            try:
++                maximum = read(directory + "/memory.max").strip()
++            except FileNotFoundError:
++                maximum = "max"
++            if maximum != "max":
++                cap = int(maximum)
++                current = int(read(directory + "/memory.current"))
++                total = min(total, cap)
++                available = min(available, max(0, cap - current))
++            if not parts:
++                break
++            parts.pop()
++    return total, available
++
++
++def name(node):
++    if isinstance(node, ast.Name):
++        return node.id
++    if isinstance(node, ast.Attribute):
++        return name(node.value) + "." + node.attr
++    return ""
++
++
++def shell_parts(command):
++    # Only parse literal Python payloads in an executable position. A quoted
++    # example, a comment or the body of a file-writing heredoc is data.
++    lines = iter(command.splitlines())
++    for line in lines:
++        fragments = [line]
++        while True:
++            lexer = shlex.shlex("\n".join(fragments), posix=True, punctuation_chars=True)
++            lexer.whitespace_split = True
++            try:
++                tokens = list(lexer)
++                break
++            except ValueError:
++                if len(fragments) >= 256:
++                    raise ValueError()
++                rest = next(lines, None)
++                if rest is None:
++                    return
++                fragments.append(rest)
++        segment = []
++        for item in tokens + [";"]:
++            if item not in (";", "&&", "||", "|", "&", "(", ")"):
++                segment.append(item)
++                continue
++            argv, segment = segment, []
++            source = None
++            for i, token in enumerate(argv[:-1]):
++                if token == "<<<":
++                    source = argv[i + 1]
++                elif token == "<<":
++                    marker = argv[i + 1]
++                    strip = marker.startswith("-")
++                    marker = marker[1:] if strip else marker
++                    body = []
++                    for raw in lines:
++                        raw = raw.lstrip("\t") if strip else raw
++                        if raw == marker:
++                            break
++                        body.append(raw)
++                    source = "\n".join(body)
++            yield argv, source
++
++
++def inline(command, depth=0):
++    if depth > 4:
++        raise ValueError()
++    for words, source in shell_parts(command):
++        for i, word in enumerate(words):
++            part = word.rsplit("/", 1)[-1]
++            if (part in ("env", "exec", "time", "command", "nice", "nohup", "then", "do")
++                    or word.startswith("-") or word.partition("=")[0].isidentifier() and "=" in word):
++                continue
++            args = words[i + 1:]
++            if part in ("bash", "sh", "dash", "zsh") and len(args) > 1 and args[0].endswith("c"):
++                yield from inline(args[1], depth + 1)
++            elif re.fullmatch(r"(?:python|pypy)(?:[0-9]+(?:\.[0-9]+)*)?", part):
++                for j, arg in enumerate(args):
++                    if arg.startswith("-") and "c" in arg[1:] and not arg.startswith("--"):
++                        tail = arg.partition("c")[2]
++                        if tail or j + 1 < len(args):
++                            yield tail or args[j + 1]
++                        break
++                    if arg == "-" or arg in ("<<", "<<<"):
++                        if source is not None:
++                            yield source
++                        break
++                    if not arg.startswith("-"):
++                        break
++            break
++
++
++def bounded(n):
++    if n.bit_length() > 1024:
++        raise OverflowError()
++    return n
++
++
++def power(base, exponent):
++    if exponent < 0:
++        return None
++    if exponent > 1024 and abs(base) > 1:
++        raise OverflowError()
++    return bounded(pow(base, exponent))
++
++
++class Estimate(ast.NodeVisitor):
++    def __init__(self):
++        self.constants = {}
++        self.functions = {}
++        self.calls = set()
++        self.iters = {}
++        self.containers = {}
++        self.live = {}
++        self.live_bytes = 0
++        self.capture = None
++        self.retained = 0
++        self.possible = 0
++        self.floor = 0
++        self.conditional = False
++
++    def release(self, key):
++        self.live_bytes -= self.live.pop(key, 0)
++
++    def charge(self, size, exact, output=None):
++        if size <= 0:
++            return
++        # While building x = next_layer(...) the old x remains reachable.
++        # Retain only directly allocated named results, never opaque aliases.
++        if exact and not self.conditional:
++            self.floor = max(self.floor, self.live_bytes + size)
++            if output is not None and output is self.capture:
++                self.retained = size
++        self.possible = max(self.possible, self.live_bytes + size)
++
++    def integer(self, node):
++        if isinstance(node, ast.Constant) and type(node.value) is int:
++            return bounded(node.value)
++        if isinstance(node, ast.Name):
++            return self.constants.get(node.id)
++        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
++            n = self.integer(node.operand)
++            if n is not None:
++                return -n if isinstance(node.op, ast.USub) else n
++        if isinstance(node, ast.BinOp):
++            a, b = self.integer(node.left), self.integer(node.right)
++            if a is None or b is None:
++                return None
++            if isinstance(node.op, ast.Add):
++                return bounded(a + b)
++            if isinstance(node.op, ast.Sub):
++                return bounded(a - b)
++            if isinstance(node.op, ast.Mult):
++                return bounded(a * b)
++            if isinstance(node.op, ast.FloorDiv) and b:
++                return a // b
++            if isinstance(node.op, ast.Pow):
++                return power(a, b)
++            if isinstance(node.op, ast.LShift) and b >= 0:
++                return power(2, b) * a
++        if isinstance(node, ast.Call):
++            fn = name(node.func)
++            args = [self.integer(x) for x in node.args]
++            if fn in ("pow", "math.comb", "comb") and len(args) == 2 and None not in args:
++                a, b = args
++                if fn == "pow":
++                    return power(a, b)
++                if 0 <= b <= a and min(b, a - b) <= 1024:
++                    return bounded(math.comb(a, b))
++        return None
++
++    def span(self, node):
++        if not isinstance(node, ast.Call) or name(node.func) != "range":
++            return None
++        return self.integer_span([self.integer(a) for a in node.args])
++
++    @staticmethod
++    def integer_span(args):
++        if not 1 <= len(args) <= 3 or None in args:
++            return None
++        a, b, d = ([0] + args if len(args) == 1 else args[:2]) + [args[2] if len(args) == 3 else 1]
++        if not d:
++            return None
++        n = max(0, -((a - b) // d))
++        return n, a, a + d * (n - 1)
++
++    # (items, distinct, extra bytes per retained element, exact count).
++    # A yielded tuple must retain its references. Tuple headers, probing
++    # slack and allocator overhead are deliberately absent from the floor.
++    def shape(self, node):
++        if isinstance(node, ast.Name):
++            return self.iters.get(node.id)
++        if isinstance(node, (ast.Tuple, ast.List)):
++            fields = [self.integer(x) for x in node.elts]
++            return len(fields), None not in fields and len(set(fields)) == len(fields), 0, True
++        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
++            n, keys, unique, exact = 1, [], True, True
++            for gen in node.generators:
++                part = self.shape(gen.iter)
++                if part is None:
++                    return None
++                n = bounded(n * part[0])
++                keys.extend(self.names(gen.target))
++                unique &= part[1]
++                exact &= not gen.ifs and part[3]
++            out = node.key if isinstance(node, ast.DictComp) else node.elt
++            kept = self.names(out)
++            distinct = unique and bool(keys) and all(keys) and set(keys) <= set(kept)
++            if isinstance(node, (ast.SetComp, ast.DictComp)):
++                exact &= distinct
++            return n, distinct, 8 * len(kept) if isinstance(out, ast.Tuple) else 0, exact
++        if not isinstance(node, ast.Call):
++            return None
++        direct = self.span(node)
++        if direct:
++            return direct[0], True, 0, True
++        fn = name(node.func).removeprefix("itertools.")
++        args = node.args
++        if fn in ("combinations", "combinations_with_replacement", "permutations") and args:
++            src = self.shape(args[0])
++            if not src:
++                return None
++            n, distinct, _, exact = src
++            k = self.integer(args[1]) if len(args) == 2 else n if fn == "permutations" else None
++            if k is None or k < 0:
++                return None
++            if fn == "combinations_with_replacement":
++                n += k - 1
++            if k > n:
++                return 0, True, 0, True
++            r = k if fn == "permutations" else min(k, n - k)
++            if r > 1024 or n.bit_length() * r > 32768:
++                raise OverflowError()
++            count = math.perm(n, k) if fn == "permutations" else math.comb(n, k)
++            return bounded(count), distinct, 8 * k, exact
++        if fn == "product" and args:
++            repeat = next((self.integer(kw.value) for kw in node.keywords if kw.arg == "repeat"), 1)
++            if repeat is None or repeat < 0:
++                return None
++            parts = [self.shape(arg) for arg in args]
++            if None not in parts:
++                n = 1
++                for part in parts:
++                    n = bounded(n * part[0])
++                return power(n, repeat), all(p[1] for p in parts), 8 * len(args) * repeat, all(p[3] for p in parts)
++        if fn in ("iter", "list", "tuple", "sorted", "set", "frozenset") and len(args) == 1:
++            part = self.shape(args[0])
++            if part:
++                n, distinct, size, exact = part
++                return n, distinct, size, exact and (distinct or fn not in ("set", "frozenset"))
++        return None
++
++    @staticmethod
++    def names(node):
++        return [name(x) for x in node.elts] if isinstance(node, (ast.Tuple, ast.List)) else [name(node)]
++
++    def materialize(self, node, kind, output=None):
++        part = self.shape(node)
++        if part is None:
++            return
++        n, distinct, extra, exact = part
++        keyed = kind in ("dict", "set", "frozenset")
++        if kind == "dict":
++            extra = 0  # a dictionary need not retain the iterable's pair objects
++        if keyed and not distinct and isinstance(node, (ast.GeneratorExp, ast.SetComp, ast.DictComp)):
++            n = self.key_count(node.key if isinstance(node, ast.DictComp) else node.elt, n)
++        # At least a pointer per sequence item, and two machine words per
++        # retained key and value or hash for CPython's integer tables.
++        size = n * ((16 if keyed else 8) + extra)
++        if self.span(node):
++            size += max(0, n - 262) * 24  # uncached range integers
++        self.charge(size, exact and (not keyed or distinct), output)
++
++    def key_count(self, key, n):
++        if isinstance(key, ast.Constant):
++            return min(n, 1)
++        if isinstance(key, ast.BinOp) and isinstance(key.op, (ast.Mod, ast.BitAnd)):
++            cap = self.integer(key.right)
++            if cap is not None and cap > 0:
++                return min(n, cap + int(isinstance(key.op, ast.BitAnd)))
++        return n
++
++    def visit_ListComp(self, node):
++        self.materialize(node, "list", node)
++        self.generic_visit(node)
++
++    def visit_SetComp(self, node):
++        self.materialize(node, "set", node)
++        self.generic_visit(node)
++
++    def visit_DictComp(self, node):
++        self.materialize(node, "dict", node)
++        self.generic_visit(node)
++
++    def visit_BinOp(self, node):
++        if isinstance(node.op, ast.Mult):
++            for data, count in ((node.left, node.right), (node.right, node.left)):
++                if isinstance(data, (ast.List, ast.Tuple)):
++                    size = 8 * len(data.elts)
++                elif isinstance(data, ast.Constant) and isinstance(data.value, (bytes, str)):
++                    size = len(data.value)
++                else:
++                    continue
++                n = self.integer(count)
++                if n is not None:
++                    self.charge(size * n, True, node)
++        self.generic_visit(node)
++
++    def visit_Call(self, node):
++        fn = name(node.func)
++        args = node.args
++        if isinstance(node.func, ast.Attribute) and node.func.attr in ("clear", "pop", "discard", "remove"):
++            self.release(name(node.func.value))
++        if fn in self.functions and fn not in self.calls:
++            function = self.functions[fn]
++            params = function.args.posonlyargs + function.args.args
++            values = {arg.arg: None for arg in params}
++            if function.args.defaults:
++                for arg, default in zip(params[-len(function.args.defaults):], function.args.defaults):
++                    values[arg.arg] = self.integer(default)
++            for arg, supplied in zip(params, args):
++                values[arg.arg] = self.integer(supplied)
++            for kw in node.keywords:
++                if kw.arg:
++                    values[kw.arg] = self.integer(kw.value)
++            self.calls.add(fn)
++            self.block(function.body, values)
++            self.calls.remove(fn)
++        if args:
++            if fn in ("list", "tuple", "sorted", "set", "frozenset", "dict", "dict.fromkeys"):
++                self.materialize(args[0], fn.split(".")[0], node)
++            elif fn.removeprefix("itertools.") in ("combinations", "combinations_with_replacement", "permutations", "product"):
++                for pool in args if fn.endswith("product") else args[:1]:
++                    self.materialize(pool, "tuple")
++            elif fn in ("bytes", "bytearray"):
++                n = self.integer(args[0])
++                if n is not None:
++                    self.charge(n, True, node)
++            elif fn in ("np.empty", "np.zeros", "np.ones", "np.full",
++                        "numpy.empty", "numpy.zeros", "numpy.ones", "numpy.full"):
++                dims = args[0].elts if isinstance(args[0], (ast.Tuple, ast.List)) else args[:1]
++                sizes = [self.integer(x) for x in dims]
++                if all(n is not None and n >= 0 for n in sizes):
++                    count = 1
++                    for n in sizes:
++                        count = bounded(count * n)
++                    pos = 2 if fn.endswith(".full") else 1
++                    dtype = next((kw.value for kw in node.keywords if kw.arg == "dtype"),
++                                 args[pos] if len(args) > pos else None)
++                    token = str(dtype.value) if isinstance(dtype, ast.Constant) else name(dtype).split(".")[-1]
++                    match = re.fullmatch(r"(?:u?int|float|complex)(8|16|32|64|128)", token)
++                    width = int(match[1]) // 8 if match else 8 if dtype is None and pos == 1 else 1
++                    self.charge(width * count, fn.endswith((".ones", ".full")), node)
++        self.generic_visit(node)
++
++    def visit_Delete(self, node):
++        for dst in node.targets:
++            self.release(name(dst))
++
++    def visit_Assign(self, node):
++        previous = self.capture, self.retained
++        self.capture, self.retained = node.value, 0
++        self.visit(node.value)
++        retained = self.retained
++        self.capture, self.retained = previous
++        for target in node.targets:
++            if isinstance(target, ast.Name):
++                key = target.id
++                self.release(key)
++                if retained:
++                    self.live[key] = retained
++                    self.live_bytes += retained
++                    retained = 0
++                self.constants[key] = self.integer(node.value)
++                self.iters[key] = self.shape(node.value)
++                self.containers.pop(key, None)
++                typ = type(node.value)
++                if typ in (ast.Dict, ast.List, ast.Set):
++                    self.containers[key] = typ.__name__.lower()
++                elif isinstance(node.value, ast.Call):
++                    kind = name(node.value.func).split(".")[-1]
++                    if kind in ("set", "dict", "list", "Counter", "defaultdict"):
++                        self.containers[key] = kind
++
++    def visit_AugAssign(self, node):
++        if isinstance(node.target, ast.Name):
++            self.release(node.target.id)
++            self.constants.pop(node.target.id, None)
++            self.iters.pop(node.target.id, None)
++        self.generic_visit(node)
++
++    def writes(self, statements, fan=1, guarded=False):
++        # Track actual insertions, not the number of times a loop runs.
++        # Callers may legitimately retain a small sample from a huge stream.
++        for s in statements:
++            if isinstance(s, ast.If):
++                yield from self.writes(s.body + s.orelse, fan, True)
++            if isinstance(s, ast.For):
++                span = self.shape(s.iter)
++                if span:
++                    yield from self.writes(s.body, bounded(fan * span[0]), True)
++            if isinstance(s, (ast.Assign, ast.AugAssign)):
++                for dst in s.targets if isinstance(s, ast.Assign) else [s.target]:
++                    if isinstance(dst, ast.Subscript):
++                        yield name(dst.value), dst.slice, fan, guarded
++            if isinstance(s, ast.Expr) and isinstance(s.value, ast.Call):
++                fn = s.value.func
++                if isinstance(fn, ast.Attribute) and s.value.args:
++                    if fn.attr in ("append", "add", "setdefault"):
++                        key = None if fn.attr == "append" else s.value.args[0]
++                        yield name(fn.value), key, fan, guarded
++
++    def expansion(self, node, count):
++        # Typical dynamic program: build next from each state of the
++        # previous layer, then replace it. Distinctness is NOT implied.
++        prior = {}
++        for s in node.body:
++            if isinstance(s, ast.For):
++                src = s.iter
++                if isinstance(src, ast.Call) and isinstance(src.func, ast.Attribute):
++                    src = src.func.value
++                for dst, key, fan, _ in self.writes(s.body):
++                    if dst and name(src) and dst != name(src):
++                        pair = (name(src), dst)
++                        prior[pair] = prior.get(pair, 0) + self.key_count(key, fan)
++            if isinstance(s, ast.Assign):
++                for target in s.targets:
++                    factor = prior.get((name(target), name(s.value)), 0)
++                    if factor > 1:
++                        # Clamp a possible projection; never compute a
++                        # combinatorial tree as part of analyzing one.
++                        layers = min(count, 128)
++                        n = min(factor, 1 << 32) ** layers
++                        self.charge(min(n, MAX) * 16, False)
++
++    def visit_For(self, node):
++        self.visit(node.iter)
++        part = self.shape(node.iter)
++        if part and part[0] == 0:
++            return
++        if part:
++            n = part[0]
++            self.expansion(node, n)
++            can_stop = any(isinstance(x, (ast.Break, ast.Continue, ast.Return, ast.Delete))
++                           or isinstance(x, ast.Attribute) and x.attr in ("pop", "clear", "discard")
++                           for x in ast.walk(node))
++            rebound = {x.id for x in ast.walk(node) if isinstance(x, ast.Name)
++                       and isinstance(x.ctx, ast.Store)}
++            for dst, key, fan, guarded in self.writes(node.body):
++                if dst not in self.containers or dst in rebound:
++                    continue
++                if self.containers[dst] == "list" and key is not None:
++                    continue
++                count = self.key_count(key, n * fan)
++                distinct = key is None or (part[1] and name(key) and name(key) == name(node.target))
++                exact = part[3] and distinct and not (guarded or can_stop)
++                self.charge(count * (8 if key is None else 16), exact)
++        span = self.span(node.iter)
++        params = {node.target.id: max(span[1:])} if span and isinstance(node.target, ast.Name) else {}
++        self.block(node.body, params, conditional=not span or span[0] != 1)
++        self.block(node.orelse, {}, conditional=True)
++        for item in ast.walk(node):
++            if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store):
++                self.constants.pop(item.id, None)
++                self.iters.pop(item.id, None)
++
++    def block(self, body, args, conditional=False):
++        saved = self.constants, self.iters, self.containers, self.conditional
++        live = self.live, self.live_bytes
++        self.live = self.live.copy()
++        self.constants = {**self.constants, **args}
++        self.iters, self.containers = self.iters.copy(), self.containers.copy()
++        self.conditional |= conditional
++        for s in body:
++            self.visit(s)
++        self.constants, self.iters, self.containers, self.conditional = saved
++        self.live, self.live_bytes = live
++
++    def visit_If(self, node):
++        self.visit(node.test)
++        test = node.test
++        if (isinstance(test, ast.Compare) and name(test.left) == "__name__"
++                and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq)
++                and isinstance(test.comparators[0], ast.Constant)
++                and test.comparators[0].value == "__main__"):
++            for s in node.body:
++                self.visit(s)
++            return
++        if isinstance(node.test, ast.Constant):
++            for s in node.body if node.test.value else node.orelse:
++                self.visit(s)
++            return
++        self.block(node.body, {}, conditional=True)
++        self.block(node.orelse, {}, conditional=True)
++
++    def visit_FunctionDef(self, node):
++        self.functions[node.name] = node
++
++
++def arange_floor(tree, closed=False):
++    # Only direct, module-level NumPy imports. Invalidate the proof on
++    # rebinding or reflective mutation, even when it might be harmless.
++    imports = {a for s in tree.body if isinstance(s, ast.Import)
++               for a in s.names if a.name == "numpy"}
++    if not imports:
++        return 0
++    reserved = {"range", *(a.asname or a.name for a in imports)}
++    for n in ast.walk(tree):
++        if (isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load) and n.id in reserved
++                or isinstance(n, ast.alias) and n not in imports
++                and (n.name == "*" or (n.asname or n.name.split(".")[0]) in reserved)
++                or isinstance(n, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef,
++                                  ast.ExceptHandler)) and n.name in reserved
++                or isinstance(n, (ast.Match, ast.Global, ast.NamedExpr))
++                or isinstance(n, ast.Attribute) and (n.attr == "__dict__"
++                    or (n.attr in ("arange", "sum")
++                        or re.fullmatch(r"u?int(8|16|32|64)", n.attr))
++                    and not isinstance(n.ctx, ast.Load))
++                or isinstance(n, ast.Call) and name(n.func).split(".")[-1] in
++                ("exec", "eval", "globals", "locals", "vars", "setattr", "delattr")):
++            return 0
++
++    modules = set()
++    literals = Estimate()  # no function evaluation or stale loop bindings
++    peak = 0
++
++    def array(call, values=literals, typed=False):
++        nonlocal peak
++        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
++                and call.func.attr == "arange" and name(call.func.value) in modules
++                and 1 <= len(call.args) <= 3
++                and not any(isinstance(x, ast.Call) for a in call.args for x in ast.walk(a))):
++            return
++        args = [values.integer(a) for a in call.args]
++        width = 8
++        if call.keywords:
++            if not typed or len(call.keywords) != 1:
++                return
++            kw = call.keywords[0]
++            dtype = kw.value
++            if not (kw.arg == "dtype" and isinstance(dtype, ast.Attribute)
++                    and name(dtype.value) in modules
++                    and re.fullmatch(r"u?int(8|16|32|64)", dtype.attr)):
++                return
++            bits = int(dtype.attr.split("int")[-1])
++            width = bits // 8
++            # Do not mistake a conversion that would fail on entry for a
++            # valid materialization. Require a representable first pair.
++            if None in args:
++                return
++            start = args[0] if len(args) > 1 else 0
++            step = args[2] if len(args) > 2 else 1
++            unsigned = dtype.attr.startswith("u")
++            upper = 1 << (bits if unsigned else bits - 1)
++            if not all((0 if unsigned else -upper) <= x < upper
++                       for x in (start, start + step)):
++                return
++        # Plain Python ints default to 64 bits on this guest. Keep the
++        # difference exactly representable for NumPy's ceil division.
++        if all(v is not None and abs(v) < 1 << 52 for v in args):
++            span = literals.integer_span(args)
++            if span:
++                peak = max(peak, span[0] * width)
++
++    def literal_sweep(loop):
++        # Pick an actual member of the input sequence. Do not infer it from
++        # a maximum of several correlated variables. Only inspect a straight
++        # line prefix computing a fresh allocation from the current scalar.
++        if not (closed and isinstance(loop.target, ast.Name) and not loop.orelse):
++            return
++        it = loop.iter
++        probe = Estimate()
++        if isinstance(it, (ast.List, ast.Tuple)):
++            if not it.elts or not all(isinstance(n, ast.Constant) and type(n.value) is int
++                                       for n in it.elts):
++                return
++            value = max(n.value for n in it.elts)
++        elif (isinstance(it, ast.Call) and not it.keywords
++              and not any(isinstance(x, ast.Call) for a in it.args for x in ast.walk(a))):
++            span = probe.span(it)
++            if not span or not span[0]:
++                return
++            value = max(span[1:])
++        else:
++            return
++        if not 0 <= value <= 1024:
++            return
++        # A break/continue in an inner loop cannot skip the outer sweep.
++        # Permit inner continues but reject early exits and unknown calls.
++        for s in loop.body:
++            for n in ast.walk(s):
++                if isinstance(n, (ast.Break, ast.Return, ast.Raise, ast.Try, ast.TryStar,
++                                  ast.With, ast.Assert, ast.Yield, ast.YieldFrom, ast.While,
++                                  ast.FunctionDef, ast.ClassDef, ast.AsyncFunctionDef,
++                                  ast.Import, ast.ImportFrom, ast.Delete, ast.Lambda)):
++                    return
++                if (isinstance(n, ast.Continue) and not isinstance(s, ast.For)
++                        or isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load)
++                        and n.id == loop.target.id):
++                    return
++                if isinstance(n, ast.Call):
++                    fn = n.func
++                    if isinstance(fn, ast.Name) and fn.id in ("range", "len", "print", "abs"):
++                        continue
++                    if not isinstance(fn, ast.Attribute):
++                        return
++                    if name(fn.value) in modules and fn.attr in (
++                            "arange", "sum", "where", "ones", "zeros", "empty", "exp"):
++                        continue
++                    if fn.attr not in ("copy", "sum", "astype", "mean"):
++                        return
++        probe.constants[loop.target.id] = value
++        for s in loop.body:
++            if not (isinstance(s, ast.Assign) and len(s.targets) == 1
++                    and isinstance(s.targets[0], ast.Name)):
++                return
++            if isinstance(s.value, ast.Call):
++                array(s.value, probe, typed=True)
++                return
++            if any(isinstance(x, ast.Call) for x in ast.walk(s.value)):
++                return
++            key = s.targets[0].id
++            v = probe.integer(s.value)
++            if v is None or key in probe.constants:
++                return
++            probe.constants[key] = v
++
++    def growing(loop):
++        first, last = loop.body[0], loop.body[-1]
++        if not (isinstance(loop.target, ast.Name) and not loop.orelse
++                and isinstance(loop.iter, ast.Call) and not loop.iter.keywords
++                and isinstance(first, ast.Assign) and isinstance(first.value, ast.Call)
++                and isinstance(last, ast.AugAssign) and isinstance(last.op, ast.Mult)
++                and isinstance(last.target, ast.Name) and isinstance(last.value, ast.Constant)
++                and type(last.value.value) is int and 2 <= last.value.value < 1 << 52):
++            return
++        # No branches, early exits, mutation of the bound or opaque calls.
++        key = last.target.id
++        start = literals.constants.get(key)
++        args = first.value.args
++        if not start or key == loop.target.id or not 1 <= len(args) <= 3:
++            return
++        if name(args[0 if len(args) == 1 else 1]) != key:
++            return
++        for s in loop.body[:-1]:
++            if not isinstance(s, (ast.Assign, ast.AugAssign)):
++                return
++            targets = s.targets if isinstance(s, ast.Assign) else [s.target]
++            if any(not isinstance(t, ast.Name) or t.id == key for t in targets):
++                return
++        for n in ast.walk(loop):
++            if isinstance(n, ast.Call) and n is not loop.iter and n is not first.value:
++                if not isinstance(n.func, ast.Attribute) or n.func.attr != "sum":
++                    return
++                indexed = isinstance(n.func.value, ast.Subscript) and not n.args and not n.keywords
++                if not indexed and name(n.func.value) not in modules:
++                    return
++        span = literals.span(loop.iter)
++        if span and 1 <= span[0] <= 52:
++            # Last iteration only, before multiplication. Neither the sum
++            # of all iterations nor the size after the loop is a live array.
++            literals.constants = {key: start * last.value.value ** (span[0] - 1)}
++            array(first.value)
++
++    # A typed array witness needs a straight-line, reachable prefix.
++    # Stop propagating typed bounds at any opaque or control-flow step.
++    prefix = typed_prefix = closed
++    for s in tree.body:
++        if isinstance(s, ast.Import):
++            modules.update(a.asname or a.name for a in s.names if a in imports)
++            safe = all(a.name in ("numpy", "math")
++                       and a.asname not in ("range", "len", "print", "abs") for a in s.names)
++            prefix &= safe
++            typed_prefix &= safe
++        else:
++            if prefix and isinstance(s, ast.For):
++                literal_sweep(s)
++            prefix = False
++        if (isinstance(s, ast.Assign) and len(s.targets) == 1
++                and isinstance(s.targets[0], ast.Name)):
++            array(s.value, typed=typed_prefix)
++            opaque = any(isinstance(x, ast.Call) for x in ast.walk(s.value))
++            value = None if opaque else literals.integer(s.value)
++            typed_prefix &= value is not None
++            literals.constants[s.targets[0].id] = value
++            continue
++        if isinstance(s, ast.Expr):
++            array(s.value, typed=typed_prefix)
++        if not isinstance(s, ast.Import):
++            typed_prefix = False
++        if isinstance(s, ast.For):
++            growing(s)
++        literals.constants.clear()
++    return peak
++
++
++# This is a witness of impracticality on the managed guest, not a runtime
++# budget. Even a single serial interpreter issuing one generator result every
++# picosecond for a billion years would not finish such a sum.
++SERIAL_TERMS = 10**12 * 366 * 86400 * 10**9
++EAGER = "Eager Python sum "
++
++
++def literal_program(command, code):
++    # No conditionals, interpolated shell fragments, pipes, timeout wrappers,
++    # profiles or unrelated commands. Keep the original literal payload intact.
++    raw = command.lstrip(" \t\n")
++    if raw.startswith(HEADER):
++        raw = raw.partition("\n")[2].lstrip(" \t\n")
++    match = re.fullmatch(
++        r"(?:/usr/bin/)?python3(?:[ \t]+-[IBSu]+)*"
++        r"(?:[ \t]+-c[ \t]+'([^']*)'|(?:[ \t]+-)?[ \t]*<<[ \t]*'([A-Za-z_]\w*)'[ \t]*\n(.*)\n\2)"
++        r"[ \t\n]*", raw, re.S)
++    return bool(match and code in (match[1], match[3]))
++
++
++def eager_sum_witness(tree):
++    # Certify only a closed integer fragment. Ordinary assignments produce
++    # output scalars, never loop bounds. Pick a real joint witness from
++    # nonempty independent outer loops. Do not count their Cartesian product.
++    forbidden = {"range", "sum", "max", "print", "abs", "__builtins__", "__debug__"}
++    outputs = set()
++    peak = 0
++
++    def need(ok):
++        if not ok:
++            raise ValueError()
++
++    def literal(x):
++        need(isinstance(x, ast.Constant) and type(x.value) is int and 0 <= x.value < 1 << 256)
++        return x.value
++
++    def call(x, fn):
++        return (isinstance(x, ast.Call) and isinstance(x.func, ast.Name)
++                and x.func.id == fn and not x.keywords)
++
++    def endpoint(x, env):
++        if isinstance(x, ast.Name):
++            return env[x.id]
++        if isinstance(x, ast.Constant):
++            return literal(x)
++        need(isinstance(x, ast.BinOp))
++        a, b = endpoint(x.left, env), endpoint(x.right, env)
++        if isinstance(x.op, (ast.Pow, ast.LShift)):
++            # Monotone over every binding considered, bounded parser work.
++            need(literal(x.left) > 0 and b <= 256)
++            v = a ** b if isinstance(x.op, ast.Pow) else a << b
++        else:
++            need(isinstance(x.op, (ast.Add, ast.Mult)))
++            v = a + b if isinstance(x.op, ast.Add) else a * b
++        need(v < 1 << 256)
++        return v
++
++    def span(x, env):
++        need(call(x, "range") and 1 <= len(x.args) <= 3)
++        if len(x.args) == 3:
++            need(literal(x.args[2]) > 0)
++        return Estimate.integer_span([endpoint(a, env) for a in x.args])
++
++    def arithmetic(x, env):
++        # Bound magnitude, not value. No calls into the researcher's code,
++        # exceptions on a particular term, mutation or early termination.
++        if isinstance(x, ast.Name):
++            return env[x.id]
++        if call(x, "abs") and len(x.args) == 1:
++            return arithmetic(x.args[0], env)
++        if not isinstance(x, ast.BinOp):
++            return literal(x)
++        need(isinstance(x.op, (ast.Add, ast.Sub, ast.Mult)))
++        a, b = arithmetic(x.left, env), arithmetic(x.right, env)
++        v = a * b if isinstance(x.op, ast.Mult) else a + b
++        need(v.bit_length() <= 512)
++        return v
++
++    def witness(x, env):
++        need(call(x, "sum") and len(x.args) == 1)
++        expr = x.args[0]
++        need(isinstance(expr, ast.GeneratorExp) and len(expr.generators) == 1)
++        g = expr.generators[0]
++        need(not g.is_async and not g.ifs and isinstance(g.target, ast.Name))
++        key = g.target.id
++        need(key not in forbidden and key not in env and key not in outputs)
++        count, _, _ = span(g.iter, env)
++        terms = {**env, key: 1 << 256}
++        term = expr.elt
++        if isinstance(term, ast.Compare):
++            need(len(term.ops) == 1 and isinstance(term.ops[0], (
++                ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)))
++            for side in (term.left, term.comparators[0]):
++                if isinstance(side, ast.BinOp) and isinstance(side.op, ast.Div):
++                    need(literal(side.right) > 0)
++                    side = side.left
++                arithmetic(side, terms)
++        else:
++            arithmetic(term, terms)
++        return count
++
++    def visit(body, env):
++        nonlocal peak
++        for s in body:
++            if isinstance(s, ast.For) and isinstance(s.target, ast.Name) and not s.orelse:
++                key = s.target.id
++                need(key not in forbidden and key not in outputs and key not in env)
++                if isinstance(s.iter, (ast.Tuple, ast.List)):
++                    value = max(literal(a) for a in s.iter.elts)
++                else:
++                    count, _, value = span(s.iter, {})
++                    need(count)
++                visit(s.body, {**env, key: value})
++            elif isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name):
++                key = s.targets[0].id
++                need(key not in forbidden and key not in env)
++                rhs = s.value
++                if call(rhs, "max"):
++                    need(len(rhs.args) > 1 and all(isinstance(a, ast.Name) and a.id in outputs
++                                                   for a in rhs.args))
++                elif call(rhs, "sum"):
++                    peak = max(peak, witness(rhs, env))
++                else:
++                    literal(rhs)
++                outputs.add(key)
++            elif isinstance(s, ast.Expr) and call(s.value, "print"):
++                for a in s.value.args:
++                    if isinstance(a, ast.Name) and a.id in outputs:
++                        continue
++                    if call(a, "sum"):
++                        peak = max(peak, witness(a, env))
++                    else:
++                        arithmetic(a, env)
++            else:
++                raise ValueError()
++
++    try:
++        visit(tree.body, {})
++    except (KeyError, ValueError, RecursionError):
++        return 0
++    return peak
++
++
++# An iteration count alone says nothing about live states. Establish a
++# lower bound only for a closed materialization with injective transitions.
++# These are AST shapes with renamable slots and variable literal parameters,
++# never matches against the researcher's text, target, problem or filenames.
++class UnknownGrowth(Exception):
++    pass
++
++
++def require(condition):
++    if not condition:
++        raise UnknownGrowth()
++
++
++def fixed_integer(expr, scope=None):
++    if any(isinstance(n, ast.Call) for n in ast.walk(expr)):
++        raise UnknownGrowth()
++    env = Estimate()
++    env.constants = scope or {}
++    v = env.integer(expr)
++    require(v is not None)
++    return v
++
++
++def bind(nodes, shape, slots):
++    # Uppercase roles require distinct source identifiers. K_ slots are
++    # closed integer expressions. Enforce consistent repeated bindings.
++    def compare(node, spec):
++        if isinstance(spec, ast.Name) and spec.id.isupper():
++            key = spec.id
++            if key.startswith("K_"):
++                value = fixed_integer(node)
++            else:
++                require(isinstance(node, ast.Name))
++                value = node.id
++                require(key in slots or value not in slots.values())
++            require(slots.setdefault(key, value) == value)
++        elif isinstance(spec, list):
++            require(type(node) is list and len(node) == len(spec))
++            for got, expected in zip(node, spec):
++                compare(got, expected)
++        elif isinstance(spec, ast.AST):
++            require(type(node) is type(spec))
++            for attr, field in ast.iter_fields(spec):
++                compare(getattr(node, attr), field)
++        else:
++            require(type(node) is type(spec) and node == spec)
++
++    parsed = ast.parse(shape)
++    compare(nodes, parsed.body if isinstance(nodes, list) else parsed.body[0].value)
++
++
++def direct_call(node, symbol, n):
++    return (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
++            and node.func.id == symbol and len(node.args) == n and not node.keywords)
++
++
++def single_argument(node):
++    if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
++        return node.value
++    require(isinstance(node, ast.Expr))
++    expr = node.value
++    return expr.args[0] if direct_call(expr, "print", 1) else expr
++
++
++def plain_args(fn, n):
++    a = fn.args
++    require(len(a.args) == n and not (a.posonlyargs or a.kwonlyargs or a.defaults
++                                      or a.vararg or a.kwarg or fn.returns
++                                      or getattr(fn, "type_params", ()))
++            and all(not arg.annotation for arg in a.args))
++    return [arg.arg for arg in a.args]
++
++
++def closed_range(expr):
++    require(isinstance(expr, ast.Call) and name(expr.func) == "range" and not expr.keywords)
++    args = [fixed_integer(a) for a in expr.args]
++    span = Estimate.integer_span(args)
++    require(span and span[0] > 0)
++    return span[0], span[1], args[2] if len(args) == 3 else 1
++
++
++def word_layer(fn, command):
++    # Either retain d or insert a*d+b^i into the next weight. In weight
++    # j, the residue modulo b is 0 if the first digit was zero, a^(j-1)
++    # otherwise. For coprime a,b this decodes the first digit. Remove
++    # that contribution, divide by b and repeat to distinguish all words.
++    (length,) = plain_args(fn, 1)
++    require(not fn.decorator_list and length != fn.name)
++    call = single_argument(command)
++    require(direct_call(call, fn.name, 1))
++    depth = fixed_integer(call.args[0])
++    require(1 <= depth <= 256)
++    slots = {"N": length}
++    require(len(fn.body) == 3)
++    init, loop, result = fn.body
++    bind([init], "S={(0,0):{0}}", slots)
++    bind([result], "return S", slots)
++    require(isinstance(loop, ast.For) and len(loop.body) == 1 and not loop.orelse)
++    bind(loop.target, "L", slots)
++    bind(loop.iter, "range(N)", slots)
++    inner = loop.body[0]
++    require(isinstance(inner, ast.For) and not inner.orelse)
++    bind(inner.target, "J", slots)
++    bind(inner.iter, "range(L+1)", slots)
++    body = inner.body
++    bind(body[:1], "V=S.get((L,J),set())", slots)
++    if len(body) == 4:
++        bind(body[1:2], "if not V: continue", slots)
++    require(len(body) in (3, 4))
++    bind(body[-2:-1], "S.setdefault((L+1,J),set()).update(V)", slots)
++    prefix = "S.setdefault((L+1,J+1),set()).update(K_A*X+"
++    try:
++        bind(body[-1:], prefix + "(1<<L) for X in V)", slots)
++        base = 2
++    except UnknownGrowth:
++        bind(body[-1:], prefix + "K_B**L for X in V)", slots)
++        base = slots["K_B"]
++    a = slots["K_A"]
++    require(2 <= base <= 65536 and 0 < a <= 65536 and math.gcd(a, base) == 1)
++    states = 1 << depth
++    return states * 8, (f"At depth {depth}, the weight and residue modulo {base} recover "
++                        f"each leading digit. The sets retain {states} distinct labeled entries "
++                        "at >=8 bytes each. Try testing a requested value by decoding it "
++                        "instead of listing every word.")
++
++
++def inverse_floor(slots, depth, seed, ceiling=None):
++    # x = (b^e y - 1) / d, e>=1. Children are coprime to b. Removing
++    # all powers of b from d*x+1 recovers the unique parent, including
++    # e, when b does not divide the root. At fixed depth there can be no
++    # collisions. Child integrality and coprimality to d depend only on y
++    # modulo d^2. Count just those branches that retain this invariant.
++    b, d, mod = slots["K_B"], slots["K_D"], slots["K_MOD"]
++    width = slots["K_WIDTH"]
++    require(2 <= d <= 17 and 2 <= b <= 16 and math.gcd(d, b) == 1
++            and 0 <= mod < d and (b * mod) % d == 1 and 1 <= width <= 64
++            and seed > 0 and seed % b and math.gcd(seed, d) == 1 and depth > 0)
++    # Bound the analyzer's proof work. Reaching even a prefix of the
++    # requested depth may be impossible. Count only a safe exponent prefix.
++    level = min(depth, 64)
++    if ceiling is not None:
++        require(ceiling >= seed)
++        while width and seed * b ** (width * level) > ceiling * d ** level:
++            width -= 1
++        require(width)
++    factors = [b ** e for e in range(1, width + 1)]
++    children = min(sum((a*y-1) % d == 0 and math.gcd((a*y-1)//d, d) == 1 for a in factors)
++                   for y in range(1, d*d) if math.gcd(y, d) == 1)
++    require(children >= 2)
++    count = children ** level
++    return count * 8, (f"Residues modulo {d*d} guarantee >= {children} surviving children "
++                       f"per retained parent (exponents 1..{width}). Stripping powers of "
++                       f"{b} from {d}*child+1 recovers each parent. Depth {level} needs "
++                       f">= {count} distinct entries at >=8 bytes each. Separate a "
++                       "bounded target or extremum from exhaustive counting. Try "
++                       "an inverse query, a proved pruning bound or a compressed method.")
++
++
++def cached_tree(fn, command, imports):
++    require({"lru_cache", "Fraction"} <= imports)
++    y, depth = plain_args(fn, 2)
++    require(len({y, depth, fn.name}) == 3 and len(fn.decorator_list) == 1)
++    slots = {"Y": y, "D": depth, "F": fn.name}
++    bind(fn.decorator_list[0], "lru_cache(None)", slots)
++    bind(fn.body, """if D==0 or Y%K_D==0: return Fraction(Y)
++V=Fraction(Y)
++for I in range(K_WIDTH):
++    if (pow(K_B,I,K_D)*Y)%K_D!=K_MOD: continue
++    Z=(K_B**(I+1)*Y-1)//K_D
++    V=min(V,Fraction(K_C,K_Q**(I+1))*F(Z,D-1))
++return V""", slots)
++    require(0 < slots["K_C"] <= 65536 and 1 < slots["K_Q"] <= 65536)
++    if isinstance(command, ast.For):
++        require(not command.orelse)
++        # A positive Fraction minimum never exceeds its starting seed, so
++        # preceding print/float calls in this bounded prefix are defined.
++        count, first, step = closed_range(command.iter)
++        require(1 <= first <= 65536 and 1 <= step <= 65536)
++        require(isinstance(command.target, ast.Name) and command.target.id != fn.name)
++        slots["ROOT"] = command.target.id
++        bind(command.body, "print(ROOT,float(F(ROOT,K_DEPTH)),float(F(ROOT,K_DEPTH)/ROOT))", slots)
++        b, d = slots["K_B"], slots["K_D"]
++        require(b >= 2 and d >= 2)
++        seed = next((v for i in range(min(count, 64))
++                     if (v := first + step*i) % b and math.gcd(v, d) == 1), None)
++        require(seed is not None)
++    else:
++        bind(single_argument(command), "F(K_ROOT,K_DEPTH)", slots)
++        seed = slots["K_ROOT"]
++    require(0 < slots["K_DEPTH"] <= 64)
++    return inverse_floor(slots, slots["K_DEPTH"], seed)
++
++
++def layer_observers(nodes, active, outputs):
++    # Ignore pure reports between generations only. An attempted mutation
++    # through an alias, a filter on the layer or an early exit voids the proof.
++    for n in ast.walk(ast.Module(body=nodes, type_ignores=[])):
++        if isinstance(n, ast.stmt):
++            if isinstance(n, ast.Assign):
++                require(all(isinstance(t, ast.Name) and t.id not in active | outputs
++                            for t in n.targets))
++            else:
++                require(isinstance(n, (ast.If, ast.Expr)))
++        if isinstance(n, ast.comprehension):
++            require(isinstance(n.target, ast.Name) and not n.is_async)
++        if isinstance(n, ast.expr):
++            require(isinstance(n, (ast.Name, ast.Constant, ast.Tuple, ast.List, ast.BinOp,
++                                   ast.Subscript, ast.Slice, ast.GeneratorExp, ast.UnaryOp,
++                                   ast.BoolOp, ast.Call, ast.Attribute, ast.Compare)))
++        if isinstance(n, ast.Call):
++            require(direct_call(n, "len", 1) or direct_call(n, "sorted", 1)
++                    or isinstance(n.func, ast.Attribute) and n.func.attr == "append"
++                    and name(n.func.value) in outputs and len(n.args) == 1 and not n.keywords)
++
++
++def explicit_tree(outer):
++    require(not outer.orelse and isinstance(outer.target, ast.Name))
++    if isinstance(outer.iter, (ast.List, ast.Tuple)) and outer.iter.elts:
++        # All iterable items are evaluated before the first iteration.
++        value = [fixed_integer(n) for n in outer.iter.elts][0]
++    else:
++        _, value, _ = closed_range(outer.iter)
++    # Use only the first root actually supplied to this loop.
++    bindings = {outer.target.id: value}
++    outputs = set()
++    lead = outer.body
++    for i, s in enumerate(lead):
++        require(isinstance(s, ast.Assign))
++        require(len(s.targets) == 1 and isinstance(s.targets[0], ast.Name))
++        target = s.targets[0].id
++        require(target not in bindings and target not in outputs)
++        if isinstance(s.value, ast.Set):
++            break
++        if isinstance(s.value, ast.List) and not s.value.elts:
++            outputs.add(target)
++        else:
++            bindings[target] = fixed_integer(s.value, bindings)
++    require(lead)
++    lead = lead[i:]
++    slots = {}
++    bind(lead[:1], "S={(A,0)}", slots)
++    seed = bindings[slots["A"]]
++    lead = lead[1:]
++    for s in lead:
++        if isinstance(s, ast.For):
++            break
++        require(isinstance(s, ast.Assign) and len(s.targets) == 1
++                and isinstance(s.targets[0], ast.Name))
++        t = s.targets[0].id
++        require(t not in bindings and t not in outputs and t != slots["S"])
++        if isinstance(s.value, ast.List) and not s.value.elts:
++            outputs.add(t)
++        else:
++            require(isinstance(s.value, ast.Constant))
++    require(lead and isinstance(s, ast.For) and not s.orelse and len(s.body) >= 4)
++    bind(s.target, "R", slots)
++    depth, _, _ = closed_range(s.iter)
++    bind(s.body[:3], """T=set()
++for Y,U in S:
++    for I in range(0,K_WIDTH):
++        if (pow(K_B,I,K_D)*(Y%K_D))%K_D==K_MOD:
++            X=(K_B**(I+1)*Y-1)//K_D
++            if X>K_LIMIT: continue
++            T.add((X,I))
++V={X for X,I in T}""", slots)
++    bind(s.body[-1:], "S={(X,0) for X in V}", slots)
++    active = {v for v in slots.values() if type(v) is str}
++    require(not active.intersection(outputs))
++    layer_observers(s.body[3:-1], active, outputs)
++    return inverse_floor(slots, depth, seed, slots["K_LIMIT"])
++
++
++def growth_floor(tree):
++    # No imports executing unknown code, rebinding of builtins or calls
++    # before the candidate. Definitions without defaults or decorations
++    # have no body effects until called. Later code cannot reduce this peak.
++    defs = {}
++    imports = set()
++    allowed = {("fractions", "Fraction"), ("math", "comb"),
++               ("collections", "defaultdict"), ("functools", "lru_cache")}
++    reserved = {"set", "range", "min", "float", "len", "sorted", "pow", "print",
++                "Fraction", "lru_cache", "__builtins__", "__debug__"}
++    try:
++        for op in tree.body:
++            if isinstance(op, ast.ImportFrom):
++                require(op.level == 0)
++                for a in op.names:
++                    require((op.module, a.name) in allowed and a.asname is None)
++                    imports.add(a.name)
++                continue
++            require(not any(isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del))
++                            and n.id in reserved or isinstance(n, ast.arg) and n.arg in reserved
++                            for n in ast.walk(op)))
++            if isinstance(op, ast.FunctionDef):
++                plain_args(op, len(op.args.args))
++                require(op.name not in defs and op.name not in reserved and op.name not in imports)
++                if op.decorator_list:
++                    require("lru_cache" in imports and len(op.decorator_list) == 1)
++                    bind(op.decorator_list[0], "lru_cache(None)", {})
++                defs[op.name] = op
++                continue
++            if not defs:
++                require(isinstance(op, ast.For))
++                return explicit_tree(op)
++            if isinstance(op, ast.For):
++                return cached_tree(next(reversed(defs.values())), op, imports)
++            call = single_argument(op)
++            require(isinstance(call, ast.Call))
++            fn = defs[name(call.func)]
++            if fn.decorator_list:
++                return cached_tree(fn, op, imports)
++            return word_layer(fn, op)
++    except (UnknownGrowth, KeyError, ValueError, OverflowError, RecursionError):
++        pass
++    return 0, ""
++
++
++def decide(command, observe=capacity):
++    try:
++        measured = projection(command)
++    except (TypeError, ValueError, RecursionError):
++        return "Invalid layer projection. " + GUIDE
++    floor, possible, explanation = 0, 0, ""
++    for code in inline(command):
++        tree = ast.parse(code, mode="exec")
++        closed = literal_program(command, code)
++        terms = eager_sum_witness(tree) if closed and "sum" in code and "range" in code else 0
++        if terms > SERIAL_TERMS:
++            return (f"{EAGER}requires at least {terms} serial generator terms in one sum. "
++                    "Even at a trillion per second this takes over a billion years. "
++                    "Keep the question active. Test whether a count, a witness or a bound "
++                    "suffices. Try a smaller pilot while pursuing a proof or a different algorithm.")
++        estimate = Estimate()
++        array = arange_floor(tree, closed)
++        estimate.charge(array, True)
++        estimate.visit(tree)
++        if estimate.floor > floor:
++            floor = estimate.floor
++            explanation = (" A single arange array reaches that size. Check the required "
++                           "output, use exact chunks or eliminate that axis analytically."
++                           if floor == array else "")
++        if closed and any(x in code for x in ("lru_cache", "setdefault", ".add")):
++            bound, detail = growth_floor(tree)
++            if bound and bound >= floor:
++                floor, explanation = bound, " " + detail
++        possible = max(possible, estimate.possible)
++    if measured is None and not (floor or possible):
++        return None
++    total, available = observe()
++    if floor > total:
++        return (f"Live representation needs at least {floor} bytes if reached, "
++                f"above guest/cgroup capacity {total}." + (explanation or
++                " Keep the question active. Stream, compress or split the layer. "
++                "Try a smaller pilot while looking for a different algorithm or proof."))
++    if floor > available:
++        return (f"Live allocation needs at least {floor} bytes if reached, "
++                f"only {available} available now. Recheck shared demand or split the layer."
++                + explanation)
++    if measured is not None:
++        peak, additional = measured
++        if peak > total:
++            return f"Measured peak {peak} bytes exceeds current guest/cgroup capacity {total}. Change the representation or split the layer."
++        if additional > available:
++            return f"Pilot projects {additional} new bytes, only {available} available now. Recheck shared demand or split the layer."
++    elif possible > available:
++        return f"Potential materialization {possible} bytes before pruning, {available} available. " + GUIDE
++    return None
++
++
++if __name__ == "__main__":
++    # Only the parser is resource-bounded. Never install a limit on research.
++    for kind, amount in ((resource.RLIMIT_AS, 192 << 20), (resource.RLIMIT_CPU, 2)):
++        _, hard = resource.getrlimit(kind)
++        resource.setrlimit(kind, (amount if hard == resource.RLIM_INFINITY else min(amount, hard), hard))
++    try:
++        raw = sys.stdin.buffer.read(131073)
++        if len(raw) > 131072:
++            raise ValueError()
++        issue = decide(raw.decode("utf-8"))
++    except (MemoryError, OverflowError, ValueError, SyntaxError, RecursionError):
++        issue = "Could not safely parse the computation. Split out a smaller literal pilot."
++    except (KeyError, OSError):
++        issue = "Current guest/cgroup capacity unavailable. Recheck shared memory before launching."
++    if issue:
++        kind = "computation" if issue.startswith(EAGER) else "memory"
++        print(f"Apeiros {kind} preflight: command not started. " + issue)
++        sys.exit(78)
++    print("ok")
+diff --git a/codex-rs/core/src/tools/handlers/unified_exec/managed_preflight_test.py b/codex-rs/core/src/tools/handlers/unified_exec/managed_preflight_test.py
+new file mode 100644
+--- /dev/null
++++ b/codex-rs/core/src/tools/handlers/unified_exec/managed_preflight_test.py
+@@ -0,0 +1,336 @@
++"""Offline estimator fixtures. No worker code is executed or allocated."""
++import json
++import unittest
++from pathlib import Path
++from importlib.util import module_from_spec, spec_from_file_location
++
++spec = spec_from_file_location("managed_preflight", Path(__file__).with_name("managed_preflight.py"))
++guard = module_from_spec(spec)
++spec.loader.exec_module(guard)
++GIB = 1 << 30
++
++
++def check(code, plan=None, total=246, available=120):
++    header = "" if plan is None else "# apeiros-memory " + json.dumps(plan) + "\n"
++    return guard.decide(header + "python3 -I -B - <<'PY'\n" + code + "\nPY\n",
++                        lambda: (total * GIB, available * GIB))
++
++
++def pilot():
++    return dict(measuredEntries="1024", measuredBytes="32768", nextEntries="4096",
++                overlapBytes="16384", residentBytes="8192")
++
++
++class TestPreflight(unittest.TestCase):
++    def test_no_execution_or_keyword_filter(self):
++        for command in ("echo 'python -c \"set(range(1<<60))\"'",
++                        "cat <<'PY'\npython -c 'x=set(range(1<<60))'\nPY",
++                        "python -c 'raise RuntimeError()'",
++                        "python -c 'print(\"x = set(range(1<<60))\")'"):
++            self.assertIsNone(guard.decide(command))
++        self.assertIsNone(check("if False:\n    x=set(range(1<<60))"))
++
++    def test_simultaneous_vs_streamed(self):
++        self.assertIsNone(check("s=sum(i&1 for i in range(43_000_000_000))"))
++        self.assertIsNone(check("for i in range(43_000_000_000):\n    print(i)"))
++        self.assertIsNone(check("n = 43_000_000_000\nbitmap=bytearray((n+7)//8)"))
++        self.assertIsNone(check("x={i%10 for i in range(1<<60)}"))
++        for code in ("x = list(range(43_000_000_000))",
++                     "x=[None] * 43_000_000_000",
++                     "x = set(range(2**60))",
++                     "x = dict.fromkeys(range(1<<60))",
++                     "x = {i: False for i in range(1<<60)}",
++                     "x = {i for i in range(1<<60)}",
++                     "x = set()\nfor i in range(1<<60): x.add(i)",
++                     "x = {}\nfor i in range(1<<60): x[i] = True",
++                     "from itertools import product\nx=set(product((0,1), repeat=60))",
++                     "from itertools import combinations\nx=list(combinations(range(50),25))",
++                     "def build(n):\n    return list(range(2**n))\nx=build(60)",
++                     "import numpy as np\nx=np.ones((1<<34, 2),dtype=np.uint64)"):
++            with self.subTest(code=code):
++                self.assertIn("capacity", check(code))
++                self.assertIn("capacity", check(code, pilot()))
++
++    def test_simultaneous_layers_release_and_shortage(self):
++        allocate = "layer=bytearray(130*(1<<30))"
++        self.assertIn("available now", check(allocate))
++        self.assertIn("capacity", check(allocate + "\n" + allocate, available=246))
++        self.assertIsNone(check(allocate + "\ndel layer\n" + allocate, available=246))
++        self.assertIn("capacity", check(allocate + "\nother=bytearray(130*(1<<30))", available=246))
++        self.assertIn("available now", check("pass", {**pilot(), "nextEntries": str(5 << 30)}))
++        self.assertIn("capacity", check("pass", {**pilot(), "nextEntries": str(9 << 30)}))
++        self.assertIsNone(check("pass", pilot()))
++
++    def test_direct_integer_arange(self):
++        prefix = "import numpy as xp\n"
++        for expr in ("1<<38", "0,1<<38", "1<<39,0,-2"):
++            self.assertIn(f"{2 << 40} bytes", check(prefix + f"a=xp.arange({expr})"))
++        for expr in ("1<<39,0,1", "0,1<<39,-1", "0,1<<39,0", "1<<39,dtype='u1'",
++                     "1<<39,like=other", "1.0e12", "opaque()"):
++            self.assertIsNone(check(prefix + f"a=xp.arange({expr})"))
++
++    def test_geometric_arange(self):
++        setup = ("import numpy as np\nfor j in range(1,5):\n"
++                 "    mod=1<<j\n    vals=np.zeros(mod)\n"
++                 "    vals[np.arange(1,mod,2)]=1\nx=0.; bound=2\n")
++        loop = ("for s in range(1,40):\n    arr=np.arange(1,bound,2)\n"
++                "    x+=2**-s*(vals[arr%mod].sum()-bound//2)\n    bound*=2\n")
++        code = setup + loop + "print(x,vals.min(),vals.max())"
++        shell = "cd tmp && python3 -u - <<'PY' >out 2>&1\n" + code + "\nPY\n"
++        issue = guard.decide(shell, lambda: (246 * GIB, 120 * GIB))
++        self.assertIn(f"{2 << 40} bytes", issue)
++        self.assertIn("capacity", check(code, pilot()))
++        self.assertIn("capacity", check(code.replace("vals[arr%mod].sum()", "np.sum(vals[arr%mod])")))
++        smaller = code.replace("1,40", "1,35")
++        self.assertIsNone(check(smaller, available=64))
++        self.assertIn("available now", check(smaller, available=63))
++        self.assertIsNone(guard.decide("cat >run.py <<'PY'\n" + code + "\nPY\n"))
++        for change in ("if s==3: break", "continue", "raise StopIteration",
++                       "quit()", "bound=2", "bound//=2", "bound=limit(bound)",
++                       "if s>8: bound=1", "np=other", "np.arange=other"):
++            with self.subTest(change=change):
++                self.assertIsNone(check(setup + loop.replace("x+=", change + "\n    x+=")))
++        for change in ("np=other", "from other import np", "from other import *",
++                       "range=short_range", "def range(*args): return ()",
++                       "setattr(np, 'arange', f)", "if state: bound=1"):
++            with self.subTest(change=change):
++                self.assertIsNone(check(setup + change + "\n" + loop))
++        for changed in (loop.replace("1,40", "1,1"), loop.replace("1,40", "1,40,2"),
++                        loop.replace("1,40", "1,limit"), loop.replace("for s", "for bound"),
++                        loop.replace("bound*=2", "bound*=s"),
++                        loop.replace("arr=np", "if s<4: arr=np")):
++            self.assertIsNone(check(setup + changed))
++
++    def test_literal_array_sweep(self):
++        code = ("import numpy as np, math\n"
++                "for H in [16,20,24,28,32,36,40]:\n"
++                " N=1<<H\n"
++                " x=np.arange(N,dtype=np.uint64); y=x.copy(); s=np.zeros(N,np.int16); ok=np.ones(N,bool)\n"
++                " for j in range(H):\n"
++                "  odd=(y&1).astype(bool); s+=np.where(odd,-1,1); ok&=s>0; y=np.where(odd,(3*y+1)//2,y//2)\n"
++                " xs=x[ok].astype(np.float64); p=len(xs)/N\n"
++                " print('H',H,'count',len(xs),'p',p)\n"
++                " for r in [1,2,3,4,5,8,16,32,64,128]:\n"
++                "  if r>=N: continue\n"
++                "  z=np.exp(-2j*np.pi*r*xs/N).mean()\n"
++                "  print(r,abs(z))")
++        floor = str(8 << 40) + " bytes"
++        for variant in (code, code.replace("[16,20,24,28,32,36,40]", "range(16,41,4)"),
++                        code.replace("16,20,24,28,32,36,40", "40,16"),
++                        code.replace("np.uint64", "np.int64")):
++            self.assertIn(floor, check(variant))
++            self.assertIn(floor, check(variant, pilot()))
++        self.assertIn(str(4 << 40) + " bytes", check(code.replace("np.uint64", "np.uint32")))
++        self.assertIn(floor, check("import numpy as a\nx=a.arange(1<<40,dtype=a.uint64)"))
++        for src in (code.replace(",32,36,40", ""), code.replace("[16,20,24,28,32,36,40]", "[]"),
++                    code.replace("np.uint64", "unknown"), code.replace("np.uint64", "np.uint64, like=other"),
++                    code.replace("1<<H", "1<<(H%16)"), code.replace("1<<H", "8"),
++                    code.replace("N=1<<H", "N=1<<H; N=1"),
++                    code.replace("N=1<<H", "if H>28: continue\n N=1<<H"),
++                    code.replace("N=1<<H", "H=4; N=1<<H"),
++                    code.replace("N=1<<H", "if H>28: break\n N=1<<H"),
++                    code.replace("N=1<<H", "N=1<<H; N=small(N)"),
++                    code.replace("x=np.arange", "if H<=28: x=np.arange"),
++                    code.replace("x=np.arange", "np.arange=compressed; x=np.arange"),
++                    code.replace("x=np.arange", "np.uint64=other; x=np.arange"),
++                    code.replace("x=np.arange", "np=smaller; x=np.arange"),
++                    code.replace("print('H'", "abort_early('H'")):
++            with self.subTest(src=src):
++                self.assertIsNone(check(src))
++
++    def test_typed_array_requires_a_proven_prefix(self):
++        base = "import numpy as a\nN=1<<40\n"
++        call = "x=a.arange(N,dtype=a.uint64)"
++        self.assertIn(str(8 << 40) + " bytes", check(base + call))
++        for before in ("raise SystemExit", "quit()", "if flag: N=3", "N=4",
++                       "N=unknown()", "a.uint64=other", "assert False",
++                       "for i in range(4): break", "import helper"):
++            with self.subTest(before=before):
++                self.assertIsNone(check(base + before + "\n" + call))
++        for altered in ("if False: " + call, "x=flag and " + call[2:],
++                        "x=other or " + call[2:], "class C:\n def f(self): " + call):
++            with self.subTest(altered=altered):
++                self.assertIsNone(check(base + altered))
++
++    def test_unconditional_serial_sum(self):
++        code = ("for N in [2,3,10,100]:\n"
++                " maxc=0\n"
++                " for x in range(1,500):\n"
++                "  c=sum(abs(x-Y)<=N*N/2 for Y in range(2**N,2**(N+1)))\n"
++                "  maxc=max(maxc,c)\n"
++                " print(N,maxc,N*N+2)")
++        one = f"{1 << 100} serial generator terms"
++        for src in (code, code.replace("[2,3,10,100]", "[100,3]"),
++                    code.replace("[2,3,10,100]", "range(100,101)"),
++                    code.replace("1,500", "1,2"),
++                    "s=sum(i for i in range(1<<100))",
++                    "print(sum(1 for i in range(0,2**101,2)))"):
++            with self.subTest(src=src):
++                self.assertIn(one, check(src))
++                self.assertIn(one, check(src, pilot()))
++        command = "python3 - <<'PY'\n" + code + "\nPY"
++        self.assertIn(one, guard.decide(command))
++        self.assertIn(one, guard.decide("/usr/bin/python3 -c '" + code + "'"))
++        for cmd in ("false && " + command, "timeout 1 " + command,
++                    "cat <<'PY'\n" + code + "\nPY",
++                    command.replace("'PY'", "PY"), command.replace("python3", "pypy3"),
++                    command + "\nexit 0", command + "\npython3 -c 'pass'"):
++            with self.subTest(cmd=cmd):
++                self.assertIsNone(guard.decide(cmd))
++        for change in ("break", "continue", "raise SystemExit", "if N>10: break",
++                       "if x==1: continue", "quit()", "N=0", "sum=other", "x=0",
++                       "if x: return_value=1"):
++            with self.subTest(change=change):
++                self.assertIsNone(check(code.replace("  c=", "  " + change + "\n  c=")))
++        for prefix in ("sum=0", "range=1", "abs=0", "max=1", "print=0",
++                       "from numpy import sum", "from foo import *", "globals().clear()",
++                       "def sum(xs): return next(xs)", "raise SystemExit", "never()"):
++            with self.subTest(prefix=prefix):
++                self.assertIsNone(check(prefix + "\n" + code))
++        for old, new in (("[2,3,10,100]", "[2,3,10,80]"), ("1,500", "1,1"),
++                         ("1,500", "0"), ("1,500", "1,N"), ("maxc=0", "break"),
++                         ("2**N,2**(N+1)", "2**N,2**(N+1),1<<80"),
++                         ("2**N,2**(N+1)", "2**N,2**(N+1),0"),
++                         ("2**N,2**(N+1)", "2**(N+1),2**N"),
++                         ("N*N/2", "N*N/0"), ("N*N/2", "N*N/(N-3)"),
++                         ("abs(x-Y)", "unknown(Y)"),
++                         ("(N+1)))", "(N+1)) if Y==0)"), ("sum(", "any("),
++                         ("c=sum(", "c=False and sum("), ("c=sum(", "c=next(")):
++            with self.subTest(old=old, new=new):
++                self.assertIsNone(check(code.replace(old, new)))
++
++    def test_affine_word_sets_require_decodable_digits_and_all_layers(self):
++        code = """from fractions import Fraction
++from math import comb
++def other(word):
++    return Fraction(1)
++def table(depth):
++    S={(0,0):{0}}
++    for length in range(depth):
++        for weight in range(length+1):
++            data=S.get((length,weight),set())
++            if not data: continue
++            S.setdefault((length+1,weight),set()).update(data)
++            S.setdefault((length+1,weight+1),set()).update(3*d+(1<<length) for d in data)
++    return S
++answers=table(40)
++print(len(answers))"""
++        for version in (code, code.replace("3*d+(1<<length)", "5*d+3**length")):
++            self.assertIn(str(8 << 40) + " bytes", check(version, pilot()))
++            self.assertIn("decoding", check(version))
++        for before, after in (("table(40)", "table(25)"), ("3*d", "2*d"),
++                              ("3*d", "0*d"), ("for d in data)", "for d in data if d<10)"),
++                              ("if not data:", "if length>12 or not data:"),
++                              ("for length in", "return S\n    for length in"),
++                              ("range(depth)", "range(min(depth,10))"),
++                              ("range(depth)", "range(0)"), ("answers=", "if False: answers="),
++                              ("def table", "range=short\n\ndef table"),
++                              ("weight+1", "weight"), ("1<<length", "1<<(length%3)")):
++            with self.subTest(variant=after):
++                self.assertIsNone(check(code.replace(before, after)))
++
++    def test_inverse_tree_retains_all_required_memo_entries(self):
++        code = """from functools import lru_cache
++from fractions import Fraction
++@lru_cache(None)
++def least(v,left):
++    if left==0 or v%3==0: return Fraction(v)
++    best=Fraction(v)
++    for i in range(13):
++        if (pow(2,i,3)*v)%3!=2: continue
++        child=(2**(i+1)*v-1)//3
++        best=min(best,Fraction(3,2**(i+1))*least(child,left-1))
++    return best
++for y in range(3,40): print(y,float(least(y,30)),float(least(y,30)/y))"""
++        direct = code.split("for y in")[0] + "result=least(5,30)"
++        for src in (code, direct):
++            self.assertIn(str(8*4**30) + " bytes", check(src))
++            self.assertIn("Residues modulo 9", check(src, pilot()))
++        for before, after in (("3,40", "3,5"), ("3,40", "3,3"), ("y,30", "y,10"),
++                              ("left-1", "0"), ("range(13)", "range(4)"),
++                              ("child=", "if i>4:break\n        child="),
++                              ("child=", "if i>4:return best\n        child="),
++                              ("child,left", "v,left"), ("!=2", "!=1"),
++                              ("lru_cache(None)", "lru_cache(1000)"),
++                              ("@lru_cache(None)", ""), ("@lru", "pow=other\n@lru"),
++                              ("2**(i+1)*v", "2**(i+1)*(v%9)"),
++                              ("best=min", "best=best or min")):
++            with self.subTest(variant=after):
++                self.assertIsNone(check(code.replace(before, after)))
++        self.assertIsNone(check(direct.replace("least(5,30)", "least(3,30)")))
++
++    def test_inverse_sets_preserve_the_actual_height_filter(self):
++        code = """from collections import defaultdict
++for k in [2,3,4,5]:
++    a=3**k+2
++    m=2*3**(k-1)+1
++    states={(a,0)}
++    minbelow=None
++    hit4=[]
++    for r in range(1,41):
++        nxt=set()
++        for y,_ in states:
++            for s in range(0,16):
++                if (pow(2,s,3)*(y%3))%3==2:
++                    x=(2**(s+1)*y-1)//3
++                    if x>10**100: continue
++                    nxt.add((x,s))
++        vals={x for x,s in nxt}
++        low=sorted(x for x in vals if x<m)
++        if low and minbelow is None: minbelow=(r,low[:5])
++        h4=sorted(x for x in vals if x%9==4 and x<1000000)
++        if h4: hit4.append((r,h4[:5]))
++        states={(x,0) for x in vals}
++    print(k,minbelow,hit4,len(states))"""
++        self.assertIn(str(8 << 40) + " bytes", check(code))
++        self.assertIn("exponents 1..9", check(code, pilot()))
++        for old, new in (("10**100", "10**5"), ("1,41", "1,11"), ("1,41", "1,1"),
++                         ("[2,3,4,5]", "[2,abort()]"),
++                         ("3**k+2", "3**k+3"), ("==2:", "==1:"), ("0,16", "0,2"),
++                         ("**(s+1)", "**(s+2)"), ("nxt.add((x,s))", "nxt.add((x%17,s))"),
++                         ("vals={x", "vals={x%8"), ("vals={x", "break\n        vals={x"),
++                         ("vals={x", "nxt.clear()\n        vals={x"),
++                         ("for x in vals}", "for x in vals if x<1}"),
++                         ("states={(x,0)", "vals=trim(vals)\n        states={(x,0)"),
++                         ("if h4: hit4.append", "if h4: vals.append"),
++                         ("nxt=set()", "if r>10: break\n        nxt=set()")):
++            with self.subTest(variant=new):
++                self.assertIsNone(check(code.replace(old, new)))
++
++    def test_symbolic_proofs_are_optional_and_never_run_a_payload(self):
++        for code in ("x={0:0}\nx.setdefault(1,malformed())", "s=set()\ns.add(9)",
++                     "from functools import lru_cache\n@lru_cache(None)\ndef f():pass\nf()",
++                     "for i in range(2):\n    v=set();v.add(i)",
++                     "from other import lru_cache\nf=lru_cache(None)(f)"):
++            self.assertEqual((0, ""), guard.growth_floor(guard.ast.parse(code)))
++            self.assertIsNone(check(code))
++
++    def test_uncertain_compression(self):
++        code = ("d={0:1}\nfor m in range(1,51):\n    z={}\n"
++                "    for x in d:\n        for b in range(2): z[x+b]=1\n    d=z")
++        self.assertIn("Potential", check(code))
++        self.assertIsNone(check(code, pilot()))
++        self.assertIsNone(check(code.replace("51", "6")))
++
++    def test_combined_shell_and_inline(self):
++        def inspect(shell):
++            return guard.decide(shell, lambda: (246 * GIB, 120 * GIB))
++        self.assertIn("capacity", inspect("cd tmp && /usr/bin/python3 -Ic 'x=set(range(1<<60))'"))
++        self.assertIn("capacity", inspect("true; python3 -c 'x=set(range(1<<60))'"))
++        self.assertIn("capacity", inspect("python3 <<PY\nx=set(range(1<<60))\nPY"))
++        self.assertIn("capacity", inspect("python3 -c 'x=set(range(1<<60))'\necho ok"))
++
++    def test_malformed_and_pathological(self):
++        self.assertIn("Invalid", check("pass", {**pilot(), "measuredEntries": "0"}))
++        self.assertIn("Invalid", check("pass", {**pilot(), "residentBytes": "999999"}))
++        self.assertIn("Invalid", check("pass", {**pilot(), "nextEntries": False}))
++        with self.assertRaises(SyntaxError):
++            check("x=set(range(")
++        with self.assertRaises(OverflowError):
++            check("x = [0] * (1 << (1 << 63))")
++        with self.assertRaises(SyntaxError):
++            check("x = " + "[" * 2000 + "]" * 2000)
++
++
++if __name__ == "__main__":
++    unittest.main()
 diff --git a/codex-rs/core/src/tools/registry.rs b/codex-rs/core/src/tools/registry.rs
 index ab9d982a..9d07d7f3 100644
 --- a/codex-rs/core/src/tools/registry.rs
@@ -5236,7 +7263,7 @@ index cda73a50..fd014189 100644
  }
  
  impl Default for UnifiedExecProcessManager {
-@@ -182,6 +194,38 @@ impl Default for UnifiedExecProcessManager {
+@@ -182,6 +194,41 @@ impl Default for UnifiedExecProcessManager {
      }
  }
  
@@ -5251,6 +7278,9 @@ index cda73a50..fd014189 100644
 +}
 +
 +struct ManagedProcess {
++    // The original Session retains the first live owner's attempt through
++    // uncertain responses. A second tool cannot accidentally signal it again.
++    owned_interrupt_requested: std::sync::atomic::AtomicBool,
 +    process: Arc<UnifiedExecProcess>,
 +    step_context: Arc<StepContext>,
 +    item_id: String,
@@ -5316,10 +7346,24 @@ index d974ab33..b811fa51 100644
      pub(super) fn mark_timed_out(&self) {
          self.timed_out.store(true, Ordering::Release);
      }
-@@ -338,6 +354,21 @@ impl UnifiedExecProcess {
+@@ -338,6 +354,35 @@ impl UnifiedExecProcess {
          }
      }
  
++    /// The managed worker runs locally on the research host. Signal its
++    /// original group while custody is locked, without waiting behind the
++    /// helper's ongoing stdout poll or aborting its collection tasks.
++    pub(super) fn interrupt_owned_local(&self) -> Result<(), UnifiedExecError> {
++        match &self.process_handle {
++            ProcessHandle::Local(handle) => handle
++                .signal(PtyProcessSignal::Interrupt)
++                .map_err(|err| UnifiedExecError::process_failed(err.to_string())),
++            ProcessHandle::ExecServer(_) => Err(UnifiedExecError::process_failed(
++                "managed live interrupt requires the original local command".to_string(),
++            )),
++        }
++    }
++
 +    /// Forward SIGTERM to the original process group without aborting output or
 +    /// wait tasks so the Linux sandbox supervisor can reap bwrap and emit its
 +    /// trusted settlement receipt.
@@ -5338,7 +7382,7 @@ index d974ab33..b811fa51 100644
      pub(super) fn fail_and_terminate(&self, message: String) {
          self.state_tx.send_if_modified(|state| {
              if state.failure_message.is_some() {
-@@ -349,6 +380,40 @@ impl UnifiedExecProcess {
+@@ -349,6 +394,40 @@ impl UnifiedExecProcess {
          self.terminate();
      }
  
@@ -5534,7 +7578,7 @@ index 02be8ecd..48d9c080 100644
      UnifiedExecError::process_failed(process.failure_message().unwrap_or(message))
  }
  
-@@ -433,12 +549,515 @@ fn terminate_process_on_network_denial(
+@@ -433,12 +549,554 @@ fn terminate_process_on_network_denial(
          }
          let message = network_denial_message(Some(deferred));
          if let Some(process) = process.upgrade() {
@@ -5559,7 +7603,11 @@ index 02be8ecd..48d9c080 100644
 +        action: &str,
 +        chars: Option<&str>,
 +        expected_source_command: Option<&str>,
++        requester: Option<crate::managed_participant::ManagedInterruptRequester<'_>>,
 +    ) -> Result<serde_json::Value, String> {
++        if requester.is_some() != (action == "interruptOwned") {
++            return Err("only interruptOwned requires a live calculation requester".into());
++        }
 +        if operation_id.trim().is_empty() {
 +            return Err("operationId must not be empty".to_string());
 +        }
@@ -5615,14 +7663,15 @@ index 02be8ecd..48d9c080 100644
 +                }
 +            });
 +        }
-+        if !matches!(action, "poll" | "write" | "interrupt" | "sigterm" | "terminate") {
++        if !matches!(action, "poll" | "write" | "interrupt" | "sigterm" | "terminate" | "interruptOwned") {
 +            return Err("unsupported managed command action".into());
 +        }
 +        // Polling is a non-draining observation of this retained original
 +        // command. It may authenticate a command from the registration tool
 +        // itself; requiring that callback to have finished would deadlock it.
-+        // Input and control still require held, otherwise quiescent admission.
-+        let _owner_guard = if action == "poll" {
++        // The separate interruptOwned call must consume a live, exact native
++        // request below. All administrative effects still require held admission.
++        let _owner_guard = if action == "poll" || action == "interruptOwned" {
 +            None
 +        } else {
 +            Some(session.managed_participant.admit_owner(execution_id)?)
@@ -5652,6 +7701,7 @@ index 02be8ecd..48d9c080 100644
 +            "action": action,
 +            "chars": chars,
 +            "expectedSourceCommand": expected_source_command,
++            "requester": requester,
 +        });
 +        let pending = serde_json::json!({
 +            "executionId": execution_id,
@@ -5659,7 +7709,7 @@ index 02be8ecd..48d9c080 100644
 +            "operationId": operation_id,
 +            "state": "pending",
 +        });
-+        let retained = {
++        let (retained, _live_effect) = {
 +            let mut store = self.managed_store.lock().await;
 +            if let Some(operation) = store.operations.get(operation_id) {
 +                if operation.operands != operands {
@@ -5685,6 +7735,11 @@ index 02be8ecd..48d9c080 100644
 +                .get(&(item_id.to_string(), process_id))
 +                .cloned()
 +                .ok_or_else(|| "original managed command is not retained".to_string())?;
++            let live_effect = requester.map(|actor| {
++                session.managed_participant.admit_requested_interrupt(
++                    execution_id, custody_id, item_id, process_id_text, actor,
++                )
++            }).transpose()?;
 +            store.operations.insert(
 +                operation_id.to_string(),
 +                ManagedCommandOperation {
@@ -5693,9 +7748,16 @@ index 02be8ecd..48d9c080 100644
 +                    poll_process: None,
 +                },
 +            );
-+            retained
++            (retained, live_effect)
 +        };
-+        let _interaction_guard = retained.process.interaction_lock().lock_owned().await;
++        // A helper's pending write_stdin poll owns its interaction lock. A
++        // live owner's SIGINT must unblock that poll, never drain its output
++        // or wait for its possibly very long collection deadline.
++        let _interaction_guard = if action == "interruptOwned" {
++            None
++        } else {
++            Some(retained.process.interaction_lock().lock_owned().await)
++        };
 +        let mut error = None;
 +        let mut control_applied = false;
 +        if action != "poll" {
@@ -5768,8 +7830,29 @@ index 02be8ecd..48d9c080 100644
 +                            error = Some("the original command left native custody before control was applied".into());
 +                        }
 +                    }
++                    // Recheck the process map under its original lock, up to
++                    // and including the synchronous local signal. No numeric
++                    // PID lookup or output consumption is involved.
++                    let mut live_effect = None;
++                    if error.is_none() && action == "interruptOwned" {
++                        let store = self.process_store.lock().await;
++                        if !store.processes.get(&process_id).is_some_and(|entry| {
++                            entry.call_id == item_id
++                                && Arc::ptr_eq(&entry.process, &retained.process)
++                                && !entry.process.has_exited()
++                        }) {
++                            error = Some("the original command is no longer live".to_owned());
++                        } else if retained.owned_interrupt_requested.swap(
++                            true, std::sync::atomic::Ordering::AcqRel,
++                        ) {
++                            error = Some("already requested; inspect the original operation".to_owned());
++                        } else {
++                            live_effect = Some(retained.process.interrupt_owned_local());
++                        }
++                    }
 +                    if error.is_none() {
 +                        let effect = match action {
++                            "interruptOwned" => live_effect.expect("checked local interrupt"),
 +                            "write" => {
 +                                retained
 +                                    .process
@@ -6051,7 +8134,7 @@ index 02be8ecd..48d9c080 100644
      pub(crate) async fn allocate_process_id(&self) -> i32 {
          loop {
              let mut store = self.process_store.lock().await;
-@@ -594,6 +1213,34 @@ impl UnifiedExecProcessManager {
+@@ -594,6 +1252,35 @@ impl UnifiedExecProcessManager {
              .as_ref()
              .map(|deferred| terminate_process_on_network_denial(&process, deferred.clone()));
  
@@ -6065,6 +8148,7 @@ index 02be8ecd..48d9c080 100644
 +                .checked_add(1)
 +                .expect("managed command sequence overflow");
 +            let retained = Arc::new(ManagedProcess {
++                owned_interrupt_requested: std::sync::atomic::AtomicBool::new(false),
 +                process: Arc::clone(&process),
 +                step_context: Arc::clone(&context.step_context),
 +                item_id: context.call_id.clone(),
@@ -6086,7 +8170,7 @@ index 02be8ecd..48d9c080 100644
          let output_buffer = Arc::clone(&process.output_handles().output_buffer);
          // Stop a live resumable shell only until registration.
          let resumable = completion.is_none();
-@@ -830,7 +1477,7 @@ impl UnifiedExecProcessManager {
+@@ -830,7 +1517,7 @@ impl UnifiedExecProcessManager {
              )
              .await;
              self.release_process_id(request.process_id).await;
@@ -6095,7 +8179,7 @@ index 02be8ecd..48d9c080 100644
          }
          if let Some(message) = process.failure_message() {
              let finish_result = finish_network_approval(deferred_network_approval.take());
-@@ -849,7 +1496,7 @@ impl UnifiedExecProcessManager {
+@@ -849,7 +1536,7 @@ impl UnifiedExecProcessManager {
              .await;
              self.release_process_id(request.process_id).await;
              if let Err(message) = finish_result {
@@ -6104,7 +8188,7 @@ index 02be8ecd..48d9c080 100644
              }
              return Err(UnifiedExecError::process_failed(message));
          }
-@@ -872,7 +1519,7 @@ impl UnifiedExecProcessManager {
+@@ -872,7 +1559,7 @@ impl UnifiedExecProcessManager {
                      )
                      .await
                      {
@@ -6113,7 +8197,7 @@ index 02be8ecd..48d9c080 100644
                      }
                      if !completion
                          .as_ref()
-@@ -929,7 +1576,7 @@ impl UnifiedExecProcessManager {
+@@ -929,7 +1616,7 @@ impl UnifiedExecProcessManager {
                  )
                  .await;
                  self.release_process_id(request.process_id).await;
@@ -6122,7 +8206,7 @@ index 02be8ecd..48d9c080 100644
              }
              let exit_code = process.exit_code();
              let exit = exit_code.unwrap_or(-1);
-@@ -1035,78 +1682,8 @@ impl UnifiedExecProcessManager {
+@@ -1035,78 +1722,8 @@ impl UnifiedExecProcessManager {
          }
          // Serialize writes and polls on the original terminal.
          let _interaction_guard = locked_process.interaction_lock().lock_owned().await;
@@ -6203,7 +8287,7 @@ index 02be8ecd..48d9c080 100644
  
          // Revalidate the identity after approval: a removed process ID can be reused.
          let PreparedProcessHandles {
-@@ -1190,13 +1767,13 @@ impl UnifiedExecProcessManager {
+@@ -1190,13 +1807,13 @@ impl UnifiedExecProcessManager {
          {
              let message = network_denial_message(network_approval.clone());
              self.release_process(process_id, Some(locked_process)).await;
@@ -6219,7 +8303,7 @@ index 02be8ecd..48d9c080 100644
              }
              return Err(UnifiedExecError::process_failed(message));
          }
-@@ -1216,7 +1793,7 @@ impl UnifiedExecProcessManager {
+@@ -1216,7 +1833,7 @@ impl UnifiedExecProcessManager {
                  if let Err(message) =
                      finish_network_approval_after_process_exit_for_entry(&entry).await
                  {
@@ -6228,7 +8312,7 @@ index 02be8ecd..48d9c080 100644
                  }
                  (None, exit_code, call_id)
              }
-@@ -1264,6 +1841,88 @@ impl UnifiedExecProcessManager {
+@@ -1264,6 +1881,88 @@ impl UnifiedExecProcessManager {
          Ok(response)
      }
  
@@ -6317,7 +8401,7 @@ index 02be8ecd..48d9c080 100644
      async fn refresh_process_state(
          &self,
          process_id: i32,
-@@ -1373,6 +2032,7 @@ impl UnifiedExecProcessManager {
+@@ -1373,6 +2072,7 @@ impl UnifiedExecProcessManager {
      ) {
          let plugin_metrics_sidecar =
              metrics_sidecar.map(|sidecar| Arc::new(std::sync::Mutex::new(Some(sidecar))));
@@ -6325,7 +8409,7 @@ index 02be8ecd..48d9c080 100644
          let entry = ProcessEntry {
              process: Arc::clone(&process),
              plugin_metrics_sidecar: plugin_metrics_sidecar.clone(),
-@@ -1390,7 +2050,13 @@ impl UnifiedExecProcessManager {
+@@ -1390,7 +2090,13 @@ impl UnifiedExecProcessManager {
          };
          let stopped = store.is_none();
          let pruned_entry = store.and_then(|mut store| {
@@ -6340,7 +8424,7 @@ index 02be8ecd..48d9c080 100644
              store.processes.insert(process_id, entry);
              process.mark_managed();
              pruned_entry
-@@ -1540,9 +2206,50 @@ impl UnifiedExecProcessManager {
+@@ -1540,9 +2246,50 @@ impl UnifiedExecProcessManager {
                      path: request.cwd().clone(),
                  })?;
  
@@ -6392,7 +8476,7 @@ index 02be8ecd..48d9c080 100644
          let network_proxy_restricting_sid = {
              #[cfg(target_os = "windows")]
              {
-@@ -1594,12 +2301,22 @@ impl UnifiedExecProcessManager {
+@@ -1594,12 +2341,22 @@ impl UnifiedExecProcessManager {
              windows_sandbox,
              tty,
              stdin_open: tty,
@@ -7215,7 +9299,7 @@ diff --git a/codex-rs/core/src/tools/code_mode/managed_interrupt.rs b/codex-rs/c
 new file mode 100644
 --- /dev/null
 +++ b/codex-rs/core/src/tools/code_mode/managed_interrupt.rs
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,447 @@
 +//! Keep the original runtime reply when cancellation drops a managed exec.
 +//! The ordinary held owner still has to collect, retain and acknowledge it.
 +use std::collections::HashMap;
@@ -7232,14 +9316,116 @@ new file mode 100644
 +use futures::future::BoxFuture;
 +use futures::future::Shared;
 +use tokio::task::JoinHandle;
++use tokio_util::sync::CancellationToken;
 +
 +use super::CodeModeService;
 +
 +type Initial = Result<RuntimeResponse, String>;
 +type End = Shared<BoxFuture<'static, Result<Arc<WaitOutcome>, String>>>;
 +
++// Once the driver has taken the request, preserve the original assignment
++// future if the caller goes away. Before that point cancellation must just
++// drop it. No extra task or dispatch on the ordinary successful path.
++type Handoff = Arc<OnceLock<crate::managed_participant::ManagedActionGuard>>;
++
++struct PendingStart<T: Send + 'static> {
++    handoff: Handoff,
++    start: Option<BoxFuture<'static, T>>,
++}
++
++impl<T: Send + 'static> Drop for PendingStart<T> {
++    fn drop(&mut self) {
++        if let Some(start) = self.start.take()
++            && self.handoff.get().is_some()
++        {
++            let handoff = Arc::clone(&self.handoff);
++            tokio::spawn(async move {
++                // A late assigned cell drops its InitialObservation here. That
++                // preserves the first response and requests termination before
++                // the Host can collect. Never open the nested dispatch gate.
++                drop(start.await);
++                drop(handoff);
++            });
++        }
++    }
++}
++
++async fn retain_start<T, F>(prepare: impl FnOnce(Handoff) -> F) -> T
++where
++    F: std::future::Future<Output = T> + Send + 'static,
++    T: Send + 'static,
++{
++    let handoff = Arc::new(OnceLock::new());
++    let mut pending = PendingStart {
++        start: Some(prepare(Arc::clone(&handoff)).boxed()),
++        handoff,
++    };
++    let answer = pending.start.as_mut().expect("pending assignment").await;
++    pending.start.take();
++    answer
++}
++
++pub(super) async fn assign(
++    exec: super::ExecContext,
++    step: Arc<crate::session::step_context::StepContext>,
++    request: codex_code_mode::ExecuteRequest,
++) -> Result<(CellId, Option<CancellationToken>, BoxFuture<'static, Initial>), String> {
++    retain_start(move |handoff| async move {
++        let service = &exec.session.services.code_mode_service;
++        let owner = &exec.session.managed_participant;
++        let turn = exec.turn.sub_id.as_str();
++        let call = request.tool_call_id.clone();
++        let mut replaced = None;
++        let mut opening = None;
++        let started = service
++            .execute(request, step, |token| {
++                replaced = token;
++                if let Some(lease) = owner.begin_code_mode_execution(turn, &call) {
++                    assert!(handoff.set(lease).is_ok());
++                    opening = Some(service.managed_cells.begin_assignment());
++                }
++            })
++            .await
++            .inspect_err(|error| owner.note_code_mode_replacement(turn, &call, error, false))?;
++        let id = started.cell_id.clone();
++        let first = if let Some(_opening) = opening {
++            let observation = service.observe_managed_start(turn, &call, started)?;
++            owner.record_code_mode_cell(turn, &call, id.as_str());
++            if observation.cell.termination.get().is_some() {
++                // The interrupt can run before the task itself is dropped.
++                // The original cell stays collectible under its real ID.
++                return Err("code mode execution interrupted during assignment".to_string());
++            }
++            observation.receive().boxed()
++        } else {
++            started.initial_response().boxed()
++        };
++        Ok((id, replaced, first))
++    })
++    .await
++}
++
 +#[derive(Default)]
-+pub(super) struct ManagedCells(Mutex<HashMap<CellId, Arc<Cell>>>);
++pub(super) struct ManagedCells(Mutex<Registry>);
++
++#[derive(Default)]
++struct Registry {
++    cells: HashMap<CellId, Arc<Cell>>,
++    opening: usize,
++    interrupted: HashMap<CellId, End>,
++}
++
++struct Opening<'a>(&'a ManagedCells);
++
++impl Drop for Opening<'_> {
++    fn drop(&mut self) {
++        let mut registry = self.0.0.lock().expect("managed cells");
++        registry.opening = registry.opening.checked_sub(1).expect("managed opening");
++        if registry.opening == 0 {
++            registry.interrupted.clear();
++        }
++    }
++}
 +
 +struct Cell {
 +    turn: String,
@@ -7249,20 +9435,14 @@ new file mode 100644
 +    termination: OnceLock<End>,
 +}
 +
-+impl Cell {
-+    // Turn interruption and dropping the tool can race. Start exactly one
-+    // cleanup on the same session. The RPC must survive both callers.
-+    fn terminate(&self, session: Arc<dyn CodeModeSession>) -> &End {
-+        self.termination.get_or_init(|| {
-+            let request = self.id.clone().into();
-+            let task = tokio::spawn(async move { session.terminate(request).await.map(Arc::new) });
-+            async move {
-+                task.await.map_err(|_| "managed cell termination task lost".to_string())?
-+            }
-+            .boxed()
-+            .shared()
-+        })
++fn terminate(id: &CellId, session: Arc<dyn CodeModeSession>) -> End {
++    let request = id.clone().into();
++    let task = tokio::spawn(async move { session.terminate(request).await.map(Arc::new) });
++    async move {
++        task.await.map_err(|_| "managed cell termination task lost".to_string())?
 +    }
++    .boxed()
++    .shared()
 +}
 +
 +pub(super) struct InitialObservation {
@@ -7286,18 +9466,60 @@ new file mode 100644
 +            // discard the observer and trigger an unobserved gRPC termination.
 +            let mut pending = self.cell.abandoned.lock().expect("managed initial response");
 +            *pending = Some(tokio::spawn(response));
-+            let _started = self.cell.terminate(Arc::clone(&self.session));
++            let _started = self.cell.termination.get_or_init(|| {
++                terminate(&self.cell.id, Arc::clone(&self.session))
++            });
 +        }
 +    }
 +}
 +
 +impl ManagedCells {
++    fn begin_assignment(&self) -> Opening<'_> {
++        let mut registry = self.0.lock().expect("managed cells");
++        registry.opening = registry.opening.checked_add(1).expect("managed opening");
++        Opening(self)
++    }
++
++    fn register(&self, id: CellId, turn: &str, call: &str) -> Result<Arc<Cell>, String> {
++        let mut registry = self.0.lock().expect("managed cells");
++        if registry.cells.contains_key(&id) {
++            return Err("managed code-mode cell identity reused".to_string());
++        }
++        let cell = Arc::new(Cell {
++            turn: turn.to_owned(),
++            call: call.to_owned(),
++            id: id.clone(),
++            abandoned: Mutex::default(),
++            termination: OnceLock::new(),
++        });
++        if let Some(early) = registry.interrupted.remove(&id) {
++            assert!(cell.termination.set(early).is_ok());
++        }
++        registry.cells.insert(id, Arc::clone(&cell));
++        Ok(cell)
++    }
++
 +    fn get(&self, id: &CellId) -> Option<Arc<Cell>> {
-+        self.0.lock().expect("managed cells").get(id).cloned()
++        self.0.lock().expect("managed cells").cells.get(id).cloned()
 +    }
 +
 +    pub(super) fn forget(&self, id: &CellId) {
-+        self.0.lock().expect("managed cells").remove(id);
++        self.0.lock().expect("managed cells").cells.remove(id);
++    }
++
++    // A nested callback can create its broker gate before the caller gets
++    // the assignment. Preserve an actual turn interrupt on that exact gate.
++    // Only the same generation-qualified ID can adopt it. Never infer the
++    // caller from a gate, skip a termination, or leave a persistent tombstone.
++    fn shared_end(&self, id: &CellId, start: impl FnOnce() -> End) -> Option<End> {
++        let mut registry = self.0.lock().expect("managed cells");
++        if let Some(cell) = registry.cells.get(id) {
++            Some(cell.termination.get_or_init(start).clone())
++        } else if registry.opening > 0 {
++            Some(registry.interrupted.entry(id.clone()).or_insert_with(start).clone())
++        } else {
++            None
++        }
 +    }
 +
 +    pub(super) async fn interrupt(
@@ -7305,8 +9527,8 @@ new file mode 100644
 +        id: &CellId,
 +        session: &Arc<dyn CodeModeSession>,
 +    ) -> Result<(), String> {
-+        if let Some(cell) = self.get(id) {
-+            cell.terminate(Arc::clone(session)).clone().await.map(|_| ())
++        if let Some(end) = self.shared_end(id, || terminate(id, Arc::clone(session))) {
++            end.await.map(|_| ())
 +        } else {
 +            session.terminate(id.clone().into()).await.map(|_| ())
 +        }
@@ -7324,18 +9546,7 @@ new file mode 100644
 +    ) -> Result<InitialObservation, String> {
 +        let session = self.session.get().ok_or("managed code-mode session unavailable")?;
 +        let id = started.cell_id.clone();
-+        let cell = Arc::new(Cell {
-+            turn: turn.to_owned(),
-+            call: call.to_owned(),
-+            id: id.clone(),
-+            abandoned: Mutex::default(),
-+            termination: OnceLock::new(),
-+        });
-+        let mut cells = self.managed_cells.0.lock().expect("managed cells");
-+        if cells.contains_key(&id) {
-+            return Err("managed code-mode cell identity reused".to_string());
-+        }
-+        cells.insert(id, Arc::clone(&cell));
++        let cell = self.managed_cells.register(id, turn, call)?;
 +        Ok(InitialObservation {
 +            cell,
 +            session: Arc::clone(session),
@@ -7379,6 +9590,161 @@ new file mode 100644
 +            WaitOutcome::LiveCell(response) => WaitOutcome::LiveCell(response.clone()),
 +            WaitOutcome::MissingCell(response) => WaitOutcome::MissingCell(response.clone()),
 +        }))
++    }
++}
++
++#[cfg(test)]
++mod assignment_tests {
++    use super::*;
++    use crate::managed_participant::ManagedAdmittedToolCall;
++    use crate::managed_participant::ManagedParticipantControl;
++    use crate::managed_participant::ManagedParticipantFamily;
++    use crate::managed_participant::ManagedToolHandler;
++    use tokio::sync::oneshot;
++
++    fn wrapper() -> ManagedAdmittedToolCall {
++        ManagedAdmittedToolCall {
++            turn_id: "turn".into(),
++            call_id: "call".into(),
++            tool_name: "exec".into(),
++            handler: ManagedToolHandler::CodeModeExecute,
++            source_cell_id: None,
++            source_runtime_tool_call_id: None,
++            cell_id: None,
++            terminates_cell: None,
++        }
++    }
++
++    #[tokio::test]
++    async fn interrupted_before_dispatch_never_starts() {
++        let (send, receive) = oneshot::channel::<()>();
++        let start = retain_start(move |_| async move {
++            receive.await.expect("opening permitted");
++            panic!("uncalled start ran after cancellation");
++        });
++        assert!(start.now_or_never().is_none());
++        assert!(send.send(()).is_err());
++    }
++
++    struct Observation(ManagedParticipantControl, Option<oneshot::Sender<u64>>);
++
++    impl Drop for Observation {
++        fn drop(&mut self) {
++            let state = self.0.control("execution", "read").unwrap();
++            self.1.take().unwrap().send(state.family_admitted_tools).unwrap();
++        }
++    }
++
++    #[tokio::test]
++    async fn cancelled_helper_keeps_one_original_late_assignment_and_held_collection() {
++        for late_id in [Some("generation-7:cell"), None] {
++            let family = ManagedParticipantFamily::default();
++            let root = family.member("root".into(), None).unwrap();
++            root.control("execution", "bind").unwrap();
++            let helper = family.member("helper".into(), Some("root".into())).unwrap();
++            root.control("execution", "release").unwrap();
++            let outer = helper.try_admit_tool(wrapper()).unwrap();
++            let owner = helper.clone();
++            let (send, receive) = oneshot::channel::<Option<&'static str>>();
++            let (dropped, observed) = oneshot::channel();
++            let start = retain_start(move |handoff| async move {
++                let lease = owner.begin_code_mode_execution("turn", "call").unwrap();
++                assert!(handoff.set(lease).is_ok());
++                let id = receive.await.unwrap()?;
++                owner.record_code_mode_cell("turn", "call", id);
++                Some(Observation(owner, Some(dropped)))
++            });
++            // Poll through the driver's handoff then drop the caller before
++            // the same one-shot receiver is supplied with an assignment.
++            assert!(start.now_or_never().is_none());
++            drop(outer);
++            assert!(helper.try_admit_tool(wrapper()).is_err());
++            root.control("execution", "hold").unwrap();
++            let pending = helper.control("execution", "read").unwrap();
++            assert_eq!(pending.family_admitted_tools, 1);
++            assert_eq!(pending.admitted_tool_calls.len(), 1);
++            assert_eq!(pending.unresolved_code_mode_executions.len(), 1);
++            assert!(pending.unresolved_code_mode_executions[0].cell_id.is_none());
++            assert!(root.admit_owner("execution").is_err());
++            send.send(late_id).unwrap();
++            let held = tokio::time::timeout(std::time::Duration::from_secs(5), async {
++                loop {
++                    let state = helper.control("execution", "read").unwrap();
++                    if state.family_admitted_tools == 0 {
++                        break state;
++                    }
++                    tokio::task::yield_now().await;
++                }
++            }).await.unwrap();
++            assert!(held.admitted_tool_calls.is_empty());
++            assert_eq!(held.unresolved_code_mode_executions.len(), 1);
++            let actual = &held.unresolved_code_mode_executions[0];
++            assert_eq!(actual.turn_id, "turn");
++            assert_eq!(actual.call_id, "call");
++            assert_eq!(actual.cell_id.as_deref(), late_id);
++            let _owner = helper.admit_owner("execution").unwrap();
++            assert!(helper.begin_code_mode_collection("turn", "call", "guess", "bad").is_err());
++            if let Some(id) = late_id {
++                assert_eq!(observed.await.unwrap(), 1);
++                helper.begin_code_mode_collection("turn", "call", id, "op").unwrap();
++                assert!(helper.begin_code_mode_collection("turn", "call", id, "another").is_err());
++                helper.acknowledge_code_mode_collection("turn", "call", id, "op", true).unwrap();
++                assert!(helper.control("execution", "read").unwrap().unresolved_code_mode_executions.is_empty());
++            } else {
++                assert!(observed.await.is_err());
++                assert!(helper.control("execution", "read").unwrap().unresolved_code_mode_executions[0].cell_id.is_none());
++            }
++        }
++    }
++
++    #[tokio::test]
++    async fn normal_assignment_does_not_release_outer_admission() {
++        let owner = ManagedParticipantControl::default();
++        owner.control("execution", "bind").unwrap();
++        owner.control("execution", "release").unwrap();
++        let caller = owner.try_admit_tool(wrapper()).unwrap();
++        let dispatched = owner.clone();
++        let value = retain_start(move |handoff| async move {
++            assert!(handoff.set(dispatched.begin_code_mode_execution("turn", "call").unwrap()).is_ok());
++            dispatched.record_code_mode_cell("turn", "call", "exact");
++            37u32
++        }).await;
++        assert_eq!(value, 37);
++        assert_eq!(owner.control("execution", "read").unwrap().family_admitted_tools, 1);
++        owner.finish_code_mode_execution("exact");
++        drop(caller);
++        let done = owner.control("execution", "read").unwrap();
++        assert_eq!(done.family_admitted_tools, 0);
++        assert!(done.unresolved_code_mode_executions.is_empty());
++    }
++
++    #[tokio::test]
++    async fn early_broker_interrupt_and_late_assignment_share_only_the_matching_end() {
++        let cells = ManagedCells::default();
++        let a = cells.begin_assignment();
++        let b = cells.begin_assignment();
++        let id = CellId::new("7:cell".to_owned());
++        let other = CellId::new("8:cell".to_owned());
++        let end = cells.shared_end(&id, || async { Err("first".to_owned()) }.boxed().shared()).unwrap();
++        let repeated = cells.shared_end(&id, || panic!("duplicate termination")).unwrap();
++        let next = cells.register(other.clone(), "turn", "other").unwrap();
++        assert!(next.termination.get().is_none());
++        drop(b);
++        let cell = cells.register(id.clone(), "turn", "call").unwrap();
++        assert!(cells.register(id.clone(), "turn", "different").is_err());
++        assert_eq!(cell.call, "call");
++        let late = cells.shared_end(&id, || panic!("late duplicate")).unwrap();
++        let response = cell.termination.get().unwrap().clone();
++        drop(a);
++        for effect in [end, repeated, late, response] {
++            assert_eq!(effect.await.err().as_deref(), Some("first"));
++        }
++        cells.forget(&id);
++        assert!(cells.shared_end(&id, || panic!("stale gate")).is_none());
++        let lost = cells.begin_assignment();
++        let _end = cells.shared_end(&id, || async { Err("lost".to_owned()) }.boxed().shared());
++        drop(lost);
++        assert!(cells.0.lock().unwrap().interrupted.is_empty());
 +    }
 +}
 diff --git a/codex-rs/core/src/tools/code_mode/mod.rs b/codex-rs/core/src/tools/code_mode/mod.rs

@@ -233,6 +233,7 @@ test('quota Evidence handoff reaches the researcher without its helper or a synt
 
 test('stopped scientific calls stay private and reach only their original held native author, once', async t => {
   const f = await fixture(t)
+  f.owners.deferOrdinaryInput = () => true
   const root = { participantId: 'review-participant', executionId: 'review-execution', nativeThreadId: 'review-root' }
   const helper = { ...root, nativeThreadId: 'original-helper' }
   const reference = { tool: 'rh_mission_organization', arguments: { operation: 'original_operation', input: { operation_id: 'original' } } }
@@ -709,6 +710,29 @@ test('durable exact operation replay does not duplicate native input; changed bo
   assert.deepEqual(read.communication, result.communication)
 })
 
+test('interrupted restart during durable mail intent defers presentation without losing the original', async t => {
+  const f = await fixture(t)
+  let checks = 0
+  f.owners.deferOrdinaryInput = () => ++checks > 1
+  const request = await f.instance.sendRole1Request('mission', 'during-write', 'Preserve the original.', [])
+  assert.equal(request.delivery_state, 'pending')
+  assert.equal(checks, 2)
+  assert.equal(f.calls.length, 0)
+  const recovered = new ParticipantCommunications(f.directory, f.owners)
+  await recovered.onParticipantInputOpportunity(beforeOpportunity)
+  assert.equal(f.calls.length, 0)
+  f.owners.deferOrdinaryInput = () => false
+  await recovered.onParticipantInputOpportunity(beforeOpportunity)
+  await recovered.onParticipantInputOpportunity(beforeOpportunity)
+  const final = await recovered.readRole1Request('mission', 'during-write')
+  assert.ok(final.status === 'found')
+  assert.equal(final.delivery_state, 'accepted')
+  assert.equal(final.message_id, request.message_id)
+  assert.equal(f.calls.length, 1)
+  assert.equal(JSON.parse(f.calls[0]!.text).body, 'Preserve the original.')
+  assert.equal(f.reconciles(), 0)
+})
+
 test('operator request follows the first available Role1 across restart and remains a single delivered request', async t => {
   const f = await fixture(t)
   const original = { participantId: 'first', executionId: 'first-execution', nativeThreadId: 'first-thread', acceptsInput: false }
@@ -1110,6 +1134,154 @@ test('timely predecessor acceptance does not lose delivery to a temporarily rest
   await restarted.onParticipantInputOpportunity(successorOpportunity)
   assert.equal(f.calls.length, 2)
   assert.equal(f.calls[1].recipient.participantId, 'successor')
+})
+
+test('filing a report never steers a turn or creates a pending delivery during replay or succession', async t => {
+  const f = await fixture(t)
+  const resolves = t.mock.method(f.owners, 'resolve')
+  const request = { operation: 'send', operation_id: 'record', target, attention: 'report',
+    references: [{ source: 'S', revision: 1 }], body: 'The original question and provisional argument remain available.' }
+  const result = await f.instance.execute(request, caller)
+  const report = result.communication as ParticipantCommunication
+  assert.equal((result.delivery_receipt as Record<string, unknown>).state, 'recorded_report')
+  assert.equal(report.awaiting_current_recipient, undefined)
+  assert.equal(report.attention, 'report')
+  assert.deepEqual(report.deliveries, [])
+  assert.deepEqual(report.attention_notes, [])
+  await f.instance.onParticipantInputOpportunity(beforeOpportunity)
+  const restarted = new ParticipantCommunications(f.directory, f.owners)
+  f.setCurrent({ ...afterOpportunity, nativeThreadId: 'after-thread', acceptsInput: true })
+  await restarted.onResponsibilityChanged(target.id)
+  await restarted.onParticipantInputOpportunity(afterOpportunity)
+  const retried = await restarted.execute({ ...request, attention: undefined, requested_attention: 'report' }, caller)
+  assert.equal(retried.replay, true)
+  assert.deepEqual(retried.communication, report)
+  assert.deepEqual((await restarted.execute({ operation: 'read', message_id: report.message_id }, caller)).communication, report)
+  await assert.rejects(restarted.execute({ ...request, attention: 'normal' }, caller), /operation_conflict/)
+  await assert.rejects(restarted.execute({ ...request, requested_attention: 'next_input' }, caller), /must agree/)
+  assert.equal(resolves.mock.callCount(), 0)
+  assert.equal(f.calls.length, 0)
+  // A later correction or escalation can use exactly the same wording.
+  // Retain the original alongside the new notice, including across reboots.
+  const attention = { ...request, operation_id: 'escalate', attention: 'next_input' }
+  const escalation = (await restarted.execute(attention, caller)).communication as ParticipantCommunication
+  assert.notEqual(escalation.message_id, report.message_id)
+  assert.equal(f.calls.length, 1)
+  assert.equal(JSON.parse(f.calls[0].text).requested_attention, 'next_input')
+  const cold = new ParticipantCommunications(f.directory, f.owners)
+  await cold.onResponsibilityChanged(target.id)
+  assert.equal(f.calls.length, 1)
+  const ordinary = await cold.execute({ operation: 'send', operation_id: 'legacy', target, body: 'report',
+    references: [{ report: true, attention: 'report' }] }, caller)
+  assert.equal((ordinary.communication as ParticipantCommunication).attention, 'normal')
+  assert.equal(f.calls.length, 2)
+  const listed = await cold.execute({ operation: 'list', target }, caller)
+  assert.equal((listed.communications as unknown[]).length, 3)
+  const reports = await cold.execute({ operation: 'list', target, view: 'reports' }, caller)
+  assert.deepEqual((reports.communications as { message_id: string }[]).map(x => x.message_id), [report.message_id])
+})
+
+test('a personal report retains the exact sender and target and requires current inspection or disposition authority', async t => {
+  const f = await fixture(t)
+  const address = { kind: 'participant', id: 'team.member' }
+  const receiver = { participantId: address.id, executionId: 'my-execution', nativeThreadId: 'my-thread' }
+  let retired = false
+  f.owners.authorize = async (actor, _, effect) => {
+    if (effect !== 'communicate' && actor.participantId !== receiver.participantId) throw new Error('no_personal_access')
+    if (retired) return { personal_recipient: { reason: 'recipient_retired' } }
+  }
+  const input = { operation: 'send', operation_id: 'draft', target: address, attention: 'report', body: 'Pilot only' }
+  const sent = await f.instance.execute(input, caller)
+  const message_id = (sent.communication as ParticipantCommunication).message_id
+  const read = { operation: 'read', message_id, receipt_only: true }
+  const list = { operation: 'list', target: address, view: 'reports' }
+  const request = { operation: 'attention_note', message_id, text: 'Other researchers will need this input.', carry_forward: true }
+  const next = new ParticipantCommunications(f.directory, f.owners)
+  assert.deepEqual((await next.execute(read, caller)).delivery_receipt, sent.delivery_receipt)
+  await assert.rejects(next.execute(read, { ...caller, nativeThreadId: 'other-thread' }), /communication_unavailable/)
+  await assert.rejects(next.execute(list, caller), /no_personal_access/)
+  await assert.rejects(next.execute(request, caller), /no_personal_access/)
+  assert.equal(f.calls.length, 0)
+  await next.execute(request, receiver)
+  assert.equal(f.calls.length, 1)
+  assert.equal(JSON.parse(f.calls[0].text).prior_attention[0].author.participantId, receiver.participantId)
+  assert.equal(((await next.execute(read, caller)).delivery_receipt as Record<string, unknown>).state, 'accepted')
+  assert.equal(((await next.execute(list, receiver)).communications as unknown[]).length, 1)
+  retired = true
+  const ended = await next.execute({ ...input, operation_id: 'retired' }, caller)
+  assert.equal((ended.delivery_receipt as Record<string, unknown>).recipient_state, 'recipient_retired')
+  assert.equal((ended.delivery_receipt as Record<string, unknown>).state, 'recorded_report')
+  assert.equal(f.calls.length, 1)
+})
+
+test('recent mail keeps distinct voices, scopes exact references and pages across cold and late arrivals', async t => {
+  const f = await fixture(t)
+  const exact = { candidate_id: 'source', revision: 3, digest: 'd' }
+  const archive = { ...exact, revision: 2 }
+  const dispute = { ...exact, digest: 'e' }
+  const later = { ...caller, nativeThreadId: 'sibling' }
+  const unrelated = { kind: 'participant', id: target.id }
+  const body = 'x'.repeat(383) + '🛈 conditional'
+  const input = { operation: 'send', operation_id: 'a', attention: 'report', body, target, references: [exact, exact] }
+  const first = (await f.instance.execute(input, caller)).communication as ParticipantCommunication
+  const same = await f.instance.execute(input, caller)
+  assert.equal(same.replay, true)
+  const second = (await f.instance.execute(input, later)).communication as ParticipantCommunication
+  assert.notEqual(first.message_id, second.message_id)
+  const old = await f.instance.execute({ ...input, operation_id: 'old', references: [archive] }, caller)
+  await f.instance.execute({ ...input, operation_id: 'dispute', references: [dispute] }, caller)
+  await f.instance.execute({ ...input, operation_id: 'different', target: unrelated }, caller)
+  await f.instance.execute({ ...input, operation_id: 'immediate', attention: 'normal' }, caller)
+  const fired = new ParticipantCommunications(f.directory, f.owners, () => '2080-01-01T01:02:03.000Z')
+  const selection = { operation: 'list', view: 'reports', target, reference: { revision: 3, digest: 'd', candidate_id: 'source' } }
+  const seen = await fired.execute(selection, caller)
+  type Summary = { message_id: string; body_excerpt: string; body_complete: boolean; author: ParticipantCaller }
+  const summaries = seen.communications as Summary[]
+  const ids = summaries.map(m => m.message_id)
+  assert.deepEqual(new Set(ids), new Set([first.message_id, second.message_id]))
+  assert.equal(summaries.length, 2)
+  assert.deepEqual(seen.reference_groups, [{ reference: exact, message_ids: ids }])
+  assert.deepEqual(new Set(summaries.map(m => m.author.nativeThreadId)), new Set([caller.nativeThreadId, later.nativeThreadId]))
+  for (const summary of summaries) {
+    assert.equal(summary.body_complete, false)
+    assert.equal(summary.body_excerpt, 'x'.repeat(383))
+    const read = await fired.execute({ operation: 'read', message_id: summary.message_id }, caller)
+    assert.equal((read.communication as ParticipantCommunication).body, body)
+  }
+  const original = await fired.execute({ ...selection, reference: archive }, caller)
+  assert.deepEqual((original.communications as Summary[]).map(m => m.message_id), [(old.communication as ParticipantCommunication).message_id])
+  const recent = await fired.execute({ ...selection, view: 'recent' }, caller)
+  assert.equal((recent.communications as Summary[]).length, 3)
+  const page = await fired.execute({ ...selection, limit: 1 }, caller)
+  assert.equal((page.communications as Summary[])[0].message_id, ids[0])
+  assert.equal(page.has_more, true)
+  const tail = { ...selection, after: page.next_cursor }
+  await assert.rejects(fired.execute({ ...tail, view: 'recent' }, caller), /cursor_invalid/)
+  await assert.rejects(fired.execute({ ...tail, target: unrelated }, caller), /cursor_invalid/)
+  await assert.rejects(fired.execute({ ...tail, reference: dispute }, caller), /cursor_invalid/)
+  await assert.rejects(fired.execute({ operation: 'list', target, reference: exact }, caller), /request_invalid/)
+  const current = await fired.execute({ ...input, operation_id: 'newer' }, caller)
+  const reopened = new ParticipantCommunications(f.directory, f.owners)
+  const continued = await reopened.execute(tail, caller)
+  assert.deepEqual((continued.communications as Summary[]).map(m => m.message_id), [ids[1]])
+  assert.equal(continued.has_more, false)
+  assert.equal(continued.next_cursor, null)
+  const open = fs.open.bind(fs)
+  const opened: string[] = []
+  t.mock.method(fs, 'open', async (...args: Parameters<typeof fs.open>) => {
+    if (path.dirname(String(args[0])) === f.directory) opened.push(path.basename(String(args[0])))
+    return open(...args)
+  })
+  const newest = await reopened.execute({ ...selection, limit: 1 }, caller)
+  const newestId = (current.communication as ParticipantCommunication).message_id
+  assert.equal((newest.communications as Summary[])[0].message_id, newestId)
+  assert.deepEqual(opened, ['communication.' + newestId + '.json'])
+  const absent = await reopened.execute({ ...selection, reference: { ...exact, revision: 4 } }, caller)
+  assert.deepEqual(absent.communications, [])
+  assert.equal(opened.length, 1)
+  f.deny()
+  await assert.rejects(reopened.execute(tail, caller), /caller_not_authorized/)
+  assert.equal(opened.length, 1)
 })
 
 test('communication usage names the actual expressive handling operation', () => {

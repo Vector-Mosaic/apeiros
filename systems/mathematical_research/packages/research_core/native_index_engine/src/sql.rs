@@ -21,14 +21,52 @@ unsafe extern "C" {
     fn rx_get_autocommit(db: *mut c_void) -> c_int;
     fn rx_immutable_read_filename(db: *mut c_void) -> *const c_char;
     fn rx_changes(db: *mut c_void) -> c_int;
+    fn rx_cache_snapshot(db: *mut c_void, hits: *mut c_int, misses: *mut c_int, used: *mut c_int) -> c_int;
+    fn rx_cache_write_pages(db: *mut c_void) -> c_int;
     fn rx_cache_spill_pages(db: *mut c_void) -> c_int;
     fn rx_tempbuf_spill_bytes(db: *mut c_void) -> c_int;
 }
 
 #[derive(Clone, Copy)]
 pub struct Db(pub *mut c_void);
+#[derive(Clone, Copy)]
+pub(crate) struct CacheSnapshot {
+    pub hits: u64,
+    pub misses: u64,
+    pub used_bytes: u64,
+}
 pub enum Bind<'a> { Blob(&'a [u8]), Text(&'a str), Int(u64) }
-pub struct Statement { raw: *mut c_void, db: Db, query_id: String, ready: bool }
+pub struct Statement { raw: *mut c_void, db: Db, query_id: String, cursor: Cursor }
+
+// Only fresh preparation and a successful reset *and* clear can establish
+// Clean. A statement which is merely done or failed still owns its bindings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Cursor { Clean, Ready, NeedsReset }
+impl Cursor {
+    fn release(&mut self, reset: impl FnOnce() -> Result<()>, clear: impl FnOnce() -> Result<()>) -> Result<()> {
+        *self = Self::NeedsReset;
+        // Always clear, even if reset reported the preceding execution error.
+        let first = reset();
+        first.and(clear())?;
+        *self = Self::Clean;
+        Ok(())
+    }
+    fn begin_bind(&mut self, count: c_int, supplied: usize, query: &str) -> Result<()> {
+        *self = Self::NeedsReset;
+        if usize::try_from(count).ok() != Some(supplied) {
+            return Err(format!("native SQL binding arity differs query={query}"));
+        }
+        Ok(())
+    }
+    fn step(&mut self, run: impl FnOnce() -> c_int, report: impl FnOnce(c_int) -> String) -> Result<bool> {
+        if *self != Self::Ready { return Err("native SQL statement is not bound for execution".into()); }
+        match run() {
+            100 => Ok(true),
+            101 => { *self = Self::NeedsReset; Ok(false) },
+            rc => { *self = Self::NeedsReset; Err(report(rc)) },
+        }
+    }
+}
 /// One static SQL program, bound to the connection of its enclosing logical
 /// map or plan. No cursor or parameter survives a borrow. A failed statement is
 /// finalized and the original SQLite/validation error is returned to the caller.
@@ -80,6 +118,20 @@ impl Db {
         let raw = unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes();
         Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(raw)))
     }
+    pub(crate) fn cache_snapshot(self) -> Option<CacheSnapshot> {
+        let (mut hits, mut misses, mut used) = (0, 0, 0);
+        if unsafe { rx_cache_snapshot(self.0, &mut hits, &mut misses, &mut used) } != 1 {
+            return None;
+        }
+        Some(CacheSnapshot {
+            hits: u64::try_from(hits).ok()?,
+            misses: u64::try_from(misses).ok()?,
+            used_bytes: u64::try_from(used).ok()?,
+        })
+    }
+    pub fn cache_write_pages(self) -> Option<u64> {
+        u64::try_from(unsafe { rx_cache_write_pages(self.0) }).ok()
+    }
     pub fn cache_spill_pages(self) -> Option<u64> {
         u64::try_from(unsafe { rx_cache_spill_pages(self.0) }).ok()
     }
@@ -103,7 +155,7 @@ impl Db {
             return Err(error);
         }
         if raw.is_null() { return Err("native SQL template contains no statement".into()); }
-        Ok(Statement { raw, db: self, query_id, ready: false })
+        Ok(Statement { raw, db: self, query_id, cursor: Cursor::Clean })
     }
     pub fn execute(self, sql: &str, bindings: &[Bind<'_>]) -> Result<()> {
         let mut statement = self.prepare(sql, bindings)?;
@@ -135,28 +187,24 @@ impl Statement {
     /// clear bindings before returning it; callers discard the statement on any
     /// failure. The statement remains unsteppable until an explicit rebind.
     pub fn reset_and_clear(&mut self) -> Result<()> {
-        self.ready = false;
-        let rc = unsafe { rx_reset(self.raw) };
-        // Capture the reset diagnostic before clearing can change it.
-        let reset_error = (rc != 0).then(|| self.db.error("reset", &self.query_id, rc));
-        let rc = unsafe { rx_clear_bindings(self.raw) };
-        let clear_error = (rc != 0).then(|| self.db.error("clear_bindings", &self.query_id, rc));
-        if let Some(error) = reset_error.or(clear_error) { return Err(error); }
-        Ok(())
+        self.cursor.release(|| {
+            let rc = unsafe { rx_reset(self.raw) };
+            if rc == 0 { Ok(()) } else { Err(self.db.error("reset", &self.query_id, rc)) }
+        }, || {
+            let rc = unsafe { rx_clear_bindings(self.raw) };
+            if rc == 0 { Ok(()) } else { Err(self.db.error("clear_bindings", &self.query_id, rc)) }
+        })
     }
     /// Reset does not clear bindings. Clear explicitly and require exact arity
     /// so stale values cannot bleed from one source/unit into its successor.
     /// An error leaves this statement unsteppable; the owning unit must abort.
     pub fn rebind(&mut self, bindings: &[Bind<'_>]) -> Result<()> {
-        self.ready = false;
-        let rc = unsafe { rx_reset(self.raw) };
-        if rc != 0 { return Err(self.db.error("reset", &self.query_id, rc)); }
-        let rc = unsafe { rx_clear_bindings(self.raw) };
-        if rc != 0 { return Err(self.db.error("clear_bindings", &self.query_id, rc)); }
+        // The hot page and scratch pools already did this on release. Direct
+        // reuse, partial binds, and failed steps must still do both operations.
+        if self.cursor != Cursor::Clean { self.reset_and_clear()?; }
+        // Check the current prepared program even after schema revalidation.
         let count = unsafe { rx_bind_parameter_count(self.raw) };
-        if count < 0 || usize::try_from(count).ok() != Some(bindings.len()) {
-            return Err(format!("native SQL binding arity differs query={}", self.query_id));
-        }
+        self.cursor.begin_bind(count, bindings.len(), &self.query_id)?;
         for (offset, binding) in bindings.iter().enumerate() {
             let i = i32::try_from(offset + 1).map_err(|_| "too many SQL bindings")?;
             let rc = unsafe { match binding {
@@ -166,12 +214,12 @@ impl Statement {
             }};
             if rc != 0 { return Err(self.db.error("bind", &self.query_id, rc)); }
         }
-        self.ready = true;
+        self.cursor = Cursor::Ready;
         Ok(())
     }
     pub fn execute(&mut self, bindings: &[Bind<'_>]) -> Result<()> {
         self.rebind(bindings)?;
-        if self.step()? { self.ready = false; return Err("effect statement unexpectedly returned a row".into()); }
+        if self.step()? { self.cursor = Cursor::NeedsReset; return Err("effect statement unexpectedly returned a row".into()); }
         Ok(())
     }
     pub fn execute_exact(&mut self, bindings: &[Bind<'_>], expected: u64) -> Result<()> {
@@ -183,11 +231,7 @@ impl Statement {
         Ok(())
     }
     pub fn step(&mut self) -> Result<bool> {
-        if !self.ready { return Err("native SQL statement is not bound for execution".into()); }
-        match unsafe { rx_step(self.raw) } {
-            100 => Ok(true), 101 => { self.ready = false; Ok(false) },
-            rc => { self.ready = false; Err(self.db.error("step", &self.query_id, rc)) },
-        }
+        self.cursor.step(|| unsafe { rx_step(self.raw) }, |rc| self.db.error("step", &self.query_id, rc))
     }
     pub fn blob(&self, i: i32) -> Result<Vec<u8>> {
         if unsafe { rx_column_type(self.raw, i) } != 4 { return Err("expected SQLite BLOB".into()); }
@@ -213,3 +257,65 @@ impl Statement {
     }
 }
 impl Drop for Statement { fn drop(&mut self) { unsafe { rx_finalize(self.raw); } } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cannot_step(cursor: &mut Cursor) {
+        let result = cursor.step(|| panic!("unbound cursor entered SQLite"), |_| unreachable!());
+        assert!(result.unwrap_err().contains("not bound"));
+    }
+
+    #[test]
+    fn clean_is_established_only_after_both_cleanup_calls_succeed() {
+        for (reset_failed, clear_failed) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut cursor = Cursor::Ready;
+            let mut cleared = false;
+            let result = cursor.release(
+                || if reset_failed { Err("reset".into()) } else { Ok(()) },
+                || {
+                    cleared = true;
+                    if clear_failed { Err("clear".into()) } else { Ok(()) }
+                },
+            );
+            assert!(cleared);
+            assert_eq!(cursor == Cursor::Clean, !reset_failed && !clear_failed);
+            if reset_failed { assert_eq!(result.unwrap_err(), "reset"); }
+            else if clear_failed { assert_eq!(result.unwrap_err(), "clear"); }
+            else { result.unwrap(); }
+            cannot_step(&mut cursor);
+        }
+    }
+
+    #[test]
+    fn live_bind_arity_and_partial_binding_never_retain_previous_readiness() {
+        let mut cursor = Cursor::Clean;
+        for (current, given, valid) in [
+            (2, 2, true), (3, 2, false), (1, 2, false), (2, 1, false),
+            (-1, 0, false), (0, 0, true), (3, 3, true),
+        ] {
+            assert_eq!(cursor.begin_bind(current, given, "template").is_ok(), valid);
+            // A failure while binding any argument still requires cleanup.
+            assert_eq!(cursor, Cursor::NeedsReset);
+            cannot_step(&mut cursor);
+            cursor.release(|| Ok(()), || Ok(())).unwrap();
+        }
+    }
+
+    #[test]
+    fn row_done_busy_locked_interrupt_schema_and_extended_errors_preserve_step_rules() {
+        for rc in [101, 5, 6, 9, 17, 19, 517] {
+            let mut cursor = Cursor::Ready;
+            assert!(cursor.step(|| 100, |_| unreachable!()).unwrap());
+            assert_eq!(cursor, Cursor::Ready);
+            let result = cursor.step(|| rc, |code| code.to_string());
+            if rc == 101 { assert!(!result.unwrap()); }
+            else { assert_eq!(result.unwrap_err(), rc.to_string()); }
+            assert_eq!(cursor, Cursor::NeedsReset);
+            cannot_step(&mut cursor);
+            cursor.release(|| Ok(()), || Ok(())).unwrap();
+            assert_eq!(cursor, Cursor::Clean);
+        }
+    }
+}

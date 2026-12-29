@@ -78,8 +78,9 @@ impl ReadCache {
         }
         self.misses += 1;
         let checked = fetch().and_then(|raw| {
-            let block = blocks::verified_tree_block(digest, &raw)?;
-            self.authenticated_bytes += raw.len() as u64;
+            let len = raw.len();
+            let block = blocks::verified_tree_block(digest, raw)?;
+            self.authenticated_bytes += len as u64;
             Ok(block)
         });
         match checked {
@@ -106,7 +107,7 @@ impl blocks::BlockIo for View<'_> {
     fn verified_block(&mut self, digest: &str) -> Result<blocks::VerifiedBlock> {
         let Some(mut cache) = self.read_content.take() else {
             // Writers and complete audits retain their independent read path.
-            return blocks::verified_tree_block(digest, &self.read_block(digest)?);
+            return blocks::verified_tree_block(digest, self.read_block(digest)?);
         };
         let before = cache.authenticated_bytes;
         let result = cache.read(digest, || {
@@ -237,7 +238,7 @@ mod read_cache_tests {
             // Even an incorrectly keyed cache value cannot authorize another digest.
             let (other, raw) = fixture(2, 32);
             view.read_content.as_mut().unwrap().blocks.get_mut(&root.digest).unwrap().0 =
-                blocks::verified_tree_block(&other.digest, &raw).unwrap();
+                blocks::verified_tree_block(&other.digest, raw).unwrap();
             assert!(blocks::seek(&mut view, Some(&root), None, false)
                 .unwrap_err().contains("content summary differs"));
             let cache = view.read_content.as_ref().unwrap();

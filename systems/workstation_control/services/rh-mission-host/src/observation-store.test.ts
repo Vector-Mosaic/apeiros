@@ -176,6 +176,242 @@ for (const failCleanup of [false, true]) {
   })
 }
 
+const backlogText = 'x'.repeat(18_000)
+
+async function backlog(directory: string, incarnation: string, sequences = [1, 2, 3, 4]): Promise<RhObservationStore> {
+  const writer = store(directory, incarnation, { queueBytes: 256 * 1024 })
+  await writer.flush()
+  // Four ~58 KiB receipts fit. The first two publish individually, the last
+  // two together. A fifth fits only after one prefix has settled.
+  for (const sequence of sequences) {
+    assert.equal(writer.admit(observation(incarnation, sequence), [content(backlogText, (sequence - 1) * backlogText.length)]), true)
+  }
+  return writer
+}
+
+test('backlog publishes exact prefixes while later arrivals retain their own flush horizon', async (t) => {
+  const directory = await runtime(t)
+  const writer = await backlog(directory, 'prefix', [1, 3, 4, 5])
+  const full = writer.health().queued_bytes
+  const rename = fs.promises.rename.bind(fs.promises)
+  const attempts: [number, boolean][] = []
+  const cuts: [number, number, (number | null)[]][] = []
+  const mock = t.mock.method(fs.promises, 'rename', async (source: fs.PathLike, destination: fs.PathLike) => {
+    const file = path.basename(String(destination))
+    if (file === 'segment.1.1.jsonl' || file === 'segment.3.3.jsonl') {
+      const sequence = file === 'segment.1.1.jsonl' ? 6 : 7
+      attempts.push([writer.health().queued_bytes,
+        writer.admit(observation('prefix', sequence), [content(backlogText, (sequence - 1) * backlogText.length)])])
+    }
+    await rename(source, destination)
+    if (file === 'manifest.json') {
+      const { watermark, coverage } = await readRhObservationManifest(directory, 'prefix')
+      cuts.push([watermark.sequence, watermark.content_sequence, coverage.map((gap) => gap.to_sequence)])
+    }
+  })
+  await writer.flush()
+  mock.mock.restore()
+  assert.deepEqual(attempts, [[full, false], [3 * full / 4, true]])
+  assert.deepEqual(cuts, [[2, 1, [2]], [3, 3, [2]], [5, 5, [2]]])
+  assert.equal(writer.health().queued_bytes, full / 4)
+  assert.equal(writer.health().observed_sequence, 7)
+  await writer.close()
+  const { observations, manifest } = await readRhObservationRows(directory, 'prefix')
+  assert.deepEqual(observations.map((row) => row.sequence), [1, 3, 4, 5, 7])
+  assert.deepEqual(manifest.coverage.map((gap) => [gap.reason, gap.from_sequence, gap.to_sequence]),
+    [['producer_sequence_gap', 2, 2], ['queue_full', 6, 6]])
+  assert.equal(manifest.clean_shutdown, true)
+  assert.equal(writer.health().queued_bytes, 0)
+  assert.equal(writer.health().dropped_observations, 2)
+})
+
+test('close after a failed middle prefix preserves the published cut and drains only the untouched tail', async (t) => {
+  const directory = await runtime(t)
+  const writer = await backlog(directory, 'prefix-fail')
+  const rename = fs.promises.rename.bind(fs.promises)
+  const files: string[] = []
+  const mock = t.mock.method(fs.promises, 'rename', async (source: fs.PathLike, destination: fs.PathLike) => {
+    const file = path.basename(String(destination))
+    if (file.startsWith('segment.')) files.push(file)
+    if (file === 'segment.2.2.jsonl') throw new Error('fixture write failed')
+    await rename(source, destination)
+  })
+  await writer.close()
+  mock.mock.restore()
+  assert.deepEqual(files, ['segment.1.1.jsonl', 'segment.2.2.jsonl', 'segment.3.4.jsonl'])
+  const { manifest, observations } = await readRhObservationRows(directory, 'prefix-fail')
+  assert.deepEqual(observations.map((row) => row.sequence), [1, 3, 4])
+  assert.deepEqual(manifest.coverage.map((gap) => [gap.reason, gap.from_sequence, gap.to_sequence]), [['write_failed', 2, 2]])
+  assert.equal(manifest.clean_shutdown, true)
+  assert.equal(writer.health().queued_bytes, 0)
+  assert.equal(writer.health().dropped_observations, 1)
+  for (const row of observations) assert.equal((await readRhObservationContent(directory, row.content[0])).text, backlogText)
+})
+
+test('backlog reserve checks include still queued receipts and isolate a failed prefix', async (t) => {
+  const directory = await runtime(t)
+  const writer = await backlog(directory, 'prefix-disk')
+  const full = writer.health().queued_bytes
+  const statfs = fs.promises.statfs.bind(fs.promises)
+  const mock = t.mock.method(fs.promises, 'statfs', async (...args: Parameters<typeof fs.promises.statfs>) =>
+    ({ ...(await statfs(...args)), bsize: 1, bavail: full - 1 }))
+  await writer.flush()
+  mock.mock.restore()
+  assert.equal(writer.health().error_code, 'disk_reserve')
+  assert.equal(writer.health().committed_sequence, 0)
+  assert.equal(writer.health().queued_bytes, 3 * full / 4)
+  await writer.close()
+  const { manifest, observations } = await readRhObservationRows(directory, 'prefix-disk')
+  assert.deepEqual(observations.map((row) => row.sequence), [2, 3, 4])
+  assert.deepEqual(manifest.coverage.map((gap) => [gap.reason, gap.from_sequence, gap.to_sequence]), [['disk_reserve', 1, 1]])
+})
+
+test('receipts larger than the prefix target stay atomic through repeated retirement', async (t) => {
+  const directory = await runtime(t)
+  const writer = store(directory, 'prefix-retire', { queueBytes: 512 * 1024, maxSegments: 1 })
+  let offset = 0
+  for (const sequence of [1, 2, 3, 4]) {
+    const text = 'y'.repeat(sequence === 1 ? 80_000 : 24_000)
+    assert.equal(writer.admit(observation('prefix-retire', sequence), [content(text, offset)]), true)
+    offset += text.length
+  }
+  await writer.close()
+  const { manifest, observations } = await readRhObservationRows(directory, 'prefix-retire')
+  assert.deepEqual(observations.map((row) => row.sequence), [4])
+  assert.deepEqual(manifest.coverage.map((gap) => [gap.kind, gap.from_sequence, gap.to_sequence]), [['cursor_expired', 1, 3]])
+  assert.equal((await readRhObservationContent(directory, observations[0].content[0])).text, 'y'.repeat(24_000))
+  assert.equal(writer.health().dropped_observations, 0)
+  const names = await fs.promises.readdir(path.join(directory, 'observations', 'prefix-retire'))
+  assert.deepEqual(names.sort(), [rhObservationContentFile(observations[0].content[0]), 'manifest.json', 'segment.4.4.jsonl'])
+})
+
+test('ambiguous middle prefix blocks later publication until readback succeeds', async (t) => {
+  const directory = await runtime(t)
+  const writer = await backlog(directory, 'prefix-uncertain')
+  const full = writer.health().queued_bytes
+  const rename = fs.promises.rename.bind(fs.promises)
+  const lstat = fs.promises.lstat.bind(fs.promises)
+  let manifests = 0
+  const renameMock = t.mock.method(fs.promises, 'rename', async (source: fs.PathLike, destination: fs.PathLike) => {
+    await rename(source, destination)
+    if (String(destination).endsWith('manifest.json') && ++manifests === 2) throw new Error('fixture after rename')
+  })
+  const statMock = t.mock.method(fs.promises, 'lstat', async (...args: Parameters<typeof fs.promises.lstat>) => {
+    if (manifests === 2 && String(args[0]).endsWith('manifest.json')) throw Object.assign(new Error('fixture unavailable'), { code: 'EIO' })
+    return lstat(...args)
+  })
+  await writer.flush()
+  await writer.flush()
+  assert.equal(manifests, 2)
+  assert.equal(writer.health().committed_sequence, 1)
+  assert.equal(writer.health().queued_bytes, full / 2)
+  renameMock.mock.restore()
+  statMock.mock.restore()
+  assert.equal((await readRhObservationManifest(directory, 'prefix-uncertain')).watermark.sequence, 2)
+  await writer.close()
+  const { manifest, observations } = await readRhObservationRows(directory, 'prefix-uncertain')
+  assert.deepEqual(observations.map((row) => row.sequence), [1, 2, 3, 4])
+  assert.equal(manifest.clean_shutdown, true)
+  assert.equal(writer.health().dropped_observations, 0)
+  assert.equal(writer.health().queued_bytes, 0)
+  assert.equal((await readRhObservationContent(directory, observations[1].content[0])).text, backlogText)
+})
+
+test('a single page worker transfers each UTF-8 allocation once and closes after pending publication', async (t) => {
+  const directory = await runtime(t)
+  const writer = store(directory, 'page-transfer', { pageBytes: 17 })
+  const text = '🙂αΩ'.repeat(45)
+  const send = Worker.prototype.postMessage
+  const workers = new Set<Worker>()
+  const transfers: [number, number, boolean][] = []
+  t.mock.method(Worker.prototype, 'postMessage', function (this: Worker, ...args: Parameters<Worker['postMessage']>) {
+    const { pages } = args[0] as { pages: { chunk: Uint8Array }[] }
+    const size = pages[0].chunk.buffer.byteLength
+    workers.add(this)
+    send.apply(this, args)
+    transfers.push([size, Array.isArray(args[1]) ? args[1].length : 0, pages.every(({ chunk }) => chunk.byteLength === 0)])
+  })
+  assert.equal(writer.admit(observation('page-transfer', 1), [content(text)]), true)
+  await writer.flush()
+  assert.equal(writer.admit(observation('page-transfer', 2), [content(text, Buffer.byteLength(text))]), true)
+  const writing = writer.flush()
+  await Promise.all([writing, writer.close()])
+  assert.equal(workers.size, 1)
+  assert.equal([...workers][0].threadId, -1)
+  assert.deepEqual(transfers, [[Buffer.byteLength(text), 1, true], [Buffer.byteLength(text), 1, true]])
+  assert.equal(writer.health().queued_bytes, 0)
+  const { manifest, observations } = await readRhObservationRows(directory, 'page-transfer')
+  assert.equal(manifest.clean_shutdown, true)
+  assert.deepEqual(observations.map((row) => row.sequence), [1, 2])
+  for (const row of observations) {
+    let restored = ''
+    for (const handle of row.content) restored += (await readRhObservationContent(directory, handle)).text
+    assert.equal(restored, text)
+  }
+})
+
+for (const fault of ['collision', 'lost-reply', 'directory-sync'] as const) {
+  test('page worker rollback and recovery after ' + fault, { skip: fault === 'directory-sync' && process.platform === 'win32' }, async (t) => {
+    const directory = await runtime(t)
+    const writer = store(directory, 'page-failure')
+    await writer.flush()
+    const files = path.join(directory, 'observations/page-failure')
+    const collision = 'content.' + contentId + '.5.16-20.txt'
+    const retained = ['manifest.json']
+    const send = Worker.prototype.postMessage
+    const open = fs.promises.open.bind(fs.promises)
+    const workers = new Set<Worker>()
+    let lost = false
+    let failedSync = false
+    if (fault === 'collision') {
+      await fs.promises.writeFile(path.join(files, collision), 'existing', { mode: 0o600 })
+      retained.push(collision)
+    }
+    t.mock.method(Worker.prototype, 'postMessage', function (this: Worker, ...args: Parameters<Worker['postMessage']>) {
+      workers.add(this)
+      if (fault === 'lost-reply' && !lost) {
+        // The actual worker finishes every page but exits before the publisher
+        // receives its result. Only acknowledged renames may be rolled back.
+        this.removeAllListeners('message')
+        this.once('message', () => { lost = true; void this.terminate() })
+      }
+      send.apply(this, args)
+    })
+    t.mock.method(fs.promises, 'open', async (...args: Parameters<typeof fs.promises.open>) => {
+      const file = await open(...args)
+      if (fault === 'directory-sync' && !failedSync && String(args[0]) === files) {
+        t.mock.method(file, 'sync', async () => { failedSync = true; throw new Error('fixture directory sync failed') })
+      }
+      return file
+    })
+    const offer = (start: number) => {
+      for (let sequence = start; sequence < start + 20; sequence += 1) {
+        assert.equal(writer.admit(observation('page-failure', sequence), [content('data', 4 * (sequence - 1))]), true)
+      }
+    }
+    offer(1)
+    await writer.flush()
+    assert.equal(workers.size, 1)
+    assert.equal(lost, fault === 'lost-reply')
+    assert.equal(failedSync, fault === 'directory-sync')
+    assert.equal(writer.health().error_code, fault === 'collision' ? 'unsafe_path' : 'write_failed')
+    assert.equal(writer.health().committed_sequence, 0)
+    assert.equal(writer.health().dropped_observations, 20)
+    assert.equal(writer.health().queued_bytes, 0)
+    assert.deepEqual((await fs.promises.readdir(files)).sort(), retained.sort())
+    if (fault === 'collision') assert.equal(await fs.promises.readFile(path.join(files, collision), 'utf8'), 'existing')
+    offer(21)
+    await writer.close()
+    assert.equal(workers.size, fault === 'lost-reply' ? 2 : 1)
+    const { manifest, observations } = await readRhObservationRows(directory, 'page-failure')
+    assert.equal(manifest.clean_shutdown, true)
+    assert.equal(manifest.watermark.sequence, 40)
+    assert.deepEqual(manifest.coverage.map((gap) => [gap.from_sequence, gap.to_sequence]), [[1, 20]])
+    assert.deepEqual(observations.map((row) => row.sequence), Array.from({ length: 20 }, (_, i) => i + 21))
+    assert.equal((await readRhObservationContent(directory, observations[0].content[0])).text, 'data')
+  })
+}
+
 test('close waits for a queued cut taken by another flush waiter', async (t) => {
   const directory = await runtime(t)
   const writer = store(directory, 'waiters')

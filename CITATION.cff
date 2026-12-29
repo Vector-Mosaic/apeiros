@@ -1,9 +1,9 @@
 cff-version: 1.2.0
 message: "Please cite the exact software revision used. Cite the research edition and individual manuscripts separately where relevant."
 title: "Apeiros"
-version: "1.1.0"
+version: "1.2.0"
 type: software
-date-released: 2026-12-28
+date-released: 2026-12-29
 authors:
   - family-names: Sublette
     given-names: Justin

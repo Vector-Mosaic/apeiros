@@ -4,6 +4,7 @@ import path from 'node:path'
 import { timeParticipantStage, type ParticipantTimings } from './participant-timing.js'
 import type { ParticipantExecutionRecord } from './participant-state.js'
 import type { TurnProgress } from './participant-continuation.js'
+import type { RetainedOpening } from './participant-exposure.js'
 
 import { projectNativeObservation } from '../../../packages/codex-thread-core/dist/native-observation.js'
 import { scrubObservationText, scrubObservationValue } from '../../../packages/codex-remote-core/dist/observation-content.js'
@@ -23,6 +24,7 @@ export interface ParticipantInspectionExecution {
   assignmentId: string | null
   observation?: ParticipantObservationSource
   observations?: ParticipantObservationSource[]
+  opening?: RetainedOpening | null
   continuation?: { state: TurnProgress['state']; phase: ParticipantExecutionRecord['phase']; updatedAt: string; authoredReason?: string }
 }
 export type ParticipantNativeIdentity = Pick<ParticipantInspectionExecution,
@@ -162,6 +164,8 @@ export function participantInspectionUsage(): Record<string, unknown> {
         fields: { after: 'The organization owner continuation pair [record_kind, record_id].', limit: { default: 50, minimum: 1, maximum: 200 } },
         example: { operation: 'organization', target: { kind: 'responsibility', id: '<responsibility-id>' }, limit: 20 },
         returns: 'organization.target is the requested owner row. Its revision is on the row and its assignment brief is in document.instructions. organization.records is the participant membership page. organization.next_after continues that page. executions contains the admitted source bindings. Where available, continuation shows the last recorded turn state, Host phase and execution update time. Optional author_reason explains a settled wait or historical finish in the worker’s own words. It is neither an instruction nor a scientific finding. A running execution can be voluntarily waiting. Check actual activity and correspondence before inferring progress or a need for intervention.',
+        opening: 'executions[].opening describes the retained Host request. Compare requested with initial. Pass brief_read directly to rh_mission_organization to read the original assignment or mandate under current permissions. An assignment carries its brief. An executive can have inline material or a descriptor, header or first portion with more available privately. A null field or unknown origin gives no basis for assuming today’s default. preview_match concerns the proposed rendering only. This excludes one-time notes and subsequent inputs.',
+        compare: 'For that execution use history in ascending order and history_content for exact expressed work. Check earlier and later inputs, including messages and helper returns. Where retained, activity on the original source incarnation distinguishes initial startup from continuation via rh_mission/participant_exposure. Missing history is inconclusive. A shared outcome may use a shared premise.',
         code_mode: `// Set assignmentId to the selected assignment ID.
 let reply = JSON.parse(await tools.rh_mission_inspect({
   operation: "organization", target: {kind: "assignment", id: assignmentId}, limit: 5
@@ -182,8 +186,10 @@ if (!org?.target) {
   const {record_id, revision, document} = org.target;
   const brief = Object.hasOwn(document, "instructions") ? {instructions: document.instructions}
     : {missing_field: "instructions", available_fields: Object.keys(document)};
+  const sources = new Map(reply.executions.map(e => [e.participantId, {execution_id: e.executionId, opening: e.opening}]));
   text({id: record_id, revision, ...brief, holder: document.current_holder_participant_id,
     members: org.records.map(row => ({id: row.record_id, role: row.document.role,
+      ...sources.get(row.record_id),
       assignment_id: row.document.assignment_id, responsibility_id: row.document.responsibility_id})),
     next_after: org.next_after});
 }` },
@@ -236,13 +242,24 @@ export class ParticipantInspection {
       const authorized = await authorize({ ...(after ? { after } : {}), limit })
       return { operation, target: destination, organization: authorized.organization,
         executions: authorized.executions.map((execution) => ({ ...this.source(execution),
+          opening: execution.opening ? {
+            source: 'retained_request', launch_purpose: execution.opening.launch_purpose,
+            requested: execution.opening.requested, initial: execution.opening.initial,
+            selection_origin: execution.opening.selection_origin, target_revision: execution.opening.target_revision,
+            project_commit: execution.opening.project_commit, preview_match: execution.opening.preview_match,
+            carrier: execution.opening.carrier, portions: execution.opening.portions,
+            ...(execution.opening.target_revision ? { brief_read: { operation: 'read', input: {
+              kind: execution.assignmentId === null ? 'responsibility' : 'assignment',
+              id: execution.assignmentId ?? execution.responsibilityId, revision: execution.opening.target_revision,
+            } } } : {}),
+          } : null,
           ...(execution.continuation ? { continuation: { state: execution.continuation.state,
             phase: execution.continuation.phase, updated_at: execution.continuation.updatedAt,
             ...((execution.continuation.state === 'completed' || execution.continuation.state === 'waiting')
               && execution.continuation.authoredReason ? { author_reason: execution.continuation.authoredReason } : {}) } } : {}),
           observation_available: observationSources(execution).length > 0, source_selection: execution.observation?.selection ?? null,
           source_selections: observationSources(execution).map((source) => source.selection) })),
-        meaning: 'One bounded page of current owner records and source bindings; continue the organization owner cursor. Neither inspection nor liveness certifies scientific progress.' }
+        meaning: 'One page of current owner records and source bindings. Continue the organization cursor. Opening facts describe the retained request only. They cannot establish delivery, reading, subsequent contact or independence. A resumed execution keeps its original opening. Inspection and liveness cannot certify scientific progress.' }
     }
     if (operation === 'history_content') {
       fields(request, ['operation', 'target', 'handle', 'offset_bytes', 'max_bytes'], ['operation', 'target', 'handle'])

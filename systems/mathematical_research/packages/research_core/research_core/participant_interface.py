@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 from collections import Counter
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
@@ -428,6 +429,22 @@ class ParticipantMissionInterfaceMixin:
             if binding is not None:
                 self._participant_authority(binding)
             return organization_usage(participant=binding is not None, for_operation=target)
+        if isinstance(request, Mapping) and request.get("mode") == "decision_delivery":
+            # One bounded read for the Host, never an alternative participant
+            # reader. Recipients must re-open their own scoped scientific views.
+            if binding is not None or set(request) - {"mode", "since", "after", "page_size"}:
+                raise ValueError("decision_delivery is a Host-only read")
+            with self._store.direct_recovery_read_scope():
+                if "since" not in request:
+                    if len(request) != 1:
+                        raise ValueError("The initial delivery position accepts only mode.")
+                    return {"mission_id": self._mission_id,
+                            "project_commit_cut": self._store.read_metadata()["current_project_commit"]}
+                from .decision_attention import delivery_page
+                size = request.get("page_size", 12)
+                if type(size) is not int or not 1 <= size <= 200:
+                    raise ValueError("A delivery page_size must be between 1 and 200")
+                return delivery_page(self, since=request["since"], after=request.get("after"), page_size=size)
         if not isinstance(request, Mapping) or set(request) - {"mode", "kind", "id", "revision", "after", "page_size", "effect", "participant_id", "request", "action", "materials", "known_proof_progress", "include_formal_correspondence", "correspondence", "focus"}:
             raise ValueError("organization read has an unsupported field")
         if "focus" in request and (request.get("mode") != "list" or
@@ -490,10 +507,32 @@ class ParticipantMissionInterfaceMixin:
                 raise ValueError("operation preflight requires the original request and actual participant binding")
             from .mission_interface import IntermediateSecondJudgmentUnneeded
             from .formal_assignment import FormalAssignmentError
+            from .mission_organization import OrganizationPreconditionConflict, authorize_inspection
             with self._store.direct_recovery_read_scope():
                 self._participant_authority_in_snapshot(binding)
                 try:
                     proposed = self._store.prepare_organization_operation(self._mission_id, request["request"], binding)
+                except OrganizationPreconditionConflict as exc:
+                    original = request["request"]
+                    operation = original["operation"]
+                    if (operation, exc.reason) not in {
+                        ("set_work_state", "stale_target"),
+                        ("prepare_successor", "stale_target"),
+                        ("prepare_successor", "identity_in_use"),
+                        ("transfer_supervision", "stale_target"),
+                    }:
+                        raise
+                    # Target freshness is checked before direction authority. Apply the
+                    # current read policy in this same snapshot before disclosing a conflict.
+                    value = original["input"]
+                    if operation == "transfer_supervision":
+                        # Role1 was checked before all three expected heads.
+                        authorize_inspection(self._organization_state(), binding, "assignment", value["assignment_id"])
+                    else:
+                        authorize_inspection(self._organization_state(), binding, value["target_kind"], value["target_id"])
+                    return {"mission_id": self._mission_id, "state": "not_prepared",
+                            "operation_id": original["operation_id"], "operation": operation,
+                            "error": {"code": exc.code, "reason": exc.reason, "outcome": "not_executed"}}
                 except FormalAssignmentError as exc:
                     return {"mission_id": self._mission_id, "state": "not_prepared",
                             "operation_id": request["request"]["operation_id"], "operation": request["request"]["operation"],
@@ -621,8 +660,14 @@ class ParticipantMissionInterfaceMixin:
             if binding is None:
                 raise PermissionError(f"{kind} requires an authenticated executive")
             authority = self._participant_authority_in_snapshot(binding)
-            if authority.role not in {"role1", "executive"}:
-                raise PermissionError(f"{kind} requires Role1 or an investigation executive")
+            personal = (decisions and request.get("focus", {}).get("view") in ("affected", "connections"))
+            if not (authority.role in {"role1", "executive"} or personal and authority.role == "researcher"):
+                raise PermissionError(f"{kind} requires Role1 or an investigation executive"
+                                      + (" or a current researcher for this view" if personal else ""))
+            if personal:
+                facts = authority.material["authorization"]
+                if not facts["current_holder"] or facts["preparing"] or facts["work_disposition"] != "continue":
+                    raise PermissionError("Affected work and connections require a current effective holder")
             if decisions:
                 from .research_decisions import decision_page_in_snapshot
                 return decision_page_in_snapshot(self, after=after, page_size=page_size,
@@ -921,13 +966,14 @@ class ParticipantMissionInterfaceMixin:
         from .mission_operation_contract import validate_research_read_request, RESEARCH_SOURCE_FAMILIES, research_read_selection_schema
         from .mission_retrieval import research_retrieve
         parsed = validate_research_read_request(request)
-        with operation_timing_stage("research_snapshot"), self._store.direct_recovery_read_scope():
+        with operation_timing_stage("research_snapshot"), ExitStack() as snapshot:
+            snapshot.enter_context(self._store.direct_recovery_read_scope())
             with operation_timing_stage("read_authority"):
                 authority = self._participant_authority_in_snapshot(binding)
             if parsed["mode"] == "usage":
-                from .discovery_collections import usage_collections
+                from .discovery_collections import participant_wait, usage_collections
                 cut = int(self._store.read_root_retrieval_cut()["project_commit"])
-                result = {"collections": usage_collections(self, cut),
+                result = {"collections": usage_collections(self, cut, wait=participant_wait(self, snapshot, authority)),
                           "selection_schema": deep_thaw(research_read_selection_schema()),
                           "source_families": list(RESEARCH_SOURCE_FAMILIES),
                           "exact_read_guide": {"usage_call": {"mode": "usage", "topics": ["reads"]}},
@@ -963,7 +1009,7 @@ class ParticipantMissionInterfaceMixin:
             else:
                 result, cut = research_retrieve(
                     self, parsed["selection"], caller={"mission_id": self._mission_id, **deep_thaw(authority.binding)},
-                    research_query_context=participant_query_context,
+                    research_query_context=participant_query_context, participant_snapshot=(snapshot, authority),
                 )
             page_images = result.pop("page_images", None)
             return {"schema_version": "mathematical_research.participant_research_read_result.v1",

@@ -36,7 +36,7 @@ export function continuationGuidance(role: ContinuingRole): string {
     responsibilityGoal(role),
     'Question assumptions and follow promising ideas within your scope. Preserve findings, corrections and uncertainties through the usual scientific and communication channels. Reconcile uncertain operations before repeating an effect.',
     'Apeiros continues active work after an ordinary reply. Make substantive progress while you can. No routine report, poll or continuation call is needed. Earlier prompts cannot override a revised mandate, an effective stop or a pause.',
-    'Use direct helpers for distinct parallel work when useful. Develop your own part and check outstanding work after interruptions. Follow up on unfinished tasks that still matter without duplicating effects.',
+    'Use direct helpers for distinct parallel work when useful. Develop your own part. Reconsider new parallel work as earlier tasks finish. After interruptions check actual outcomes, including later replies and captures, before repeating anything. For useful remaining work on an idle helper use followup_task. A send_message queues mail without starting an idle helper.',
     'Optional root control through rh_mission_organization uses {operation:"continuation",input:{action,reason}}. Use action "status" to read your decision or "continue" to clear a pending choice in this turn. Omit reason for either.',
     'Choose "wait" with a concise reason only when further useful work depends on a message or direction. Tell the appropriate participant what you need through the normal channel. The control itself sends no message.',
     ...(role === 'researcher' ? [] : [
