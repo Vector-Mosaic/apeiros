@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { isDeepStrictEqual as same } from 'node:util'
 import type { JsonObject } from './mission-bridge.js'
 import { finishedResearchTurn, hasContinuation, stoppedModeMatches } from './participant-stopped-mode.js'
-import { isCollectionSettled, type ParticipantExecutionRecord, type ParticipantClosedNativeCustody } from './participant-state.js'
+import { isCollectionSettled, role1ResponsibilityId, type ParticipantExecutionRecord, type ParticipantClosedNativeCustody } from './participant-state.js'
 
 function check(value: unknown, cause: string): asserts value {
   if (!value) throw new Error('stopped_recovery_lost_session_' + cause)
@@ -159,7 +159,8 @@ function checkCalculation(record: JsonObject, ownerCheck: JsonObject|undefined, 
  * physical closure can be recorded without ascribing any later maintenance
  * Session's observations or command registrations to the lost Session. */
 export function lostSessionFamily(execution: ParticipantExecutionRecord, physical: JsonObject,
-  activePauseIds: string[], calculationChecks: JsonObject[] = [], maintenance?: JsonObject) {
+  activePauseIds: string[], calculationChecks: JsonObject[] = [], maintenance?: JsonObject,
+  scope?: { missionId: string; retained: ParticipantExecutionRecord }) {
   const root = text(execution.nativeThreadId), oldRoot = text(execution.nativeCustodyId)
   const closedAt = text(physical.observed_at), stopTime = timestamp(closedAt)
   check(physical.basis === 'original_service_crash_and_maintenance_scope_closed' && hash(physical.evidence_sha256)
@@ -201,12 +202,40 @@ export function lostSessionFamily(execution: ParticipantExecutionRecord, physica
     && source.every(s=>Number.isSafeInteger(s.line) && Number(s.line)>0 && Number.isSafeInteger(s.column) && Number(s.column)>0),
     'recovery_failure_unestablished')
   const oldCustodies = new Set([oldRoot,...Object.keys(execution.closedNativeCustodies)])
+  // Only the independent Role1 execution can own a second helper generation.
+  // Check both the original sealed request and the retained owner on replay.
+  // A maintenance-only discovery can never establish missing original ancestry.
+  const branch = new Set<string>()
+  for (const child of Object.values(originalHelpers)) {
+    if (child.parentThreadId === root) continue
+    check(scope && text(scope.missionId) && hasContinuation(execution)
+      && [execution, scope.retained].every(owner => owner.role === 'role1' && owner.assignmentId === null
+        && owner.responsibilityId === role1ResponsibilityId(scope.missionId) && owner.formalGrant === null
+        && owner.request.allowInternalHelpers !== false && owner.request.executionId === execution.executionId
+        && owner.executionId === execution.executionId && owner.nativeThreadId === root
+        && owner.participantId === execution.participantId), 'private_helper_owner_changed')
+    const parent = originalHelpers[child.parentThreadId]
+    check(parent && parent.nativeThreadId === child.parentThreadId && parent.parentThreadId === root
+      && parent.nativeThreadId !== child.nativeThreadId, 'private_helper_parent_changed')
+    for (const prior of [parent, child]) {
+      const current = scope.retained.nativeHelpers?.[prior.nativeThreadId]
+      const closed = current?.closedNativeCustodies[prior.nativeCustodyId]
+      check(current?.nativeThreadId === prior.nativeThreadId && current.parentThreadId === prior.parentThreadId
+        && (current.nativeCustodyId === prior.nativeCustodyId || (closed?.executionId === execution.executionId
+          && closed.nativeThreadId === prior.nativeThreadId && closed.custodyId === prior.nativeCustodyId)),
+      'private_helper_retained_binding_changed')
+      branch.add(prior.nativeThreadId)
+    }
+  }
   const open = new Map<string,string>(), previouslyClosed: string[] = []
   for (const [id,helper] of Object.entries(originalHelpers)) {
-    check(helper.nativeThreadId === id && id !== root && helper.parentThreadId === root
+    check(helper.nativeThreadId === id && id !== root && (helper.parentThreadId === root || branch.has(id))
       && Object.values(helper.nativeCodeModeCollections).every(isCollectionSettled) && text(helper.nativeCustodyId),
     'original_helper_binding_changed')
-    for (const custody of [helper.nativeCustodyId,...Object.keys(helper.closedNativeCustodies)]) oldCustodies.add(custody)
+    for (const custody of new Set([helper.nativeCustodyId,...Object.keys(helper.closedNativeCustodies)])) {
+      check(!branch.size || !oldCustodies.has(custody), 'private_helper_custody_reused')
+      oldCustodies.add(custody)
+    }
     const closed = helper.closedNativeCustodies[helper.nativeCustodyId]
     if (closed) {
       check(closed.executionId === execution.executionId && closed.nativeThreadId === id && closed.custodyId === helper.nativeCustodyId,
@@ -233,7 +262,23 @@ export function lostSessionFamily(execution: ParticipantExecutionRecord, physica
       && !memberById.has(root), 'family_membership_changed')
     for (const [id, custodyId] of open) {
       const identity = memberById.get(id)!
-      check(identity.parentThreadId === root && identity.custodyId === custodyId, 'pre_crash_helper_changed')
+      check(identity.parentThreadId === originalHelpers[id]!.parentThreadId && identity.custodyId === custodyId,
+        'pre_crash_helper_changed')
+    }
+    if (branch.size) {
+      const snapshots = rows(native.internalHelpers)
+      const byThread = new Map(snapshots.map(snapshot => [text(snapshot.threadId), snapshot]))
+      check(rc.helpersCoverage === 'current_family_incarnation' && byThread.size === snapshots.length
+        && sameKeys([...byThread.keys()], memberById.keys()), 'family_membership_changed')
+      for (const id of branch) {
+        const original = originalHelpers[id]!, identity = memberById.get(id), observed = byThread.get(id)
+        check(identity && observed && identity.parentThreadId === original.parentThreadId
+          && identity.custodyId === original.nativeCustodyId && identity.closed === !open.has(id)
+          && observed.internalHelperParentThreadId === original.parentThreadId
+          && observed.executionId === execution.executionId && observed.freshness === 'fresh'
+          && obj(observed.control).executionId === execution.executionId
+          && obj(observed.control).custodyId === original.nativeCustodyId, 'pre_crash_private_helper_changed')
+      }
     }
     if (wrapped) {
       const calculations = obj(last.calculations), output = obj(last.nativeOutputs)
@@ -304,7 +349,7 @@ export function lostSessionFamily(execution: ParticipantExecutionRecord, physica
   const sourceMembers = rows(rc.helperMembers), snapshots = rows(native.internalHelpers)
   const memberById = new Map(sourceMembers.map(m=>[text(m.threadId),m]))
   check(memberById.size === sourceMembers.length && sameKeys(snapshots.map(m=>text(m.threadId)),memberById.keys())
-    && Array.from(open.keys()).every(id=>memberById.has(id)) && !memberById.has(root), 'family_membership_changed')
+    && [...open.keys(), ...branch].every(id=>memberById.has(id)) && !memberById.has(root), 'family_membership_changed')
   const maintenanceIds = new Set<string>()
   for (const member of [native,...snapshots]) {
     const c = obj(member.control), thread = text(member.threadId), custody = text(c.custodyId)
@@ -323,8 +368,9 @@ export function lostSessionFamily(execution: ParticipantExecutionRecord, physica
     if (thread === root) check(member.commandCoverage === 'recovered_partial','root_recovered_coverage_changed')
     else {
       const identity = memberById.get(thread)!
-      check(identity.custodyId===custody && identity.parentThreadId===root && identity.closed===false
-        && member.internalHelperParentThreadId===root && member.mode==='turn' && member.goalStatus===null
+      const parent = originalHelpers[thread]?.parentThreadId ?? root
+      check(identity.custodyId===custody && identity.parentThreadId===parent && identity.closed===false
+        && member.internalHelperParentThreadId===parent && member.mode==='turn' && member.goalStatus===null
         && member.commandCoverage==='connection_lifetime', 'maintenance_helper_changed')
     }
   }

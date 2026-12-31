@@ -1,4 +1,8 @@
-import { RH_PROJECT_ID, scientificProject } from './scientific-project.js'
+import { observeTeamBalance, type TeamBalanceRequest } from './participant-team-balance.js'
+import { ParticipantResearchHealth, type ResearchHealthOwners } from './participant-research-health.js'
+import { ParticipantScientificReading } from './participant-scientific-reading.js'
+import type { ParticipantCalculations } from './participant-calculations.js'
+import { COLLATZ_PROJECT_ID, RH_PROJECT_ID, scientificProject } from './scientific-project.js'
 import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -47,12 +51,14 @@ import { ParticipantSendRequestError, participantDigest, participantMessageId, t
 import { ParticipantAdmissionDeniedError } from './participant-control.js'
 import { ToolActivity, ParticipantTimings, timedParticipantTool, timeParticipantStage, type WriterTimings } from './participant-timing.js'
 import { CalculationReadFieldError, calculationReadFieldError, type CalculationRecord } from './participant-calculations.js'
-import { ownedFollowup, ownedSelector } from './participant-owned-command.js'
+import { CommandFeedback, type CommandObservation } from './participant-command-feedback.js'
+import { ownedFollowup, ownedSelector, trialSelector } from './participant-owned-command.js'
 import { readLostCalculationProof } from './participant-stopped-calculation.js'
 import { ParticipantA1Archive, a1ArchiveIntent, type A1ArchiveInputs, type A1ScientificSource } from './participant-a1-archive.js'
 import { formalCorrections, formalCorrection, role1ProofNotices, type Role1ProofNotice } from './participant-proof-attention.js'
 import { ParticipantInstructionBindingError, effectiveParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
-import { RepeatedReply } from './repeated-reply.js'
+import { RepeatedReply, repeatedReplyHint } from './repeated-reply.js'
+import { ExecutiveCoverage } from './participant-executive-coverage.js'
 import { effectiveParticipantModelRequest, type ParticipantModelPolicy } from './participant-model-policy.js'
 import { requireApeirosResearch, requireApeirosTurn } from './apeiros-research.js'
 import {
@@ -67,7 +73,7 @@ import { ParticipantOperationCustody, ParticipantPageRequestError, ParticipantRe
 import { closedCompletedCustody, closedTerminalResearchGoal, familyClosed, nativeOutputCollections, retainedHelperCustodyClosed } from './participant-closed-completion.js'
 import { ParticipantNativeOutputCustody } from './participant-native-output.js'
 import { ParticipantHelperRetirement } from './participant-helper-retirement.js'
-import { HelperHandoffActivity, helperRecoveryText, interruptedDirectHelpers, parkedDirectHelpers } from './participant-helper-recovery.js'
+import { HelperHandoffActivity, helperRecoveryTexts, interruptedFamilyHelpers, parkedFamilyHelpers } from './participant-helper-recovery.js'
 import { readVerifiedMaterialRetirement, role1GoalCorrection, validateParticipantRecoveryReferences } from './participant-stopped-recovery.js'
 import { researchPageImages } from './research-page-images.js'
 import { discoveryGuidance } from './research-reader-guidance.js'
@@ -84,6 +90,7 @@ type ParticipantPreflightRefusal = { execution: ParticipantExecutionRecord; erro
 
 /** One actual App Server and original native root per independent participant. */
 export interface ParticipantNativeExecution extends CodexManagedParticipantBoundary {
+  researchFamilyPid?(): number | null
   readManagedHelperMembership?(rootThreadId: string, signal: AbortSignal): Promise<ManagedParticipantControl | null>
   start(signal?: AbortSignal): Promise<void>
   stop(): Promise<void>
@@ -133,16 +140,22 @@ export interface ParticipantOperationalControl {
 export interface ParticipantToolOwners {
   a1ArchiveHistory?: Pick<A1ArchiveInputs, 'items' | 'turnStatus'>
   inspect(request: unknown, caller: ParticipantBinding, timings?: ParticipantTimings): Promise<JsonObject>
-  communicate(request: unknown, caller: ParticipantBinding, timings?: ParticipantTimings): Promise<JsonObject>
+  communicate(request: unknown, caller: ParticipantBinding, timings?: ParticipantTimings, internalHelper?: boolean): Promise<JsonObject>
+  handbacks?: ParticipantCommunications['handbacks']
   inputOpportunity(opportunity: ParticipantInputOpportunity): Promise<void>
   queueStoppedScientificCall: ParticipantCommunications['queueStoppedScientificCall']
   hasPendingStoppedScientificCalls: ParticipantCommunications['hasPendingStoppedScientificCalls']
   deliverStoppedScientificCalls: ParticipantCommunications['deliverStoppedScientificCalls']
   reconcileInput(executionId: string): Promise<void>
   responsibilityChanged(responsibilityId: string): Promise<void>
-  organizationChanged(event: { operationId: string; operation: string; changes: unknown[] }): Promise<JsonObject[]>
+  scientificOverview?(): JsonObject | undefined
+  serviceOverview?(): JsonObject | undefined
+  memberCommands?: ParticipantCalculations['memberCommands']
+  organizationChanged(event: { binding?: ParticipantBinding | null; operationId: string; operation: string; changes: unknown[]; request: unknown; result: unknown }): Promise<JsonObject[]>
   proofAttention(notices: Role1ProofNotice[]): Promise<void>
   researchBlock: ParticipantCommunications['reportResearchBlock']
+  ordinaryCommand?(observation: CommandObservation): Promise<boolean | null>
+  commandFeedback?: ParticipantCommunications['reportCommandFeedback']
   calculation(request: unknown, caller: ParticipantBinding, operationId: string, timings?: ParticipantTimings): Promise<JsonObject>
   /** Closed custody is supplied only after failed recovery is proved unbound and
    * physically closed; an absent boundary is not itself that authorization. */
@@ -164,6 +177,17 @@ function object(value: unknown, label: string): JsonObject {
 function text(value: unknown, label: string): string {
   if (typeof value !== 'string' || value.trim() !== value || value.length === 0) throw new Error(`Invalid ${label}`)
   return value
+}
+/** All moved roots participate in conflict detection, including the roots after
+ * the first in either of two concurrent moves. Core validates the full request. */
+function supervisionMove(operation: string) {
+  return operation === 'transfer_supervision' || operation === 'balance_supervision'
+}
+function supervisionRoots(input: JsonObject): string[] {
+  const rest = input.additional_assignments ?? []
+  if (!Array.isArray(rest)) throw new Error('Invalid additional assignments')
+  return [input, ...rest.map(a => object(a, 'additional assignment'))]
+    .map(a => text(a.assignment_id, 'supervision assignment'))
 }
 function records(value: JsonObject): RecordRead[] {
   if (!Array.isArray(value.records)) throw new Error('Organization owner omitted its records')
@@ -281,6 +305,16 @@ function ownUnconfirmedScientificSubmission(original: ParticipantOperationState 
     custody_reference: { reference: `participant-operation:${original.binding.executionId}#${original.operationId}`, identity: `sha256:${original.requestDigest}` } }
 }
 
+function researcherDirectionRefusal(request: { operation?: unknown, input?: unknown }, issue: JsonObject): boolean {
+  if (issue.code !== 'mission_organization_permission_denied' || issue.outcome !== 'not_executed') return false
+  const input = request.input as JsonObject | undefined
+  if (input?.target_kind !== 'assignment' || typeof input.target_id !== 'string' || !input.target_id.trim()) return false
+  if (issue.reason === 'supervisor_required') return request.operation === 'set_work_state'
+    && (input.state === 'active' || input.state === 'suspended')
+  return issue.reason === 'role1_required' && (request.operation === 'set_work_state' ||
+    request.operation === 'prepare_successor' || request.operation === 'transfer_responsibility')
+}
+
 function retainedAdmissionDenial(original: ParticipantOperationState): boolean {
   const error = original.response?.error as JsonObject | undefined
   if (original.success !== false || original.response?.status !== 'rejected') return false
@@ -297,6 +331,8 @@ function retainedAdmissionDenial(original: ParticipantOperationState): boolean {
   if (tool === 'rh_mission_formal_grant' && (error?.code === 'participant_formal_case_decided' || error?.code === 'participant_formal_second_judgment_unneeded'
     || error?.code === 'participant_formal_grant_launch_pending' || formalCorrection(error?.code))) return error?.outcome === 'grant_not_issued'
   if (error?.outcome !== 'not_executed') return false
+  if (tool === 'rh_mission_organization' && request?.arguments
+      && researcherDirectionRefusal(request.arguments as JsonObject, error)) return true
   if (tool === 'rh_mission_a1_review' && error.code === 'candidate_a1_review_request_invalid') {
     return (request?.arguments as JsonObject | null)?.mode === 'submit'
   }
@@ -316,7 +352,7 @@ function retainedAdmissionDenial(original: ParticipantOperationState): boolean {
 
 function originalEffectRecovery(tool: string, request: JsonObject, binding: ParticipantBinding, originalId: string): JsonObject {
   if (tool === 'rh_mission_calculation') {
-    const ids = ownedSelector(request)
+    const ids = ownedSelector(request) ?? trialSelector(request)
     if (ids && ids.execution_id === binding.executionId) {
       const followup = ownedFollowup(ids, originalId)
       return { owner_read: { tool, arguments: followup.original }, followup,
@@ -753,6 +789,8 @@ export class ParticipantMissionHost {
   private readonly boundAssignmentInstructions = new Map<string, string>()
   private readonly work = new Map<string, Promise<void>>()
   private readonly organization = new Map<string, RecordRead>()
+  private readonly executiveCoverage = new ExecutiveCoverage(this.organization, id => this.state.executionForPoll(id),
+    (participant, assignment) => this.toolOwners?.handbacks?.(participant, assignment))
   private readonly inertRecoveries = new Set<string>()
   private readonly starts = new Map<string, Promise<void>>()
   // Completion and retirement both physically close the same App Server.
@@ -774,6 +812,9 @@ export class ParticipantMissionHost {
   }>()
   private readonly nativeChanged = new Set<string>()
   private readonly researchReadDue = new Map<string, number>()
+  private readonly commandFeedback = new CommandFeedback()
+  private readonly researchHealth = new ParticipantResearchHealth()
+  private readonly scientificReading: ParticipantScientificReading
   // Covers the interval before the interrupted reservation is durable. The
   // durable pending record takes over until its exact acknowledgement.
   private readonly interruptedStarts = new Map<string, TurnSubmission>()
@@ -821,6 +862,9 @@ export class ParticipantMissionHost {
     private readonly notifications: ParticipantNotifications | null = null,
   ) {
     this.state = stateStore ?? new ParticipantStateStore(path.join(config.runtimeDir, 'participants.json'), config.missionId)
+    this.scientificReading = new ParticipantScientificReading({
+      runtime: config.runtimeDir, mission: config.missionId, workspace: config.missionWorkspaceRoot,
+    })
     this.pages = new ParticipantResultCustody(path.join(config.runtimeDir, 'participant-results'))
     this.discoveryContinuations = new DiscoveryContinuations(undefined,
       new ParticipantResultCustody(path.join(config.runtimeDir, 'participant-discovery')))
@@ -1102,10 +1146,12 @@ export class ParticipantMissionHost {
     const refuse = (message: string): JsonObject => ({ status: 'error', error: { code: 'continuation_request_invalid', message } })
     if (!continuesResearch(e) || call.threadId !== e.nativeThreadId || !call.turnId) return refuse('Only a continuing root can decide its own turn.')
     const action = controlAction(e.role, input)
-    if (!action) return { ...refuse(e.role === 'researcher' && input.action === 'finish'
-      ? 'Only the responsible executive can end a researcher assignment. Convey the outcome and limits through normal communication. Wait if further work requires their input.'
-      : 'Choose an available action. Supply a reason of 1–2000 characters only for wait.'), usage: researchControlGuide(e.role) }
-    if (action === 'status') return { status: 'ok', state: e.turnProgress?.state, decision: e.turnProgress?.decision?.action ?? null }
+    if (!action) return { ...refuse(e.role === 'researcher'
+      ? 'Only Role1 can end your service or replace you. Your supervisor or Role1 can suspend it. Ask for any needed decision and continue useful work. Only status and continue are available, without a reason.'
+      : 'Leadership remains on continuous mathematical duty. Only status and continue are available. A blocked approach can be set aside while you pursue other work and deploy available people.'),
+      usage: researchControlGuide(e.role) }
+    if (action === 'status') return { status: 'ok', state: e.turnProgress?.state, decision: e.turnProgress?.decision?.action ?? null,
+      ...this.localSupervision(e) }
     const boundary = this.boundaries.get(e.executionId)
     const live = await boundary?.readManagedParticipantState(call.threadId)
     if (!boundary || !live || !currentResearchBinding(e, live) || live.activeTurnId !== call.turnId
@@ -1113,23 +1159,17 @@ export class ParticipantMissionHost {
       return refuse('This turn is no longer the current active root.')
     }
     const scope = turnScope(this.currentAssignmentInstructions(e))
-    const changed = await this.requireControl().admit(() => this.state.updateExecution(e.executionId, current => {
-      if (!continuesResearch(current) || signal.aborted || !this.authorNoticeAllowed(current) || this.boundaries.get(e.executionId) !== boundary
-          || current.nativeThreadId !== call.threadId || current.nativeCustodyId !== e.nativeCustodyId
-          || turnScope(this.currentAssignmentInstructions(current)) !== scope || current.phase === 'completed') return false
-      const p = current.turnProgress!
-      // Direction delivery clears choices made before the held revision.
-      // The new turn can act before its wake notification is reconciled.
-      if (p.state === 'waiting') p.state = 'active'
-      delete p.revisionPending
-      if (action === 'continue') delete p.decision
-      else p.decision = { action, turnId: call.turnId, scope, operationId: originalId, authoredReason: input.reason as string }
-      current.updatedAt = new Date().toISOString()
-      return true
-    }))
-    return changed ? { status: 'ok', operation_id: originalId, decision: action === 'continue' ? null : action,
-      effect: 'This choice applies after clean completion of this turn and drainage of outstanding work. It sends no message.' }
-      : refuse('Turn, assignment or admission changed. Check current authority.')
+    // Continue is already the default. Acknowledging it must not consume a
+    // pending revision, manufacture a new turn or clear a protection.
+    const current = this.lookupExecution(e.executionId)
+    if (!current || !continuesResearch(current) || signal.aborted || !this.authorNoticeAllowed(current)
+        || this.boundaries.get(e.executionId) !== boundary || current.nativeThreadId !== call.threadId
+        || current.nativeCustodyId !== e.nativeCustodyId || turnScope(this.currentAssignmentInstructions(current)) !== scope
+        || current.phase === 'completed' || this.requireControl().blocked()) {
+      return refuse('Turn, assignment or admission changed. Check current authority.')
+    }
+    return { status: 'ok', operation_id: originalId, decision: null,
+      effect: 'Ordinary replies continue automatically while on duty. No new turn was requested and no message sent.' }
   }
 
   /** Correspondence admission, unlike a polling opportunity or injected
@@ -1146,7 +1186,7 @@ export class ParticipantMissionHost {
         // fresh read below supersedes it if a new turn actually started.
         if (nativeTurnId !== null && nativeTurnId !== decision.turnId) return
         delete p.decision
-        if (p.state === 'waiting' || p.state === 'draining') p.state = 'starting'
+        if (p.state === 'draining') p.state = 'starting'
         current.updatedAt = new Date().toISOString()
       })
     }
@@ -1395,6 +1435,9 @@ export class ParticipantMissionHost {
       }
       this.stopping = true
     }
+    // Retire superseded voluntary choices before any native activation.
+    // The stopped read and control proofs above see the unmodified originals.
+    await this.state.retireHistoricalWaits()
     await this.reloadOrganization()
     if (!closeout && admission.role1_mandate_transition !== undefined) {
       const transition = object(admission.role1_mandate_transition, 'Role1 mandate transition')
@@ -1501,10 +1544,17 @@ export class ParticipantMissionHost {
         continue
       }
       this.organization.set(key, row)
+      this.executiveCoverage.changed(row, prior)
+      if (!this.teamFailures) this.teamNextCheck = 0
       changed = true
       if (row.record_kind === 'responsibility') void this.toolOwners?.responsibilityChanged(row.record_id).catch(error => this.fail(error))
     }
     if (changed) this.wake()
+  }
+
+  /** Only committed Core rows advance this revision, including during held recovery. */
+  workRevision(kind: 'assignment' | 'responsibility', id: string): number | undefined {
+    return this.organization.get(`${kind}:${id}`)?.revision
   }
 
   private row(kind: string, id: string): RecordRead {
@@ -1533,12 +1583,88 @@ export class ParticipantMissionHost {
     return text(participant.responsibility_id, 'current assignment responsibility')
   }
 
+  // The retained execution names the original supervisor. Use one current
+  // view for a new message. Never redirect mail or guess a recipient.
+  private localSupervision(e: SupervisionMember): JsonObject {
+    if (e.role !== 'researcher' || !e.assignmentId) return {}
+    const assignment = this.organization.get('assignment:' + e.assignmentId)
+    const person = this.organization.get('participant:' + e.participantId)?.document
+    const id = assignment?.document.responsibility_id
+    const office = typeof id === 'string' && this.organization.get('responsibility:' + id)?.document
+    if (!assignment || assignment.document.lifecycle !== 'active' || assignment.document.role !== 'researcher'
+        || assignment.document.current_holder_participant_id !== e.participantId
+        || !person || person.role !== e.role || person.status !== 'active' || person.assignment_id !== e.assignmentId
+        || !e.nativeThreadId || person.native_thread_id !== e.nativeThreadId || person.execution_id !== e.executionId
+        || person.launch_id !== e.launchId || person.responsibility_id !== id || !office || office.lifecycle !== 'active') {
+      return { local_supervision: { state: 'unconfirmed',
+        meaning: 'Check the effective assignment before addressing a local decision. A transfer may have changed supervision.' } }
+    }
+    return { local_supervision: { state: 'current', assignment_id: e.assignmentId, assignment_revision: assignment.revision,
+      target: { kind: 'responsibility', id },
+      meaning: 'Address ordinary decisions here. Leave routine progress in the record. Direct collaboration, dissent and wider alerts remain open.' } }
+  }
+
+  scientificOffice(participantId: string): string | null {
+    return this.executiveCoverage.scientificOffice(participantId)
+  }
+
+  private resourceOwners() {
+    const memberCommands = this.toolOwners?.memberCommands
+    if (memberCommands) return {
+      familyPid: (id: string) => this.boundaries.get(id)?.researchFamilyPid?.() ?? null,
+      execution: (id: string) => this.state.executionForPoll(id), memberCommands,
+    }
+  }
+
+  /** No private command text, account controls or helper inheritance. The
+   * scientific and operational cuts are independent and may be incomplete. */
+  private missionObservation(actor: ParticipantExecutionRecord, detailed?: JsonObject): JsonObject | undefined {
+    if (!this.executiveCoverage.observesMission(actor)) return
+    try {
+      const owners = this.resourceOwners()
+      const science = this.toolOwners?.scientificOverview?.()
+      const services = this.toolOwners?.serviceOverview?.()
+      const operations = detailed ?? (owners && this.researchHealth.summary(owners))
+      const unavailable = { state: 'unavailable', stale: true }
+      const roster = this.teamSnapshot
+      // Begin with the earliest available scan boundary, not the newest
+      // observation. A busy journal can move by more than one page at once.
+      const scientific_queries = this.scientificReading.overview(actor, !!detailed,
+        science?.preview_since ?? science?.through ?? science?.observed) ?? unavailable
+      if (detailed) return { science: science ?? unavailable, scientific_queries, operations, services: services ?? unavailable,
+        ...(this.config.projectId === COLLATZ_PROJECT_ID ? { placement: { roster, latest: this.teamObservation } } : {}) }
+      // An ordinary turn preview is never a substitute for reading the source.
+      const sample = Array.isArray(science?.recent) ? science.recent : []
+      return { scientific_queries, science: !science ? unavailable : { through: science.through, observed: science.observed, lag: science.lag,
+        preview_since: science.preview_since, sources_by_kind: science.sources_by_kind, teams: science.teams,
+        outside_sample: typeof science.outside_sample === 'number'
+          ? science.outside_sample + Math.max(0, sample.length - 2) : null,
+        omissions: science.omissions, preview_gaps: science.preview_gaps, failure: science.failure,
+        recent: sample.slice(0, 2) },
+        operations: operations ?? unavailable, services: services ?? unavailable,
+        ...(this.config.projectId === COLLATZ_PROJECT_ID ? { placement: { distribution: roster.distribution ?? 'unknown',
+          teams: roster.staffed_teams, target: roster.target_investigations, observed_at: roster.observed_at } } : {}),
+        detail: 'Use rh_mission orient for source access, omitted activity, operations and coverage. Samples cannot establish progress.' }
+    } catch { return { state: 'unavailable', stale: true } }
+  }
+
+  private async orientExecutive(output: JsonObject, actor: ParticipantExecutionRecord) {
+    this.executiveCoverage.orient(output, actor)
+    if (!this.executiveCoverage.observesMission(actor)) return
+    const response = output.result as JsonObject | undefined
+    const view = response?.orientation
+    if (!view || typeof view !== 'object' || Array.isArray(view)) return
+    const owners = this.resourceOwners()
+    const detail = owners ? await this.researchHealth.read(owners) : { state: 'unavailable', stale: true }
+    const observation = this.missionObservation(actor, detail)
+    if (observation) (view as JsonObject).mission_observation = observation
+  }
+
   /** Only called after Core authorizes this organization member for inspection. */
   async settledContinuationReason(e: ParticipantExecutionRecord): Promise<string | undefined> {
     const p = e.turnProgress
     if (!p?.decision || p.pending || p.revisionPending || !continuesResearch(e)
-        || !((p.state === 'completed' && p.decision.action === 'finish')
-          || (p.state === 'waiting' && p.decision.action === 'wait'))) return
+        || p.state !== 'completed' || p.decision.action !== 'finish') return
     const currentScope = () => {
       const purpose = e.assignmentId === null
         ? this.organization.get(`responsibility:${e.responsibilityId}`)?.document.mandate
@@ -1548,6 +1674,19 @@ export class ParticipantMissionHost {
     const decision = p.decision
     if (currentScope() !== decision.scope) return
     if (decision.authoredReason) return decision.authoredReason
+    const reason = await this.originalContinuationReason(e, decision)
+    const latest = this.lookupExecution(e.executionId)
+    if (!latest || latest.nativeThreadId !== e.nativeThreadId || latest.participantId !== e.participantId
+        || latest.assignmentId !== e.assignmentId || latest.responsibilityId !== e.responsibilityId
+        || latest.turnProgress?.state !== p.state || latest.turnProgress.pending || latest.turnProgress.revisionPending
+        || latest.turnProgress.decision?.operationId !== decision.operationId
+        || latest.turnProgress.decision.turnId !== decision.turnId || latest.turnProgress.decision.action !== decision.action
+        || latest.turnProgress.decision.scope !== decision.scope || currentScope() !== decision.scope) return
+    return reason
+  }
+
+  private async originalContinuationReason(e: ParticipantExecutionRecord, decision: NonNullable<TurnProgress['decision']>) {
+    if (!continuesResearch(e)) return
     // Existing choices predate the inline field. Read only the exact committed
     // continuation. A pending or unrelated receipt cannot supply this answer.
     const receipt = await this.operations.readIfAdmitted(decision.operationId, this.binding(e))
@@ -1559,13 +1698,6 @@ export class ParticipantMissionHost {
     if (args.operation !== 'continuation') return
     const input = object(args.input, 'continuation input')
     if (!matchesRecordedChoice(e.role, input, decision.action) || typeof input.reason !== 'string') return
-    const latest = this.lookupExecution(e.executionId)
-    if (!latest || latest.nativeThreadId !== e.nativeThreadId || latest.participantId !== e.participantId
-        || latest.assignmentId !== e.assignmentId || latest.responsibilityId !== e.responsibilityId
-        || latest.turnProgress?.state !== p.state || latest.turnProgress.pending || latest.turnProgress.revisionPending
-        || latest.turnProgress.decision?.operationId !== decision.operationId
-        || latest.turnProgress.decision.turnId !== decision.turnId || latest.turnProgress.decision.action !== decision.action
-        || latest.turnProgress.decision.scope !== decision.scope || currentScope() !== decision.scope) return
     return input.reason
   }
 
@@ -1839,7 +1971,7 @@ export class ParticipantMissionHost {
     // the root is allowed to continue. Carry the original cut with the bind.
     const parkedHelperTurns = 'activation' in identity && identity.activation === 'recover'
       && identity.custodyId !== execution.nativeCustodyId && retainedClosedParkedCustody(execution)
-      ? parkedDirectHelpers(execution, identity.custodyId) : null
+      ? parkedFamilyHelpers(execution, identity.custodyId) : null
     const custodyId = 'custodyId' in identity ? text(identity.custodyId, 'physical native custody') : execution.nativeCustodyId
     const retained = 'custodyId' in identity && (identity.activation === 'recover' || identity.activation === 'resume') && custodyId !== null
     if (retained && !parkedHelperTurns) {
@@ -1937,6 +2069,9 @@ export class ParticipantMissionHost {
           let latest = this.recentReplies.get(executionId)
           if (!latest) this.recentReplies.set(executionId, latest = new RepeatedReply())
           latest.observe(event)
+          if (event.kind === 'lifecycle' && (event.details.stage === 'compaction_completed' || event.source_method === 'thread/compacted')) {
+            this.executiveCoverage.invalidate(executionId)
+          }
         }
         return event.kind === 'tool' && event.source_method === 'item/tool/call'
           ? this.observer?.observe(event, executionId, true) : this.observer?.observe(event, executionId)
@@ -2067,10 +2202,10 @@ export class ParticipantMissionHost {
         parked_helper_turns: parked.turns.length }
       try {
         const restored = this.lookupExecution(executionId)!
-        const turns = interruptedDirectHelpers(restored, actual, parked)
+        const turns = interruptedFamilyHelpers(restored, actual, parked)
         if (turns.length) {
           await deliverHeldHelperRecovery({ boundary, operations: this.operations, binding: this.binding(execution) },
-            parked.rootCustodyId, helperRecoveryText(identity.threadId, turns))
+            parked.rootCustodyId, ...helperRecoveryTexts(identity.threadId, turns, execution.role))
           this.familyActivity(boundary, identity.custodyId).presentedAtHold(actual, turnScope(assignmentInstructions), turns, restored.nativeHelpers)
         }
         await this.state.updateExecution(executionId, current => {
@@ -2473,6 +2608,56 @@ export class ParticipantMissionHost {
       && launch.execution_id === e.executionId && launch.dispatch_id === e.dispatchId && launch.native_thread_id === e.nativeThreadId
   }
 
+  private commandRecipient(o: CommandObservation, boundary: ParticipantNativeExecution): boolean {
+    const { executionId: id, participantId, nativeThreadId } = o.command
+    const e = this.state.executionForPoll(id)
+    if (!e || e.role !== 'researcher' || !continuesResearch(e) || e.participantId !== participantId || e.assignmentId !== o.assignmentId
+        || e.nativeThreadId !== o.rootThreadId || e.nativeCustodyId !== o.rootCustodyId || e.closedNativeCustodies[o.rootCustodyId]
+        || e.phase !== 'running' || e.pendingStoppedRecovery || this.closeoutAssignmentId !== null || !this.authorNoticeAllowed(e)
+        || this.boundaries.get(id) !== boundary || this.parks.has(id) || this.nativeReleases.has(id)
+        || this.helperRetirementsPending.has(id) || this.starts.has(id) || e.turnProgress?.state !== 'active'
+        || e.turnProgress.pending || e.turnProgress.decision || e.turnProgress.delay || e.turnProgress.revisionPending) return false
+    const member = nativeThreadId === o.rootThreadId ? e : e.nativeHelpers?.[nativeThreadId]
+    if (!member || member.nativeCustodyId !== o.custodyId || member.closedNativeCustodies[o.custodyId]
+        || ('parentThreadId' in member && member.parentThreadId !== o.rootThreadId)) return false
+    const assignment = this.row('assignment', o.assignmentId).document
+    const participant = this.row('participant', participantId).document
+    return assignment.lifecycle === 'active' && assignment.current_holder_participant_id === participantId
+      && participant.status === 'active' && participant.assignment_id === o.assignmentId
+      && participant.execution_id === id && participant.native_thread_id === o.rootThreadId
+  }
+
+  private observeCommands(e: ParticipantExecutionRecord, boundary: ParticipantNativeExecution, state: ManagedParticipantState): void {
+    if (e.role !== 'researcher' || !this.toolOwners) return
+    const { ordinaryCommand, commandFeedback } = this.toolOwners
+    if (!ordinaryCommand || !commandFeedback) return
+    const id = e.executionId
+    const due = this.commandFeedback.observe(e, state)
+    if (!due.length || !currentResearchBinding(e, state)) return
+    this.queue('ordinary-command:' + id, async () => {
+      for (const watch of due) {
+        const o = watch.observation
+        try {
+          if (o.rootThreadId !== o.command.nativeThreadId && e.nativeHelpers?.[o.command.nativeThreadId]?.nativeCustodyId !== o.custodyId
+              && this.boundaries.get(id) === boundary && this.commandFeedback.current(watch) && this.authorNoticeAllowed(e)) {
+            // A shell-only child may have no dynamic-tool registration or a
+            // previous closed Session. Bind only by fresh native membership.
+            await this.reconcileHelperCustody(id)
+          }
+          await this.commandFeedback.check(watch, () => this.commandRecipient(o, boundary),
+            () => ordinaryCommand(o), async () => {
+              const fresh = await boundary.readManagedParticipantState(o.rootThreadId)
+              const current = this.state.executionForPoll(id)
+              return current && currentResearchBinding(current, fresh) ? { execution: current, state: fresh } : null
+            }, (turnId, current, observedMs) => commandFeedback(o, turnId, current, observedMs))
+        } catch (error) {
+          createLogger('rh_mission_host').error('rh_mission.command_feedback_unconfirmed', {
+            execution_id: id, item_id: o.command.itemId, ...this.describeFailure(error) })
+        }
+      }
+    })
+  }
+
   private blockedResearcher(id: string) {
     const e = this.lookupExecution(id)
     const p = e?.turnProgress
@@ -2568,8 +2753,8 @@ export class ParticipantMissionHost {
     })
   }
 
-  /** A turn is an inference boundary. A root can wait for input. The
-   * responsible executive alone decides when to end a research assignment. */
+  /** An ordinary final ends a turn. Only a researcher can park for input.
+   * Leaders direct research continuously while their appointment is active. */
   private async researchTurn(execution: ParticipantExecutionRecord, boundary: ParticipantNativeExecution,
     actual: ManagedParticipantState, resumed: boolean): Promise<void> {
     const { executionId: id, nativeThreadId: thread, nativeCustodyId: custodyId } = execution
@@ -2609,7 +2794,7 @@ export class ParticipantMissionHost {
     // Compare again at publication. A decision, direction or pause can
     // arrive during every await here.
     const mark = async (progress: TurnProgress) => {
-      const phase = progress.state === 'active' || progress.state === 'waiting' ? 'running' : 'materialized'
+      const phase = progress.state === 'active' ? 'running' : 'materialized'
       // A live turn can emit many helper or tool notifications. Its changing
       // counters belong to observation, not a new durable scheduler decision.
       // Parking, drain and closure still obtain their own complete readbacks.
@@ -2651,8 +2836,10 @@ export class ParticipantMissionHost {
     delete progress.reason
     const previous = actual.latestTurn
     const turnId = actual.activeTurnId ?? previous?.id
-    if (progress.decision && (progress.decision.turnId !== turnId || progress.decision.scope !== scope()
-        || progress.revisionPending)) delete progress.decision
+    // Only a pre-upgrade researcher finish can still be attached. It has no
+    // force on another turn, a revised assignment or an active appointment.
+    if (progress.decision && (e.role !== 'researcher' || progress.decision.turnId !== turnId
+        || progress.decision.scope !== scope() || progress.revisionPending)) delete progress.decision
     if (actual.uncertainInputs.length) return mark({ ...progress, state: 'uncertain', reason: 'unresolved_owner_input' })
     if (progress.authorizedResume !== turnId || actual.activeTurnId) delete progress.authorizedResume
     if (resumed && !actual.activeTurnId && (previous?.status === 'interrupted' || previous?.quotaFailure)) progress.authorizedResume = previous.id
@@ -2660,7 +2847,7 @@ export class ParticipantMissionHost {
     // A refused tool never ran. Its counter persists after release and cannot drain.
     // An opening without a native predecessor still needs a pristine session.
     // A helper capture has an immutable observation ID and no root turn binding.
-    // Keep the full pending count for wait, recovery, retirement and shutdown.
+    // Keep the full pending count for recovery, retirement and shutdown.
     const capturesOnly = previous?.status === 'completed' && !progress.decision && !progress.revisionPending
       && actual.pendingOwnerOperations === actual.pendingHelperCaptures
     if ((actual.pendingOwnerOperations && !capturesOnly) || actual.control!.activeOwnerOperations || actual.control!.admittedTools
@@ -2672,7 +2859,6 @@ export class ParticipantMissionHost {
       delete progress.delay
       if (progress.decision) {
         if (!drainedResearchWork(e, actual)) return mark({ ...progress, state: 'draining', reason: 'decision_awaits_settled_work' })
-        if (progress.decision.action === 'wait') return mark({ ...progress, state: 'waiting' })
         // A pre-upgrade finish that never settled cannot retire the worker.
         // Preserve the original operation receipt and proceed on this thread.
         delete progress.decision
@@ -2701,13 +2887,22 @@ export class ParticipantMissionHost {
     if (event === 'next' && previous && progress.last?.event === 'next'
         && progress.last.turnId === previous.id && progress.last.scope === pending.scope) {
       const recent = this.recentReplies.get(id)
-      if (e.role === 'researcher' && recent?.repliesOnly(previous.id, pending.text)) {
-        pending.text += ' Consecutive ordinary requests have ended in replies alone. A reply here cannot notify the executive. Pursue useful work in scope. If you need direction, convey the outcome and specific need to the responsible executive once and use rh_mission_organization {"operation":"continuation","input":{"action":"wait","reason":"..."}} with your actual reason.'
+      if (continuingRole(e.role) && recent?.repliesOnly(previous.id, pending.text)) {
+        pending.text += repeatedReplyHint(e.role)
       } else if (recent?.matches(previous.id, pending.text)) {
         pending.text += ' Your last two observed replies were identical. Recheck the current assignment and any outstanding work before responding. If blocked, communicate the specific need to its owner.'
       }
     }
     if (reminder) pending.text += reminder
+    // Only the changing observations below are equivalent for repetition.
+    // A corrective hint or reminder changes the request and breaks the streak.
+    const ordinaryText = pending.text
+    const attention = event === 'next' ? this.executiveCoverage.attention(e) : undefined
+    if (attention) pending.text += attention.text
+    if (event === 'next' && e.role === 'role1') {
+      const view = this.missionObservation(e)
+      if (view) pending.text += ' Mission observation. ' + JSON.stringify(view)
+    }
     if (pending.deliveryId === progress.last?.deliveryId) {
       return mark({ ...progress, state: 'blocked', reason: 'previously_continued_predecessor' })
     }
@@ -2728,6 +2923,9 @@ export class ParticipantMissionHost {
         })
         admitted = await (control.admitTurn ? control.admitTurn(reserve) : control.admit(reserve))
         if (admitted && reminder) family.reminderAdmitted()
+        if (admitted && event === 'next' && e.role !== 'researcher') {
+          this.recentReplies.get(id)?.admittedObservation(pending.text, ordinaryText, pending.scope)
+        }
         return admitted
       } catch (error) {
         if (error instanceof ParticipantAdmissionDeniedError) return false
@@ -2765,6 +2963,7 @@ export class ParticipantMissionHost {
       if (e.turnProgress?.pending) await mark({ ...e.turnProgress, state: 'uncertain', reason: 'native_turn_unconfirmed' })
       return
     }
+    attention?.presented()
     // One edge per scheduler pass. Even a turn that completed before the
     // native acknowledgement will be reconsidered on its own observation.
     e = current()
@@ -3215,7 +3414,10 @@ export class ParticipantMissionHost {
             }
           }
         } else {
-          output = await timeParticipantStage(timings, 'communication', () => this.requireTools().communicate(messageRequest, binding, timings))
+          output = await timeParticipantStage(timings, 'communication', () => this.requireTools().communicate(messageRequest, binding, timings, helper))
+          if (!helper && messageRequest.operation === 'usage' && !output.error && execution.role === 'researcher') {
+            output = { ...output, ...this.localSupervision(execution) }
+          }
         }
       } else if (call.tool === 'rh_mission_calculation') {
         const invalidRead = calculationReadFieldError(argumentsObject)
@@ -3265,18 +3467,18 @@ export class ParticipantMissionHost {
           output = await this.executePeerDiscuss(execution, binding, call, input, helper, context.signal, timings)
         } else if (operation === 'read' || operation === 'list') {
           output = await this.bridge.readOrganization({ ...input, mode: operation }, binding, context.signal)
+          // Native helpers read under the parent binding. Keep Case navigation
+          // available, but return the opening selector only to Role1 itself.
+          if (helper && operation === 'list' && input.kind === 'research_decisions' && output.candidate_ref !== undefined) {
+            output = { ...output }
+            delete output.candidate_ref
+          }
           if (operation === 'list' && input.kind === 'research_coverage' && Array.isArray(output.records)
               && (execution.role === 'role1' || execution.role === 'executive')) {
             // Keep the Store's snapshot and ordering intact. In particular,
             // "running" alone cannot tell the executive which roots need input.
-            for (const record of output.records) {
-              const row = object(record, 'research coverage row')
-              if (row.role !== 'researcher' || row.kind !== 'assignment' || typeof row.id !== 'string'
-                  || typeof row.holder_participant_id !== 'string' || typeof row.responsibility_id !== 'string') continue
-              const progress = this.state.coverageContinuation(row.holder_participant_id, row.responsibility_id, row.id,
-                current => this.currentResponsibility(current))
-              if (progress) row.host_continuation = progress
-            }
+            if (!helper) await this.executiveCoverage.details(output.records, execution)
+            else this.executiveCoverage.helperDetails(output.records, execution)
           }
         } else if (operation === 'preview_opening') {
           output = await this.previewOpening(input, binding, originalId, context.signal, timings)
@@ -3361,6 +3563,12 @@ export class ParticipantMissionHost {
               : original
             if (submission) output.original_submission = submission
           }
+          // The recovered receipt is immutable, even when an assignment or
+          // office it describes now has different instructions or a new holder.
+          if (output.state === 'organization_operation_recorded'
+              || (own?.request as JsonObject | undefined)?.tool === 'rh_mission_organization') {
+            output.direction_context = { meaning: 'This is the original operation outcome. For current direction, read the affected assignment or responsibility without a revision. Follow the current holder and applicable holds.' }
+          }
         } else if ((operation === 'assign_work' || operation === 'establish_investigation')
             && Object.hasOwn(input, 'routine_succession') && typeof input.routine_succession !== 'boolean') {
           output = { status: 'rejected', operation_id: originalId,
@@ -3412,9 +3620,15 @@ export class ParticipantMissionHost {
             } else {
               authorizedRunId = gate.authorizedRunId
               output = await this.requireControl().admit(action, 'ordered', timings)
+              if (!helper && !output.error) {
+                const observation = this.missionObservation(execution)
+                if (observation) output = { ...output, mission_observation: observation }
+                // Include leadership attention with the original response below.
+              }
             }
           } else {
             output = read ? await action() : await this.requireControl().admit(action, material ? 'scientific_material' : 'ordered', timings)
+            if (raw.operation === 'orient' && !helper && !output.error) await this.orientExecutive(output, execution)
             if (
               raw.operation === 'orient' &&
               !helper &&
@@ -3470,6 +3684,21 @@ export class ParticipantMissionHost {
       if (call.tool === 'rh_mission_calculation' && admittedRequestDigest !== null) output = { ...output,
         custody_reference: { reference: `participant-operation:${executionId}#${originalId}`, identity: `sha256:${admittedRequestDigest}` } }
       const success = output.error === null || output.error === undefined
+      // A long-running leader can receive a new assignment update during one turn.
+      // Preserve all tool metadata and the original response on replay. Never
+      // append text to JSON or to a signed scientific or transport page.
+      let attention: ReturnType<ExecutiveCoverage['attention']>
+      if (success && !helper && (execution.role === 'role1' || execution.role === 'executive')) {
+        const op = argumentsObject.operation ?? argumentsObject.mode
+        const strategy = call.tool === 'rh_mission' && op === 'record_strategy'
+        if ((call.tool === 'rh_mission_organization' && op !== 'original_operation')
+            || (call.tool === 'rh_mission_message' && ['list', 'read', 'send', 'attention_note'].includes(String(op)))
+            || (call.tool === 'rh_mission_inspect' && op === 'organization')
+            || strategy || (call.tool === 'rh_mission' && op === 'orient')) {
+          attention = this.executiveCoverage.attention(execution, strategy ? 'strategy' : 'during')
+          if (attention) output = { host_supervision_attention: attention.text.trim(), ...output }
+        }
+      }
       if (!readOnly) {
         await timeParticipantStage(timings, 'response_custody', () => this.operations.complete(originalId, binding, originalRequest, output, success))
         responseRecorded = true
@@ -3527,6 +3756,17 @@ export class ParticipantMissionHost {
         if (success && launchDirective) reply.nativeCalculationLaunch = launchDirective
         return reply
       })
+      attention?.presented()
+      if (success && execution.role === 'role1' && call.tool === 'rh_mission_organization'
+          && argumentsObject.operation === 'list') {
+        // Successful projection establishes that a page was prepared. No
+        // inference about what the reader received or understood follows.
+        const current = this.state.executionForPoll(executionId)
+        if (current && current.nativeCustodyId === execution.nativeCustodyId &&
+            this.executiveCoverage.observesMission(current)) {
+          this.scientificReading.observe(current, call.threadId, argumentsObject.input, output)
+        }
+      }
       if (discoveryRequest && success) await this.discoveryContinuations.delivered(discoveryRequest, output, recipient)
       finishResearchRead?.()
       return result
@@ -3759,7 +3999,114 @@ export class ParticipantMissionHost {
     return [...ids]
   }
 
-  private async changeOrganization(request: Parameters<ParticipantMissionOwnerBridge['executeOrganizationOperation']>[0], binding: ParticipantBinding,
+  // Place existing work without waiting on an executive or making
+  // scientific calls part of the staffing loop.
+  private teamNextCheck = 0
+  private teamFailures = 0
+  private teamObservation: JsonObject = { state: 'not_observed' }
+
+  /** Core validates authority inside its transaction. The Host separately
+   * confines the scheduler to placements which change no work or lifecycle. */
+  private teamProposalMatches(request: ParticipantDirectionRecord['request'], proposal: JsonObject): boolean {
+    if (proposal.mission_id !== this.config.missionId || proposal.operation_id !== request.operation_id
+        || proposal.operation !== request.operation || proposal.state !== 'proposed_only'
+        || !Array.isArray(proposal.proposed_changes) || !proposal.proposed_changes.length) throw new Error('Unbound automatic supervision proposal')
+    const establishing = request.operation === 'provision_supervisor'
+    const ids = new Set<string>()
+    for (const item of proposal.proposed_changes) {
+      const row = object(item, 'supervision row')
+      const kind = text(row.record_kind, 'supervision kind'), id = text(row.record_id, 'supervision id')
+      const doc = object(row.document, 'supervision body')
+      const key = kind + ':' + id, current = this.organization.get(key)
+      if (ids.has(key) || doc.record_id !== id || doc.record_kind !== kind || doc.mission_id !== this.config.missionId) throw new Error('Foreign or repeated supervision change')
+      ids.add(key)
+      if (establishing) {
+        if (!['responsibility', 'participant', 'launch'].includes(kind) || request.input[kind + '_id'] !== id
+            || row.expected_revision !== null || row.expected_payload_digest !== null) throw new Error('Unexpected automatic office creation')
+        if (current) return false
+      } else {
+        if (!current || row.expected_revision !== current.revision || row.expected_payload_digest !== current.payload_digest) return false
+        if ((kind !== 'participant' && kind !== 'assignment') || current.document.responsibility_id !== request.input.source_responsibility_id
+            || doc.responsibility_id !== request.input.destination_responsibility_id) throw new Error('Automatic placement escaped its family')
+        const allowed = kind === 'participant' ? ['responsibility_id'] : ['responsibility_id', 'supervision', 'last_direction_by', 'reason']
+        for (const field of new Set([...Object.keys(current.document), ...Object.keys(doc)])) {
+          if (!allowed.includes(field) && !isDeepStrictEqual(current.document[field], doc[field])) throw new Error('Automatic placement changed work or identity')
+        }
+      }
+    }
+    if (establishing ? ids.size !== 3 : supervisionRoots(request.input).some(id => !ids.has('assignment:' + id))) throw new Error('Incomplete automatic supervision proposal')
+    return isDeepStrictEqual(this.automaticTeamPlan(), { operation: request.operation, input: request.input })
+  }
+
+  private confirmTeamOutcome(record: ParticipantDirectionRecord, committed: JsonObject): void {
+    if (record.binding !== null) return
+    const proposal = object(record.plan?.preflight.owner_result, 'private placement proposal')
+    if (!Array.isArray(committed.changes) || !Array.isArray(proposal.proposed_changes)
+        || committed.changes.length !== proposal.proposed_changes.length
+        || !isDeepStrictEqual(committed.result, proposal.proposed_result)) throw new Error('Mismatched automatic supervision outcome')
+    for (const [i, change] of committed.changes.entries()) {
+      const expected = object(proposal.proposed_changes[i], 'planned team change')
+      const now = object(change, 'committed team change')
+      if (now.record_kind !== expected.record_kind || now.record_id !== expected.record_id
+          || now.revision !== (expected.expected_revision === null ? 1 : Number(expected.expected_revision) + 1)
+          || !isDeepStrictEqual(now.document, expected.document)) throw new Error('Mismatched automatic supervision member')
+    }
+  }
+
+  private teamSnapshot: JsonObject = { distribution: 'not_observed' }
+  private automaticTeamPlan(): TeamBalanceRequest | undefined {
+    if (this.config.projectId !== COLLATZ_PROJECT_ID || this.closing || this.stopping
+        || this.closeoutAssignmentId !== null || this.missionTerminal !== null || this.requireControl().blocked()) return
+    const { request, observation } = observeTeamBalance(this.config.missionId, this.organization, id => this.state.executionForPoll(id),
+      e => this.starts.has(e.executionId) || this.parks.has(e.executionId)
+        || this.directionBlocks(e) || this.calculationRegistrationHolds.has(e.executionId)
+        || this.nativeReleases.has(e.executionId) || this.helperRetirementsPending.has(e.executionId))
+    this.teamSnapshot = { ...observation, observed_at: new Date().toISOString() }
+    return request
+  }
+
+  private scheduleTeams() {
+    if (this.config.projectId !== COLLATZ_PROJECT_ID || this.missionTerminal || this.closeoutAssignmentId !== null
+        || this.teamNextCheck > Date.now() || this.work.has('team-structure')
+        || this.pendingDirections.size || this.preparingDirections.size || this.activeDirections.size) return
+    this.queue('team-structure', async () => {
+      let request: ParticipantDirectionRecord['request'] | undefined
+      try {
+        // A temporarily unavailable family may return without a head change.
+        this.teamNextCheck = Date.now() + 15_000
+        const next = this.automaticTeamPlan()
+        if (!next) {
+          this.teamObservation = { state: 'no_eligible_change', checked_at: new Date().toISOString() }
+          this.teamFailures = 0
+          return
+        }
+        request = { operation_id: operationId(this.config.missionId, randomUUID()), ...next }
+        this.activeDirections.add(request.operation_id)
+        const result = await this.changeOrganization(request, null, new AbortController().signal)
+        this.teamObservation = { state: result.status, operation: request.operation, operation_id: request.operation_id,
+          checked_at: new Date().toISOString(), ...(result.error ? { error: result.error } : {}) }
+        this.teamFailures = 0
+        this.teamNextCheck = result.status === 'completed' ? 0 : Date.now() + 1500
+      } catch (error) {
+        // A missing reply leaves the original in direction custody. Its
+        // outcome must be resolved before any new team plan is admitted.
+        this.teamFailures++
+        const pending = !!request && this.pendingDirections.has(request.operation_id)
+        this.teamObservation = { state: pending ? 'settling_original' : 'check_failed', operation: request?.operation,
+          operation_id: request?.operation_id, checked_at: new Date().toISOString(), consecutive_failures: this.teamFailures }
+        this.teamNextCheck = Date.now() + Math.min(60_000, 1000 * 2 ** Math.min(this.teamFailures, 6))
+        process.stderr.write(JSON.stringify({ subsystem: 'participant_team_check', ...this.describeFailure(error) }) + '\n')
+      } finally {
+        if (request) {
+          this.activeDirections.delete(request.operation_id)
+          process.stderr.write(JSON.stringify({ subsystem: 'participant_team_change', ...this.teamObservation }) + '\n')
+          this.wake()
+        }
+      }
+    })
+  }
+
+  private async changeOrganization(request: Parameters<ParticipantMissionOwnerBridge['executeOrganizationOperation']>[0], binding: ParticipantBinding | null,
     signal: AbortSignal, timings?: ParticipantTimings): Promise<JsonObject> {
     try {
       return await timeParticipantStage(timings, 'organization_change', () => this.commitOrganization(request, binding, signal, timings))
@@ -3775,20 +4122,24 @@ export class ParticipantMissionHost {
   private overlapsSupervision(request: ParticipantDirectionRecord['request']): boolean {
     const intersects = (prior: ParticipantDirectionRecord['request']) => {
       if (prior.operation_id === request.operation_id) return false
-      const [move, other] = request.operation === 'transfer_supervision' ? [request, prior] : [prior, request]
-      if (move.operation !== 'transfer_supervision') return false
+      const [move, other] = supervisionMove(request.operation) ? [request, prior] : [prior, request]
+      if (!supervisionMove(move.operation)) return false
       const input = other.input
       const scope = input.target_kind === 'responsibility' ? input.target_id : input.investigation_id
       if (scope !== undefined && [move.input.source_responsibility_id, move.input.destination_responsibility_id,
         role1ResponsibilityId(this.config.missionId)].includes(scope)) return true
-      let assignment = input.target_kind === 'assignment' ? input.target_id
-        : other.operation === 'assign_work' ? input.parent_assignment_id : input.assignment_id
-      const seen = new Set<string>()
-      while (typeof assignment === 'string') {
-        if (assignment === move.input.assignment_id) return true
-        if (seen.has(assignment)) throw new Error('Assignment ancestry is cyclic')
-        seen.add(assignment)
-        assignment = this.organization.get('assignment:' + assignment)?.document.parent_assignment_id
+      const moving = new Set(supervisionRoots(move.input))
+      const paths = supervisionMove(other.operation) ? supervisionRoots(input)
+        : [input.target_kind === 'assignment' ? input.target_id
+          : other.operation === 'assign_work' ? input.parent_assignment_id : input.assignment_id]
+      for (let assignment of paths) {
+        const seen = new Set<string>()
+        while (typeof assignment === 'string') {
+          if (moving.has(assignment)) return true
+          if (seen.has(assignment)) throw new Error('Assignment ancestry is cyclic')
+          seen.add(assignment)
+          assignment = this.organization.get('assignment:' + assignment)?.document.parent_assignment_id
+        }
       }
       return false
     }
@@ -3797,17 +4148,35 @@ export class ParticipantMissionHost {
     return false
   }
 
-  private async commitOrganization(request: Parameters<ParticipantMissionOwnerBridge['executeOrganizationOperation']>[0], binding: ParticipantBinding,
+  private async commitOrganization(request: Parameters<ParticipantMissionOwnerBridge['executeOrganizationOperation']>[0], binding: ParticipantBinding | null,
     signal: AbortSignal, timings?: ParticipantTimings): Promise<JsonObject> {
     // This is a no-effect owner derivation with current authority and exact
     // revisions. Inspection permission alone never licenses a native hold.
-    const proposed = await timeParticipantStage(timings, 'bridge_call', () => this.bridge.readOrganization({ mode: 'prepare_operation', request }, binding, signal))
+    const placement = binding === null
+    if (placement !== (request.operation === 'provision_supervisor' || request.operation === 'balance_supervision')
+        || (placement && this.config.projectId !== COLLATZ_PROJECT_ID)) throw new Error('Organization direction has no matching authority')
+    const proposed = await timeParticipantStage(timings, 'bridge_call', () => this.bridge.readOrganization({
+      mode: placement ? 'prepare_host_operation' : 'prepare_operation', request }, binding ?? undefined, signal))
     if (proposed.state === 'not_prepared') {
       if (proposed.operation_id !== request.operation_id || proposed.operation !== request.operation
           || proposed.mission_id !== this.config.missionId) {
         throw new Error('Organization owner returned a mismatched refusal')
       }
       const issue = object(proposed.error, 'organization refusal')
+      if (placement) {
+        const reasons = request.operation === 'balance_supervision' ? ['stale_target', 'succession_pending'] : ['identity_in_use', 'succession_pending']
+        if (issue.code !== 'mission_organization_conflict' || issue.outcome !== 'not_executed'
+            || !reasons.includes(String(issue.reason))) throw new Error('Unknown placement refusal')
+        return { status: 'rejected', operation_id: request.operation_id, error: issue }
+      }
+      if (researcherDirectionRefusal(request, issue)) {
+        return { status: 'rejected', operation_id: request.operation_id,
+          error: { code: issue.code, reason: issue.reason, outcome: 'not_executed' },
+          owner_read: originalOperationRead(request.operation_id),
+          meaning: issue.reason === 'role1_required'
+            ? 'No change was made. Only Role1 can end or restore a researcher’s service or replace the holder. Bring Role1 the current assignment, evidence and reason for the recommendation. Continue useful work under existing directions.'
+            : 'No change was made. Ask the current executive or Role1 to decide the temporary suspension or resumption. Respect existing holds.' }
+      }
       if (request.operation === 'transfer_supervision') {
         if (issue.code !== 'mission_organization_conflict' || issue.outcome !== 'not_executed'
             || issue.reason !== 'stale_target') throw new Error('Organization owner returned an unknown supervision refusal')
@@ -3816,12 +4185,14 @@ export class ParticipantMissionHost {
         return { status: 'rejected', operation_id: request.operation_id,
           error: { code: issue.code, reason: issue.reason, outcome: 'not_executed' },
           owner_read: originalOperationRead(request.operation_id),
-          meaning: 'The assignment or an executive responsibility has changed. Read all three current records, reconsider the obligations and shared work, and use the new revision and payload_digest of each if still warranted.',
-          correction: { read_calls: [read('assignment', request.input.assignment_id),
+          meaning: 'An assignment or an executive responsibility has changed. No family moved. Read the current records, reconsider the obligations and shared work, and use the new revision and payload_digest of each if still warranted.',
+          correction: { read_calls: [...supervisionRoots(request.input).map(id => read('assignment', id)),
             read('responsibility', request.input.source_responsibility_id), read('responsibility', request.input.destination_responsibility_id)] } }
       }
-      if (request.operation === 'set_work_state' || request.operation === 'prepare_successor') {
-        const { target_kind: kind, target_id: id } = request.input
+      if (request.operation === 'set_work_state' || request.operation === 'prepare_successor' ||
+          (request.operation === 'revise_assignment' && issue.code === 'mission_organization_conflict')) {
+        const { target_kind: kind, target_id: id } = request.operation === 'revise_assignment'
+          ? { target_kind: 'assignment', target_id: request.input.assignment_id } : request.input
         if (issue.code !== 'mission_organization_conflict' || issue.outcome !== 'not_executed'
             || !(issue.reason === 'stale_target' || (request.operation === 'prepare_successor' && issue.reason === 'identity_in_use'))
             || (kind !== 'assignment' && kind !== 'responsibility') || typeof id !== 'string' || !id.trim()) {
@@ -3856,6 +4227,8 @@ export class ParticipantMissionHost {
       error: { code: 'mission_organization_conflict', reason: 'overlapping_supervision', outcome: 'not_executed' },
       owner_read: originalOperationRead(request.operation_id),
       meaning: 'Another direction is settling on this supervision path. No hold or change was requested for this call. Recheck the current assignment and executive responsibilities before deciding whether to submit a new direction.' }
+    if (placement && !this.teamProposalMatches(request, proposed)) return { status: 'rejected', operation_id: request.operation_id,
+      error: { code: 'mission_organization_conflict', reason: 'placement_changed', outcome: 'not_executed' } }
     this.preparingDirections.set(request.operation_id, request)
     const targets: JsonObject[] = []
     // A pure supervision change moves the Core authorization path atomically.
@@ -3867,7 +4240,7 @@ export class ParticipantMissionHost {
       const kind = text(change.record_kind, 'proposed kind'), id = text(change.record_id, 'proposed identity')
       const before = this.organization.get(`${kind}:${id}`)?.document
       const after = object(change.document, 'proposed document')
-      if (request.operation === 'transfer_supervision' && kind === 'participant' && after.status === 'active') {
+      if (supervisionMove(request.operation) && kind === 'participant' && after.status === 'active') {
         const execution = this.state.executionForPoll(text(after.execution_id, 'materialized supervision member'))
         // A blocked participant awaiting handoff must retain the exact
         // supervising authority observed at the two held cuts. This refusal
@@ -3882,7 +4255,7 @@ export class ParticipantMissionHost {
       }
       if (!before) continue
       const fields = kind === 'participant' ? ['status'] : kind === 'assignment' ? ['instructions', 'lifecycle', 'formal_scope'] : kind === 'responsibility' ? ['mandate', 'lifecycle'] : []
-      if (request.operation !== 'transfer_supervision'
+      if (!supervisionMove(request.operation)
           && fields.some(field => JSON.stringify(before[field]) !== JSON.stringify(after[field]))) targets.push({ kind, id })
     }
     const affected = this.executions().filter(execution => targets.some(target => this.scopeIncludes(execution, String(target.kind), String(target.id))))
@@ -3902,9 +4275,13 @@ export class ParticipantMissionHost {
     try {
       await this.holdDirection(planned)
       const committed = await this.requireControl().admit(() => {
+        // A changed family, appointment, control restriction or succession
+        // while queued settles as never dispatched under the original id.
+        if (placement && !this.teamProposalMatches(request, proposed)) throw new Error('Placement changed before dispatch')
         this.directionsNotDispatchedHere.delete(request.operation_id)
-        return timeParticipantStage(timings, 'bridge_call', () => this.bridge.executeOrganizationOperation(request, binding, false, signal))
+        return timeParticipantStage(timings, 'bridge_call', () => this.bridge.executeOrganizationOperation(request, binding ?? undefined, placement, signal))
       }, 'ordered', timings)
+      this.confirmTeamOutcome(planned, committed)
       const original = await this.directions.committed(request.operation_id, committed)
       this.pendingDirections.set(request.operation_id, original)
       this.applyChanges(committed)
@@ -3937,7 +4314,8 @@ export class ParticipantMissionHost {
     const original = record.original_result
     if (!original || !Array.isArray(original.changes)) return
     this.applyChanges(original)
-    const deliveries = await this.requireTools().organizationChanged({ operationId: record.operation_id, operation: record.request.operation, changes: original.changes })
+    const deliveries = await this.requireTools().organizationChanged({ operationId: record.operation_id, operation: record.request.operation,
+      ...(record.binding === null ? { binding: null } : {}), changes: original.changes, request: record.request, result: original.result })
     const dispositions: JsonObject[] = []
     for (const id of this.directionExecutions(record)) {
       let execution = this.lookupExecution(id)
@@ -3982,7 +4360,6 @@ export class ParticipantMissionHost {
           await this.state.updateExecution(id, stored => {
             const p = stored.turnProgress!
             delete p.decision
-            if (p.state === 'waiting') p.state = 'starting'
             p.revisionPending = true
             stored.updatedAt = new Date().toISOString()
           })
@@ -4017,6 +4394,11 @@ export class ParticipantMissionHost {
       const organization = object(envelope.organization, 'original organization receipt')
       const original: JsonObject = { status: 'completed', operation_id: record.operation_id, operation: record.request.operation,
         result: organization.result, changes: organization.changes ?? envelope.changes ?? [] }
+      if (record.binding === null && (recovered.original_binding !== null || recovered.operation_id !== record.operation_id
+          || recovered.mission_id !== this.config.missionId || organization.binding !== null || organization.mission_id !== this.config.missionId)) {
+        throw new Error('Unbound automatic placement receipt')
+      }
+      this.confirmTeamOutcome(record, original)
       const committed = await this.directions.committed(record.operation_id, original)
       this.pendingDirections.set(record.operation_id, committed)
       await this.applyDirection(committed)
@@ -5422,6 +5804,8 @@ export class ParticipantMissionHost {
       if (this.boundaries.get(id) !== boundary) throw new Error('Participant native binding changed during release')
       this.recentReplies.delete(id)
       this.researchBlocks.delete(id)
+      this.commandFeedback.forget(id)
+      this.researchHealth.forget(id)
       this.boundaries.delete(id)
       this.boundAssignmentInstructions.delete(id)
       this.suspendRecheckBackoff.delete(id)
@@ -5583,6 +5967,8 @@ export class ParticipantMissionHost {
       if (await this.recordNativeCompletion(execution, actual)) return
       if (continuing && execution.phase !== 'completed' && !this.starts.has(execution.executionId)) {
         this.researchReadDue.set(execution.executionId, Date.now() + 60_000)
+        this.researchHealth.observe(actual)
+        this.observeCommands(execution, boundary, actual)
         await this.researchTurn(execution, boundary, actual, false)
         return
       }
@@ -5633,7 +6019,7 @@ export class ParticipantMissionHost {
     const old = retired()
     if (!old?.transferOperationId) return null
     const direction = await this.directions.read(old.transferOperationId)
-    const proof = await readVerifiedWorkerTransfer(this.config.missionId, this.bridge, direction, old)
+    const proof = await readVerifiedWorkerTransfer(this.config.missionId, this.bridge, direction, old, id => this.directions.read(id))
     if (!proof || !retired()) return null
     const helperRecovery = parked ? await readVerifiedHelperRecovery(old, parked,
       deliveryId => this.operations.readIfAdmitted(deliveryId, this.binding(old))) : null
@@ -5658,7 +6044,7 @@ export class ParticipantMissionHost {
         || after.pendingStoppedRecovery || !currentResearchBinding(after, actual) || actual.lifecycle !== 'active'
         || actual.readErrors.length || actual.uncertainInputs.length || actual.control?.held !== false
         || after.turnProgress?.pending || after.turnProgress?.delay
-        || (after.turnProgress?.state !== 'active' && after.turnProgress?.state !== 'waiting')) return null
+        || after.turnProgress?.state !== 'active') return null
     const c = actual.control
     const quiet = actual.activeTurnId && actual.activeTurnId === actual.latestTurn?.id && actual.latestTurn.status === 'inProgress'
       && c.activeInference === 0 && c.waitingInference === 0 && c.familyActiveInference === 0 && c.familyWaitingInference === 0
@@ -5671,8 +6057,10 @@ export class ParticipantMissionHost {
   async readStatus(): Promise<JsonObject> {
     return { schema_version: 'workstation_control.rh_participant_host_status.v1', mission_id: this.config.missionId,
       restriction_active: this.control?.blocked() ?? true, stopping: this.stopping,
+      ...(this.config.projectId === COLLATZ_PROJECT_ID ? { team_placement: { roster: this.teamSnapshot, latest: this.teamObservation } } : {}),
       executions: this.executions().map(({ request: _request, openingPortions: _portions,
-        closedNativeCustodies, nativeCodeModeCollections, nativeHelpers, ...record }) => ({ ...record,
+        closedNativeCustodies, nativeCodeModeCollections, nativeHelpers, pendingHandbacks: _pending, reportedHandback: _reported,
+        retainedWait: _retained, ...record }) => ({ ...record,
         ...this.supervisionStatus(record),
         ...(record.turnProgress ? { turnProgress: operationalProgress(record.turnProgress) } : {}),
         requestBindingMetadata: participantRequestBindingMetadata(_request),
@@ -5795,6 +6183,7 @@ export class ParticipantMissionHost {
         await this.control?.refreshCapacity?.()
         for (const direction of this.pendingDirections.values()) if (!this.activeDirections.has(direction.operation_id)) this.queue(`direction:${direction.operation_id}`, () => this.reconcileDirection(direction))
         if (!this.stopping && !this.requireControl().blocked()) {
+          this.scheduleTeams()
           for (const launch of this.organization.values()) {
             if (launch.record_kind === 'launch' && launch.document.state === 'authorized'
                 && (this.closeoutAssignmentId === null || launch.document.target_id === this.closeoutAssignmentId)) this.queue(`launch:${launch.record_id}`, () => this.launch(launch))
@@ -5852,6 +6241,7 @@ export class ParticipantMissionHost {
       }
     }))
     await this.toolOwners?.peerDiscuss?.close().catch(() => undefined)
+    await this.scientificReading.flush()
     await this.bridge.close?.()
   }
 }

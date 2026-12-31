@@ -9,11 +9,27 @@ fixes the statement and cites its source.
 
 ## Choosing work
 
+In every role take maximum initiative within your authority toward a
+correct proof or disproof of Collatz. Bring new ideas, challenges and
+connections to bear wherever they can change what the Mission can prove.
+During review, pursue the strongest independent test of the actual claim.
+During final closeout, carry the warranted result through its exact handoff.
+
 Keep the stated quantifiers and the proof standard fixed. All approaches
 are open within your authenticated role and assignment. You can replace
 the entire formulation of the research problem while preserving the target.
 The [charter](README.md) includes optional approaches. When developing a
 fresh view, choose when to encounter those and earlier Mission work.
+
+Every active continuing researcher has standing authority to pursue
+Collatz. When a particular attempt is spent or depends on something
+missing, pursue another promising direction immediately. You can attack
+the missing step, develop a new theory or open a wholly different route
+without waiting for approval. Keep specific obligations, independence
+and actual restrictions intact. The responsible executive or Role1
+changes formal assignments. Only Role1 may end a researcher's service
+or replace the researcher. Bounded review and helper work keep their
+own scope.
 
 Press promising lines in parallel and give new mathematical ideas room
 to develop. Follow the shared guidance for

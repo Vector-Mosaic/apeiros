@@ -10,9 +10,196 @@ import subprocess
 import sys
 import unittest
 
-ROOT = Path(os.environ.get("VM_RH_CALCULATION_ROOT", Path(__file__).resolve().parents[1])).resolve()
+ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from engineering import finite
+
+
+class Witnesses(unittest.TestCase):
+    def test_existence_even_with_unknowns_and_no_visit_after_hit(self):
+        def candidates():
+            yield 1
+            yield 2
+            yield 5
+            self.fail("continued after a verified hit")
+
+        seen = []
+
+        def check(x):
+            seen.append(x)
+            return (x*x + 1) % 13 == 0
+
+        result = finite.find_witness(candidates(), lambda x: None if x == 2 else x % 13 in (5, 8),
+                                     verify=check)
+        self.assertEqual((result.position, result.value, result.visited, result.unknown), (2, 5, 3, 1))
+        self.assertTrue(result.decided)
+        self.assertEqual(seen, [5])
+
+    def test_only_complete_misses_settle_exclusion(self):
+        for cases in ([], [False], [None, False], [None, None]):
+            result = finite.find_witness(cases, lambda x: x, verify=self.fail)
+            self.assertIsNone(result.position)
+            self.assertEqual(result.visited, len(cases))
+            self.assertEqual(result.unknown, cases.count(None))
+            self.assertEqual(result.decided, None not in cases)
+        # A position can itself be zero or the matched value None.
+        result = finite.find_witness([None], lambda x: True, verify=lambda x: x is None)
+        self.assertEqual((result.position, result.value), (0, None))
+        self.assertTrue(result.decided)
+
+    def test_unconfirmed_candidate_is_an_error(self):
+        for rejected in (None, False):
+            with self.assertRaisesRegex(ValueError, "position 1"):
+                finite.find_witness([3, 5], lambda x: x == 5, verify=lambda x: rejected)
+        for search, check in [(None, bool), (bool, None), (lambda _: 1, bool), (bool, lambda _: 1)]:
+            with self.assertRaises(TypeError):
+                finite.find_witness([5], search, verify=check)
+
+
+class Thresholds(unittest.TestCase):
+    def test_every_small_transition_and_empty_domain(self):
+        for start in (-7, 0, 5):
+            for stop in range(start, start + 42):
+                for cut in range(start, stop + 1):
+                    seen = []
+
+                    def test(x):
+                        self.assertTrue(start <= x < stop)
+                        self.assertNotIn(x, seen)
+                        seen.append(x)
+                        return x >= cut
+
+                    answer = finite.first_true(start, stop, test)
+                    self.assertTrue(answer.decided)
+                    self.assertEqual(answer.first, cut if cut < stop else None)
+                    self.assertEqual(answer.evaluations, tuple((x, x >= cut) for x in seen))
+                    if seen:
+                        self.assertEqual(seen[0], start)
+                    if len(seen) > 1:
+                        self.assertEqual(seen[1], start + 1)
+                    self.assertLessEqual(len(seen), 2 * (stop - start).bit_length() + 1)
+
+    def test_unknown_in_bracket_and_invalid_probes(self):
+        # An unresolved case below an observed hit prevents a minimality claim.
+        answer = finite.first_true(0, 100, lambda x: None if x == 3 else x >= 4)
+        self.assertEqual(answer.evaluations, ((0, False), (1, False), (2, False), (4, True), (3, None)))
+        self.assertFalse(answer.decided)
+        self.assertIsNone(answer.first)
+        for start, stop in [(True, 2), (2, 1), (0, 2.0)]:
+            with self.assertRaises(ValueError):
+                finite.first_true(start, stop, lambda x: True)
+        with self.assertRaises(TypeError):
+            finite.first_true(1, 1, None)
+        with self.assertRaises(TypeError):
+            finite.first_true(0, 10, lambda x: 0)
+        with self.assertRaises(ZeroDivisionError):
+            finite.first_true(0, 10, lambda x: 1 // x > 0)
+
+
+class PairVisits(unittest.TestCase):
+    def test_unequal_steps_origins_directions_and_empty_ranges(self):
+        domains = [range(start, stop, step) for start in (-10, -1, 0, 5, 10)
+                   for stop in (-9, 0, 3, 10) for step in (-6, -2, -1, 1, 3, 5, 8)]
+        for a, b in itertools.product(domains, repeat=2):
+            self.assertEqual(finite.pair_visits(a, b), len(a) * len(b))
+            self.assertEqual(finite.pair_visits(a, b, increasing=True),
+                             sum(i < j for i in a for j in b), (a, b))
+
+    def test_beyond_machine_integer_length_and_deep_stride_reduction(self):
+        n = 10**100
+        a = range(-n, 0)
+        b = range(-1, -n - 1, -1)
+        self.assertEqual(finite.pair_visits(a, b), n*n)
+        self.assertEqual(finite.pair_visits(a, b, increasing=True), n * (n - 1) // 2)
+        self.assertEqual(finite.pair_visits(range(-2*n, 0, 2), range(-1, -2*n, -2), increasing=True),
+                         n * (n + 1) // 2)
+        # For coprime dx and dy, the two grids share only the origin here.
+        # Reflection i -> dy-i, j -> dx-j swaps the interior inequalities.
+        dx, dy = 1, 1
+        for _ in range(300):
+            dx, dy = dy, dx + dy
+        self.assertEqual(finite.pair_visits(range(0, dx*dy, dx), range(0, dx*dy, dy), increasing=True),
+                         dx - 1 + (dy - 1) * (dx - 1) // 2)
+        for a, b in (([1], range(2)), (range(2), None)):
+            with self.assertRaises(TypeError):
+                finite.pair_visits(a, b)
+        with self.assertRaises(TypeError):
+            finite.pair_visits(range(0), range(0), increasing=1)
+
+
+class IndexedPairs(unittest.TestCase):
+    def test_each_short_word_pair_against_nested_loops(self):
+        words = [word for k in range(4) for word in itertools.product((0, 1), repeat=k)]
+        for left, right in itertools.product(words, repeat=2):
+            direct = tuple((i, j) for i, x in enumerate(left) for j, y in enumerate(right) if x == y)
+            for limit in (0, 1, 3, 10):
+                pairs = finite.indexed_pairs(iter(left), iter(right), witnesses=limit)
+                self.assertEqual(pairs.count, len(direct))
+                self.assertEqual(pairs.witnesses, direct[:limit])
+                self.assertEqual(pairs.cartesian, len(left) * len(right))
+                self.assertEqual((pairs.indexed, pairs.probed, pairs.distinct_keys),
+                                 (len(right), len(left), len(set(right))))
+
+    def test_high_multiplicity_and_hash_collisions(self):
+        # -1 and -2 collide in CPython but their keys differ.
+        pairs = finite.indexed_pairs([-1, -2, -1], [-2, -1], witnesses=3)
+        self.assertEqual(pairs.witnesses, ((0, 1), (1, 0), (2, 1)))
+        repeated = [7] * 10_000
+        pairs = finite.indexed_pairs(repeated, repeated, witnesses=2)
+        self.assertEqual(pairs.count, 100_000_000)
+        self.assertEqual(pairs.witnesses, ((0, 0), (0, 1)))
+        self.assertEqual(pairs.distinct_keys, 1)
+
+    def test_reject_unknown_unusable_and_ambiguous_data(self):
+        for n in (-1, True, 1.5):
+            with self.assertRaises(ValueError):
+                finite.indexed_pairs([], [], witnesses=n)
+        with self.assertRaises(TypeError):
+            finite.indexed_pairs([[]], [1])
+        with self.assertRaises(TypeError):
+            finite.indexed_pairs([], [], right_key="invalid")
+        for unknown in (None, float("nan"), (1, None), (0, (float("nan"),)), frozenset((None,)),
+                        finite.SKIP, (finite.SKIP,)):
+            with self.assertRaises(ValueError):
+                finite.indexed_pairs([1], [unknown])
+            with self.assertRaises(ValueError):
+                finite.indexed_pairs([unknown], [1])
+        same = iter([0, 1, 2])
+        with self.assertRaises(ValueError):
+            finite.indexed_pairs(same, same)
+
+
+class ForwardPairs(unittest.TestCase):
+    def test_all_small_filtered_streams_against_direct_pairs(self):
+        # Independent of key equality, each row can be eligible on neither,
+        # either or both sides. Equal-valued rows have distinct positions.
+        alphabet = tuple(itertools.product((finite.SKIP, 1, 2), repeat=2))
+        for size in range(5):
+            for stream in itertools.product(alphabet, repeat=size):
+                eligible = [(i, j) for j in range(size) for i in range(j)
+                            if stream[i][0] is not finite.SKIP and stream[j][1] is not finite.SKIP]
+                hits = tuple((i, j) for i, j in eligible if stream[i][0] == stream[j][1])
+                for limit in (0, 1, 6):
+                    result = finite.forward_pairs(iter(stream), left_key=lambda r: r[0], right_key=lambda r: r[1],
+                                                  witnesses=limit)
+                    self.assertEqual((result.rows, result.eligible, result.count, result.witnesses),
+                                     (size, len(eligible), len(hits), hits[:limit]))
+                    self.assertEqual(result.distinct_keys, len({x for x, _ in stream if x is not finite.SKIP}))
+
+    def test_single_pass_high_multiplicity_and_key_errors(self):
+        hits = finite.forward_pairs(itertools.repeat(3, 100_000), witnesses=3)
+        self.assertEqual(hits.count, 100_000 * 99_999 // 2)
+        self.assertEqual(hits.witnesses, ((0, 1), (0, 2), (1, 2)))
+        self.assertEqual(hits.distinct_keys, 1)
+        for key in (None, float("nan"), (None, 1)):
+            with self.assertRaises(ValueError):
+                finite.forward_pairs([7], left_key=lambda _: key)
+            with self.assertRaises(ValueError):
+                finite.forward_pairs([7], right_key=lambda _: key)
+        with self.assertRaises(ValueError):
+            finite.forward_pairs([], witnesses=True)
+        with self.assertRaises(TypeError):
+            finite.forward_pairs([], left_key=0)
 
 
 class Comparisons(unittest.TestCase):
@@ -20,10 +207,15 @@ class Comparisons(unittest.TestCase):
         self.assertEqual(Path(finite.__file__).resolve(), ROOT / "engineering/finite.py")
         guide = (ROOT / "engineering/finite.md").read_text(encoding="utf-8")
         examples = re.findall(r"```python\n(.*?)\n```", guide, flags=re.S)
-        self.assertEqual(len(examples), 2)
-        first, second = [subprocess.check_output(
+        self.assertEqual(len(examples), 7)
+        hit, threshold, visits, matches, stream, first, second = [subprocess.check_output(
             [sys.executable, "-ISB", "-", str(ROOT)], input=program, text=True,
         ).splitlines() for program in examples]
+        self.assertEqual(hit, ["5 6 0 True"])
+        self.assertEqual(threshold, ["2 True ((1, False), (2, True))"])
+        self.assertEqual(visits, ["10 16", "152587890625"])
+        self.assertEqual(matches, ["5 ((0, 0), (0, 2), (1, 1))", "12 3 4"])
+        self.assertEqual(stream, ["8 10 3 [(1, 4), (3, 6), (5, 8)]"])
         self.assertEqual(first, [
             "{'overlap': 4, 'old_only': 4, 'new_only': 1, 'survivors': 3, 'unknown': 0}",
             "[5] [1, 7, 11]",

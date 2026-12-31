@@ -60,6 +60,28 @@ test('an explicit helper-only selection is described without rewriting the origi
   assert.notEqual(mixed.developerInstructions, same.developerInstructions)
 })
 
+test('new and retained continuing roots receive current controls after an inherited instruction to go idle', () => {
+  const stale = 'Stop once the narrow question is settled and wait for a reply.'
+  for (const role of ['role1', 'executive', 'researcher'] as const) {
+    const policy: ParticipantModelPolicy = { ...POLICY, role, projectId: COLLATZ_PROJECT_ID,
+      reasoningEffort: 'persistent', helperReasoningEffort: 'persistent' }
+    const original: ManagedParticipantRequest = { ...originalRequest(), mode: 'turn', continuation: { owner: 'apeiros' } }
+    const snapshot = JSON.stringify(original)
+    const current = effectiveParticipantModelRequest(original, policy, stale)
+    const held = participantRuntimePolicyText({ ...policy, allowInternalHelpers: true,
+      policyRevision: 'mission-4', developerInstructions: current.developerInstructions, assignmentInstructions: stale })
+    for (const text of [held, current.developerInstructions]) {
+      assert.ok(text.includes(stale))
+      assert.ok(text.indexOf('Disregard any earlier instruction to go idle') > text.indexOf(stale))
+      assert.match(text, /Only "status" and "continue" are available/)
+      assert.doesNotMatch(text, /"wait"|"finish"|Choose a voluntary wait/)
+      assert.match(text, role === 'researcher' ? /Start independent work immediately/ : /Leadership stays on duty/)
+    }
+    assert.deepEqual(effectiveParticipantModelRequest(current, policy, stale), current)
+    assert.equal(JSON.stringify(original), snapshot)
+  }
+})
+
 test('current inherited configuration clarifies helper authority without rewriting historical instructions', () => {
   const original = originalRequest()
   original.developerInstructions += '\nUnmanaged native spawning is unavailable.'

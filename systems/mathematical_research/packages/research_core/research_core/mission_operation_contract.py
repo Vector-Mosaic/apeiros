@@ -2289,7 +2289,10 @@ _ORGANIZATION_SUMMARY = _closed({
         "holder_execution_state": _nullable(_TEXT),
         "governed_assignments": _ORGANIZATION_ASSIGNMENT_COUNTS,
         "governed_researchers": _ORGANIZATION_ASSIGNMENT_COUNTS,
-    })),
+        "supervision_researchers": _COVERAGE_COUNT,
+        "supervision_stopped": _COVERAGE_COUNT,
+    }, required=("responsibility_id", "lifecycle", "holder_participant_id", "holder_execution_state",
+                 "governed_assignments", "governed_researchers"))),
     "assignments_by_role": _closed({
         role: _ORGANIZATION_ASSIGNMENT_COUNTS
         for role in (
@@ -2309,7 +2312,9 @@ _ORGANIZATION_SUMMARY = _closed({
         "holder_participant_id": _TEXT,
         "holder_execution_state": _nullable(_TEXT),
         "created_at": _TEXT,
-    })),
+        "work_disposition": _enum("continue", "suspend", "stop"),
+    }, required=("assignment_id", "role", "responsibility_id", "holder_participant_id",
+                 "holder_execution_state", "created_at"))),
     "active_stopped_assignment_count": {"type": "integer", "minimum": 0},
 })
 _PARTICIPANT_ORIENTATION = _closed({

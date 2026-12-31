@@ -11,28 +11,81 @@ developed design, examples and qualifications. This account does not replace
 the proof constitution, canonical owners, Admission, operating safeguards or
 the rest of the Mission documentation.
 
-The selected target is one continuing Mission with distributed scientific
-work, explicit current responsibility and independently managed participant
-execution. [Status](../../operators.md)
-records the installed capabilities. Role1 directs scientific work across the
-Mission and can explore briefly to inform a decision. Independently assigned
-researchers and investigation executives carry sustained mathematical work.
+Everyone works toward one correct, novel, independently checkable resolution
+of the selected conjecture. The Mission Store fixes the question, including
+its quantifiers and standard of proof. The Mission can change every approach
+it pursues while keeping that objective. The test of the organization is what
+the accumulated mathematics enables the Mission to understand, attempt,
+combine and establish. [Status](../../operators.md)
+records the installed capabilities.
 
 ## Why the responsibilities are separated
 
-The objective remains a correct, novel, independently checkable resolution of
-the selected conjecture. Each Mission binds that target in its scientific Store. The organization exists to support a research process whose accumulated
-mathematics changes what later work can understand, attempt, combine and
-establish. It is judged against that particular scientific undertaking, not
-ordinary workflow convenience, activity volume or unattended uptime.
+**Role1 leads the entire scientific effort.** One strategist sustains
+original mathematical work on the whole conjecture. It develops and tests
+its own ideas, studies the exact arguments, chooses which inquiries to
+sustain together and directs scientific effort across them. Two apparent
+advances may require the same missing premise. A new tool may reopen an
+abandoned approach. A persuasive case for ending a program may deserve
+independent challenge. Role1 can discover these possibilities before anyone
+asks it to intervene. It entrusts detailed continuing investigations to
+people who can develop them while it pursues the wider argument.
+Role1 uses direct helpers to follow developments in parallel and personally
+integrates their findings with the arguments and choices across the Mission.
 
-One continuing Role1 holds responsibility for Mission-wide mathematical strategy
-and integration. Variable investigation executives sustain substantial,
-autonomous inquiries with researchers and helpers. This separation preserves
-overall mathematical attention while deep investigations proceed. Role1 is
-not a periodic status aggregator, and executives are not merely executors of
-predefined questions. Findings from any level can change the questions and
-possibilities the whole Mission ought to consider.
+Role1 retains a Mission-wide view of work, execution, dependencies and gaps even
+with zero direct researchers. It can inspect underlying work at every level
+within the scientific access rules. It appoints and redirects executives
+for scientific reasons and gives substantive direction where a decision
+affects the wider undertaking. The people building and operating Apeiros
+own the machinery for carrying out this division of work. The Host provides
+ordinary supervisory capacity and balances teams automatically. Role1 can
+report an obstacle and judge its scientific consequences without having to
+design, maintain or manually operate that machinery.
+
+**An investigation executive leads its own inquiry.** Role1 conveys the
+purpose, why it matters, what other work depends on it and the constraints
+that genuinely apply. The executive develops the strategy, staffs the work,
+examines what comes back and decides what follows, including when to change
+the question or recommend ending a researcher's assignment. It owns the
+consequences of those choices
+through [successive returns](Mission_Organization/Authority_And_Investigative_Autonomy.md#deciding-what-follows-a-researchers-return)
+while Role1 studies other parts of the problem. Place ordinary researchers
+under [scientifically suitable executives](Mission_Organization/Investigations_And_Integration.md#placing-researchers-and-balancing-supervision)
+so that routine decisions remain there.
+
+Both levels actively cut off unproductive approaches and put capable
+people to work on better opportunities. Give ambitious, uncertain ideas
+time to develop when their prospects justify it. A researcher can take
+up a new question immediately. Only Role1 can
+[end a researcher's assignment or replace its holder](Mission_Organization/Continuity_And_Succession.md#initiation-selection-and-appointment-authority),
+after judging the reasons personally.
+
+**Research continues across turns.** Role1, investigation executives and
+ordinary researchers stay at work throughout active duty. A missing result
+can delay a particular inference. Develop the missing mathematics, attack
+the problem another way and use all worthwhile parallel effort. A turn can
+end without ending anyone's appointment. [Continuing work](Mission_Organization/Sustained_Attention.md#an-active-agenda-concerning-the-whole-undertaking)
+survives a change of context or account through Apeiros.
+
+Voluntary waiting and self-retirement are permanently removed for these
+roles. No later prompt, assignment, runtime change or recovery may restore
+standby under any name without the operator's explicit reversal. Native Codex
+Goal continuation remains retired. Collecting a running tool's result
+and complying with actual holds, transfers, suspensions and closeout
+remain essential. Bounded participants keep their own completion rules.
+
+**Researchers exercise independent mathematical judgment.** A researcher
+can challenge the assignment's premises, invent a new direction for the
+entire Mission and work directly with people who can test or use it.
+Every ordinary assignment carries authority to pursue other promising
+work toward the objective immediately when its first approach is spent
+or constrained. Role1 can redirect the portfolio and overrule a local
+strategy. The effective supervisor directs and redirects local work.
+Private helpers return attributable contributions for their parent to
+integrate. Role1's own helpers serve its strategic responsibilities.
+Anyone can originate the decisive idea. The distribution of authority
+determines who owes the next decision.
 
 Several executives can develop competing judgments about the whole problem
 within distinct mandates. Role1 can commission a
@@ -42,16 +95,10 @@ without supplying its own proposed explanation. The
 can change what the Mission pursues while preserving disagreement and the
 authority of one integrated Strategy.
 
-Role1 reads the underlying mathematics, judges its reach, originates
-questions and combines findings across investigations. It keeps independently
-worthwhile research moving in parallel as opportunities become actionable,
-and brings investigators' findings together when a relationship changes a
-scientific decision. An executive or researcher can discover a global
-reformulation. Role1 can examine its argument and test an implication
-directly. [Sustained attention](Mission_Organization/Sustained_Attention.md#detailed-mathematics-and-the-emergence-of-investigative-responsibility)
-explains when to hand the work over and how a broad researcher assignment
-can connect investigations. Role1's native helpers retain strategic duties.
-The mathematics determines how many inquiries deserve attention.
+[Sustained attention](Mission_Organization/Sustained_Attention.md#detailed-mathematics-and-the-emergence-of-investigative-responsibility)
+explains how Role1 keeps worthwhile opportunities moving in parallel,
+when to hand developing work over and how a broad researcher assignment
+can connect investigations.
 
 Existing scientific functions remain useful: research, bounded help,
 historical opportunity scouting, lifecycle history, alternative construction,
@@ -69,9 +116,9 @@ The complete scientific organization is developed in
 [Investigations and integration](Mission_Organization/Investigations_And_Integration.md)
 and [Shared and coupled work](Mission_Organization/Shared_And_Coupled_Work.md).
 Those accounts distinguish worthwhile inquiry, distinct continuing
-responsibility, present priority and actual staffing. None supplies an
-automatic rule to create an executive for every question or to keep every
-unresolved subject actively staffed.
+responsibility, present priority and actual staffing. One executive can
+lead work on several questions. An unresolved subject can remain available
+without active staffing.
 
 ## The work, responsibility, holder, context and execution
 
@@ -85,8 +132,8 @@ not a requirement for five new storage systems.
 
 A context can renew without changing responsibility. A successor can assume
 substantially continuous work. An investigation can be scientifically
-reorganized while its executive remains. A researcher can finish while its
-investigation continues. A finding can change an investigation's role without
+reorganized while its executive remains. A researcher's assignment can end
+while its investigation continues. A finding can change an investigation's role without
 changing its holder. Treating all of these as one kind of epoch transition
 would let runtime boundaries redefine the mathematics.
 
@@ -102,11 +149,10 @@ Mission purpose. The Mission Store owns the objective, proof standard,
 non-goals and closeout conditions. A new appointment receives that purpose
 through its scientific opening. When a former Host-generated mandate copied
 the objective, the Host can reconcile that exact predecessor through the
-organization owner. On a controlled restart it also reconciles the original
-holder's paused native Goal on the same thread after the earlier execution
-family has closed. Native recovery verifies the original workspace, Goal,
-usage and budget before admission. Independently authored mandates retain
-their own scope.
+organization owner. Independently authored mandates retain their own scope.
+Through a restart, Apeiros continuation
+preserves the original work and recovers effective responsibility. Earlier
+native Goals remain inert history.
 
 There is one current holder of a given responsibility. Role1's wider authority
 does not create a second peer executive for an investigation. A preparing
@@ -207,25 +253,29 @@ organization-changing authority or formal-review/Admission independence.
 Continuing delegation still uses the independently managed arrangement above.
 Work needing its own continuing lifetime or authority must use that arrangement.
 
-Each independently hosted participant may use **one organic helper generation**:
-the participant is depth 0 and its direct assistants are depth 1. Organic
-assistants do not spawn further assistants; they ask their parent to arrange
-additional help. The parent integrates their results and retains responsibility.
-This applies equally to every role, including independently assigned Mission helpers,
-whose own direct organic assistants are distinct from organizational assignments.
-It limits nesting, not helper headcount or the existing authority to establish
-continuing work. Context renewal and resumption preserve actual ancestry.
-Neither a role label nor a new assignment created just to evade the rule resets
-the boundary. The [common instructions](Instructions/AGENTS.md#one-organic-helper-generation-per-participant)
-carry it to every role and descendant. This is behavioral policy: the pinned
-native V2 runtime has no supported depth control. Its V1-only `agents.max_depth`
-setting does not enforce this rule; no native patch or V1 switch is selected.
+Each independently hosted participant is depth 0 in its own native family.
+Its direct assistants are depth 1. Only Role1's private strategic assistants
+may themselves delegate to depth 2. A distinct and substantive part of a
+comparison, for instance, can proceed in parallel while the first assistant
+works on the rest. Each parent integrates its helpers' work and Role1 decides
+the strategic consequences. Researchers and executives continue to exchange
+and apply findings directly. The additional generation creates no new relay,
+decision authority or independent review.
+
+All other families end at depth 1, including independently assigned Mission
+helpers and formal roles. At the limit, an assistant requests further help
+from its immediate parent. The depth rule sets no helper headcount and grants
+no new authority to establish continuing work. Context renewal and resumption preserve
+actual ancestry. Neither a role label nor an assignment created just to evade
+the rule resets the boundary. The [common instructions](Instructions/AGENTS.md#organic-helper-depth-by-role)
+carry it to every role and descendant. The pinned native V2 runtime has no
+supported depth control. Its V1-only `agents.max_depth` setting does not
+enforce this rule. No native patch or V1 switch is selected.
 An over-depth helper must be stopped immediately and closed through its actual
 parent/native lifecycle owner, preserving useful results, attribution and history.
 An agent without the required control escalates to the responsible parent or
-Host and keeps that branch stopped. Remaining work returns to the independent
-participant or a permitted direct helper; the offending descendant is not resumed
-or relabeled to evade the limit.
+Host and keeps that branch stopped. Return remaining work to a permitted
+participant or helper. Do not resume or relabel an offending descendant.
 
 The Mission's execution policy selects the model and reasoning effort for
 dedicated roles and their helpers. Native subagents remain available to all
@@ -327,13 +377,10 @@ indefinite substantive pursuit. The
 [succession cases](Mission_Organization/Succession_Cases.md) develop this
 lifecycle; the Host applies its actual execution consequences.
 
-The previously deployed nine-operation console uses root-only semantic
-permissions. The participant implementation under qualification adds current
-responsibility and scoped permission checks through the shared owners;
-[Contracts](../../architecture.md) distinguishes these source paths from the deployed
-release. A `record_branch` call is not an investigation appointment in either
-arrangement. Concrete operations must realize the accepted meanings without
-inventing a generic adoption authority over existing scientific owners.
+Current responsibility and scoped permissions govern participant operations
+through the shared owners described in [Contracts](../../architecture.md). Recording
+a Branch with `record_branch` leaves investigation appointments and authority
+over existing scientific work unchanged.
 
 ## Effective succession while mathematics develops
 

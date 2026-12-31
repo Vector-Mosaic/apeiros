@@ -555,8 +555,30 @@ level with executives' interpretations and its own mathematical judgment.
 Different encounters answer different questions.
 
 * The organization view of `research_coverage` locates entrusted work,
-  holders and execution state. Use `rh_mission_inspect` to examine actual
-  recorded work within the caller's authority.
+  holders and execution state. Role1 needs a view across all active
+  investigations even when it has zero direct researchers. Include offices
+  with no researchers and any work still under Role1. Each executive can
+  examine the researchers it supervises and reach the questions they
+  returned. Use [the original returns and recorded handling](Cross_Level_Communication.md#following-a-researchers-return)
+  to find decisions that still matter even if the holder has resumed.
+  Distinguish a partial preview from complete coverage.
+* Read the Host's continuation observations alongside the organizational
+  record. A researcher can need another team's input for a particular
+  inference and develop an alternative in parallel. A stopped holder
+  can leave an active assignment. An unknown observation leaves the
+  question open.
+  An empty list of **direct** blocks says little about work under other
+  executives. Compare their individual counts and inspect the affected
+  work through `rh_mission_inspect` within the caller's authority.
+* The [team sizes](Investigations_And_Integration.md#placing-researchers-and-balancing-supervision)
+  use active ordinary top-level assignments. Wider coverage can include
+  subordinate work too. Show the actual distribution, temporary placement
+  exceptions, scientific offices with no ordinary team and the separate
+  suspended commitments. Balanced numbers may coexist with a missing
+  decision, an unavailable executive or a promising inquiry without a
+  researcher. Follow such a gap to the actual scientific or operating
+  impediment. The Host handles routine balancing. Role1 can change the
+  scientific commitment or bring a concrete operating problem to the operator.
 * The `research_decisions` view places selected questions alongside accounts
   in scientific Context. A shared source invites examination. Two claims
   citing it can disagree about what it supplies. Treat a missing connection
@@ -566,6 +588,13 @@ Different encounters answer different questions.
   can trace contributions across holders or expose common assumptions in
   different attempts. Read the relevant exact work, corrections and surviving
   uncertainty before acting on that interpretation.
+
+To assess a change of supervision, follow the same researchers through it.
+Did the executive reach the question, answer it and act on the next return?
+Did this change a calculation, a proof attempt, a correction or a decision
+to stop? An executive decision can be useful even if it ends an assignment.
+A quiet inbox can also conceal a missing handoff. Separate what was
+available, delivered, examined and put to use.
 
 Captures omit some intermediate commands and tool results. Separate operator
 observation, private Host state and the mere existence of a transcript cannot

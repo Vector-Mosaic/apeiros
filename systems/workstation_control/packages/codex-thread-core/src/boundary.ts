@@ -1612,7 +1612,8 @@ function nativeAgentRoleThreadConfig(
 // Mission already commissions substantive parallel work at the root. Deliver
 // that standing request in the same native mode slot on creation and resume,
 // including a change from the default in an existing thread's world state.
-// The mode also reaches descendants, so its depth boundary is essential.
+// The mode also reaches descendants. Only the Host's current developer
+// instructions select the family's depth and scope, including on fork-none.
 function managedDelegationThreadConfig(managed: ManagedParticipantRequest, effort: string) {
   const enabled = managed.allowInternalHelpers !== false
   return {
@@ -1625,7 +1626,7 @@ function managedDelegationThreadConfig(managed: ManagedParticipantRequest, effor
         'The Mission explicitly requests proactive parallel work by its appointed root participant. This replaces earlier root guidance to wait for an individual delegation request.',
         'At the root, use direct helpers for distinct substantial work whenever that materially advances your assignment. Keep making progress yourself. Reassess new opportunities as results arrive, including after interruptions. Avoid duplication and busywork.',
         'Check results before repeating any effect. Use followup_task for the remaining work of an idle helper. send_message alone only queues mail. A new independent task can go to a new helper.',
-        'If you are a helper, do your own assigned work and return it to the parent. Do not spawn or delegate further.',
+        'If you are a helper, do your own assigned work and return it to your immediate parent. Further delegation requires explicit permission in the current Host instructions for this family at your actual depth. Where permitted, use distinct parallel help within that scope. Otherwise ask your parent for additional help.',
       ].join(' ') } : {}),
   }
 }
@@ -2434,6 +2435,14 @@ export class CodexAppServerBoundary
     private readonly options: CodexAppServerBoundaryOptions = {},
   ) {
     super()
+  }
+
+  /** Host-internal ancestry anchor for a read-only family resource sample.
+   * Never an identifier for an individual command or a participant-facing field. */
+  researchFamilyPid(): number | null {
+    const child = this.child
+    return this.ready && !this.stopped && !this.childClosed && child?.exitCode === null && child.signalCode === null
+      ? child.pid ?? null : null
   }
 
   async start(signal?: AbortSignal): Promise<void> {
@@ -4457,8 +4466,9 @@ export class CodexAppServerBoundary
       : delegatedGrant?.controller.signal ?? binding.runtime.dynamicOperationController.signal
     const admittedBinding = binding
     const caller = this.operationContext(binding, call.turnId, operationSignal, !sharedResearchRead)
-    const context = internalHelper ? { ...caller, rootCustodyId: binding.runtime.managed?.custodyId ?? undefined,
-      helperCustodyId: this.managedParticipants.get(call.threadId)?.custodyId ?? undefined } : caller
+    const helper = internalHelper ? this.managedParticipants.get(call.threadId) : undefined
+    let context: GoalEpochOperationContext = internalHelper ? { ...caller, rootCustodyId: binding.runtime.managed?.custodyId ?? undefined,
+      helperCustodyId: helper?.custodyId ?? undefined } : caller
     const managed = binding.runtime.managed
     // An exact replay shares the original scheduling and response-lifetime
     // decision even when the operations ahead of it have since completed.
@@ -4645,7 +4655,25 @@ export class CodexAppServerBoundary
     }
     if (internalHelper && descendant && this.options.prepareManagedHelperTool) {
       let admission: Promise<DynamicToolCallResult | null> | null
-      try { admission = this.options.prepareManagedHelperTool(call, context) }
+      try {
+        const prepare = this.options.prepareManagedHelperTool
+        // Explicit follow-up can reopen the original helper before the next
+        // census. The old closed Session is evidence of a past incarnation,
+        // never authority for this call. Resolve this one caller off the
+        // notification and owner lanes, after reserving its exact replay key.
+        if (helper?.internalHelperClosed && managed) {
+          admission = this.reopenedHelperCall(call, context, managed, helper).then(session => {
+            if (callerEnded() || managed.lifecycle !== 'active' || managed.inactive !== activeLifetime)
+              return undeliveredManagedHelperTool(call, 'helper_no_longer_active')
+            if (typeof session !== 'string') return session
+            if (helper.internalHelperClosed || helper.custodyId !== session || this.managedParticipants.get(call.threadId) !== helper)
+              return undeliveredManagedHelperTool(call, 'helper_session_ended')
+            context = { ...context, helperCustodyId: session }
+            verifiedHelperSession = session
+            return prepare(call, context)
+          })
+        } else admission = prepare(call, context)
+      }
       catch (error) { admission = Promise.reject(error) }
       const earlier = independentRead ? undefined : this.preparingHelperEffects.get(descendant)
       if (admission !== null || earlier) {
@@ -4661,7 +4689,7 @@ export class CodexAppServerBoundary
             await execute(checked)
             return
           }
-          verifiedHelperSession = this.managedParticipants.get(call.threadId)?.custodyId ?? null
+          verifiedHelperSession ??= this.managedParticipants.get(call.threadId)?.custodyId ?? null
           if (earlier) await earlier
           if (independentRead) await execute()
           else await this.enqueueOwnerEffect(execute)
@@ -5651,9 +5679,56 @@ export class CodexAppServerBoundary
     return this.acceptManagedControl(managed, action, reply)
   }
 
+  /** A retired helper may get another Session on the same native thread.
+   * Never rebind an already admitted effect or carry an old Session's tool
+   * across that change. The native child must own this exact open RPC. */
+  private async reopenedHelperCall(call: DynamicToolCall, context: GoalEpochOperationContext,
+    root: ManagedParticipantRecord, child: ManagedParticipantRecord): Promise<string | DynamicToolCallResult> {
+    const closed = context.helperCustodyId
+    const refuse = (reason: string) => undeliveredManagedHelperTool(call, reason)
+    if (!closed || !child.acknowledgedClosedCustodies?.has(closed) || !context.rootCustodyId ||
+        child.identity.executionId !== root.identity.executionId || child.internalHelperParentThreadId !== context.parentThreadId)
+      return refuse('helper_session_ended')
+    // Observe the caller before refreshing the family. A late call must not
+    // replace a closed binding merely by triggering a membership census.
+    const signal = context.signal
+    let current: ManagedParticipantControl
+    try {
+      const reply = await this.request('thread/managed/control', {
+        threadId: call.threadId, executionId: root.identity.executionId, action: 'read',
+      }, signal, 'reopened helper admission')
+      current = this.validatedManagedControl(root.identity.executionId, reply)
+    }
+    catch (error) {
+      if (error instanceof GoalEpochSharedAuthorityLossError || error instanceof GoalEpochMissionConsistencyError) throw error
+      return refuse('helper_membership_unavailable')
+    }
+    if (current.held) return refuse('participant_held_before_dispatch')
+    if (current.unsupportedReason || current.custodyId === closed ||
+        child.acknowledgedClosedCustodies.has(current.custodyId) ||
+        !current.admittedToolCalls.some(item => item.turnId === call.turnId && item.callId === call.callId
+          && item.handler === 'dynamic' && item.toolName === call.tool)) return refuse('helper_session_ended')
+    if (signal.aborted) return refuse('helper_no_longer_active')
+    const family = await this.helperMembership(context.rootThreadId, signal,
+      { threadId: call.threadId, parentThreadId: context.parentThreadId, custodyId: current.custodyId })
+    if (!family || family.unsupportedReason) return refuse('helper_membership_unavailable')
+    if (family.held) return refuse('participant_held_before_dispatch')
+    const member = family.helperMembers?.find(m => m.threadId === call.threadId)
+    if (!member || member.closed || member.custodyId !== current.custodyId || member.parentThreadId !== context.parentThreadId ||
+        family.custodyId !== context.rootCustodyId || family.executionId !== root.identity.executionId ||
+        child.internalHelperClosed || child.custodyId !== member.custodyId || child.acknowledgedClosedCustodies.has(member.custodyId))
+      return refuse('helper_session_ended')
+    return member.custodyId
+  }
+
   /** One root-owned membership snapshot. Positive protocol or custody
    * conflicts still throw; a missing reply grants no authority. */
   async readManagedHelperMembership(threadId: string, signal: AbortSignal): Promise<ManagedParticipantControl | null> {
+    return this.helperMembership(threadId, signal)
+  }
+
+  private async helperMembership(threadId: string, signal: AbortSignal,
+    reopening?: { threadId: string; parentThreadId: string | null; custodyId: string }): Promise<ManagedParticipantControl | null> {
     const root = this.managedParticipant(threadId)
     if (root.internalHelperParentThreadId) throw new Error('helper membership requires its managed root')
     let reply: unknown
@@ -5675,16 +5750,25 @@ export class CodexAppServerBoundary
     }
     if (!observed?.executionId || !observed.custodyId || observed.helpersCoverage !== 'current_family_incarnation' ||
         !Array.isArray(observed.helperMembers) || observed.helperGeneration === undefined) return null
+    if (reopening) {
+      // acceptManagedControl updates the local membership. A mismatch on the
+      // first call must not prime that cache for an unverified later call.
+      const snapshot = this.validatedManagedControl(root.identity.executionId, reply)
+      const caller = snapshot.helperMembers?.find(m => m?.threadId === reopening.threadId)
+      if (snapshot.held || snapshot.unsupportedReason) return snapshot
+      if (signal.aborted || !caller || caller.closed || caller.parentThreadId !== reopening.parentThreadId ||
+          caller.custodyId !== reopening.custodyId) return null
+    }
     return this.acceptManagedControl(root, 'read', reply)
   }
 
-  private acceptManagedControl(managed: ManagedParticipantRecord, action: 'bind' | 'hold' | 'release' | 'read' | 'recover_helpers', reply: unknown): ManagedParticipantControl {
+  private validatedManagedControl(executionId: string, reply: unknown): ManagedParticipantControl {
     const result = extractResult(reply)
     if (result?.samplingFailure !== undefined) validateManagedSamplingFailure(result.samplingFailure)
     if (result?.managedContinuation !== undefined && result.managedContinuation !== 'compare_and_start_v1') {
       throw new Error('unknown native managed continuation capability')
     }
-    if (result?.executionId !== managed.identity.executionId || typeof result.custodyId !== 'string' || result.custodyId === '' || typeof result.held !== 'boolean' ||
+    if (result?.executionId !== executionId || typeof result.custodyId !== 'string' || result.custodyId === '' || typeof result.held !== 'boolean' ||
         !(result.unsupportedReason == null || typeof result.unsupportedReason === 'string') ||
         !(result.helperRetirementEligible === undefined || typeof result.helperRetirementEligible === 'boolean') ||
         ['commandSequence', 'admittedTools', 'activeInference', 'activeOwnerOperations', 'blockedTools', 'waitingInference'].some(field =>
@@ -5706,20 +5790,25 @@ export class CodexAppServerBoundary
         new Set(result.unresolvedCodeModeExecutions.map((cell: any) => JSON.stringify([cell.turnId, cell.callId]))).size !== result.unresolvedCodeModeExecutions.length) {
       throw new Error('native managed control returned invalid code-mode execution custody')
     }
+    return result as ManagedParticipantControl
+  }
+
+  private acceptManagedControl(managed: ManagedParticipantRecord, action: 'bind' | 'hold' | 'release' | 'read' | 'recover_helpers', reply: unknown): ManagedParticipantControl {
+    const result = this.validatedManagedControl(managed.identity.executionId, reply)
     if (managed.custodyId !== null && result.custodyId !== managed.custodyId) throw new Error('native managed Session custody changed')
     if (action === 'bind') managed.custodyId = result.custodyId
     else if (managed.custodyId === null) throw new Error('native managed Session has not been bound')
     if ((action === 'hold' && !result.held) || (action === 'release' && result.held)) throw new Error('native managed control did not apply its requested state')
     if (!managed.internalHelperParentThreadId && this.nativeHelperPolicy === RH_NATIVE_HELPER_POLICY) {
-      if (result.helpersCoverage !== 'current_family_incarnation' || !Number.isSafeInteger(result.helperGeneration)
+      if (result.helpersCoverage !== 'current_family_incarnation' || result.helperGeneration === undefined || !Number.isSafeInteger(result.helperGeneration)
           || result.helperGeneration < 0 || !Array.isArray(result.helperMembers)
-          || ['familyAdmittedTools', 'familyActiveInference', 'familyWaitingInference', 'familyActiveOwnerOperations']
-            .some(field => !Number.isSafeInteger(result[field]) || result[field] < 0)) {
+          || [result.familyAdmittedTools, result.familyActiveInference, result.familyWaitingInference, result.familyActiveOwnerOperations]
+            .some(value => value === undefined || !Number.isSafeInteger(value) || value < 0)) {
         throw new Error('native managed helper family custody is incomplete')
       }
       this.reconcileManagedHelperMembers(managed, result.helperMembers)
     }
-    return result as ManagedParticipantControl
+    return result
   }
 
   private reconcileManagedHelperMembers(root: ManagedParticipantRecord, members: ManagedParticipantControl['helperMembers']): void {
@@ -6130,7 +6219,8 @@ export class CodexAppServerBoundary
     })
   }
 
-  private async readManagedCommandMetadata(managed: ManagedParticipantRecord, signal?: AbortSignal): Promise<boolean> {
+  private async readManagedCommandMetadata(managed: ManagedParticipantRecord, signal?: AbortSignal,
+    running?: ManagedParticipantCommand[]): Promise<boolean> {
     if (managed.custodyId === null) throw new Error('managed command metadata requires original Session custody')
     let through: number | undefined
     let after = managed.commandSequence
@@ -6166,6 +6256,10 @@ export class CodexAppServerBoundary
       this.observeManagedCommand(managed, row.turnId, { type: 'commandExecution', id: row.itemId,
         processId: row.processId, status: row.exited ? (row.exitCode === 0 ? 'completed' : 'failed') : 'inProgress', exitCode: row.exitCode })
       if (row.descendantStatus === 'settled') managed.commands.set(row.itemId, { ...managed.commands.get(row.itemId)!, descendantStatus: 'settled' })
+      else if (!row.exited && row.exitCode === null && !managed.closedCommands.has(row.itemId)) {
+        const current = managed.commands.get(row.itemId)!
+        if (current.status === 'inProgress') running?.push(current)
+      }
     }
     return true
   }
@@ -6187,6 +6281,8 @@ export class CodexAppServerBoundary
         lifecycle: 'retired', commands: [...managed.commands.values()], commandCoverage: managed.commandCoverage,
         latestTurn: prior?.latestTurn ?? null, control, pendingOwnerOperations: 0, uncertainInputs: [] }
     }
+    const running: ManagedParticipantCommand[] = []
+    const observedCustody = managed.custodyId
     const runtime = this.activeGoals.get(threadId)
     const helper = managed.internalHelperParentThreadId ? this.findBinding(threadId) : null
     const retained = this.suspendedStates.get(threadId) ?? this.terminalStates.get(threadId)
@@ -6223,9 +6319,14 @@ export class CodexAppServerBoundary
         // offer the parent a path when this exact child supplies its ancestry.
         if (managed.internalHelperParentThreadId) {
           const spawn = thread.source?.subAgent?.thread_spawn
-          if (thread.parentThreadId === managed.internalHelperParentThreadId
+          const branch = helper?.descendant
+          if (branch && branch.parentThreadId === managed.internalHelperParentThreadId
+              && thread.parentThreadId === managed.internalHelperParentThreadId
               && spawn?.parent_thread_id === thread.parentThreadId && typeof spawn.agent_path === 'string'
-              && /^\/root\/[a-z0-9_]+$/.test(spawn.agent_path)) internalHelperAgentPath = spawn.agent_path
+              && ((branch.depth === 1 && /^\/root\/[a-z0-9_]+$/.test(spawn.agent_path))
+                || (branch.depth === 2 && /^\/root\/[a-z0-9_]+\/[a-z0-9_]+$/.test(spawn.agent_path)))) {
+            internalHelperAgentPath = spawn.agent_path
+          }
         }
         if (page.status === 'rejected') {
           const error: unknown = page.reason
@@ -6270,7 +6371,7 @@ export class CodexAppServerBoundary
         state.goal = goal
       }),
       read('control', async () => { controlReadback.current = await this.nativeManagedControl(managed, 'read', signal) }),
-      read('commands', () => this.readManagedCommandMetadata(managed, signal)),
+      read('commands', () => this.readManagedCommandMetadata(managed, signal, running)),
     ])
     let control = controlReadback.current
     const initialHistory = unmaterializedInitialHistory.value
@@ -6332,6 +6433,14 @@ export class CodexAppServerBoundary
       const { samplingFailure: _unmatched, ...withoutReceipt } = control
       control = withoutReceipt
     }
+    // A terminal event or closure can land while another member is being
+    // read. Never promote a superseded observation to current activity.
+    const observedRunningCommands = running.length && !readErrors.length && observedCustody === control?.custodyId
+      && observedCustody === managed.custodyId ? running.filter(row => {
+        const current = managed.commands.get(row.itemId)
+        return current?.status === 'inProgress' && current.turnId === row.turnId && current.processId === row.processId
+          && current.exitCode === null && current.descendantStatus === 'unestablished' && !managed.closedCommands.has(row.itemId)
+      }) : undefined
     return {
       ...state, ...managed.identity,
       ...(managed.unsubmittedInitialTurnSha256 ? { unsubmittedInitialTurnSha256: managed.unsubmittedInitialTurnSha256 } : {}),
@@ -6341,6 +6450,7 @@ export class CodexAppServerBoundary
       freshness: readErrors.length === 0 ? 'fresh' : successes === 0 ? 'cached' : 'partial',
       observedAt: new Date().toISOString(), readErrors, lifecycle: managed.lifecycle,
       commands: [...managed.commands.values()], commandCoverage: managed.commandCoverage,
+      ...(observedRunningCommands?.length ? { observedRunningCommands } : {}),
       latestTurn, control,
       pendingOwnerOperations: managed.pendingOwnerCalls.size + (runtime ? runtime.pendingMaterials.size
         : helper ? [...helper.runtime.pendingMaterials.keys()].filter(id => helper.runtime.materials.get(id)?.childThreadId === threadId).length : 0),
@@ -6491,13 +6601,19 @@ export class CodexAppServerBoundary
     if (input.inputKind !== undefined && input.inputKind !== 'runtime_policy') throw new Error('unknown managed input kind')
     const active = options.activeHelperTurn
     const after = validateContinuationClaim(managed, input, options)
+    const steer = options.requireActiveTurn
+    if (steer !== undefined && (!steer?.turnId || !steer.custodyId || typeof steer.current !== 'function' || active || after || options.requireHeld ||
+        options.prepared || input.inputKind || managed.internalHelperParentThreadId || !managed.continuation)) {
+      throw new Error('active root notices require an exact continuing root turn and custody')
+    }
     // Only a compare-and-start after a completed root can overlap child capture.
     const ordinary = !!options.afterCompletedTurn?.turnId
     if (active && (!managed.internalHelperParentThreadId || input.inputKind !== undefined || options.requireHeld
         || options.prepared || !options.onPrepared || !active.turnId || !active.custodyId)) {
       throw new Error('active helper notices require the original child turn and its canonical receipt owner')
     }
-    if (!after && managed.continuation) managed.inputRevision = (managed.inputRevision ?? 0) + 1
+    // A scoped advisory must never cancel an unrelated pending continuation.
+    if (!after && !steer && managed.continuation) managed.inputRevision = (managed.inputRevision ?? 0) + 1
     const inputRevision = managed.inputRevision
     const execute = async (): Promise<ManagedParticipantInputResult> => {
       const retained = managed.inputs.get(input.deliveryId)
@@ -6516,6 +6632,8 @@ export class CodexAppServerBoundary
       if (!runtime || runtime.stopping || ['retired', 'retiring'].includes(managed.lifecycle)) return result
       const control = await this.nativeManagedControl(managed, 'read')
       if (after && !this.continuationStillAllowed(runtime, managed, after, inputRevision, ordinary)) return result
+      if (steer && (control.held || control.custodyId !== steer.custodyId || managed.custodyId !== steer.custodyId
+          || runtime.activeTurnId !== steer.turnId)) return result
       if (active && (control.held || managed.internalHelperClosed || managed.custodyId !== active.custodyId
           || control.custodyId !== active.custodyId || binding?.descendant?.parentThreadId !== managed.internalHelperParentThreadId
           || binding?.descendant?.status !== 'active' || binding.descendant.activeTurnId !== active.turnId)) return result
@@ -6580,6 +6698,7 @@ export class CodexAppServerBoundary
             managed.pendingHolds || this.options.mayReleaseManagedParticipant?.() === false) return result
       }
       const method = turnId ? 'turn/steer' : 'turn/start'
+      if (steer && (turnId !== steer.turnId || managed.custodyId !== steer.custodyId || !steer.current())) return result
       // Capability rejection is known before dispatch, not uncertain delivery.
       this.assertInferenceAllowed(method, {})
       const managedContinuation = predecessor && control.managedContinuation === 'compare_and_start_v1'

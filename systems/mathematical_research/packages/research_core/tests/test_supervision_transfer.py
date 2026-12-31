@@ -51,6 +51,18 @@ def move_input(h, assignment="root", source="a", destination="b"):
     return fields
 
 
+def extra_root(h, identity):
+    return {"assignment_id": identity, **h.expected("assignment", identity),
+            "reason": "The local comparison now needs " + identity,
+            "obligations": "Check the remaining boundary case for " + identity,
+            "shared_work": "Retain the independent witness for " + identity}
+
+
+def team(number):
+    return {"responsibility_id": f"inv.apeiros.team.{number}",
+            "participant_id": f"p.apeiros.team.{number}", "launch_id": f"launch.apeiros.team.{number}"}
+
+
 class SupervisionTests(unittest.TestCase):
     def setUp(self):
         h = self.h = OrganizationHarness()
@@ -69,6 +81,117 @@ class SupervisionTests(unittest.TestCase):
         with self.assertRaises(OrganizationError) as found:
             fn()
         self.assertEqual(found.exception.code, code)
+
+    def test_only_host_may_create_a_numbered_team_with_the_fixed_mandate(self):
+        h = self.h
+        before = dict(h.records)
+        office = team(3)
+        for op, fields in (("provision_supervisor", office), ("balance_supervision", move_input(h))):
+            self.assertNotIn(op, organization_usage(participant=True)["operations"])
+            self.assertEqual(organization_usage(participant=True, for_operation=op)["status"], "error")
+            self.denied(lambda: h.apply(op, fields, self.role1))
+            self.denied(lambda: h.apply(op, fields, self.a))
+            self.denied(lambda: h.apply(op, fields, self.role1, host=True))
+            self.denied(lambda: derive_organization_operation(
+                h.state, {"operation_id": "after-admission", "operation": op, "input": fields},
+                host=True, admitted_result={"admitted": True}))
+        for invalid in (team(0), team("-1"), team("01"), team("1.2"), team("2x"), team("３"),
+                        {**office, "launch_id": team(4)["launch_id"]},
+                        {**office, "participant_id": "p.unrelated"},
+                        {**office, "responsibility_id": "3"}, {**office, "mandate": "Alter the objective."},
+                        {**office, "maintenance_scopes": []}, {**office, "initial_context": "formulate_first"}):
+            with self.subTest(invalid=invalid):
+                self.denied(lambda: h.apply("provision_supervisor", invalid, host=True), "mission_organization_invalid")
+        self.denied(lambda: h.investigation(self.role1, office["responsibility_id"]))
+        self.denied(lambda: h.apply("prepare_successor", {
+            "target_kind": "assignment", "target_id": "other", **h.expected("assignment", "other"),
+            "participant_id": office["participant_id"], "launch_id": office["launch_id"],
+        }, self.role1))
+        self.assertEqual(h.records, before)
+        result = h.apply("provision_supervisor", office, host=True)
+        self.assertEqual(result, {**office, "initial_context": "inherited", "execution_state": "not_started"})
+        current = h.state.read("responsibility", office["responsibility_id"])["document"]
+        self.assertEqual((current["role"], current["parent_responsibility_id"]),
+                         ("investigation", role1_responsibility_id(h.mission_id)))
+        self.assertEqual((current["created_by"], current["last_direction_by"]), ("host", "host"))
+        self.assertTrue(current["routine_succession"])
+        self.assertFalse(current["maintenance_scopes"])
+        self.assertIn("scientific judgment", current["mandate"])
+        self.assertIn("Coordinate directly across investigations.", current["mandate"])
+        self.assertEqual(h.state.read("launch", office["launch_id"])["document"]["initial_context"], "inherited")
+        self.denied(lambda: h.apply("provision_supervisor", office, host=True), "mission_organization_conflict")
+
+    def test_automatic_balance_rejects_role1_destination_and_unsettled_successions(self):
+        h = self.h
+        back = move_input(h, destination=role1_responsibility_id(h.mission_id))
+        self.denied(lambda: h.apply("balance_supervision", back, host=True))
+        fields = {**move_input(h), "additional_assignments": [extra_root(h, "other")]}
+        prior = dict(h.records)
+        for office in ("a", "b"):
+            with self.subTest(office=office):
+                h.records = FamilyRecords(prior)
+                h.successor(self.role1, "responsibility", office, transfer=False)
+                self.assertEqual(move_input(h)["expected_destination_revision"], fields["expected_destination_revision"])
+                with self.assertRaises(OrganizationError) as error:
+                    h.apply("balance_supervision", fields, host=True)
+                self.assertEqual(error.exception.reason, "succession_pending")
+                self.assertEqual(h.records["assignment", "root"], prior["assignment", "root"])
+        h.records = FamilyRecords(prior)
+        h.successor(self.role1, "assignment", "other", transfer=False)
+        self.denied(lambda: h.apply("balance_supervision", fields, host=True))
+
+    def test_grouped_move_uses_one_route_and_retains_distinct_handoffs(self):
+        h = self.h
+        third = h.assignment(self.a, "a", "third")
+        child = h.assignment(third, "a", "child", parent="third", role="helper")
+        current = h.successor(self.role1, "assignment", "other")
+        h.change_state(self.a, "assignment", "nested", "suspended")
+        fields = move_input(h)
+        additions = [extra_root(h, "third"), extra_root(h, "other")]
+        group = {**fields, "additional_assignments": additions}
+        # The first result must be the same as moving it alone at this cut.
+        op = {"operation": "transfer_supervision", "operation_id": f"operation.{h.serial + 1}", "input": fields}
+        first = deep_thaw(derive_organization_operation(h.state, op, self.role1).result)
+        self.assertNotIn("additional_transfers", first)
+        result = self.move(group)
+        rest = result.pop("additional_transfers")
+        self.assertEqual(result, first)
+        self.assertEqual([row["assignment_ids"] for row in rest], [["child", "third"], ["other"]])
+        self.assertEqual(set(rest[1]["participant_ids"]), {self.neighbor["participant_id"], current["participant_id"]})
+        for request, row in zip(additions, rest, strict=True):
+            self.assertEqual(set(row), set(first))
+            self.assertEqual(row["assignment_id"], request["assignment_id"])
+            transfer = h.state.read("assignment", row["assignment_id"])["document"]["supervision"]
+            self.assertEqual(transfer, row["supervision"])
+            self.assertEqual(transfer["operation_id"], op["operation_id"])
+            for name in ("reason", "obligations", "shared_work"):
+                self.assertEqual(transfer[name], request[name])
+        for member in (self.worker, self.helper, third, child, current):
+            self.assertEqual(authorize_participant(h.state, member)["responsibility_id"], "b")
+        self.assertEqual(authorize_participant(h.state, self.helper)["work_disposition"], "suspend")
+        self.assertEqual(authorize_participant_custody(h.state, self.neighbor)["status"], "retired")
+
+    def test_grouped_move_rejects_bad_or_ineligible_additions_atomically(self):
+        h = self.h
+        h.assignment(self.b, "b", "outside")
+        fields, second = move_input(h), extra_root(h, "other")
+        before = dict(h.records)
+        for extra in ([], None, second, "other", [None], [{}], [extra_root(h, "root")], [second, second],
+                      [extra_root(h, "outside")], [{**second, "source_responsibility_id": "b"}],
+                      [{**second, "additional_assignments": [second]}], [{**second, "expected_revision": True}],
+                      [{**second, "expected_payload_digest": "corrupt"}], [{**second, "assignment_id": []}],
+                      [{**second, "reason": " "}], [{**second, "shared_work": ""}], [{**second, "obligations": ""}]):
+            with self.subTest(extra=extra):
+                self.denied(lambda: self.move({**fields, "additional_assignments": extra}), "mission_organization_invalid")
+        self.denied(lambda: self.move({**fields, "additional_assignments": [extra_root(h, "nested")]}))
+        for wrong in ({"expected_revision": 9001}, {"expected_payload_digest": "f" * 64}):
+            grouped = {**fields, "additional_assignments": [{**second, **wrong}]}
+            self.denied(lambda: self.move(grouped, actor=self.a))
+            self.denied(lambda: self.move(grouped), "mission_organization_conflict")
+        self.assertEqual(dict(h.records), before)
+        h.change_state(self.a, "assignment", "other", "suspended")
+        self.denied(lambda: self.move({**fields, "additional_assignments": [extra_root(h, "other")]}))
+        self.assertEqual(authorize_participant(h.state, self.worker)["responsibility_id"], "a")
 
     def test_ordinary_move_preserves_all_native_bindings_and_authority_follows_the_work(self):
         h = self.h
@@ -112,14 +235,31 @@ class SupervisionTests(unittest.TestCase):
         self.denied(lambda: authorize_execution_control(h.state, self.a, self.worker["participant_id"], "interrupt"))
         self.denied(lambda: authorize_inspection(h.state, self.a, "assignment", "root"))
         self.denied(lambda: h.change_state(self.a, "assignment", "root", "completed"))
-        self.denied(lambda: h.change_state(self.role1, "assignment", "root", "completed"))
+        # The receiving executive can propose retirement to Role1 and redirect
+        # the work locally while Role1 considers it.
+        office = role1_responsibility_id(h.mission_id)
+        authorize_communication(h.state, self.b, "responsibility", office, "communicate")
+        self.denied(lambda: authorize_communication(h.state, self.b, "responsibility", office, "attention"))
+        self.denied(lambda: h.change_state(self.b, "assignment", "root", "completed"))
+        direction = {"assignment_id": "root", **h.expected("assignment", "root"),
+                     "instructions": "Check the shared calculation against the revised bound.",
+                     "reason": "The handoff identifies a dependency on this calculation."}
+        self.denied(lambda: h.apply("revise_assignment", direction, self.a))
+        h.apply("revise_assignment", direction, self.b)
+        self.assertEqual(h.state.read("assignment", "root")["document"]["last_direction_by"], self.b["participant_id"])
+        self.assertEqual(authorize_participant(h.state, self.worker)["work_disposition"], "continue")
         self.denied(lambda: h.assignment(self.a, "a", "stale", parent="root", role="helper"))
         h.assignment(self.worker, "b", "new", parent="root", role="helper")
-        h.change_state(self.b, "assignment", "root", "completed")
+        reason = "The shared calculation and the second implication have both been checked."
+        h.apply("set_work_state", {"target_kind": "assignment", "target_id": "root",
+                                  **h.expected("assignment", "root"), "state": "completed", "reason": reason}, self.role1)
+        closed = h.state.read("assignment", "root")["document"]
+        self.assertEqual((closed["last_direction_by"], closed["reason"]), (self.role1["participant_id"], reason))
+        self.assertEqual(authorize_participant(h.state, self.worker)["work_disposition"], "stop")
 
     def test_successor_history_and_previous_handoff_remain_available_without_restoring_authority(self):
         h = self.h
-        current = h.successor(self.a, "assignment", "root")
+        current = h.successor(self.role1, "assignment", "root")
         self.move()
         prior = h.state.read("assignment", "root")
         authorize_inspection(h.state, self.b, "participant", self.worker["participant_id"])
@@ -187,11 +327,14 @@ class SupervisionTests(unittest.TestCase):
     def test_pending_or_preparing_and_mixed_formal_work_are_never_moved(self):
         h = self.h
         fields = move_input(h)
+        grouped = {**move_input(h, "other"), "additional_assignments": [extra_root(h, "root")]}
         pending = h.assignment(self.worker, "a", "fresh", role="helper", parent="root", materialize=False)
         self.denied(lambda: self.move(fields))
+        self.denied(lambda: self.move(grouped))
         h.materialize(pending["launch_id"])
         h.successor(self.a, "assignment", "nested", transfer=False)
         self.denied(lambda: self.move(fields))
+        self.denied(lambda: self.move(grouped))
         h.apply("transfer_responsibility", {"target_kind": "assignment", "target_id": "nested",
             **h.expected("assignment", "nested"), "expected_holder_participant_id": self.helper["participant_id"],
             "successor_participant_id": "p.next"}, self.a)
@@ -200,8 +343,10 @@ class SupervisionTests(unittest.TestCase):
                  "context": {"id": "context:review", "revision": 1, "payload_sha256": "b" * 64}}
         h.assignment(self.role1, "a", "review", role=scope["role"], formal_scope=scope, parent="root")
         self.denied(lambda: self.move(fields))
+        self.denied(lambda: self.move(grouped))
         self.denied(lambda: self.move(move_input(h, "review")))
         self.assertEqual(authorize_participant(h.state, self.worker)["responsibility_id"], "a")
+        self.assertEqual(authorize_participant(h.state, self.neighbor)["responsibility_id"], "a")
 
     def test_malformed_family_and_partial_authority_cannot_confer_supervision(self):
         h = self.h

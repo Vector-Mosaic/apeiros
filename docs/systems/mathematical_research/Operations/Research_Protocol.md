@@ -276,20 +276,25 @@ organizational leaf with its own assignment, custody and recovery; it does not
 create independent descendant assignments. Organic helpers instead assist
 inside their parent's responsibility and permissions.
 
-Each independently hosted participant is organic depth 0 and may use direct
-organic helpers at depth 1 only. This includes independently assigned helpers,
-advisory and formal-review roles, and admitted-result closeout. Organic helpers
-must not spawn further. Every delegation states the child's actual depth and
-this limit; context renewal or resumption does not reset it. Do not evade the
-limit through another chat, tool, role label or nominal independent assignment.
-The pinned V2 runtime has no effective numeric depth setting: this is the
-[common instruction rule](../Instructions/AGENTS.md#one-organic-helper-generation-per-participant),
-not a promise of mechanical refusal. Stop any offending descendant's work,
+Each independently hosted participant is depth 0 and may use direct organic
+helpers at depth 1. Only Role1's private depth-1 assistants may delegate a
+distinct, substantive part of their strategic work to depth 2. No further
+delegation is permitted. Independently assigned helpers, researchers,
+investigation executives, advisory and formal roles and admitted-result
+closeout all have a family limit of 1. Each parent integrates its helpers'
+work. At the limit, ask the immediate parent for additional help.
+
+State the child's actual depth and the family's limit with each delegation.
+Preserve native ancestry through context renewal, compaction, resumption and
+follow-up. Do not evade the limit through another chat, tool, role label or
+nominal independent assignment. The [common instructions](../Instructions/AGENTS.md#organic-helper-depth-by-role)
+govern depth. The pinned V2 runtime has no effective numeric depth setting.
+Stop any offending descendant's work immediately,
 interrupt it through available native controls and arrange closure through the
 existing lifecycle owner. If control is unavailable, notify the responsible
 parent or Host and keep the affected branch stopped. Preserve useful results,
-authorship and history; return unfinished work to a permitted participant or
-direct helper without relabeling or resuming the offending descendant.
+authorship and history. Return unfinished work to a permitted participant or
+helper without relabeling or resuming the offending descendant.
 
 Participants discover and use their supplied scientific operations within
 their actual role, assignment and effect authority. Ordinary contributions do

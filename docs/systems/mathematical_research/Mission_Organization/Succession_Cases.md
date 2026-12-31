@@ -195,9 +195,9 @@ dependencies go unattended.
 
 No fixed deadline follows. The significance of the decision, the work it blocks
 and the cost of delay should shape attention. A narrower decision or independent
-part may permit useful progress. Sometimes waiting is appropriate; a worker
-should not invent peripheral activity to appear busy or assert an unsupported
-conclusion because an answer is urgent.
+part may permit useful progress. Keep working on promising mathematics
+even when that decision needs more evidence. Avoid artificial activity
+and preserve uncertainty however urgently an answer is needed.
 
 Once its command is adequate, Role1 might continue the present investigations,
 redirect a part, prioritize a shared condition, or favor another route. The
@@ -515,7 +515,8 @@ supervision. Its result is available through R rather than only a private
 message to A1. Successful launch does not establish that it understood those
 qualifications or chose a productive approach.
 
-Now vary one fact: A2 withdraws R before research dispatch is authorized.
+Now suppose A2 recommends withdrawing R. After considering A2's reasons,
+Role1 withdraws the assignment before research dispatch is authorized.
 The launch must not be released under the withdrawn commitment. This is a real
 control effect, not just a new line in the assignment account.
 

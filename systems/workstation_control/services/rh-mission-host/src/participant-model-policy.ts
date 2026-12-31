@@ -142,11 +142,12 @@ export function effectiveParticipantModelRequest(
       reasoning_effort: policy.reasoningEffort, helper_reasoning_effort: helperReasoningEffort }),
     `The reasoning_effort applies to this independently hosted ${shortName} participant. The helper_reasoning_effort applies to its organic native subagents. Continuing research delegates are independently hosted participants, not organic helpers; they retain their own assignments and the participant reasoning setting.`,
     ...retainedReaderCorrection(original, policy),
-    ...(original.continuation && continuingRole(policy.role) ? [continuationGuidance(policy.role)] : []),
-    participantRuntimeHelperAuthorityText(original.allowInternalHelpers !== false, policy.projectId),
+    participantRuntimeHelperAuthorityText(original.allowInternalHelpers !== false, policy.projectId, policy.role),
     ...(role1Collaboration ? [role1Collaboration] : []),
     ...(formalReviewCollaboration ? [formalReviewCollaboration] : []),
-    ...(assignmentInstructions ? [participantRuntimeAssignmentText(assignmentInstructions, policy.projectId)] : []),
+    ...(assignmentInstructions ? [participantRuntimeAssignmentText(assignmentInstructions, policy.projectId, policy.role)] : []),
+    // State the current continuation controls after any older assignment wording.
+    ...(original.continuation && continuingRole(policy.role) ? [continuationGuidance(policy.role)] : []),
     'This current policy was checked against the current Mission revision and this Host release before runtime admission. It governs this continuation; earlier statements that the model is unchanged describe the earlier opening and do not override this current selection.',
     POLICY_CUSTODY,
   ].join('\n')

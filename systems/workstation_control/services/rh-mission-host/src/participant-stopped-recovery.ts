@@ -961,7 +961,8 @@ async function crashEffects(context: Context, baselines: ParticipantExecutionRec
     if (row.epoch_id !== execution.executionId || row.thread_id !== execution.nativeThreadId) throw new Error('stopped_recovery_crash_resume_binding_changed')
     checkStack(execution.failure)
     const selected = calculationRows.filter(c=>c.execution_id === execution.executionId)
-    const family = lostSessionFamily(execution,physical,activePauseIds,selected,row)
+    const family = lostSessionFamily(execution,physical,activePauseIds,selected,row,
+      { missionId: request.mission_id, retained: stopped.state.executions[execution.executionId]! })
     seen.add(execution.executionId)
     plans.push({execution,closed:family.closed,helperClosures:family.helpers,inputs:[],collections:[],originals:[{
       kind:'lost_native_family_after_host_crash', closed:family.closed, helpers:family.helpers, proof:family.proof,
@@ -2775,7 +2776,8 @@ async function validateRecoveryReferences(execution: ParticipantExecutionRecord,
       } else if (masterRequest.crashed_service) {
         const physical = verifyStoppedCrashScope(obj(source.scope)), resume = obj(source.maintenance_resume)
         const calculationChecks = list(source.calculation_checks).map(v=>obj(v))
-        const family = lostSessionFamily(snapshotBaseline,physical,list(source.quota_ids).map(v=>str(v)),calculationChecks,resume)
+        const family = lostSessionFamily(snapshotBaseline,physical,list(source.quota_ids).map(v=>str(v)),calculationChecks,resume,
+          { missionId: masterRequest.mission_id, retained: execution })
         const ids = list(obj(family.proof).uncertain_prior_presentations ?? [])
         if (ids.length || source.uncertain_presentation !== undefined) {
           const claim = obj(source.uncertain_presentation) as unknown as LostPresentation

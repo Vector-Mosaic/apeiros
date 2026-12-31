@@ -7,6 +7,189 @@ compiler or special launcher requirement. In the examples, pass the
 verified absolute directory containing `calculate.py` as the first argument
 to your script and run it with `/usr/bin/python3 -ISB`.
 
+## Would a single witness settle it?
+
+Try cheap candidates before estimating an exhaustive run. Suppose a
+nonnegative integer below a billion with square congruent to −1 modulo
+13 would suffice. Try small residues first. Check the proposed witness
+by substituting it in the original condition, including its domain.
+
+```python
+import sys
+sys.path.insert(0, sys.argv[1])
+from engineering import finite
+
+hit = finite.find_witness(
+    range(10**9), lambda x: x % 13 in (5, 8),
+    verify=lambda x: 0 <= x < 10**9 and (x*x + 1) % 13 == 0,
+)
+print(hit.value, hit.visited, hit.unknown, hit.decided)
+```
+
+The answer is 5 after six probes. `find_witness` needs no monotonicity.
+It stops at the first proposed hit and raises an error if the check
+fails or is undecided. Supply pure functions and make the check
+independent. The library cannot establish independence. Predicates must
+return exactly `True`, `False` or `None` (undecided).
+
+Use `hit.position is not None` to detect a verified hit. An earlier
+unknown still permits an existence proof. Minimality needs a separate
+argument. When no hit is found, `decided` is true only if every supplied
+case was a definite miss. An exclusion still needs full domain coverage
+and a proof that the search cannot discard a valid case. A generator
+of promising inputs can stop early without covering the domain.
+
+## When does a condition first hold?
+
+Suppose the cost of evaluating a sum increases with the upper endpoint.
+Can the smallest admissible endpoint settle the question? If the predicate
+can only change from false to true, test from that end before evaluating
+a large interior sum. For example, find the least positive integer whose
+triangular number is at least three. Here the closed form also gives a
+cheap independent check.
+
+```python
+import sys
+sys.path.insert(0, sys.argv[1])
+from engineering import finite
+
+result = finite.first_true(1, 10**9 + 1, lambda n: n * (n + 1) // 2 >= 3)
+print(result.first, result.decided, result.evaluations)
+```
+
+The answer is 2 after testing just 1 and 2. `first_true(start, stop, predicate)`
+uses the half-open integer interval `[start, stop)`. It tries offsets
+0, 1, 2, 4, 8 and so on, clipping at the last available case. Once it
+finds a hit it bisects the remaining bracket. `evaluations` records every
+probe and outcome in order. Each probe must return exactly `True`,
+`False` or `None`. An unknown stops the search with `decided=False`,
+even when a later hit is known. If `decided=True` and `first` is `None`,
+the interval has no hit.
+
+Establish monotonicity separately, for instance by proving that every
+added summand is nonnegative. A decreasing contribution, a changing
+filter or a numerical sign uncertainty can invalidate the argument.
+The search can still reach the last case. Count the inner work per
+probe and test the cost on a small domain before scaling.
+
+## Count the inner work before running it
+
+Write down which inputs each loop actually visits. For two Python ranges,
+`pair_visits(left, right)` computes the Cartesian product size.
+`increasing=True` counts only pairs with left **value** strictly below
+right **value**, even for reversed ranges. It uses integer division and
+Euclidean reduction on the strides, so no ranges are expanded. Sum
+disjoint pieces and multiply by the work repeated per pair. Keep setup
+and other phases separate. Use decimal strings for large forecast counts
+in [assessments](../assess.py).
+
+For example, count pairs of integers in 1 through 8, smaller odd and
+larger even. Starting the outer loop at an odd number and stepping by
+one, with partners at odd distance, also visits even-then-odd pairs.
+Compare both readings before scaling. Multiply either count by the
+number of updates if a nested loop recalculates a trajectory per pair.
+
+```python
+import sys
+sys.path.insert(0, sys.argv[1])
+from engineering import finite
+
+odd, even = range(1, 9, 2), range(2, 9, 2)
+wanted = finite.pair_visits(odd, even, increasing=True)
+extra = finite.pair_visits(even, odd, increasing=True)
+print(wanted, wanted + extra)
+print(finite.pair_visits(range(5**8), range(5**8)))
+```
+
+The intended loop visits 10 pairs and the other loop visits 16. The
+unrestricted product in the last line takes 152,587,890,625 pair visits.
+When only an equality of keys matters, can each key be computed once?
+
+## How many ordered pairs match?
+
+If the whole condition amounts to equality between one key from each
+side, count occurrences of the right keys and look up one key per left
+row. For example, count pairs with `y = x + 1`, keeping the first three
+positions as witnesses.
+
+```python
+import sys
+sys.path.insert(0, sys.argv[1])
+from engineering import finite
+
+left = [0, 1, 2, 0]
+right = [1, 2, 1]
+result = finite.indexed_pairs(left, right, left_key=lambda x: x + 1, witnesses=3)
+print(result.count, result.witnesses)
+print(result.cartesian, result.indexed, result.probed)
+```
+
+The two zeros on the left each match both ones on the right. The one
+on the left adds another pair. The count is five, including all repeats.
+`witnesses` gives zero-based position pairs in left-outer, right-inner
+order. The default of zero requests just the count. For this example
+`cartesian` is 12 possible pairs. The implementation indexes three right
+rows and probes four left rows. These are row counts. The cost also
+depends on key computation, hashing, collisions and output size. Even
+`witnesses=1` computes the full count. For existence alone, consider
+`find_witness` over promising candidates with a direct check.
+
+Use separate iterators or a repeatable sequence. Both `left_key` and
+`right_key` default to the item itself. Use exact, hashable keys with
+stable Python equality, such as tuples of integers. Reject unresolved
+fields before forming a key. The library rejects `None` and nonreflexive
+values such as NaN, also inside tuples and frozensets. For custom keys
+check the fields yourself. Python treats equal numbers such as `1`,
+`1.0` and `True` as the same key. Tag the types if they matter.
+Prove that key equality exactly characterizes a match. If additional
+conditions remain, the count describes candidate pairs only.
+
+For a count alone, allow memory for `distinct_keys` right keys and
+their multiplicities. Requesting `k` witnesses also stores up to `k`
+right positions per distinct key and returns up to `k` pairs overall.
+Measure key size, memory and time on representative inputs. Check against
+the direct product on a small case. Neither helper keeps a checkpoint
+by itself. For a substantial calculation, consider [restartable
+intervals](range.py), accounting for the cost of rebuilding or sharing
+an index. Combining disjoint left intervals preserves the total count
+if each interval uses the complete right side.
+
+## What if the match must come later?
+
+For one ordered stream, `forward_pairs` counts matches with left
+**position** strictly before right **position**. In the example above,
+require equal grades, here residues modulo three. Stream the inputs in
+strictly increasing order, computing each grade just once. Return
+`finite.SKIP` for a row excluded from one side. On a small domain compare
+the exact pairs as well as the total with an independent direct loop.
+
+```python
+import sys
+sys.path.insert(0, sys.argv[1])
+from engineering import finite
+
+rows = ((x, x % 3) for x in range(1, 9))
+result = finite.forward_pairs(
+    rows, left_key=lambda r: r[1] if r[0] % 2 else finite.SKIP,
+    right_key=lambda r: finite.SKIP if r[0] % 2 else r[1], witnesses=10,
+)
+direct = [(x, y) for y in range(2, 9, 2) for x in range(1, y, 2)
+          if (y - x) % 3 == 0]
+assert [(i + 1, j + 1) for i, j in result.witnesses] == direct
+assert result.count == len(direct)
+print(result.rows, result.eligible, result.count, direct)
+```
+
+The 8 rows give 10 eligible pairs before the equality check. Three
+match. At each right row the index contains only earlier left keys.
+Each match contributes its multiplicity. Witness positions are zero-based,
+in right-then-left order, including skipped rows in the numbering.
+Equal-valued rows at different positions can match. If the condition
+requires strict value order, handle ties separately. For large jobs,
+measure the distinct keys and optional witness storage as above. Adding
+counts from independent chunks omits matches across chunk boundaries.
+Carry the earlier index forward or account for cross terms explicitly.
+
 ## What did another method actually resolve?
 
 Use one index per case under a common decision. Give the population a

@@ -144,10 +144,12 @@ to a common object remains missing. Compactness, suitable convergence with the
 needed properties preserved, a different construction or a revised consumer may
 supply the passage. It may instead be impossible under the selected conditions.
 
-Role1 must understand that this is the actual relationship needing attention and
-arrange appropriate work. Its wider responsibility does not prove the passage,
-and it need not personally solve it. The role is to prevent independent success
-descriptions from concealing the condition on which their intended use depends.
+The researchers can [compare the quantifiers directly](Cross_Level_Communication.md#working-directly-across-investigations).
+A's executive can examine compatibility of the finite constructions while
+B's checks whether a common object is essential. Where the wider plan
+depends on that passage, Role1 needs to understand the gap and decide
+whether those efforts cover it or a different commitment is warranted.
+Neither local success by itself supplies the missing implication.
 
 An explicitly open connection does not automatically require suspending separate
 inquiry. A may develop the structure the passage needs. B may discover that
@@ -254,10 +256,11 @@ been recognized or understood.
 
 Role1 sustains the Mission-wide understanding of what investigations can enable, where
 unresolved relationships matter and how findings change the overall possibilities.
-Information from investigation executives flows to Role1, which manages what
-needs to be shared and adjusted in pursuit of the selected conjecture. This is the central scientific
-coordination responsibility of the selected architecture, not an alternative of
-uncoordinated peers.
+Executives share relevant changes directly with affected work, decide
+within their mandates and bring wider consequences and proposals to Role1.
+When two investigations need the same judgment repeatedly, Role1 can
+entrust it to an existing executive, [move related assignments together](Continuity_And_Succession.md#changing-supervision-of-existing-research)
+or sustain distinct approaches where their differences matter.
 
 Role1 can recognize a connection neither investigation considered, question a
 common unnecessary demand or identify why a shared route has weakened. Its

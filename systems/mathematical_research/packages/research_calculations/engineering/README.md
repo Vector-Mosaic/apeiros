@@ -9,6 +9,57 @@ survive translation, optimization and repeated execution.
 under the same premises, keep undecided cases visible and check how an
 implication can fail when its assumptions still hold.
 
+## Try a range before committing to it
+
+From the repository root, run
+
+```sh
+kit=systems/mathematical_research/packages/research_calculations
+python3 -IB "$kit/engineering/range_test.py" -v
+python3 -IB "$kit/engineering/assistance_test.py" -v
+python3 -IB "$kit/engineering/finite_workload_test.py" -v
+```
+
+For a small example, enumerate reduced primitive quadratic forms with
+discriminant −1200. The leading coefficient ranges from 1 through 20.
+Plan ten pieces of two candidates each. Sample the first two pieces,
+then the first five. Run this from the repository root on Linux.
+
+```sh
+python3 -IB - systems/mathematical_research/packages/research_calculations <<'PY'
+from pathlib import Path
+import sys
+kit = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(kit))
+from calculate import parameters
+from choice import identity
+from engineering.range import pilot
+from engineering.range_example import forms
+
+report = pilot(forms, parameters(-1200, 2), sample_start=1, sample_stop=5,
+               larger_sample=(1, 11), source_identity=identity(kit / "engineering/range_example.py"))
+print(report["planned"]["shards"], report["sample"]["shards"],
+      report["recovery"]["savedShards"], report["recovery"]["resumedShards"])
+PY
+```
+
+Expect `10 5 1 4`. The pilot saved the first piece and resumed the other four.
+It checks exact agreement for the five sampled pieces. It leaves the last
+five untested.
+
+Open [the range tests](range_test.py) at
+`test_pilot_measures_only_sample_and_keeps_first_shard`. A pilot checks a
+strict subrange, saves the first piece and resumes the rest. It compares
+every interval and returned value against the uninterrupted result. A separate
+reference callback can check the arithmetic. The next test includes the short
+last piece, so extrapolating time by pieces can give a different answer from
+extrapolating by elements. Both are forecasts.
+
+The [method exchange](assistance.md) follows a calculation from a request
+for help to checked files that a colleague can try on another input. The
+Python helpers prepare ordinary data. Sending a message or recording a
+result requires a separate authorized Mission.
+
 ## Compile a recurrence
 
 [The two worked examples](expression_examples.py) use a determinant and a

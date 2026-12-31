@@ -7,6 +7,7 @@ import test from 'node:test'
 import { Worker } from 'node:worker_threads'
 
 import type { ManagedParticipantCommand, ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
+import { continuationRequest, turnScope, type TurnDecision } from './participant-continuation.js'
 import type { ParticipantPublication } from './participant-state-files.js'
 import { ParticipantStateStore, isCollectionSettled, type ParticipantClosedNativeCustody, type ParticipantCodeModeCollection,
   type ParticipantCodeModeResolution, type ParticipantExecutionRecord, type ParticipantRecoveryReference } from './participant-state.js'
@@ -63,6 +64,146 @@ async function filesFor(filename: string, id: string) {
   assert.equal(hash(payloadText), control.immutablePayloadSha256)
   return { index, directory, controlPath, control, payloadPath, payloadText }
 }
+
+function researcher(id: string): ParticipantExecutionRecord {
+  const e = execution(id)
+  const request = continuationRequest({ ...e.request, mode: 'turn' }, 'researcher')
+  return { ...e, role: 'researcher', assignmentId: 'assignment-' + id, request, continuation: request.continuation,
+    phase: 'running', disposition: 'continue', turnProgress: { state: 'active' },
+    nativeThreadId: 'thread-' + id, nativeCustodyId: 'session-' + id }
+}
+
+function handback(id: string): TurnDecision {
+  return { action: 'wait', turnId: 'turn-' + id, scope: turnScope(id), operationId: id,
+    requestedAt: '2026-12-30T22:04:00.131Z', authoredReason: 'Private handback for ' + id }
+}
+
+async function priorControls(context: test.TestContext, rows: ParticipantExecutionRecord[], Store = ParticipantStateStore) {
+  const { directory, store } = await fixture(context, Store)
+  const filename = path.join(directory, 'prior.json')
+  const old = store.snapshot()
+  for (const e of rows) old.executions[e.executionId] = e
+  await fs.promises.writeFile(filename, JSON.stringify(old), { mode: 0o600 })
+  const recovered = new Store(filename, 'mission-rh')
+  await recovered.load()
+  return recovered
+}
+
+test('all historical waits become inert in one publication without changing holds, threads or receipts', async context => {
+  const original = handback('original')
+  delete original.requestedAt
+  delete original.authoredReason
+  const one = researcher('one'), two = researcher('two'), leader = researcher('leader'), executive = researcher('executive')
+  one.turnProgress = { state: 'waiting', decision: original }
+  one.pendingHandbacks = [handback('other')]
+  one.reportedHandback = original.operationId
+  one.phase = 'suspended'
+  two.turnProgress = { state: 'draining', reason: 'decision_awaits_settled_work', decision: handback('second'), revisionPending: true }
+  for (const [e, role] of [[leader, 'role1'], [executive, 'executive']] as const) {
+    e.role = role
+    e.assignmentId = null
+    e.turnProgress = { state: 'waiting', decision: handback(role) }
+  }
+  const store = await priorControls(context, [one, two, leader, executive])
+  const filename = store.filename
+  const before = await fs.promises.readFile(filename)
+  const held = await new ParticipantStateStore(filename, 'mission-rh').readHeldRecoveryState()
+  assert.equal(held.revisions.get('one'), store.executionRevision('one'))
+  assert.deepEqual(held.state.executions.one!.turnProgress, one.turnProgress)
+  assert.deepEqual((await store.readStoppedRecoveryState()).state.executions.one!.turnProgress, one.turnProgress)
+  assert.deepEqual(await fs.promises.readFile(filename), before)
+  const publish = context.mock.method(store as unknown as { persist(...args: unknown[]): Promise<void> }, 'persist')
+  await store.retireHistoricalWaits()
+  await store.retireHistoricalWaits()
+  assert.equal(publish.mock.callCount(), 1)
+  const recovered = new ParticipantStateStore(filename, 'mission-rh')
+  await recovered.load()
+  for (const e of [one, two, leader, executive]) {
+    const after = recovered.readExecution(e.executionId)!
+    assert.deepEqual(after.retainedWait?.decision, e.turnProgress!.decision)
+    assert.equal(after.retainedWait?.state, e.turnProgress!.state)
+    assert.equal(after.retainedWait?.reason, e.turnProgress!.reason)
+    assert.equal(after.retainedWait?.reportedHandback, e.reportedHandback)
+    assert.equal(after.reportedHandback, undefined)
+    assert.deepEqual(after.pendingHandbacks, e.pendingHandbacks)
+    assert.deepEqual(after.turnProgress, e === two ? { state: 'starting', revisionPending: true } : { state: 'starting' })
+    assert.equal(after.phase, e.phase)
+    assert.equal(after.nativeThreadId, e.nativeThreadId)
+    assert.equal(after.nativeCustodyId, e.nativeCustodyId)
+    assert.equal(after.updatedAt, e.updatedAt)
+  }
+  const projection = await recovered.readStoppedRecoverySnapshot()
+  assert.doesNotMatch(JSON.stringify(projection), /Private handback|retainedWait|pendingHandbacks|reportedHandback|requestedAt/)
+  const current = await fs.promises.readFile(filename)
+  await recovered.retireHistoricalWaits()
+  assert.deepEqual(await fs.promises.readFile(filename), current)
+})
+
+test('archiving a pending choice preserves in-flight work, operational blocks and unresolved custody', async context => {
+  const rows = (['active', 'starting', 'uncertain', 'blocked', 'draining'] as const).map(state => {
+    const e = researcher(state)
+    e.turnProgress = { state, decision: handback(state), reason: 'operational', authorizedResume: 'predecessor' }
+    return e
+  })
+  const store = await priorControls(context, rows)
+  await store.retireHistoricalWaits()
+  for (const row of rows) {
+    const { decision, ...progress } = row.turnProgress!
+    const current = store.readExecution(row.executionId)!
+    assert.deepEqual(current.turnProgress, progress)
+    assert.deepEqual(current.retainedWait?.decision, decision)
+  }
+})
+
+test('generic state changes cannot create waits or forge, reassign or drop their originals', async context => {
+  const e = researcher('one')
+  e.turnProgress = { state: 'waiting', decision: handback('first') }
+  e.pendingHandbacks = [handback('earlier')]
+  const store = await priorControls(context, [e, researcher('two')])
+  await assert.rejects(store.updateExecution('one', current => { delete current.turnProgress!.decision }), /retained continuation/)
+  await store.retireHistoricalWaits()
+  const revision = store.executionRevision('one')
+  const attacks: Array<(e: ParticipantExecutionRecord) => void> = [
+    current => { delete current.pendingHandbacks },
+    current => { current.pendingHandbacks![0]!.scope = turnScope('other') },
+    current => { current.pendingHandbacks!.push(handback('another')) },
+    current => { current.retainedWait!.decision.authoredReason = 'changed' },
+    current => { delete current.retainedWait },
+    current => { current.participantId = 'different' },
+    current => { current.assignmentId = 'different' },
+    current => { current.reportedHandback = 'first' },
+  ]
+  for (const attack of attacks) await assert.rejects(store.updateExecution('one', attack), /retained continuation/)
+  assert.equal(store.executionRevision('one'), revision)
+  for (const action of ['wait', 'finish'] as const) {
+    const decision = { ...handback('new'), action }
+    await assert.rejects(store.updateExecution('two', current => { current.turnProgress!.decision = decision }))
+    await assert.rejects(store.update(state => {
+      state.executions.three = { ...researcher('three'), turnProgress: { state: 'active', decision } }
+    }), /historical continuation/)
+  }
+})
+
+test('interrupted wait retirement reconciles the published index before retry', async context => {
+  for (const replace of [false, true]) {
+    const decision = handback('original')
+    const store = await priorControls(context, [{ ...researcher('one'), turnProgress: { state: 'waiting', decision } }], InspectableStore)
+    const rename = fs.promises.rename.bind(fs.promises)
+    const interrupted = context.mock.method(fs.promises, 'rename', async (source: fs.PathLike, target: fs.PathLike) => {
+      if (String(target) !== store.filename || replace) await rename(source, target)
+      if (String(target) === store.filename) throw new Error('State publication interrupted')
+    })
+    await assert.rejects(store.retireHistoricalWaits(), /interrupted/)
+    interrupted.mock.restore()
+    assert.throws(() => store.readExecution('one'), /requires reconciliation/)
+    await assert.rejects(store.retireHistoricalWaits(), /requires reconciliation/)
+    await store.load()
+    assert.equal(store.readExecution('one')!.turnProgress!.state, replace ? 'starting' : 'waiting')
+    await store.retireHistoricalWaits()
+    assert.deepEqual(store.readExecution('one')!.retainedWait?.decision, decision)
+    assert.deepEqual(store.readExecution('one')!.turnProgress, { state: 'starting' })
+  }
+})
 
 test('bootstrap and cursor identities survive reload without rewriting the index', async context => {
   const { filename, store } = await fixture(context)

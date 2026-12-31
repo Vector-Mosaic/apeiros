@@ -1,41 +1,32 @@
-# Apeiros v1.2.0
+# Apeiros v1.3.0
 
 The [offline investigation](reproducing.md) is the shortest way to exercise
 the system. The [architecture guide](architecture.md) connects its events
 to the implementation.
 
-## Changes since v1.1.0
+## Changes since v1.2.0
 
-- **Share a discovery.** A researcher can take an unfinished result directly
-  to someone who might use it. The recipient can try the step and report
-  the first missing condition while its author pursues the original idea.
-  [Walk through the example](https://vmosaic.com/research/math#sharing).
-- **Follow a claim.** Readers can inspect the revisions on both ends of a
-  reference, distinguish support from historical mention, compare conditions
-  and ask which steps to challenge. A change can reach an affected researcher
-  directly while a formal reviewer retains a separate assignment.
-- **Move a decision.** The lead can transfer supervision of eligible research
-  to another investigation. The same holder and helpers keep their work.
-  Responsibility changes and delivery receipts are checked separately.
-- **Compare progress.** The [finite kit](../systems/mathematical_research/packages/research_calculations/engineering/finite.md)
-  separates additional coverage, overlap, survivors and unknowns. The
-  [offline protocols](../systems/mathematical_research/checks/research_comparison/README.md)
-  prepare blinded comparisons and observations at fixed times. This edition
-  supplies synthetic exercises. It includes no private case packets or judgments.
-- **Plan a calculation.** A researcher can describe the decision a calculation
-  would settle, alternatives, other users, measured growth and resource needs.
-  The Host can report infeasible plans and identify a particular owned command
-  for interruption. Predictions carry uncertainty. The standalone edition
-  has no visibility into a separate physical resource controller.
-- **Continue after interruption.** Helper recovery distinguishes queued mail,
-  a new turn and an actual reply. The native patches retain the assigned cell
-  across an interrupted helper launch. The Host still uses one operator's
-  account. Account switching and private fleet controls stay outside this release.
-- **Search and save.** Discovery preserves the selected search across pages,
-  shares ranking work and can withdraw a disconnected optional preview before
-  inference starts. The native index reuses checked posting information as
-  records accumulate. A dedicated process keeps the SQLite log open across
-  worker requests.
+- **Keep a team working through a change of direction.** Finishing a model
+  turn leaves a continuing researcher on duty. The investigation executive
+  can redirect the work and recommend that the appointment end. Only Role1
+  can end it or replace its holder. An explicit suspension remains binding.
+- **Balance supervision.** For Collatz the [team planner](../systems/workstation_control/services/rh-mission-host/src/participant-team-balance.ts)
+  targets one supervising team per ten ordinary researchers, rounded up.
+  The Host verifies who can move, which executives are available and where
+  restrictions prevent a balanced distribution. Moving supervision preserves
+  the researcher and the work. [Replay the handoff](reproducing.md#replay-a-change-of-supervision).
+- **See what the lead may have missed.** A record of the change pages
+  returned to Role1 preserves gaps across restart. Executives can inspect
+  returned work and its current owner. Neither a returned page nor a count
+  of replies establishes mathematical progress.
+- **Check a calculation before scaling up.** The [local pilot](../systems/mathematical_research/packages/research_calculations/engineering/README.md#try-a-range-before-committing-to-it)
+  measures a sample, checks overlapping results and compares recovery to
+  an uninterrupted calculation. [The collaboration example](../systems/mathematical_research/packages/research_calculations/engineering/assistance.md)
+  shows how another researcher can inspect the files and test the method.
+- **Keep diagnostics separate from research.** The [publisher tests](../systems/workstation_control/services/rh-mission-host/src/observation-publisher.test.ts)
+  exercise delayed writes, refusal bursts and incomplete publication.
+  Researchers can receive a prompt about a long-running command only while
+  it can still be tied to the original active work.
 
 ## What is being released
 
@@ -53,7 +44,7 @@ person's installation.
 
 **History.** [About this history](../HISTORICAL_SOURCE.md) explains
 selection, omissions, and changed Git identities. This release builds on
-[v1.1.0](https://github.com/Vector-Mosaic/apeiros/releases/tag/v1.1.0)
+[v1.2.0](https://github.com/Vector-Mosaic/apeiros/releases/tag/v1.2.0)
 and carries forward its MIT grant and published Git history. The
 [earlier RH specimen](../systems/mathematical_research/projects/riemann_hypothesis/README.md)
 comes from the separate public example project.
@@ -95,6 +86,12 @@ bits. A separate Git bundle retains both published branches, prior tags and
 the new software tag.
 
 ## What remains outside these checks
+
+The Host targets a single operator account. Account switching, privileged
+installation changes and the physical calculation service are excluded.
+The accelerator transport tests use a local simulated peer. A fresh
+standalone Host advertises no such device. Optional Discovery inference
+has its own requirements.
 
 The software tests used no live model inference. This release did not run
 a new build of upstream Codex, a GPU workload, or a Lean proof suite.

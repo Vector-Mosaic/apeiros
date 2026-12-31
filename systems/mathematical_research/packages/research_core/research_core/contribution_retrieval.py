@@ -350,6 +350,7 @@ def _delta_hits(service, *, since, cut, kinds, size, position):
     change to an owner. The caller binds the position and cut to its selection.
     """
     from .mission_retrieval import _error
+    from .workspace_store import WorkspaceIntegrityError
 
     if type(since) is not int or not 0 <= since <= cut:
         _error("research_read_selection_invalid", "since must be a project commit between zero and the read cut.")
@@ -362,13 +363,13 @@ def _delta_hits(service, *, since, cut, kinds, size, position):
         cut_project_commit=end, limit=end - start)
     hits = []
     for entry in reversed(page["entries"]):
-        origin = entry["project_commit"]
+        change = entry["project_commit"]
         for member in sorted(entry["membership"], key=lambda x: f"{x['kind']}:{x['identity']}@{x['revision']}"):
             kind, name, revision = member["kind"], member["identity"], member["revision"]
             if kind not in kinds:
                 continue
             handle = f"{kind}:{name}@{revision}"
-            if origin == end and last and handle <= last:
+            if change == end and last and handle <= last:
                 continue
             ref = service._store.read_indexed_observation_reference(
                 mission_id=service._mission_id, kind=kind, identity=name, revision=revision,
@@ -376,9 +377,14 @@ def _delta_hits(service, *, since, cut, kinds, size, position):
             if ref is None:
                 continue
             if len(hits) == size:
-                previous, commit = hits[-1]
+                previous, _, commit = hits[-1]
                 return hits, (commit, previous)
-            hits.append((handle, origin))
+            # An Evidence head can select an earlier, already persisted revision.
+            # Page by the selection, authenticate and credit the original write.
+            origin = ref[1]
+            if origin != change and (kind != "evidence" or origin > change):
+                raise WorkspaceIntegrityError("scientific change differs from its indexed origin")
+            hits.append((handle, origin, change))
     return hits, ((start, "") if start > since else None)
 
 
@@ -405,6 +411,7 @@ def candidate_attribution(kind, publisher, document):
 
 def contributions(
     service: Any, query: Mapping[str, Any], *, cut: int, position: Any,
+    include_change_commit: bool = False,
 ) -> tuple[dict[str, Any], Any]:
     """One complete page under the enclosing reader's authenticated cut and caller."""
     from .mission_retrieval import _error, _exact_read, _ref_handle, working_record_navigation
@@ -558,9 +565,13 @@ def contributions(
         hits, next_position = _owner_hits(
             service, query, cut=cut, kinds=kinds, scope=scope, size=size, position=position,
         )
-    for handle, origin in hits:
+    for handle, origin, *change in hits:
         resolved = resolve(handle, expected_origin=origin)
         if resolved is not None:
+            # The executive changes list can show the later selection. The
+            # shared contribution reader retains its existing result schema.
+            if include_change_commit and change and change[0] != origin:
+                resolved["change_project_commit"] = change[0]
             result["items"].append(resolved)
     result["omissions"] = list(dict.fromkeys(result["omissions"]))
     return result, next_position

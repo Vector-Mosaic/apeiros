@@ -5,7 +5,15 @@ import { continuationPrompt, responsibilityGoal, type ContinuingRole } from './p
 
 export type ContinuationBinding = NonNullable<ManagedParticipantRequest['continuation']>
 export type TurnEvent = Parameters<typeof continuationPrompt>[1]
-type TurnDecision = { action: 'finish' | 'wait'; turnId: string; scope: string; operationId: string; authoredReason?: string }
+/** Read-only evidence from earlier releases. No live control creates a choice. */
+export type TurnDecision = {
+  action: 'finish' | 'wait'
+  turnId: string
+  scope: string
+  operationId: string
+  authoredReason?: string
+  requestedAt?: string
+}
 export type TurnSubmission = {
   deliveryId: string
   predecessor: string | null
@@ -79,30 +87,34 @@ export function operationalProgress(p: TurnProgress | undefined) {
   if (!p) return undefined
   const { pending, decision, ...progress } = p
   const { text: _text, ...delivery } = pending ?? {} as TurnSubmission
-  const { authoredReason: _reason, ...choice } = decision ?? {} as TurnDecision
+  const { authoredReason: _reason, requestedAt: _at, ...choice } = decision ?? {} as TurnDecision
   return { ...progress, ...(pending ? { pending: delivery } : {}), ...(decision ? { decision: choice } : {}) }
 }
 
-export function researchControlGuide(_role: ContinuingRole) {
+export function researchControlGuide(role: ContinuingRole) {
   return {
     operation: 'continuation',
-    input: { action: ['status', 'continue', 'wait'],
-      reason: 'Supply a concise reason for wait only. After it takes effect, authorized organization inspectors can read it.' },
-    effect: 'Ordinary replies continue automatically. Wait yields until input or a new direction. Only the responsible executive can end a researcher assignment. Continue clears this turn’s choice. These controls send no message and change no assignment, evidence, hold or scientific standing.',
+    input: { action: ['status', 'continue'] },
+    effect: (role === 'researcher'
+      ? 'If one approach is blocked, pursue other useful mathematics. Only Role1 can end your service or replace you. '
+      : 'Leadership stays on duty. ')
+      + 'Ordinary replies continue automatically. Status reads the current state. Continue acknowledges the default and starts no new turn. Neither action accepts a reason, sends a message, suspends work or changes an assignment, hold or scientific standing.',
   }
 }
-export function controlAction(_role: ContinuingRole, input: Record<string, unknown>): 'status' | 'continue' | 'wait' | null {
-  const { action, reason } = input
+export function controlAction(_role: ContinuingRole, input: Record<string, unknown>): 'status' | 'continue' | null {
+  if (!Object.hasOwn(input, 'action')) return null
+  const { action } = input
   if ((action === 'status' || action === 'continue') && Object.keys(input).length === 1) return action
-  if (action === 'wait' && Object.keys(input).length === 2
-      && typeof reason === 'string' && reason.trim() && reason.length <= 2000) return action
   return null
 }
 
-// Only the readback of a settled historical receipt accepts the retired action.
+// Authorship of a historical choice is distinct from permission to make it
+// today. Preserve old waits and researcher finishes for inspection.
 export function matchesRecordedChoice(role: ContinuingRole, input: Record<string, unknown>, expected: TurnDecision['action']): boolean {
-  if (expected === 'wait') return controlAction(role, input) === 'wait'
-  return role === 'researcher' && input.action === 'finish' && controlAction(role, { ...input, action: 'wait' }) === 'wait'
+  return (expected === 'wait' || (role === 'researcher' && expected === 'finish'))
+    && Object.hasOwn(input, 'action') && input.action === expected
+    && Object.hasOwn(input, 'reason') && Object.keys(input).length === 2
+    && typeof input.reason === 'string' && input.reason.trim().length > 0 && input.reason.length <= 2000
 }
 
 export function continuedTurnTerminal(e: ParticipantExecutionRecord,
@@ -160,10 +172,21 @@ function validAdvice(d: ProviderDelay): boolean {
       : d.kind === 'rateLimited' ? d.httpStatus === 429 : d.kind === 'overload' && d.httpStatus === null)
 }
 
+export function validDecision(d: TurnDecision) {
+  if (!d || typeof d !== 'object' || (d.action !== 'wait' && d.action !== 'finish')
+      || typeof d.turnId !== 'string' || !d.turnId.trim() || typeof d.operationId !== 'string' || !d.operationId.trim()
+      || typeof d.scope !== 'string' || !/^[a-f0-9]{64}$/.test(d.scope)
+      || (d.authoredReason !== undefined && (typeof d.authoredReason !== 'string' || !d.authoredReason.trim() || d.authoredReason.length > 2000))
+      || Object.keys(d).some(key => !['action','turnId','operationId','scope','authoredReason','requestedAt'].includes(key))) return false
+  if (d.requestedAt === undefined) return true
+  const at = d.requestedAt
+  return typeof at === 'string' && Number.isFinite(Date.parse(at)) && new Date(at).toISOString() === at
+}
+
 /** Validate the small mutable part with its original immutable dispatch. */
 export function validateContinuation(e: ParticipantExecutionRecord, previous?: ParticipantExecutionRecord): void {
   if (e.continuation === undefined && e.turnProgress === undefined && e.request.continuation === undefined
-      && previous?.continuation === undefined) return
+      && previous?.continuation === undefined && e.pendingHandbacks === undefined && e.reportedHandback === undefined) return
   const p = e.turnProgress
   const id = (x: string) => typeof x === 'string' && x.trim().length > 0
   const scope = (x: string) => typeof x === 'string' && /^[a-f0-9]{64}$/.test(x)
@@ -172,13 +195,39 @@ export function validateContinuation(e: ParticipantExecutionRecord, previous?: P
       || !['starting','active','waiting','cooldown','uncertain','blocked','completed','draining'].includes(p.state)
       || (p.revisionPending !== undefined && p.revisionPending !== true)) throw new Error('Invalid Apeiros continuation binding')
   const d = p.decision
-  if ((d !== undefined && (!d || !id(d.turnId) || !scope(d.scope) || !id(d.operationId)
-        || (d.authoredReason !== undefined && (typeof d.authoredReason !== 'string' || !d.authoredReason.trim() || d.authoredReason.length > 2000))
-        || (d.action !== 'wait' && (e.role !== 'researcher' || d.action !== 'finish'))))
+  // Previous releases let participants end or suspend their own work. Preserve
+  // original evidence while forbidding new choices and settlement after upgrade.
+  if (previous && d !== undefined) {
+    const prior = previous.turnProgress?.decision
+    if (!d || !prior || prior.action !== d.action || previous.role !== e.role || prior.operationId !== d.operationId
+        || prior.turnId !== d.turnId || prior.scope !== d.scope || prior.authoredReason !== d.authoredReason || prior.requestedAt !== d.requestedAt
+        || ((p.state === 'waiting' || p.state === 'completed') && previous.turnProgress?.state !== p.state)) {
+      throw new Error('Apeiros cannot create or settle a voluntary turn decision')
+    }
+  }
+  if ((d !== undefined && (!validDecision(d) || (d.action === 'finish' && e.role !== 'researcher')))
       || (p.state === 'completed' && d?.action !== 'finish') || (p.state === 'waiting' && d?.action !== 'wait')
       || (p.state === 'cooldown' && !p.delay)
       || (p.delay !== undefined && (!p.delay || !id(p.delay.turnId) || !id(p.delay.custodyId) || !validAdvice(p.delay)))) {
     throw new Error('Invalid Apeiros continuation decision or delay')
+  }
+  if (e.reportedHandback !== undefined && (e.role !== 'researcher' || d?.action !== 'wait' || d.operationId !== e.reportedHandback)) {
+    throw new Error('Invalid researcher handback receipt')
+  }
+  if (e.pendingHandbacks !== undefined) {
+    if (e.role !== 'researcher' || !Array.isArray(e.pendingHandbacks) || !e.pendingHandbacks.length) {
+      throw new Error('Invalid researcher handback inventory')
+    }
+    const seen = new Set<string>()
+    for (const original of e.pendingHandbacks) {
+      if (!validDecision(original) || original.action !== 'wait' || original.operationId === e.reportedHandback
+          || seen.has(original.operationId)
+          || (d && original.operationId === d.operationId && (original.turnId !== d.turnId || original.scope !== d.scope
+            || original.action !== d.action || original.authoredReason !== d.authoredReason || original.requestedAt !== d.requestedAt))) {
+        throw new Error('Invalid researcher handback original')
+      }
+      seen.add(original.operationId)
+    }
   }
   for (const edge of [p.pending, p.last]) {
     if (edge === undefined) continue

@@ -1095,7 +1095,9 @@ selects research questions and sustains the parallel work they warrant.
 Role1 can try a brief derivation or calculation to judge the implications
 of an idea. Researchers and investigation executives with their own
 assignments carry out sustained research. Role1's
-private helpers operate within its strategic remit. It is neither a status
+private helpers operate within its strategic remit. Only Role1 can complete
+or withdraw a researcher's assignment, prepare a successor or transfer
+the assignment to that successor. It is neither a status
 aggregator nor a mandatory relay for contributions, and continuity does not
 require one immortal context or incessant polling.
 
@@ -1103,8 +1105,11 @@ An **investigation executive** holds substantial continuing responsibility for
 developing an investigation. It chooses and revises methods, subsidiary
 questions and formulations within its entrusted purpose; delegates; examines
 unexpected possibilities; and contributes findings that can change the wider
-Mission. It can propose a change to the wider commitment without independently
-enacting that change. A scientific correction changes truthful reliance at its
+Mission. It can create and redirect local researcher assignments,
+temporarily suspend them for a genuine reason and resume them. It can
+recommend retirement or replacement to Role1. It can propose a change to
+the wider commitment without independently enacting that change.
+A scientific correction changes truthful reliance at its
 actual scope even while organizational consequences remain unresolved.
 
 These roles divide responsibility, not permission to think globally or

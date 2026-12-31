@@ -9,7 +9,7 @@ import { helperRecoveryText } from './participant-helper-recovery.js'
 import { deliverHeldHelperRecovery } from './participant-runtime-policy.js'
 import { ParticipantOperationCustody } from './participant-results.js'
 import type { ParticipantClosedNativeCustody } from './participant-state.js'
-import type { ParticipantDirectionRecord } from './participant-directions.js'
+import { ParticipantDirectionCustody, type ParticipantDirectionRecord } from './participant-directions.js'
 import type { JsonObject } from './mission-bridge.js'
 
 function recovery() {
@@ -117,11 +117,11 @@ function scenario() {
   const actor = { participant_id: 'responsible', execution_id: 'ex', native_thread_id: 'tx' }
   function row(kind: string, id: string, doc: JsonObject, revision = 1) {
     const identity = { record_kind: kind, record_id: id }
-    return { ...identity, revision, payload_digest: [kind, id, revision].join('-'),
+    return { ...identity, revision, payload_digest: createHash('sha256').update([kind, id, revision].join('-')).digest('hex'),
       document: { ...identity, mission_id: 'm', ...doc } as JsonObject }
   }
   const prior = row('assignment', 'a', { holder_generation: 2, current_holder_participant_id: 'p1', role: 'researcher',
-    lifecycle: 'active', responsibility_id: 'r', instructions: 'original' }, 4)
+    lifecycle: 'active', responsibility_id: 'r', formal_scope: null, instructions: 'original' }, 4)
   const next = row('assignment', 'a', { ...prior.document, current_holder_participant_id: 'p2', holder_generation: 3 }, 5)
   const participant = { role: 'researcher', assignment_id: 'a', responsibility_id: 'r' }
   const exit = row('participant', 'p1', { ...participant, execution_id: 'e1', native_thread_id: 't1', launch_id: 'l1',
@@ -153,7 +153,8 @@ function scenario() {
       { execution_id: 'e2', disposition: 'continue', arrival: accepted }] },
   }
   const extras = new Map<string, JsonObject>()
-  const read = () => readVerifiedWorkerTransfer('m', { async readOrganization(q): Promise<JsonObject> {
+  const read = (directionRead?: Parameters<typeof readVerifiedWorkerTransfer>[4]) =>
+    readVerifiedWorkerTransfer('m', { async readOrganization(q): Promise<JsonObject> {
     if (q.mode === 'original_operation' && q.id === op) return original
     const extra = extras.get([q.mode, q.id].join(':'))
     if (extra) return extra
@@ -161,7 +162,7 @@ function scenario() {
       : q.mode !== 'read' ? [] : q.kind === 'assignment' && q.id === 'a' && q.revision === 4 ? [prior]
         : q.kind === 'participant' && q.id === 'p1' ? [retired] : q.kind === 'launch' && q.id === 'l2' ? [launch] : []
     return { state: 'present', mission_id: 'm', records }
-  } }, direction, old)
+  } }, direction, old, directionRead)
   return { old, original, direction, prior, accepted, current, active, retired, launch, responsibility, read, row, extras }
 }
 
@@ -222,6 +223,167 @@ test('a moved researcher retains the original launch and the separately authenti
   assert.equal(await s.read(), null)
 })
 
+function groupedTransfer(first: boolean) {
+  const s = transferredThenRegrouped()
+  const receipt = s.moved.original_command_result.result.organization
+  const family = (id: string, participantIds: string[], handoff: typeof s.handoff) => {
+    const item = { assignment_id: id, expected_revision: handoff.assignment_revision,
+      expected_payload_digest: handoff.assignment_payload_digest, obligations: handoff.obligations,
+      shared_work: handoff.shared_work, reason: handoff.reason }
+    const result = { ...receipt.result, assignment_id: id, assignment_ids: [id], participant_ids: participantIds,
+      previous_executive_participant_id: 'responsible', executive_participant_id: 'receiving',
+      delivery: 'not_established', supervision: handoff }
+    return { item, result }
+  }
+  const a = { ...family('a', ['p1', 'p2'], s.handoff), rows: [s.after, s.retired, s.active] }
+  const handoff = { ...s.handoff, assignment_revision: 3, assignment_payload_digest: 'b'.repeat(64),
+    reason: 'Distinct direction', obligations: 'Independent obligation' }
+  const b = { ...family('b', ['p3'], handoff), rows: [
+    s.row('assignment', 'b', { role: 'researcher', formal_scope: null, parent_assignment_id: null, lifecycle: 'active',
+      current_holder_participant_id: 'p3', supervision: handoff, responsibility_id: 'other', reason: handoff.reason,
+      last_direction_by: 'leader' }, 4),
+    s.row('participant', 'p3', { role: 'researcher', status: 'active', assignment_id: 'b', responsibility_id: 'other' }, 4),
+  ] }
+  const [one, two] = first ? [a, b] : [b, a]
+  const request = { operation: 'transfer_supervision', operation_id: 'move', input: {
+    source_responsibility_id: 'r', destination_responsibility_id: 'other',
+    expected_source_revision: s.responsibility.revision, expected_source_payload_digest: s.responsibility.payload_digest,
+    expected_destination_revision: s.next.revision, expected_destination_payload_digest: s.next.payload_digest,
+    ...one.item, additional_assignments: [two.item] } }
+  const result = { ...one.result, additional_transfers: [two.result] }
+  receipt.result = result
+  receipt.changes = [...one.rows, ...two.rows]
+  s.extras.set('read:other', { state: 'present', mission_id: 'm', records: [s.next] })
+  const direction: ParticipantDirectionRecord = { ...s.direction, operation_id: 'move', request,
+    binding: { participantId: 'leader', executionId: 'root', nativeThreadId: 't0' },
+    original_result: { status: 'completed', operation: request.operation, operation_id: 'move',
+      result: structuredClone(result), changes: structuredClone(receipt.changes) } }
+  const proof = () => s.read(async op => op === 'move' ? direction : null)
+  return { ...s, proof, request, supervision: direction, receipt, result, a, b }
+}
+
+test('cold successor proof selects either family by its own exact supervision request and indexed changes', async () => {
+  const original = await scenario().read()
+  assert.ok(original)
+  for (const first of [false, true]) {
+    const s = groupedTransfer(first)
+    assert.deepEqual(await s.proof(), original)
+    assert.equal(await s.read(), null)
+    assert.equal(await s.read(async () => { throw new Error('unavailable direction') }), null)
+  }
+})
+
+test('cold grouping refuses a missing direction, a changed request, or another family in the same commit', async () => {
+  const corrupt: Array<(s: ReturnType<typeof groupedTransfer>) => void> = [
+    s => { s.supervision.state = 'committed' },
+    s => { s.supervision.binding!.participantId = 'impostor' },
+    s => { s.supervision.binding = null },
+    s => { s.supervision.original_result!.changes = [] },
+    s => { s.request.operation_id = 'other' },
+    s => { s.request.input.expected_destination_payload_digest = 'a'.repeat(64) },
+    s => { s.request.input.expected_source_revision++ },
+    s => { s.request.input.additional_assignments[0].assignment_id = 'b' },
+    s => { s.request.input.additional_assignments[0].expected_payload_digest = 'd'.repeat(64) },
+    s => { s.request.input.obligations = 'Different obligation' },
+    s => { s.a.result.participant_ids.pop() },
+    s => { s.receipt.changes.pop() },
+    s => { s.result.additional_transfers.length = 0 },
+    s => { s.b.rows[0].document.last_direction_by = 'other' },
+  ]
+  for (const mutate of corrupt) {
+    const s = groupedTransfer(false)
+    mutate(s)
+    assert.equal(await s.proof(), null, String(mutate))
+  }
+  // A retired holder missing from the operation must fail even if the Host
+  // and Core copies agree and the currently active holder is still present.
+  const s = groupedTransfer(false)
+  s.a.result.participant_ids.shift()
+  s.receipt.changes = s.receipt.changes.filter(r => r.record_id !== 'p1')
+  Object.assign(s.supervision.original_result!, structuredClone({ result: s.result, changes: s.receipt.changes }))
+  assert.equal(await s.proof(), null)
+})
+
+function balancedTransfer(grouped: boolean, first = true) {
+  const s = groupedTransfer(first)
+  s.next.document.role = 'investigation'
+  s.supervision.binding = null
+  s.request.operation = 'balance_supervision'
+  Object.assign(s.moved, { original_binding: null })
+  Object.assign(s.receipt, { binding: null })
+  s.a.rows[0].document.last_direction_by = s.b.rows[0].document.last_direction_by = 'host'
+  if (!grouped) {
+    Reflect.deleteProperty(s.request.input, 'additional_assignments')
+    Reflect.deleteProperty(s.result, 'additional_transfers')
+    s.receipt.changes = [...s.a.rows]
+  }
+  Object.assign(s.supervision.original_result!, structuredClone({ operation: s.request.operation,
+    result: s.receipt.result, changes: s.receipt.changes }))
+  s.supervision.plan = { execution_ids: [], preflight: { affected_targets: [],
+    owner_result: { operation: s.request.operation, operation_id: s.request.operation_id,
+      state: 'proposed_only', proposed_changes: structuredClone(s.receipt.changes) } } }
+  const application = { dispositions: [], deliveries: [{ state: 'pending' }], atomic_core_native_effect: false }
+  s.supervision.application = application
+  return { ...s, application }
+}
+
+test('single and grouped Host balances preserve the exact worker transfer across cold private custody reads', async t => {
+  const original = await scenario().read()
+  assert.ok(original)
+  for (const s of [balancedTransfer(false), balancedTransfer(true), balancedTransfer(true, false)]) {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'rh-balance-transfer-'))
+    t.after(() => fs.rm(dir, { recursive: true, force: true }))
+    const open = () => new ParticipantDirectionCustody(dir, 'm')
+    const id = s.request.operation_id
+    const read = () => s.read(operation => open().read(operation))
+    await open().admit(s.request, null)
+    await open().planned(id, s.supervision.plan!)
+    await open().committed(id, s.supervision.original_result!)
+    assert.equal(await read(), null)
+    await open().markApplied(id, s.application)
+    // A pending owner notice is not a receipt for the successor's own
+    // transfer. The latter is still required from the executive direction.
+    assert.deepEqual(await read(), original)
+    s.accepted.state = 'pending'
+    assert.equal(await read(), null)
+    s.accepted.state = 'accepted'
+    assert.equal(await s.read(), null)
+    assert.equal(await s.read(async () => { throw new Error('unavailable Host direction') }), null)
+  }
+})
+
+test('Host balance requires matching private authority, historical office pins and the complete committed family', async () => {
+  const corrupt: Array<(s: ReturnType<typeof balancedTransfer>) => void> = [
+    s => { s.supervision.state = 'committed' },
+    s => { s.supervision.binding = s.direction.binding },
+    s => { Object.assign(s.receipt, { binding: s.original.original_binding }) },
+    s => { Object.assign(s.moved, { original_binding: s.original.original_binding }) },
+    s => { Reflect.deleteProperty(s.receipt, 'binding') },
+    s => { Reflect.deleteProperty(s.moved, 'original_binding') },
+    s => { s.request.operation = 'transfer_supervision' },
+    s => { s.supervision.original_result!.operation = 'transfer_supervision' },
+    s => { s.supervision.original_result!.changes = [] },
+    s => { s.request.input.expected_source_revision++ },
+    s => { s.request.input.expected_destination_payload_digest = 'd'.repeat(64) },
+    s => { s.next.document.role = 'role1' },
+    s => { s.request.input.obligations += ' changed' },
+    s => {
+      s.after.document.last_direction_by = 'leader'
+      s.supervision.original_result!.changes = structuredClone(s.receipt.changes)
+    },
+    s => {
+      s.a.result.participant_ids.shift()
+      s.receipt.changes = s.receipt.changes.filter(r => r.record_id !== 'p1')
+      Object.assign(s.supervision.original_result!, structuredClone({ result: s.receipt.result, changes: s.receipt.changes }))
+    },
+  ]
+  for (const grouped of [true, false]) for (const mutate of corrupt) {
+    const s = balancedTransfer(grouped)
+    mutate(s)
+    assert.equal(await s.proof(), null, String(mutate))
+  }
+})
+
 test('a settled direction and current Core authority identify an exact direct successor, never a response', async () => {
   assert.deepEqual(await scenario().read(), { operation_id: 'transfer-5', project_commit: 32,
     applied_at: '2026-12-28T09:48:49Z', executive_participant_id: 'responsible', assignment_id: 'a', responsibility_id: 'r',
@@ -229,9 +391,64 @@ test('a settled direction and current Core authority identify an exact direct su
     previous_execution_id: 'e1', current_execution_id: 'e2', current_launch_id: 'l2', current_native_thread_id: 't2' })
 })
 
+function role1Transfer(s: ReturnType<typeof scenario>) {
+  const role1 = s.row('responsibility', 'm.role1', { lifecycle: 'active', role: 'role1',
+    current_holder_participant_id: 'leader', parent_responsibility_id: null })
+  Object.assign(s.responsibility.document, { role: 'investigation', parent_responsibility_id: 'm.role1' })
+  s.direction.binding = { participantId: 'leader', executionId: 'root', nativeThreadId: 't0' }
+  Object.assign(s.original.original_binding, { participant_id: 'leader', execution_id: 'root', native_thread_id: 't0' })
+  const key = 'execution_authority:p2'
+  const records = s.extras.get(key)?.records ?? [s.current, s.responsibility, s.active]
+  assert.ok(Array.isArray(records))
+  s.extras.set(key, { mission_id: 'm', records: [...records, role1] })
+  return role1
+}
+
+test('Role1 replacement keeps the issuing and supervising offices separate across later balances', async () => {
+  const expected = { ...await scenario().read(), executive_participant_id: 'leader',
+    supervising_executive_participant_id: 'responsible' }
+  const direct = scenario()
+  const role1 = role1Transfer(direct)
+  assert.deepEqual(await direct.read(), expected)
+  role1.document.current_holder_participant_id = 'different'
+  assert.equal(await direct.read(), null)
+  for (const moved of [balancedTransfer(false), balancedTransfer(true, false)]) {
+    role1Transfer(moved)
+    assert.deepEqual(await moved.proof(), expected)
+    moved.responsibility.document.current_holder_participant_id = 'new-lead'
+    assert.equal(await moved.proof(), null)
+  }
+  const regrouped = transferredThenRegrouped()
+  role1Transfer(regrouped)
+  assert.deepEqual(await regrouped.read(), expected)
+  regrouped.handoff.source_participant_id = 'different'
+  assert.equal(await regrouped.read(), null)
+})
+
+test('Role1 replacement rejects missing, unrelated or inactive authority and changed evidence', async () => {
+  const corrupt: Array<(s: ReturnType<typeof scenario>, r: JsonObject) => void> = [
+    s => { s.extras.delete('execution_authority:p2') },
+    s => { s.responsibility.document.parent_responsibility_id = 'other.role1' },
+    s => { s.responsibility.document.lifecycle = 'suspended' },
+    s => { s.responsibility.document.current_holder_participant_id = '' },
+    s => { s.responsibility.document.role = 'role1' },
+    (s, r) => { r.role = 'investigation' }, (s, r) => { r.lifecycle = 'suspended' },
+    (s, r) => { r.parent_responsibility_id = 'other' },
+    s => { s.direction.binding!.executionId = 'other' },
+    s => { s.original.original_binding.native_thread_id = 'other' },
+    s => { s.current.document.instructions = 'changed' }, s => { s.accepted.state = 'pending' },
+  ]
+  for (const mutate of corrupt) {
+    const s = scenario()
+    mutate(s, role1Transfer(s).document)
+    assert.equal(await s.read(), null, String(mutate))
+  }
+})
+
 test('transfer proof rejects an uncommitted, stale, changed, suspended or different appointment', async () => {
   const corrupt: Array<(s: ReturnType<typeof scenario>) => void> = [
-    s => { s.direction.state = 'committed' }, s => { s.direction.binding.participantId = 'other' },
+    s => { s.direction.state = 'committed' }, s => { s.direction.binding!.participantId = 'other' },
+    s => { s.direction.binding = null },
     s => { s.original.project_commit++ }, s => { s.accepted.state = 'uncertain' },
     s => { s.original.original_command_result.result.organization.changes.pop() },
     s => { s.prior.document.holder_generation = 1 }, s => { s.prior.document.instructions = 'unrelated' },

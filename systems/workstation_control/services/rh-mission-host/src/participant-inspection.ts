@@ -21,6 +21,7 @@ export interface ParticipantInspectionExecution {
   executionId: string
   nativeThreadId: string
   responsibilityId: string
+  currentResponsibilityId?: string
   assignmentId: string | null
   observation?: ParticipantObservationSource
   observations?: ParticipantObservationSource[]
@@ -163,7 +164,7 @@ export function participantInspectionUsage(): Record<string, unknown> {
       organization: { required: ['operation', 'target'], optional: ['after', 'limit'],
         fields: { after: 'The organization owner continuation pair [record_kind, record_id].', limit: { default: 50, minimum: 1, maximum: 200 } },
         example: { operation: 'organization', target: { kind: 'responsibility', id: '<responsibility-id>' }, limit: 20 },
-        returns: 'organization.target is the requested owner row. Its revision is on the row and its assignment brief is in document.instructions. organization.records is the participant membership page. organization.next_after continues that page. executions contains the admitted source bindings. Where available, continuation shows the last recorded turn state, Host phase and execution update time. Optional author_reason explains a settled wait or historical finish in the worker’s own words. It is neither an instruction nor a scientific finding. A running execution can be voluntarily waiting. Check actual activity and correspondence before inferring progress or a need for intervention.',
+        returns: 'organization.target is the requested owner row. Its revision is on the row and its assignment brief is in document.instructions. organization.records is the participant membership page. organization.next_after continues that page. executions contains the admitted source bindings. Where available, continuation shows the last recorded turn state, Host phase and execution update time. Optional author_reason explains a historical turn decision in the worker’s own words. It is neither an instruction nor a scientific finding. Past choices cannot suspend current research. Check actual activity and correspondence before inferring progress or a need for intervention.',
         opening: 'executions[].opening describes the retained Host request. Compare requested with initial. Pass brief_read directly to rh_mission_organization to read the original assignment or mandate under current permissions. An assignment carries its brief. An executive can have inline material or a descriptor, header or first portion with more available privately. A null field or unknown origin gives no basis for assuming today’s default. preview_match concerns the proposed rendering only. This excludes one-time notes and subsequent inputs.',
         compare: 'For that execution use history in ascending order and history_content for exact expressed work. Check earlier and later inputs, including messages and helper returns. Where retained, activity on the original source incarnation distinguishes initial startup from continuation via rh_mission/participant_exposure. Missing history is inconclusive. A shared outcome may use a shared premise.',
         code_mode: `// Set assignmentId to the selected assignment ID.
@@ -242,6 +243,8 @@ export class ParticipantInspection {
       const authorized = await authorize({ ...(after ? { after } : {}), limit })
       return { operation, target: destination, organization: authorized.organization,
         executions: authorized.executions.map((execution) => ({ ...this.source(execution),
+          dispatch_responsibility_id: execution.responsibilityId,
+          current_responsibility_id: execution.currentResponsibilityId ?? null,
           opening: execution.opening ? {
             source: 'retained_request', launch_purpose: execution.opening.launch_purpose,
             requested: execution.opening.requested, initial: execution.opening.initial,

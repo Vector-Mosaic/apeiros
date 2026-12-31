@@ -102,6 +102,9 @@ test('fresh and retained BSD roles receive the current calculation and recovery 
   assert.ok(/rh_mission_calculation.{1,45}"action":"usage".{1,75}installed/s.test(common))
   const guidance = common.replace(/\s+/g, ' ')
   for (const cue of ['your own program', 'computational engineering', 'useful parallelism',
+    'cheapest case', 'Count what the program actually visits', 'first_true', 'indexed_pairs',
+    'engineering.range.pilot', 'pair_visits', 'engineering.assistance', 'engineering/native.py pilot', 'recurrence32', 'trialOwned', 'Before committing substantial work, demonstrate recovery',
+    'An account switch can terminate an ordinary command', 'compare the answer and coverage',
     'representative pilot', 'time through verification', 'exact arithmetic', 'what blocks it',
     'calculationTools.engineering', 'nativeSdk', 'expressionCpu', 'managed.guides.start',
     'managed.guides.engineering', 'managed.guides.assistance', 'share the comparison', '"operation":"pack_files"',

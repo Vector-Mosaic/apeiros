@@ -174,7 +174,7 @@ const PARTICIPANT_COMMANDS = new Set([
 ])
 const ORGANIZATION_READ_MODES = [
   'read', 'list', 'usage', 'inspect', 'authorize_communication', 'formal_correspondence_outcome', 'workspace_binding', 'decision_delivery',
-  'original_operation', 'execution_authority', 'a1_visible_source', 'prepare_operation', 'mission_execution', 'authorize_execution_control', 'calculation_materials',
+  'original_operation', 'execution_authority', 'a1_visible_source', 'prepare_operation', 'prepare_host_operation', 'mission_execution', 'authorize_execution_control', 'calculation_materials',
 ] as const
 type OrganizationReadMode = typeof ORGANIZATION_READ_MODES[number]
 

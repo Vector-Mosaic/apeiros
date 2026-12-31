@@ -6,7 +6,7 @@ import { TextDecoder } from 'node:util'
 import type { ManagedParticipantCommandOperation, ManagedParticipantCommandOutcome } from '../../../packages/codex-thread-core/dist/index.js'
 import { MissionBridgeError, type JsonObject, type ParticipantBinding } from './mission-bridge.js'
 import { CalculationDeployment } from './participant-calculation-deployment.js'
-import { memberRegistrations, ownedFollowup, ownedRefusal, type OwnedInterrupt } from './participant-owned-command.js'
+import { memberRegistrations, ownedFollowup, ownedRefusal, trialSelector, type OwnedInterrupt } from './participant-owned-command.js'
 import { calculationCount, calculationDesignAssessment, calculationDesignUsage, parseCalculationDesign,
   scaleUp, type CalculationDesign } from './participant-calculation-design.js'
 import { ParticipantOperationCustody, type ParticipantOperationState } from './participant-results.js'
@@ -326,6 +326,20 @@ function inlineMetadata(program: string, command: string): JsonObject | null {
     return canonical(metadata) === decoded ? metadata : null
   } catch { return null }
 }
+// Find only the outer shell boundary. Both canonical arguments can contain
+// literal apostrophes and /bin/sh text. This check never executes the source.
+function inlineTrial(command: string): boolean {
+  const prefix = "exec env RH_CALCULATION_STATE='"
+  if (!command.startsWith(prefix) || !command.endsWith("'")) return false
+  const escape = "'\"'\"'"
+  const split = "' /bin/sh -c '"
+  let end = command.indexOf("'", prefix.length)
+  while (end >= 0 && command.startsWith(escape, end)) end = command.indexOf("'", end + escape.length)
+  if (end < 0 || !command.startsWith(split, end)) return false
+  const program = command.slice(end + split.length, -1).replaceAll(escape, "'")
+  const metadata = inlineMetadata(program, command)
+  return !!program && metadata?.sourceIdentity === 'sha256:' + createHash('sha256').update(program).digest('hex')
+}
 /** Pure join of actual Core artifact readback and exact Host original-operation
  * custody. It establishes those facts, never a general proof of checkpoint
  * semantics or completeness of a workload's declared dependencies. */
@@ -355,11 +369,16 @@ export function verifyCalculationPlanSupport(
         original.binding.executionId !== selected.executionId || original.requestDigest !== selected.requestDigest) return unverified('demonstration_original_binding_changed')
     const request = object(original.request)
     const arguments_ = object(request.arguments)
-    if (request.tool !== 'rh_mission_calculation' || arguments_.plan !== undefined ||
+    const selfTrial = trialSelector(arguments_)
+    if (request.tool !== 'rh_mission_calculation' || (arguments_.plan !== undefined && !selfTrial) ||
         !['poll', 'write', 'interrupt'].includes(String(arguments_.action))) return unverified('demonstration_not_actual_command_control')
     const response = object(original.response)
     const actual = response as unknown as ManagedParticipantCommandOutcome
     const command = witness.command
+    if (selfTrial && (response.trial_owned !== true || selfTrial.custody_id !== actual.custodyId ||
+        selfTrial.execution_id !== original.binding.executionId || selfTrial.native_thread_id !== original.binding.nativeThreadId ||
+        command.target.participantId !== original.binding.participantId || command.target.nativeThreadId !== original.binding.nativeThreadId ||
+        actual.result?.controlApplied !== true)) return unverified('demonstration_trial_requester_changed')
     if (actual.state !== 'completed' || actual.operationId !== selected.operationId || !actual.result || actual.reason !== null ||
         ('error' in actual.result && actual.result.error !== null) ||
         actual.executionId !== arguments_.execution_id || actual.executionId !== command.target.executionId ||
@@ -1138,17 +1157,19 @@ export class ParticipantCalculations {
    * this decision. The native owner independently checks the still-live tool
    * and exact Session. A control receipt is not a checkpoint or terminal exit. */
   async interruptOwned(target: CalculationTarget, custodyId: string, calculationId: string | undefined,
-    operationId: string, requester: OwnedInterrupt['requester'], stillCurrent: () => boolean): Promise<JsonObject> {
+    operationId: string, requester: OwnedInterrupt['requester'], stillCurrent: () => boolean, trialSource?: string): Promise<JsonObject> {
     return this.locked(target.executionId, async () => {
       const { nativeThreadId, participantId, executionId, itemId, processId } = target
       const rejected = (reason: string) => ownedRefusal(operationId, reason)
       if (!stillCurrent()) return rejected('calculation_owned_control_no_longer_current')
+      if (trialSource !== undefined && (requester.threadId !== nativeThreadId || requester.custodyId !== custodyId ||
+          calculationId !== undefined || !inlineTrial(trialSource))) return rejected('calculation_trial_source_or_launcher_invalid')
       const row = (await this.memberCommands({ nativeThreadId, participantId, executionId }, custodyId, [target])).get(itemId)!
       if (row.issue) return rejected(row.issue)
       const record = row.record
       if (record?.plan.calculationId !== calculationId) return rejected('calculation_registration_selector_mismatch')
       const operation: OwnedInterrupt = { action: 'interruptOwned', operationId, requester, custodyId, itemId, processId,
-        ...(record ? { expectedSourceCommand: record.plan.command } : {}) }
+        ...(record ? { expectedSourceCommand: record.plan.command } : trialSource === undefined ? {} : { expectedSourceCommand: trialSource }) }
       if (record) {
         const { issue } = await this.bind(record)
         if (issue || record.launchScope.custodyId !== custodyId || canonical(record.target) !== canonical(target)) {
@@ -1175,6 +1196,12 @@ export class ParticipantCalculations {
           this.exactOutcome(record, operationId, outcome)
           record.stop!.outcome = compactOutcome(outcome)
           await this.write(record)
+        }
+        if (trialSource !== undefined) {
+          const applied = outcome.state === 'completed' && outcome.reason === null &&
+            outcome.result?.controlApplied === true && outcome.result.sourceCommandMatches === true
+          return { ...outcome, trial_owned: applied, followup: { ...followup,
+            poll: { ...object(followup.poll), source_command: trialSource } } }
         }
         return { ...outcome, followup }
       } catch {
@@ -2276,6 +2303,7 @@ export function participantCalculationCustodyUsage(): JsonObject {
     actions: ['launch', 'register', 'read', 'list', 'continuation', 'delivery_prepare', 'delivery_read', 'delivery_advance', 'delivery_run'],
     calculationTools: 'When present, calculationTools.engineering.guide leads to custom programs, checks, recovery and helper assistance. A non-null nativeSdk there pins the C++ and Rust tools. Follow expressionCpu when available for compiled recurrences. For supplied operations, run /usr/bin/python3 -I -B "$entry" usage with an entrypoint from calculationTools.operations and follow managed.guides.start. Use check to get the exact program and pin for the supplied managed calculations. If unavailable, keep using suitable workspace programs. Copy calculationTools.calculationPackage into plan.parameters.calculationPackage to pin the same package ID and manifest SHA-256 through qualification, launch and resume. For a supplied method retain its exact program. For a custom calculation retain your own program and dependencies. Check mathematical validity and measure useful performance independently.',
     design: calculationDesignUsage,
+    trial_owned: 'For your own bounded unregistered trial, use the exact interrupt_owned selector with plan={interruptOwned:true,trialOwned:true} and the formatted source_command. The launcher and target must be the same member under original custody. Require trial_owned=true and actual control, saved and resumed terminal receipts before relying on recovery. See engineering/recovery.md.',
     interrupt_owned: 'Check dependencies and other consumers first. Use list with execution_id and native_thread_id for an offered interrupt_owned selector. Use action=interrupt and plan={interruptOwned:true}, with execution_id, native_thread_id, custody_id, item_id, process_id and calculation_id for a registration. A root may target itself or its own helper. Helpers may target only themselves. Use existing shared direction for a shared run. Never use this for qualification. Reconcile uncertain effects by readOperation, poll for actual exit, collect outputs and use read or continuation for registered material.',
     memoryProjection: 'Even for a plain command, action=usage plan={memoryProjection:{measuredEntries,measuredBytes,nextEntries,overlapBytes,residentBytes}} scales your pilot. Include every simultaneous copy and scratch allocation outside the next layer in overlapBytes. residentBytes counts only its already resident part. Use decimal strings for large integers. No launch.',
     storage: 'workspaceAvailableBytes is free space on the guest filesystem. physical.physicalAvailableBytes is shared backing space only when physical.state is observed. sharedMemory observes the shared guest. availableBytes includes reclaimable pages. Using them can evict scientific data and stall others. fullStallPercent10s measures recent memory stalls. contention gives CPU, I/O and memory some-stall percentages over 10s, not utilization. writer.waiting and oldest_ms indicate delayed shared writes. Observe your own peak and growth during the run and project the next expansion alongside other active work. No reading reserves resources.',
@@ -2301,7 +2329,7 @@ export function participantCalculationCustodyUsage(): JsonObject {
         command: { call: { action: 'usage', plan: { trialCommand: { program: 'exact inline text', metadata: 'object with metadata_fields' } } },
           metadata_fields: INLINE_FIELDS,
           fields: 'Supply exactly those keys. Limit program plus metadata to 64 KiB. Use the sha256: identity of the exact UTF-8 program, a fresh runToken of at least 16 non-space characters, ordered input materials and distinct absolute progress.reference and stateReceiptPath. For a fresh trial use null for both resume fields.',
-          result: 'Use the decoded source_command unchanged for the authorized private trial and for the original source comparison in the director control and polls. Inspect the program yourself before running it. A Mission stop can also pause the director. On SIGTERM settle children and exit the wrapper without waiting for another signal. A saved checkpoint alone cannot demonstrate a director interrupt.' },
+          result: 'Use the decoded source_command unchanged for the authorized private trial and for the original source comparison in the trial control and polls. Inspect the program yourself before running it. A Mission stop can also pause the director. On SIGTERM settle children and exit the wrapper without waiting for another signal. A saved checkpoint alone cannot demonstrate an actual interrupt.' },
         resume: { call: { action: 'usage', plan: { trialResume: { executionId: 'original execution ID', receipt: 'full saved receipt object up to 1 MiB' } } },
           result: 'After a settled saved trial, use the returned resumeFrom in trialCommand with fresh token and paths. Formatting a saved basis does not check availability. Keep the original source, parameters and pin. Use actual delivery when needed. Match a successful resumed terminal poll. For already registered work use continuation instead.' },
       },

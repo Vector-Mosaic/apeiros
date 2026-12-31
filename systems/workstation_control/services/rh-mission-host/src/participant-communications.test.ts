@@ -42,6 +42,168 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
     setReconcile: (value: ParticipantInputOutcome) => { reconciliation = value }, deny: () => { denied = true }, reconciles: () => reconciles }
 }
 
+const noticeRecipient = { participantId: 'p.constant', executionId: 'run.constant', nativeThreadId: 'thread.constant' }
+const noticeOpportunity = { ...noticeRecipient, responsibilityId: null }
+function workNotice(operation: 'set_work_state' | 'revise_assignment' | 'revise_investigation', revision: number,
+  id = 'assignment.constant', lifecycle = 'active') {
+  const kind = operation === 'revise_investigation' ? 'responsibility' : 'assignment'
+  const op = [operation, id, revision].join('.')
+  const document = { mission_id: 'mission', record_kind: kind, record_id: id, lifecycle,
+    current_holder_participant_id: noticeRecipient.participantId, reason: 'Direction at ' + revision }
+  const row = { record_kind: kind, record_id: id, revision, payload_digest: participantDigest(document), document }
+  return { owner: 'mission_organization', operation_id: op + ':participant:' + noticeRecipient.participantId,
+    target: { kind: 'participant' as const, id: noticeRecipient.participantId },
+    body: JSON.stringify({ kind: 'organization_owner_change', original_operation_id: op, operation, changes: [row] }),
+    references: [{ owner: 'mission_organization', operation_id: op }] }
+}
+
+type NoticeView = {
+  message_id: string
+  awaiting_current_recipient?: boolean
+  direction_context?: { superseded: boolean; head_revision: number; read_current: unknown }
+}
+function checkEarlierDirection(row: NoticeView, revision: number, kind: string, id: string) {
+  assert.ok(row.direction_context)
+  assert.equal(row.direction_context.superseded, true)
+  assert.equal(row.direction_context.head_revision, revision)
+  assert.deepEqual(row.direction_context.read_current, { operation: 'read', input: { kind, id } })
+  assert.notEqual(row.awaiting_current_recipient, true)
+}
+
+test('an undelivered suspension stays historical after activation, restart and carry-forward', async t => {
+  const f = await fixture(t)
+  let head = 3
+  f.owners.workRevision = (kind, id) => kind === 'assignment' && id === 'assignment.constant' ? head : undefined
+  f.setPersonal({ ...noticeRecipient, acceptsInput: false })
+  const suspension = workNotice('set_work_state', 3, 'assignment.constant', 'suspended')
+  const original = await f.instance.reportOwnerEvent(suspension)
+  assert.equal(original.awaiting_current_recipient, true)
+  assert.equal(f.calls.length, 0)
+
+  head = 4
+  f.setPersonal({ ...noticeRecipient, acceptsInput: true })
+  const activation = await f.instance.reportOwnerEvent(workNotice('set_work_state', 4))
+  await f.instance.onParticipantInputOpportunity(noticeOpportunity)
+  const cold = new ParticipantCommunications(f.directory, f.owners)
+  await cold.onParticipantInputOpportunity(noticeOpportunity)
+  await cold.reportOwnerEvent(suspension)
+  const message_id = original.message_id
+  const handling = await cold.execute({ operation: 'attention_note', message_id, text: 'Check the original reason.',
+    carry_forward: true }, noticeRecipient)
+  checkEarlierDirection(handling.communication as NoticeView, head, 'assignment', 'assignment.constant')
+  await cold.onParticipantInputOpportunity(noticeOpportunity)
+  assert.deepEqual(f.calls.map(row => JSON.parse(row.text).message_id), [activation.message_id])
+  const history = await cold.execute({ operation: 'read', message_id }, noticeRecipient)
+  const earlier = history.communication as ParticipantCommunication & NoticeView
+  checkEarlierDirection(earlier, head, 'assignment', 'assignment.constant')
+  assert.equal(earlier.body, suspension.body)
+  assert.equal(earlier.body_digest, original.body_digest)
+  assert.deepEqual(earlier.deliveries, [])
+  assert.equal(earlier.attention_notes[0]!.carry_forward, true)
+  for (const extra of [{}, { view: 'recent' }]) {
+    const page = await cold.execute({ operation: 'list', target: suspension.target, ...extra }, noticeRecipient)
+    const rows = page.communications as NoticeView[]
+    assert.equal(rows.length, 2)
+    checkEarlierDirection(rows.find(row => row.message_id === message_id)!, head, 'assignment', 'assignment.constant')
+    assert.notEqual(rows.find(row => row.message_id === activation.message_id)!.direction_context?.superseded, true)
+  }
+})
+
+test('unknown work defers only its notice and a reactivation cannot overtake its earlier native presentation', async t => {
+  const f = await fixture(t)
+  f.setPersonal({ ...noticeRecipient, acceptsInput: true })
+  let head: number | undefined
+  f.owners.workRevision = () => head
+  const old = await f.instance.reportOwnerEvent(workNotice('set_work_state', 3, 'assignment.constant', 'suspended'))
+  assert.equal(f.calls.length, 0)
+  const pending = await f.instance.execute({ operation: 'read', message_id: old.message_id }, noticeRecipient)
+  assert.equal((pending.communication as NoticeView).direction_context?.superseded, false)
+
+  let entered!: () => void, proceed!: () => void
+  const started = new Promise<void>(resolve => { entered = resolve })
+  const allowed = new Promise<void>(resolve => { proceed = resolve })
+  const present = f.owners.present
+  f.owners.present = async (recipient, input, prepare) => {
+    if (JSON.parse(input.text).message_id === old.message_id) {
+      entered()
+      await allowed
+    }
+    return present(recipient, input, prepare)
+  }
+  head = 3
+  const recovering = f.instance.onParticipantInputOpportunity(noticeOpportunity)
+  await started
+  head = 4
+  const active = f.instance.reportOwnerEvent(workNotice('set_work_state', 4))
+  try {
+    const other = await f.instance.execute({ operation: 'send', operation_id: 'another-worker',
+      target: { kind: 'participant', id: 'p.linear' }, body: 'The comparison failed at one.' }, caller)
+    assert.deepEqual(f.calls.map(row => JSON.parse(row.text).message_id), [(other.communication as NoticeView).message_id])
+  } finally { proceed() }
+  await recovering
+  const newer = await active
+  assert.deepEqual(f.calls.slice(1).map(row => JSON.parse(row.text).message_id), [old.message_id, newer.message_id])
+})
+
+test('a newer direction during recipient resolution affects only the authenticated revision of that work', async t => {
+  const f = await fixture(t)
+  f.setPersonal({ ...noticeRecipient, acceptsInput: true })
+  let revision = 3
+  f.owners.workRevision = (kind, id) => kind === 'responsibility' && id === 'investigation.constant' ? revision : 3
+  const resolve = f.owners.resolve
+  f.owners.resolve = async destination => { revision = 4; return resolve(destination) }
+  const event = workNotice('revise_investigation', 3, 'investigation.constant')
+  const old = await f.instance.reportOwnerEvent(event)
+  assert.equal(revision, 4)
+  assert.equal(f.calls.length, 0)
+  const history = await f.instance.execute({ operation: 'read', message_id: old.message_id }, noticeRecipient)
+  checkEarlierDirection(history.communication as NoticeView, 4, 'responsibility', 'investigation.constant')
+  const adjacent = await f.instance.reportOwnerEvent(workNotice('revise_investigation', 3, 'investigation.other'))
+  const quoted = await f.instance.execute({ operation: 'send', target: event.target, attention: 'next_input',
+    operation_id: event.operation_id, references: event.references, body: event.body }, caller)
+  assert.equal((quoted.communication as NoticeView).direction_context, undefined)
+  const alert = await f.instance.execute({ operation: 'send', target: event.target, operation_id: 'challenge',
+    body: 'The sign in the new comparison is reversed.' }, caller)
+  await f.instance.onParticipantInputOpportunity(noticeOpportunity)
+  assert.deepEqual(f.calls.map(row => JSON.parse(row.text).message_id),
+    [adjacent.message_id, (quoted.communication as NoticeView).message_id, (alert.communication as NoticeView).message_id])
+})
+
+test('supersession preserves prior attempts and reconciles an uncertain original without reissuing it', async t => {
+  const f = await fixture(t)
+  f.setPersonal({ ...noticeRecipient, acceptsInput: true })
+  let head = 1
+  f.owners.workRevision = () => head
+  const records: ParticipantCommunication[] = []
+  for (const state of ['accepted', 'unavailable', 'uncertain'] as const) {
+    f.setOutcome({ state })
+    records.push(await f.instance.reportOwnerEvent(workNotice('revise_assignment', head)))
+    head++
+  }
+  assert.equal(f.calls.length, 3)
+  f.setOutcome({ state: 'accepted' })
+  const cold = new ParticipantCommunications(f.directory, f.owners)
+  const read = async (original: ParticipantCommunication) => {
+    const result = await cold.execute({ operation: 'read', message_id: original.message_id }, noticeRecipient)
+    const row = result.communication as ParticipantCommunication & NoticeView
+    checkEarlierDirection(row, head, 'assignment', 'assignment.constant')
+    assert.equal(row.body, original.body)
+    assert.equal(row.body_digest, original.body_digest)
+    return row.deliveries
+  }
+  await cold.onParticipantInputOpportunity(noticeOpportunity)
+  assert.equal(f.reconciles(), 1)
+  for (const original of records) assert.deepEqual(await read(original), original.deliveries)
+  const refusal = { state: 'unavailable' as const, reason: 'original_was_not_prepared' }
+  f.setReconcile(refusal)
+  await cold.reconcileExecutionDeliveries(noticeRecipient.executionId)
+  assert.equal(f.reconciles(), 2)
+  const last = records[2]!
+  assert.deepEqual(await read(last), [{ ...last.deliveries[0]!, outcome: refusal }])
+  await cold.onParticipantInputOpportunity(noticeOpportunity)
+  assert.equal(f.calls.length, 3)
+})
+
 const blockedResearcher = { operationId: 'blocked-turn-1', executionId: 'worker-execution', participantId: 'p.worker',
   assignmentId: 'assignment.checked', responsibilityId: 'investigation.checked', turnId: 'turn1', deliveryId: 'delivery1',
   status: 'failed' as const }
@@ -1179,6 +1341,153 @@ test('filing a report never steers a turn or creates a pending delivery during r
   assert.equal((listed.communications as unknown[]).length, 3)
   const reports = await cold.execute({ operation: 'list', target, view: 'reports' }, caller)
   assert.deepEqual((reports.communications as { message_id: string }[]).map(x => x.message_id), [report.message_id])
+})
+
+// Exact historical schema and digests, independent of the current reader.
+const worker = { participantId: 'p.1', executionId: 'exec.1', nativeThreadId: 'worker-thread' }
+const workerAddress = { kind: 'participant' as const, id: worker.participantId }
+const originalReport: ParticipantCommunication = {
+  schema_version: 1, message_id: '7f715ce38662044a996fa57d937aacb435cb3a480aa6c21e90d1c0daa62aba1e',
+  operation_id: '24d84e1489422ce8c1d74ec9cff5cef97c8f3ecf898b0d437f136cf898574aad',
+  body_digest: '0e1ff2a624644fcc73cc5729f7cc03ea23d568a3761e3ef2f258d274e5e09062',
+  author: { owner: 'research_handback', operation_id: '24d84e1489422ce8c1d74ec9cff5cef97c8f3ecf898b0d437f136cf898574aad' },
+  body: 'Private argument returned for a new choice.', target: workerAddress, attention: 'report',
+  references: [{ kind: 'research_handback', assignment_id: 'a.1' },
+    { kind: 'continuation_wait', participant_id: 'p.1', assignment_id: 'a.1', execution_id: 'exec.1',
+      turn_id: 'turn.1', operation_id: 'wait.1', requested_at: '2026-12-30T10:00:01.000Z', time_basis: 'request_mtime' }],
+  created_at: '2026-12-30T10:01:00.000Z', deliveries: [], attention_notes: [],
+}
+
+async function historicalReceipt(directory: string) {
+  const file = path.join(directory, 'communication.' + originalReport.message_id + '.json')
+  await fs.writeFile(file, JSON.stringify(originalReport) + '\n', { mode: 0o600, flag: 'wx' })
+  return file
+}
+
+test('historical handbacks remain readable across restart without a filing or delivery path', async t => {
+  const f = await fixture(t)
+  const resolves = t.mock.method(f.owners, 'resolve')
+  const filename = await historicalReceipt(f.directory)
+  const bytes = await fs.readFile(filename)
+  const { message_id, references, body, operation_id } = originalReport
+  for (const mail of [f.instance, new ParticipantCommunications(f.directory, f.owners)]) {
+    assert.equal(mail.handbacks(worker.participantId, 'a.1'), undefined)
+    await mail.onParticipantInputOpportunity({ ...worker, responsibilityId: null })
+    assert.deepEqual(mail.handbacks(worker.participantId, 'a.1'), [{ message_id, requested_at: '2026-12-30T10:00:01.000Z',
+      time_basis: 'request_mtime', recorded_at: originalReport.created_at }])
+    assert.deepEqual(mail.handbacks(worker.participantId, 'other'), [])
+    assert.deepEqual(mail.handbacks('other', 'a.1'), [])
+    assert.deepEqual((await mail.execute({ operation: 'read', message_id }, caller)).communication, originalReport)
+    const page = await mail.execute({ operation: 'list', target: workerAddress, view: 'reports', reference: references[0] }, caller)
+    assert.deepEqual((page.communications as ParticipantCommunication[]).map(row => row.message_id), [message_id])
+    const event = { owner: 'research_handback', operation_id, target: workerAddress, body, references }
+    await assert.rejects(mail.reportOwnerEvent(event, 'report'), /owner_reserved/)
+    await assert.rejects(mail.reportOwnerEvent({ ...event, operation_id: 'another' }), /owner_reserved/)
+    assert.deepEqual(await fs.readFile(filename), bytes)
+    assert.deepEqual(await fs.readdir(f.directory), [path.basename(filename)])
+  }
+  assert.equal(resolves.mock.callCount(), 0)
+  assert.equal(f.calls.length, 0)
+})
+
+test('only an authorized root can record passive handback handling and later input does not change it', async t => {
+  const f = await fixture(t)
+  const mail = f.instance
+  await historicalReceipt(f.directory)
+  const { message_id } = originalReport
+  const note = { operation: 'attention_note', message_id, text: 'Keep the result until the independent check returns.', carry_forward: false }
+  const reference = originalReport.references[0]
+  const mimic = { operation: 'send', target: workerAddress, operation_id: 'wait.1', body: originalReport.body,
+    references: [reference], attention: 'report' }
+  await mail.execute(mimic, worker)
+  assert.deepEqual(mail.handbacks(worker.participantId, 'a.1')?.map(row => row.message_id), [message_id])
+  await assert.rejects(mail.reportOwnerEvent({ ...mimic, owner: 'research_handback' }, 'report'), /owner_reserved/)
+  const current = () => mail.handbacks(worker.participantId, 'a.1')?.[0]
+  await assert.rejects(mail.execute(note, caller), /requires_supervising_root/)
+  await assert.rejects(mail.execute(note, caller, undefined, true), /requires_supervising_root/)
+  await assert.rejects(mail.execute(note, worker, undefined, false), /requires_supervising_root/)
+  await assert.rejects(mail.execute({ ...note, carry_forward: true }, caller, undefined, false), /without_delivery/)
+  await assert.rejects(mail.execute({ ...note, root_author: true }, caller, undefined, true), /request_invalid/)
+  await assert.rejects(mail.execute({ ...note, author: caller }, worker, undefined, false), /request_invalid/)
+  assert.equal(current()?.handling, undefined)
+  const saved = (await mail.execute(note, caller, undefined, false)).communication as ParticipantCommunication
+  assert.deepEqual(current()?.handling, { participant_id: caller.participantId, text: note.text,
+    recorded_at: saved.attention_notes[0].recorded_at, carry_forward: false })
+  assert.deepEqual(saved.deliveries, [])
+  assert.equal(f.calls.length, 0)
+  const before = current()
+  await mail.execute({ ...mimic, operation_id: 'new-decision', attention: 'next_input', body: 'Apply the new condition.' }, caller)
+  assert.equal(f.calls.length, 1)
+  assert.equal(current(), before)
+  const cold = new ParticipantCommunications(f.directory, f.owners)
+  await cold.onParticipantInputOpportunity({ ...worker, responsibilityId: null })
+  assert.deepEqual(cold.handbacks(worker.participantId, 'a.1'), [before])
+  assert.equal(f.calls.length, 1)
+  f.deny()
+  await assert.rejects(cold.execute(note, caller, undefined, false), /caller_not_authorized/)
+  await assert.rejects(cold.execute({ operation: 'read', message_id }, caller), /caller_not_authorized/)
+  assert.deepEqual(cold.handbacks(worker.participantId, 'a.1'), [before])
+})
+
+test('cold handback inspection refuses a changed recipient or missing root provenance', async t => {
+  const f = await fixture(t)
+  const file = await historicalReceipt(f.directory)
+  const { message_id } = originalReport
+  await f.instance.execute({ operation: 'attention_note', message_id, text: 'Needs a further check.', carry_forward: false },
+    caller, undefined, false)
+  const original = JSON.parse(await fs.readFile(file, 'utf8')) as ParticipantCommunication
+  for (const edit of ['recipient', 'unknown root']) {
+    const record = structuredClone(original)
+    if (edit === 'recipient') {
+      record.target.id = 'other'
+      const { author, target, body, attention, references } = record
+      record.body_digest = participantDigest({ author, target, body, attention, references })
+    } else delete record.attention_notes[0].root_author
+    await fs.writeFile(file, JSON.stringify(record))
+    const cold = new ParticipantCommunications(f.directory, f.owners)
+    await assert.rejects(cold.onParticipantInputOpportunity({ ...worker, responsibilityId: null }), /custody_invalid/)
+    assert.equal(cold.handbacks(worker.participantId, 'a.1'), undefined)
+  }
+})
+
+test('automatic placement is inspectable without waking the holder or swallowing a later executive decision', async t => {
+  const f = await fixture(t)
+  const resolves = t.mock.method(f.owners, 'resolve')
+  const receiver = { participantId: 'worker', executionId: 'exact-author-execution', nativeThreadId: 'exact-author-thread' }
+  const address = { kind: 'participant' as const, id: receiver.participantId }
+  const reference = { owner: 'mission_organization', operation_id: 'balance1', kind: 'assignment',
+    id: 'a', revision: 3, payload_digest: 'd'.repeat(64) }
+  const change = { kind: 'organization_owner_change', operation: 'balance_supervision', original_operation_id: 'balance1',
+    root_assignment: reference, previous_responsibility_id: 'old', responsibility_id: 'new',
+    holder_changed: false, assignment_id: 'a' }
+  const event = { owner: 'mission_organization', operation_id: 'balance1:participant:worker',
+    target: address, references: [reference], body: JSON.stringify(change) }
+  for (const invalid of [
+    { ...event, target }, { ...event, owner: 'other' }, { ...event, operation_id: 'balance1:participant:other' },
+    { ...event, references: [{ ...reference, revision: 4 }] }, { ...event, body: 'not a placement notice' },
+    { ...event, body: JSON.stringify({ ...change, operation: 'transfer_supervision' }) },
+    { ...event, body: JSON.stringify({ ...change, holder_changed: true }) },
+  ]) await assert.rejects(f.instance.reportOwnerEvent(invalid, 'report'), /custody_invalid/)
+  const [first, duplicate] = await Promise.all([f.instance.reportOwnerEvent(event, 'report'), f.instance.reportOwnerEvent(event, 'report')])
+  assert.deepEqual(duplicate, first)
+  assert.deepEqual(first.author, { owner: event.owner, operation_id: event.operation_id })
+  const cold = new ParticipantCommunications(f.directory, f.owners)
+  const opportunity = { ...receiver, responsibilityId: null }
+  await cold.onParticipantInputOpportunity(opportunity)
+  const page = await cold.execute({ operation: 'list', target: address, view: 'reports', reference }, receiver)
+  assert.deepEqual((page.communications as { message_id: string }[]).map(item => item.message_id), [first.message_id])
+  assert.deepEqual((await cold.execute({ operation: 'read', message_id: first.message_id }, receiver)).communication, first)
+  await assert.rejects(cold.reportOwnerEvent(event), /operation_conflict/)
+  assert.equal(resolves.mock.callCount(), 0)
+  assert.equal(f.calls.length, 0)
+  await cold.execute({ operation: 'send', operation_id: 'direction', target: address, attention: 'next_input',
+    body: 'Proceed with the revised argument.', references: [reference] }, caller)
+  assert.deepEqual(await cold.reportOwnerEvent(event, 'report'), first)
+  await cold.onParticipantInputOpportunity(opportunity)
+  assert.equal(f.calls.length, 1)
+  assert.equal(JSON.parse(f.calls[0].text).body, 'Proceed with the revised argument.')
+  f.deny()
+  await assert.rejects(cold.execute({ operation: 'read', message_id: first.message_id }, caller), /caller_not_authorized/)
 })
 
 test('a personal report retains the exact sender and target and requires current inspection or disposition authority', async t => {

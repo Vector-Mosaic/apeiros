@@ -153,6 +153,23 @@ real delivery logic with synthetic records and recipients. They measure
 routing behavior. They cannot tell us whether a person or model would
 correct the argument.
 
+### Replay a change of supervision
+
+After the build, run the two [leadership scenarios](../systems/workstation_control/services/rh-mission-host/src/participant-leadership-rehearsal.test.ts)
+and their smaller [team placement cases](../systems/workstation_control/services/rh-mission-host/src/participant-team-balance.test.ts).
+
+```sh
+host=systems/workstation_control/services/rh-mission-host
+node --test "$host/dist/participant-leadership-rehearsal.test.js" "$host/dist/participant-team-balance.test.js" "$host/dist/participant-scientific-reading.test.js"
+```
+
+The first scenario starts with 71 of 76 researchers in a waiting state inherited
+from earlier software. Watch the checks on the original thread identities,
+the two suspended participants and the independent opening. The second
+scenario tests which work needs another look after a change of context.
+The test supplies the model responses and organization records. It makes
+no estimate of production recovery time.
+
 ## More checks
 
 Run the included Core tests after building the index.
@@ -170,6 +187,15 @@ four opt-in tests ignored by default.
 ```sh
 cargo test --locked --manifest-path systems/mathematical_research/packages/research_core/native_index_engine/Cargo.toml --lib
 cargo test --locked --manifest-path systems/mathematical_research/services/research-discovery/Cargo.toml
+```
+
+To check a growing search collection separately, run the optional
+[retained-source comparison](../systems/mathematical_research/services/research-discovery/tests/semantic_cache.rs)
+on an isolated machine. It compares incremental and full selection on
+synthetic data through 32,768 rows. Allow several minutes.
+
+```sh
+cargo test --locked --manifest-path systems/mathematical_research/services/research-discovery/Cargo.toml --test semantic_cache retained_source_growth_matches_full_selection -- --ignored --exact --nocapture
 ```
 
 - [Recover an interrupted arithmetic job](../systems/mathematical_research/packages/research_calculations/README.md)

@@ -128,42 +128,103 @@ need only renewed context.
 
 ## Changing supervision of existing research
 
-Role1 can place new work with the investigation that needs to make the decisions.
-When an existing researcher and its dependants would benefit from a different
-continuing executive, Role1 can change their supervision together. This choice
-can follow a shared obstacle, a new relationship or a change in where judgment
-is most needed. A busy communications channel or a count of direct reports
-alone cannot determine the placement. Direct escalation to Role1 remains open.
+Role1 can place new work with the investigation that needs to make the
+decisions. Existing researchers can also come to need continuing judgment
+from a different executive. For example, one researcher may be deriving an
+estimate while another identifies exactly which losses its application can
+tolerate. If each discovery changes the other researcher's next question,
+Role1 can put both under the executive developing the application. Give that
+executive the actual decisions to make and room to challenge the proposed
+connection. If the researchers only need to compare two arguments,
+[direct contact](Cross_Level_Communication.md#working-directly-across-investigations)
+can suffice. Staffing counts and message volume alone decide neither question.
+Role1 can inspect or hear from any affected investigation regardless of
+placement. A scientist still under Role1's direct supervision remains
+entitled to a decision there while a change is pending.
 
-Use `transfer_supervision` through the organization interface. Only effective
-Role1 can select the move. Read the active top-level researcher assignment and
-both active responsibilities. Supply the assignment ID, its `expected_revision`
-and `expected_payload_digest`, the `source_responsibility_id` and
-`destination_responsibility_id`, and the matching `expected_source_revision`,
-`expected_source_payload_digest`, `expected_destination_revision` and
-`expected_destination_payload_digest`. Select a different responsibility
-with a running executive. Describe the reason, obligations and shared work in
-the `reason`, `obligations` and `shared_work` fields. Include the live decisions,
-exact records to recover, open objections, affected calculations and other
-users where they matter. Identify what remains with each investigation.
-If there is no shared work, say so.
+### Automatic supervision and scientific direction
 
-The Mission Store checks authority and resolves the actual assignment family
-again at commit. It moves the whole ordinary subtree and the inspection of its
-participants in one transaction. Pending launches or preparatory successors
-in that family require prior resolution. A formal or closeout member excludes
-the family from this operation. An earlier preview reserves nothing. Recover
-an uncertain outcome by the original operation identity. A stale reference
-requires reconsidering the current assignment and both responsibilities.
+The Host carries out the [ordinary supervision rule](Investigations_And_Integration.md#placing-researchers-and-balancing-supervision)
+without waiting for Role1 to count staff or approve a batch. Two operations
+belong to the Host.
 
-The Host declines a move with `recovery_unsettled` if an active participant
-in the family has a blocked or uncertain turn, or pending recovery from a stop.
-Resolve the block under the current executive, using ordinary succession if
-another holder must take over. When an organization direction is already
-settling on the same path, the later request can receive
-`overlapping_supervision`. Let the earlier direction settle. In both cases
-inspect the current family and responsibilities again before deciding whether
-the move still serves the research. Neither refusal pauses unrelated work.
+* `provision_supervisor` establishes an investigation responsibility and
+  initiates an executive appointment under the existing Mission objective
+  and proof standard. The new executive owes real scientific leadership of
+  the work it receives. Provisioning supplies no new scientific priority,
+  maintenance grant or formal authority. Distinguish creation of the office
+  from the executive actually starting.
+* `balance_supervision` transfers one or more intact ordinary families from
+  the same source to an investigation executive. Role1 can be a source.
+  Scientific purpose, dependencies, independent openings and obligations
+  to other investigators continue. The receiving executive reads the
+  actual work and prior handoffs to determine what needs a decision.
+
+Count active assignments even when they cannot safely move. Check both
+offices and the entire affected family against current authority, launch,
+execution, recovery and hold state. Leave an unsettled family in place
+while other eligible families proceed.
+After a change or conflict, reconsider the current distribution and the
+specific families still eligible. A placement chosen before a succession,
+pause or new assignment may no longer be needed or authorized. Resolve an
+uncertain original operation before proposing another move.
+
+Role1 retains the separate power to change supervision for scientific
+reasons, including keeping interdependent decisions together. A direction
+about the mathematics survives a later administrative change of supervisor.
+Neither operation gives the Host authority to issue that direction, retire
+a participant or alter who can judge a formal case.
+
+### Select one family or a joint move
+
+Only current effective Role1 can issue `transfer_supervision` through
+`rh_mission_organization`. Read each selected active top-level researcher
+assignment and both active responsibilities. Every selected family must
+currently belong to the same source. Choose a different destination with a
+running executive. The interface can address Role1's responsibility or an
+investigation on either side. Use an investigation for routine supervision.
+Direct placement with Role1 does not exempt a researcher from balancing.
+
+| Scope in the operation input | What to supply |
+|---|---|
+| Common to the move | `source_responsibility_id`, `expected_source_revision`, `expected_source_payload_digest`, `destination_responsibility_id`, `expected_destination_revision`, `expected_destination_payload_digest`. Copy each revision and digest from the same responsibility record. |
+| First researcher | `assignment_id`, `expected_revision`, `expected_payload_digest`, `obligations`, `shared_work`, `reason` directly in the input. Use the assignment's own revision and digest. |
+| Other researchers moving together | Optional `additional_assignments`. If present, supply a nonempty array. Each object contains exactly the same six researcher fields with its own current assignment, revision, digest and handoff. |
+
+Name each root once. The Store finds its descendants. Leave
+`additional_assignments` out for a single family. Group families when a
+partial move would separate decisions that need to change hands together.
+Independent changes can proceed separately. For each root explain what
+remains to decide, where to find the exact work and objections, why the
+move helps, and which calculations and obligations others still depend on.
+Say so if there is no shared work. In the example the estimate may still
+serve a third investigation even if the new application can use less.
+
+### Establish the effect and recover uncertainty
+
+The Mission Store rechecks authority and the exact assignments and
+responsibilities at commit. It resolves each entire ordinary assignment
+family, including the participants whose records the executive can inspect.
+All selected families change supervision in one transaction or none do.
+A pending launch or preparatory successor must be resolved first. A formal
+or closeout member excludes its family. A preview reserves nothing.
+
+Recover an uncertain outcome through `original_operation` with the original
+`operation_id` before attempting the move again. On `stale_target`, read every
+selected root and both responsibilities and reconsider the joint decision.
+The Host can decline the whole move with `recovery_unsettled` for a blocked
+or uncertain turn or pending recovery from a stop in any selected family.
+Resolve the block under current supervision, using ordinary succession if
+another holder must take over. For `overlapping_supervision`, let the
+conflicting direction settle. Recheck the affected families and existing
+holds before deciding what to do. Unrelated research can continue.
+
+The first root keeps the single-family result fields. For a joint move
+`additional_transfers` contains one such result per additional root in
+request order. Inspect each root's own `assignment_ids`, `participant_ids`
+and `supervision`. The first list of assignments covers only the first
+family. Each result records `holder_changed=false` and the Store reports
+`delivery=not_established`.
 
 The researchers keep their holders, helpers, threads, calculations and
 instructions. Grants retain their grantees. Permissions scoped to membership
@@ -173,15 +234,62 @@ family, including the retained records of predecessor participants. Historical
 work and formal exclusions keep their original attribution. A transfer neither
 establishes a claim nor cancels another investigation's use of a calculation.
 
-The assignment's `supervision` field preserves the handoff, original operation,
-executives at transfer, and exact revision and digest of the prior assignment.
-The receiver can follow that revision through earlier changes and recover the
-underlying records with current permissions. A committed move establishes who
-can act. The Store reports delivery as `not_established`. Use actual delivery
-and inspect the affected work to judge whether the executive and researchers
-have the understanding they need. The current executive continues to own
-direction through a later succession. An earlier delivery receipt cannot give
-a former executive authority over the research.
+Reassess any affected independence or exposure question using the actual
+participants, contributions and disclosures. For example, two independent
+attempts can come under one executive. Keep their opening conditions
+intact. If the executive shares one argument with the other researcher,
+preserve that exposure when judging later agreement. A change of reporting
+line by itself neither erases a conflict nor establishes a new one.
+Formal eligibility remains with the relevant review or admission authority.
+
+After a move, succession, restart or context renewal, use the assignment's
+current responsibility and its effective holder for ordinary decisions.
+An original instruction to report progress to Role1 as the supervising
+executive can outlive that relationship. Route those routine returns to
+the current executive. Preserve the original text, any specific result
+promised to Role1, explicit duties to notify both parties and every formal
+alert. Clarify a consequential ambiguity with the people involved. A transfer
+leaves [direct contact and escalation](Cross_Level_Communication.md#working-directly-across-investigations)
+open.
+
+Each root's `supervision` preserves the handoff, original operation,
+executives at transfer and exact prior assignment revision and digest.
+For a joint move the Host addresses one notice to the receiving
+responsibility. Its `transfers` includes **all** roots, matching each
+`assignment_id` to its own obligations, shared work and reason. The source
+receives a brief list of those roots. Both notices reference the committed
+revisions. Both offices receive requests for input. Ordinary automatic
+balancing leaves a passive report for each affected active holder.
+A deliberate `transfer_supervision` requests input from the holders too.
+Check actual delivery separately. If a notice is missing, recover the
+information under the committed supervision.
+
+The receiving executive follows prior revisions, inspects the work and
+recovers open [decisions on returned work](Authority_And_Investigative_Autonomy.md#deciding-what-follows-a-researchers-return).
+Check developments that preceded the transfer as well as later arrivals,
+including the [original requests and any decisions](Cross_Level_Communication.md#following-a-researchers-return).
+Answer the researcher directly. If the answer needs further work,
+pursue it alongside other promising research. To judge whether decisions
+took effect, examine subsequent directions and the work itself. A later
+succession leaves direction with the then-current executive. An earlier
+delivery receipt gives a former executive no continuing authority.
+
+### Continuing leadership after interruption
+
+Preserve any earlier decision to defer a question and its reasons as
+scientific history. It can still govern the affected inference. An old
+voluntary wait cannot keep Role1, an investigation executive or a
+researcher idle after a release, context renewal or account change.
+Reconcile the current appointment, outstanding operations, effective
+holds and turn identity. Once eligible, continue the existing
+responsibility or assignment through
+[Apeiros continuation](../../../operators.md).
+
+The current executive recovers unanswered requests, including those
+addressed to a former supervisor. Resolve any earlier direction against
+its real outcome before acting again. Trace a decision to what it enabled,
+changed or left blocked. A new appointment, transfer notification or fresh
+model reply alone cannot establish that the team has effective leadership.
 
 ## Active work and truthful lineage
 
@@ -346,9 +454,18 @@ Appointment authority does not follow from reporting it.
 | Responsibility | Succession authority |
 |---|---|
 | Role1 | the operator's selected Mission lifecycle governs routine succession and operational recovery. The incumbent may initiate ordinary succession within that authority; an authorized recovery path can act when the incumbent is genuinely unavailable. |
-| Investigation executive | Role1 retains appointment authority and can grant standing authority for ordinary succession within the investigation's current developed mandate. |
-| Researcher | Only the current executive of the assignment's responsibility can complete or withdraw the assignment, prepare a successor or transfer it. Role1 holds that authority for its direct assignments. |
+| Investigation executive | Role1 retains scientific appointment authority and can grant standing authority for ordinary succession within the investigation's current developed mandate. Automatic provision of an additional office replaces no incumbent. |
+| Researcher | Only current Role1 can complete or withdraw the assignment, prepare a successor or transfer the assignment to that successor, regardless of who supervises the researcher. [Changing supervision](#changing-supervision-of-existing-research) by Role1 or automatic balancing leaves the researcher in place. |
 | Helper | The actual supervising researcher or executive controls the bounded assignment and continuation within established delegation scope. |
+
+Role1 can act on its own initiative or consider the current executive's
+[proposal and reasons](Cross_Level_Communication.md#working-directly-across-investigations).
+It personally judges whether the work has ended, the researcher could
+do something more useful or a different holder should carry it forward.
+The supervisor can redirect work immediately while that question is open.
+No proposal, silence, helper assessment or execution failure decides it.
+The same authority applies to ending a researcher through an ancestor
+assignment, including when the researcher is suspended.
 
 Higher-level intervention retains its actual authority and must keep continuing
 supervision coherent. It must not leave the ordinary supervisor unaware that
@@ -367,8 +484,9 @@ investigation executive standing authority to arrange same-mandate
 executive succession. A routine succession flag on a researcher assignment
 cannot delegate retirement to its holder or another participant. The same
 rule protects researchers when ending an ancestor assignment. A researcher
-can report an outcome, request reassignment and wait for direction. The
-holder remains available until an effective organizational decision.
+can report an outcome and request reassignment while pursuing further
+work toward the Mission. The holder stays at work until an effective
+organizational decision.
 An executive can still delegate ordinary control of bounded helper work.
 Such grants retain scope. They do not permit expanding powers, changing the
 purpose, selecting an unauthorized model, increasing resources, creating a
@@ -394,7 +512,7 @@ health check or timeout. Operational mechanisms cannot infer incapacity from a
 long quiet interval, difficult calculation, repeated compaction or absent
 visible mathematical output. Such observations may warrant investigation,
 not supply the diagnosis. Scientific disagreement likewise does not by itself
-establish inability to hold a role. A supervisor can decide on a different
+establish inability to hold a role. The appointing authority can decide on a different
 holder while preserving the distinct mathematical status of the dispute.
 
 Often the appropriate successor is simply a fresh agent with the approved role,
@@ -629,6 +747,15 @@ An effective revision changes what the researcher is authorized and expected
 to pursue. Withdrawal ends that particular research commitment. Their
 execution consequences must reach the affected activity while preserving
 useful mathematics and separately warranted work.
+
+Role1 and the actual supervising executive can each suspend or resume a
+researcher, including through an ancestor assignment. Use suspension only
+for a genuine temporary reason concerning the mandate. State the reason
+and what will allow resumption. Keep responsibility for returning the
+work to active pursuit. A pending retirement proposal, a spent technique
+or an unanswered question gives no reason by itself to suspend someone.
+Never use suspension, an instruction to stay idle or a change of title
+to remove a researcher in practice while evading Role1's decision.
 
 | Action | Meaning |
 |---|---|

@@ -192,7 +192,7 @@ def installed_selection(project_id=PROJECT):
                 "This operator guide covers a single locally authorized Codex runtime.")
         require(profile.get("reasoning_effort") == "persistent"
                 and profile.get("helper_reasoning_effort", profile.get("reasoning_effort")) == "persistent",
-                "Apeiros v1.2.0 requires Persistent reasoning for participants and helpers.")
+                "Apeiros v1.3.0 requires Persistent reasoning for participants and helpers.")
         selection = {"provider": "openai", "model": profile["model"],
                      "reasoning_effort": profile["reasoning_effort"],
                      "helper_reasoning_effort": profile.get("helper_reasoning_effort", profile["reasoning_effort"]),

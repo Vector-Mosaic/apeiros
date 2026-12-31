@@ -696,7 +696,9 @@ test('persistent Apeiros applies its standing parallel request on actual start a
       assert.equal('agents.max_threads' in config, false)
       if (effort === 'persistent' && allowInternalHelpers) {
         assert.match(String(config[hint]), /proactive parallel work/)
-        assert.match(String(config[hint]), /Do not spawn or delegate further/)
+        assert.match(String(config[hint]), /Further delegation requires explicit permission in the current Host instructions for this family at your actual depth/)
+        assert.doesNotMatch(String(config[hint]), /Do not spawn or delegate further/)
+        assert.equal('agents.max_depth' in config, false)
         expected ??= String(config[hint])
         assert.equal(config[hint], expected)
       } else assert.equal(hint in config, false)
@@ -912,6 +914,80 @@ test('idle correspondence cannot bypass a failed, interrupted or cooling down pr
   const steer = boundary.calls.find(c => c.method === 'turn/steer')!
   assert.equal(steer.params.expectedTurnId, delivered.nativeTurnId)
   assert.equal(steer.params.managedContinuation, undefined)
+})
+
+test('an ordinary command notice can steer only the exact active root, even when a turn ends during admission', async () => {
+  const threadId = 'active-advisory'
+  const boundary = new ManagedWireBoundary(threadId)
+  boundary.compareAndStart = true
+  await boundary.startManagedParticipant(apeirosRequest())
+  const turnId = boundary.activeTurnId!
+  const { custodyId } = boundary
+  const announce = (deliveryId: string, override = {}) => boundary.presentParticipantInput(threadId,
+    { deliveryId, text: 'Inspect existing work.' }, { requireActiveTurn: { turnId, custodyId, current: () => true, ...override } })
+  assert.equal((await announce('wrong-session', { custodyId: 'other' })).state, 'unavailable')
+  assert.equal((await announce('wrong-turn', { turnId: 'other' })).state, 'unavailable')
+  assert.equal((await announce('old-assignment', { current: () => false })).state, 'unavailable')
+  assert.equal((await announce('advice')).nativeTurnId, turnId)
+  assert.equal((await announce('advice')).state, 'accepted')
+  await boundary.holdManagedParticipant(threadId)
+  assert.equal((await announce('held')).state, 'unavailable')
+  await boundary.releaseManagedParticipant(threadId)
+  boundary.handlers.set('thread/goal/get', async () => {
+    await boundary.completeTurn()
+    return { result: { goal: null } }
+  })
+  assert.equal((await announce('racing')).state, 'unavailable')
+  boundary.handlers.delete('thread/goal/get')
+  assert.equal((await announce('idle')).state, 'unavailable')
+  const starts = boundary.calls.filter(c => ['turn/start', 'turn/steer', 'turn/interrupt', 'thread/managed/input'].includes(c.method))
+  assert.deepEqual(starts.map(c => c.params.clientUserMessageId), ['opening', 'advice'])
+  assert.equal(starts[1]!.params.expectedTurnId, turnId)
+})
+
+test('an expired command notice cannot invalidate a concurrent ordinary continuation', async () => {
+  const threadId = 'idle-advisory'
+  const { boundary, afterCompletedTurn } = await completedApeirosRoot(threadId)
+  let announced: Promise<unknown> | undefined
+  const next = await boundary.presentParticipantInput(threadId, nextInput, {
+    afterCompletedTurn: { ...afterCompletedTurn, admit: async () => {
+      announced = boundary.presentParticipantInput(threadId, { deliveryId: 'expired', text: 'Inspect existing work.' },
+        { requireActiveTurn: { turnId: afterCompletedTurn.turnId, custodyId: boundary.custodyId, current: () => true } })
+      return true
+    } },
+  })
+  assert.equal(next.state, 'accepted')
+  assert.equal(record(await announced).state, 'unavailable')
+  assert.equal(boundary.calls.some(c => c.params.clientUserMessageId === 'expired'), false)
+})
+
+test('only a positive native read reports running processes, while lost process custody remains intact', async () => {
+  const { boundary, turnId, executionId } = await completedApeirosRoot('ordinary-command-census')
+  const { threadId, custodyId } = boundary
+  boundary.nativeCommands.push({ commandSequence: 1, turnId, itemId: 'shell', processId: '72', cwd: boundary.workspace,
+    status: 'running', exitCode: null, descendantStatus: 'unestablished', sourceCommandMatches: null })
+  const live = await boundary.readManagedParticipantState(threadId)
+  assert.equal(live.freshness, 'fresh')
+  assert.deepEqual(live.observedRunningCommands?.map(c => c.processId), ['72'])
+  boundary.handlers.set('thread/managed/commandStates/read', async () => ({ result: { executionId, custodyId,
+    commands: [{ itemId: 'shell', processId: '72', found: false }] } }))
+  const stale = await boundary.readManagedParticipantState(threadId)
+  assert.equal(stale.freshness, 'fresh')
+  assert.equal(stale.commands[0]?.status, 'inProgress')
+  assert.equal(stale.observedRunningCommands, undefined)
+  boundary.handlers.set('thread/managed/commandStates/read', async () => ({ result: { executionId, custodyId,
+    commands: [{ itemId: 'shell', processId: '73', found: true, turnId, exited: false,
+      exitCode: null, descendantStatus: 'unestablished' }] } }))
+  const partial = await boundary.readManagedParticipantState(threadId)
+  assert.equal(partial.freshness, 'partial')
+  assert.equal(partial.readErrors.some(error => error.source === 'commands'), true)
+  assert.equal(partial.commands[0]?.processId, '72')
+  assert.equal(partial.observedRunningCommands, undefined)
+  boundary.handlers.delete('thread/managed/commandStates/read')
+  boundary.nativeCommands[0] = { ...boundary.nativeCommands[0]!, status: 'completed', exitCode: 0, descendantStatus: 'settled' }
+  const ended = await boundary.readManagedParticipantState(threadId)
+  assert.equal(ended.commands[0]?.status, 'completed')
+  assert.equal(ended.observedRunningCommands, undefined)
 })
 
 test('queued mail, hold, stop and restrictions arriving during durable admission all precede an unsent continuation', async () => {
@@ -1777,6 +1853,122 @@ test('managed helper preparation leaves root and sibling effects independent and
     }
     assert.deepEqual(boundary.responses.find(r => r.id === 'helper-rpc-retry')!.result,first)
     assert.equal(preparations,1)
+  }
+})
+
+test('reopened helper authenticates the first new RPC against live successor custody before any owner callback', { timeout: 5000 }, async t => {
+  const tool = { type: 'function' as const, name: 'rh_mission', description: 'Record research.', inputSchema: { type: 'object' } }
+  const turnId = 'follow-up', callId = 'first-action', method = 'thread/managed/control'
+  for (const scenario of ['successor', 'unacknowledged', 'old-session', 'still-closed', 'held', 'unsupported', 'stale-turn',
+    'wrong-handler', 'wrong-tool', 'different-session', 'held-root', 'turn-ended']) {
+    const prepared: string[] = [], dispatched: string[] = []
+    const contexts: GoalEpochOperationContext[] = []
+    const boundary = new ManagedWireBoundary('follow-up-root', {
+      prepareManagedHelperTool: async (call, context) => {
+        prepared.push(call.callId)
+        contexts.push(context)
+        return null
+      },
+      dynamicToolHandler: async (call, context) => {
+        dispatched.push(call.callId)
+        contexts.push(context)
+        return { success: true, contentItems: [{ type: 'inputText', text: call.callId }] }
+      },
+    })
+    boundary.compareAndStart = true
+    const request = { ...apeirosRequest(), allowInternalHelpers: true, dynamicTools: [tool] }
+    await boundary.startManagedParticipant(request)
+    Object.assign(boundary, { nativeHelperPolicy: 'parent_owned_family_custody_v1' })
+    const { executionId } = request
+    const parent = { threadId: 'first-generation', parentThreadId: boundary.threadId, custodyId: 'parent-session' }
+    const child = { threadId: 'second-generation', parentThreadId: parent.threadId, custodyId: 'new-session' }
+    const retired = { ...child, custodyId: 'old-session', closed: true, retirementOperationId: 'retired', finalCommandSequence: 0 }
+    const control = { executionId, custodyId: boundary.custodyId, held: false, commandSequence: 0, admittedTools: 0,
+      admittedToolCalls: [], unresolvedCodeModeExecutions: [], activeInference: 0, activeOwnerOperations: 0, blockedTools: 0, waitingInference: 0 }
+    const census = { ...control, helpersCoverage: 'current_family_incarnation', helperGeneration: 3, helperMembers: [retired, parent],
+      familyAdmittedTools: 0, familyActiveInference: 0, familyWaitingInference: 0, familyActiveOwnerOperations: 0 } satisfies ManagedParticipantControl
+    boundary.handlers.set(method, async () => ({ result: census }))
+    await boundary.readManagedHelperMembership(boundary.threadId, t.signal)
+    if (scenario !== 'unacknowledged') boundary.restoreClosedManagedCustody(child.threadId, [{
+      executionId, nativeThreadId: child.threadId, custodyId: retired.custodyId, commands: [], finalCommandSequence: 0,
+      closedAt: '2026-11-10T00:00:00.000Z',
+    }])
+    // The original private helper has been explicitly followed up. No family poll arrives between its new turn and first call.
+    const rootTurn = boundary.activeTurnId
+    await boundary.deliver({ method: 'thread/started', params: { thread: { id: child.threadId, parentThreadId: parent.threadId,
+      source: { subAgent: { thread_spawn: { parent_thread_id: parent.threadId, agent_role: null } } } } } })
+    await boundary.deliver({ method: 'turn/started', params: { threadId: child.threadId, turn: { id: turnId, status: 'inProgress' } } })
+    boundary.activeTurnId = rootTurn
+    const send = (id: string, original: string) => boundary.deliver({ id, method: 'item/tool/call',
+      params: { threadId: child.threadId, turnId, callId: original, tool: tool.name, arguments: {} } })
+    const reply = (id: string) => boundary.responses.find(response => response.id === id)!.result
+    const denied = (id: string) => {
+      assert.equal(reply(id).success, false, scenario)
+      const status = JSON.parse(reply(id).contentItems[0]!.text)
+      assert.equal(status.status, 'not_executed', scenario)
+      assert.equal(status.dispatch_state, 'not_started', scenario)
+    }
+    let release!: () => void, entered!: () => void
+    const pause = new Promise<void>(resolve => { release = resolve })
+    const reading = new Promise<void>(resolve => { entered = resolve })
+    const reads: unknown[] = []
+    boundary.handlers.set(method, async params => {
+      reads.push(params)
+      if (params.threadId === boundary.threadId) return { result: scenario === 'still-closed' ? census :
+        { ...census, held: scenario === 'held-root', helperGeneration: 4, familyAdmittedTools: 1, helperMembers: [child, parent] } }
+      if (reads.length === 1 && (scenario === 'successor' || scenario === 'turn-ended')) {
+        entered()
+        await pause
+      }
+      return { result: { ...control, held: scenario === 'held', unsupportedReason: scenario === 'unsupported' ? 'fixture' : null,
+        custodyId: scenario === 'old-session' ? retired.custodyId : scenario === 'different-session' ? 'other-session' : child.custodyId,
+        admittedTools: 1, admittedToolCalls: [{ turnId: scenario === 'stale-turn' ? 'old-turn' : turnId, callId,
+          toolName: scenario === 'wrong-tool' ? 'rh_calculation' : tool.name, handler: scenario === 'wrong-handler' ? 'other' : 'dynamic' }] } }
+    })
+    t.signal.addEventListener('abort', release, { once: true })
+    const first = send('first', callId)
+    try {
+      if (scenario === 'successor' || scenario === 'turn-ended') {
+        await Promise.race([reading, first.then(() => assert.fail('first call bypassed successor verification'))])
+        if (scenario === 'successor') {
+          await send('overlap', 'unadmitted')
+          denied('overlap')
+        } else await boundary.deliver({ method: 'turn/completed', params: { threadId: child.threadId, turn: { id: turnId, status: 'completed' } } })
+        assert.deepEqual(prepared, [])
+      }
+    } finally {
+      release()
+      await first
+      t.signal.removeEventListener('abort', release)
+    }
+    if (scenario !== 'successor') {
+      denied('first')
+      if (scenario === 'different-session' || scenario === 'held-root') {
+        await send('subsequent', 'unadmitted')
+        denied('subsequent')
+      }
+      assert.deepEqual(prepared, [], scenario)
+      assert.deepEqual(dispatched, [], scenario)
+      continue
+    }
+    assert.equal(reply('first').success, true)
+    assert.deepEqual(reads, [child.threadId, child.threadId, boundary.threadId].map(threadId => ({ threadId, executionId, action: 'read' })))
+    await send('replay', callId)
+    assert.deepEqual(reply('replay'), reply('first'))
+    await send('later', 'ordinary')
+    assert.equal(reply('later').success, true)
+    assert.equal(reads.length, 3, 'an established helper must not poll per call')
+    assert.deepEqual(prepared, [callId, 'ordinary'])
+    assert.deepEqual(dispatched, prepared)
+    for (const context of contexts) {
+      assert.equal(context.helperCustodyId, child.custodyId)
+      assert.equal(context.rootCustodyId, boundary.custodyId)
+      assert.equal(context.callerThreadId, child.threadId)
+      assert.equal(context.parentThreadId, parent.threadId)
+      assert.equal(context.executionId, executionId)
+      assert.equal(context.turnId, turnId)
+      assert.equal(context.depth, 2)
+    }
   }
 })
 

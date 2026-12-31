@@ -40,6 +40,15 @@ manufacturing mathematical disproof.
 
 ## Sustaining an undertaking rather than continually renewing a bet
 
+Every continuing participant stays engaged in the Mission problem while
+on active duty. A particular proof can need an unproved premise. Try to
+prove it, remove it, discover a method capable of settling it or pursue
+a different promising route. All may proceed together when useful.
+Each team can begin the mathematics as soon as it sees the opportunity.
+The person who recognizes the opportunity may be best placed to develop
+it. Changing formal commitments still belongs to the
+[responsible executives](../Mission_Organization.md).
+
 Research is not always a sequence of independent attempts of the form “try
 something, inspect the result, decide whether to try again.” Substantial
 mathematics can involve developing one argument or construction through many
@@ -484,11 +493,12 @@ about the mathematical approach. It can nevertheless matter to present choices.
 Neither inflating it into impossibility nor ignoring it because a more capable
 researcher could conceivably succeed is justified.
 
-Useful responses may include developing the missing capability, changing the
-formulation, seeking different access, or setting the work aside. Diagnosing
-the limitation does not automatically make repairing it the best next work.
-Nor must every unsuccessful attempt yield a complete diagnosis; what the
-limitation is can itself remain unclear.
+When progress depends on a missing capability, attack the difficulty
+directly where promising. Build the tool, develop a new formulation,
+or seek a way to avoid the dependence. These can proceed in parallel
+with other approaches. A failed execution establishes no requirement to
+spend the next attempt diagnosing it. Pursue the strongest opportunity
+to advance the mathematics.
 
 A calculation can ask for much more than the argument needs. A full table
 might require more simultaneous storage than the machine possesses, yet

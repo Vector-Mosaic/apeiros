@@ -11,11 +11,10 @@ mathematics. [Vocabulary](../Vocabulary.md) owns shared term meanings. The
 [research method](../Research_Method.md) supplies the complementary accounts of
 adaptive decomposition, sustained global reasoning and usable accumulation.
 
-The arrangement is a selected target, not a claim that every observed epoch lacks
-strategy, that role compression caused a particular scientific decision, or that
-the proposed organization has already proved superior. Current implementation
-and observed behavior remain at [Status](../../../operators.md). The account does not
-choose staffing, model policy, resource allocation or runtime representation.
+This chapter assigns responsibility for staffing and scientific priorities.
+Actual appointments, resource use, model policy and runtime representation
+depend on the undertaking and its operating conditions. [Status](../../../operators.md)
+distinguishes implementation and observed behavior from this design.
 
 ## An integrated mathematical undertaking
 
@@ -233,7 +232,7 @@ also exercise mathematical judgment. The difference is the scope and continuity
 of responsibility for the inquiry's developing direction, not a monopoly on
 creativity or understanding.
 
-### Separate responsibility is neither an overload remedy nor a promise
+### When an inquiry needs its own executive
 
 An existing executive need not first fail or become incapable before part of its
 work can warrant distinct responsibility. The architecture protects attention at
@@ -281,10 +280,74 @@ mathematics. A stable, well-grounded arrangement need not be constantly reopened
 The reason to reconsider comes from the work and its consequences, not a quota of
 organizational change.
 
-The governing question is what continuing understanding and judgment the work
-needs, and which arrangement best allows that to develop while preserving its
-consequential relationships to the Mission. This is not an implemented classifier
-or universal threshold.
+### Placing researchers and balancing supervision
+
+Investigation executives supervise ordinary researchers. Role1's target
+is zero routine direct researchers. An independent opening, a broad mandate
+or an idea useful to several programs can live under an executive. If a
+researcher is still directly assigned to Role1, Role1 owes the local
+decisions until the assignment ends or supervision actually changes.
+The researcher still counts and can move under an investigation executive.
+
+The Host maintains supervisory capacity as the work changes.
+
+1. Count each **active ordinary top-level researcher assignment** once.
+   A researcher with a pending calculation or decision continues to need
+   supervision. So does active work whose holder has stopped. Count the
+   assignment independently of replies, helpers, predecessor participants
+   and pending successors. A hold on execution alone leaves an active
+   assignment in the count. Omit assignments whose own lifecycle is
+   suspended or ended. Executives, assistants, advisory work, formal
+   review, admission and closeout do not add to this count.
+2. For \(R\) such assignments, the target is exactly \(T=\lceil R/10\rceil\)
+   teams, each led by an investigation executive. Role1 sits above all
+   teams. Use existing offices and provision the shortfall. An office
+   awaiting its executive already exists but can receive work only once
+   ready. When \(R=0\), there are no ordinary teams.
+3. For \(T>0\), distribute the researchers among those \(T\) executives
+   so each supervises \(\lfloor R/T\rfloor\) or \(\lceil R/T\rceil\).
+   Preserve existing placements where possible. If the work contracts,
+   consolidate ordinary supervision. An executive left without a team
+   keeps the office's scientific responsibilities, authority and history.
+
+For example, 23 researchers form three teams of 8, 8 and 7, even with
+four active scientific offices. A researcher starting a calculation
+keeps the count at 23. When three assignments end, the resulting 20 form
+two teams of ten. The other offices continue their scientific work. Team
+sizing never retires a participant or closes an office. It places no
+ceiling on useful research or on how many inquiries can proceed at once.
+
+These are targets for [effective changes of supervision](Continuity_And_Succession.md#changing-supervision-of-existing-research).
+A hold, unresolved succession or unavailable executive can leave a temporary
+imbalance. Show which assignments are exceptions, who is responsible
+and where an appointment, blocked holder or suspension prevents a change.
+Distinguish suspended work from active work under an execution hold.
+Keep the current supervisor responsible, allow unrelated work to proceed
+and reconsider placement from the resulting state. The Host
+can move an intact family without choosing its next mathematical question.
+It cannot infer that two questions belong together from their names or
+that a promising line deserves to end because a team is full.
+
+Each executive, including one provided automatically, develops its own
+scientific judgment about what it receives. Find the questions awaiting
+decisions, examine the arguments, direct the next work and revisit those
+choices as results return. Researchers can continue working with other
+teams on shared questions. A newly shared supervisor does not merge the
+questions, settle a dispute or supply permission to expose an independent
+opening to the prevailing account.
+
+Role1 examines the demands behind the counts across the whole Mission.
+Several independent investigations may need fewer decisions than one
+tightly coupled argument. Distinguish a missing premise from
+a decision someone could make now. Where decisions are
+interdependent, Role1 can change scientific mandates, place related work
+together or establish further leadership. Preserve the purpose of a focused
+investigation and keep obligations to other programs clear across any move.
+
+After a change, [examine the work that follows](Visibility_And_Mathematical_Command.md#target-capability-and-implementation-boundary).
+Keep pending calculations useful to their consumers. Resolve decisions
+that could accelerate the work. A researcher can move on independently
+and still need a substantive answer about an earlier result.
 
 ## Identity through changing mathematics
 

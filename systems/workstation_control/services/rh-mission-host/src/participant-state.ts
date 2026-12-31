@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util'
 
 import { hasQualifiedCanonicalStartupFailure, isManagedParticipantLostSession, type ManagedParticipantLostSession, type ManagedParticipantCommand, type ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
 import type { JsonObject } from './mission-bridge.js'
-import { validateContinuation, type ContinuationBinding, type TurnProgress } from './participant-continuation.js'
+import { validDecision, validateContinuation, type ContinuationBinding, type TurnDecision, type TurnProgress } from './participant-continuation.js'
 import { ParticipantStateFiles, type ParticipantPublication } from './participant-state-files.js'
 
 export type ParticipantRole = 'role1' | 'executive' | 'researcher' | 'helper' | 'advisory' | 'candidate_a1_reviewer' | 'admission_reviewer' | 'admitter' | 'closeout'
@@ -96,7 +96,9 @@ export interface ParticipantNativeHelperMember {
 /** Held turns to compare with the next native census. None is a launch request. */
 export interface ParticipantParkedHelpers {
   rootCustodyId: string
-  turns: Array<{ threadId: string; custodyId: string; turnId: string }>
+  /** Omitted for a direct child. Only a Role1 grandchild has an intermediate
+   * native parent, whose exact original custody must survive another park. */
+  turns: Array<{ threadId: string; custodyId: string; turnId: string; via?: { threadId: string; custodyId: string } }>
 }
 
 /** Physical custody, not the scientific authority or current responsibility. */
@@ -129,6 +131,10 @@ export interface ParticipantExecutionRecord {
   phase: ParticipantExecutionPhase
   continuation?: ContinuationBinding
   turnProgress?: TurnProgress
+  /** Historical controls only. Never replay these as mail or admission policy. */
+  pendingHandbacks?: TurnDecision[]
+  reportedHandback?: string
+  retainedWait?: { decision: TurnDecision; state: TurnProgress['state']; reason?: string; reportedHandback?: string }
   /** Immutable locator of the predecessor's transfer. Only the original owners can prove it applied. */
   transferOperationId?: string
   /** If supervision had moved, preserve the actual responsibility at that
@@ -510,6 +516,38 @@ function validateNativeHelpers(value: unknown, executionId: string, rootThreadId
   }
 }
 
+/** Remove only the superseded scheduling choice on a validated original.
+ * Preserve all receipts, authority, holds, active turns and recovery evidence.
+ * Admission belongs to the normal scheduler. */
+export function retireHistoricalWait(e: ParticipantExecutionRecord): boolean {
+  const p = e.turnProgress
+  if (p?.decision?.action !== 'wait') return false
+  if (e.retainedWait !== undefined) throw new Error('Cannot replace a retained continuation original')
+  e.retainedWait = { decision: p.decision, state: p.state,
+    ...(p.reason === undefined ? {} : { reason: p.reason }),
+    ...(e.reportedHandback === undefined ? {} : { reportedHandback: e.reportedHandback }) }
+  delete p.decision
+  delete e.reportedHandback
+  if (p.state === 'waiting' || (p.state === 'draining' && p.reason === 'decision_awaits_settled_work')) {
+    p.state = 'starting'
+    delete p.reason
+  }
+  return true
+}
+
+function validateRetainedWait(e: ParticipantExecutionRecord) {
+  const w = e.retainedWait
+  if (w === undefined) return
+  if (!record(w) || !e.turnProgress || e.turnProgress.decision !== undefined
+      || !validDecision(w.decision) || w.decision.action !== 'wait'
+      || !['starting','active','waiting','cooldown','uncertain','blocked','draining'].includes(w.state)
+      || (w.reason !== undefined && typeof w.reason !== 'string')
+      || (w.reportedHandback !== undefined && (e.role !== 'researcher' || w.reportedHandback !== w.decision.operationId))
+      || Object.keys(w).some(key => !['state','reason','decision','reportedHandback'].includes(key))) {
+    throw new Error('Invalid retained continuation original')
+  }
+}
+
 function validateState(value: unknown, missionId: string, previous?: ParticipantHostState): asserts value is ParticipantHostState {
   if (!record(value) || value.schemaVersion !== 'workstation_control.rh_participant_host_state.v1' ||
       value.missionId !== missionId || typeof value.queryCursorKey !== 'string' ||
@@ -529,6 +567,7 @@ function validateState(value: unknown, missionId: string, previous?: Participant
     if (execution.nativeCustodyId !== null) required(execution.nativeCustodyId, 'native execution custody identity')
     validateCodeModeCollections(execution.nativeCodeModeCollections)
     validateContinuation(execution as unknown as ParticipantExecutionRecord, previous?.executions[id])
+    validateRetainedWait(execution as unknown as ParticipantExecutionRecord)
     if (execution.pendingStoppedRecovery !== undefined) validateParticipantRecoveryReference(execution.pendingStoppedRecovery)
     // Closure is supplied by the actual Host boundary. Storage checks retained
     // facts; it does not infer closure from a phase, thread ID or current session.
@@ -565,12 +604,29 @@ function validateState(value: unknown, missionId: string, previous?: Participant
         closures.add(basis.rootCustodyId)
         const seen = new Set<string>()
         for (const turn of basis.turns) {
-          if (!record(turn) || !exact(turn, ['threadId', 'custodyId', 'turnId'])) throw new Error('Invalid parked helper turn')
+          if (!record(turn) || !exact(turn, ['threadId', 'custodyId', 'turnId', ...(turn.via === undefined ? [] : ['via'])])) {
+            throw new Error('Invalid parked helper turn')
+          }
           required(turn.threadId, 'parked helper thread')
           required(turn.turnId, 'parked helper turn')
           required(turn.custodyId, 'parked helper custody')
-          const helper = (execution.nativeHelpers as ParticipantExecutionRecord['nativeHelpers'])?.[turn.threadId]
-          if (!helper || helper.parentThreadId !== execution.nativeThreadId || seen.has(turn.threadId)
+          const inventory = execution.nativeHelpers as ParticipantExecutionRecord['nativeHelpers']
+          const helper = inventory?.[turn.threadId]
+          let parentId = execution.nativeThreadId
+          if (turn.via !== undefined) {
+            const via = turn.via
+            if (execution.role !== 'role1' || !record(via) || !exact(via, ['threadId', 'custodyId'])) {
+              throw new Error('Invalid parked helper ancestry')
+            }
+            required(via.threadId, 'parked helper parent thread')
+            required(via.custodyId, 'parked helper parent custody')
+            const parent = inventory?.[via.threadId]
+            if (!parent || parent.parentThreadId !== execution.nativeThreadId || !Object.hasOwn(parent.closedNativeCustodies, via.custodyId)) {
+              throw new Error('Invalid parked helper parent binding')
+            }
+            parentId = via.threadId
+          }
+          if (!helper || helper.parentThreadId !== parentId || seen.has(turn.threadId)
               || !Object.hasOwn(helper.closedNativeCustodies, turn.custodyId)) throw new Error('Invalid parked helper binding')
           seen.add(turn.threadId)
         }
@@ -843,17 +899,11 @@ export class ParticipantStateStore extends ParticipantStateFiles {
     return Object.hasOwn(executions, executionId) ? freeze(executions[executionId]!) : null
   }
 
-  /** Attach only operational state to an already authorized coverage row.
-   * Never copy family histories, private prompts, receipts or pending choices. */
-  coverageContinuation(holder: string, responsibility: string, assignment: string,
-    currentResponsibility: (execution: Readonly<ParticipantExecutionRecord>) => string = e => e.responsibilityId) {
-    const execution = Object.values(this.currentState().executions).find(e =>
-      e.participantId === holder && e.assignmentId === assignment && e.role === 'researcher'
-      && e.phase !== 'retired' && currentResponsibility(e) === responsibility)
-    if (!execution?.turnProgress) return
-    const { state, reason } = execution.turnProgress
-    return { state, phase: execution.phase, updated_at: execution.updatedAt,
-      ...(state === 'blocked' && reason ? { reason } : {}) }
+  /** Called once after startup admission and before native activation, never
+   * by a stopped-state reader. One atomic index replacement covers all roots. */
+  async retireHistoricalWaits(): Promise<void> {
+    if (!Object.values(this.currentState().executions).some(e => e.turnProgress?.decision?.action === 'wait')) return
+    await this.publishChange<void>(() => {}, undefined, undefined, true)
   }
 
   /** Identities only. Closing a family gate must not copy the accumulated
@@ -945,7 +995,7 @@ export class ParticipantStateStore extends ParticipantStateFiles {
   }
 
   private async publishChange<T>(change: (next: ParticipantHostState) => T, executionId?: string,
-    unchanged?: { matches: (current: Readonly<ParticipantExecutionRecord>) => boolean; result: T }): Promise<T> {
+    unchanged?: { matches: (current: Readonly<ParticipantExecutionRecord>) => boolean; result: T }, retireWaits = false): Promise<T> {
     let result!: T
     const next = this.tail.then(async () => {
       const base = this.currentState()
@@ -962,6 +1012,23 @@ export class ParticipantStateStore extends ParticipantStateFiles {
       result = change(candidate)
       // Asynchronous mutation could continue after the publication boundary.
       if (result !== null && typeof result === 'object' && 'then' in result) throw new Error('Participant state change must be synchronous')
+      for (const [id, execution] of Object.entries(candidate.executions)) {
+        const prior = Object.hasOwn(previous.executions, id) ? previous.executions[id] : undefined
+        if (!prior && (execution.turnProgress?.decision !== undefined || execution.turnProgress?.state === 'waiting')) {
+          throw new Error('A new execution cannot include a historical continuation decision')
+        }
+        if (!isDeepStrictEqual(execution.retainedWait, prior?.retainedWait)
+            || !isDeepStrictEqual(execution.pendingHandbacks, prior?.pendingHandbacks)
+            || execution.reportedHandback !== prior?.reportedHandback
+            || (prior?.turnProgress?.decision?.action === 'wait'
+              && !isDeepStrictEqual(execution.turnProgress?.decision, prior.turnProgress.decision))
+            || (prior && (prior.retainedWait || prior.pendingHandbacks || prior.turnProgress?.decision?.action === 'wait')
+              && (prior.participantId !== execution.participantId || prior.assignmentId !== execution.assignmentId
+                || prior.role !== execution.role))) {
+          throw new Error('Cannot change or rebind a retained continuation original')
+        }
+        if (retireWaits) retireHistoricalWait(execution)
+      }
       candidate.updatedAt = new Date().toISOString()
       validateState(candidate, this.missionId, previous)
       if (candidate.queryCursorKey !== previous.queryCursorKey || candidate.bootstrapOperationId !== previous.bootstrapOperationId) {

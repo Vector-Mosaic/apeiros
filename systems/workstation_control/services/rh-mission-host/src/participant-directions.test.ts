@@ -7,10 +7,18 @@ import test from 'node:test'
 
 import type { JsonObject, OrganizationOperationRequest, ParticipantBinding } from './mission-bridge.js'
 import { ParticipantDirectionCustody } from './participant-directions.js'
-import { checkFailedHelperDirections, checkFailedScheduler } from './participant-stopped-directions.js'
+import { checkCrashPendingDirections, checkFailedHelperDirections, checkFailedScheduler } from './participant-stopped-directions.js'
 import { ParticipantOperationCustody } from './participant-results.js'
 
 const author: ParticipantBinding = { participantId: 'executive-A1', executionId: 'execution-A1', nativeThreadId: 'native-A1' }
+const provision: OrganizationOperationRequest = { operation_id: 'create-team', operation: 'provision_supervisor',
+  input: { responsibility_id: 'inv.apeiros.team.1', participant_id: 'p.apeiros.team.1', launch_id: 'launch.apeiros.team.1' } }
+const member = (assignment_id: string) => ({ assignment_id, expected_revision: 2, expected_payload_digest: 'a'.repeat(64),
+  obligations: 'Keep the open estimate.', shared_work: 'Retain the source.', reason: 'Balance continuing supervision.' })
+const balance: OrganizationOperationRequest = { operation_id: 'balance-team', operation: 'balance_supervision',
+  input: { ...member('first'), additional_assignments: [member('second')], source_responsibility_id: 'role1',
+    expected_source_revision: 2, expected_source_payload_digest: 'b'.repeat(64), destination_responsibility_id: 'inv.apeiros.team.1',
+    expected_destination_revision: 1, expected_destination_payload_digest: 'c'.repeat(64) } }
 const direction = (id = 'change-one'): OrganizationOperationRequest => ({ operation_id: id, operation: 'revise_assignment',
   input: { assignment_id: 'researcher-assignment', expected_revision: 3, expected_payload_digest: 'a'.repeat(64),
     instructions: 'Examine the averaged condition; retain the original uniform argument with its actual scope.', reason: 'The consumer changed.' } })
@@ -40,6 +48,70 @@ test('admission survives restart with exact original author and request before a
   assert.equal(pending.length, 1)
   assert.deepEqual(pending[0], admitted)
   assert.deepEqual(pending[0]!.request, direction())
+})
+
+test('only private supervision can be unbound and neither private command can impersonate an agent', async t => {
+  const h = await fixture(t)
+  for (const command of [direction(), { ...balance, operation: 'transfer_supervision' }, { ...provision, operation: 'authorize_dispatch' }]) {
+    await assert.rejects(h.custody.admit(command, null), /binding_invalid/)
+  }
+  for (const command of [provision, balance]) {
+    await assert.rejects(h.custody.admit(command, author), /binding_invalid/)
+    await assert.rejects(h.custody.admit({ ...command, input: { ...command.input, instructions: 'Replace the objective.' } }, null), /host_input_invalid/)
+  }
+  await assert.rejects(h.custody.admit({ ...balance, input: { ...balance.input,
+    additional_assignments: [{ ...member('second'), instructions: 'Edit during transfer.' }] } }, null), /host_input_invalid/)
+  assert.equal(fs.existsSync(h.directory), false)
+})
+
+test('Host placement survives restart without targeting executions or discarding the unchanged assignment documents', async t => {
+  const h = await fixture(t)
+  for (const command of [provision, balance]) {
+    const { operation_id: id, operation } = command
+    const admitted = await h.open().admit(command, null)
+    assert.equal(admitted.binding, null)
+    assert.deepEqual(await h.open().pending(), [admitted])
+    const changes = command === balance ? ['first', 'second'].map(record_id => ({ record_kind: 'assignment', record_id,
+      document: { instructions: 'Retain my assignment.', responsibility_id: 'inv.apeiros.team.1' } })) : []
+    const owner = { operation, operation_id: id, state: 'proposed_only', proposed_changes: changes }
+    const preflight = { owner_result: owner, affected_targets: [] }
+    const completed = { operation_id: id, operation, status: 'completed', result: {}, changes }
+    await assert.rejects(h.open().committed(id, completed), /host_commitment_mismatch/)
+    await assert.rejects(h.open().planned(id, { preflight, execution_ids: [author.executionId] }), /host_native_target/)
+    await assert.rejects(h.open().planned(id, { preflight: { owner_result: owner }, execution_ids: [] }), /host_native_target/)
+    await assert.rejects(h.open().planned(id, { preflight: { ...preflight, affected_targets: [{ kind: 'assignment', id: 'first' }] },
+      execution_ids: [] }), /host_native_target/)
+    await assert.rejects(h.open().planned(id, { preflight: { ...preflight, owner_result: { ...owner, operation: 'assign_work' } },
+      execution_ids: [] }), /host_plan_mismatch/)
+    const planned = await h.open().planned(id, { preflight, execution_ids: [] })
+    assert.deepEqual((await h.open().read(id)).plan, { preflight, execution_ids: [] })
+    await assert.rejects(h.open().committed(id, { ...completed, operation: 'revise_assignment' }), /host_commitment_mismatch/)
+    assert.deepEqual(await h.open().pending(), [planned])
+    const committed = await h.open().committed(id, completed)
+    await assert.rejects(h.open().markApplied(id, applied()), /host_native_target/)
+    assert.deepEqual(await h.open().pending(), [committed])
+    const appliedRecord = await h.open().markApplied(id, { dispositions: [], deliveries: [{ state: 'accepted' }] })
+    assert.deepEqual(await h.open().read(id), appliedRecord)
+    assert.deepEqual(await h.open().pending(), [])
+  }
+})
+
+test('cold custody rejects forged binding, native targets and application dispositions on Host records', async t => {
+  const h = await fixture(t), id = provision.operation_id
+  await h.custody.admit(provision, null)
+  await h.custody.planned(id, { preflight: { affected_targets: [] }, execution_ids: [] })
+  await h.custody.committed(id, { operation_id: id, operation: provision.operation, status: 'completed', changes: [] })
+  await h.custody.markApplied(id, { dispositions: [] })
+  const corrupt = async (kind: string, changes: JsonObject, error: RegExp) => {
+    const file = h.recordPath(id, kind)
+    const original = await fs.promises.readFile(file, 'utf8')
+    await fs.promises.writeFile(file, JSON.stringify({ ...JSON.parse(original), ...changes }))
+    await assert.rejects(h.open().read(id), error)
+    await fs.promises.writeFile(file, original)
+  }
+  await corrupt('admission', { binding: author }, /binding_invalid/)
+  await corrupt('planning', { plan: { preflight: { affected_targets: [] }, execution_ids: [author.executionId] } }, /host_native_target/)
+  await corrupt('settlement', { evidence: applied() }, /host_native_target/)
 })
 
 test('same operation ID cannot change its request or actual original execution', async t => {
@@ -156,6 +228,7 @@ test('returned caller values cannot mutate retained requests, commitments or app
   const input = direction()
   const admitted = await h.custody.admit(input, author)
   input.input.instructions = 'caller mutation'
+  assert.ok(admitted.binding)
   admitted.binding.participantId = 'caller mutation'
   assert.deepEqual((await h.custody.read('change-one')).request, direction())
   const original = result()
@@ -263,6 +336,43 @@ test('self-stopped scheduler settles only the specific original Core noncommits 
   assert.deepEqual(final.request,original); assert.deepEqual(final.binding,author)
   assert.equal(final.state,'not_committed'); assert.equal(final.original_result,null)
   assert.deepEqual(await h.open().readStoppedPendingIds(),[])
+
+  const id = provision.operation_id, privateRow = await h.open().admit(provision, null)
+  await h.open().planned(id, { preflight: { affected_targets: [] }, execution_ids: [] })
+  const summary = { operation_id: id, operation: provision.operation, request_digest: privateRow.request_digest,
+    core_state: 'no_command_result' }
+  const mixed = { ...input, directions: h.open(), record: { ...record, directions: [disposition, summary] },
+    host: { ...input.host, participants: { ...participants, pending_direction_operations: ['assignment', id] } } }
+  assert.deepEqual((await checkFailedScheduler(mixed)).map(item => item.operationId), ['assignment', id])
+  await assert.rejects(checkFailedScheduler({ ...mixed, record: { ...mixed.record,
+    directions: [disposition, { ...summary, binding: author }] } }), /failed_scheduler_or_direction/)
+  await assert.rejects(checkFailedScheduler({ ...mixed, host: { ...mixed.host, participants: {
+    ...mixed.host.participants, executions: [{ ...author, participantId: 'wrong-author' }] } } }), /failed_scheduler_or_direction/)
+})
+
+test('stopped crash can establish a private noncommit only for the exact uncommitted Host plan at the closed cut', async t => {
+  const h = await fixture(t)
+  const id = balance.operation_id, admitted = await h.custody.admit(balance, null)
+  const row = { operation_id: id, operation: balance.operation, request_digest: admitted.request_digest,
+    core_state: 'no_command_result' }
+  const observed = '2026-12-01T12:05:00Z'
+  const record = { schema_version: 'workstation_control.rh_stopped_crash_pending_directions.v1',
+    mission_id: 'mission-one', release_sha: 'donor', pause_id: 'held', invocation_id: 'unit', core_checked_at: observed, directions: [row] }
+  const input = { missionId: 'mission-one', release: 'donor', pauseId: 'held', operationId: 'recovery', receiptDigest: 'd'.repeat(64),
+    maintenanceInvocation: 'unit', physicalObservedAt: observed, baselines: [], record, directions: h.open() }
+  await assert.rejects(checkCrashPendingDirections(input), /failed_scheduler_or_direction/)
+  await h.custody.planned(id, { preflight: { affected_targets: [] }, execution_ids: [] })
+  const decisions = await checkCrashPendingDirections(input)
+  assert.deepEqual(decisions.map(item => item.operationId), [id])
+  for (const bad of [{ operation: 'transfer_supervision' }, { request_digest: 'a'.repeat(64) }, { core_state: 'unknown' },
+    { binding: author }, { execution_ids: [author.executionId] }]) {
+    await assert.rejects(checkCrashPendingDirections({ ...input, record: { ...record, directions: [{ ...row, ...bad }] } }),
+      /failed_scheduler_or_direction/)
+  }
+  await assert.rejects(checkCrashPendingDirections({ ...input, physicalObservedAt: '2026-12-01T12:05:01Z' }), /failed_scheduler_or_direction/)
+  await h.custody.markNotCommitted(id, decisions[0]!.evidence)
+  assert.deepEqual(await checkCrashPendingDirections({ ...input, directions: h.open() }), decisions)
+  assert.deepEqual(await h.open().readStoppedPendingIds(), [])
 })
 
 test('stopped helper family requires the original failed tool receipt, its affected executions, and Core read after writer exit', async t => {
@@ -317,4 +427,20 @@ test('stopped helper family requires the original failed tool receipt, its affec
   assert.deepEqual(await checkFailedHelperDirections({ ...input, directions: h.open() }), decisions)
   await fails({ receiptDigest: 'e'.repeat(64), directions: h.open() })
   assert.equal((await operations.read(id, author)).response!.status, 'not_confirmed')
+
+  // A private direction can be pending beside a failed participant direction.
+  // The former has no tool receipt. The latter still needs its own proven one.
+  const placementId = balance.operation_id
+  await h.open().admit(balance, null)
+  const placement = await h.open().planned(placementId, { preflight: { affected_targets: [] }, execution_ids: [] })
+  const mixedCore = { ...core, results: { ...core.results, [placementId]: { ...coreResult, operation_id: placementId } } }
+  const mixedRows = { core: mixedCore, direction_records: [retained, placement], directions: [summary,
+    { ...summary, operation_id: placementId, operation: balance.operation, request_digest: placement.request_digest, binding: null, execution_ids: [] }] }
+  const mixed = { ...input, directions: h.open(), host: { participants: { ...participants, pending_direction_operations: [id, placementId] } },
+    original: { ...original, ...mixedRows }, final: { ...final, ...mixedRows } }
+  assert.deepEqual((await checkFailedHelperDirections(mixed)).map(item => item.operationId), [id, placementId].sort())
+  await assert.rejects(checkFailedHelperDirections({ ...mixed, operations: new ParticipantOperationCustody(path.join(h.root, 'missing')) }))
+  await assert.rejects(checkFailedHelperDirections({ ...mixed, final: { ...mixed.final, core: { ...mixedCore,
+    results: { ...mixedCore.results, [placementId]: { ...coreResult, operation_id: placementId, effects: ['unexpected'] } } } } }),
+    /failed_scheduler_or_direction/)
 })

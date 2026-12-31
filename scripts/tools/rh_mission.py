@@ -1571,6 +1571,7 @@ def _validate_participant_bridge_payload(
     action: str, payload: dict[str, Any],
 ) -> None:
     """Validate transport shape; the Core checks fresh authority at admission."""
+    from research_core.mission_organization import HOST_SUPERVISION_OPERATIONS
     if action == "admit_participant_runtime":
         closeout = payload.get("closeout", False)
         digest = payload.get("admitted_result_digest")
@@ -1602,6 +1603,8 @@ def _validate_participant_bridge_payload(
         )
         for key in ("operation_id", "operation"):
             _require_host_text(request[key], location=f"payload.request.{key}")
+        if request["operation"] in HOST_SUPERVISION_OPERATIONS and not payload["host_action"]:
+            raise MissionInterfaceError("mission_host_bridge_request_invalid", "Automatic supervision is Host-only.")
         if not isinstance(request["input"], Mapping):
             raise MissionInterfaceError("mission_host_bridge_request_invalid", "Organization input must be an object.")
     elif action == "read_organization":
@@ -1650,16 +1653,16 @@ def _validate_participant_bridge_payload(
         if (not isinstance(request, Mapping) or "mode" not in request
             or set(request) - {"mode", "kind", "id", "revision", "after", "page_size", "participant_id", "request", "action", "materials", "for_operation", "known_proof_progress", "focus"}
             or request["mode"] not in {"read", "list", "usage", "inspect", "workspace_binding",
-                                       "original_operation", "a1_visible_source", "execution_authority", "prepare_operation", "mission_execution", "authorize_execution_control", "calculation_materials"}):
+                                       "original_operation", "a1_visible_source", "execution_authority", "prepare_operation", "prepare_host_operation", "mission_execution", "authorize_execution_control", "calculation_materials"}):
             raise MissionInterfaceError("mission_host_bridge_request_invalid", "Organization read has an invalid closed shape.")
         if "focus" in request and (
-            request["mode"] != "list" or request.get("kind") != "research_decisions"
+            request["mode"] != "list" or request.get("kind") not in ("research_decisions", "research_coverage")
             or "binding" not in payload or not isinstance(request["focus"], Mapping)
             or set(request) - {"mode", "kind", "focus", "after", "page_size"}
         ):
             raise MissionInterfaceError(
                 "mission_host_bridge_request_invalid",
-                "A decision focus requires a bound research_decisions list and an object of filters.",
+                "A focus requires a bound research_decisions or research_coverage list and an object of filters.",
             )
         if "known_proof_progress" in request:
             from research_core.proof_stage import valid_proof_progress_key
@@ -1686,13 +1689,16 @@ def _validate_participant_bridge_payload(
             if set(request) != {"mode", "id"} or "binding" in payload:
                 raise MissionInterfaceError("mission_host_bridge_request_invalid", "This lookup requires an exact private Host read.")
             _require_host_text(request["id"], location="payload.request.id")
-        elif request["mode"] == "prepare_operation":
-            if set(request) != {"mode", "request"} or "binding" not in payload:
-                raise MissionInterfaceError("mission_host_bridge_request_invalid", "Organization preflight requires its exact operation and actual participant binding.")
+        elif request["mode"] in {"prepare_operation", "prepare_host_operation"}:
+            private = request["mode"] == "prepare_host_operation"
+            if set(request) != {"mode", "request"} or private == ("binding" in payload):
+                raise MissionInterfaceError("mission_host_bridge_request_invalid", "Organization preflight requires its exact authority.")
             proposed = _require_closed_mapping(request["request"], {"operation_id", "operation", "input"},
                                                location="payload.request.request")
             for key in ("operation_id", "operation"):
                 _require_host_text(proposed[key], location=f"payload.request.request.{key}")
+            if private != (proposed["operation"] in HOST_SUPERVISION_OPERATIONS):
+                raise MissionInterfaceError("mission_host_bridge_request_invalid", "Host preflight is for automatic supervision only.")
             if not isinstance(proposed["input"], Mapping):
                 raise MissionInterfaceError("mission_host_bridge_request_invalid", "Organization input must be an object.")
         elif request["mode"] == "authorize_execution_control":
@@ -1702,7 +1708,7 @@ def _validate_participant_bridge_payload(
             _require_host_text(request["id"], location="payload.request.id")
         if "action" in request and request["mode"] != "authorize_execution_control":
             raise MissionInterfaceError("mission_host_bridge_request_invalid", "Organization control action is only valid for execution authorization.")
-        if "request" in request and request["mode"] != "prepare_operation":
+        if "request" in request and request["mode"] not in {"prepare_operation", "prepare_host_operation"}:
             raise MissionInterfaceError("mission_host_bridge_request_invalid", "Nested operations belong only to organization preflight.")
         if "materials" in request and request["mode"] != "calculation_materials":
             raise MissionInterfaceError("mission_host_bridge_request_invalid", "Material selections belong only to calculation-material reads.")

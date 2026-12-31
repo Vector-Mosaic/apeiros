@@ -40,7 +40,10 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
     setAuthorized: (value: ParticipantInspectionExecution[]) => { authorized = value } }
 }
 
-test('authorized inspection distinguishes voluntary wait from active work without exposing continuation contents', async t => {
+test('authorized inspection retains historical decisions without reviving them or exposing continuation contents', async t => {
+  const usage = participantInspectionUsage()
+  assert.match(JSON.stringify(usage.operations), /Past choices cannot suspend current research/)
+  assert.doesNotMatch(JSON.stringify(usage.operations), /voluntarily waiting/)
   const f = await fixture(t)
   const continuation = { state: 'waiting' as const, phase: 'running' as const, updatedAt: '2026-12-01T02:03:04Z',
     authoredReason: 'The comparison was requested.', pending: { text: 'private-prompt' }, decision: { operationId: 'private-operation' } }

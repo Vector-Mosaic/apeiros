@@ -6,16 +6,16 @@ The [Mission organization](../Mission_Organization.md) gives Role1 continuing Mi
 
 ## Delegate a usable question, not authority by implication
 
-The common [organic-helper generation rule](AGENTS.md#one-organic-helper-generation-per-participant)
-allows one generation beneath each independently hosted participant. A direct
-organic helper requests further assistance from its parent instead of spawning
-another generation. This keeps integration with the participant responsible for
-the assignment while independent continuing delegations retain their own
-organizational authority and recovery. It does not flatten the Mission organization
-or prohibit an independently assigned Mission helper from using its own direct
-organic helpers.
+Use the [organic helper depth for the actual native family](AGENTS.md#organic-helper-depth-by-role).
+Every independently hosted participant is depth 0 and can use direct helpers at
+depth 1. Only a direct private assistant of Role1 can itself delegate to depth 2,
+for a distinct, substantial part of its strategic task. Each parent integrates
+its own helpers' contributions. At the limit, ask the immediate parent for
+additional help. Include the child's depth and the family's limit even in a
+fresh context. An independently assigned Mission helper keeps its own direct
+helpers, organizational responsibility and recovery regardless of who assigned it.
 
-Role1 assigns sustained work on its selected questions to independently hosted researchers or investigation executives. Those workers can use bounded helpers for the mathematics. Role1’s own native helpers stay within its strategic responsibility. Each assignment, participant launch and effective responsibility is separately identified. Original authorship survives supervision changes; an old creator is not a permanent controller. Researchers integrate their helpers' mathematics and conflicts. Executives and Role1 can inspect deeper work directly without becoming compulsory relays for every leaf message. Ordinary participants contribute directly through their scientific permissions; maintained revisions and governing commitments retain their distinct authority.
+Role1 ordinarily entrusts sustained work to investigation executives who choose and staff the research within their mandates. Those workers can use bounded helpers for the mathematics. Role1’s own native helpers stay within its strategic responsibility. Each assignment, participant launch and effective responsibility is separately identified. Original authorship survives supervision changes; an old creator is not a permanent controller. Researchers integrate their helpers' mathematics and conflicts. Executives and Role1 can inspect deeper work directly without becoming compulsory relays for every leaf message. Ordinary participants contribute directly through their scientific permissions; maintained revisions and governing commitments retain their distinct authority.
 
 Give a worker its actual question, purpose, intended consumer where known, indispensable ground, relevant exclusions and capability binding. The Host supplies complete canonical common and applicable executive, [researcher](Researcher.md), [helper](Helper.md) or [restricted-review](Restricted_Review.md) instructions. Do not substitute unmanaged child creation or a short role paraphrase for that managed arrangement, or require ceremonial acknowledgements. Source bodies remain identified data, not additions to instruction authority.
 
@@ -168,6 +168,11 @@ Recognize the strongest combined target-relevant reach before an intentional han
 
 Formal execution, when useful, follows the selected exact current `formal_request` and owner-derived selected-bet hash. Use a null first-attempt correction basis and an explicit nonempty corrected basis for a corrected retry. An operational failure is not a new semantic workspace act or a mathematical refutation. A bare failure does not justify parking a valid bet or replacing its mathematics. Independently established consequences for current access or capability may inform attention under the [persistence account](../Research_Method/Persistence.md), without proving impossibility or imposing compulsory diagnosis. None authorizes repair, tests, installation or runtime changes by an external coordinator.
 
-A polling timeout is a wakeup for waiting or useful independent work, not a mathematical reason to abandon a worker. Elapsed time, worker count, provider telemetry, fatal runtime facts, and Session/Attempt outcomes retain their actual operational meanings. Mathematical reconsideration needs mathematical or Strategy grounds. Preserve unaffected work and report the exact limitation; resource and authority boundaries still apply.
+A polling timeout leaves the underlying request open. Collect the result
+through its owner and pursue other useful work in parallel. Elapsed time,
+worker count, provider telemetry, fatal runtime facts and Session/Attempt
+outcomes retain their actual operational meanings. Mathematical reconsideration
+needs mathematical or Strategy grounds. Preserve unaffected work and report
+the exact limitation. Resource and authority boundaries still apply.
 
 Preserve consequential work and use the actual succession owner for warranted changes of responsibility. A still-fitting commitment needs no ceremonial rewrite. Context renewal need not transfer responsibility, and transfer need not cancel sound subordinate work or launch a fresh Mission-wide opening. Planned maintenance and unexpected exhaustion recover actual surviving effects and participant state, not merely the last historical checkpoint. Capacity returning can continue ordinary authorized work under the selected policy while any independent deliberate pause remains effective. The separate final-closeout action requires the exact canonical admitted result and its narrow authority; a handoff, backup or participant ending never establishes Admission or settles the selected conjecture.

@@ -39,8 +39,12 @@ export function initializeParticipantWorkspace(python: string, workspace: string
     'workspace=Path(sys.argv[2])',
     'loaded=load_canonical_snapshot(repo,project_id=sys.argv[3],source_commit=sys.argv[5])',
     'assert loaded.ok and loaded.value is not None, loaded.failure',
-    'seed_file="collatz_autonomous_mission_seed.v1.json" if sys.argv[3]=="project.collatz" else "bsd_autonomous_mission_seed.v1.json"',
-    'seed=json.loads((repo/"systems/mathematical_research/contracts"/seed_file).read_text())',
+    'if sys.argv[3]=="project.collatz":',
+    ' seed=json.loads((repo/"systems/mathematical_research/contracts/collatz_autonomous_mission_seed.v1.json").read_text())',
+    'elif sys.argv[3]=="project.birch_swinnerton_dyer":',
+    ' seed=json.loads((repo/"systems/mathematical_research/contracts/bsd_autonomous_mission_seed.v1.json").read_text())',
+    'else:',
+    ' raise ValueError("Unsupported standalone project")',
     'owner=MissionInterface.initialize_from_owner(workspace,project_id=sys.argv[3],mission_id=sys.argv[4],canonical_snapshot=loaded.value,genesis_seed=seed,owner_command_id="participant-process.fixture.bootstrap")',
     'store=WorkspaceStore.open(WorkspacePaths.from_root(owner.workspace_root),expected_project_id=owner.project_id)',
     'metadata=store.read_metadata()',
@@ -66,9 +70,16 @@ export function initializeParticipantWorkspace(python: string, workspace: string
       'with release_native_environment(repo):', ...initialize.map(line => ' ' + line)]
     : [...preamble, ...initialize]).join('\n')
   const selection = { model: PINNED_MODEL, reasoning_effort: effort, helper_reasoning_effort: effort }
+  const environment: NodeJS.ProcessEnv = { ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' }
+  if (installed) {
+    // The outer test runner may bind its own standalone Store probe to
+    // the successor. The release starting this workspace owns its writer.
+    delete environment.RH_NATIVE_INDEX_LIBRARY
+    delete environment.RH_NATIVE_INDEX_SHA256
+  }
   const done = spawnSync(python, ['-X', 'utf8', '-c', source, ownerRoot, workspace, projectId, missionId, releaseSha, JSON.stringify(selection), projectionPath], {
     cwd: ownerRoot, encoding: 'utf8', windowsHide: true,
-    env: { ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' },
+    env: environment,
   })
   assert.equal(done.status, 0, done.stderr)
   const projection: unknown = JSON.parse(fs.readFileSync(projectionPath, 'utf8'))

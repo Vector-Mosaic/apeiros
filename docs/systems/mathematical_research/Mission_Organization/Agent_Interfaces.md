@@ -68,11 +68,12 @@ within the accepted arrangement. It can inspect subordinate work at every
 level, contribute mathematics and maintain the Mission-wide scientific account
 under its actual authority. Its wider responsibility does not make every
 mathematical interpretation correct or every scientific change dependent on
-its personal approval.
+its personal approval. Role1 alone can [complete or withdraw a researcher's assignment and prepare or transfer a successor](Continuity_And_Succession.md#initiation-selection-and-appointment-authority).
 
 An investigation executive directs its developed inquiry within the mandate.
-It can choose methods and subsidiary questions, delegate, revise and conclude
-researcher assignments, integrate findings, maintain the investigative account
+It can choose methods and subsidiary questions, delegate, create and revise
+researcher assignments, suspend and resume them for genuine temporary reasons,
+integrate findings, maintain the investigative account
 and propose changes to wider commitments. It exercises the succession powers
 actually assigned to it. Substantial independent judgment is part of the
 responsibility, not an exception requiring renewed permission for each lemma,
@@ -92,7 +93,8 @@ assignments and independence requirements of their own owners. Ordinary role
 seniority, supervisory responsibility or agreement in a message supplies none
 of those formal powers.
 
-At every level an agent can notice a global consequence, challenge a premise
+At every level exercise maximum initiative within the role. An agent can
+notice a global consequence, challenge a premise
 or develop an argument beyond what its supervisor anticipated. Role1 can read
 and judge the detailed mathematics supporting a strategic decision. The breadth of a contribution and the scope of
 a governing action are different. A helper's sound global insight may change
@@ -113,9 +115,17 @@ effect.
 
 ## Establishing continuing investigations
 
-Any participant can propose an investigation. Role1, or an agent acting under
-an actual covering delegation, makes the decision to establish one. Proposal
-and effective commitment have different standing.
+Any participant can propose an investigation. Role1 decides whether to
+establish a new scientific commitment. An agent can act on that decision
+only within an actual covering delegation. Proposal and effective commitment
+have different standing.
+
+The Host separately [provides executives and balances supervision](Continuity_And_Succession.md#automatic-supervision-and-scientific-direction)
+under the standing staffing rule. The resulting investigation responsibility
+can lead several existing lines of research. Its creation gives none of
+them a new priority or formal authority. Participants cannot issue these
+Host operations. Role1 can give substantive scientific direction to the
+executive and inspect its work just as for a deliberate appointment.
 
 A researcher might observe that several constructions encounter a similar
 restriction and propose investigating whether it comes from their
@@ -349,11 +359,12 @@ restrictions prevent other consequential work from becoming visible enough
 to examine. This is broader discoverability, not an obligation to inspect
 every retained item.
 
-Role1 can deliberately follow relevant changes, ask what changed since earlier
-examination, or wait for an operation or body of work to produce further recorded
-activity. It can return to Mission-wide mathematics without continually retrieving
-identical records. Following known work does not restrict later discovery to
-what Role1 previously knew enough to follow.
+Role1 can deliberately follow relevant changes or ask what changed since
+earlier examination. While an operation or body of work develops, Role1
+continues its Mission-wide mathematics. Leaders and ordinary researchers
+stay at work while a dependency develops. Repeatedly retrieving unchanged
+records serves no such duty. Following known work leaves room to discover
+work Role1 did not yet know to follow.
 
 The [attention account](Sustained_Attention.md#information-arrival-and-deliberate-examination)
 owns scientific reasons for unsolicited arrival, examination, timely attention
@@ -895,8 +906,9 @@ not supply.
 
 Participant interfaces separate contributions, maintenance, direction,
 inspection and formal review. Earlier root and Epoch records preserve their
-exact authority at the time. Each independently hosted participant has
-[one organic helper generation](../Instructions/AGENTS.md#one-organic-helper-generation-per-participant).
+exact authority at the time. Each independently hosted participant may use
+direct native helpers. Only Role1's private strategic assistants may delegate
+to a second generation under the [family depth rule](../Instructions/AGENTS.md#organic-helper-depth-by-role).
 Assigning responsibility, previewing a new opening and delegating a helper
 have different effects. The
 [delegation guide](../Instructions/Delegating_And_Continuing.md)

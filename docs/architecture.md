@@ -35,7 +35,8 @@ charter. An executive with project-wide responsibility, called
 [Role1](systems/mathematical_research/Instructions/executive/role1/AGENTS.md),
 opens investigations and assigns responsibility. An
 [investigation executive](systems/mathematical_research/Instructions/executive/investigation/AGENTS.md)
-directs a sustained line of inquiry. A
+directs a sustained line of inquiry, creates assignments, coordinates
+calculations and redirects effort as the mathematics develops. A
 [researcher](systems/mathematical_research/Instructions/Researcher.md)
 develops a specific argument. A [helper](systems/mathematical_research/Instructions/Helper.md)
 works within its parent's responsibility.
@@ -47,6 +48,42 @@ binds an execution and thread to it. Every later operation carries the actual
 participant binding. The [organization rules](../systems/mathematical_research/packages/research_core/research_core/mission_organization.py)
 derive permitted changes from the current record at commit time. A past
 response cannot authorize unrelated future changes.
+
+When an approach fails, the investigation executive can immediately
+redirect the same researcher. The executive and Role1 both look for
+appointments that no longer serve the Mission. The executive sends a
+recommendation with reasons to Role1 and keeps the team working. Role1
+personally considers other uses for the researcher's experience across
+the Mission. Only Role1 may end the appointment, including through a
+parent assignment, or prepare and transfer a replacement. Either Role1
+or the responsible executive may temporarily suspend and resume an
+assignment for a specific reason with a clear condition for resumption.
+
+### Who takes over when a team is overloaded?
+
+In a Collatz Mission the [Host](../systems/workstation_control/services/rh-mission-host/src/participant-host.ts)
+checks the current organization before moving supervision. With 76 ordinary
+researchers the [planner](../systems/workstation_control/services/rh-mission-host/src/participant-team-balance.ts)
+targets eight supervising teams. A lead may be recovering an interrupted
+turn, or a family may have work that cannot safely move. The Host can leave
+that part of the plan pending and rebalance elsewhere. Core checks the
+proposed changes against the current records before committing them.
+
+[Replay the scenario](reproducing.md#replay-a-change-of-supervision).
+The rehearsal moves 31 assignments. Four leads finish with nine researchers
+each and four with ten. The previous lead loses authority over the moved
+work. The new lead gets the current assignment, and the researcher keeps
+the original thread. The rehearsal separately checks that two suspended
+participants and an independent opening stay untouched.
+
+[Executive coverage](../systems/workstation_control/services/rh-mission-host/src/participant-executive-coverage.ts)
+connects the recorded assignments to their holders' current activity. A
+[separate record](../systems/workstation_control/services/rh-mission-host/src/participant-scientific-reading.ts)
+tracks which pages of changes a query returned to Role1. If the query
+returns records 21–30 after 1–10, the missing interval 11–20 still matters.
+Returning a page establishes neither comprehension nor a decision.
+
+### Start with an independent formulation
 
 Since v1.0.0, Role1 and investigation executives can also open fresh work with
 **independent `formulate_first` openings** ([`participant-opening.ts`](../systems/workstation_control/services/rh-mission-host/src/participant-opening.ts)).
@@ -73,11 +110,11 @@ for participants running ordinary Persistent turns.
   runtime and binds every successor turn to the exact root `executionId`,
   `custodyId`, and predecessor `turnId` so stale or racing triggers fail closed.
 - After an ordinary reply the Host continues work under the current mandate.
-  A root can read `status`, choose `wait` with a reason when work depends on
-  new input, or clear a pending choice with `continue`. A researcher hands
-  work back to the responsible executive, who can redirect it, replace the
-  holder or close the assignment. The earlier `finish` decision is readable
-  in old receipts only.
+  A continuing root can read `status` or acknowledge the default with
+  `continue`. Neither call is required. A researcher who needs a decision
+  contacts the responsible executive and pursues other useful mathematics
+  in the meantime. Old `wait` and `finish` receipts remain historical
+  evidence. Neither action is available. Operational holds still apply.
 - The Host distinguishes a completed reply from a completed assignment.
   [Repeated replies](../systems/workstation_control/services/rh-mission-host/src/repeated-reply.ts)
   give a local signal. [Activity summaries](../systems/workstation_control/services/rh-mission-host/src/research-activity.ts)

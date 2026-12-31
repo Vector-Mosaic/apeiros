@@ -41,6 +41,38 @@ if (item?.status !== "readable") {
 }"""
 
 
+def _has_retained_direction(row: Mapping[str, Any]) -> bool:
+    doc = row["document"]
+    return (row["record_kind"] == "launch" and "opening_note" in doc
+            or row["record_kind"] == "participant" and doc.get("status") in {"retired", "preparing", "pending"}
+            or row["record_kind"] in {"assignment", "responsibility"} and doc.get("lifecycle") in {
+                "closed", "withdrawn", "completed", "suspended"})
+
+
+def _direction_context(row: Mapping[str, Any], current: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Annotate an authorized read without reinterpreting the original document."""
+    kind, identity = row["record_kind"], row["record_id"]
+    doc = row["document"]
+    historical = row["revision"] != current["revision"]
+    if not historical and not _has_retained_direction(row):
+        return None
+    if kind == "launch":
+        # Even the newest launch row preserves its one-time opening.
+        kind, identity = doc["target_kind"], doc["target_id"]
+        meaning = "Launch notes describe a one-time opening. Read the target for current direction."
+    elif historical:
+        meaning = ("This revision is superseded. Its directions, holder and status describe that time. "
+                   "Read the current record before acting. Preserve surviving obligations and effective holds.")
+    elif kind == "participant":
+        meaning = "This participant has no current directing authority. Check the appointment before routing work."
+        kind = "assignment" if doc["assignment_id"] else "responsibility"
+        identity = doc["assignment_id"] or doc["responsibility_id"]
+    else:
+        return {"meaning": "This work is suspended or ended. Its recorded purpose does not authorize execution."}
+    return {"superseded": historical, "head_revision": current["revision"], "meaning": meaning,
+            "read_current": {"operation": "read", "input": {"kind": kind, "id": identity}}}
+
+
 @dataclass(frozen=True, slots=True)
 class _Work:
     document: dict[str, Any]
@@ -49,6 +81,7 @@ class _Work:
     changed_at: str
     holder_state: str | None
     holder_status: str | None
+    payload_digest: str
 
 
 def _work_in_snapshot(service, authority: ParticipantAuthority) -> dict[tuple[str, str], _Work]:
@@ -63,7 +96,7 @@ def _work_in_snapshot(service, authority: ParticipantAuthority) -> dict[tuple[st
                    json_extract(r.document_json, '$.responsibility_id'),
                    json_extract(r.document_json, '$.current_holder_participant_id'),
                    p.created_at, json_extract(p.document_json, '$.execution_state'),
-                   json_extract(p.document_json, '$.status')
+                   json_extract(p.document_json, '$.status'), h.payload_digest
               FROM mission_organization_head h
               JOIN mission_organization_revision r
                 ON (r.mission_id, r.record_kind, r.record_id, r.revision) =
@@ -86,10 +119,10 @@ def _work_in_snapshot(service, authority: ParticipantAuthority) -> dict[tuple[st
             {"record_kind": kind, "record_id": identity, "role": role, "lifecycle": lifecycle,
              "parent_assignment_id": parent, "responsibility_id": rid or identity,
              "current_holder_participant_id": holder},
-            revision, created or updated, max(updated, reported or updated), execution, status,
+            revision, created or updated, max(updated, reported or updated), execution, status, digest,
         )
         for kind, identity, revision, updated, created, role, lifecycle, parent, rid, holder,
-            reported, execution, status in rows
+            reported, execution, status, digest in rows
     }
 
 
@@ -107,6 +140,7 @@ class _ResearchCoverage:
                        for role in ("researcher", "investigation", "helper")}
         self.running = Counter()
         self.rows = []
+        self.resumable = set()
         for (kind, identity), item in work.items():
             doc = item.document
             role = doc["role"]
@@ -118,6 +152,11 @@ class _ResearchCoverage:
                     identity, lambda key: {"document": work["assignment", key].document})]
                 chain.append(work["responsibility", doc["responsibility_id"]].document)
             disposition, cause = _work_disposition(chain)
+            # The nearest hold can mask another suspension higher in the chain.
+            # Only expose a local resume selector when this is the sole hold.
+            if (role == "researcher" and disposition == "suspend" and cause is doc
+                    and all(ancestor["lifecycle"] == "active" for ancestor in chain[1:])):
+                self.resumable.add(identity)
             blocked_by = None
             changed = item.changed_at
             if cause is not None and cause is not doc:
@@ -144,12 +183,49 @@ class _ResearchCoverage:
                 "work_disposition": disposition, "blocked_by": blocked_by,
             })
         self.rows.sort(key=self._position, reverse=True)
+        # Supervision follows the effective work, even if the holder is waiting or not running.
+        self.supervision = {}
+        for row in self.rows:
+            if (row["role"] == "researcher" and row["lifecycle"] == "active"
+                    and row["work_disposition"] == "continue"):
+                self.supervision.setdefault(row["responsibility_id"], []).append(row)
 
     @staticmethod
     def _position(row):
         # Keyset continuation, independent of the last row's current position.
         tier = {"ended": 0, "running": 1, "blocked": 2, "not_running": 2}[row["group"]]
         return [f"{tier}/{row['changed_at']}", f"{row['kind']}:{row['id']}"]
+
+    def supervision_page(self, authority, focus, after, page_size):
+        from .mission_interface import MissionInterfaceError
+        from .research_decisions import _keyset
+
+        if focus.get("view") != "supervision" or set(focus) - {"view", "responsibility_id"}:
+            raise ValueError("Use research_coverage focus.view supervision with an optional responsibility_id.")
+        office = focus.get("responsibility_id", authority.responsibility_id)
+        if not isinstance(office, str) or not office or office.strip() != office or "\x00" in office:
+            raise ValueError("focus.responsibility_id must be an exact responsibility id.")
+        facts = authority.material["authorization"]
+        target = self.work.get(("responsibility", office))
+        authorized = office == authority.responsibility_id
+        if not authorized and authority.role == "role1" and target is not None:
+            office_doc = self.state.read("responsibility", office)["document"]
+            authorized = (office_doc["role"] == "investigation"
+                          and office_doc["parent_responsibility_id"] == authority.responsibility_id)
+        if (not facts["current_holder"] or facts["preparing"] or facts["work_disposition"] != "continue"
+                or not authorized or target is None or target.document["lifecycle"] != "active"):
+            raise MissionInterfaceError(
+                "mission_organization_permission_denied",
+                "Supervision requires your own active responsibility or an active investigation of current Role1.",
+            )
+
+        resolved = {"view": "supervision", "responsibility_id": office}
+        rows = self.supervision.get(office, ())
+        page = _keyset({"mission_id": authority.mission_id, "focus": resolved}, after,
+                       [authority.participant_id, resolved],
+                       lambda pos: self.page(pos, page_size, selected=rows), kind="research_coverage")
+        page["scope"] = "responsibility"
+        return page
 
     def _details(self, row, *, complete=False):
         from .mission_organization import authorize_inspection
@@ -172,8 +248,9 @@ class _ResearchCoverage:
     def _limits():
         return {
             "proof_development": "unknown", "scientific_progress": "unknown", "bet_staffing": "unknown",
-            "interpretation": "Recorded organization and holder changes only. Researcher roles include manuscript work. "
-                              "Read full purpose and reason with rh_mission_organization read using kind, id, revision. "
+            "interpretation": "Running is recorded execution. Check actual activity separately. Researcher roles include manuscript work. "
+                              "Use work_disposition for holds and ended work. Reasons describe prior decisions. "
+                              "Read the exact brief with kind, id, revision. Omit revision for current direction. "
                               "Inspect recorded work with rh_mission_inspect operation=organization, target={kind,id}.",
         }
 
@@ -448,8 +525,9 @@ class ParticipantMissionInterfaceMixin:
         if not isinstance(request, Mapping) or set(request) - {"mode", "kind", "id", "revision", "after", "page_size", "effect", "participant_id", "request", "action", "materials", "known_proof_progress", "include_formal_correspondence", "correspondence", "focus"}:
             raise ValueError("organization read has an unsupported field")
         if "focus" in request and (request.get("mode") != "list" or
-                request.get("kind") != "research_decisions" or not isinstance(request["focus"], Mapping)):
-            raise ValueError("focus must be an object on list kind=research_decisions")
+                request.get("kind") not in ("research_decisions", "research_coverage")
+                or not isinstance(request["focus"], Mapping)):
+            raise ValueError("focus must be an object on a research_decisions or research_coverage list")
         mode = request.get("mode")
         if mode == "formal_correspondence_outcome":
             if binding is not None or set(request) != {"mode", "correspondence"}:
@@ -502,33 +580,72 @@ class ParticipantMissionInterfaceMixin:
                 raise ValueError("Host original operation recovery requires its exact ID and no participant impersonation")
             return self._store.read_mission_participant_operation(mission_id=self._mission_id,
                 operation_id=request["id"], binding=None, host_action=True)
-        if mode == "prepare_operation":
-            if set(request) != {"mode", "request"} or binding is None:
-                raise ValueError("operation preflight requires the original request and actual participant binding")
+        if mode in ("prepare_operation", "prepare_host_operation"):
+            private = mode == "prepare_host_operation"
+            if (set(request) != {"mode", "request"} or not isinstance(request["request"], Mapping)
+                    or private != (binding is None)):
+                raise ValueError("operation preflight requires the original request and its exact authority")
             from .mission_interface import IntermediateSecondJudgmentUnneeded
             from .formal_assignment import FormalAssignmentError
-            from .mission_organization import OrganizationPreconditionConflict, authorize_inspection
+            from .mission_organization import (
+                OrganizationPreconditionConflict, ResearcherDirectionDenied, authorize_inspection,
+            )
             with self._store.direct_recovery_read_scope():
-                self._participant_authority_in_snapshot(binding)
+                if not private:
+                    self._participant_authority_in_snapshot(binding)
                 try:
-                    proposed = self._store.prepare_organization_operation(self._mission_id, request["request"], binding)
+                    if private:
+                        proposed = self._store.prepare_organization_operation(
+                            self._mission_id, request["request"], None, host_action=True)
+                    else:
+                        proposed = self._store.prepare_organization_operation(
+                            self._mission_id, request["request"], binding)
+                except ResearcherDirectionDenied as exc:
+                    # The owner checked the exact head and the caller's scope
+                    # before this refusal. It is conclusive only in preflight.
+                    original = request["request"]
+                    if private or original["operation"] not in (
+                            "set_work_state", "prepare_successor", "transfer_responsibility"):
+                        raise
+                    return {"mission_id": self._mission_id, "state": "not_prepared",
+                            "operation_id": original["operation_id"], "operation": original["operation"],
+                            "error": {"code": exc.code, "reason": exc.reason, "outcome": "not_executed"}}
                 except OrganizationPreconditionConflict as exc:
                     original = request["request"]
                     operation = original["operation"]
                     if (operation, exc.reason) not in {
+                        ("revise_assignment", "stale_target"),
                         ("set_work_state", "stale_target"),
                         ("prepare_successor", "stale_target"),
                         ("prepare_successor", "identity_in_use"),
                         ("transfer_supervision", "stale_target"),
+                        ("balance_supervision", "stale_target"),
+                        ("balance_supervision", "succession_pending"),
+                        ("provision_supervisor", "identity_in_use"),
+                        ("provision_supervisor", "succession_pending"),
                     }:
                         raise
                     # Target freshness is checked before direction authority. Apply the
                     # current read policy in this same snapshot before disclosing a conflict.
                     value = original["input"]
                     if operation == "transfer_supervision":
-                        # Role1 was checked before all three expected heads.
-                        authorize_inspection(self._organization_state(), binding, "assignment", value["assignment_id"])
-                    else:
+                        # Core checked Role1 and all selector shapes before the first
+                        # expected head. A stale group requires rereading the whole selection.
+                        state = self._organization_state()
+                        for root in (value, *value.get("additional_assignments", ())):
+                            authorize_inspection(state, binding, "assignment", root["assignment_id"])
+                    elif operation == "revise_assignment":
+                        # A moved family may no longer belong to the caller. A
+                        # researcher can inspect its own work but cannot redirect
+                        # itself. Preserve the separate formal refusal path.
+                        state = self._organization_state()
+                        identity = value["assignment_id"]
+                        actor = authorize_inspection(state, binding, "assignment", identity)
+                        target = state.read("assignment", identity)["document"]
+                        if (actor["role"] not in {"role1", "executive"} or target["role"] != "researcher"
+                                or "formal_scope" in value):
+                            raise
+                    elif not private:
                         authorize_inspection(self._organization_state(), binding, value["target_kind"], value["target_id"])
                     return {"mission_id": self._mission_id, "state": "not_prepared",
                             "operation_id": original["operation_id"], "operation": operation,
@@ -673,7 +790,33 @@ class ParticipantMissionInterfaceMixin:
                 return decision_page_in_snapshot(self, after=after, page_size=page_size,
                                                  focus=request.get("focus"), authority=authority)
             view = _ResearchCoverage(self, authority, _work_in_snapshot(self, authority))
-            return {"mission_id": self._mission_id, **view.page(after, page_size),
+            page = (view.supervision_page(authority, request["focus"], after, page_size)
+                    if "focus" in request else view.page(after, page_size))
+            # Use the same authorized snapshot as the brief. Directing a
+            # researcher still requires current authority at commit.
+            facts = authority.material["authorization"]
+            directing = (facts["current_holder"] and not facts["preparing"]
+                         and facts["work_disposition"] == "continue")
+            for row in page["records"]:
+                if row["kind"] != "assignment" or row["role"] != "researcher":
+                    continue
+                if authority.role == "role1" or (
+                        directing and row["responsibility_id"] == authority.responsibility_id
+                        and (row["work_disposition"] == "continue" or row["id"] in view.resumable)):
+                    work = view.work["assignment", row["id"]]
+                    row["payload_digest"] = work.payload_digest
+                    row["parent_assignment_id"] = work.document["parent_assignment_id"]
+            if authority.role == "role1":
+                page["supervision_responsibilities"] = [
+                    {"id": key, "revision": work.revision, "payload_digest": work.payload_digest,
+                     "holder_participant_id": work.document["current_holder_participant_id"],
+                     "holder_execution_state": work.holder_state,
+                     "active_researchers": len(view.supervision.get(key, ()))}
+                    for (record_kind, key), work in sorted(view.work.items())
+                    if record_kind == "responsibility" and work.document["lifecycle"] == "active"
+                ]
+                page["supervision_usage"] = {"operation": "usage", "input": {"for_operation": "transfer_supervision"}}
+            return {"mission_id": self._mission_id, **page,
                     "project_commit_cut": self._store.read_metadata()["current_project_commit"]}
         state = self._organization_state()
         facts = None
@@ -721,14 +864,28 @@ class ParticipantMissionInterfaceMixin:
                     if binding is not None:
                         authorize_inspection(state, binding, "participant", candidate["record_id"])
                     executions.append(deep_thaw(candidate))
-                return {"mission_id": self._mission_id, "state": "present", "target": deep_thaw(row),
-                        "authorization": deep_thaw(authorization), "records": executions,
-                        "next_after": deep_thaw(page["next_after"]),
-                        "coverage": "current_membership_with_retained_participant_identity"}
+                result = {"mission_id": self._mission_id, "state": "present", "target": deep_thaw(row),
+                          "authorization": deep_thaw(authorization), "records": executions,
+                          "next_after": deep_thaw(page["next_after"]),
+                          "coverage": "current_membership_with_retained_participant_identity"}
+                if binding is not None and executions:
+                    result["direction_context"] = {
+                        "meaning": "Membership includes retained identities. Opening briefs describe the original launch. "
+                                   "Read the assignment or responsibility without revision for its current holder and direction. "
+                                   "Respect holds and ended work."}
+                return result
             if after is not None or "page_size" in request:
                 raise ValueError("exact organization read is not a page")
-            return {"mission_id": self._mission_id, "records": rows, "next_after": None,
-                    "state": "absent" if row is None else "present"}
+            result = {"mission_id": self._mission_id, "records": rows, "next_after": None,
+                      "state": "absent" if row is None else "present"}
+            if binding is not None and row is not None:
+                # authorize_inspection resolved this head in the same Store snapshot.
+                # Keep every signed row and recovery response in its original shape.
+                current = state.read(kind, request["id"]) if request.get("revision") is not None else row
+                context = _direction_context(row, current)
+                if context:
+                    return {"direction_context": context, **result}
+            return result
         if request.get("revision") is not None or request.get("id") is not None:
             raise ValueError("organization list cannot select an exact revision or id")
         scope_kind = scope_id = None
@@ -742,10 +899,15 @@ class ParticipantMissionInterfaceMixin:
             if binding is not None:
                 authorize_inspection(state, binding, row["record_kind"], row["record_id"])
             rows.append(deep_thaw(row))
-        return {"mission_id": self._mission_id, "records": rows,
-                "next_after": deep_thaw(page["next_after"]),
-                "state": "present" if rows else "none",
-                "coverage": "current_snapshot", "project_commit_cut": self._store.read_metadata()["current_project_commit"]}
+        result = {"mission_id": self._mission_id, "records": rows,
+                  "next_after": deep_thaw(page["next_after"]),
+                  "state": "present" if rows else "none",
+                  "coverage": "current_snapshot", "project_commit_cut": self._store.read_metadata()["current_project_commit"]}
+        if binding is not None and any(_has_retained_direction(row) for row in rows):
+            result["direction_context"] = {
+                "meaning": "Current records include history. Launch notes are one-time context. Retired holders and "
+                           "ended work carry no current direction. Check the effective appointment and all holds."}
+        return result
 
     def _read_participant_material_bindings(self, materials: Any, *, binding: Mapping[str, Any]) -> Mapping[str, Any]:
         """Read retained source facts, never certify an arbitrary calculation."""
@@ -856,6 +1018,8 @@ class ParticipantMissionInterfaceMixin:
         resp_counts: dict[str, dict[str, Any]] = {rid: empty_counts() for rid in scoped_rids}
         resp_researcher_counts: dict[str, dict[str, Any]] = {rid: empty_counts() for rid in scoped_rids}
         assignments_by_role: dict[str, dict[str, Any]] = {}
+        dispositions = {row["id"]: row["work_disposition"] for row in coverage.rows
+                        if row["role"] == "researcher" and row["lifecycle"] == "active"}
         active_non_stopped: list[dict[str, Any]] = []
         active_stopped_count = 0
 
@@ -886,6 +1050,7 @@ class ParticipantMissionInterfaceMixin:
                         "holder_participant_id": holder_id,
                         "holder_execution_state": holder_exec_state,
                         "created_at": created_at,
+                        **({"work_disposition": dispositions[aid]} if role == "researcher" else {}),
                     })
 
         active_non_stopped.sort(key=lambda item: (item["created_at"], item["assignment_id"]))
@@ -893,6 +1058,7 @@ class ParticipantMissionInterfaceMixin:
         for rid in sorted(scoped_rids):
             item = work["responsibility", rid]
             doc = item.document
+            supervised = coverage.supervision.get(rid, ())
             holder_id = doc["current_holder_participant_id"]
             holder_exec_state = item.holder_state
             resp_entries.append({
@@ -902,6 +1068,8 @@ class ParticipantMissionInterfaceMixin:
                 "holder_execution_state": holder_exec_state,
                 "governed_assignments": resp_counts[rid],
                 "governed_researchers": resp_researcher_counts[rid],
+                "supervision_researchers": len(supervised),
+                "supervision_stopped": sum(row["holder_execution_state"] == "stopped" for row in supervised),
             })
         return {
             "scope": coverage.scope,

@@ -11,6 +11,7 @@ import type { ManagedParticipantCommandOutcome } from '../../../packages/codex-t
 import { CalculationDeployment, sharedGuestContention, sharedGuestMemory } from './participant-calculation-deployment.js'
 import { CalculationRegistrationAttempt, memoryProjection, ParticipantCalculations, calculationPlanDigest, calculationInlineCommand, calculationSavedBasis, hasUnverifiedLocalExit, isFailedCalculationWithoutReceipt, matchesFailedCalculationExit, parseCalculationPlan, verifyCalculationPlanSupport, verifyRetainedCompletedCalculation,
   type CalculationOwners, type CalculationPlan, type CalculationOriginal, type CalculationTarget, type CalculationDemonstrationWitness, type CalculationDisposition } from './participant-calculations.js'
+import { trialSelector } from './participant-owned-command.js'
 import { ParticipantOperationCustody } from './participant-results.js'
 import type { ParticipantPause } from './participant-control.js'
 import type { ParticipantNativeExecution } from './participant-host.js'
@@ -1429,7 +1430,8 @@ async function inlineLifecycle(t: test.TestContext, program: string, deployment?
     const previous = effects.get(operation.operationId)
     if (previous) return previous
     let controlApplied = false
-    if (operation.action === 'interrupt') {
+    if (operation.action === 'interrupt' || operation.action === 'interruptOwned') {
+      if (operation.action === 'interruptOwned') assert.equal(operation.expectedSourceCommand, run.original.command)
       assert.equal(operation.custodyId, 'fixture-native-session')
       process.kill(-run.child.pid!, 'SIGINT'); interrupts++; controlApplied = true
     } else assert.equal(operation.action, 'poll')
@@ -1462,8 +1464,62 @@ async function inlineLifecycle(t: test.TestContext, program: string, deployment?
     return { reference: { reference: 'participant-operation:' + encodeURIComponent(caller.executionId) + '#' + encodeURIComponent(operationId), identity: 'sha256:' + original.requestDigest },
       original, command: run.original, terminal: await f.store.readDemonstrationReceipt(sourceText, run.original, response) } satisfies CalculationDemonstrationWitness
   }
-  return { f, sourceText, source, materialReadback, witnesses, makePlan, launch, progress, witness, interrupts: () => interrupts }
+  return { f, sourceText, source, materialReadback, witnesses, makePlan, launch, progress, witness, operations, interrupts: () => interrupts }
 }
+
+test('launcher qualifies its own saved work without a family hold and cannot substitute ordinary control', { skip: process.platform !== 'linux' }, async t => {
+  const { f, operations, makePlan, launch, progress, witness, witnesses, interrupts, materialReadback } = await inlineLifecycle(t, cooperativeSource)
+  const trial = makePlan('demonstration-stopped')
+  const stopped = launch(trial)
+  await progress(trial, 0, trial.progress.reference + '.interrupt')
+  const { target, command } = stopped.original
+  const control = { ...liveRequester, custodyId: 'fixture-native-session' }
+  const operationId = 'self-demonstration'
+  const ids = { action: 'interrupt', execution_id: caller.executionId, native_thread_id: caller.nativeThreadId,
+    item_id: target.itemId, process_id: target.processId, custody_id: control.custodyId }
+  const args = { ...ids, source_command: command, plan: { interruptOwned: true, trialOwned: true } }
+  assert.ok(trialSelector(args))
+  for (const changes of [{ source_command: '' }, { plan: { trialOwned: true } }, { plan: { interruptOwned: true } },
+    { plan: { ...args.plan, more: 1 } }, { calculation_id: 'registered' }, { action: 'poll' }]) {
+    assert.equal(trialSelector({ ...args, ...changes }), null)
+  }
+  for (const changes of [{ actor: { ...control, threadId: 'other' } }, { actor: { ...control, custodyId: 'other' } },
+    { source: command + ' ' }, { source: command.replace('exec env', 'env') }, { source: command.replace('node:fs', 'node:os') }]) {
+    const rejected = await f.store.interruptOwned(target, control.custodyId, undefined, 'rejected-attempt',
+      changes.actor ?? control, () => true, changes.source ?? command)
+    assert.equal(rejected.reason, 'calculation_trial_source_or_launcher_invalid')
+  }
+  assert.equal(interrupts(), 0)
+  const request = { tool: 'rh_mission_calculation', arguments: args }
+  await operations.begin(operationId, caller, request)
+  const response = await f.store.interruptOwned(target, control.custodyId, undefined, operationId, control, () => true, command)
+  assert.equal(response.trial_owned, true)
+  await operations.complete(operationId, caller, request, response)
+  const original = await operations.read(operationId, caller)
+  const interrupted = { reference: { reference: 'participant-operation:' + caller.executionId + '#' + operationId, identity: 'sha256:' + original.requestDigest },
+    original, command: stopped.original, terminal: null }
+  assert.equal(interrupts(), 1)
+  assert.equal(await stopped.done, 75, stopped.errors)
+  const saved = await witness(stopped, 'poll', 'self-saved')
+  const basis = calculationSavedBasis(saved.terminal!.receipt, caller.executionId)
+  assert.equal(basis.progress.completed, 100)
+  const resumed = launch(makePlan('self-resume', 600, basis))
+  assert.equal(await resumed.done, 0, resumed.errors)
+  const done = await witness(resumed, 'poll', 'self-completed')
+  const file = done.terminal!.receipt.files[0]!
+  assert.equal(JSON.parse(await fs.promises.readFile(file.path, 'utf8')).sum, 600 * 599 / 2)
+  witnesses.push(interrupted, saved, done)
+  const full = makePlan('self-registered', 900)
+  const check = (update: Partial<typeof original>) => verifyCalculationPlanSupport('rh', full, materialReadback,
+    [{ ...interrupted, original: { ...original, ...update } }, saved, done]).state
+  assert.equal(check({}), 'supported')
+  assert.equal(check({ request: { ...request, arguments: { ...args, plan: { interruptOwned: true } } } }), 'unverified')
+  assert.equal(check({ binding: { ...caller, nativeThreadId: 'other' } }), 'unverified')
+  assert.equal(check({ response: { ...response, trial_owned: false } }), 'unverified')
+  assert.equal(check({ response: { ...response, custodyId: 'other' } }), 'unverified')
+  assert.equal(verifyCalculationPlanSupport('rh', full, materialReadback, [interrupted, saved]).state, 'unverified')
+  assert.equal((await f.store.register('self-full', caller, full)).admission.state, 'supported')
+})
 
 test('trial formatting preserves exact shell quoting, saved basis and invocation scope without registration', async t => {
   const f = await fixture(t)

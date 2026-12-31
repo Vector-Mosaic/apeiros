@@ -30,17 +30,26 @@ the resulting decision, not the permitted scope of mathematical thinking.
 
 ## Connected scopes of responsibility
 
-Role1 is responsible for the organization and direction of the overall mathematical
-effort: which sustained inquiries the Mission undertakes, how their purposes
-relate, where shared questions need attention and how consequential commitments
-should change. This is real decision responsibility, not a request that otherwise
-disconnected executives coordinate voluntarily when convenient.
+Role1 chooses which sustained inquiries the Mission undertakes, how their
+purposes relate, where shared questions need attention and how consequential
+commitments should change. Give each executive enough of the wider purpose,
+dependencies and constraints to make its own decisions. Respect an independent
+opening when sharing the current explanation would defeat its purpose.
 
-An investigation executive is responsible for developing the mathematics of its
-inquiry. Its authority includes choosing methods, developing subsidiary
-questions, examining alternatives, delegating appropriate mathematical work and
-revising its understanding as findings accumulate. It also includes recognizing
-that the inherited formulation is obstructing useful progress.
+An investigation executive develops its own mathematical strategy and
+directs the people and effort entrusted to it. It can choose methods, develop
+subsidiary questions, recruit researchers within its mandate, test competing
+ideas and change course as findings accumulate. It can identify work that
+others should pursue and make the case directly to them. It brings a needed
+change in the wider commitment to Role1 with its own judgment.
+
+The same responsibility applies when the Host
+[provides an executive or changes supervision](Continuity_And_Succession.md#automatic-supervision-and-scientific-direction).
+The receiving executive can judge and advance each existing inquiry
+immediately within its mandate. It can bring related arguments together
+where that helps, keep distinct work independent and seek a strategic
+decision where obligations conflict. Neither receiving a mixed group nor
+having work that concerns the whole conjecture makes the executive a relay.
 
 An investigation might discover that a property is better understood in another
 representation; several apparent conditions arise from one difficulty; a weaker
@@ -90,6 +99,92 @@ on local changes. A development can require both local scientific judgment and
 a wider commitment decision. Preserving that relationship avoids both central
 micromanagement and unnoticed changes to shared purposes.
 
+## Deciding what follows a researcher's return
+
+A researcher can bring back an answer, a failed argument or a request for
+direction. The executive responsible for that assignment examines what
+the work now permits and decides what to do within its mandate. If work is
+[still directly assigned to Role1](Investigations_And_Integration.md#placing-researchers-and-balancing-supervision),
+Role1 exercises that responsibility until supervision changes or the work
+ends. An investigation executive can develop a different question, combine
+findings, pursue distinct possibilities in parallel, change an assignment
+and discontinue a spent approach while Role1 works on other matters.
+To end the researcher's assignment or replace its holder, the executive
+brings the proposal and its grounds to Role1.
+The executive's contribution includes forming a judgment the researchers and Role1
+may have missed.
+
+Suppose the researcher found an estimate uniform on every fixed finite
+range. The executive checks where the consumer needs uniformity and finds
+that its range grows with the input. It can ask the consumer directly
+which rates would suffice, have the researcher bound the dependence on the
+range and pursue an alternative way of avoiding the loss. If another
+investigation would have to abandon a different promised result to make
+that work possible, the executive brings that choice to Role1 with its
+own assessment of the alternatives. The executive promptly tells affected
+users which estimates they can still rely on. Local work can proceed on
+that basis.
+
+When the researcher comes back with a rate, the same responsibility applies
+again. Check it against the range the consumer actually uses. A sufficient
+rate may permit the application to proceed and free someone for a different
+problem. A loss that still grows too quickly may justify a new construction,
+another attempt at removing the dependence or a recommendation to end
+that assignment.
+Communicate the choice to those affected and check whether it changed the
+work. The executive can follow this through while Role1 compares unrelated
+programs. Where a researcher can act independently, leave that freedom intact.
+
+The disposition follows the actual work and holder.
+
+* A finished attempt leaves the researcher free to pursue the strongest
+  opportunity for the Mission, even one outside the old question. Start
+  it directly. When a decision really is needed, give the current
+  executive the outcome, its support and limits, and the question to
+  decide. A final reply leaves the assignment in force. Communicate an
+  actual request directly. The executive can
+  [examine the original question](Cross_Level_Communication.md#following-a-researchers-return)
+  after the researcher has moved on. If a decision needs a missing
+  fact, pursue it and give someone responsibility for using it.
+* To locate work needing attention, compare `research_coverage` with the
+  actual assignment, communications and recorded work. A running holder
+  can still need a decision. Read the original argument, answer the
+  researcher directly and check the effect on the work. If the
+  instructions themselves change, use `revise_assignment` through the
+  organization interface and check that the affected work follows it.
+* If the current director tries to make a reserved researcher decision,
+  the organization owner rejects it during preparation. A confirmed
+  `not_executed` leaves the work and holder unchanged. The caller can
+  recover that refusal by its original operation ID and take the reason
+  to the competent supervisor or Role1. A missing reply or an unresolved
+  outcome still needs reconciliation before another attempt.
+* A stopped holder can leave useful work without anyone pursuing it.
+  Reconcile actual outcomes and applicable holds. When the work warrants a
+  replacement, only Role1 can use `prepare_successor`,
+  verify the [preparation](Continuity_And_Succession.md#preparation-effective-transfer-and-continuing-command)
+  and use `transfer_responsibility` for that assignment. Check that the
+  successor actually takes up the work. If the purpose is fulfilled or
+  pursuit ends, Role1 distinguishes completion from withdrawal in
+  `set_work_state`. Preserve remaining dependencies and unresolved
+  mathematics in either case.
+
+A sound decision to stop one line can leave researchers available.
+Consider which obligations remain, what work can proceed independently
+and where those researchers could contribute next. When a team depends
+on another inquiry, check the actual dependence of each task. For
+example, one argument might require a particular estimate while another
+can investigate an alternative hypothesis or try to avoid that estimate
+entirely. Redirect people within the mandate where worthwhile. Where
+the useful opportunity requires a change in wider commitment, present
+the actual choice to Role1 and continue working within current authority.
+An executive owes these decisions even while researchers work independently.
+
+These decisions can reveal the need for [different continuing supervision](Continuity_And_Succession.md#changing-supervision-of-existing-research)
+or an entirely new investigation. Role1 judges that wider opportunity.
+Neither a return nor a vacant assignment requires a replacement by default.
+The test is whether worthwhile work has an effective owner who can act
+on it, including opportunities that have yet to become assignments.
+
 ## Purpose guides research without fixing an itinerary
 
 A meaningful investigation has an intelligible purpose within the Mission.
@@ -136,12 +231,14 @@ The discretion available depends on the responsibility entrusted to the
 executive. An investigation expressly concerned with discovering useful
 constructions or formulations may move among substantial questions within that
 responsibility. A more specifically situated inquiry may concern a particular
-obstruction or an ingredient for a shared argument; adopting another sustained
-purpose can then have different consequences. Broad assignments are not
-inherently superior: an assignment so broad that anything related to the conjecture qualifies
-ceases to explain responsibility. Narrow wording must not deny the judgment
-that its actual purpose requires. Role1 and the executive can revise the
-entrusted scope as the mathematics develops.
+obstruction or an ingredient for a shared argument. Describe that
+obligation precisely so others know what they can count on. Every
+continuing leader and ordinary researcher also has standing authority
+to pursue useful mathematics toward the Mission outside that initial
+question. A researcher may start independently while the executive
+decides how to sustain the new direction. The executive can mobilize
+the team immediately while consulting Role1 on wider commitments.
+Changing an obligation to others still requires the competent owner.
 
 ## Discovery and adoption of a continuing direction
 
@@ -167,19 +264,17 @@ dependencies, unfinished commitments and what developed expertise makes
 possible elsewhere. Role1's wider responsibility enters through those
 consequences.
 
-A promising discovery is not adopted merely because its executive is
-enthusiastic. Nor is it scientifically illegitimate because Role1 has not yet
-considered adopting it. An unconsidered proposal is neither rejected nor
-silently adopted. The executive can preserve the mathematics, explain its
-proposed consequence and continue work genuinely within its current
-responsibility, including further examination where that responsibility permits
-it. Silence does not settle a new Mission commitment.
+A promising discovery can deserve immediate development while Role1
+considers its wider effect. The executive can put researchers to work
+on it, bring in peers who could test it, or develop the idea personally.
+Give Role1 the strategic choice if the direction would change commitments
+across investigations. Silence leaves that choice open.
 
-Likewise, uncertainty about a wider decision should not automatically halt
-useful mathematics. Unaffected work can continue, a consequential ambiguity can
-be clarified, and a conditional connection can remain under investigation with
-its status intact. The execution arrangements must support that distinction
-without making every emerging idea a permission request.
+If the lead depends on a conjectural connection, say so. While one team
+tries the connection on an actual consumer, others can attack the
+conjecture, try to disprove it or invent a way around it. An inability to
+complete one inference today leaves room for an aggressive attack on the
+problem. No additional approval or paperwork is needed to start.
 
 Calling work exploratory does not exempt it from its actual consequences. It
 can grow into the inquiry's continuing purpose, require a new contribution from
@@ -530,7 +625,7 @@ for work being driven by incompatible directions whose effects nobody
 integrates. Equally, an executive's contribution to Mission-wide reasoning does not
 acquire Role1's commitment authority simply by addressing a global question.
 
-These principles do not select the number of investigations, resource allocation,
+These principles do not fix the number of investigations, resource shares,
 an interruption cadence, exact command fields or a software classifier for
 scientific relevance. Concrete interfaces must express their actual force and
 authority without converting every local development into an approval gate.

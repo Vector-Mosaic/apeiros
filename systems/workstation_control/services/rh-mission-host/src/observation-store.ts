@@ -429,33 +429,27 @@ export async function readRhObservationContent(runtimeDir: string, handle: RhObs
   return { text, next_offset: handle.start_byte + end, has_more: end < bytes.length }
 }
 
-/** A detached, bounded writer. admit never performs filesystem I/O or awaits the sink. */
-export class RhObservationStore {
+/** Native delivery and the file writer share one admission policy. A dispatched
+ * row remains charged until the publisher releases its prefix. */
+abstract class ObservationAdmission {
   readonly limits: RhObservationStoreLimits
-  private readonly runtimeDir: string
-  private readonly directory: string
-  private queue: QueuedObservation[] = []
-  private queueBytes = 0
-  private seen = 0
-  private dropped = 0
-  private coverage: RhObservationCoverage[] = []
-  private manifest: RhObservationStoreManifest
+  protected queue: QueuedObservation[] = []
+  protected queueBytes = 0
+  protected seen = 0
+  protected dropped = 0
+  protected coverage: RhObservationCoverage[] = []
   private timer: NodeJS.Timeout | null = null
   private writer: Promise<void> | null = null
-  private initialized = false
-  private createdDirectory = false
-  private closed = false
-  private dirty = true
+  protected closed = false
+  protected dirty = true
   private state: RhObservationStoreHealth['state'] = 'initializing'
   private errorCode: RhObservationStoreHealth['error_code'] = null
-  private readonly uncommittedFiles = new Set<string>()
-  private pendingPublication: { through: number; sequences: number[] } | null = null
-  private readonly inspectedPriorIncarnations = new Set<string>()
-  private priorScanner: Worker | null = null
-  private pageWriter: Worker | null = null
-  private observedCodexVersion: string | null
+  protected observedCodexVersion: string | null
 
-  constructor(private readonly options: RhObservationStoreOptions) {
+  protected abstract get committedSequence(): number
+  protected abstract writePending(): Promise<void>
+
+  constructor(protected readonly options: RhObservationStoreOptions) {
     if (!INCARNATION.test(options.incarnation) || options.selection.incarnation !== options.incarnation || !options.selection.mission_id) {
       throw new ObservationStoreError('unsafe_path')
     }
@@ -464,23 +458,13 @@ export class RhObservationStore {
       if (!Number.isSafeInteger(value) || value < (name === 'diskReserveBytes' ? 0 : 1)) throw new ObservationStoreError('unsafe_path')
     }
     if (this.limits.maxSegments > 8192 || this.limits.maxIncarnations > 128 || this.limits.maxWorkers > 4096) throw new ObservationStoreError('unsafe_path')
-    this.runtimeDir = path.resolve(options.runtimeDir)
-    this.observedCodexVersion = options.source.codex_version
-    this.directory = path.join(this.runtimeDir, 'observations', options.incarnation)
-    this.manifest = {
-      schema_version: RH_OBSERVATION_SCHEMA_VERSION,
-      selection: { ...options.selection }, source: { ...options.source },
-      watermark: { incarnation: options.incarnation, sequence: 0, content_sequence: 0, journal_cursor: null },
-      coverage: [], first_available_sequence: 1, clean_shutdown: false,
-      updated_at: new Date().toISOString(), segments: [], workers: [],
-    }
     if (this.limits.pageBytes < 4 || this.limits.pageBytes > RH_OBSERVATION_STORE_DEFAULTS.pageBytes || this.limits.segmentBytes > 1024 * 1024) throw new ObservationStoreError('unsafe_path')
-    this.schedule()
+    this.observedCodexVersion = options.source.codex_version
   }
 
   health(): RhObservationStoreHealth {
     return { state: this.state, incarnation: this.options.incarnation, queued_bytes: this.queueBytes,
-      observed_sequence: this.seen, committed_sequence: this.manifest.watermark.sequence,
+      observed_sequence: this.seen, committed_sequence: this.committedSequence,
       dropped_observations: this.dropped, error_code: this.errorCode }
   }
 
@@ -491,6 +475,7 @@ export class RhObservationStore {
     if (observed !== null) return observed === version
     this.observedCodexVersion = version
     this.dirty = true
+    this.schedule()
     return true
   }
 
@@ -556,6 +541,70 @@ export class RhObservationStore {
     if (!this.closed && (this.dirty || this.queue.length > 0)) this.schedule()
   }
 
+  protected schedule(): void {
+    if (this.closed || this.timer || this.writer) return
+    this.timer = setTimeout(() => { this.timer = null; void this.flush() }, this.limits.flushMilliseconds)
+    this.timer.unref()
+  }
+
+  protected notify(state: RhObservationStoreHealth['state'], code: RhObservationStoreHealth['error_code']): void {
+    this.state = state
+    this.errorCode = code
+    try {
+      // A logger callback must not acquire the writer's or the Mission's liveness.
+      const result: unknown = this.options.onHealth?.(this.health())
+      if (result && typeof (result as PromiseLike<unknown>).then === 'function') void Promise.resolve(result).catch(() => {})
+    } catch { /* independent health failure never affects research or the writer */ }
+  }
+
+  protected addLoss(from: number, to: number, reason: string): void {
+    this.dropped += to - from + 1
+    this.mergeGap({ kind: 'known_loss', reason, from_sequence: from, to_sequence: to })
+    this.dirty = true
+  }
+
+  protected mergeGap(gap: RhObservationCoverage): void {
+    const last = this.coverage.at(-1)
+    if (gap.kind === 'known_loss' && gap.from_sequence !== null && last?.kind === 'known_loss' &&
+      last.reason === gap.reason && last.to_sequence === gap.from_sequence - 1) last.to_sequence = gap.to_sequence
+    else this.coverage.push(gap)
+    if (this.coverage.length > MAX_COVERAGE) {
+      this.coverage.splice(0, this.coverage.length - MAX_COVERAGE + 1)
+      this.coverage.unshift({ kind: 'unavailable', reason: 'older_loss_ledger_exceeded_bound', from_sequence: null, to_sequence: null })
+    }
+  }
+}
+
+/** One owner for the on-disk protocol, also used directly by offline fixtures. */
+export class RhObservationStore extends ObservationAdmission {
+  private readonly runtimeDir: string
+  private readonly directory: string
+  private manifest: RhObservationStoreManifest
+  private initialized = false
+  private createdDirectory = false
+  private readonly uncommittedFiles = new Set<string>()
+  private pendingPublication: { through: number; sequences: number[] } | null = null
+  private readonly inspectedPriorIncarnations = new Set<string>()
+  private priorScanner: Worker | null = null
+  private pageWriter: Worker | null = null
+
+  protected get committedSequence() { return this.manifest.watermark.sequence }
+  protected release(bytes: number) { this.queueBytes -= bytes }
+
+  constructor(options: RhObservationStoreOptions) {
+    super(options)
+    this.runtimeDir = path.resolve(options.runtimeDir)
+    this.directory = path.join(this.runtimeDir, 'observations', options.incarnation)
+    this.manifest = {
+      schema_version: RH_OBSERVATION_SCHEMA_VERSION,
+      selection: { ...options.selection }, source: { ...options.source },
+      watermark: { incarnation: options.incarnation, sequence: 0, content_sequence: 0, journal_cursor: null },
+      coverage: [], first_available_sequence: 1, clean_shutdown: false,
+      updated_at: new Date().toISOString(), segments: [], workers: [],
+    }
+    this.schedule()
+  }
+
   /** Caller may choose a bounded shutdown wait; research never waits on this method. */
   async close(): Promise<void> {
     this.closed = true
@@ -567,42 +616,18 @@ export class RhObservationStore {
       await this.flush()
     } while (this.queue.length > 0 && this.queue.length < before)
     await Promise.all([this.priorScanner?.terminate(), this.pageWriter?.terminate()])
-    if (this.initialized && this.queue.length === 0 && !this.dirty) {
+    // A refused write can leave only a gap to publish. A second refusal of
+    // that empty batch clears dirty without advancing the on-disk watermark.
+    // Never certify the missing tail even if the final metadata write fits.
+    if (this.initialized && this.queue.length === 0 && !this.dirty &&
+        !this.pendingPublication && this.committedSequence === this.seen) {
       try {
         const next = { ...this.manifest, clean_shutdown: true, updated_at: new Date().toISOString() }
         await this.publishManifest(next)
         this.manifest = next
-        this.notify('closed', this.errorCode)
+        this.notify('closed', this.health().error_code)
       } catch (error) { this.notify('degraded', error instanceof ObservationStoreError ? error.code : 'write_failed') }
     }
-  }
-
-  private schedule(): void {
-    if (this.closed || this.timer || this.writer) return
-    this.timer = setTimeout(() => { this.timer = null; void this.flush() }, this.limits.flushMilliseconds)
-    this.timer.unref()
-  }
-
-  private notify(state: RhObservationStoreHealth['state'], code: RhObservationStoreHealth['error_code']): void {
-    this.state = state
-    this.errorCode = code
-    try {
-      // A logger callback must not acquire the writer's or the Mission's liveness.
-      const result: unknown = this.options.onHealth?.(this.health())
-      if (result && typeof (result as PromiseLike<unknown>).then === 'function') void Promise.resolve(result).catch(() => {})
-    } catch { /* independent health failure never affects research or the writer */ }
-  }
-
-  private addLoss(from: number, to: number, reason: string): void {
-    this.dropped += to - from + 1
-    const last = this.coverage.at(-1)
-    if (last?.kind === 'known_loss' && last.reason === reason && last.to_sequence === from - 1) last.to_sequence = to
-    else this.coverage.push({ kind: 'known_loss', reason, from_sequence: from, to_sequence: to })
-    if (this.coverage.length > MAX_COVERAGE) {
-      this.coverage.splice(0, this.coverage.length - MAX_COVERAGE + 1)
-      this.coverage.unshift({ kind: 'unavailable', reason: 'older_loss_ledger_exceeded_bound', from_sequence: null, to_sequence: null })
-    }
-    this.dirty = true
   }
 
   private async initialize(): Promise<void> {
@@ -633,7 +658,7 @@ export class RhObservationStore {
     if (stat.bavail * stat.bsize < this.limits.diskReserveBytes + bytes) throw new ObservationStoreError('disk_reserve')
   }
 
-  private async writePending(): Promise<void> {
+  protected async writePending(): Promise<void> {
     // An indeterminate rename never authorizes deleting possibly committed bytes.
     // Resolve its actual cut before replacing the manifest or admitting a new batch.
     if (this.pendingPublication) {
@@ -782,7 +807,7 @@ export class RhObservationStore {
       // Publication or failure recovery has finished with the payloads.
       // Retirement reads its own files and can run while new observations arrive.
       batch.length = 0
-      this.queueBytes -= reserved
+      this.release(reserved)
     }
     for (const file of oldMetadata) await unlinkPrivateFile(this.directory, file)
     for (const segment of retired) await this.removeSegment(this.directory, segment)
@@ -1040,5 +1065,157 @@ export class RhObservationStore {
         }
       }
     }
+  }
+}
+
+const PUBLISHER_OWNER = 'rh-observation-publication'
+type Publication = {
+  rows: QueuedObservation[]
+  gaps: RhObservationCoverage[]
+  through: number
+  version: string | null
+  close: boolean
+}
+type PublicationReply =
+  | { release: number }
+  | { health: RhObservationStoreHealth }
+  | { done: true; remaining: number; retry: boolean }
+
+/** Runs in the sole live file owner. Admission and cadence stay with the
+ * Host. No independent timer, extra credit or second validation queue. */
+class PublicationSink extends RhObservationStore {
+  protected override schedule(): void {}
+  protected override release(bytes: number) {
+    super.release(bytes)
+    parentPort!.postMessage({ release: bytes } satisfies PublicationReply)
+  }
+
+  async publish(batch: Publication): Promise<void> {
+    // A failed prefix can leave an older tail here. It must precede all new
+    // admissions and remains charged against the same Host reservation.
+    for (const row of batch.rows) {
+      this.queue.push(row)
+      this.queueBytes += row.reservedBytes
+    }
+    batch.rows.length = 0
+    for (const gap of batch.gaps) this.mergeGap(gap)
+    this.seen = batch.through
+    this.observedCodexVersion = batch.version
+    this.dirty = true
+    if (batch.close) await this.close()
+    else await this.flush()
+    parentPort!.postMessage({ done: true, remaining: this.queueBytes,
+      retry: this.dirty || this.queue.length > 0 } satisfies PublicationReply)
+  }
+}
+
+if (parentPort && workerData?.owner === PUBLISHER_OWNER) {
+  const port = parentPort
+  const sink = new PublicationSink({ ...workerData.options,
+    onHealth: (health: RhObservationStoreHealth) => port.postMessage({ health } satisfies PublicationReply) })
+  port.on('messageerror', () => port.close())
+  port.on('message', (batch: Publication) => {
+    void sink.publish(batch).then(() => { if (batch.close) port.close() }, () => port.close())
+  })
+}
+
+/** Only already-sanitized batches cross this boundary. The inherited flush
+ * serializer permits one request including its cleanup at a time. */
+export class RhObservationPublisher extends ObservationAdmission {
+  private readonly worker: Worker
+  private readonly exited: Promise<void>
+  private closing?: Promise<void>
+  private pending?: { resolve: () => void; outstanding: number; close: boolean }
+  private confirmed = 0
+  private sinkDrops = 0
+  private failed = false
+  private finished = false
+
+  protected get committedSequence() { return this.confirmed }
+
+  constructor(options: RhObservationStoreOptions) {
+    super(options)
+    const { runtimeDir, incarnation, selection, source } = options
+    this.worker = new Worker(new URL(import.meta.url), {
+      name: 'rh-publication', env: {}, execArgv: [],
+      workerData: { owner: PUBLISHER_OWNER, options: { runtimeDir: path.resolve(runtimeDir),
+        incarnation, selection, source, limits: this.limits } },
+    })
+    this.exited = new Promise<void>(resolve => {
+      this.worker.once('exit', () => {
+        if (!this.finished) this.fail()
+        resolve()
+      })
+    })
+    this.worker.on('error', () => { /* Exit settles without disclosing private errors. */ })
+    this.worker.on('messageerror', () => { void this.worker.terminate() })
+    this.worker.on('message', (message: PublicationReply) => this.receive(message))
+    this.worker.unref()
+    this.schedule()
+  }
+
+  private fail() {
+    // Never replay a potentially published prefix or infer an advanced cut.
+    this.failed = true
+    this.closed = true
+    this.queue.length = 0
+    this.queueBytes = 0
+    this.notify('degraded', 'write_failed')
+    this.pending?.resolve()
+    this.pending = undefined
+  }
+
+  private receive(message: PublicationReply) {
+    const request = this.pending
+    if (!request) { void this.worker.terminate(); return }
+    if ('release' in message) {
+      if (!Number.isSafeInteger(message.release) || message.release < 0 || message.release > request.outstanding) {
+        void this.worker.terminate()
+        return
+      }
+      request.outstanding -= message.release
+      this.queueBytes -= message.release
+    } else if ('health' in message) {
+      const report = message.health
+      // Gaps handed to the sink already counted at admission. Only the
+      // file owner's own losses are additional, and only its cut is real.
+      this.confirmed = report.committed_sequence
+      this.dropped += report.dropped_observations - this.sinkDrops
+      this.sinkDrops = report.dropped_observations
+      this.notify(this.coverage.length && report.state === 'healthy' ? 'degraded' : report.state, report.error_code)
+    } else {
+      if (request.outstanding !== message.remaining) { void this.worker.terminate(); return }
+      this.dirty ||= message.retry
+      this.finished = request.close
+      this.pending = undefined
+      if (!request.close) this.worker.unref()
+      request.resolve()
+    }
+  }
+
+  protected async writePending(): Promise<void> {
+    if (this.failed || this.finished) return
+    this.dirty = false
+    this.worker.ref()
+    await new Promise<void>(resolve => {
+      this.pending = { resolve, outstanding: this.queueBytes, close: this.closed }
+      try {
+        this.worker.postMessage({ rows: this.queue, through: this.seen, version: this.observedCodexVersion,
+          gaps: this.coverage, close: this.closed } satisfies Publication)
+        this.queue = []
+        this.coverage = []
+      } catch { void this.worker.terminate() }
+    })
+  }
+
+  close(): Promise<void> {
+    if (!this.closing) {
+      this.closed = true
+      // Even an empty tail must pass the close barrier after a pending
+      // publication. The file owner is solely responsible for clean_shutdown.
+      this.dirty = true
+      this.closing = this.flush().then(() => this.exited)
+    }
+    return this.closing
   }
 }

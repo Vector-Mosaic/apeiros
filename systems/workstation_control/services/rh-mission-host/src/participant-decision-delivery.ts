@@ -18,6 +18,8 @@ interface Dependencies {
   enabled(): boolean
   read(request: OrganizationReadRequest, signal: AbortSignal): Promise<JsonObject>
   opening(executionId: string, participantId: string, thread: string): 'inherited' | 'formulate_first' | 'unknown' | null
+  /** Effective office from current in-memory organization only. */
+  office?(participantId: string): string | null
   report: ParticipantCommunications['reportOwnerEvent']
 }
 
@@ -35,6 +37,129 @@ type Notice = {
   executive: boolean
   contributors: string[]
   message: Parameters<Dependencies['report']>[0]
+}
+
+// Preview size only. All changes, including repeated revisions by one
+// contributor, stay available from Core's full changes reader.
+const RECENT_KEYS = 8
+// One journal window in Core's changes reader. This is an optional starting
+// point for an explicit read. It never advances delivery or a reader's cut.
+const RECENT_COMMITS = 64
+function changesSince(since: number) {
+  return { tool: 'rh_mission_organization', operation: 'list',
+    input: { kind: 'research_decisions', focus: { view: 'changes', since } } }
+}
+
+type SourceKey = {
+  id: string
+  contributor: string | null
+  origin_project_commit: number
+  change_project_commit: number
+}
+
+// This limit is for the in-memory attribution sample, never worker activity.
+// Keep one pointer per submitter, then collapse the oldest into a visible
+// remainder. No retained pages, roster traversal or extra journal reads.
+const MAX_SUBMITTERS = 512
+type Bucket = { sources: number; newest: SourceKey | null }
+type Submission = { office: string | null; sources: number; newest: SourceKey }
+function empty(): Bucket { return { sources: 0, newest: null } }
+
+function combine(bucket: Bucket, row: SourceKey, sources = 1) {
+  bucket.sources += sources
+  // Position within a single commit carries no chronological meaning.
+  const old = bucket.newest
+  if (!old || row.change_project_commit > old.change_project_commit ||
+      (row.change_project_commit === old.change_project_commit && row.id > old.id)) bucket.newest = row
+}
+function copy(bucket: Bucket) {
+  return { sources: bucket.sources, newest: bucket.newest && { ...bucket.newest } }
+}
+
+class OfficePreview {
+  private since: number | null = null
+  private total = 0
+  private readonly submitters = new Map<string, Submission>()
+  private changed = empty()
+  private missing = empty()
+  private unattributed = empty()
+  private evicted = empty()
+
+  constructor(private readonly resolve: (participant: string) => string | null) {}
+
+  private office(participant: string): string | null {
+    try {
+      const result = this.resolve(participant)
+      return typeof result === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,191}$/.test(result) ? result : null
+    } catch { return null }
+  }
+
+  reset() {
+    this.since = null
+    this.total = 0
+    this.submitters.clear()
+    this.changed = empty()
+    this.missing = empty()
+    this.unattributed = empty()
+    this.evicted = empty()
+  }
+
+  observe(since: number, rows: readonly { row: SourceKey }[]) {
+    this.since ??= since
+    this.total += rows.length
+    for (const { row } of rows) {
+      const who = row.contributor
+      if (who === null) {
+        combine(this.unattributed, row)
+        continue
+      }
+      const office = this.office(who)
+      const prior = this.submitters.get(who)
+      if (prior) this.submitters.delete(who)
+      if (prior && prior.office === office) {
+        combine(prior, row)
+        this.submitters.set(who, prior)
+        continue
+      }
+      if (prior) combine(office && prior.office ? this.changed : this.missing, prior.newest, prior.sources)
+      this.submitters.set(who, { office, sources: 1, newest: row })
+      if (this.submitters.size > MAX_SUBMITTERS) {
+        const [id, removed] = this.submitters.entries().next().value!
+        this.submitters.delete(id)
+        combine(this.evicted, removed.newest, removed.sources)
+      }
+    }
+  }
+
+  overview() {
+    const changed = { ...this.changed }
+    const missing = { ...this.missing }
+    const offices = new Map<string, Bucket & { submitters: number }>()
+    for (const [who, group] of this.submitters) {
+      const office = group.office && this.office(who)
+      if (!office || office !== group.office) {
+        combine(office ? changed : missing, group.newest, group.sources)
+        continue
+      }
+      let row = offices.get(office)
+      if (!row) {
+        row = { ...empty(), submitters: 0 }
+        offices.set(office, row)
+      }
+      row.submitters++
+      combine(row, group.newest, group.sources)
+    }
+    return {
+      since: this.since, observed_sources: this.total,
+      offices: Array.from(offices, ([responsibility_id, row]) => ({
+        responsibility_id, submitters: row.submitters, ...copy(row),
+      })),
+      changed: copy(changed), missing: copy(missing), unattributed: copy(this.unattributed), evicted: copy(this.evicted),
+      meaning: 'Sources since preview reset. Offices match at observation and display. Supervision at submission can differ. ' +
+        'Changed or missing office, unknown submitter and evictions are separate. Counts can include a partial commit. ' +
+        'Check omissions, gaps and lag. Activity can be missing. No reading is implied.',
+    }
+  }
 }
 
 function requireShape(condition: unknown): asserts condition {
@@ -149,16 +274,88 @@ export class ParticipantDecisionDelivery {
   private observed: number | null = null
   private lastSuccess: string | null = null
   private failures = 0
+  private readonly recent = new Map<string, SourceKey>()
+  private readonly byKind = new Map<string, number>()
+  private previewGaps = 0
+  private previewSince: number | null = null
+  private readonly teams?: OfficePreview
 
   constructor(private readonly deps: Dependencies) {
     this.key = participantDigest({ mission: deps.mission, workspace: deps.workspace })
     this.directory = new ParticipantRecordDirectory(join(deps.runtime, 'participant-decisions'), 'position')
+    if (deps.office) this.teams = new OfficePreview(deps.office.bind(deps))
   }
 
   status() {
     return { through: this.current?.through ?? null, cut: this.current?.cut ?? null, observed: this.observed,
       last_success: this.lastSuccess, failure: this.failure, consecutive_failures: this.failures,
       recorded_attempts: this.attempts, ineligible: this.skips, omissions: this.omissions, reading: !!this.abort }
+  }
+
+  /** Called only for the effective Role1. No Store or mailbox access here.
+   * Delivery's durable checkpoint is never an executive's reading position. */
+  overview(): JsonObject {
+    const { through, cut, observed, last_success, failure, omissions } = this.status()
+    const recent = Array.from(this.recent.values(), row => ({ ...row })).reverse()
+    const previewed = Array.from(this.byKind.values()).reduce((total, count) => total + count, 0)
+    return {
+      through, cut, observed, last_success, failure, omissions,
+      lag: observed !== null && through !== null && observed >= through ? observed - through : null,
+      preview_since: this.previewSince, preview_gaps: this.previewGaps,
+      ...(this.teams && { teams: this.teams.overview() }),
+      sources_by_kind: Object.fromEntries(this.byKind), recent, outside_sample: previewed - recent.length,
+      read_recent: recent.length ? { tool: 'rh_mission_research_read', mode: 'retrieve',
+        selection: { mode: 'read', ids: recent.map(row => row.id), purpose: 'Inspect exact revisions and qualifications.' } } : null,
+      recent_changes: observed === null ? null : changesSince(Math.max(0, observed - RECENT_COMMITS)),
+      catch_up: changesSince(0),
+      meaning: 'Host scan across all teams. Lag counts project commits through the latest observation. ' +
+        'Recent is a sample by submitter since this Host started. Counts can include a partial commit. ' +
+        'Outside_sample counts observed revisions absent from the sample. Omissions and preview gaps are separate. ' +
+        'Recent_changes starts up to 64 commits before the latest observation. Catch_up starts at zero. ' +
+        'For updates set since to your last examined cut. Keep focus unchanged and pass next_after as after through empty pages. ' +
+        'After examining all pages and checking omissions, reuse updates_after_examination. No reading or acceptance implied.',
+    }
+  }
+
+  private observeSources(page: JsonObject, prior: Position, cut: number) {
+    // Only after the existing page checkpoint succeeds. Failure, interruption
+    // and replay before then cannot double count a revision or trigger a note.
+    this.previewSince ??= prior.through
+    try {
+      const activity = object(page.source_activity)
+      requireShape(typeof activity.security_refresh === 'boolean' && Array.isArray(activity.sources))
+      const sources = activity.sources.map(value => {
+        const row = object(value)
+        const id = name(row.id)
+        const ref = reference(row.reference, id)
+        const kind = name(ref.kind)
+        const change = count(row.change_project_commit)
+        const origin = count(row.origin_project_commit)
+        const contributor = row.contributor === null ? null : name(row.contributor)
+        requireShape(['branch', 'candidate', 'context', 'evidence', 'strategy'].includes(kind) &&
+          /^[A-Za-z0-9][A-Za-z0-9._:-]{0,191}$/.test(name(ref.identity)) && count(ref.revision) > 0 &&
+          origin > 0 && origin <= change && change > prior.through && change <= cut &&
+          (contributor === null || contributor.length <= 192))
+        return { kind, row: { id, contributor, origin_project_commit: origin, change_project_commit: change } }
+      })
+      if (activity.security_refresh) {
+        this.recent.clear()
+        this.teams?.reset()
+      }
+      this.teams?.observe(prior.through, sources)
+      for (const { kind, row } of sources) {
+        this.byKind.set(kind, (this.byKind.get(kind) ?? 0) + 1)
+        const key = row.contributor === null ? 'source:' + row.id : 'participant:' + row.contributor
+        this.recent.delete(key)
+        this.recent.set(key, row)
+        if (this.recent.size > RECENT_KEYS) this.recent.delete(this.recent.keys().next().value!)
+      }
+    } catch {
+      // A preview problem never blocks the original affected-work path.
+      this.recent.clear()
+      this.teams?.reset()
+      this.previewGaps++
+    }
   }
 
   update(): void {
@@ -295,6 +492,7 @@ export class ParticipantDecisionDelivery {
         const next = { mission_id: this.deps.mission, since: pos && after ? pos.since : cut, through, cut, after }
         await this.directory.save(this.key, next)
         this.current = next
+        if (pos) this.observeSources(page, pos, cut)
       }
       this.omissions += omitted
       this.lastSuccess = new Date().toISOString()

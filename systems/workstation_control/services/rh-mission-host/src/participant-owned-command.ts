@@ -30,6 +30,17 @@ export function ownedSelector(input: JsonObject): OwnedSelector | null {
   return Object.fromEntries(required.map(k => [k, input[k]])) as unknown as OwnedSelector
 }
 
+/** An explicit, source-bound trial on the launcher's own command. A plain
+ * family interrupt (even on the same target) cannot qualify a workload. */
+export function trialSelector(input: JsonObject): OwnedSelector | null {
+  const { plan, source_command, ...target } = input
+  if (plan === null || typeof plan !== 'object' || Array.isArray(plan)
+      || Object.keys(plan).length !== 2 || (plan as JsonObject).interruptOwned !== true || (plan as JsonObject).trialOwned !== true
+      || Object.hasOwn(input, 'calculation_id') || typeof source_command !== 'string'
+      || !source_command.startsWith("exec env RH_CALCULATION_STATE='") || source_command.includes('\0')) return null
+  return ownedSelector({ ...target, plan: { interruptOwned: true } })
+}
+
 export function ownedRefusal(operationId: string, reason: string): JsonObject {
   return { status: 'rejected', state: 'rejected', operationId, reason, error: { code: reason, outcome: 'not_executed' },
     meaning: 'No command was signalled by this request. List the current member and check registration, other users and pending operations before acting.' }

@@ -1,8 +1,8 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { isDeepStrictEqual as same } from 'node:util'
-import type { JsonObject } from './mission-bridge.js'
-import { ParticipantDirectionCustody } from './participant-directions.js'
+import type { JsonObject, ParticipantBinding } from './mission-bridge.js'
+import { ParticipantDirectionCustody, type ParticipantDirectionRecord } from './participant-directions.js'
 import type { ParticipantOperationCustody } from './participant-results.js'
 import type { ParticipantExecutionRecord } from './participant-state.js'
 
@@ -20,6 +20,27 @@ function list(value: unknown): unknown[] {
 function date(value: unknown): number {
   check(typeof value === 'string' && Number.isFinite(Date.parse(value)))
   return Date.parse(value)
+}
+
+// The private Host has no native author or tool receipt. A missing participant
+// binding alone can never substitute for a verified non-targeting Host plan.
+function checkHostPlacement(record: ParticipantDirectionRecord): void {
+  check(record.binding === null && ['provision_supervisor', 'balance_supervision'].includes(record.request.operation)
+    && record.plan !== null && same(record.plan.execution_ids, []) && same(record.plan.preflight.affected_targets, []))
+}
+
+function checkUncommittedDirection(record: ParticipantDirectionRecord, row: JsonObject,
+  hasAuthor: (binding: ParticipantBinding) => boolean): void {
+  check(row.operation === record.request.operation && row.operation_id === record.operation_id
+    && row.request_digest === record.request_digest && row.core_state === 'no_command_result' && record.original_result === null
+    && record.plan !== null && record.plan.execution_ids.length === 0)
+  if (record.binding === null) {
+    checkHostPlacement(record)
+    check((!Object.hasOwn(row, 'binding') || row.binding === null)
+      && (!Object.hasOwn(row, 'execution_ids') || same(row.execution_ids, [])))
+  } else {
+    check(['assign_work', 'grant_maintenance'].includes(record.request.operation) && hasAuthor(record.binding))
+  }
 }
 
 export async function checkFailedScheduler(input: {
@@ -48,11 +69,8 @@ export async function checkFailedScheduler(input: {
   const decisions: Array<{operationId: string; evidence: JsonObject}> = []
   for (const row of originals) {
     const id = String(row.operation_id), retained = await input.directions.read(id)
-    check(['assign_work','grant_maintenance'].includes(retained.request.operation) && row.operation === retained.request.operation
-      && row.request_digest === retained.request_digest && row.core_state === 'no_command_result' && retained.original_result === null
-      && retained.plan !== null && retained.plan.execution_ids.length === 0 && retained.operation_id === id
-      && executions.some(row => row.executionId === retained.binding.executionId && row.participantId === retained.binding.participantId
-        && row.nativeThreadId === retained.binding.nativeThreadId))
+    checkUncommittedDirection(retained, row, author => executions.some(ex => ex.executionId === author.executionId
+      && ex.participantId === author.participantId && ex.nativeThreadId === author.nativeThreadId))
     const evidence = {operation_id:id, noncommit_established:true, request_replayed:false,
       stop_operation_id:input.operationId, original_pause_id:input.pauseId, closed_writer_invocation:record.invocation_id,
       no_committed_original_evidence_sha256:input.receiptDigest, core_checked_at:record.core_checked_at}
@@ -131,11 +149,16 @@ export async function checkFailedHelperDirections(input: {
     && same([...summaries.keys()].sort(), ids) && same(Object.keys(originalResults).sort(), ids) && same(Object.keys(finalResults).sort(), ids))
   const decisions = []
   for (const id of ids) {
-    const record = await input.directions.read(id), plan = record.plan, author = executions.get(record.binding.executionId)
+    const record = await input.directions.read(id), plan = record.plan
     const admitted = { ...record, state: 'admitted', application: null, settled_at: null }
     check(same(rows.get(id), admitted) && record.original_result === null && record.committed_at === null && plan !== null
-      && plan.execution_ids.every(target => executions.has(target)) && author?.participantId === record.binding.participantId
-      && author?.nativeThreadId === record.binding.nativeThreadId)
+      && plan.execution_ids.every(target => executions.has(target)))
+    if (record.binding === null) {
+      checkHostPlacement(record)
+    } else {
+      const author = executions.get(record.binding.executionId)
+      check(author?.participantId === record.binding.participantId && author?.nativeThreadId === record.binding.nativeThreadId)
+    }
     check(same(summaries.get(id), { operation_id: id, operation: record.request.operation, state: 'admitted',
       request_digest: record.request_digest, binding: record.binding, execution_ids: plan.execution_ids,
       core_state: 'no_committed_effects', original_result_present: false }))
@@ -146,10 +169,12 @@ export async function checkFailedHelperDirections(input: {
         && result.operation_request_sha256 === null && result.operation === null && result.complete_semantic_response === null
         && !Object.hasOwn(result, 'original_command_result'))
     }
-    const tool = await input.operations.read(id, record.binding), request = object(tool.request), response = object(tool.response)
-    check(tool.state === 'completed' && tool.success === false && request.tool === 'rh_mission_organization'
-      && same(request.arguments, { operation: record.request.operation, input: record.request.input })
-      && response.status === 'not_confirmed' && response.operation_id === id)
+    if (record.binding !== null) {
+      const tool = await input.operations.read(id, record.binding), request = object(tool.request), response = object(tool.response)
+      check(tool.state === 'completed' && tool.success === false && request.tool === 'rh_mission_organization'
+        && same(request.arguments, { operation: record.request.operation, input: record.request.input })
+        && response.status === 'not_confirmed' && response.operation_id === id)
+    }
     const evidence = { operation_id: id, noncommit_established: true, request_replayed: false, request_digest: record.request_digest,
       stop_operation_id: input.operationId, original_pause_id: input.pauseId, closed_writer_invocation: preUnit.InvocationID,
       no_committed_original_evidence_sha256: input.receiptDigest, core_checked_at: final.core_checked_at }
@@ -177,12 +202,8 @@ export async function checkCrashPendingDirections(input: {
   const decisions: Array<{operationId: string; evidence: JsonObject}> = []
   for (const row of originals) {
     const id = String(row.operation_id), retained = await input.directions.read(id)
-    check(['assign_work', 'grant_maintenance'].includes(retained.request.operation)
-      && row.operation === retained.request.operation && row.request_digest === retained.request_digest
-      && row.core_state === 'no_command_result' && retained.original_result === null
-      && retained.plan !== null && retained.plan.execution_ids.length === 0 && retained.operation_id === id
-      && input.baselines.some(ex => ex.executionId === retained.binding.executionId
-        && ex.participantId === retained.binding.participantId && ex.nativeThreadId === retained.binding.nativeThreadId))
+    checkUncommittedDirection(retained, row, author => input.baselines.some(ex => ex.executionId === author.executionId
+      && ex.participantId === author.participantId && ex.nativeThreadId === author.nativeThreadId))
     const evidence: JsonObject = { operation_id: id, noncommit_established: true, request_replayed: false,
       stop_operation_id: input.operationId, original_pause_id: input.pauseId, closed_writer_invocation: record.invocation_id,
       no_committed_original_evidence_sha256: input.receiptDigest, core_checked_at: record.core_checked_at }

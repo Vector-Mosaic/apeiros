@@ -54,6 +54,109 @@ understanding whether one supersedes, qualifies or merely asks about another.
 The actual decision and its scope govern. Recency, tone or rank alone cannot
 explain those relationships.
 
+## Working directly across investigations
+
+Contact the people who can use or challenge the finding. Researchers can
+compare arguments directly across investigations. Executives can work out
+what one inquiry can supply to another and make the respective local
+decisions in parallel. Neither exchange requires Role1 to relay it. Send
+ordinary returns and requests for direction to the current executive. Bring
+changes affecting another person's work directly to that person as well.
+Keep the responsible executives informed of what changes and what others
+still need. A local decision can take effect while a distinct
+[wider question](Sustained_Attention.md#information-arrival-and-deliberate-examination)
+is with Role1. Anyone can raise a material objection directly with Role1
+without an intervening executive's approval.
+
+The supervising executive coordinates local work, including major
+calculations. Size alone calls for no routine report or approval from
+Role1. Coordinate directly with other users of the result or resources.
+Bring consequential choices about shared effort to Role1. Preserve
+actual execution permissions, limits and custody.
+
+When the executive recommends ending a researcher's assignment or
+replacing its holder, send Role1 the proposal and grounds through the
+existing communication channel. Explain what should survive the change
+where it matters. Role1 can also initiate the decision directly.
+The supervisor and researcher keep pursuing useful work meanwhile.
+
+Bring consequential disagreements that local action cannot resolve,
+changes to shared commitments and questions of overall strategy to Role1.
+An integrity concern can go there immediately, including a concern about
+the current supervisor. Preserve each required formal alert, correction
+and independent review route. A message to Role1 cannot substitute for
+any of them. Moving a family to another executive changes who owes the
+next routine decision while all these paths stay open.
+
+For example, a researcher learns that a calculation omitted an endpoint.
+The author can contact the person using the resulting count with the exact
+revision, omission and known consequence. The recipient may have excluded
+the endpoint independently. If so, that use can survive even while another
+requires correction. Each executive can address its own affected work.
+If a change to the shared objective becomes necessary, Role1 has the
+specific implications and the executives' judgments to consider. A message
+to the person running the calculation confers no power to stop it.
+
+Use `rh_mission_message` within the applicable roles and exposure boundaries.
+
+* Address a `participant` for that person's contribution or a
+  `responsibility` for its current holder. After a
+  [change of supervision](Continuity_And_Succession.md#changing-supervision-of-existing-research),
+  check the assignment's current responsibility and any surviving explicit
+  obligations. A message to the old responsibility follows its holder even
+  if the work moved elsewhere.
+* Send an actionable request, objection, [return needing a decision](Authority_And_Investigative_Autonomy.md#deciding-what-follows-a-researchers-return)
+  or handoff directly. Include the exact sources and the step affected
+  where useful. Normal attention requests input. Use `next_input` for
+  timely attention. A `report` is retained for inspection without asking
+  the recipient to act. Routine progress can stay in the scientific record.
+* If delivery matters, reconcile uncertain presentation through the
+  original message. A sender can check an exact participant's
+  `delivery_receipt` with `read` and `receipt_only=true`. A personal
+  message stays addressed to that person through a change of holder.
+  If the intended effect still needs a different recipient, establish
+  who can act and address that recipient separately. Check the resulting
+  reasoning or action where the consequence warrants it.
+
+The order in which instructions arrive can differ from the order in
+which the decisions took effect. Use the current assignment or mandate
+for direction. A superseded status or brief in the mailbox remains
+available for its original reason and commitments. Follow
+`direction_context.read_current` through `rh_mission_organization` when
+supplied. An attention note cannot reinstate an earlier direction.
+An independent correction, objection or promise in correspondence
+still deserves consideration on its own terms.
+
+Keep independent openings and formal review conditions intact. A useful
+exchange can expose a shared assumption. Preserve that exposure when
+judging whether the resulting arguments provide independent support.
+
+### Following a researcher's return
+
+An unanswered question can survive a message, another turn, a change in
+supervision or a correction to the research. The current executive can
+compare the original question with the response and subsequent work.
+Role1 can inspect the same history across investigations. For example,
+a researcher who has resumed on another question can still need a
+decision on the first one.
+
+Detailed `research_coverage` can include historical `host_handbacks`.
+They preserve earlier accounts of dependencies and the original
+researcher's reports. The request time may be approximate or unknown.
+To inspect one directly, use `rh_mission_message` with `operation: "list"`,
+the original researcher as the `participant` target, `view: "reports"`
+and the exact reference
+`{"kind":"research_handback","assignment_id":"<assignment ID>"}`.
+Read the full report by `message_id` and the subsequent correspondence.
+An earlier message remains at its original destination.
+
+Current researchers pursue promising work independently while returning
+a decision to the executive. Act directly on a question you can resolve.
+Use the organization interface to change assignments. Check the effect
+where it matters. An earlier note can help recover an action. It cannot
+show by itself that the decision reached anyone or resolved the question.
+No acknowledgment or new note is required.
+
 ## Different effects within the same exchange
 
 The same conversational channel can carry materially different acts:

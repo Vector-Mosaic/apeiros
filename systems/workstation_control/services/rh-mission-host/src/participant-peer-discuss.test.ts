@@ -333,10 +333,13 @@ test('Scenario 1: solo mode returns disabled/solo_selected and adds zero instruc
       dynamicTools: [],
     }
     const soloOut = effectiveParticipantModelRequest(baseReq, { ...basePolicy, role: 'role1', role1Collaboration: SOLO_POLICY })
-    const omittedOut = effectiveParticipantModelRequest(baseReq, basePolicy)
+    // Vary the peer policy alone. Omitting the role also changes helper depth.
+    const omittedOut = effectiveParticipantModelRequest(baseReq, { ...basePolicy, role: 'role1' })
     assert.equal(soloOut.developerInstructions, omittedOut.developerInstructions)
+    assert.match(soloOut.developerInstructions, /two-generation limit/)
+    assert.match(effectiveParticipantModelRequest(baseReq, basePolicy).developerInstructions, /one-generation limit/)
 
-    const helperAuth = participantRuntimeHelperAuthorityText(true)
+    const helperAuth = participantRuntimeHelperAuthorityText(true, undefined, 'role1')
     const runtimeSolo = participantRuntimePolicyText({
       ...basePolicy,
       role: 'role1',
@@ -347,6 +350,7 @@ test('Scenario 1: solo mode returns disabled/solo_selected and adds zero instruc
     })
     const runtimeOmitted = participantRuntimePolicyText({
       ...basePolicy,
+      role: 'role1',
       policyRevision: 'mission@1:' + 'a'.repeat(64),
       allowInternalHelpers: true,
       developerInstructions: `Base.\n${helperAuth}`,

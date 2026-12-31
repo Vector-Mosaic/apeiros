@@ -6718,6 +6718,20 @@ class _OrganizationRecords(Mapping[tuple[str, str], Mapping[str, Any]]):
             scope_kind="assignment", scope_id=assignment_id, responsibility_id=responsibility_id,
             after_id="", limit=-1)
 
+    def pending_executive_candidates(self, *, responsibility_id: str) -> tuple[str, ...]:
+        """Look for an appointment invisible in the current responsibility revision."""
+        return tuple(str(row[0]) for row in self.connection.execute("""
+            SELECT r.record_id
+              FROM mission_organization_revision r INDEXED BY mission_organization_participant_responsibility
+              JOIN mission_organization_head h
+                ON (h.mission_id,h.record_kind,h.record_id,h.revision,h.payload_digest)
+                 = (r.mission_id,r.record_kind,r.record_id,r.revision,r.payload_digest)
+             WHERE r.mission_id=? AND r.record_kind='participant'
+               AND json_extract(r.document_json,'$.responsibility_id')=?
+               AND json_extract(r.document_json,'$.assignment_id') IS NULL
+               AND json_extract(r.document_json,'$.status') IN ('pending','preparing')
+        """, (self.mission_id, responsibility_id)))
+
     def supervision_members(self, *, assignment_id: str) -> tuple[tuple[str, str], ...]:
         """Identify the entire family, including pending and retired participants.
 
@@ -6841,9 +6855,16 @@ def _organization_auxiliary(change: Any, *, mission_id: str, actor: str) -> tupl
 
 
 def _derive_organization_change(connection, *, project_id, mission_id, request, binding, host_action):
-    from .mission_organization import derive_organization_operation, bootstrap_context_scopes, OrganizationChange
+    from .mission_organization import (
+        HOST_SUPERVISION_OPERATIONS, derive_organization_operation, bootstrap_context_scopes, OrganizationChange,
+    )
     state = _organization_state(connection, project_id=project_id, mission_id=mission_id)
     admitted = _current_admitted_result_from_connection(connection, project_id=project_id, mission_id=mission_id)
+    if host_action and isinstance(request["operation"], str) and request["operation"] in HOST_SUPERVISION_OPERATIONS:
+        mission = _typed_head_from_connection(connection, TypedWorkspaceId(IdentityKind.MISSION, mission_id))
+        document = {} if mission is None else loads_strict_json_object(str(mission["payload_json"]))
+        if document.get("lifecycle") != "active" or document.get("effective") is not True:
+            raise StaleCommandError("automatic supervision requires an effective active Mission")
     if admitted is not None and request["operation"] in {"establish_closeout", "authorize_dispatch"}:
         if _participant_closeout_terminal(connection, mission_id):
             raise StaleCommandError("final Strategy closeout permits no further assignment or dispatch")
@@ -38967,13 +38988,17 @@ class WorkspaceStore:
             case = read_record(connection, case_ref, IntermediateCase, cas=cas)
             return read_second_judgment_request(connection, case, cas=cas)
 
-    def prepare_organization_operation(self, mission_id, request, binding):
+    def prepare_organization_operation(self, mission_id, request, binding, *, host_action=False):
         """Use the same owner derivation and formal checks as the writer, before any native hold."""
+        from .mission_organization import HOST_SUPERVISION_OPERATIONS
+        if host_action and (binding is not None or not isinstance(request.get("operation"), str)
+                            or request["operation"] not in HOST_SUPERVISION_OPERATIONS):
+            raise ValueError("Host preflight is restricted to automatic supervision")
         connection = self._direct_recovery_read_connection.get()
         if connection is None or not connection.in_transaction:
             raise WorkspaceIntegrityError("organization preflight requires a held Store snapshot")
         change = _derive_organization_change(connection, project_id=self.project_id, mission_id=mission_id,
-            request=request, binding=binding, host_action=False)
+            request=request, binding=binding, host_action=host_action)
         _check_formal_directions(connection, self.project_id, mission_id, request, change, cas=EvidenceCAS(self.paths))
         return change
 

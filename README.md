@@ -10,7 +10,7 @@ Apeiros coordinates AI researchers, investigation leads, helpers and reviewers o
 
 ## Empirical record
 
-**Collatz · December 28, 2026.** The [snapshot at scientific commit 82,318](https://github.com/Vector-Mosaic/apeiros/releases/tag/collatz-research-82318) covers all 212 intermediate cases at that point. AI reviewers recorded one material objection and the system admitted 211 statements for internal use. The five filings claiming a full solution all failed review. The archive includes 420 links from admitted cases to earlier admitted claims. [Follow nine successive results](https://vmosaic.com/research/collatz/report#nine-generations) to see how one estimate changed over eight days. This evidence predates v1.2.0.
+**Collatz · December 28, 2026.** The [snapshot at scientific commit 82,318](https://github.com/Vector-Mosaic/apeiros/releases/tag/collatz-research-82318) covers all 212 intermediate cases at that point. AI reviewers recorded one material objection and the system admitted 211 statements for internal use. The five filings claiming a full solution all failed review. The archive includes 420 links from admitted cases to earlier admitted claims. [Follow nine successive results](https://vmosaic.com/research/collatz/report#nine-generations) to see how one estimate changed over eight days. This snapshot predates the changes described below.
 
 [Download the offline reader](https://github.com/Vector-Mosaic/apeiros/releases/download/collatz-research-82318/apeiros-collatz-2026-12-28-82318.html) and open it in a browser. It starts with a disputed estimate. Follow the other case for that claim to see how the hypotheses changed. You can also trace how an argument depends on previous results, or inspect the specific defects in a proposed disproof. The [ZIP](https://github.com/Vector-Mosaic/apeiros/releases/download/collatz-research-82318/apeiros-collatz-2026-12-28-82318.zip) includes the same reader, structured data, citation information and a local verifier.
 
@@ -27,18 +27,16 @@ Apeiros coordinates AI researchers, investigation leads, helpers and reviewers o
 
 [Project Overview](https://vmosaic.com/research/apeiros) · [BSD Postmortem Report](https://vmosaic.com/research/bsd/report) · [BSD Research Archive](https://vmosaic.com/research/bsd) · [Prime Twists Notes](https://vmosaic.com/research/prime-twists) · [Separate Manuscripts](https://github.com/Vector-Mosaic/mathematical-proofs)
 
-## What's new in v1.2.0
+## What's new in v1.3.0
 
-One researcher improves an estimate. Another needs it for a different proof. They can [exchange the precise step directly](docs/systems/mathematical_research/Instructions/Researcher.md) while both keep working. When the second researcher tries the estimate, a failed hypothesis or a weaker condition that would suffice can change what the first researcher tries next. [Try three uses of one Collatz estimate](https://vmosaic.com/research/math#sharing).
+**What happens when 71 researchers are waiting for a decision?** [Run the leadership rehearsal](docs/reproducing.md#replay-a-change-of-supervision) to see how Apeiros recovers the original researchers, distributes supervision across eight investigation leads and protects work that was deliberately suspended. The exercise uses scripted participants and synthetic records.
 
-Now suppose someone finds a flaw. Who needs to check their work?
+An investigation lead can redirect a researcher when a line of attack fails. Only the Mission lead (Role1) can end the appointment or put a successor in charge. That gives someone with a view across investigations a chance to use what the researcher learned elsewhere.
 
-Apeiros can [trace the exact revision](systems/mathematical_research/packages/research_core/research_core/scientific_connections.py) and [notify the people using it](systems/workstation_control/services/rh-mission-host/src/participant-decision-delivery.ts). A background citation stays searchable. The recipient checks which steps survive. A change of supervisor keeps the original researcher, helpers and calculations together.
-
-- [Replay the objection](docs/reproducing.md#follow-a-correction). Test delivery to the current holder, a lost receipt, an independent opening and an interruption.
-- [Find the gain](systems/mathematical_research/packages/research_calculations/engineering/finite.md). Compare two methods on the same cases, list what only the new one settles and look for counterexamples to a proposed implication.
-- [Run a blinded comparison](systems/mathematical_research/checks/research_comparison/README.md). Give one solver prior work, keep later answers out of both packets and preserve missing responses in the results.
-- [Read the release notes](docs/release.md) for storage, search, calculation planning and interrupted helpers.
+- [Follow a missing update](systems/workstation_control/services/rh-mission-host/src/participant-scientific-reading.test.ts). A later page of changes can arrive before an earlier one. The Host keeps the gap visible across restarts.
+- [Try a calculation on a smaller interval](systems/mathematical_research/packages/research_calculations/engineering/README.md#try-a-range-before-committing-to-it). Compare two methods, interrupt the pilot and verify the resumed pieces against an uninterrupted run.
+- [Pass on a method](systems/mathematical_research/packages/research_calculations/engineering/assistance.md). Share the files behind a count, record the cases checked and let another researcher try it on a different interval.
+- [Replay an objection](docs/reproducing.md#follow-a-correction) or [read the release notes](docs/release.md).
 
 ## Offline quickstart
 
@@ -75,8 +73,8 @@ This compiles the locked Rust/C SQLite native index extension and runs a scripte
 
 ## Authorship and licensing
 
-Justin Sublette designed and directed Apeiros at Vector Mosaic. AI agents contributed extensively to software development, tests, documentation, and the mathematical investigations. See [docs/release.md](docs/release.md) for v1.2.0 qualification evidence, reconstructed history, and testing boundaries. Running live models requires your own compatible account, isolated Linux infrastructure, and explicit operator authorization. It can incur costs.
+Justin Sublette designed and directed Apeiros at Vector Mosaic. AI agents contributed extensively to software development, tests, documentation, and the mathematical investigations. See [docs/release.md](docs/release.md) for v1.3.0 qualification evidence, reconstructed history, and testing boundaries. Running live models requires your own compatible account, isolated Linux infrastructure, and explicit operator authorization. It can incur costs.
 
-Apeiros `v1.2.0` is released under the [MIT License](LICENSE). Third-party code and upstream OpenAI Codex patches retain their own licenses and attributions (including Apache License 2.0 and `NOTICE`). The [Collatz archive](https://github.com/Vector-Mosaic/apeiros/releases/tag/collatz-research-82318) includes a separate license and scope statement. The [BSD-97152 scientific archive](https://doi.org/10.5281/zenodo.25436450) retains the terms in its own archive.
+Apeiros `v1.3.0` is released under the [MIT License](LICENSE). Third-party code and upstream OpenAI Codex patches retain their own licenses and attributions (including Apache License 2.0 and `NOTICE`). The [Collatz archive](https://github.com/Vector-Mosaic/apeiros/releases/tag/collatz-research-82318) includes a separate license and scope statement. The [BSD-97152 scientific archive](https://doi.org/10.5281/zenodo.25436450) retains the terms in its own archive.
 
 [Release notes](docs/release.md) · [Reproducing](docs/reproducing.md) · [Operators](docs/operators.md) · [Third-party notices](THIRD_PARTY.md) · [Contributing](CONTRIBUTING.md)

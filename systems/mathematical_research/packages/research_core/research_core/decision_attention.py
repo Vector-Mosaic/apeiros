@@ -33,9 +33,11 @@ _LIMITS = (
     "Direct recorded links and uses of revised, repaired or challenged sources, including earlier work "
     "of current assignments. A citation can be disagreement. A challenge can leave part of the result "
     "intact. Check the exact step and assumptions. Uses outside the recorded links can be missing. "
-    "One changed revision can affect several records. Follow next_after even on empty pages, then use "
-    "complete_through as since. Organization is current on each page. Revisit earlier work after a "
-    "transfer. Reading, delivery and mathematical resolution are separate."
+    "One changed revision can affect several records. This view follows your own current work or team, "
+    "even for Role1. Organization is current on each page. After a transfer start again without after, "
+    "using since from before the changes to the incoming work, not your former team's reading position. "
+    "Follow next_after even on empty pages. After examining the interval and checking omissions, "
+    "use updates_after_examination for the next interval. No acknowledgement is recorded."
 )
 
 
@@ -285,6 +287,10 @@ def _scan(service, *, current, since, after, page_size, authority):
     cut, through, member, offset, incoming = _position(scope, current, since, after)
     reader = _Read(service, cut, authority)
     records = []
+    # Only the Host can see this projection. A link-free revision is still
+    # scientific activity. Never expand its text or infer a recipient here.
+    sources = []
+    refresh = False
 
     def finish(done, index=0, target=0, position=None):
         next_after = None
@@ -296,7 +302,8 @@ def _scan(service, *, current, since, after, page_size, authority):
             "organization_commit_cut": current, "complete_through": done,
             "state": "present" if records else "none", "records": records,
             "omissions": list(dict.fromkeys(reader.omissions)), "next_after": next_after,
-            **({} if delivery else {"limits": _LIMITS}),
+            **({"source_activity": {"sources": sources, "security_refresh": refresh}}
+               if delivery else {"limits": _LIMITS}),
         }
 
     if through == cut:
@@ -309,6 +316,10 @@ def _scan(service, *, current, since, after, page_size, authority):
     # handled. A sparse reverse page must not duplicate the direct delivery.
     for entry in window["entries"]:
         commit = entry["project_commit"]
+        if delivery and entry.get("security_refresh"):
+            # Discard cached keys from earlier pages. Every source on this
+            # page already passed the exact reader in the same snapshot.
+            refresh = True
         members = [v for v in entry["membership"] if v["kind"] in _KINDS]
         if member and member >= len(members):
             raise ValueError("Invalid member in the affected continuation.")
@@ -354,6 +365,15 @@ def _scan(service, *, current, since, after, page_size, authority):
                         return finish(commit - 1, index, i, more)
                 incoming = None
             offset = 0
+            if delivery:
+                # A reverse seek can split this source across many pages.
+                # Emit it exactly where its last target is complete, using
+                # only the already authenticated source and submission.
+                sources.append({
+                    "id": source["id"], "reference": source["reference"],
+                    "origin_project_commit": source["origin_project_commit"],
+                    "change_project_commit": commit, "contributor": source["contributor"],
+                })
         member = 0
     return finish(window["scanned_through"])
 
@@ -371,6 +391,9 @@ def affected_page(service, common, *, authority, after, page_size):
     facts = authority.material["authorization"]
     if not facts["current_holder"] or facts["preparing"] or facts["work_disposition"] != "continue":
         raise PermissionError("Affected work requires an active, effective holder.")
-    return {**common, **_scan(
-        service, current=common["project_commit_cut"], since=common["focus"]["since"],
-        after=after, page_size=page_size, authority=authority)}
+    page = _scan(service, current=common["project_commit_cut"], since=common["focus"]["since"],
+                 after=after, page_size=page_size, authority=authority)
+    if page["next_after"] is None:
+        from .research_decisions import _focus_call
+        page["updates_after_examination"] = _focus_call("affected", since=page["complete_through"])
+    return {**common, **page}

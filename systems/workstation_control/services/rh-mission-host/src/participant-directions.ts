@@ -11,7 +11,7 @@ type Admission = {
   schema_version: typeof SCHEMA
   mission_id: string
   operation_id: string
-  binding: ParticipantBinding
+  binding: ParticipantBinding | null
   request: OrganizationOperationRequest
   request_digest: string
   admitted_at: string
@@ -80,10 +80,35 @@ function canonical(value: unknown): string {
 }
 function digest(value: unknown): string { return createHash('sha256').update(canonical(value)).digest('hex') }
 function copy<T>(value: T): T { return JSON.parse(canonical(value)) as T }
-function binding(value: ParticipantBinding): ParticipantBinding {
+// Core validates the selectors and the ownership change. Custody must never
+// let an unbound command carry an instruction edit or impersonate an agent.
+const assignmentInputs = ['assignment_id', 'expected_revision', 'expected_payload_digest', 'obligations', 'shared_work', 'reason']
+function hostInputs(input: JsonObject, keys: string[]): void {
+  if (Object.keys(input).length !== keys.length || !keys.every(key => Object.hasOwn(input, key))) {
+    throw new Error('participant_direction_host_input_invalid')
+  }
+}
+function binding(value: unknown, command: OrganizationOperationRequest): ParticipantBinding | null {
+  const host = command.operation === 'balance_supervision' || command.operation === 'provision_supervisor'
+  if ((value === null) !== host) throw new Error('participant_direction_binding_invalid')
+  if (value === null) {
+    const input = command.input
+    if (command.operation === 'provision_supervisor') {
+      hostInputs(input, ['responsibility_id', 'participant_id', 'launch_id'])
+    } else {
+      const { additional_assignments: additional, ...primary } = input
+      hostInputs(primary, [...assignmentInputs, 'source_responsibility_id', 'expected_source_revision', 'expected_source_payload_digest',
+        'destination_responsibility_id', 'expected_destination_revision', 'expected_destination_payload_digest'])
+      if (additional !== undefined) {
+        if (!Array.isArray(additional) || !additional.length) throw new Error('participant_direction_host_input_invalid')
+        for (const member of additional) hostInputs(object(member), assignmentInputs)
+      }
+    }
+    return null
+  }
   const actual = object(value)
   if (Object.keys(actual).sort().join(',') !== 'executionId,nativeThreadId,participantId') throw new Error('participant_direction_binding_invalid')
-  return { participantId: text(value.participantId), executionId: text(value.executionId), nativeThreadId: text(value.nativeThreadId) }
+  return { participantId: text(actual.participantId), executionId: text(actual.executionId), nativeThreadId: text(actual.nativeThreadId) }
 }
 function request(value: OrganizationOperationRequest): OrganizationOperationRequest {
   const actual = object(value)
@@ -98,6 +123,31 @@ function plan(value: ParticipantDirectionPlan): ParticipantDirectionPlan {
   const ids = actual.execution_ids.map(text)
   if (new Set(ids).size !== ids.length) throw new Error('participant_direction_plan_duplicate_execution')
   return { preflight: copy(object(actual.preflight)), execution_ids: ids }
+}
+function checkPlan(original: Admission, value: ParticipantDirectionPlan): void {
+  if (original.binding !== null) return
+  const targets = value.preflight.affected_targets
+  if (value.execution_ids.length !== 0 || !Array.isArray(targets) || targets.length !== 0) {
+    throw new Error('participant_direction_host_native_target')
+  }
+  // The complete proposal may retain the existing assignment instructions.
+  // It is evidence, never a source of new runtime policy or native targets.
+  if (Object.hasOwn(value.preflight, 'owner_result')) {
+    const owner = object(value.preflight.owner_result)
+    if (owner.operation_id !== original.operation_id || owner.operation !== original.request.operation) {
+      throw new Error('participant_direction_host_plan_mismatch')
+    }
+  }
+}
+function checkCommitment(original: Admission, value: ParticipantDirectionPlan | null, result: JsonObject): void {
+  if (original.binding === null && (value === null || result.operation !== original.request.operation || result.status !== 'completed')) {
+    throw new Error('participant_direction_host_commitment_mismatch')
+  }
+}
+function checkApplication(original: Admission, evidence: JsonObject): void {
+  if (original.binding === null && (!Array.isArray(evidence.dispositions) || evidence.dispositions.length !== 0)) {
+    throw new Error('participant_direction_host_native_target')
+  }
 }
 function timestamp(value: unknown): string {
   const actual = text(value)
@@ -233,7 +283,7 @@ export class ParticipantDirectionCustody {
       throw new Error('participant_direction_original_identity_changed')
     }
     const actualRequest = request(value.request as OrganizationOperationRequest)
-    const actualBinding = binding(value.binding as ParticipantBinding)
+    const actualBinding = binding(value.binding, actualRequest)
     if (actualRequest.operation_id !== id || value.request_digest !== digest({ request: actualRequest, binding: actualBinding })) {
       throw new Error('participant_direction_original_digest_changed')
     }
@@ -253,8 +303,10 @@ export class ParticipantDirectionCustody {
       }
     }
     const originalPlan = planning === null ? null : plan(planning.plan as ParticipantDirectionPlan)
+    if (originalPlan !== null) checkPlan(original, originalPlan)
     if (planning && planning.plan_digest !== digest(originalPlan)) throw new Error('participant_direction_original_plan_changed')
     const result = commitment === null ? null : object(commitment.original_result)
+    if (result !== null) checkCommitment(original, originalPlan, result)
     if (commitment && (result?.operation_id !== id || commitment.result_digest !== digest(result))) {
       throw new Error('participant_direction_commitment_changed')
     }
@@ -263,6 +315,7 @@ export class ParticipantDirectionCustody {
         || (settlement.state === 'not_committed' && commitment !== null))) {
       throw new Error('participant_direction_settlement_inconsistent')
     }
+    if (settlement?.state === 'applied') checkApplication(original, object(settlement.evidence))
     return { ...original,
       state: settlement ? settlement.state as 'applied' | 'not_committed' : commitment ? 'committed' : 'admitted',
       plan: originalPlan,
@@ -274,9 +327,9 @@ export class ParticipantDirectionCustody {
     }
   }
 
-  async admit(value: OrganizationOperationRequest, author: ParticipantBinding): Promise<ParticipantDirectionRecord> {
+  async admit(value: OrganizationOperationRequest, author: ParticipantBinding | null): Promise<ParticipantDirectionRecord> {
     const actualRequest = request(value)
-    const actualBinding = binding(author)
+    const actualBinding = binding(author, actualRequest)
     const id = actualRequest.operation_id
     const requestDigest = digest({ request: actualRequest, binding: actualBinding })
     return this.locked(async () => {
@@ -302,6 +355,7 @@ export class ParticipantDirectionCustody {
     const actual = plan(originalPlan)
     return this.locked(async () => {
       const retained = await this.record(id)
+      checkPlan(retained, actual)
       if (retained.plan !== null) {
         if (canonical(retained.plan) !== canonical(actual)) throw new Error('participant_direction_original_plan_changed')
         return copy(retained)
@@ -320,6 +374,7 @@ export class ParticipantDirectionCustody {
     if (result.operation_id !== id) throw new Error('participant_direction_commitment_identity_mismatch')
     return this.locked(async () => {
       const retained = await this.record(id)
+      checkCommitment(retained, retained.plan, result)
       if (retained.state === 'not_committed') throw new Error('participant_direction_noncommit_already_established')
       if (retained.original_result !== null) {
         if (canonical(retained.original_result) !== canonical(result)) throw new Error('participant_direction_original_result_changed')
@@ -352,6 +407,7 @@ export class ParticipantDirectionCustody {
   private settle(id: string, state: 'applied' | 'not_committed', evidence: JsonObject): Promise<ParticipantDirectionRecord> {
     return this.locked(async () => {
       const retained = await this.record(id)
+      if (state === 'applied') checkApplication(retained, evidence)
       if (retained.state === 'applied' || retained.state === 'not_committed') {
         if (retained.state !== state || canonical(retained.application) !== canonical(evidence)) throw new Error('participant_direction_settlement_changed')
       } else {

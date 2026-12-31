@@ -29,7 +29,7 @@ export function sharedGuestContention(cpu: string | null, io: string | null, mem
   return { cpuSomePercent10s: delay(cpu), ioSomePercent10s: delay(io), memorySomePercent10s: delay(memory) }
 }
 
-async function sharedMemory(): Promise<JsonObject> {
+export async function sharedMemory(): Promise<JsonObject> {
   if (process.platform !== 'linux') return { state: 'unavailable' }
   const [info, pressure, cpu, io] = await Promise.all([
     fs.promises.readFile('/proc/meminfo', 'utf8').catch(() => ''),

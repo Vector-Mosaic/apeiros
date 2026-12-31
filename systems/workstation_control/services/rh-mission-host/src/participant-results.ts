@@ -669,7 +669,7 @@ export class ParticipantOperationCustody {
     return path.join(await this.ownerDirectory(owner, create), `${sha256(operationId)}.${kind}.json`)
   }
 
-  private async readJSON(filePath: string): Promise<unknown> {
+  private async readJSON(filePath: string, seen?: (stat: fs.Stats) => void): Promise<unknown> {
     const before = await fs.promises.lstat(filePath)
     privateStat(before, 'file')
     const file = await fs.promises.open(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
@@ -678,6 +678,7 @@ export class ParticipantOperationCustody {
       if (!sameFile(before, stat)) throw new Error('Original-operation receipt changed while opening')
       const value: unknown = JSON.parse(utf8.decode(await readExactly(file, stat.size, 0)))
       if (!sameFile(stat, await file.stat())) throw new Error('Original-operation receipt changed while reading')
+      seen?.(stat)
       return value
     } finally { await file.close() }
   }
@@ -698,8 +699,17 @@ export class ParticipantOperationCustody {
     }
   }
 
-  private async admitted(operationId: string, owner: ParticipantBinding): Promise<OperationRecord> {
-    const value = await this.readJSON(await this.recordPath(owner, operationId, 'request', false))
+  /** Advisory dating for pre-upgrade settled waits. Only return the timestamp
+   * of the very same descriptor checked against the original actor and request.
+   * A file mtime is not a control decision or a scientific timestamp. */
+  async retainedRequestTime(operationId: string, caller: ParticipantBinding): Promise<string | null> {
+    let stamp: string | null = null
+    await this.admitted(operationId, binding(caller), stat => { stamp = stat.mtime.toISOString() })
+    return stamp
+  }
+
+  private async admitted(operationId: string, owner: ParticipantBinding, seen?: (stat: fs.Stats) => void): Promise<OperationRecord> {
+    const value = await this.readJSON(await this.recordPath(owner, operationId, 'request', false), seen)
     if (!record(value) || !exactKeys(value, ['schemaVersion', 'operationId', 'binding', 'requestDigest', 'request', ...(Object.hasOwn(value, 'nativeSource') ? ['nativeSource'] : [])]) ||
         value.schemaVersion !== OPERATION_SCHEMA || value.operationId !== operationId ||
         bindingKey(binding(value.binding)) !== bindingKey(owner) || typeof value.requestDigest !== 'string' ||

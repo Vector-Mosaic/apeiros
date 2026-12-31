@@ -45,6 +45,8 @@ export type ManagedParticipantInputOptions = Readonly<{
   requireHeld?: true
   /** The helper's parent has already opened this turn under the named native custody. */
   activeHelperTurn?: Readonly<{ turnId: string; custodyId: string }>
+  /** Advisory input to this running root turn only. Never start a new turn or append under a hold. */
+  requireActiveTurn?: Readonly<{ turnId: string; custodyId: string; current: () => boolean }>
   /** At most one failure selector. Omission means an actual interrupted turn.
    * A recovered sampling failure needs the Host's original receipt, elapsed
    * deadline and the exact prior closed Session in this root's custody. */
@@ -448,6 +450,9 @@ export type ManagedParticipantState = GoalEpochState & ManagedParticipantIdentit
   pendingHelperCaptures?: number
   uncertainInputs: readonly string[]
   commands: readonly ManagedParticipantCommand[]
+  /** Commands this specific native read positively found running. An old command
+   * retained for custody after a missing process is deliberately absent here. */
+  observedRunningCommands?: readonly ManagedParticipantCommand[]
   /** Current Session coverage, acknowledged historical custody, or a partially recovered owner. */
   commandCoverage: 'connection_lifetime' | 'closed_custody' | 'recovered_partial'
   /** Fresh bounded native turn metadata; null after a failed read, never inferred completion. */

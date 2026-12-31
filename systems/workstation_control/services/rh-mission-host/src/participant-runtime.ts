@@ -32,8 +32,9 @@ import { retainedOpening } from './participant-exposure.js'
 import { ParticipantDecisionDelivery } from './participant-decision-delivery.js'
 import type { ParticipantNotifications } from './participant-notifications.js'
 import { timeParticipantStage } from './participant-timing.js'
-import { CalculationDeployment } from './participant-calculation-deployment.js'
-import { memberCommandReads, ownedCommandRow, ownedRefusal, ownedSelector } from './participant-owned-command.js'
+import { ParticipantGpu } from './participant-gpu.js'
+import { CalculationDeployment, sharedMemory } from './participant-calculation-deployment.js'
+import { memberCommandReads, ownedCommandRow, ownedRefusal, ownedSelector, trialSelector } from './participant-owned-command.js'
 import { CalculationRegistrationAttempt, ParticipantCalculations, calculationPlanDigest, calculationInlineCommand, hasUnverifiedLocalExit, isFailedCalculationWithoutReceipt, isPriorTerminalMaterialUnavailable, participantCalculationCustodyUsage,
   parseCalculationDemonstrationReference, verifyCalculationPlanSupport,
   type CalculationOriginal, type CalculationOwners, type CalculationPlan, type CalculationLaunchScope, type CalculationDemonstrationWitness, type CalculationRecord, type CalculationDisposition } from './participant-calculations.js'
@@ -53,6 +54,27 @@ function object(value: unknown): JsonObject {
 function text(value: unknown): string {
   if (typeof value !== 'string' || !value.trim() || value.includes('\0')) throw new Error('participant_runtime_owner_text_invalid')
   return value
+}
+
+/** Current Host diagnostic publication only. Never read the journal, flush
+ * the queue or let unavailable telemetry hide the rest of Role1's view. */
+export function participantDiagnosticOverview(store?: Pick<MissionExecutionObserver['store'], 'health'>): JsonObject {
+  const history = 'For incomplete diagnostics use rh_mission_inspect operation=history with the authorized target and execution_id. Missing history is inconclusive.'
+  try {
+    const health = store?.health()
+    if (health) {
+      const { state, queued_bytes, observed_sequence, committed_sequence, dropped_observations, error_code } = health
+      if (['initializing', 'healthy', 'degraded', 'closed'].includes(state)
+          && (error_code === null || ['invalid_admission', 'queue_full', 'disk_reserve', 'unsafe_path', 'write_failed'].includes(error_code))
+          && [queued_bytes, observed_sequence, committed_sequence, dropped_observations].every(n => Number.isSafeInteger(n) && n >= 0)
+          && committed_sequence <= observed_sequence) {
+        return { state, queued_bytes, observed_sequence, committed_sequence, dropped_observations, error_code,
+          publication_pending: committed_sequence < observed_sequence,
+          meaning: 'Current Host diagnostics only. Sequences can include gaps. Drops are cumulative. Science lag is separate. ' + history }
+      }
+    }
+  } catch { /* diagnostic health remains independent of research */ }
+  return { state: 'unavailable', meaning: history }
 }
 
 const CODE_MODE_LIST_GUIDANCE = 'List the execution once for its root and retained helpers. Match native_thread_id in the returned collection rows. If next_after is present, pass it as after for the next page. Read a selected collection with code_mode_receipt using its execution_id, collection_key and ordinal.'
@@ -876,6 +898,7 @@ export async function createParticipantRuntime(
       const authoredReason = await host.settledContinuationReason(retained)
       executions.push({ participantId: retained.participantId, executionId: retained.executionId,
         nativeThreadId: document.native_thread_id, responsibilityId: retained.responsibilityId, assignmentId: retained.assignmentId,
+        ...(typeof document.responsibility_id === 'string' ? { currentResponsibilityId: document.responsibility_id } : {}),
         ...(!exact ? { opening: retainedOpening(retained) } : {}),
         ...(retained.turnProgress ? { continuation: { state: retained.turnProgress.state,
           phase: retained.phase, updatedAt: retained.updatedAt, ...(authoredReason ? { authoredReason } : {}) } } : {}),
@@ -936,6 +959,7 @@ export async function createParticipantRuntime(
         (await bridge.readOrganization({ mode: 'formal_correspondence_outcome', correspondence })).outcome,
     },
     ordinaryInputPaused: () => !!restrictions?.pauses.length,
+    workRevision: (kind, id) => host.workRevision(kind, id),
     deferOrdinaryInput: recipient => host.deferOrdinaryInput(recipient),
     researchBlockCurrent: (id, operationId, recipient) => host.researchBlockCurrent(id, operationId, recipient),
     resolve: resolveDelivery,
@@ -949,16 +973,20 @@ export async function createParticipantRuntime(
       // request would be unsafe, including a provider cooldown.
       const progress = !input.activeHelperTurn ? host.lookupExecution(target.executionId)?.turnProgress : undefined
       const heldOnly = progress && (progress.pending || ['cooldown', 'uncertain', 'blocked'].includes(progress.state))
-      const outcome = await boundary.presentParticipantInput(target.nativeThreadId, input, {
+      if (input.requireActiveTurn && (heldOnly || progress?.state !== 'active' || progress.decision)) {
+        return { state: 'unavailable', reason: 'original_research_turn_unavailable' }
+      }
+      const outcome = await boundary.presentParticipantInput(target.nativeThreadId, { deliveryId: input.deliveryId, text: input.text }, {
         onPrepared: locator => retainPrepared({ ...locator }),
         requireHeld: heldOnly ? true : input.requireHeld,
         activeHelperTurn: input.activeHelperTurn,
+        ...(input.requireActiveTurn ? { requireActiveTurn: input.requireActiveTurn } : {}),
       })
       reportDelivery(target, input.deliveryId, outcome, false)
-      if (!input.activeHelperTurn && outcome.state === 'accepted') await host.confirmParticipantInput(target.executionId, outcome.nativeTurnId)
+      if (!input.activeHelperTurn && !input.requireActiveTurn && outcome.state === 'accepted') await host.confirmParticipantInput(target.executionId, outcome.nativeTurnId)
       return outcome
     },
-    reconcile: async (target, deliveryId, prepared, originalActiveHelperTurn): Promise<ParticipantInputOutcome> => {
+    reconcile: async (target, deliveryId, prepared, originalActiveHelperTurn, commandAdvisory): Promise<ParticipantInputOutcome> => {
       // These serialized helper-only attempts cannot dispatch APPEND before the
       // communication owner durably retains PREPARE's exact locator.
       if (originalActiveHelperTurn && !prepared) return { state: 'unavailable', deliveryId,
@@ -976,7 +1004,7 @@ export async function createParticipantRuntime(
           prepared === undefined ? undefined : { text: prepared.text, locator: prepared.locator as unknown as ManagedParticipantInputLocator })
         if (read.result.state === 'accepted' || read.nextCursor === null) {
           reportDelivery(target, deliveryId, read.result, true)
-          if (!originalActiveHelperTurn && read.result.state === 'accepted') await host.confirmParticipantInput(target.executionId, read.result.nativeTurnId)
+          if (!originalActiveHelperTurn && !commandAdvisory && read.result.state === 'accepted') await host.confirmParticipantInput(target.executionId, read.result.nativeTurnId)
           return read.result
         }
         if (seen.has(read.nextCursor)) throw new Error('participant_runtime_native_cursor_repeated')
@@ -988,6 +1016,7 @@ export async function createParticipantRuntime(
 
   decisions = new ParticipantDecisionDelivery({
     mission: config.missionId, runtime: config.runtimeDir, workspace: config.missionWorkspaceRoot,
+    office: participant => host.scientificOffice(participant),
     enabled: () => initialized && !closing && !closed && !control.isShuttingDown() &&
       restrictions?.pauses.length === 0 && !control.activationBlocked(),
     read: (request, signal) => bridge.readOrganization(request, undefined, signal),
@@ -1000,8 +1029,17 @@ export async function createParticipantRuntime(
     report: input => communications.reportOwnerEvent(input),
   })
 
-  const organizationChanged = async (event: { operationId: string; operation: string; changes: unknown[] }): Promise<JsonObject[]> => {
-    if (event.operation === 'transfer_supervision') return deliverSupervision(event.operationId, event.changes, communications)
+  const organizationChanged = async (event: { operationId: string; operation: string; changes: unknown[]; request: unknown;
+    result: unknown; binding?: ParticipantBinding | null }): Promise<JsonObject[]> => {
+    // Creating an empty office changes no worker's supervision. Its ordinary
+    // launch provides the mandate, even if delivery is reconciled much later.
+    if (event.operation === 'provision_supervisor') {
+      if (event.binding !== null || object(event.request).operation !== event.operation) throw new Error('Invalid supervisor provision authority')
+      return []
+    }
+    if (event.operation === 'transfer_supervision' || event.operation === 'balance_supervision') {
+      return deliverSupervision(event.operationId, event.changes, communications, event, config.missionId)
+    }
     const affected = event.changes.map(object).filter(change => change.record_kind === 'responsibility' || change.record_kind === 'assignment')
     const notified = new Set<string>()
     const deliveries: JsonObject[] = []
@@ -1122,13 +1160,15 @@ export async function createParticipantRuntime(
     })
     const control = !own
       ? { target_family_held: selected.held, meaning: 'An authorized director can use the managed interrupt after this target family is held and its admitted tools have settled. Add source_command for qualification.' }
-      : { target_family_held: selected.held, meaning: 'The launcher or responsible root can use interrupt_owned for one active command after checking other users, saved work and consequences. Declared consumers may be incomplete. No family pause. For qualification use an authorized director in a separate execution.' }
+      : { target_family_held: selected.held, meaning: 'The launcher or responsible root can use interrupt_owned for one active command after checking other users, saved work and consequences. Declared consumers may be incomplete. No family pause. For your own bounded unregistered trial use plan={interruptOwned:true,trialOwned:true} with the original formatted source_command. A separate director can also qualify a trial.' }
     return { status: 'available', execution_id: executionId, native_thread_id: threadId, custody_id: custodyId, observed_at: selected.observedAt, control, commands }
   }
 
   const interruptOwnedCommand = async (caller: ParticipantBinding, operationId: string, input: JsonObject): Promise<JsonObject> => {
     if (config.expectedModelProvider !== 'openai') return ownedRefusal(operationId, 'owned_interrupt_not_supported_by_native_owner')
-    const ids = ownedSelector(input)
+    const trial = trialSelector(input)
+    if (trial && trial.native_thread_id !== caller.nativeThreadId) return ownedRefusal(operationId, 'trial_requires_original_launcher')
+    const ids = trial ?? ownedSelector(input)
     if (!ids) return ownedRefusal(operationId, 'owned_interrupt_requires_exact_selector')
     const { execution_id: executionId, native_thread_id: threadId, custody_id: custodyId } = ids
     if (executionId !== caller.executionId || (caller.nativeThreadId !== threadId && caller.nativeThreadId !== calculationPrincipal(caller).nativeThreadId)) {
@@ -1142,7 +1182,8 @@ export async function createParticipantRuntime(
     if (!requester) return ownedRefusal(operationId, 'owned_interrupt_requester_unavailable')
     const current = () => host.boundaryForExecution(executionId) === selected.boundary &&
       isDeepStrictEqual(host.ownedCommandRequester(caller, operationId, threadId, custodyId), requester)
-    const outcome = await calculations.interruptOwned(commands[0]!, custodyId, ids.calculation_id, operationId, requester, current)
+    const outcome = await calculations.interruptOwned(commands[0]!, custodyId, ids.calculation_id, operationId, requester, current,
+      trial ? text(input.source_command) : undefined)
     return { ...outcome, native_thread_id: threadId, authorization }
   }
 
@@ -1222,8 +1263,10 @@ export async function createParticipantRuntime(
     return { fresh: true, complete: true, matches,
       ...(transition ? { scopeUpdate: { scope: selected, evidence: transition } } : {}) }
   }
+  const calculationDeployment = new CalculationDeployment()
+  const gpu = new ParticipantGpu(config, calculationDeployment)
   const calculations: ParticipantCalculations = new ParticipantCalculations({ directory: path.join(config.runtimeDir, 'participant-calculations'),
-    deployment: new CalculationDeployment(), writerActivity: () => control.writerActivity(),
+    deployment: calculationDeployment, writerActivity: () => control.writerActivity(),
     missionId: config.missionId, owners: {
       readLostCalculationProof: record => host.lostCalculationProof(record),
       readHistoricalMaterial: record => host.historicalCalculationMaterial(record),
@@ -1516,14 +1559,15 @@ export async function createParticipantRuntime(
       }
       return inspection.execute(input, caller, timings)
     },
-    communicate: async (request, caller, timings) => {
+    communicate: async (request, caller, timings, internalHelper) => {
       const input = object(request)
       if (input.mode === 'usage' || input.operation === 'usage') {
         await bridge.readOrganization({ mode: 'usage' }, caller)
         return participantCommunicationUsage()
       }
-      return communications.execute(input, caller, timings)
+      return communications.execute(input, caller, timings, internalHelper)
     },
+    handbacks: (participant, assignment) => communications.handbacks(participant, assignment),
     inputOpportunity: opportunity => communications.onParticipantInputOpportunity(opportunity),
     queueStoppedScientificCall: input => communications.queueStoppedScientificCall(input),
     hasPendingStoppedScientificCalls: author => communications.hasPendingStoppedScientificCalls(author),
@@ -1531,14 +1575,49 @@ export async function createParticipantRuntime(
     reconcileInput: executionId => communications.reconcileExecutionDeliveries(executionId),
     responsibilityChanged: responsibilityId => communications.onResponsibilityChanged(responsibilityId),
     organizationChanged,
+    scientificOverview: () => decisions?.overview(),
+    serviceOverview: () => {
+      const current = readers.status()
+      return { observed_at: new Date().toISOString(), writer: control.writerActivity(),
+        retained_readers: { total: current.length, failed: current.filter(row => row.failure !== null).length },
+        diagnostics: participantDiagnosticOverview(observer?.store),
+        meaning: 'Writer covers all ordered work. Reader counts describe the retained processes, not search index freshness.' }
+    },
+    memberCommands: (member, custody, commands) => calculations.memberCommands(member, custody, commands),
     proofAttention: notices => communications.reconcileProofAttention(config.missionId, notices),
     researchBlock: block => communications.reportResearchBlock(block),
+    ordinaryCommand: async ({ command, custodyId }) => {
+      const { executionId, participantId, nativeThreadId, itemId } = command
+      const row = (await calculations.memberCommands({ executionId, participantId, nativeThreadId }, custodyId, [command])).get(itemId)
+      // A known registration can be ineligible for an owned interrupt. That
+      // limitation must not turn it into an ordinary-command reminder.
+      return row?.record ? false : !row || row.issue ? null : true
+    },
+    commandFeedback: async (observation, turnId, current, observedMs) => {
+      // Only after checking registration and the second live command read.
+      // Process handles are Session-local selectors, never Linux PIDs.
+      const memory = await sharedMemory()
+      return communications.reportCommandFeedback(observation, turnId, current, observedMs,
+        { memory, writer: control.writerActivity(), sampledAt: new Date().toISOString() })
+    },
     stopCalculations,
     calculationMaterials: executionId => calculations.protectedMaterials(executionId),
     calculation: async (request, caller, originalId, timings) => {
       const input = object(request)
       const action = text(input.action)
       if (action === 'register' || action === 'launch') {
+        if (input.plan && typeof input.plan === 'object' && Object.hasOwn(input.plan, 'recurrence32')) {
+          // One bounded numerical tool call. It has its own durable job identity,
+          // no registration hold, no cross-family writer and no launch directive.
+          return gpu.submit(input, caller, originalId, calculationExecution(caller).workspaceRoot, async () => {
+            await authorizeCalculation(caller, caller.executionId, 'write')
+            const custody = calculationCustody(caller).nativeCustodyId
+            if (!initialized || closing || closed || control.isShuttingDown() || !custody
+                || !host.ownedCommandRequester(caller, originalId, caller.nativeThreadId, custody)) {
+              throw new Error('calculation_gpu_admission_closed')
+            }
+          }, () => host.calculationDeliveryMayProceed(caller))
+        }
         const attempt = new CalculationRegistrationAttempt(timings)
         let originalFailure: JsonObject | undefined
         try {
@@ -1599,7 +1678,8 @@ export async function createParticipantRuntime(
         if (Object.keys(input).some(key => key !== 'action' && key !== 'plan')) throw new Error('participant_calculation_fields_invalid')
         await bridge.readOrganization({ mode: 'usage' }, principal)
         if (Object.hasOwn(input, 'plan')) return calculations.trial(input.plan, caller)
-        return { custody: participantCalculationCustodyUsage(), ...await calculations.capabilities(caller),
+        const capabilities = await calculations.capabilities(caller)
+        return { custody: participantCalculationCustodyUsage(), ...capabilities, ...await gpu.usage(capabilities.calculationTools),
           actions: ['poll', 'write', 'interrupt', 'terminate', 'readOperation'],
           required: ['action', 'execution_id', 'item_id', 'process_id'],
           additional_required: { write: ['chars', 'custody_id'], interrupt: ['custody_id'], terminate: ['custody_id'], readOperation: ['original_operation_id'] },
@@ -1607,7 +1687,7 @@ export async function createParticipantRuntime(
             interrupt: ['source_command', 'native_thread_id'], terminate: ['source_command', 'native_thread_id'], readOperation: ['native_thread_id'] },
           native_member: { caller_native_thread_id: caller.nativeThreadId, default_target_native_thread_id: principal.nativeThreadId,
             active_commands: { action: 'list', execution_id: caller.executionId, native_thread_id: caller.nativeThreadId },
-            command_discovery: 'List your execution for member_reads. List a member and optionally match its process_id (the native session_id as a string). After checking other users and partial work, only the launcher or its root can use the exact interrupt_owned selector for an active command. Raw write_stdin Ctrl-C from the launcher may signal a non-TTY command or send the byte to a TTY. It supplies no managed receipt. For a qualification an authorized director in a separate execution holds the target assignment with set_work_state and uses interrupt with exact original source_command. Poll with that same source, verify saved exit and settled descendants, then resume the assignment.',
+            command_discovery: 'List your execution for member_reads. List a member and optionally match its process_id (the native session_id as a string). After checking other users and partial work, only the launcher or its root can use the exact interrupt_owned selector for an active command. Raw write_stdin Ctrl-C from the launcher may signal a non-TTY command or send the byte to a TTY. It supplies no managed receipt. For a bounded unregistered qualification trial you launched yourself, give that exact selector with plan={interruptOwned:true,trialOwned:true} and the formatted source_command. Alternatively, an authorized director holds the target assignment with set_work_state and uses interrupt without a plan and with exact original source_command. Poll with that same source, verify saved exit and settled descendants and demonstrate resumption. Release any trial hold through its owner.',
             meaning: 'For command poll, write, interrupt, terminate and readOperation, native_thread_id selects a retained helper Session inside execution_id. Omission selects the original root. Parent responsibility supplies permission.' },
           code_mode: { actions: ['code_mode_list', 'code_mode_collect', 'code_mode_receipt'], required: ['action', 'execution_id'],
             list_optional: ['after', 'page_size'], list_example: { action: 'code_mode_list', execution_id: caller.executionId, page_size: 20 },
@@ -1714,7 +1794,7 @@ export async function createParticipantRuntime(
           const reason = sameFamily ? 'same_family_command_control_requires_independent_caller' : 'target_command_family_requires_held_settled_admission'
           return { status: 'rejected', state: 'rejected', reason, error: { code: reason, outcome: 'not_executed' },
             executionId, custodyId: operation.custodyId, operationId, result: null, native_thread_id: targetThreadId, authorization,
-            meaning: 'No independent control was dispatched. For ordinary work list the exact native member for interrupt_owned. A qualification requires an authorized director in a separate execution to hold the target assignment, interrupt the original with source_command and poll it to settled saved exit, then resume the assignment.' }
+            meaning: 'No independent control was dispatched. For ordinary work list the exact native member for interrupt_owned. For your own bounded unregistered trial include plan={interruptOwned:true,trialOwned:true} and the original formatted source_command. An authorized director in a separate execution can instead hold the target assignment, interrupt the original with source_command and poll it to settled saved exit, then resume the assignment.' }
         }
       }
       const outcome = await boundary.controlManagedCommand(targetThreadId, operation)
@@ -1834,7 +1914,9 @@ export async function createParticipantRuntime(
       }
     },
   })
-  try { await host.initialize(options?.onBeforeAdmission) }
+  try {
+    await host.initialize(options?.onBeforeAdmission)
+  }
   catch (error) {
     closing = true
     // onControlReady can already have published a durable signal-triggered pause.

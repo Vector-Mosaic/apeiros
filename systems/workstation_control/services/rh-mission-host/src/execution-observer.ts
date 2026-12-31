@@ -17,7 +17,7 @@ import type {
   SemanticOperationBinding,
 } from './mission-bridge.js'
 import {
-  RhObservationStore,
+  RhObservationPublisher,
   type RhObservationStoreContent,
   type RhObservationStoreHealth,
   type RhObservationStoreInput,
@@ -55,7 +55,7 @@ export async function observeMissionProcessSource(config: Pick<MissionHostConfig
 /** A process-lifetime adapter, independent of model-result grants and owner custody. */
 export class MissionExecutionObserver {
   readonly incarnation: string
-  readonly store: RhObservationStore
+  readonly store: RhObservationPublisher
   private sequence = 0
   private readonly fields = new Map<string, FieldState>()
   private readonly maxFieldStates = 4096
@@ -75,7 +75,7 @@ export class MissionExecutionObserver {
         status: 'info', mission_id: config.missionId, ...fields,
       })
     })
-    this.store = new RhObservationStore({
+    this.store = new RhObservationPublisher({
       runtimeDir: config.runtimeDir,
       incarnation: this.incarnation,
       selection: { mission_id: config.missionId, epoch_id: null, root_thread_id: null, incarnation: this.incarnation },

@@ -557,10 +557,10 @@ def _digest(value):
     return hashlib.sha256(canonical_json_bytes(value)).hexdigest()
 
 
-def _keyset(common, after, focus, reader):
+def _keyset(common, after, focus, reader, *, kind="research_decisions"):
     key = _digest([common["mission_id"], focus])
     if after is not None and after[0] != key:
-        raise ValueError("Copy next_after without changing the research_decisions focus.")
+        raise ValueError(f"Copy next_after without changing the {kind} focus.")
     try:
         position = json.loads(after[1]) if after else None
     except ValueError as exc:
@@ -595,7 +595,7 @@ def _changes(service, common, after, page_size):
     query = {"since": focus["since"], "page_size": min(page_size, 100), "purpose": _PURPOSE}
     if repairs:
         query["kinds"] = ["candidate"]
-    page, more = contributions(service, query, cut=cut, position=position)
+    page, more = contributions(service, query, cut=cut, position=position, include_change_commit=True)
     for record in page["items"]:
         targets = dict.fromkeys(link["target_id"] for link in record["links"] if is_repair(link))
         if targets:
@@ -608,9 +608,45 @@ def _changes(service, common, after, page_size):
         page["limits"] = ("Only authored Candidate repair_of links in this journal window. "
                           "Follow next_after through empty windows. Inspect the target, current standing, "
                           "other corrections and surviving uses before acting. " + page["limits"])
+    page["limits"] += (" A later Evidence selection has change_project_commit in addition to the original "
+                       "write at origin_project_commit. After examining all pages and checking omissions, "
+                       "use updates_after_examination for the next interval. This records no acknowledgement.")
     return {**common, "project_commit_cut": cut, "records": page["items"], "omissions": page["omissions"],
             "state": "present" if page["items"] else "none", "limits": page["limits"],
+            **({} if more else {"updates_after_examination": _focus_call(focus["view"], since=cut)}),
             "next_after": [_digest([common["mission_id"], focus, cut]), json.dumps([cut, *more])] if more else None}
+
+
+def _review_candidate_selector(service, authority, source, cut):
+    """A Case needs the owner's digest, which the scientific projection deliberately omits."""
+    if not source or not source.startswith("candidate:") or authority is None or authority.role != "role1":
+        return None
+    facts = authority.material["authorization"]
+    if (authority.mission_id != service._mission_id or authority.project_id != service.project_id
+            or not facts["current_holder"] or facts["preparing"] or facts["work_disposition"] != "continue"):
+        return None
+    from .intermediate_admission import candidate_claim
+    from .mission_retrieval import _exact_read
+    from .workspace_store import WorkspaceIntegrityError
+
+    # _focus requires an explicit revision. Reuse the ordinary reader's security
+    # disposition and the very same authenticated owner in this held snapshot.
+    owners = {}
+    item = _exact_read(service, source, source_project_commit=cut, canonical_cut=cut, indexed_owners=owners)
+    if item["status"] != "readable":
+        return None
+    indexed = owners.get(source)
+    if (indexed is None or item["id"] != source or indexed["project_commit"] > cut
+            or indexed["owner"]["mission_id"] != service._mission_id
+            or retrieval_handle(indexed["owner"]["reference"]) != source):
+        raise WorkspaceIntegrityError("Intermediate review source differs from its authenticated revision.")
+    owner = indexed["owner"]
+    try:
+        candidate_claim(owner["document"])
+    except ValueError:
+        return None  # Complete claims, constructions and other ineligible records retain their own paths.
+    ref = owner["reference"]
+    return {"id": "candidate:" + ref["identity"], "revision": ref["revision"], "payload_sha256": ref["payload_sha256"]}
 
 
 def decision_page_in_snapshot(service, *, after, page_size, focus=None, authority=None):
@@ -636,7 +672,12 @@ def decision_page_in_snapshot(service, *, after, page_size, focus=None, authorit
         return _comparisons(service, common, after, page_size)
     if view == "reviews":
         from .intermediate_attention import review_page
-        return _keyset(common, after, request, lambda pos: review_page(service, request, pos, page_size, cut))
+        page = _keyset(common, after, request, lambda pos: review_page(service, request, pos, page_size, cut))
+        selector = _review_candidate_selector(service, authority, request.get("source"), cut)
+        if selector is not None:
+            # State and records describe existing Cases, including when none has yet been opened.
+            page["candidate_ref"] = selector
+        return page
 
     mission_ref, _ = service._resolve_owner_selector({"id": f"mission:{service._mission_id}"})
     mission = service._read_recovery_owner_revision(

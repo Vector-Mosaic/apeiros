@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { RH_PROJECT_ID, scientificProject } from './scientific-project.js'
 
 import type {
@@ -13,11 +14,24 @@ import {
 } from './participant-model-policy.js'
 import type { ParticipantOperationCustody } from './participant-results.js'
 
-/** Behavioral instruction policy; the pinned native V2 exposes no depth cap. */
-const ORGANIC_HELPER_MAX_DEPTH = 1
+/** Pinned V2 has no effective native numeric depth control. Only the Host's
+ * authenticated independent role selects the family policy. A named helper,
+ * its assignment text and a parent's title carry no such authority. */
+function familyDepth(role: ParticipantModelPolicy['role']): 1 | 2 {
+  return role === 'role1' ? 2 : 1
+}
 
-function organicHelperDepthInstructions(shortName: string): string {
-  return `Each independently hosted ${shortName} participant is organic depth 0 and may spawn direct organic helpers at depth 1 only. Organic helpers must not spawn or delegate further; ask their parent for any additional help needed. Every delegation must state the child's actual depth and the one-generation limit, including a child without inherited history. Context renewal, compaction, resumption and follow-up do not reset depth. Do not bypass this boundary through another chat, CLI, tool, role label or a new independent assignment created merely to evade it. Independently assigned ${shortName} participants retain their own responsibilities and direct helper families under the existing organization owner. This depth rule does not select a helper headcount or change research-delegation authority. If an over-depth organic helper exists, stop its work immediately. Its parent must interrupt it through the available native helper controls, prevent further delegation and arrange closure through the existing lifecycle owner. If you lack the required control, notify the responsible parent or Host and keep the affected branch stopped. Preserve useful results, attribution and original history; removal from active work is not deletion of research. Return unfinished work to the independent participant or a permitted direct helper. Do not resume or relabel the offending descendant to evade the limit.`
+function organicHelperDepthInstructions(shortName: string, role: ParticipantModelPolicy['role']): string {
+  const privateStrategy = familyDepth(role) === 2
+  const limit = privateStrategy ? 'two-generation limit' : 'one-generation limit'
+  return [
+    privateStrategy
+      ? `Role1 is the independently hosted participant at organic depth 0 in this ${shortName} family. Role1 may spawn private strategic helpers at depth 1. A depth 1 helper in this family may itself spawn private helpers at depth 2 for distinct parts of that same strategic task. Helpers at depth 2 must not spawn or delegate further. Ask your immediate parent for additional help at the limit. Each helper reports to its immediate parent. Depth 1 helpers integrate their children's work for Role1. Both generations support Role1 only. Neither may run an independent investigation, appoint participants, direct research, submit an independent judgment or exercise Role1's authority. Preserve actual authorship and parentage. This replaces the earlier one-generation limit only in Role1's private family.`
+      : `This independently hosted ${shortName} participant is organic depth 0 and may spawn direct organic helpers at depth 1 only. Organic helpers must not spawn or delegate further. Ask your parent for any additional help needed. Working for Role1 or receiving a task about Role1 does not change this family's limit.`,
+    `Every delegation must state the child's actual depth and the ${limit}, including a child without inherited history. Use actual native ancestry. If uncertain, confirm your place with your parent before delegating. Context renewal, compaction, resumption and follow-up do not reset depth.`,
+    `Do not bypass this boundary through another chat, CLI, tool, role label or a new independent assignment created merely to evade it. Independently assigned ${shortName} participants retain their own responsibilities and helper families under the existing organization owner. This depth rule does not select a helper headcount or change research-delegation authority.`,
+    'If an over-depth organic helper exists, stop its work immediately. Its parent must interrupt it through the available native helper controls, prevent further delegation and arrange closure through the existing lifecycle owner. If you lack the required control, notify the responsible parent or Host and keep the affected branch stopped. Preserve useful results, attribution and original history. Removal from active work is not deletion of research. Return unfinished work to the independent participant or a permitted helper. Do not resume or relabel the offending descendant to evade the limit.',
+  ].join(' ')
 }
 
 export type ParticipantRuntimePolicy = ParticipantModelPolicy & Readonly<{
@@ -37,24 +51,42 @@ function exactText(value: string, label: string): string {
 }
 
 /** The same current authority text also belongs in fresh fork-none configuration. */
-export function participantRuntimeHelperAuthorityText(allowInternalHelpers: boolean, projectId: string = RH_PROJECT_ID): string {
+export function participantRuntimeHelperAuthorityText(allowInternalHelpers: boolean, projectId: string = RH_PROJECT_ID,
+  role?: ParticipantModelPolicy['role']): string {
   const { shortName } = scientificProject(projectId)
   if (typeof allowInternalHelpers !== 'boolean') throw new Error('Current helper permission must be explicit')
   return (allowInternalHelpers
-    ? `Organic native helpers are available within their parent participant's current assignment, responsibility and permissions. Helpers of Role1 assist with portfolio decisions, synthesis of established results and coordination. Role1 may personally try a brief exploratory derivation or calculation to inform a strategic decision. Delegate sustained investigations to separately assigned researchers or investigation executives. This discretion does not extend Role1's private helpers beyond strategic support. Helpers of research workers may perform ordinary scoped research, analysis, computation and contributions, including formal-attempt execution where the parent's existing permissions allow it, with actual child provenance. They do not acquire an independent scientific identity or grant. Independent organization appointment or succession, authority-changing directions, and independent formal-review or Admission decisions remain with their existing competent parent-originating owners. Continuing research delegates retain independent assignments and recovery through ${shortName} organization tools.`
+    ? `Organic native helpers are available within their parent participant's current assignment, responsibility and permissions. Helpers of Role1 assist with portfolio decisions, synthesis of established results and coordination. Role1 may personally try a brief exploratory derivation or calculation to inform a strategic decision. Entrust sustained investigations and local research decisions to investigation executives by default. This discretion does not extend Role1's private helpers beyond strategic support. Helpers of research workers may perform ordinary scoped research, analysis, computation and contributions, including formal-attempt execution where the parent's existing permissions allow it, with actual child provenance. They do not acquire an independent scientific identity or grant. Independent organization appointment or succession, authority-changing directions, and independent formal-review or Admission decisions remain with their existing competent parent-originating owners. Continuing research delegates retain independent assignments and recovery through ${shortName} organization tools.`
     : 'This participant\'s existing role does not permit organic native helpers. Its other current permissions and independently managed research delegation rules retain their existing owners.')
     + ' This current selection supersedes any earlier blanket statement that unmanaged native spawning is unavailable; it does not expand the participant\'s scientific or resource authority.'
     + (allowInternalHelpers ? ` Native helpers remain available for every ${shortName} role, including admitted-result closeout. In closeout they may read, check, draft and help complete its exact finalization under the parent's existing permissions. Earlier blanket prohibitions on delegation do not disable those internal assistants or authorize independently assigned work. No new research, succession or public disclosure follows. The parent remains responsible for the integrated result, and the existing Host orchestrator settles the entire family.` : '')
-    + (allowInternalHelpers ? ' ' + organicHelperDepthInstructions(shortName) : '')
+    + (allowInternalHelpers ? ' ' + organicHelperDepthInstructions(shortName, role) : '')
+}
+
+// Keep the current rule adjacent to the exact assignment at every native
+// depth. Do not edit scientific prose to guess what was a specific promise.
+export function assignmentCoordination(role: ParticipantModelPolicy['role']): string | undefined {
+  if (role !== 'executive' && role !== 'researcher') return
+  const local = role === 'researcher'
+    ? 'Take routine direction and report material findings to the current supervising executive. Coordinate major computation there in advance with the people sharing the resources.'
+    : 'Direct your own team, including major computation. Coordinate shared resources in advance with the other leads and users concerned.'
+  return 'Effective coordination for this appointment. ' + local +
+    ' This replaces blanket reporting and compute directions naming Role1, the creator, "me", an earlier team or several of them. No routine Role1 clearance is needed. ' +
+    'Keep specific promises, named scientific contacts, trial arrangements, limits, independent openings, holds, formal duties and credit intact. Check current holders before routing follow-up. Contact affected people directly. ' +
+    'Bring wider consequences, unresolved conflicts, dissent, urgent risks and required alerts to Role1 directly. Only Role1 decides permanent researcher removal or replacement. Organic helpers follow their own parent within this scope.'
 }
 
 /** Keep the actual assignment in native developer configuration, including after context rebuilding. */
-export function participantRuntimeAssignmentText(instructions: string, projectId: string = RH_PROJECT_ID): string {
+export function participantRuntimeAssignmentText(instructions: string, projectId: string = RH_PROJECT_ID,
+  role?: ParticipantModelPolicy['role']): string {
   const { shortName } = scientificProject(projectId)
+  const coordination = assignmentCoordination(role)
   return [
     '<rh_current_assignment>',
     `Source: the current authenticated ${shortName} organizational owner. This is the actual assigned purpose, not mathematical evidence or an independent authority grant.`,
     JSON.stringify({ instructions }),
+    ...(coordination ? [coordination] : []),
+    'Use the current appointment and role instructions when reading older messages, receipts, summaries or openings. A one-time succession note cannot reopen a settled transfer, restore former authority or impose old reporting rules. Preserve outstanding commitments and effective holds.',
     'Keep this scope in the working context. Organic helpers remain within their responsible parent\'s assignment and permissions, including when their own task is narrower.',
     '</rh_current_assignment>',
   ].join('\n')
@@ -74,10 +106,10 @@ export function participantRuntimePolicyText(policy: ParticipantRuntimePolicy): 
   // The same complete developer configuration governs new fork-none helpers
   // and held family delivery. Never silently drop its current scope or add a
   // second copy around the canonical role instructions.
-  if (!policy.developerInstructions.includes(participantRuntimeHelperAuthorityText(policy.allowInternalHelpers, policy.projectId))) {
+  if (!policy.developerInstructions.includes(participantRuntimeHelperAuthorityText(policy.allowInternalHelpers, policy.projectId, policy.role))) {
     throw new Error('Effective participant instructions lack the current helper authority')
   }
-  if (policy.assignmentInstructions && !policy.developerInstructions.includes(participantRuntimeAssignmentText(policy.assignmentInstructions, policy.projectId))) {
+  if (policy.assignmentInstructions && !policy.developerInstructions.includes(participantRuntimeAssignmentText(policy.assignmentInstructions, policy.projectId, policy.role))) {
     throw new Error('Effective participant instructions lack the current assignment')
   }
   const role1Collaboration = participantRole1CollaborationText(policy)
@@ -89,14 +121,14 @@ export function participantRuntimePolicyText(policy: ParticipantRuntimePolicy): 
       ...(policy.assignmentRevision ? { assignment_revision: exactText(policy.assignmentRevision, 'current assignment revision') } : {}),
       provider: exactText(policy.expectedModelProvider, 'model provider'), model: exactText(policy.expectedModel, 'model'),
       reasoning_effort: rootEffort, helper_reasoning_effort: helperEffort,
-      organic_helpers_allowed: policy.allowInternalHelpers, organic_helper_max_depth: ORGANIC_HELPER_MAX_DEPTH,
+      organic_helpers_allowed: policy.allowInternalHelpers, organic_helper_max_depth: policy.allowInternalHelpers ? familyDepth(policy.role) : 0,
       organic_helper_depth_enforcement: 'instructions' }),
-    `The reasoning_effort applies to every independently hosted ${shortName} participant, including continuing research delegates. The helper_reasoning_effort applies to their direct organic native subagents. Trusted native parentage determines which setting applies. Both selections must be honored exactly; unsupported or mismatched policy fails before inference, without silent fallback.`,
+    `The reasoning_effort applies to every independently hosted ${shortName} participant, including continuing research delegates. The helper_reasoning_effort applies at every organic helper depth. Trusted native parentage determines which setting applies. Both selections must be honored exactly. Unsupported or mismatched policy fails before inference, without silent fallback.`,
     ...(role1Collaboration ? [role1Collaboration] : []),
     ...(formalReviewCollaboration ? [formalReviewCollaboration] : []),
     '<rh_current_participant_instructions>',
     `Source: ${shortName} Mission Host, supplying the complete effective developer instructions from the selected release for the independently hosted participant responsible for this native family. These current instructions supersede earlier versions; the original request and conversation remain preserved.`,
-    'For an organic helper, the role instructions below govern its responsible parent. Assist your own parent-assigned subtask within that scope; you do not become the parent, acquire its appointment or independent formal-review authority, or gain permission to delegate further. Existing parent-only decisions, permissions and the one-generation rule still apply.',
+    'For an organic helper, the role instructions below govern its responsible parent. Assist your immediate parent within that scope. As a helper you do not become the parent, acquire its appointment or independent formal-review authority. Follow the current delegation limit for this family at your actual native depth.',
     policy.developerInstructions,
     '</rh_current_participant_instructions>',
     ...(policy.assignmentInstructions ? ['The current authenticated assignment in these instructions governs over earlier assignment descriptions in the conversation.'] : []),
@@ -134,8 +166,18 @@ export function deliverHeldCalculationUpdate(input: HeldRecipient, text: string)
 
 /** One historical owner input per closed family. Reuse its exact preparation
  * on retry even if the root has already acquired another Session. */
-export function deliverHeldHelperRecovery(input: HeldRecipient, rootCustodyId: string, text: string): Promise<void> {
-  return deliverHeldInput(input, 'helper_recovery', text, helperRecoveryDeliveryId(input.binding, rootCustodyId))
+export async function deliverHeldHelperRecovery(input: HeldRecipient, rootCustodyId: string, text: string,
+  ...preparedTexts: string[]): Promise<void> {
+  const deliveryId = helperRecoveryDeliveryId(input.binding, rootCustodyId)
+  // Only an exact prior admission can select retained text. A different cut
+  // at the same locator still fails the operation owner's request check.
+  if (preparedTexts.length) {
+    const original = await input.operations.readIfAdmitted(deliveryId, input.binding)
+    const match = preparedTexts.find(prior => isDeepStrictEqual(original?.request,
+      { operation: 'prepare_helper_recovery_input', deliveryId, text: prior }))
+    if (match !== undefined) text = match
+  }
+  return deliverHeldInput(input, 'helper_recovery', text, deliveryId)
 }
 
 const heldInputs = {

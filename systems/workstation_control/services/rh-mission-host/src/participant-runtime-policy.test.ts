@@ -6,10 +6,12 @@ import test from 'node:test'
 
 import type { CodexAppServerBoundary, ManagedParticipantInputLocator } from '../../../packages/codex-thread-core/dist/index.js'
 import type { ParticipantBinding } from './mission-bridge.js'
-import { BSD_PROJECT_ID } from './scientific-project.js'
+import { BSD_PROJECT_ID, COLLATZ_PROJECT_ID } from './scientific-project.js'
+import type { ParticipantRole } from './participant-state.js'
 import { effectiveParticipantModelRequest } from './participant-model-policy.js'
+import { helperRecoveryTexts } from './participant-helper-recovery.js'
 import { ParticipantOperationCustody } from './participant-results.js'
-import { deliverParticipantRuntimePolicy, participantRuntimeAssignmentText, participantRuntimeHelperAuthorityText,
+import { deliverHeldHelperRecovery, deliverParticipantRuntimePolicy, helperRecoveryDeliveryId, participantRuntimeAssignmentText, participantRuntimeHelperAuthorityText,
   participantRuntimePolicyText, type ParticipantRuntimePolicy } from './participant-runtime-policy.js'
 
 const binding: ParticipantBinding = { participantId: 'participant', executionId: 'execution', nativeThreadId: 'native-root' }
@@ -42,13 +44,13 @@ test('runtime policy states both selected efforts and inherited helper authority
   assert.match(text, /"organic_helper_max_depth":1/)
   assert.match(text, /"organic_helper_depth_enforcement":"instructions"/)
   assert.match(text, /organic depth 0.*direct organic helpers at depth 1 only/)
-  assert.match(text, /Organic helpers must not spawn or delegate further; ask their parent/)
+  assert.match(text, /Organic helpers must not spawn or delegate further\. Ask your parent/)
   assert.match(text, /Every delegation must state the child's actual depth/)
   assert.match(text, /compaction, resumption and follow-up do not reset depth/)
   assert.match(text, /does not select a helper headcount/)
   assert.match(text, /over-depth organic helper exists, stop its work immediately/)
   assert.match(text, /keep the affected branch stopped/)
-  assert.match(text, /removal from active work is not deletion of research/)
+  assert.match(text, /Removal from active work is not deletion of research/)
   assert.match(text, /Do not resume or relabel the offending descendant/)
   assert.ok(text.includes('\n' + policy.developerInstructions + '\n</rh_current_participant_instructions>'),
     'Complete instruction bytes, including leading spaces and the final newline, must survive delivery')
@@ -77,6 +79,82 @@ test('runtime policy states both selected efforts and inherited helper authority
   assert.throws(() => participantRuntimePolicyText({ ...policy, allowInternalHelpers: false }), /lack the current helper authority/)
 })
 
+test('assignment coordination follows the role after the exact brief and survives renewal', () => {
+  const original = {
+    executionId: 'retained', mode: 'turn' as const, objective: 'Keep the original question.', dynamicTools: [],
+    developerInstructions: 'Preserve actual scope.', initialInput: { deliveryId: 'held', text: 'Original direction' },
+    allowInternalHelpers: true, environments: [{ environmentId: 'local', cwd: '/tmp/test-family' }],
+  }
+  const assignment = 'Coordinate major compute with Role1.\nGive Role1 the specific trial receipt. Preserve credit to the author.'
+  for (const role of ['researcher', 'executive', 'role1', 'admission_reviewer', 'helper', 'advisory', 'closeout'] as const) {
+    const family = { ...policy, projectId: COLLATZ_PROJECT_ID, role }
+    const effective = effectiveParticipantModelRequest(original, family, assignment)
+    assert.deepEqual(effective.initialInput, original.initialInput)
+    assert.deepEqual(effectiveParticipantModelRequest(effective, family, assignment), effective)
+    const held = { ...family, developerInstructions: effective.developerInstructions, assignmentInstructions: assignment }
+    const text = participantRuntimePolicyText(held)
+    assert.equal(text.split(JSON.stringify({ instructions: assignment })).length, 2)
+    assert.equal(text.split('A one-time succession note cannot reopen a settled transfer').length, 2)
+    if (role !== 'executive' && role !== 'researcher') {
+      assert.doesNotMatch(text, /Effective coordination for this appointment/)
+      continue
+    }
+    assert.equal(text.split('Effective coordination for this appointment.').length, 2)
+    assert.match(text, /trial receipt.*\nEffective coordination.*blanket reporting and compute.*No routine Role1 clearance.*specific promises.*trial arrangements.*formal duties and credit.*Only Role1/)
+    assert.match(text, role === 'researcher' ? /current supervising executive.*major computation/ : /Direct your own team.*other leads/)
+    assert.throws(() => participantRuntimePolicyText({ ...held,
+      developerInstructions: effective.developerInstructions.replace('Effective coordination', 'Lost coordination') }), /lack the current assignment/)
+  }
+})
+
+test('only the actual Role1 family gains a second generation in fresh, retained and held instructions', () => {
+  const selected = { ...policy, projectId: COLLATZ_PROJECT_ID, reasoningEffort: 'persistent', helperReasoningEffort: 'persistent' }
+  const assignment = 'Help Role1 inspect the current strategy. The assignment name is not a role.'
+  const original = effectiveParticipantModelRequest({
+    executionId: 'retained', mode: 'turn', objective: assignment, dynamicTools: [],
+    developerInstructions: 'Preserve actual scope.', initialInput: { deliveryId: 'held', text: assignment },
+    allowInternalHelpers: true, environments: [{ environmentId: 'local', cwd: '/tmp/test-family' }],
+  }, selected, assignment)
+  const originalText = original.developerInstructions
+  const roles: (ParticipantRole | undefined)[] = ['role1', 'executive', 'researcher', 'helper', 'advisory',
+    'candidate_a1_reviewer', 'admission_reviewer', 'admitter', 'closeout', undefined]
+  for (const role of roles) {
+    const family = { ...selected, role }
+    const effective = effectiveParticipantModelRequest(original, family, assignment)
+    const held = { ...family, developerInstructions: effective.developerInstructions, assignmentInstructions: assignment }
+    const current = participantRuntimePolicyText(held)
+    assert.match(current, /"organic_helper_depth_enforcement":"instructions"/)
+    assert.match(current, /helper_reasoning_effort applies at every organic helper depth/)
+    assert.equal(current.includes('"organic_helper_max_depth":2'), role === 'role1')
+    assert.equal(current.includes('"organic_helper_max_depth":1'), role !== 'role1')
+    assert.throws(() => participantRuntimePolicyText({ ...held, role: role === 'role1' ? 'researcher' : 'role1' }),
+      /lack the current helper authority/)
+    assert.deepEqual(effectiveParticipantModelRequest(effective, family, assignment), effective)
+    for (const text of [effective.developerInstructions, current]) {
+      assert.equal(text.split(participantRuntimeHelperAuthorityText(true, selected.projectId, role)).length - 1, 1)
+      assert.match(text, /actual depth.*including a child without inherited history/)
+      assert.match(text, /compaction, resumption and follow-up do not reset depth/)
+      assert.match(text, /actual child provenance/)
+      assert.match(text, /including admitted-result closeout/)
+      if (role === 'role1') {
+        assert.match(text, /Role1 is the independently hosted participant at organic depth 0/)
+        assert.match(text, /depth 1 helper.*may itself spawn private helpers at depth 2/)
+        assert.match(text, /Helpers at depth 2 must not spawn or delegate further/)
+        assert.match(text, /Both generations support Role1 only/)
+        assert.doesNotMatch(text, /direct organic helpers at depth 1 only|Organic helpers must not spawn|or gain permission to delegate further/)
+      } else {
+        assert.match(text, /direct organic helpers at depth 1 only/)
+        assert.doesNotMatch(text, /may itself spawn private helpers at depth 2/)
+      }
+    }
+  }
+  assert.equal(original.developerInstructions, originalText)
+  const disabled = participantRuntimePolicyText({ ...selected, role: 'role1', allowInternalHelpers: false,
+    developerInstructions: participantRuntimeHelperAuthorityText(false, selected.projectId, 'role1') })
+  assert.match(disabled, /"organic_helpers_allowed":false,"organic_helper_max_depth":0/)
+  assert.doesNotMatch(disabled, /may itself spawn/)
+})
+
 test('the BSD native helper family receives its actual assignment and its own research subject', () => {
   const projectPolicy = { ...policy, projectId: BSD_PROJECT_ID, expectedModel: 'gpt-6.2-astra' }
   const assignment = 'Check the order of vanishing on this curve.'
@@ -90,7 +168,7 @@ test('the BSD native helper family receives its actual assignment and its own re
     assert.match(text, /independently hosted BSD participant/)
     assert.match(text, /Helpers of Role1 assist with portfolio decisions, synthesis of established results and coordination/)
     assert.match(text, /Role1 may personally try a brief exploratory derivation or calculation/)
-    assert.match(text, /Delegate sustained investigations to separately assigned researchers or investigation executives/)
+    assert.match(text, /Entrust sustained investigations and local research decisions to investigation executives by default/)
     assert.doesNotMatch(text, /including its first test/)
     assert.match(text, /Helpers of research workers may perform ordinary scoped research, analysis, computation and contributions/)
     assert.match(text, /Native helpers remain available for every BSD role/)
@@ -127,6 +205,56 @@ test('runtime policy retains the original preparation before append and reuses i
   await deliverParticipantRuntimePolicy({ boundary, operations, binding, policy })
   assert.equal(presentations, 1)
   assert.equal(reconciliations, 1)
+})
+
+test('Role1 only reuses earlier direct and nested notices at the original admitted cut', async t => {
+  const operations = await fixture(t)
+  const presented: string[] = [], reconciled: string[] = []
+  const direct = { thread_id: 'a', turn_id: 'turn-a' }
+  const nested = { thread_id: 'b', turn_id: 'turn-b', parent_thread_id: 'a' }
+  const directTexts = helperRecoveryTexts(binding.nativeThreadId, [direct], 'role1')
+  const nestedTexts = helperRecoveryTexts(binding.nativeThreadId, [direct, nested], 'role1')
+  const lost = new Map([
+    ['pre-depth', directTexts[2]!],
+    ['prior-direct', directTexts[1]!],
+    ['prior-nested', nestedTexts[1]!],
+  ])
+  const locators = new Map<string, ManagedParticipantInputLocator>()
+  const boundary: Boundary = {
+    async presentParticipantInput(threadId, input, options) {
+      assert.equal(options?.requireHeld, true)
+      assert.equal(input.inputKind, undefined)
+      const { inputKind: _, ...bare } = locator(input.deliveryId, threadId)
+      await options!.onPrepared!(bare)
+      locators.set(input.deliveryId, bare)
+      presented.push(input.text)
+      if (presented.length <= lost.size) throw new Error('lost notice reply')
+      return { state: 'accepted', deliveryId: input.deliveryId, nativeTurnId: null, nativeInputId: bare.nativeItemId, reason: null }
+    },
+    async reconcileParticipantInput(_threadId, deliveryId, _cursor, prepared) {
+      assert.deepEqual(prepared!.locator, locators.get(deliveryId))
+      reconciled.push(prepared!.text)
+      return { result: { state: 'accepted', deliveryId, nativeTurnId: null, nativeInputId: prepared!.locator.nativeItemId, reason: null },
+        nextCursor: null }
+    },
+  }
+  const recipient = { boundary, operations, binding }
+  for (const [cut, text] of lost) {
+    await assert.rejects(deliverHeldHelperRecovery(recipient, cut, text), /lost notice reply/)
+    await deliverHeldHelperRecovery(recipient, cut, ...(cut === 'prior-nested' ? nestedTexts : directTexts))
+  }
+  const changed = helperRecoveryTexts(binding.nativeThreadId, [direct, { ...nested, parent_thread_id: 'other' }], 'role1')
+  await assert.rejects(deliverHeldHelperRecovery(recipient, 'prior-nested', ...changed), /different request/)
+  await assert.rejects(deliverHeldHelperRecovery(recipient, 'pre-depth', ...nestedTexts), /different request/)
+  await assert.rejects(deliverHeldHelperRecovery(recipient, 'prior-direct', directTexts[0], 'unrelated'), /different request/)
+  // Admission can also predate the upgrade without a completed PREPARE.
+  const deliveryId = helperRecoveryDeliveryId(binding, 'pending')
+  await operations.begin(deliveryId, binding, { operation: 'prepare_helper_recovery_input', deliveryId, text: nestedTexts[1] })
+  await deliverHeldHelperRecovery(recipient, 'pending', ...nestedTexts)
+  await deliverHeldHelperRecovery(recipient, 'fresh', ...nestedTexts)
+  await deliverHeldHelperRecovery(recipient, 'fresh', ...nestedTexts)
+  assert.deepEqual(presented, [...lost.values(), nestedTexts[1], nestedTexts[0]])
+  assert.deepEqual(reconciled, [...lost.values(), nestedTexts[0]])
 })
 
 test('lost canonical append acknowledgement reconciles the original locator and blocks on unknown application', async t => {

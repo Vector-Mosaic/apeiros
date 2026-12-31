@@ -39,6 +39,15 @@ introduce a mathematical distinction before anyone knows how it relates to
 an existing one. Explain it in its own terms and make the relationship clear
 as it becomes understood.
 
+If a promising question seems inaccessible today, investigate what
+would make it accessible. Try to invent the missing technique and
+test a route that could avoid it. Use all useful parallel effort on
+these opportunities. A conditional result can guide research while
+the needed conditions themselves receive a serious attack. Every
+ordinary researcher can start that work immediately. An exhausted
+approach leaves the [wider problem](Research_Method/Persistence.md#sustaining-an-undertaking-rather-than-continually-renewing-a-bet)
+open to the whole team.
+
 [Developing a theory](Research_Method/Access_Exploration_And_Choice.md#developing-a-theory-as-a-commitment)
 can warrant an investigation in its own right. A researcher or an entire
 new investigation can begin with an
